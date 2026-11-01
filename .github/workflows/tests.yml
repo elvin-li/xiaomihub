@@ -13,13 +13,16 @@ on:
 # job whose first step was the only one anybody looked at.
 #
 # The timeouts are per suite and generous rather than snug. They were five
-# minutes each, set when these suites were a fraction of their current size,
-# and the unit suite now takes about four of them on this runner — so the next
-# few tests anybody added would have turned the board red for a reason that is
-# not a bug, which is exactly the failure the commit that split this file was
-# about. A timeout here is a backstop against a hang, not a performance
-# budget; if one of these ever needs the headroom, that is worth seeing as a
-# slow suite rather than as a red one.
+# minutes each, set when these suites were a fraction of their current size.
+# The unit suite is 3274 cases over five roots now; run serially it took 16 to
+# 21 minutes on a developer Mac, so what it takes on this runner is not
+# something to quote from here. `sh scripts/test.sh` runs each root a module at
+# a time with half the runner's cores (one worker on a 2-core runner, which is
+# the serial run it replaced, two on a 4-core one), so how much this job
+# speeds up depends on the image. Passing `-j 2` explicitly is the follow-up,
+# after a clean soak of the parallel runner. A timeout here is a backstop
+# against a hang, not a performance budget; if one of these ever needs the
+# headroom, that is worth seeing as a slow suite rather than as a red one.
 jobs:
   unit:
     name: unit

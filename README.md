@@ -83,7 +83,8 @@ gateway, or Docker (external commands are faked where needed), and none
 imports or depends on the others:
 
 ```sh
-sh scripts/test.sh          # python unit suite (lib/ + mesh/, stdlib unittest)
+sh scripts/test.sh          # python unit suite (five roots, stdlib unittest)
+sh scripts/test.sh -j 1     # the same suite, one plain `unittest discover` per root
 bash scripts/test-shell.sh  # shell/CLI entrypoints (gates, refusals, exit codes)
 bash scripts/test-init.sh   # init/boot scripts (up/clean, gw_runlevel, S98/S99)
 ```
@@ -91,11 +92,28 @@ bash scripts/test-init.sh   # init/boot scripts (up/clean, gw_runlevel, S98/S99)
 What each suite covers:
 
 - **`scripts/test.sh` — python unit suite.** Runs stdlib `unittest`
-  discovery over `lib/test_*.py` and `mesh/test_*.py`: config parsing
+  discovery over `lib/`, `mesh/`, `lan/`, `ot/` and `scripts/` (`test_*.py` in
+  each): config parsing
   (`hubconf`), the `lanplane` gates, `identity_store`, miio
   frame/discover/probe/scan/info, mDNS advertisement, the LuCI shim (including
   its security tests), `mesh_role`/`mesh_view`, `device_list`, `mock_ot`, and
   the `meshctl` CLI with its CAB frame/socket backends.
+
+  **Parallel by module (`-j N`).** Each root runs one process per test
+  module, `N` at a time (`scripts/test-parallel.py`, stdlib only). The default
+  is half the cores, at least 1 and at most 6 (5 on a 10-core Mac, 1 on a
+  2-core CI runner); `-j N`, `-jN` and `--jobs N` override it, and `-j 1` runs
+  each root as the plain `unittest discover` this script used to run, which
+  is the escape hatch when a failure needs a serial reproduction. Half the
+  cores, not all of them, because many cases depend on 0.05–1.0 s windows that
+  an oversubscribed machine misses. Every root runs even when an earlier one
+  fails; the exit status is the first non-zero one. A module passes only with
+  exit status 0 and a `Ran N tests` line, so a module that exits quietly is a
+  failure, and a module that hangs is killed after 600 s with the processes
+  its tests started. Output is printed in module order whatever finished
+  first: one `ok` line per passing module and the full output of a failing
+  one under a `--- FAIL` header. The progress chatter passing modules used to
+  print is dropped; `scripts/test-parallel.py -v` keeps it.
 - **`scripts/test-shell.sh` — shell/CLI entrypoints.** Exercises the
   operator-facing scripts (`lan.sh`, `status.sh`, `luci-shim.sh`,
   `identity-panel.sh`, `ingest-identity.sh`, `activate-identity.sh`,
