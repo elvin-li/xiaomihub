@@ -2586,17 +2586,74 @@ clear_gw_env
 echo "== S98 / S99 init scripts (arg handling only, no host writes) =="
 
 S98="$REPO/scripts/S98property-service"
-S99="$REPO/scripts/S99local-overrides"
+S99_REAL="$REPO/scripts/S99local-overrides"
 
-# The watcher pidfile path S99local-overrides has compiled in. The cases below
-# put values in it, so save whatever is there first and put it back at the end
-# — on a box that really is running the watcher, this file is not ours.
-S99_PIDFILE=/tmp/S99local-overrides.watch.pid
-S99_PID_BACKUP="$(mktemp)"
-HAVE_S99_PID=0
-if [ -f "$S99_PIDFILE" ]; then
-  cp "$S99_PIDFILE" "$S99_PID_BACKUP" && HAVE_S99_PID=1
-fi
+# host_copy <label> <src> <dst> <literal> <replacement> [<literal> <replacement>]...
+# Writes <dst> as <src> with every <literal> replaced by its <replacement>, and
+# proves the copy differs from <src> in those literals and nowhere else: each
+# literal is in <src> (the substitution had something to take), is gone from
+# <dst>, and putting the replacements back turns <dst> into <src> byte for
+# byte. A copy that also changed a line of logic would fail the last check.
+#
+# The scripts these suites drive name fixed host paths (a pidfile and a config
+# in /tmp, a pidfile in /var/run), so two suites at once share them: one's
+# `rm -f` lands in the middle of the other's case. The copy lives in a mktemp
+# directory of its own and the production file is not touched.
+host_sed_lit() { printf '%s' "$1" | sed 's/[][\\.*^$|]/\\&/g'; }
+host_sed_rep() { printf '%s' "$1" | sed 's/[&\\|]/\\&/g'; }
+host_copy() {
+  _hc_label="$1"
+  _hc_src="$2"
+  _hc_dst="$3"
+  shift 3
+  _hc_fwd="$_hc_dst.fwd.sed"
+  _hc_rev="$_hc_dst.rev.sed"
+  : >"$_hc_fwd"
+  : >"$_hc_rev"
+  while [ $# -ge 2 ]; do
+    printf 's|%s|%s|g\n' "$(host_sed_lit "$1")" "$(host_sed_rep "$2")" >>"$_hc_fwd"
+    printf 's|%s|%s|g\n' "$(host_sed_lit "$2")" "$(host_sed_rep "$1")" >>"$_hc_rev"
+    if grep -Fq -- "$1" "$_hc_src"; then
+      pass "$_hc_label: the original names [$1]"
+    else
+      fail "$_hc_label: the original no longer names [$1] (stale rewrite)"
+    fi
+    shift 2
+  done
+  sed -f "$_hc_fwd" "$_hc_src" >"$_hc_dst"
+  chmod +x "$_hc_dst"
+  if sed -f "$_hc_rev" "$_hc_dst" | cmp -s - "$_hc_src"; then
+    pass "$_hc_label: the copy differs from the original only in the path literals"
+  else
+    fail "$_hc_label: the copy differs from the original in more than the path literals"
+  fi
+}
+
+# The real script, and a copy of it for the cases that RUN it. S99local-overrides
+# compiles in PIDFILE=/tmp/S99local-overrides.watch.pid, and the cases below
+# write values into it and delete it; the copy keeps them in a directory of
+# this run's own. The nginx conf and pidfile and the /tmp/external symlink pair
+# move with it, so a `start` on a box that has them cannot reach the host either.
+# /tmp/central_link_server.sock stays: it is a URL the script writes into a
+# config, not a file it creates.
+S99_ISO_TMP="$(mktemp -d)"
+S99="$S99_ISO_TMP/S99local-overrides"
+S99_PIDFILE="$S99_ISO_TMP/watch.pid"
+host_copy "S99 isolated copy" "$S99_REAL" "$S99" \
+  /tmp/S99local-overrides.watch.pid "$S99_PIDFILE" \
+  /tmp/autowebconfig/nginx.conf "$S99_ISO_TMP/autowebconfig/nginx.conf" \
+  /var/run/autowebconfig_nginx.pid "$S99_ISO_TMP/autowebconfig_nginx.pid" \
+  /tmp/external "$S99_ISO_TMP/external" \
+  /tmp/miot_central "$S99_ISO_TMP/miot_central"
+for _lit in /tmp/S99local-overrides.watch.pid /tmp/autowebconfig/nginx.conf \
+            /var/run/autowebconfig_nginx.pid /tmp/external /tmp/miot_central; do
+  if grep -Fq -- "$_lit" "$S99"; then
+    fail "S99 isolated copy still names the host path [$_lit]"
+  else
+    pass "S99 isolated copy no longer names the host path [$_lit]"
+  fi
+done
+unset _lit
 
 run sh "$S98"
 assert_eq "S98 without args exits 1" 1 "$ST"
@@ -2819,10 +2876,10 @@ kill "$overlong" 2>/dev/null
 wait "$overlong" 2>/dev/null
 
 rm -f "$S99_PIDFILE"
-if [ "$HAVE_S99_PID" = 1 ]; then
-  cp "$S99_PID_BACKUP" "$S99_PIDFILE"
-fi
-rm -f "$S99_PID_BACKUP"
+# The cases that follow copy the real script themselves.
+S99="$S99_REAL"
+rm -rf "$S99_ISO_TMP"
+unset S99_ISO_TMP
 
 # ---- start_watch's `>` wrote through whatever was at the pidfile path --------
 # The two constants this script compiles in are a root-owned binary and a fixed
@@ -3023,13 +3080,23 @@ rm -rf "$S99FB_TMP"
 # `>/tmp/property_service.log` follows a symlink planted there and truncates
 # its target, as root from init. Beside a pidfile whose reads were already
 # hardened, the log redirect was the untouched half of the same problem.
-S98_LOG=/tmp/property_service.log
-S98_LOG_BACKUP="$(mktemp)"
-HAVE_S98_LOG=0
-if [ -f "$S98_LOG" ] && [ ! -h "$S98_LOG" ]; then
-  cp "$S98_LOG" "$S98_LOG_BACKUP" && HAVE_S98_LOG=1
+#
+# The cases below run S98 against that log: a symlink planted at it, a regular
+# file left in it. At the fixed host path two suites at once planted and removed
+# each other's file mid-case, so they run a copy whose LOG is a path in a
+# directory of this run's own. Only that literal moves: /usr/bin/property_service
+# and /data/local/miio_prop stay, because "this box has no property_service" is
+# what makes `start` open nothing here.
+S98_REAL="$S98"
+S98_ISO_TMP="$(mktemp -d)"
+S98="$S98_ISO_TMP/S98property-service"
+S98_LOG="$S98_ISO_TMP/property_service.log"
+host_copy "S98 isolated copy" "$S98_REAL" "$S98" /tmp/property_service.log "$S98_LOG"
+if grep -Fq -- /tmp/property_service.log "$S98"; then
+  fail "S98 isolated copy still names the host path [/tmp/property_service.log]"
+else
+  pass "S98 isolated copy no longer names the host path [/tmp/property_service.log]"
 fi
-rm -f "$S98_LOG"
 
 for shell in sh bash; do
   S98_VICTIM="$(mktemp)"
@@ -3074,7 +3141,7 @@ S98_FAKE_SCRIPT="$S98_FAKE/S98property-service"
 sed -e "s|/tmp/property_service.log|$S98_FAKE_LOG|g" \
     -e "s|/usr/bin/property_service|$S98_FAKE_BIN|g" \
     -e "s|/data/local/miio_prop|$S98_FAKE_DATA|g" \
-    "$S98" >"$S98_FAKE_SCRIPT"
+    "$S98_REAL" >"$S98_FAKE_SCRIPT"
 S98_VICTIM="$(mktemp)"
 printf 'not a log\n' >"$S98_VICTIM"
 ln -sf "$S98_VICTIM" "$S98_FAKE_LOG"
@@ -3162,10 +3229,9 @@ rm -f "$S98_VICTIM" "$S98_LOG"
 rm -rf "$S98_RESTART_TMP" "$S98_DECOY_BIN"
 
 rm -f "$S98_LOG"
-if [ "$HAVE_S98_LOG" = 1 ]; then
-  cp "$S98_LOG_BACKUP" "$S98_LOG"
-fi
-rm -f "$S98_LOG_BACKUP"
+S98="$S98_REAL"
+rm -rf "$S98_ISO_TMP"
+unset S98_ISO_TMP S98_REAL
 
 # ---- S99's `restart` had the same $0 re-exec, driving the role instead -------
 # Same two failures as the S98 case above, on the script that pins the

@@ -3178,10 +3178,10 @@ run env PATH="$FAKE_ROUTER:$PATH" SSHPASS=dummy sh -c '
   # Re-run only the summary block the script ends with, against a directory
   # whose dinfo.json is missing.
   sed -n "/^python3 - \"\$DEST\" <<.PY./,/^PY$/p" scripts/ingest-identity.sh \
-    | sed "1s#.*#python3 - \"$1/identity/incoming\" <<PYEOF#; \$s/^PY$/PYEOF/" >/tmp/xh_sum.$$.sh
-  sh /tmp/xh_sum.$$.sh
+    | sed "1s#.*#python3 - \"$1/identity/incoming\" <<PYEOF#; \$s/^PY$/PYEOF/" >"$1/xh_sum.sh"
+  sh "$1/xh_sum.sh"
   rc=$?
-  rm -f /tmp/xh_sum.$$.sh
+  rm -f "$1/xh_sum.sh"
   exit $rc
 ' _ "$sb"
 assert_eq "the ingest summary survives an unreadable dinfo.json" 0 "$ST"
