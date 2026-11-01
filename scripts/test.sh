@@ -2,6 +2,62 @@
 set -eu
 ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
 
+usage() {
+  cat <<'EOF_USAGE'
+usage: sh scripts/test.sh [-j N | --jobs N]
+
+Runs the python unit suite: every unittest discover root, one process per
+test module, N modules at a time. Every root runs even when an earlier one
+fails; the exit status is the first non-zero one.
+
+  -j N, -jN, --jobs N   modules to run at once (default: half the cores, at
+                        most 6, at least 1). -j 1 runs each root as one
+                        plain `unittest discover`, the way this script used
+                        to.
+  -h, --help            this text
+EOF_USAGE
+}
+
+# Parsed before test-env.sh is sourced, so help answers on a box that cannot
+# run the suite, and with no side effect. A bad value is usage on stderr and
+# exit 2, the way every other script here refuses a word it does not know.
+jobs=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    -j|--jobs)
+      if [ "$#" -lt 2 ]; then
+        echo "test.sh: $1 needs a number" >&2; usage >&2; exit 2
+      fi
+      jobs="$2"; shift 2 ;;
+    -j?*) jobs="${1#-j}"; shift ;;
+    --jobs=*) jobs="${1#--jobs=}"; shift ;;
+    *) echo "test.sh: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+if [ -n "$jobs" ]; then
+  case "$jobs" in
+    *[!0-9]*) echo "test.sh: -j wants a positive whole number, got '$jobs'" >&2
+              usage >&2; exit 2 ;;
+  esac
+  if [ "${#jobs}" -gt 3 ] || [ "$jobs" -lt 1 ]; then
+    echo "test.sh: -j wants a number from 1 to 999, got '$jobs'" >&2
+    usage >&2; exit 2
+  fi
+else
+  # Half the cores, not all of them: many cases hang on 0.05-1.0 s windows
+  # (the luci shim's timing cases, mock_ot's 0.2 s handshake), and an
+  # oversubscribed box is what makes those flake. At most 6 because the
+  # biggest module bounds the wall time well before that. One core, or two,
+  # is today's serial behaviour.
+  cpus="$(python3 -c 'import os;print(os.cpu_count() or 1)' 2>/dev/null)" ||
+    cpus=1
+  case "$cpus" in ''|*[!0-9]*) cpus=1 ;; esac
+  jobs=$((cpus / 2))
+  [ "$jobs" -le 6 ] || jobs=6
+  [ "$jobs" -ge 1 ] || jobs=1
+fi
+
 # The cases below load the modules under test into this process, so a value the
 # caller exported is a value the module reads at import. `LUCI_BIND=0.0.0.0 sh
 # scripts/test.sh` failed test_default_bind_is_loopback, which asserts the
@@ -62,11 +118,25 @@ SUITE_LOG="$(mktemp)"
 # into it, for both of the reasons scripts/up.sh spells out: dash runs no EXIT
 # trap for a shell a signal killed, and a trap that only cleans up does not end
 # the script. ^C is the ordinary way to stop a run this long.
-trap 'rm -f "$SUITE_LOG"; exit 129' HUP
-trap 'rm -f "$SUITE_LOG"; exit 130' INT
-trap 'rm -f "$SUITE_LOG"; exit 131' QUIT
-trap 'rm -f "$SUITE_LOG"; exit 143' TERM
-trap 'rm -f "$SUITE_LOG"' EXIT
+#
+# Each root runs as a background job that `wait` is parked on, because dash
+# holds a trapped signal until its foreground child exits and a run this long
+# would otherwise ignore ^C for minutes. $hp is that job (run_root exec's, so
+# it is the runner itself and not a shell around it); the traps hand it the
+# signal and wait for it to take its workers down before the script goes.
+hp=""
+stop_job() {
+  if [ -n "$hp" ]; then
+    kill -TERM "$hp" 2>/dev/null || :
+    wait "$hp" 2>/dev/null || :
+    hp=""
+  fi
+}
+trap 'rm -f "$SUITE_LOG"; stop_job; exit 129' HUP
+trap 'rm -f "$SUITE_LOG"; stop_job; exit 130' INT
+trap 'rm -f "$SUITE_LOG"; stop_job; exit 131' QUIT
+trap 'rm -f "$SUITE_LOG"; stop_job; exit 143' TERM
+trap 'rm -f "$SUITE_LOG"; stop_job' EXIT
 
 # How many cases the run in $SUITE_LOG reports, against the floor for it.
 #
@@ -93,21 +163,49 @@ suite_floor() {  # $1 = label, $2 = floor
   echo "$1: $_sf_ran cases"
 }
 
+# Starts one root as a background job: -j 1 is the plain discover command it
+# was handed, anything more is that command run a module at a time by
+# test-parallel.py. Called only as `run_root ... &`; the exec is what makes
+# the job's pid the runner's, so a signal sent to it reaches the runner.
+run_root() {  # $1 = jobs, then the unittest discover command
+  _rr_jobs="$1"; shift
+  if [ "$_rr_jobs" -le 1 ]; then
+    exec "$@"
+  fi
+  exec python3 "$ROOT/scripts/test-parallel.py" -j "$_rr_jobs" -- "$@"
+}
+
+# Prints the root's output and folds its status into the script's. Every root
+# runs whatever an earlier one did; the first non-zero status is the one
+# reported, and a root's floor is read only when its own run passed, because
+# a failed run's summary says nothing about whether modules went missing.
+status=0
+settle() {  # $1 = label, $2 = floor, $3 = the root's own status
+  cat "$SUITE_LOG"
+  if [ "$3" -ne 0 ]; then
+    [ "$status" -ne 0 ] || status="$3"
+    return 0
+  fi
+  suite_floor "$1" "$2" || { [ "$status" -ne 0 ] || status=1; }
+}
+
 echo "==> lib test suite"
 LIB_RC=0
-python3 -m unittest discover -s "$ROOT/lib" -p 'test_*.py' -q \
-  >"$SUITE_LOG" 2>&1 || LIB_RC=$?
-cat "$SUITE_LOG"
-[ "$LIB_RC" -eq 0 ] || exit "$LIB_RC"
-suite_floor "lib test suite" "$MIN_LIB_TESTS"
+run_root "$jobs" python3 -m unittest discover -s "$ROOT/lib" -p 'test_*.py' -q \
+  >"$SUITE_LOG" 2>&1 &
+hp=$!
+wait "$hp" || LIB_RC=$?
+hp=""
+settle "lib test suite" "$MIN_LIB_TESTS" "$LIB_RC"
 
 echo "==> mesh test suite"
 MESH_RC=0
-python3 -m unittest discover -s "$ROOT/mesh" -p 'test_*.py' -q \
-  >"$SUITE_LOG" 2>&1 || MESH_RC=$?
-cat "$SUITE_LOG"
-[ "$MESH_RC" -eq 0 ] || exit "$MESH_RC"
-suite_floor "mesh test suite" "$MIN_MESH_TESTS"
+run_root "$jobs" python3 -m unittest discover -s "$ROOT/mesh" -p 'test_*.py' -q \
+  >"$SUITE_LOG" 2>&1 &
+hp=$!
+wait "$hp" || MESH_RC=$?
+hp=""
+settle "mesh test suite" "$MIN_MESH_TESTS" "$MESH_RC"
 
 # Each of the three below is spelled out rather than folded into a loop over
 # directories, for the reason the block above gives: SuiteReachabilityTests
@@ -117,24 +215,29 @@ suite_floor "mesh test suite" "$MIN_MESH_TESTS"
 
 echo "==> lan test suite"
 LAN_RC=0
-python3 -m unittest discover -s "$ROOT/lan" -p 'test_*.py' -q \
-  >"$SUITE_LOG" 2>&1 || LAN_RC=$?
-cat "$SUITE_LOG"
-[ "$LAN_RC" -eq 0 ] || exit "$LAN_RC"
-suite_floor "lan test suite" "$MIN_LAN_TESTS"
+run_root "$jobs" python3 -m unittest discover -s "$ROOT/lan" -p 'test_*.py' -q \
+  >"$SUITE_LOG" 2>&1 &
+hp=$!
+wait "$hp" || LAN_RC=$?
+hp=""
+settle "lan test suite" "$MIN_LAN_TESTS" "$LAN_RC"
 
 echo "==> ot test suite"
 OT_RC=0
-python3 -m unittest discover -s "$ROOT/ot" -p 'test_*.py' -q \
-  >"$SUITE_LOG" 2>&1 || OT_RC=$?
-cat "$SUITE_LOG"
-[ "$OT_RC" -eq 0 ] || exit "$OT_RC"
-suite_floor "ot test suite" "$MIN_OT_TESTS"
+run_root "$jobs" python3 -m unittest discover -s "$ROOT/ot" -p 'test_*.py' -q \
+  >"$SUITE_LOG" 2>&1 &
+hp=$!
+wait "$hp" || OT_RC=$?
+hp=""
+settle "ot test suite" "$MIN_OT_TESTS" "$OT_RC"
 
 echo "==> scripts test suite"
 SCRIPTS_RC=0
-python3 -m unittest discover -s "$ROOT/scripts" -p 'test_*.py' -q \
-  >"$SUITE_LOG" 2>&1 || SCRIPTS_RC=$?
-cat "$SUITE_LOG"
-[ "$SCRIPTS_RC" -eq 0 ] || exit "$SCRIPTS_RC"
-suite_floor "scripts test suite" "$MIN_SCRIPTS_TESTS"
+run_root "$jobs" python3 -m unittest discover -s "$ROOT/scripts" -p 'test_*.py' -q \
+  >"$SUITE_LOG" 2>&1 &
+hp=$!
+wait "$hp" || SCRIPTS_RC=$?
+hp=""
+settle "scripts test suite" "$MIN_SCRIPTS_TESTS" "$SCRIPTS_RC"
+
+exit "$status"
