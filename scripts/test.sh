@@ -90,17 +90,20 @@ export PYTHONPATH="$ROOT/lib:$ROOT"
 #
 # Set below the real count with room for ordinary churn; raise them when the
 # suites grow, and never lower one to make a deletion pass.
+# SuiteReachabilityTests holds each one between half of its root's real case
+# count and that count, so a floor cannot go stale far below the suite, and a
+# floor left above a suite that lost a module fails the run it is in.
 MIN_LIB_TESTS=2100
-MIN_MESH_TESTS=190
+MIN_MESH_TESTS=250
 # The three roots below were not discovered at all until they were added here:
 # 165 tracked cases about miio_pass, prod_splice, mac_run, cloud_bind,
 # helper_client, ota_apply, centralctl_peer, mock_ot and patch-mosq-plugin sat
 # in the tree, passed when run by hand, and were never run by this script or by
 # CI. SuiteReachabilityTests is what said so -- it reads these very lines, so
 # adding a root widens that scan and dropping one narrows it.
-MIN_LAN_TESTS=30
+MIN_LAN_TESTS=40
 MIN_OT_TESTS=120
-MIN_SCRIPTS_TESTS=5
+MIN_SCRIPTS_TESTS=10
 
 # unittest writes its summary to stderr, so the run is captured whole and
 # printed back rather than streamed. Nothing is lost by that: -q is verbosity 0,

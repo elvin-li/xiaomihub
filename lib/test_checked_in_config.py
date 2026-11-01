@@ -2590,6 +2590,42 @@ class SuiteReachabilityTests(unittest.TestCase):
         self.assertIn("set -eu", lines,
                       f"{self.RUNNER} does not stop on the first failure")
 
+    # The lowest share of its root's real case count a MIN_<SUITE>_TESTS may
+    # be. Half: the 679 of 2296 cases whose loss went unnoticed was 30%, and
+    # the floors in scripts/test.sh are set far closer than this -- the share is
+    # what stops one drifting to a number a gutted suite still meets.
+    _FLOOR_MIN_SHARE = 0.5
+
+    # Cases `discover` loads per root, in a fresh interpreter: importing every
+    # test module here would leave them in this process. Nothing is run.
+    _COUNT_PROBE = (
+        "import json, sys, unittest\n"
+        "from pathlib import Path\n"
+        "out = {}\n"
+        "for directory, glob in json.loads(sys.argv[1]):\n"
+        "    d = Path(sys.argv[2]) / directory\n"
+        "    out[directory] = unittest.TestLoader().discover(\n"
+        "        str(d), glob).countTestCases()\n"
+        "print(json.dumps(out))\n")
+    _counts_cache: dict = {}
+
+    def _case_counts(self) -> dict:
+        """{root directory: case count discover loads for it}, once per run."""
+        roots = self._roots()
+        key = json.dumps(roots)
+        if key not in self._counts_cache:
+            env = dict(os.environ)
+            env["PYTHONPATH"] = os.pathsep.join(
+                [str(ROOT / "lib"), str(ROOT)])
+            res = subprocess.run(
+                [sys.executable, "-c", self._COUNT_PROBE, key, str(ROOT)],
+                capture_output=True, text=True, timeout=300, env=env,
+                cwd=str(ROOT))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self._counts_cache[key] = json.loads(
+                res.stdout.strip().splitlines()[-1])
+        return self._counts_cache[key]
+
     # MIN_LIB_TESTS / MIN_MESH_TESTS in scripts/test.sh, one per discover call.
     _PY_FLOOR_RE = re.compile(r"^MIN_([A-Z0-9_]+)_TESTS=([0-9]+)$")
 
@@ -2613,6 +2649,20 @@ class SuiteReachabilityTests(unittest.TestCase):
 
         One floor per discover call, because a single number for both suites
         would be met by either one of them alone.
+
+        How low a floor may sit is measured against the suite it guards, not
+        against a number. This used to demand every floor be >= 150, which was
+        written when the only roots were lib/ and mesh/ and was true of both. It
+        stopped being a rule about gutted suites the day a root with 39 real
+        cases was added (lan/, then ot/ with ~130 and scripts/ with ~8): no
+        honest floor for those clears 150, and a floor above the real count
+        fails every run of scripts/test.sh. So each floor has to sit between a
+        share of the case count `unittest discover` loads for its root and
+        that count itself. Above the count is a floor that fails the build as
+        it stands; below the share is one that a suite can lose half its
+        modules and still meet. The count is the loader's, read in a fresh
+        interpreter, so a module deleted from the tree lowers it and a floor
+        left behind then exceeds it.
         """
         text = self._runner_text()
         lines = text.splitlines()
@@ -2625,19 +2675,23 @@ class SuiteReachabilityTests(unittest.TestCase):
             sorted(floors), sorted(root.upper() for root in roots),
             f"{self.RUNNER}: one MIN_<SUITE>_TESTS per discover root, got "
             f"{sorted(floors)} for roots {roots}")
-        min_by_suite = {
-            "LIB": 1500,
-            "MESH": 150,
-            "LAN": 20,
-            "OT": 100,
-            "SCRIPTS": 5,
-        }
+        counts = self._case_counts()
         for suite, floor in floors.items():
-            want_min = min_by_suite.get(suite, 5)
             with self.subTest(suite=suite):
+                real = counts[suite.lower()]
+                self.assertGreater(
+                    real, 0, f"{suite.lower()}/ loads no test cases at all")
+                self.assertLessEqual(
+                    floor, real,
+                    f"MIN_{suite}_TESTS={floor} is above the {real} cases "
+                    f"{suite.lower()}/ loads: a module went missing, or the "
+                    f"floor was set past the suite")
                 self.assertGreaterEqual(
-                    floor, want_min,
-                    f"MIN_{suite}_TESTS={floor} would pass a gutted suite")
+                    floor, real * self._FLOOR_MIN_SHARE,
+                    f"MIN_{suite}_TESTS={floor} is under "
+                    f"{self._FLOOR_MIN_SHARE:.0%} of the {real} cases "
+                    f"{suite.lower()}/ loads, so it would pass a suite that "
+                    f"lost half of them -- raise it with the suite")
                 # Declared and compared: a floor nothing reads is a comment.
                 self.assertIn(f'"$MIN_{suite}_TESTS"', text,
                               f"MIN_{suite}_TESTS is declared but never used")
