@@ -187,7 +187,17 @@ suite_floor() {  # $1 = label, $2 = floor
 run_root() {  # $1 = jobs, then the unittest discover command
   _rr_jobs="$1"; shift
   if [ "$_rr_jobs" -le 1 ] && [ -z "$guard" ]; then
-    exec "$@"
+    # A background job of a non-interactive shell starts with SIGINT and
+    # SIGQUIT set to SIG_IGN (POSIX), and exec keeps an ignored signal ignored.
+    # python3 then installs no KeyboardInterrupt handler, so every ^C case in
+    # the suite passed without testing anything. The wrapper puts both back to
+    # the default and then runs the discover command unchanged. -j N does not
+    # need it: test-parallel.py installs handlers of its own, and a caught
+    # signal is reset to the default by exec.
+    exec python3 -c 'import os, signal, sys
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+os.execvp(sys.argv[1], sys.argv[1:])' "$@"
   fi
   exec python3 "$ROOT/scripts/test-parallel.py" -j "$_rr_jobs" \
     ${guard:+"$guard"} -- "$@"

@@ -1072,6 +1072,85 @@ class LiveStoreGuardTests(Fixture):
                                r"--check-live-store\s*$")
 
 
+# Reports, as two cases, the dispositions the runner handed its discover
+# command. SIG_IGN on either is what a background job of a non-interactive shell
+# inherits, and what exec then keeps.
+SIGNAL_REPORT = textwrap.dedent("""\
+    import signal
+    import unittest
+
+
+    class Cases(unittest.TestCase):
+        def test_sigint_is_python_default_not_ignored(self):
+            got = signal.getsignal(signal.SIGINT)
+            self.assertIsNot(got, signal.SIG_IGN, "SIGINT is SIG_IGN")
+            self.assertIs(got, signal.default_int_handler, repr(got))
+
+        def test_sigquit_is_the_default_not_ignored(self):
+            got = signal.getsignal(signal.SIGQUIT)
+            self.assertIsNot(got, signal.SIG_IGN, "SIGQUIT is SIG_IGN")
+            self.assertEqual(got, signal.SIG_DFL, repr(got))
+    """)
+
+
+class InheritedSignalTests(Fixture):
+    """The discover command must not start with SIGINT or SIGQUIT ignored.
+
+    test.sh starts each root as a background job, and a background job in a
+    non-interactive shell has both signals set to SIG_IGN, which exec keeps.
+    Python then installs no KeyboardInterrupt handler, so a case that sends ^C
+    to a child (test_sigint_inside_the_worker_import_is_not_a_traceback) passed
+    without testing anything. -j N was never affected: test-parallel.py
+    catches the signals, and a caught signal is reset to the default by exec.
+    """
+
+    def run_with(self, *args):
+        base = self.runner({"lib": {"test_sig.py": SIGNAL_REPORT}})
+        return self.run_sh(base, *args)
+
+    def test_j1_hands_the_discover_command_the_default_signals(self):
+        res = self.run_with("-j", "1")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("lib test suite: 2 cases", res.stdout)
+        # -j 1 stays the plain discover command: no per-module line.
+        self.assertNotIn("ok   lib/test_sig.py", res.stdout)
+
+    def test_j2_does_too(self):
+        res = self.run_with("-j", "2")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("ok   lib/test_sig.py", res.stdout)
+
+    def test_the_guard_at_j1_does_too(self):
+        res = self.run_with("--check-live-store", "-j", "1")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_a_signal_sent_to_a_j1_run_still_ends_it_and_removes_the_log(self):
+        # The wrapper execs the discover command, so the job's pid is still
+        # the command itself and the trap's kill reaches it.
+        base = self.runner({"lib": {"test_hold.py": textwrap.dedent("""\
+            import time
+            import unittest
+
+
+            class Cases(unittest.TestCase):
+                def test_hold(self):
+                    time.sleep(60)
+
+                def test_other(self):
+                    pass
+            """)}})
+        proc = self.start_sh(base, "-j", "1")
+        self.addCleanup(proc.wait)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and not os.listdir(self.tmp / "tmpdir"):
+            time.sleep(0.05)
+        time.sleep(0.5)
+        proc.send_signal(signal.SIGTERM)
+        out, err = proc.communicate(timeout=30)
+        self.assertEqual(proc.returncode, 143, out + err)
+        self.assertEqual(self.leftover_logs(), [])
+
+
 class RunnerTextTests(unittest.TestCase):
     """What test_checked_in_config.py reads out of test.sh, kept true here
     too, so a rewrite of the runner fails near the code that depends on it."""
