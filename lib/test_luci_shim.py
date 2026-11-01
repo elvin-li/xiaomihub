@@ -4193,7 +4193,7 @@ class ReplyEncodingTests(unittest.TestCase):
         })
         self.assertEqual(mod.store_dinfo().get("model")[-1], self.SURROGATE)
         httpd = mod.BoundedHTTPServer(("127.0.0.1", 0), mod.Handler)
-        Thread(target=httpd.serve_forever, daemon=True).start()
+        Thread(target=httpd.serve_forever, args=(0.01,), daemon=True).start()
         self.addCleanup(httpd.server_close)
         self.addCleanup(httpd.shutdown)
         conn = HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=5)
@@ -4211,7 +4211,7 @@ class ReplyEncodingTests(unittest.TestCase):
     def test_json_falls_back_to_500_when_the_payload_cannot_be_encoded(self):
         mod = self._shim({"did": "1990000423"})
         httpd = mod.BoundedHTTPServer(("127.0.0.1", 0), mod.Handler)
-        Thread(target=httpd.serve_forever, daemon=True).start()
+        Thread(target=httpd.serve_forever, args=(0.01,), daemon=True).start()
         self.addCleanup(httpd.server_close)
         self.addCleanup(httpd.shutdown)
         # A payload no retry can write, on a no-auth route.
