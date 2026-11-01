@@ -41,6 +41,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import hubconf
@@ -697,23 +698,108 @@ class ShellCheckCleanTests(unittest.TestCase):
         "SC2154",
     }
 
-    # One pass over twenty files takes about fifteen seconds, and two cases
-    # read it. Cached on the class rather than run per case.
+    # One serial pass over the tracked scripts takes 25 seconds and more, and
+    # two cases read it. Cached on the class rather than run per case, and run
+    # as one shellcheck process per file, side by side, rather than one process
+    # over all of them.
     _scan = None
+
+    # A line that pulls another file in: `. path` or `source path` where a
+    # command can start (line start, after `;` `&` `|` `(` `{`, or after
+    # then/do/else), or the `# shellcheck source=` / `source-path=` directive
+    # that says where a dynamic `. "$ROOT/..."` points. A comment line is not
+    # one -- "the first . in scripts/test-shell.sh" is prose -- except for that
+    # directive; reading prose as sourcing put the slowest script in every
+    # file's run.
+    _SOURCING_RE = re.compile(
+        r"^\s*#\s*shellcheck\b[^\n]*\bsource(?:-path)?="
+        r"|^\s*(?!#)(?:.*?[;&|({]\s*|(?:then|do|else)\s+)?(?:\.|source)\s+\S")
+
+    @classmethod
+    def _sourced_by(cls, sources) -> dict:
+        """{rel: [other input files it can pull in, transitively]}.
+
+        Not an optimisation detail: ShellCheck's findings for a file depend on
+        which other files are on the same command line. When scripts/lib.sh is
+        an input, a `. "$ROOT/scripts/lib.sh"` in scripts/test-shell.sh
+        resolves to it and the SC2034 "ROOT appears unused" at
+        scripts/test-shell.sh:5665 is not reported; with test-shell.sh alone it
+        is. (Measured: 38 findings in the serial pass, 39 from one process per
+        file.) So a file is checked together with everything it can source, and
+        only its own lines are kept. The rule errs towards more files, never
+        fewer: a line counts if it sources anything and names the other file
+        (the whole word, so `xh_lan_enabled` is not `xh`), whether or not the
+        named file is the one it sources. An extra input can only bring a run
+        closer to the serial pass, which has all of them.
+        """
+        by_name: dict = {}
+        for rel, _text in sources:
+            by_name.setdefault(Path(rel).name, []).append(rel)
+        named = {
+            name: re.compile(r"(?<![\w.-])" + re.escape(name) + r"(?![\w-])")
+            for name in by_name
+        }
+        direct: dict = {}
+        for rel, text in sources:
+            found = set()
+            for line in text.split("\n"):
+                if not cls._SOURCING_RE.search(line):
+                    continue
+                for name, pattern in named.items():
+                    if pattern.search(line):
+                        found.update(by_name[name])
+            found.discard(rel)
+            direct[rel] = found
+        closure = {}
+        for rel in direct:
+            seen, todo = set(), list(direct[rel])
+            while todo:
+                other = todo.pop()
+                if other in seen or other == rel:
+                    continue
+                seen.add(other)
+                todo.extend(direct[other])
+            closure[rel] = sorted(seen)
+        return closure
 
     @classmethod
     def _findings(cls):
-        """(files, returncode, stdout) from one shellcheck pass, or None."""
+        """(files, returncode, stdout, stderr) from one scan, or None.
+
+        stdout is what one serial `shellcheck -- <every file>` prints: each
+        file's own lines, in the order the files are listed. The returncode is
+        the worst of the runs, which is 0 / 1 / >1 in the same cases (a run
+        that reports a finding in a file it was only given as context belongs
+        to a run that reports it as its own).
+        """
         if cls._scan is None:
             shellcheck = shutil.which("shellcheck")
             if shellcheck is None:
                 return None
-            files = [rel for rel, _text in _shell_sources()]
-            proc = subprocess.run(
-                [shellcheck, "--severity=warning", "--format=gcc", "--", *files],
-                capture_output=True, text=True, timeout=600, cwd=str(ROOT),
-            )
-            cls._scan = (files, proc.returncode, proc.stdout, proc.stderr)
+            sources = _shell_sources()
+            files = [rel for rel, _text in sources]
+            context = cls._sourced_by(sources)
+            head = [shellcheck, "--severity=warning", "--format=gcc", "--"]
+
+            def check(rel):
+                proc = subprocess.run(
+                    head + [rel] + context[rel],
+                    capture_output=True, text=True, timeout=600, cwd=str(ROOT),
+                )
+                prefix = rel + ":"
+                own = [line for line in proc.stdout.splitlines(keepends=True)
+                       if line.startswith(prefix)]
+                return rel, proc.returncode, "".join(own), proc.stderr
+
+            # Biggest first, so the longest run starts at once and the rest
+            # fill in behind it.
+            order = sorted(files, key=lambda rel: -(ROOT / rel).stat().st_size)
+            with ThreadPoolExecutor(max_workers=min(8, len(order) or 1)) as pool:
+                done = {rel: rest for rel, *rest in pool.map(check, order)}
+            code = max((done[rel][0] for rel in files), default=0)
+            stdout = "".join(done[rel][1] for rel in files)
+            stderr = "".join(dict.fromkeys(done[rel][2] for rel in files))
+            cls._scan = (files, code, stdout, stderr)
         return cls._scan
 
     def test_every_tracked_shell_script_is_shellcheck_clean(self):
