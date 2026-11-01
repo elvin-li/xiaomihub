@@ -2436,15 +2436,27 @@ class SuiteReachabilityTests(unittest.TestCase):
                                 f"{directory} is not a directory")
                 self.assertIn("*", glob)
 
-    def test_every_tracked_test_module_is_under_a_discovered_root(self):
-        roots = self._roots()
+    @staticmethod
+    def _unreachable(modules, roots) -> list:
+        """The modules no discover call in `roots` would collect.
+
+        A module is reachable when its directory IS a root and its name matches
+        that root's glob. A subdirectory of a root counts as unreachable even
+        though discover recurses into a package: nothing here puts a test
+        module in one, and a scan that is too strict only costs a move.
+        """
         unreachable = []
-        for rel in self._tracked_test_modules():
+        for rel in modules:
             parent = str(Path(rel).parent)
             if not any(parent == directory
                        and Path(rel).match(glob)
                        for directory, glob in roots):
                 unreachable.append(rel)
+        return unreachable
+
+    def test_every_tracked_test_module_is_under_a_discovered_root(self):
+        roots = self._roots()
+        unreachable = self._unreachable(self._tracked_test_modules(), roots)
         self.assertEqual(
             unreachable, [],
             f"{unreachable}: not discovered by {self.RUNNER} "
@@ -2509,21 +2521,55 @@ class SuiteReachabilityTests(unittest.TestCase):
                     f"modules load {sum(parts.values())} one by one: {parts}")
 
     def test_the_scan_sees_a_module_outside_every_root(self):
-        """The fixture is the file that was actually verified to be skipped."""
+        """The reachability scan flags a module no discover call collects.
+
+        The fixtures used to be fixed paths -- ot/test_zzz.py,
+        lan/test_run_extra.py, scripts/test_peers_cli.py -- the files verified
+        to be skipped when scripts/test.sh had only lib/ and mesh/. Each of
+        those directories has since become a root, so each fixture became a
+        module the runner does collect, and the assertion that it "should not be
+        discoverable" failed three times for being right about the runner and
+        wrong about its own fixture. So they are derived from the roots now:
+        a directory that is not one, and for each root a name its glob misses.
+        Adding or dropping a discover call moves the fixtures with it.
+
+        The unit under test is _unreachable(), the function the whole-tree
+        scan above calls, rather than a second copy of its predicate here; and
+        the controls are modules the same function must pass, one in each
+        root, so a scan that flagged everything would not pass either.
+        """
         roots = self._roots()
-        for rel in ("luci/test_zzz.py", "docs/test_example.py",
-                    "lib/mesh_test.py", "mesh/sub/test_nested.py"):
+        directories = [directory for directory, _glob in roots]
+        self.assertGreaterEqual(len(roots), 2)
+
+        stray_dir = "unrooted"
+        self.assertNotIn(stray_dir, directories)
+        outside = [f"{stray_dir}/test_zzz.py"]
+        misses_glob = []
+        for directory, glob in roots:
+            name = "zzz_test.py"
+            # A glob that matches the name (`*.py`) would collect it, so it is
+            # not a fixture for this root.
+            if not Path(f"{directory}/{name}").match(glob):
+                misses_glob.append(f"{directory}/{name}")
+        self.assertTrue(
+            misses_glob, f"every glob in {roots} collects zzz_test.py")
+        # Looks like a test to a reader (the scan's own filter) in every case.
+        for rel in outside + misses_glob:
+            self.assertTrue(self._TESTISH_RE.match(Path(rel).name), rel)
+
+        flagged = self._unreachable(outside + misses_glob, roots)
+        for rel in outside + misses_glob:
             with self.subTest(rel=rel):
-                parent = str(Path(rel).parent)
-                reachable = any(parent == directory and Path(rel).match(glob)
-                                for directory, glob in roots)
-                self.assertFalse(
-                    reachable, f"{rel} should not be discoverable")
-        # And the control: a real one is.
-        parent = "lib"
-        self.assertTrue(any(parent == directory
-                            and Path("lib/test_hubconf.py").match(glob)
-                            for directory, glob in roots))
+                self.assertIn(rel, flagged,
+                              f"{rel} is in no discovered root but was not flagged")
+
+        # Controls: a name each root's own glob collects, in that root.
+        for directory, glob in roots:
+            with self.subTest(control=directory):
+                rel = f"{directory}/test_zzz.py"
+                self.assertTrue(Path(rel).match(glob), rel)
+                self.assertEqual(self._unreachable([rel], roots), [])
 
     # The two shell runners and what each one calls itself in its own output.
     _SHELL_RUNNERS = (("scripts/test-shell.sh", "shell tests:"),
