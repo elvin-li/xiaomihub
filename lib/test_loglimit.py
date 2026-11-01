@@ -943,37 +943,30 @@ class LogReaderLeftTests(unittest.TestCase):
     SETTLE = 2.5
 
     # name -> (program, fd closed at exec or None for "reader leaves a pipe",
-    # which port set it takes, wave). The six runs are independent processes
-    # with nothing in common but the clock, and each spends SETTLE seconds doing
-    # nothing but being watched, so the runs of a wave are started together and
-    # watched together: six back to back were 6 x (SETTLE + startup), about 16 s
-    # of wall clock for what is one SETTLE of waiting. Every run still gets its
-    # own full SETTLE after its reader left (or after exec), its own temporary
-    # identity root and its own port.
-    #
-    # Two waves, because lan/run.py is not a program that can run twice at
-    # once: its miio_lan binds the fixed udp port 54321 and its advertiser
-    # keeps one pidfile in the checkout's data/local, so a second copy exits 1
-    # on "Address already in use" / "advertiser already running" -- which is
-    # not the property under test. One lan/run.py per wave; luci_shim and
-    # mock_ot take a free port each and overlap freely.
+    # which port set it takes). The six runs are independent processes with
+    # nothing in common but the clock, and each spends SETTLE seconds doing
+    # nothing but being watched, so all six are started together and watched
+    # together: six back to back were 6 x (SETTLE + startup), about 16 s of wall
+    # clock for what is one SETTLE of waiting. Every run still gets its own full
+    # SETTLE after its reader left (or after exec), its own temporary identity
+    # root, its own pidfiles and bind state, and its own port: the two lan/run.py
+    # runs take a free udp port through MIIO_LAN_PORT instead of the fixed 54321
+    # (which another process on the machine may hold, and which the second copy
+    # would find held by the first), luci_shim and mock_ot a free tcp port each.
     _RUNS = {
-        "lan_closed": ("lan/run.py", 2, None, 0),
-        "luci_closed": ("luci/luci_shim.py", 2, "luci", 0),
-        "ot_closed": ("ot/mock_ot.py", 1, "ot", 0),
-        "lan_reader": ("lan/run.py", None, None, 1),
-        "luci_reader": ("luci/luci_shim.py", None, "luci", 1),
-        "ot_reader": ("ot/mock_ot.py", None, "ot", 1),
+        "lan_closed": ("lan/run.py", 2, "lan"),
+        "luci_closed": ("luci/luci_shim.py", 2, "luci"),
+        "ot_closed": ("ot/mock_ot.py", 1, "ot"),
+        "lan_reader": ("lan/run.py", None, "lan"),
+        "luci_reader": ("luci/luci_shim.py", None, "luci"),
+        "ot_reader": ("ot/mock_ot.py", None, "ot"),
     }
 
     @classmethod
     def setUpClass(cls):
         cls.tmp_root = Path(tempfile.mkdtemp(prefix="xh-logsink-"))
         cls.addClassCleanup(shutil.rmtree, cls.tmp_root, True)
-        cls.runs = {}
-        for wave in sorted({spec[3] for spec in cls._RUNS.values()}):
-            cls.runs.update(cls._run_wave(
-                [name for name, spec in cls._RUNS.items() if spec[3] == wave]))
+        cls.runs = cls._run_all(list(cls._RUNS))
 
     @staticmethod
     def _free_ports(count: int) -> list:
@@ -1004,7 +997,7 @@ class LogReaderLeftTests(unittest.TestCase):
         return env
 
     @classmethod
-    def _run_wave(cls, names: list) -> dict:
+    def _run_all(cls, names: list) -> dict:
         """Start the named runs, give each its SETTLE, stop each politely.
 
         A run whose fd 1 or 2 was closed before exec starts its clock at the
@@ -1020,7 +1013,7 @@ class LogReaderLeftTests(unittest.TestCase):
             "luci": lambda: {"LUCI_BIND": "127.0.0.1", "LUCI_PORT": str(next(free))},
             "ot": lambda: {"MOCK_OT_HOST": "127.0.0.1",
                            "MOCK_OT_PORTS": str(next(free))},
-            None: dict,
+            "lan": lambda: {"MIIO_LAN_PORT": str(next(free))},
         }
         started = {}   # name -> [proc, when its SETTLE began, first line]
         results = {}
@@ -1028,7 +1021,7 @@ class LogReaderLeftTests(unittest.TestCase):
             # Closed-sink runs first: they need no reader, so they are already
             # settling while the pipe runs wait for their first line.
             for name in sorted(names, key=lambda n: cls._RUNS[n][1] is None):
-                rel, fd, kind, _wave = cls._RUNS[name]
+                rel, fd, kind = cls._RUNS[name]
                 env = cls._env(cls.tmp_root / name, extras[kind]())
                 first = None
                 if fd is None:
