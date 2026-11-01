@@ -257,31 +257,31 @@ class NoCommittedIdentityTests(unittest.TestCase):
         # store up. Checked against a real file inside each directory,
         # because the .gitignore patterns end in "/" and git can only apply
         # a directory pattern to a path that exists as one.
-        for key in _SECRET_DIR_KEYS:
-            value = (hubconf.get(key, "") or "").strip().strip('"')
-            probe = ROOT / value / "dinfo.json"
-            created = not probe.parent.is_dir()
-            probe.parent.mkdir(parents=True, exist_ok=True)
-            existed = probe.exists()
-            if not existed:
+        #
+        # In a scratch repository holding a copy of this one's .gitignore, not
+        # in the checkout: the probe used to be written into the checkout's
+        # own identity/ and removed again, which in the main tree is the live
+        # store the running services read, and which a before/after listing
+        # cannot see because the file is gone by the end.
+        with tempfile.TemporaryDirectory(prefix="xh-ignore-") as scratch:
+            scratch = Path(scratch)
+            shutil.copyfile(ROOT / ".gitignore", scratch / ".gitignore")
+            init = subprocess.run(["git", "init", "-q", str(scratch)],
+                                  capture_output=True, timeout=60)
+            self.assertEqual(init.returncode, 0, init.stderr)
+            for key in _SECRET_DIR_KEYS:
+                value = (hubconf.get(key, "") or "").strip().strip('"')
+                probe = scratch / value / "dinfo.json"
+                probe.parent.mkdir(parents=True, exist_ok=True)
                 probe.write_text("{}\n", encoding="utf-8")
-            try:
                 res = subprocess.run(
-                    ["git", "-C", str(ROOT), "check-ignore", "-q",
-                     str(probe.relative_to(ROOT))],
+                    ["git", "-C", str(scratch), "check-ignore", "-q",
+                     str(probe.relative_to(scratch))],
                     capture_output=True, timeout=60,
                 )
                 with self.subTest(key=key):
                     self.assertEqual(res.returncode, 0,
                                      f"git does not ignore {key} -> {value}")
-            finally:
-                if not existed:
-                    probe.unlink(missing_ok=True)
-                if created:
-                    try:
-                        probe.parent.rmdir()
-                    except OSError:
-                        pass
 
     def test_no_tracked_file_anywhere_is_named_like_a_secret_store(self):
         # The example files are the deliberate exception and are named for it.
