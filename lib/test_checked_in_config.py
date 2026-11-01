@@ -704,6 +704,11 @@ class ShellCheckCleanTests(unittest.TestCase):
     # over all of them.
     _scan = None
 
+    # How many scripts one shellcheck process takes. Small enough that the
+    # slowest process is not the sum of a dozen, large enough that a shared
+    # context is not re-read for each script.
+    _FILES_PER_RUN = 4
+
     # A line that pulls another file in: `. path` or `source path` where a
     # command can start (line start, after `;` `&` `|` `(` `{`, or after
     # then/do/else), or the `# shellcheck source=` / `source-path=` directive
@@ -768,9 +773,8 @@ class ShellCheckCleanTests(unittest.TestCase):
 
         stdout is what one serial `shellcheck -- <every file>` prints: each
         file's own lines, in the order the files are listed. The returncode is
-        the worst of the runs, which is 0 / 1 / >1 in the same cases (a run
-        that reports a finding in a file it was only given as context belongs
-        to a run that reports it as its own).
+        the worst of the runs: a file that is only context in one run is the
+        subject of another, so 0, 1 and above 1 come out in the same cases.
         """
         if cls._scan is None:
             shellcheck = shutil.which("shellcheck")
@@ -781,24 +785,48 @@ class ShellCheckCleanTests(unittest.TestCase):
             context = cls._sourced_by(sources)
             head = [shellcheck, "--severity=warning", "--format=gcc", "--"]
 
-            def check(rel):
+            # Files with the same context share a run, a few at a time: the
+            # context is analysed once per run, not once per file (nearly every
+            # script sources lib.sh, which would otherwise be read seventeen
+            # extra times). Every file in a run has the same context, so each
+            # has all of what it can source on the command line with it.
+            by_context: dict = {}
+            for rel in files:
+                by_context.setdefault(tuple(context[rel]), []).append(rel)
+            runs = []
+            for ctx, members in by_context.items():
+                for start in range(0, len(members), cls._FILES_PER_RUN):
+                    runs.append((members[start:start + cls._FILES_PER_RUN], ctx))
+
+            def check(run):
+                members, ctx = run
                 proc = subprocess.run(
-                    head + [rel] + context[rel],
+                    head + members + [c for c in ctx if c not in members],
                     capture_output=True, text=True, timeout=600, cwd=str(ROOT),
                 )
-                prefix = rel + ":"
-                own = [line for line in proc.stdout.splitlines(keepends=True)
-                       if line.startswith(prefix)]
-                return rel, proc.returncode, "".join(own), proc.stderr
+                own = {rel: [] for rel in members}
+                for line in proc.stdout.splitlines(keepends=True):
+                    path = line.split(":", 1)[0]
+                    if path in own:
+                        own[path].append(line)
+                return {rel: "".join(own[rel]) for rel in members}, proc.returncode, proc.stderr
 
-            # Biggest first, so the longest run starts at once and the rest
-            # fill in behind it.
-            order = sorted(files, key=lambda rel: -(ROOT / rel).stat().st_size)
-            with ThreadPoolExecutor(max_workers=min(8, len(order) or 1)) as pool:
-                done = {rel: rest for rel, *rest in pool.map(check, order)}
-            code = max((done[rel][0] for rel in files), default=0)
-            stdout = "".join(done[rel][1] for rel in files)
-            stderr = "".join(dict.fromkeys(done[rel][2] for rel in files))
+            # Largest run first, so the longest one starts at once and the
+            # rest fill in behind it.
+            def weight(run):
+                return -sum((ROOT / rel).stat().st_size for rel in run[0])
+
+            runs.sort(key=weight)
+            lines_of: dict = {}
+            codes, errs = [], []
+            with ThreadPoolExecutor(max_workers=min(8, len(runs) or 1)) as pool:
+                for own, rc, err in pool.map(check, runs):
+                    lines_of.update(own)
+                    codes.append(rc)
+                    errs.append(err)
+            code = max(codes, default=0)
+            stdout = "".join(lines_of[rel] for rel in files)
+            stderr = "".join(dict.fromkeys(errs))
             cls._scan = (files, code, stdout, stderr)
         return cls._scan
 
