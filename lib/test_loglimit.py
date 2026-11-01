@@ -942,65 +942,140 @@ class LogReaderLeftTests(unittest.TestCase):
     # logged one. All three log at least once per second while starting.
     SETTLE = 2.5
 
-    def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="xh-logsink-"))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
+    # name -> (program, fd closed at exec or None for "reader leaves a pipe",
+    # which port set it takes, wave). The six runs are independent processes
+    # with nothing in common but the clock, and each spends SETTLE seconds doing
+    # nothing but being watched, so the runs of a wave are started together and
+    # watched together: six back to back were 6 x (SETTLE + startup), about 16 s
+    # of wall clock for what is one SETTLE of waiting. Every run still gets its
+    # own full SETTLE after its reader left (or after exec), its own temporary
+    # identity root and its own port.
+    #
+    # Two waves, because lan/run.py is not a program that can run twice at
+    # once: its miio_lan binds the fixed udp port 54321 and its advertiser
+    # keeps one pidfile in the checkout's data/local, so a second copy exits 1
+    # on "Address already in use" / "advertiser already running" -- which is
+    # not the property under test. One lan/run.py per wave; luci_shim and
+    # mock_ot take a free port each and overlap freely.
+    _RUNS = {
+        "lan_closed": ("lan/run.py", 2, None, 0),
+        "luci_closed": ("luci/luci_shim.py", 2, "luci", 0),
+        "ot_closed": ("ot/mock_ot.py", 1, "ot", 0),
+        "lan_reader": ("lan/run.py", None, None, 1),
+        "luci_reader": ("luci/luci_shim.py", None, "luci", 1),
+        "ot_reader": ("ot/mock_ot.py", None, "ot", 1),
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp_root = Path(tempfile.mkdtemp(prefix="xh-logsink-"))
+        cls.addClassCleanup(shutil.rmtree, cls.tmp_root, True)
+        cls.runs = {}
+        for wave in sorted({spec[3] for spec in cls._RUNS.values()}):
+            cls.runs.update(cls._run_wave(
+                [name for name, spec in cls._RUNS.items() if spec[3] == wave]))
 
     @staticmethod
-    def _free_port() -> int:
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            return probe.getsockname()[1]
+    def _free_ports(count: int) -> list:
+        """`count` distinct free loopback ports: all held open until all are known."""
+        probes = [socket.socket() for _ in range(count)]
+        try:
+            for probe in probes:
+                probe.bind(("127.0.0.1", 0))
+            return [probe.getsockname()[1] for probe in probes]
+        finally:
+            for probe in probes:
+                probe.close()
 
-    def _env(self, extra: dict) -> dict:
+    @classmethod
+    def _env(cls, tmp: Path, extra: dict) -> dict:
         env = dict(os.environ, XH_OFFLINE="1",
-                   XIAOMIHUB_ROOT=str(self.REPO),
-                   XIAOMIHUB_LIB=str(self.REPO / "lib"),
-                   IDENTITY_DIR=str(self.tmp / "identity"),
-                   EXTERNAL_DIR=str(self.tmp / "external"),
+                   XIAOMIHUB_ROOT=str(cls.REPO),
+                   XIAOMIHUB_LIB=str(cls.REPO / "lib"),
+                   IDENTITY_DIR=str(tmp / "identity"),
+                   EXTERNAL_DIR=str(tmp / "external"),
                    # lan/run.py keeps a pidfile and a bind-state file under
                    # XIAOMIHUB_ROOT/data/local, which is the checkout here.
-                   XH_MDNS_ADVERTISE_PIDFILE=str(self.tmp / "mdns-advertise.pid"),
-                   XH_MDNS_OBSERVER_PIDFILE=str(self.tmp / "mdns-observer.pid"),
-                   XH_MIIO_LAN_BIND_STATE=str(self.tmp / "miio-lan.bind"),
+                   XH_MDNS_ADVERTISE_PIDFILE=str(tmp / "mdns-advertise.pid"),
+                   XH_MDNS_OBSERVER_PIDFILE=str(tmp / "mdns-observer.pid"),
+                   XH_MIIO_LAN_BIND_STATE=str(tmp / "miio-lan.bind"),
                    **extra)
         env.pop("PYTHONPATH", None)
         return env
 
-    def _run(self, rel: str, extra: dict) -> tuple[bool, int, bytes]:
-        """Start `rel`, read one line, drop the reader, then stop it politely.
+    @classmethod
+    def _run_wave(cls, names: list) -> dict:
+        """Start the named runs, give each its SETTLE, stop each politely.
 
-        Returns (still alive when the reader had been gone for SETTLE, exit
-        status, the first line).
+        A run whose fd 1 or 2 was closed before exec starts its clock at the
+        exec. A run with a pipe reads one line, drops the reader and starts its
+        clock then: the unit's next log line meets a pipe with no other end.
+        Each run is stopped with SIGTERM the moment its own SETTLE is over, as
+        the one-at-a-time version did.
+
+        Returns name -> {rel, fd, alive, status, first, hung}.
         """
-        env = self._env(extra)
-        read_fd, write_fd = os.pipe()
-        proc = subprocess.Popen([sys.executable, rel], stdout=write_fd,
-                                stderr=write_fd, cwd=str(self.REPO), env=env)
-        os.close(write_fd)
+        free = iter(cls._free_ports(len(names)))
+        extras = {
+            "luci": lambda: {"LUCI_BIND": "127.0.0.1", "LUCI_PORT": str(next(free))},
+            "ot": lambda: {"MOCK_OT_HOST": "127.0.0.1",
+                           "MOCK_OT_PORTS": str(next(free))},
+            None: dict,
+        }
+        started = {}   # name -> [proc, when its SETTLE began, first line]
+        results = {}
         try:
-            with os.fdopen(read_fd, "rb") as reader:
-                first = reader.readline()
-            # The reader is gone from here: the unit's next log line meets a
-            # pipe with no other end.
-            time.sleep(self.SETTLE)
-            alive = proc.poll() is None
-            if alive:
-                proc.send_signal(signal.SIGTERM)
-            try:
-                proc.wait(timeout=20)
-            except subprocess.TimeoutExpired:  # pragma: no cover - hung unit
-                proc.kill()
-                proc.wait(timeout=20)
-                self.fail(f"{rel} did not stop on SIGTERM")
-            return alive, proc.returncode, first
+            # Closed-sink runs first: they need no reader, so they are already
+            # settling while the pipe runs wait for their first line.
+            for name in sorted(names, key=lambda n: cls._RUNS[n][1] is None):
+                rel, fd, kind, _wave = cls._RUNS[name]
+                env = cls._env(cls.tmp_root / name, extras[kind]())
+                first = None
+                if fd is None:
+                    read_fd, write_fd = os.pipe()
+                    proc = subprocess.Popen(
+                        [sys.executable, rel], stdout=write_fd, stderr=write_fd,
+                        cwd=str(cls.REPO), env=env)
+                    os.close(write_fd)
+                    with os.fdopen(read_fd, "rb") as reader:
+                        first = reader.readline()
+                else:
+                    proc = subprocess.Popen(
+                        [sys.executable, rel], cwd=str(cls.REPO), env=env,
+                        stdout=(subprocess.DEVNULL if fd != 1 else None),
+                        stderr=(subprocess.DEVNULL if fd != 2 else None),
+                        preexec_fn=lambda fd=fd: os.close(fd))
+                started[name] = [proc, time.monotonic(), first]
+            for name, (proc, gone_at, first) in started.items():
+                rel, fd = cls._RUNS[name][:2]
+                remaining = gone_at + cls.SETTLE - time.monotonic()
+                if remaining > 0:
+                    time.sleep(remaining)
+                alive = proc.poll() is None
+                if alive:
+                    proc.send_signal(signal.SIGTERM)
+                results[name] = {"rel": rel, "fd": fd, "alive": alive,
+                                 "first": first, "hung": False}
+            for name, (proc, _gone_at, _first) in started.items():
+                try:
+                    proc.wait(timeout=20)
+                except subprocess.TimeoutExpired:  # pragma: no cover - hung unit
+                    proc.kill()
+                    proc.wait(timeout=20)
+                    results[name]["hung"] = True
+                results[name]["status"] = proc.returncode
         finally:
-            if proc.poll() is None:  # pragma: no cover - every path stops it
-                proc.kill()
-                proc.wait(timeout=20)
+            for proc, _gone_at, _first in started.values():
+                if proc.poll() is None:  # pragma: no cover - every path stops it
+                    proc.kill()
+                    proc.wait(timeout=20)
+        return results
 
-    def _assert_survives_and_exits_clean(self, rel: str, extra: dict):
-        alive, status, first = self._run(rel, extra)
+    def _assert_survives_and_exits_clean(self, name: str):
+        run = self.runs[name]
+        rel, alive, status, first = (run["rel"], run["alive"], run["status"],
+                                     run["first"])
+        self.assertFalse(run["hung"], f"{rel} did not stop on SIGTERM")
         self.assertTrue(
             first.strip(),
             f"{rel} logged nothing, so the reader never went away under it and "
@@ -1016,21 +1091,16 @@ class LogReaderLeftTests(unittest.TestCase):
             f"substituted for the status the unit chose")
 
     def test_the_lan_plane_survives_its_log_reader_leaving(self):
-        self._assert_survives_and_exits_clean("lan/run.py", {})
+        self._assert_survives_and_exits_clean("lan_reader")
 
     def test_the_luci_shim_survives_its_log_reader_leaving(self):
-        self._assert_survives_and_exits_clean(
-            "luci/luci_shim.py",
-            {"LUCI_BIND": "127.0.0.1", "LUCI_PORT": str(self._free_port())})
+        self._assert_survives_and_exits_clean("luci_reader")
 
     def test_mock_ot_survives_its_log_reader_leaving(self):
-        self._assert_survives_and_exits_clean(
-            "ot/mock_ot.py",
-            {"MOCK_OT_HOST": "127.0.0.1",
-             "MOCK_OT_PORTS": str(self._free_port())})
+        self._assert_survives_and_exits_clean("ot_reader")
 
-    def _run_with_closed_sink(self, rel: str, fd: int, extra: dict):
-        """Start `rel` with `fd` closed before exec, then stop it politely.
+    def _assert_closed_sink_survived(self, name: str):
+        """`rel` started with `fd` closed before exec, then stopped politely.
 
         Not a broken pipe: a stream whose fd was closed before the interpreter
         started is *None*, so the write is an AttributeError rather than an
@@ -1038,49 +1108,26 @@ class LogReaderLeftTests(unittest.TestCase):
         stream. Measured on the tree before the check for it: all three units
         died at exit 1 on their first log line.
         """
-        env = self._env(extra)
-        proc = subprocess.Popen(
-            [sys.executable, rel], cwd=str(self.REPO), env=env,
-            stdout=(subprocess.DEVNULL if fd != 1 else None),
-            stderr=(subprocess.DEVNULL if fd != 2 else None),
-            preexec_fn=lambda: os.close(fd))
-        try:
-            time.sleep(self.SETTLE)
-            alive = proc.poll() is None
-            if alive:
-                proc.send_signal(signal.SIGTERM)
-            try:
-                proc.wait(timeout=20)
-            except subprocess.TimeoutExpired:  # pragma: no cover - hung unit
-                proc.kill()
-                proc.wait(timeout=20)
-                self.fail(f"{rel} did not stop on SIGTERM")
-        finally:
-            if proc.poll() is None:  # pragma: no cover - every path stops it
-                proc.kill()
-                proc.wait(timeout=20)
+        run = self.runs[name]
+        rel, fd = run["rel"], run["fd"]
+        self.assertFalse(run["hung"], f"{rel} did not stop on SIGTERM")
         self.assertTrue(
-            alive,
-            f"{rel} died with fd {fd} closed at exec (exit {proc.returncode}); "
+            run["alive"],
+            f"{rel} died with fd {fd} closed at exec (exit {run['status']}); "
             f"the stream is None there, so the log line is an AttributeError")
-        self.assertEqual(proc.returncode, 0,
-                         f"{rel} stopped with {proc.returncode} rather than 0")
+        self.assertEqual(run["status"], 0,
+                         f"{rel} stopped with {run['status']} rather than 0")
 
     def test_the_lan_plane_survives_a_stderr_that_was_closed_at_exec(self):
-        self._run_with_closed_sink("lan/run.py", 2, {})
+        self._assert_closed_sink_survived("lan_closed")
 
     def test_the_luci_shim_survives_a_stderr_that_was_closed_at_exec(self):
-        self._run_with_closed_sink(
-            "luci/luci_shim.py", 2,
-            {"LUCI_BIND": "127.0.0.1", "LUCI_PORT": str(self._free_port())})
+        self._assert_closed_sink_survived("luci_closed")
 
     def test_mock_ot_survives_a_stdout_that_was_closed_at_exec(self):
         # fd 1 for this one: it is the module that logs to stdout, because
         # scripts/status.sh reads its container log with `2>/dev/null`.
-        self._run_with_closed_sink(
-            "ot/mock_ot.py", 1,
-            {"MOCK_OT_HOST": "127.0.0.1",
-             "MOCK_OT_PORTS": str(self._free_port())})
+        self._assert_closed_sink_survived("ot_closed")
 
 
 class UsageWithNoSinkTests(unittest.TestCase):
