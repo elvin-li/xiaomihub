@@ -23,6 +23,11 @@ from loglimit import RateLimitedLog, flush_all
 _CALLS_CLOSE_RE = re.compile(
     r"^(?!#)(?:\w[\w.]*\s*=\s*)?(?:\w+\.)?close_logging\s*\(")
 
+# Declared for scripts/test-parallel.py, which never runs two modules that name
+# the same resource at once. LogReaderLeftTests start lan/run.py as a program,
+# and its miio_lan worker holds 127.0.0.1:54321 while the case runs.
+XH_TEST_EXCLUSIVE = ("udp:54321",)
+
 
 class RateLimitedLogTests(unittest.TestCase):
     """A LAN peer decides how many of these lines are attempted, so the

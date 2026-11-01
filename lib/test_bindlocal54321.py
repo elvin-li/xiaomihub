@@ -16,6 +16,11 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 SRC = REPO / "scripts" / "bindlocal54321.c"
 
+# Declared for scripts/test-parallel.py, which never runs two modules that name
+# the same resource at once. The compiled helper's live check binds
+# 0.0.0.0:54321, which the preload rewrites to 127.0.0.1:54321.
+XH_TEST_EXCLUSIVE = ("udp:54321",)
+
 
 class Bindlocal54321Tests(unittest.TestCase):
     def test_source_rewrites_only_inaddr_any_54321(self):

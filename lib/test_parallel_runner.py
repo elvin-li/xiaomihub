@@ -16,6 +16,7 @@ that which are easy to get wrong and silent when they are:
 Everything runs against small fixture trees built in a temporary directory.
 Nothing here starts the real suite, opens a socket or leaves the machine.
 """
+import importlib.util
 import os
 import re
 import shutil
@@ -374,6 +375,244 @@ class ModuleVerdictTests(Fixture):
         self.assertEqual(res.returncode, 0, res.stdout)
         self.assertIn("Ran 2 tests", res.stdout)
         self.assertNotIn("nested", res.stdout)
+
+
+def declaration(names):
+    """The module-level line a module uses to name what it needs alone."""
+    return "XH_TEST_EXCLUSIVE = %r\n" % (names,) if names is not None else ""
+
+
+def span_module(marks, me, names, hold=0.8):
+    """A module that holds for `hold` seconds and records when it did."""
+    return declaration(names) + textwrap.dedent("""\
+        import os, time, unittest
+
+
+        class Cases(unittest.TestCase):
+            def test_hold(self):
+                start = time.time()
+                time.sleep(%(hold)r)
+                with open(os.path.join(%(marks)r, %(me)r), "w") as fh:
+                    fh.write("%%r %%r" %% (start, time.time()))
+        """) % {"hold": hold, "marks": str(marks), "me": me}
+
+
+def barrier_module(marks, me, partner, names):
+    """Passes only if `partner` was running while this module was.
+
+    Each side leaves a marker, waits for the other's, then leaves an ack and
+    waits for the other's ack. Neither can finish before the other has started,
+    so a runner that serialises the two makes the first one time out.
+    """
+    return declaration(names) + textwrap.dedent("""\
+        import os, time, unittest
+
+        MARKS = %(marks)r
+
+
+        def wait_for(name, seconds=8.0):
+            end = time.monotonic() + seconds
+            while time.monotonic() < end:
+                if os.path.exists(os.path.join(MARKS, name)):
+                    return True
+                time.sleep(0.02)
+            return False
+
+
+        class Cases(unittest.TestCase):
+            def test_runs_beside_its_partner(self):
+                open(os.path.join(MARKS, %(me)r + ".here"), "w").close()
+                self.assertTrue(wait_for(%(partner)r + ".here"),
+                                "the partner never ran at the same time")
+                open(os.path.join(MARKS, %(me)r + ".ack"), "w").close()
+                self.assertTrue(wait_for(%(partner)r + ".ack"),
+                                "the partner never saw this module")
+        """) % {"marks": str(marks), "me": me, "partner": partner}
+
+
+def read_span(marks, me):
+    with open(os.path.join(str(marks), me), encoding="utf-8") as fh:
+        start, end = fh.read(200).split()
+    return float(start), float(end)
+
+
+def load_runner():
+    spec = importlib.util.spec_from_file_location("test_parallel_under_test",
+                                                  PARALLEL)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class ExclusivityTests(Fixture):
+    """A module that names a resource never runs beside another that names it.
+
+    Found when lib/test_run.py (which binds udp/54321 to check that `--help`
+    left it free) failed three times in one run while lib/test_loglimit.py had
+    lan/run.py's responder on the same port. Each module passes alone; the
+    runner was the thing that put them together.
+    """
+
+    def marks(self):
+        d = self.tmp / "marks"
+        d.mkdir(exist_ok=True)
+        return d
+
+    def assert_apart(self, marks, one, two):
+        a, b = read_span(marks, one), read_span(marks, two)
+        self.assertTrue(a[1] <= b[0] or b[1] <= a[0],
+                        "ran at the same time: %r and %r" % (a, b))
+
+    def test_two_modules_sharing_a_name_never_overlap(self):
+        marks = self.marks()
+        d = self.tree({
+            "test_a.py": span_module(marks, "a", ("udp:54321",)),
+            "test_b.py": span_module(marks, "b", ("udp:54321",)),
+        })
+        res = self.parallel(d, "-j", "4")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("Ran 2 tests", res.stdout)
+        self.assert_apart(marks, "a", "b")
+
+    def test_a_shared_name_among_several_still_serialises_every_pair(self):
+        marks = self.marks()
+        d = self.tree({
+            "test_a.py": span_module(marks, "a", ("x", "y")),
+            "test_b.py": span_module(marks, "b", ("y", "z")),
+            "test_c.py": span_module(marks, "c", ["z"]),
+        })
+        res = self.parallel(d, "-j", "4")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assert_apart(marks, "a", "b")
+        self.assert_apart(marks, "b", "c")
+
+    def test_a_bare_string_names_one_resource(self):
+        marks = self.marks()
+        d = self.tree({
+            "test_a.py": span_module(marks, "a", "udp:54321"),
+            "test_b.py": span_module(marks, "b", "udp:54321"),
+        })
+        res = self.parallel(d, "-j", "4")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assert_apart(marks, "a", "b")
+
+    def test_modules_that_name_nothing_still_run_in_parallel(self):
+        marks = self.marks()
+        d = self.tree({
+            "test_a.py": barrier_module(marks, "a", "b", None),
+            "test_b.py": barrier_module(marks, "b", "a", None),
+        })
+        res = self.parallel(d, "-j", "2")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_different_names_run_in_parallel(self):
+        marks = self.marks()
+        d = self.tree({
+            "test_a.py": barrier_module(marks, "a", "b", ("udp:54321",)),
+            "test_b.py": barrier_module(marks, "b", "a", ("tcp:18088",)),
+        })
+        res = self.parallel(d, "-j", "2")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_an_exclusive_module_still_runs_beside_one_that_names_nothing(self):
+        marks = self.marks()
+        d = self.tree({
+            "test_a.py": barrier_module(marks, "a", "c", ("udp:54321",)),
+            "test_b.py": span_module(marks, "b", ("udp:54321",)),
+            "test_c.py": barrier_module(marks, "c", "a", None),
+        })
+        res = self.parallel(d, "-j", "3")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("Ran 3 tests", res.stdout)
+
+    def test_the_waiting_module_does_not_hold_a_job_slot(self):
+        # -j 2, three modules. b is the biggest file, so it starts first and
+        # holds "r" for two seconds; a also needs "r"; c needs nothing. If a
+        # sat on the second slot waiting for b, c could only start once b was
+        # done. It has to start while b is still running.
+        marks = self.marks()
+        d = self.tree({
+            "test_b.py": "# pad\n" * 500 + span_module(marks, "b", ("r",), hold=2.0),
+            "test_a.py": span_module(marks, "a", ("r",), hold=0.1),
+            "test_c.py": span_module(marks, "c", None, hold=0.1),
+        })
+        res = self.parallel(d, "-j", "2")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assert_apart(marks, "a", "b")
+        self.assertLess(read_span(marks, "c")[0], read_span(marks, "b")[1],
+                        "c waited for b to finish before it started")
+
+    def test_the_output_order_and_totals_do_not_change(self):
+        marks = self.marks()
+        d = self.tree({
+            "test_a.py": span_module(marks, "a", ("r",), hold=0.3),
+            "test_b.py": span_module(marks, "b", ("r",), hold=0.1),
+            "test_c.py": passing(3),
+        })
+        res = self.parallel(d, "-j", "3")
+        names = re.findall(r"(?m)^ok   lib/(test_[a-z]+\.py)", res.stdout)
+        self.assertEqual(names, ["test_a.py", "test_b.py", "test_c.py"])
+        self.assertIn("Ran 5 tests", res.stdout)
+        self.assertIn("OK", res.stdout)
+
+    def test_only_a_top_level_assignment_declares(self):
+        # The same words in a docstring or in a function name nothing, so two
+        # modules that merely mention the variable still run side by side.
+        marks = self.marks()
+        in_doc = ('"""\nXH_TEST_EXCLUSIVE = ("r",)\n"""\n')
+        in_def = ('def unused():\n    XH_TEST_EXCLUSIVE = ("r",)\n\n\n')
+        d = self.tree({
+            "test_a.py": in_doc + barrier_module(marks, "a", "b", None),
+            "test_b.py": in_def + barrier_module(marks, "b", "a", None),
+        })
+        res = self.parallel(d, "-j", "2")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_the_declaration_is_read_from_the_source_not_by_importing(self):
+        runner = load_runner()
+        path = self.tmp / "test_never_imported.py"
+        path.write_text(
+            'XH_TEST_EXCLUSIVE = ("udp:54321", "tcp:18088")\n'
+            'raise SystemExit("importing this module would end the runner")\n',
+            encoding="utf-8")
+        self.assertEqual(runner._exclusive_names(str(path)),
+                         frozenset({"udp:54321", "tcp:18088"}))
+        none = self.tmp / "test_none.py"
+        none.write_text(passing(1), encoding="utf-8")
+        self.assertEqual(runner._exclusive_names(str(none)), frozenset())
+        broken = self.tmp / "test_syntax.py"
+        broken.write_text("def (:\n", encoding="utf-8")
+        self.assertEqual(runner._exclusive_names(str(broken)), frozenset())
+
+    def test_a_declaration_that_is_not_names_is_refused_not_ignored(self):
+        for bad in ("54321", '("a b",)', "(1,)", '("",)', "compute()",
+                    '["ok", None]', '{"udp:54321": 1}'):
+            with self.subTest(declaration=bad):
+                marks = self.marks()
+                ran = marks / "ran"
+                if ran.exists():
+                    ran.unlink()
+                d = self.tree({
+                    "test_a.py": "XH_TEST_EXCLUSIVE = %s\n" % bad
+                    + "open(%r, 'w').close()\n" % str(ran) + passing(1),
+                    "test_b.py": passing(1),
+                })
+                res = self.parallel(d, "-j", "2")
+                self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+                self.assertIn("XH_TEST_EXCLUSIVE", res.stderr)
+                self.assertIn("test_a.py", res.stderr)
+                self.assertEqual(res.stdout, "")
+                self.assertFalse(ran.exists(), "a module ran despite the refusal")
+
+    def test_the_real_tree_names_udp_54321_in_every_module_that_binds_it(self):
+        runner = load_runner()
+        declared = {
+            p.name for p in (ROOT / "lib").glob("test_*.py")
+            if "udp:54321" in runner._exclusive_names(str(p))}
+        for name in ("test_bindlocal54321.py", "test_loglimit.py",
+                     "test_run.py"):
+            with self.subTest(module=name):
+                self.assertIn(name, declared)
 
 
 class HelpTests(Fixture):

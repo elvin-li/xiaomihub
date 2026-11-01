@@ -17,10 +17,25 @@ missing summary, a death by signal and a timeout are failures: this is the
 whole root, applied to each module. When any module has no summary no
 `Ran` total is printed at all, so suite_floor refuses the root as well.
 
+A module that needs something only one process on the machine can have (a
+fixed port such as UDP 54321) says so with one module-level line,
+
+    XH_TEST_EXCLUSIVE = ("udp:54321",)
+
+a tuple (or list) of resource names. The line is read from the module's source
+with `ast`, never by importing it, and only a top-level assignment counts, so
+the same words in a docstring or inside a function declare nothing. Two modules
+that name the same resource never run at the same time; every other pair still
+does. A declaration that is not a string or a sequence of non-empty strings
+without whitespace is a refusal (status 2), not a module that quietly runs
+unprotected. The rule holds within one invocation of this runner, which is one
+`unittest discover` root.
+
 Stdlib only. Environment is passed through unchanged (XH_REQUIRE_OPTIONAL
 and PYTHONPATH must reach the cases).
 """
 import argparse
+import ast
 import concurrent.futures
 import fnmatch
 import os
@@ -33,6 +48,8 @@ import time
 
 _RAN_RE = re.compile(r"^Ran ([0-9]+) tests? in ", re.MULTILINE)
 _CHUNK = 65536
+EXCLUSIVE_VAR = "XH_TEST_EXCLUSIVE"
+_SOURCE_CAP = 8 << 20     # largest test module is ~250 KB; this is a bound, not a size
 _EXIT_FOR_SIGNAL = {
     signal.SIGHUP: 129,
     signal.SIGINT: 130,
@@ -89,6 +106,51 @@ def _discover_args(cmd):
     return start, pattern, at
 
 
+class ExclusiveError(ValueError):
+    """A module's XH_TEST_EXCLUSIVE line is not a set of resource names."""
+
+
+def _exclusive_names(path):
+    """frozenset of the resources the module at `path` declares, from its source.
+
+    Never imports the module. A file that cannot be read or parsed declares
+    nothing here; it fails by itself when it is run, which is reported. A
+    declaration that parses but is not names raises ExclusiveError.
+    """
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(_SOURCE_CAP + 1)
+    except OSError:
+        return frozenset()
+    if len(raw) > _SOURCE_CAP:
+        raise ExclusiveError("%s is over %d bytes; its %s line cannot be read"
+                             % (path, _SOURCE_CAP, EXCLUSIVE_VAR))
+    try:
+        tree = ast.parse(raw)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return frozenset()
+    found = frozenset()
+    for node in tree.body:
+        if not (isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == EXCLUSIVE_VAR
+                        for t in node.targets)):
+            continue
+        try:
+            value = ast.literal_eval(node.value)
+        except (ValueError, SyntaxError, TypeError, RecursionError, MemoryError):
+            value = None
+        if isinstance(value, str):
+            value = (value,)
+        if (not isinstance(value, (tuple, list))
+                or not all(isinstance(v, str) and v
+                           and not any(c.isspace() for c in v) for v in value)):
+            raise ExclusiveError(
+                "%s line %d: %s must be a string or a tuple/list of non-empty "
+                "strings without whitespace" % (path, node.lineno, EXCLUSIVE_VAR))
+        found = frozenset(value)     # the last assignment is the one in force
+    return found
+
+
 def _run_module(cmd, at, path, timeout):
     """(rc, output bytes, cases or None, seconds, note) for one module."""
     begin = time.monotonic()
@@ -137,6 +199,63 @@ def _run_module(cmd, at, path, timeout):
     return rc, out, cases, time.monotonic() - begin, note
 
 
+class _Schedule:
+    """Hands modules to `jobs` worker threads, never two sharing a resource.
+
+    `order` is the start order (biggest file first). A worker takes the first
+    module in it whose declared resources are all free, holds them until that
+    module's process group is gone, then wakes the others. Every module has a
+    Future from the start so the caller can print in sorted order as before; a
+    resource shared by nothing else costs nothing.
+    """
+
+    def __init__(self, jobs, order, names, run):
+        self._cond = threading.Condition()
+        self._pending = list(order)
+        self._names = names
+        self._held = set()
+        self._run = run
+        self.futures = {i: concurrent.futures.Future() for i in order}
+        self._threads = [threading.Thread(target=self._work, daemon=True)
+                         for _ in range(jobs)]
+
+    def start(self):
+        for t in self._threads:
+            t.start()
+
+    def cancel(self):
+        with self._cond:
+            self._pending = []
+            self._cond.notify_all()
+
+    def _take(self):
+        with self._cond:
+            while True:
+                if not self._pending:
+                    return None
+                for i in self._pending:
+                    if not (self._names[i] & self._held):
+                        self._pending.remove(i)
+                        self._held |= self._names[i]
+                        return i
+                self._cond.wait()
+
+    def _work(self):
+        while True:
+            i = self._take()
+            if i is None:
+                return
+            fut = self.futures[i]
+            try:
+                fut.set_result(self._run(i))
+            except BaseException as exc:  # noqa: BLE001 - the caller re-raises
+                fut.set_exception(exc)
+            finally:
+                with self._cond:
+                    self._held -= self._names[i]
+                    self._cond.notify_all()
+
+
 def main(argv):
     ap = argparse.ArgumentParser(
         prog="test-parallel.py",
@@ -175,6 +294,12 @@ def main(argv):
     paths = [os.path.join(start, n) for n in names]
     rel = [os.path.join(os.path.basename(os.path.normpath(start)), n)
            for n in names]
+    try:
+        exclusive = [_exclusive_names(p) for p in paths]
+    except ExclusiveError as exc:
+        print("test-parallel.py: %s; refusing to run it unprotected" % exc,
+              file=sys.stderr)
+        return 2
 
     for signum in _EXIT_FOR_SIGNAL:
         signal.signal(signum, _on_signal)
@@ -188,10 +313,12 @@ def main(argv):
     first_rc = 0
     total = 0
     unknown = False
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=opts.jobs)
+    schedule = _Schedule(
+        opts.jobs, order, exclusive,
+        lambda i: _run_module(cmd, at, paths[i], opts.module_timeout))
     try:
-        futures = {i: pool.submit(_run_module, cmd, at, paths[i],
-                                  opts.module_timeout) for i in order}
+        schedule.start()
+        futures = schedule.futures
         for i in range(len(paths)):
             rc, out, cases, secs, note = futures[i].result()
             ok = rc == 0 and cases is not None
@@ -220,7 +347,7 @@ def main(argv):
             sys.stdout.flush()
     finally:
         _kill_all()
-        pool.shutdown(wait=False, cancel_futures=True)
+        schedule.cancel()
 
     wall = time.monotonic() - began
     print()

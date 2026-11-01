@@ -13,6 +13,11 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 
+# Declared for scripts/test-parallel.py, which never runs two modules that name
+# the same resource at once. ArglessEntryPointTests binds 127.0.0.1:54321
+# itself to prove `--help` left it free.
+XH_TEST_EXCLUSIVE = ("udp:54321",)
+
 
 def _load(name: str, filename: str):
     spec = importlib.util.spec_from_file_location(name, REPO / "lan" / filename)
