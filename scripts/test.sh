@@ -113,7 +113,7 @@ MIN_MESH_TESTS=250
 # in the tree, passed when run by hand, and were never run by this script or by
 # CI. SuiteReachabilityTests is what said so -- it reads these very lines, so
 # adding a root widens that scan and dropping one narrows it.
-MIN_LAN_TESTS=40
+MIN_LAN_TESTS=60
 MIN_OT_TESTS=120
 MIN_SCRIPTS_TESTS=10
 
