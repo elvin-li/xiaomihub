@@ -4,7 +4,7 @@ ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
 
 usage() {
   cat <<'EOF_USAGE'
-usage: sh scripts/test.sh [-j N | --jobs N]
+usage: sh scripts/test.sh [-j N | --jobs N] [--check-live-store]
 
 Runs the python unit suite: every unittest discover root, one process per
 test module, N modules at a time. Every root runs even when an earlier one
@@ -14,6 +14,16 @@ fails; the exit status is the first non-zero one.
                         most 6, at least 1). -j 1 runs each root as one
                         plain `unittest discover`, the way this script used
                         to.
+  --check-live-store    fail a root whose run created, changed or removed
+                        anything under data/, identity/ or logs/ of this
+                        checkout, naming each path. Off by default: in the main
+                        tree those directories are the live store and the
+                        running services write them, so a guard that was on
+                        there would fail for writes that are not the tests'.
+                        Use it where nothing else does (CI, a fresh clone).
+                        It runs every root through scripts/test-parallel.py,
+                        so with -j 1 each module is its own process rather
+                        than one plain `unittest discover`.
   -h, --help            this text
 EOF_USAGE
 }
@@ -22,9 +32,11 @@ EOF_USAGE
 # run the suite, and with no side effect. A bad value is usage on stderr and
 # exit 2, the way every other script here refuses a word it does not know.
 jobs=""
+guard=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
+    --check-live-store) guard="--check-live-store"; shift ;;
     -j|--jobs)
       if [ "$#" -lt 2 ]; then
         echo "test.sh: $1 needs a number" >&2; usage >&2; exit 2
@@ -168,14 +180,17 @@ suite_floor() {  # $1 = label, $2 = floor
 
 # Starts one root as a background job: -j 1 is the plain discover command it
 # was handed, anything more is that command run a module at a time by
-# test-parallel.py. Called only as `run_root ... &`; the exec is what makes
-# the job's pid the runner's, so a signal sent to it reaches the runner.
+# test-parallel.py. --check-live-store is a test-parallel.py option, so with it
+# set every root goes through that runner, -j 1 included. Called only as
+# `run_root ... &`; the exec is what makes the job's pid the runner's, so a
+# signal sent to it reaches the runner.
 run_root() {  # $1 = jobs, then the unittest discover command
   _rr_jobs="$1"; shift
-  if [ "$_rr_jobs" -le 1 ]; then
+  if [ "$_rr_jobs" -le 1 ] && [ -z "$guard" ]; then
     exec "$@"
   fi
-  exec python3 "$ROOT/scripts/test-parallel.py" -j "$_rr_jobs" -- "$@"
+  exec python3 "$ROOT/scripts/test-parallel.py" -j "$_rr_jobs" \
+    ${guard:+"$guard"} -- "$@"
 }
 
 # Prints the root's output and folds its status into the script's. Every root

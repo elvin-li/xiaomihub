@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Run one `unittest discover` root as one process per test module.
 
-    test-parallel.py [-j N] [--module-timeout S] [-v] -- python3 -m unittest \\
-        discover -s DIR -p 'test_*.py' [-q]
+    test-parallel.py [-j N] [--module-timeout S] [-v] [--check-live-store] \\
+        -- python3 -m unittest discover -s DIR -p 'test_*.py' [-q]
 
 Everything after `--` is the discover command exactly as scripts/test.sh
 would have run it whole. The `-s DIR` and `-p PATTERN` in it are read, the
@@ -31,6 +31,17 @@ without whitespace is a refusal (status 2), not a module that quietly runs
 unprotected. The rule holds within one invocation of this runner, which is one
 `unittest discover` root.
 
+--check-live-store (opt-in) fails a run that created, changed or removed
+anything under data/, identity/ or logs/ of the checkout the root belongs to
+(the parent of the `-s DIR` directory). The three are recorded before the
+first module starts and compared after the last one has been killed, as
+path -> inode, size and mtime_ns; every difference is named and the status is 1
+(a directory is compared by inode only, since adding a file under it moves its
+mtime). Off by default because in the main tree those directories are the live
+store: the running services write them all the time, and a guard that was on
+there would fail for writes that are not the tests'. Turn it on where nothing
+else writes them (CI, a fresh clone).
+
 Stdlib only. Environment is passed through unchanged (XH_REQUIRE_OPTIONAL
 and PYTHONPATH must reach the cases).
 """
@@ -41,6 +52,7 @@ import fnmatch
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -50,6 +62,8 @@ _RAN_RE = re.compile(r"^Ran ([0-9]+) tests? in ", re.MULTILINE)
 _CHUNK = 65536
 EXCLUSIVE_VAR = "XH_TEST_EXCLUSIVE"
 _SOURCE_CAP = 8 << 20     # largest test module is ~250 KB; this is a bound, not a size
+LIVE_DIRS = ("data", "identity", "logs")
+_SNAPSHOT_CAP = 200000   # entries; a bound on the walk, not a size
 _EXIT_FOR_SIGNAL = {
     signal.SIGHUP: 129,
     signal.SIGINT: 130,
@@ -149,6 +163,54 @@ def _exclusive_names(path):
                 "strings without whitespace" % (path, node.lineno, EXCLUSIVE_VAR))
         found = frozenset(value)     # the last assignment is the one in force
     return found
+
+
+class SnapshotError(Exception):
+    """The live store could not be recorded, so it cannot be compared."""
+
+
+def _snapshot(root):
+    """{relative path: ("d", inode) | ("f", inode, size, mtime_ns)} for LIVE_DIRS.
+
+    lstat throughout, so a symlink is recorded as itself and never followed
+    out of the tree. An absent directory simply has no entries.
+    """
+    seen = {}
+    todo = [name for name in LIVE_DIRS]
+    while todo:
+        rel = todo.pop()
+        try:
+            st = os.lstat(os.path.join(root, rel))
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise SnapshotError("cannot stat %s: %s" % (rel, exc))
+        if len(seen) >= _SNAPSHOT_CAP:
+            raise SnapshotError("more than %d entries under %s; too large to "
+                                "guard" % (_SNAPSHOT_CAP, ", ".join(LIVE_DIRS)))
+        if stat.S_ISDIR(st.st_mode):
+            seen[rel] = ("d", st.st_ino)
+            try:
+                with os.scandir(os.path.join(root, rel)) as it:
+                    todo.extend(os.path.join(rel, e.name) for e in it)
+            except OSError as exc:
+                raise SnapshotError("cannot list %s: %s" % (rel, exc))
+        else:
+            seen[rel] = ("f", st.st_ino, st.st_size, st.st_mtime_ns)
+    return seen
+
+
+def _differences(before, after):
+    """Sorted (path, "created" | "changed" | "removed") between two snapshots."""
+    out = []
+    for rel in sorted(set(before) | set(after)):
+        if rel not in before:
+            out.append((rel, "created"))
+        elif rel not in after:
+            out.append((rel, "removed"))
+        elif before[rel] != after[rel]:
+            out.append((rel, "changed"))
+    return out
 
 
 def _run_module(cmd, at, path, timeout):
@@ -259,7 +321,8 @@ class _Schedule:
 def main(argv):
     ap = argparse.ArgumentParser(
         prog="test-parallel.py",
-        usage="test-parallel.py [-j N] [--module-timeout S] [-v] -- "
+        usage="test-parallel.py [-j N] [--module-timeout S] [-v] "
+              "[--check-live-store] -- "
               "<unittest discover command>",
         description="Run each test module of one unittest discover root in "
                     "its own process and print the results in module order.")
@@ -270,6 +333,13 @@ def main(argv):
                          "(default 600)")
     ap.add_argument("-v", "--verbose", action="store_true",
                     help="print the output of passing modules too")
+    ap.add_argument("--check-live-store", action="store_true",
+                    help="fail the run (status 1, each path named) if it "
+                         "created, changed or removed anything under data/, "
+                         "identity/ or logs/ of the checkout. Off by default: "
+                         "in the main tree those directories are the live "
+                         "store and the running services write them, so use "
+                         "it where nothing else does (CI, a fresh clone)")
     opts_argv, cmd = _split(argv)
     opts = ap.parse_args(opts_argv)
     if opts.jobs < 1 or opts.module_timeout <= 0:
@@ -300,6 +370,16 @@ def main(argv):
         print("test-parallel.py: %s; refusing to run it unprotected" % exc,
               file=sys.stderr)
         return 2
+
+    live_root = os.path.dirname(os.path.abspath(start))
+    before = None
+    if opts.check_live_store:
+        try:
+            before = _snapshot(live_root)
+        except SnapshotError as exc:
+            print("test-parallel.py: --check-live-store: %s" % exc,
+                  file=sys.stderr)
+            return 2
 
     for signum in _EXIT_FOR_SIGNAL:
         signal.signal(signum, _on_signal)
@@ -349,12 +429,33 @@ def main(argv):
         _kill_all()
         schedule.cancel()
 
+    touched = []
+    if before is not None:
+        try:
+            touched = _differences(before, _snapshot(live_root))
+        except SnapshotError as exc:
+            print("test-parallel.py: --check-live-store: %s" % exc,
+                  file=sys.stderr)
+            return 2
+        if touched:
+            print("--- live store touched: %d path(s) under %s ---"
+                  % (len(touched), ", ".join(d + "/" for d in LIVE_DIRS)))
+            for rel, what in touched:
+                print("%-8s %s" % (what, rel))
+            print("--- end live store ---")
+
     wall = time.monotonic() - began
     print()
     if not unknown:
         print("Ran %d tests in %.3fs" % (total, wall))
-    print("OK" if not failed else "FAILED (modules=%d)" % failed)
-    return first_rc
+    if failed:
+        print("FAILED (modules=%d%s)" % (
+            failed, ", live store=%d" % len(touched) if touched else ""))
+    elif touched:
+        print("FAILED (live store=%d)" % len(touched))
+    else:
+        print("OK")
+    return first_rc or (1 if touched else 0)
 
 
 if __name__ == "__main__":

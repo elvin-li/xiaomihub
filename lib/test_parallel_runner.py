@@ -876,6 +876,202 @@ class RunnerTests(Fixture):
         self._signal_the_script(signal.SIGTERM, 143, "1")
 
 
+def store_writer(*steps):
+    """A passing module whose first case does `steps` under its root.
+
+    The root is the directory above the module's own, which is what the
+    runner treats as the checkout. A step is ("write", rel, text),
+    ("remove", rel) or ("temp",), the last writing only to a private
+    temporary directory.
+    """
+    return textwrap.dedent("""\
+        import os, tempfile, unittest
+
+        ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        STEPS = %r
+
+
+        class Cases(unittest.TestCase):
+            def test_it(self):
+                for step in STEPS:
+                    if step[0] == "write":
+                        path = os.path.join(ROOT, step[1])
+                        os.makedirs(os.path.dirname(path), exist_ok=True)
+                        with open(path, "w") as fh:
+                            fh.write(step[2])
+                    elif step[0] == "remove":
+                        os.unlink(os.path.join(ROOT, step[1]))
+                    else:
+                        with tempfile.TemporaryDirectory() as tmp:
+                            with open(os.path.join(tmp, "x"), "w") as fh:
+                                fh.write("scratch")
+
+            def test_second_case(self):
+                self.assertTrue(True)
+        """) % (steps,)
+
+
+class LiveStoreGuardTests(Fixture):
+    """--check-live-store: data/, identity/ and logs/ are the live store.
+
+    In the main tree those directories are bind-mounted into the running
+    services, so a test that writes there overwrites live state. The guard is
+    off unless asked for, because the services themselves write them.
+    """
+
+    FLAG = "--check-live-store"
+
+    def seed(self, rel, text="seed"):
+        path = self.tmp / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_a_module_that_writes_data_local_fails_the_run_and_names_the_path(self):
+        d = self.tree({"test_w.py": store_writer(("write", "data/local/x", "1"))})
+        res = self.parallel(d, self.FLAG)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("created  data/local/x", res.stdout)
+        self.assertIn("created  data\n", res.stdout)   # the directory itself
+        self.assertIn("FAILED (live store=", res.stdout)
+        # The module itself passed, and its count is still reported, so the
+        # floor in test.sh can read it.
+        self.assertIn("ok   lib/test_w.py", res.stdout)
+        self.assertRegex(res.stdout, r"(?m)^Ran 2 tests in ")
+
+    def test_a_module_that_writes_only_its_temp_dir_passes(self):
+        d = self.tree({"test_t.py": store_writer(("temp",))})
+        res = self.parallel(d, self.FLAG)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn("live store", res.stdout)
+        self.assertRegex(res.stdout, r"(?m)^OK$")
+
+    def test_without_the_flag_neither_fails(self):
+        d = self.tree({
+            "test_w.py": store_writer(("write", "data/local/x", "1")),
+            "test_t.py": store_writer(("temp",)),
+        })
+        res = self.parallel(d)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn("live store", res.stdout)
+        self.assertTrue((self.tmp / "data" / "local" / "x").exists())
+
+    def test_identity_and_logs_are_guarded_too(self):
+        d = self.tree({"test_w.py": store_writer(
+            ("write", "identity/current/dinfo.json", "{}"),
+            ("write", "logs/run.log", "line"))})
+        res = self.parallel(d, self.FLAG)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("created  identity/current/dinfo.json", res.stdout)
+        self.assertIn("created  logs/run.log", res.stdout)
+
+    def test_a_changed_file_and_a_removed_file_are_named(self):
+        self.seed("data/local/keep", "before")
+        self.seed("data/local/gone", "before")
+        self.seed("data/local/same", "before")
+        d = self.tree({"test_w.py": store_writer(
+            ("write", "data/local/keep", "after, and longer"),
+            ("remove", "data/local/gone"))})
+        res = self.parallel(d, self.FLAG)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("changed  data/local/keep", res.stdout)
+        self.assertIn("removed  data/local/gone", res.stdout)
+        self.assertNotIn("data/local/same", res.stdout)
+        # data/local itself is the same directory: not a finding.
+        self.assertNotIn("changed  data/local\n", res.stdout)
+
+    def test_a_store_that_is_there_and_left_alone_passes(self):
+        self.seed("data/local/device_list.json", "{}")
+        self.seed("identity/current/dinfo.json", "{}")
+        self.seed("logs/old.log", "old")
+        d = self.tree({"test_t.py": store_writer(("temp",))})
+        res = self.parallel(d, self.FLAG)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_a_rewrite_with_the_same_size_is_still_a_change(self):
+        # mtime_ns moves even when the size does not.
+        self.seed("data/local/keep", "same")
+        d = self.tree({"test_w.py": store_writer(
+            ("write", "data/local/keep", "same"))})
+        time.sleep(0.05)
+        res = self.parallel(d, self.FLAG)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("changed  data/local/keep", res.stdout)
+
+    def test_a_failing_module_keeps_its_status_and_the_paths_are_still_named(self):
+        d = self.tree({
+            "test_a_bad.py": FAILING,
+            "test_b_w.py": store_writer(("write", "logs/z", "1")),
+        })
+        res = self.parallel(d, self.FLAG)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("right-marker-7731", res.stdout)
+        self.assertIn("created  logs/z", res.stdout)
+        self.assertIn("FAILED (modules=1, live store=", res.stdout)
+
+    def test_the_root_is_the_parent_of_the_discover_directory(self):
+        # A data/ beside some other directory is not this run's store.
+        other = self.tmp / "elsewhere"
+        d = self.tree({"test_w.py": store_writer(("write", "data/x", "1"))},
+                      name="elsewhere/lib")
+        self.assertEqual(d.parent, other)
+        self.assertEqual(self.parallel(d, self.FLAG).returncode, 1)
+        self.assertFalse((self.tmp / "data").exists())
+
+    def test_test_sh_passes_the_flag_through_at_every_job_count(self):
+        writes = {"lib": {"test_w.py": store_writer(
+            ("write", "data/local/x", "1"))}}
+        for args in (("-j", "1"), ("-j", "2")):
+            with self.subTest(args=args):
+                base = self.runner(writes)
+                res = self.run_sh(base, self.FLAG, *args)
+                self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn("created  data/local/x", res.stdout)
+                # The other roots still ran and reported their floors.
+                for root in ("mesh", "lan", "ot", "scripts"):
+                    self.assertIn("%s test suite: 2 cases" % root, res.stdout)
+                self.assertEqual(self.leftover_logs(), [])
+                shutil.rmtree(base)
+
+    def test_test_sh_without_the_flag_does_not_check(self):
+        base = self.runner({"lib": {"test_w.py": store_writer(
+            ("write", "data/local/x", "1"))}})
+        for args in (("-j", "1"), ("-j", "2")):
+            with self.subTest(args=args):
+                res = self.run_sh(base, *args)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertNotIn("live store", res.stdout)
+
+    def test_test_sh_clean_run_with_the_flag_is_status_zero(self):
+        base = self.runner({})
+        res = self.run_sh(base, self.FLAG, "-j", "1")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        for root in _ROOTS:
+            self.assertIn("%s test suite: 2 cases" % root, res.stdout)
+
+    def test_both_helps_say_what_it_is_and_why_it_is_opt_in(self):
+        res = subprocess.run(
+            [sys.executable, str(PARALLEL), "--help"], capture_output=True,
+            text=True, timeout=60, cwd=str(ROOT), env=BARE_ENV)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        sh = subprocess.run(
+            ["sh", str(SCRIPTS / "test.sh"), "--help"], capture_output=True,
+            text=True, timeout=60, cwd=str(ROOT), env=BARE_ENV)
+        self.assertEqual(sh.returncode, 0, sh.stderr)
+        for text in (res.stdout, sh.stdout):
+            flat = " ".join(text.split())
+            self.assertIn(self.FLAG, flat)
+            self.assertIn("live store", flat)
+            self.assertIn("Off by default", flat)
+
+    def test_ci_turns_it_on_for_the_unit_job(self):
+        with open(ROOT / ".github" / "workflows" / "tests.yml",
+                  encoding="utf-8") as fh:
+            text = fh.read(1 << 20)
+        self.assertRegex(text, r"(?m)^\s+run: sh scripts/test\.sh "
+                               r"--check-live-store\s*$")
+
+
 class RunnerTextTests(unittest.TestCase):
     """What test_checked_in_config.py reads out of test.sh, kept true here
     too, so a rewrite of the runner fails near the code that depends on it."""

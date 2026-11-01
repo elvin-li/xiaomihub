@@ -52,7 +52,11 @@ jobs:
         # a failure here; see lib/test_optional_deps.py.
         env:
           XH_REQUIRE_OPTIONAL: "1"
-        run: sh scripts/test.sh
+        # --check-live-store: data/, identity/ and logs/ start empty here and
+        # nothing else writes them, so a test that does fails the job with the
+        # path named. Off by default because in the main tree they are the
+        # live store.
+        run: sh scripts/test.sh --check-live-store
 
   shell:
     name: shell
