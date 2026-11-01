@@ -622,7 +622,7 @@ class ArglessEntryPointTests(unittest.TestCase):
                 return candidate
         raise AssertionError(f"no entry point named {filename}")
 
-    def _run(self, filename: str, *args, timeout: float = 25.0):
+    def _run(self, filename: str, *args, timeout: float = 25.0, env_extra=None):
         env = dict(os.environ)
         env.update({
             "XH_OFFLINE": "1",
@@ -630,6 +630,7 @@ class ArglessEntryPointTests(unittest.TestCase):
             "XIAOMIHUB_ROOT": str(REPO),
             "IDENTITY_DIR": str(Path(self.tmp) / "identity"),
             "EXTERNAL_DIR": str(Path(self.tmp) / "external"),
+            **(env_extra or {}),
         })
         return subprocess.run(
             [sys.executable, str(self._path(filename)), *args],
@@ -659,15 +660,19 @@ class ArglessEntryPointTests(unittest.TestCase):
                     self.assertNotIn(noise, res.stderr, noise)
                     self.assertNotIn(noise, res.stdout, noise)
 
-    def test_help_does_not_leave_udp_54321_bound(self):
+    def test_help_does_not_leave_the_responder_port_bound(self):
         # Directly, rather than only by the log line above: the responder's
         # port has to be free the moment the help request has been answered.
+        # The responder binds whatever MIIO_LAN_PORT names, so the guard is
+        # the same on a port of this test's own as on 54321 -- and it holds
+        # whoever else on the machine (another lane, a verify chain) has 54321.
         for filename in self.ENTRY_POINTS:
             with self.subTest(entry=filename):
-                self._run(filename, "--help")
+                port = _free_udp_port()
+                self._run(filename, "--help", env_extra={"MIIO_LAN_PORT": str(port)})
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
                     probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                    probe.bind(("127.0.0.1", 54321))
+                    probe.bind(("127.0.0.1", port))
 
     def test_an_unexpected_word_is_exit_2_and_names_itself(self):
         for filename in self.ENTRY_POINTS:
@@ -743,7 +748,7 @@ class ArglessSocketEntryPointTests(ArglessEntryPointTests):
                     self.assertNotIn(noise, res.stderr, noise)
                     self.assertNotIn(noise, res.stdout, noise)
 
-    def test_help_does_not_leave_udp_54321_bound(self):
+    def test_help_does_not_leave_the_responder_port_bound(self):
         # Not these two: they are TCP units. The shim's port is covered by
         # test_help_never_starts_the_plane above (it logs the URL it bound).
         self.skipTest("udp/54321 belongs to the lan/ workers")
