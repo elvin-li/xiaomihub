@@ -953,6 +953,11 @@ class LogReaderLeftTests(unittest.TestCase):
                    XIAOMIHUB_LIB=str(self.REPO / "lib"),
                    IDENTITY_DIR=str(self.tmp / "identity"),
                    EXTERNAL_DIR=str(self.tmp / "external"),
+                   # lan/run.py keeps a pidfile and a bind-state file under
+                   # XIAOMIHUB_ROOT/data/local, which is the checkout here.
+                   XH_MDNS_ADVERTISE_PIDFILE=str(self.tmp / "mdns-advertise.pid"),
+                   XH_MDNS_OBSERVER_PIDFILE=str(self.tmp / "mdns-observer.pid"),
+                   XH_MIIO_LAN_BIND_STATE=str(self.tmp / "miio-lan.bind"),
                    **extra)
         env.pop("PYTHONPATH", None)
         return env
