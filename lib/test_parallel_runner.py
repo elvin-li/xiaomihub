@@ -617,6 +617,117 @@ class ExclusivityTests(Fixture):
                 self.assertIn(name, declared)
 
 
+class StartOrderTests(Fixture):
+    """Which module the runner starts first: declared weight, then file size.
+
+    At -j 1 the modules run one at a time in start order, so the order in
+    which they leave their marks is the start order.
+    """
+
+    def stamped(self, marks, me, weight=None, pad=0):
+        decl = "XH_TEST_WEIGHT = %r\n" % (weight,) if weight is not None else ""
+        return decl + textwrap.dedent("""\
+            import os, time, unittest
+            # %(pad)s
+
+            class Cases(unittest.TestCase):
+                def test_stamp(self):
+                    with open(os.path.join(%(marks)r, %(me)r), "w") as fh:
+                        fh.write("%%r" %% time.time())
+            """) % {"marks": str(marks), "me": me, "pad": "x" * pad}
+
+    def started(self, marks, names):
+        stamp = {}
+        for n in names:
+            with open(os.path.join(str(marks), n), encoding="utf-8") as fh:
+                stamp[n] = float(fh.read(100))
+        return sorted(names, key=stamp.get)
+
+    def test_a_declared_weight_starts_first_heaviest_first_then_by_size(self):
+        marks = self.tmp / "marks"
+        marks.mkdir()
+        d = self.tree({
+            "test_a.py": self.stamped(marks, "a", pad=10),
+            "test_b.py": self.stamped(marks, "b", pad=5000),
+            "test_c.py": self.stamped(marks, "c", weight=5),
+            "test_d.py": self.stamped(marks, "d", weight=9.5),
+            "test_e.py": self.stamped(marks, "e", pad=900),
+        })
+        res = self.parallel(d, "-j", "1")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self.started(marks, "abcde"),
+                         ["d", "c", "b", "e", "a"])
+        # Printing stays in sorted module order whatever started first.
+        self.assertEqual(re.findall(r"(?m)^ok   lib/(test_[a-e])\.py", res.stdout),
+                         ["test_a", "test_b", "test_c", "test_d", "test_e"])
+        self.assertIn("Ran 5 tests", res.stdout)
+
+    def test_equal_weights_start_in_sorted_name_order(self):
+        marks = self.tmp / "marks"
+        marks.mkdir()
+        d = self.tree({
+            "test_z.py": self.stamped(marks, "z", weight=3),
+            "test_m.py": self.stamped(marks, "m", weight=3),
+            "test_a.py": self.stamped(marks, "a", weight=3),
+        })
+        res = self.parallel(d, "-j", "1")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self.started(marks, "zma"), ["a", "m", "z"])
+
+    def test_the_weight_is_read_from_the_source_and_only_at_top_level(self):
+        runner = load_runner()
+        path = self.tmp / "test_never_imported.py"
+        path.write_text(
+            'XH_TEST_WEIGHT = 12\n'
+            'XH_TEST_EXCLUSIVE = ("udp:54321",)\n'
+            'raise SystemExit("importing this module would end the runner")\n',
+            encoding="utf-8")
+        self.assertEqual(runner._declarations(str(path)),
+                         (frozenset({"udp:54321"}), 12.0))
+        nested = self.tmp / "test_nested.py"
+        nested.write_text('"""\nXH_TEST_WEIGHT = 9\n"""\n'
+                          'def f():\n    XH_TEST_WEIGHT = 9\n', encoding="utf-8")
+        self.assertEqual(runner._declarations(str(nested)), (frozenset(), None))
+        broken = self.tmp / "test_syntax.py"
+        broken.write_text("def (:\n", encoding="utf-8")
+        self.assertEqual(runner._declarations(str(broken)), (frozenset(), None))
+
+    def test_a_weight_that_is_not_a_positive_number_is_refused(self):
+        for bad in ("0", "-3", '"9"', "True", "None", "compute()", "(1,)",
+                    "float('inf')"):
+            with self.subTest(declaration=bad):
+                marks = self.tmp / "marks"
+                marks.mkdir(exist_ok=True)
+                ran = marks / "ran"
+                if ran.exists():
+                    ran.unlink()
+                d = self.tree({
+                    "test_a.py": "XH_TEST_WEIGHT = %s\n" % bad
+                    + "open(%r, 'w').close()\n" % str(ran) + passing(1),
+                    "test_b.py": passing(1),
+                })
+                res = self.parallel(d, "-j", "2")
+                self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+                self.assertIn("XH_TEST_WEIGHT", res.stderr)
+                self.assertIn("test_a.py", res.stderr)
+                self.assertEqual(res.stdout, "")
+                self.assertFalse(ran.exists(), "a module ran despite the refusal")
+
+    def test_the_real_tree_starts_the_shellcheck_scan_first(self):
+        # The scan is ~25 s serial and most of the run's critical path, and it
+        # lives in a small file: by size it would start near the end of lib.
+        runner = load_runner()
+        paths = sorted(str(p) for p in (ROOT / "lib").glob("test_*.py"))
+        weights = [runner._declarations(p)[1] for p in paths]
+        order = runner._start_order(paths, weights)
+        by_name = {Path(paths[i]).name: n for n, i in enumerate(order)}
+        declared = [Path(p).name for p, w in zip(paths, weights) if w is not None]
+        self.assertIn("test_shellcheck_clean.py", declared)
+        self.assertLess(by_name["test_shellcheck_clean.py"], len(declared))
+        for name in declared:
+            self.assertLess(by_name[name], len(declared), name)
+
+
 class HelpTests(Fixture):
     def test_help_is_stdout_exit_zero_and_silent_on_stderr_in_a_bare_env(self):
         for flag in ("-h", "--help"):

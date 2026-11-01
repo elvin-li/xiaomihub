@@ -31,6 +31,19 @@ without whitespace is a refusal (status 2), not a module that quietly runs
 unprotected. The rule holds within one invocation of this runner, which is one
 `unittest discover` root.
 
+A module that is known to take long says so with one more module-level line,
+
+    XH_TEST_WEIGHT = 75
+
+roughly its seconds on a quiet machine. The runner starts the modules that
+declare a weight first, heaviest first, and the rest after them biggest file
+first, so a long module that lives in a small file (a scan, a build, a wait)
+starts at once instead of at the tail of the queue. It is read the same way,
+from the source with `ast`, and is only an order: a module with no weight, or
+a wrong one, runs all the same and prints the same. A weight that is not a
+positive number is a refusal (status 2). Nothing is written to disk to keep
+it; the number is in the file, in review, like XH_TEST_EXCLUSIVE.
+
 --check-live-store (opt-in) fails a run that created, changed or removed
 anything under data/, identity/ or logs/ of the checkout the root belongs to
 (the parent of the `-s DIR` directory). The three are recorded before the
@@ -61,6 +74,7 @@ import time
 _RAN_RE = re.compile(r"^Ran ([0-9]+) tests? in ", re.MULTILINE)
 _CHUNK = 65536
 EXCLUSIVE_VAR = "XH_TEST_EXCLUSIVE"
+WEIGHT_VAR = "XH_TEST_WEIGHT"
 _SOURCE_CAP = 8 << 20     # largest test module is ~250 KB; this is a bound, not a size
 LIVE_DIRS = ("data", "identity", "logs")
 _SNAPSHOT_CAP = 200000   # entries; a bound on the walk, not a size
@@ -124,35 +138,48 @@ class ExclusiveError(ValueError):
     """A module's XH_TEST_EXCLUSIVE line is not a set of resource names."""
 
 
-def _exclusive_names(path):
-    """frozenset of the resources the module at `path` declares, from its source.
+def _declarations(path):
+    """(frozenset of resources, weight or None) the module at `path` declares.
 
-    Never imports the module. A file that cannot be read or parsed declares
-    nothing here; it fails by itself when it is run, which is reported. A
-    declaration that parses but is not names raises ExclusiveError.
+    Read from its source, never by importing it. A file that cannot be read or
+    parsed declares nothing here; it fails by itself when it is run, which is
+    reported. A declaration that parses but is not what it should be raises
+    ExclusiveError: names for XH_TEST_EXCLUSIVE, a positive number for
+    XH_TEST_WEIGHT.
     """
     try:
         with open(path, "rb") as fh:
             raw = fh.read(_SOURCE_CAP + 1)
     except OSError:
-        return frozenset()
+        return frozenset(), None
     if len(raw) > _SOURCE_CAP:
         raise ExclusiveError("%s is over %d bytes; its %s line cannot be read"
                              % (path, _SOURCE_CAP, EXCLUSIVE_VAR))
     try:
         tree = ast.parse(raw)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
-        return frozenset()
+        return frozenset(), None
     found = frozenset()
+    weight = None
     for node in tree.body:
-        if not (isinstance(node, ast.Assign)
-                and any(isinstance(t, ast.Name) and t.id == EXCLUSIVE_VAR
-                        for t in node.targets)):
+        if not isinstance(node, ast.Assign):
+            continue
+        targets = {t.id for t in node.targets if isinstance(t, ast.Name)}
+        if EXCLUSIVE_VAR not in targets and WEIGHT_VAR not in targets:
             continue
         try:
             value = ast.literal_eval(node.value)
         except (ValueError, SyntaxError, TypeError, RecursionError, MemoryError):
             value = None
+        if WEIGHT_VAR in targets:
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not 0 < value < float("inf")):
+                raise ExclusiveError(
+                    "%s line %d: %s must be a positive number"
+                    % (path, node.lineno, WEIGHT_VAR))
+            weight = float(value)    # the last assignment is the one in force
+        if EXCLUSIVE_VAR not in targets:
+            continue
         if isinstance(value, str):
             value = (value,)
         if (not isinstance(value, (tuple, list))
@@ -162,7 +189,26 @@ def _exclusive_names(path):
                 "%s line %d: %s must be a string or a tuple/list of non-empty "
                 "strings without whitespace" % (path, node.lineno, EXCLUSIVE_VAR))
         found = frozenset(value)     # the last assignment is the one in force
-    return found
+    return found, weight
+
+
+def _exclusive_names(path):
+    """frozenset of the resources the module at `path` declares, from its source."""
+    return _declarations(path)[0]
+
+
+def _start_order(paths, weights):
+    """Indexes of `paths` in the order they should start.
+
+    Modules with a declared weight first, heaviest first; then the rest, the
+    biggest file first (a bigger file is a rough guess for a longer run). Ties
+    fall back to the sorted position, so the order is the same on every run.
+    """
+    def key(i):
+        if weights[i] is not None:
+            return (0, -weights[i], 0, i)
+        return (1, 0, -os.stat(paths[i]).st_size, i)
+    return sorted(range(len(paths)), key=key)
 
 
 class SnapshotError(Exception):
@@ -264,7 +310,7 @@ def _run_module(cmd, at, path, timeout):
 class _Schedule:
     """Hands modules to `jobs` worker threads, never two sharing a resource.
 
-    `order` is the start order (biggest file first). A worker takes the first
+    `order` is the start order (see _start_order). A worker takes the first
     module in it whose declared resources are all free, holds them until that
     module's process group is gone, then wakes the others. Every module has a
     Future from the start so the caller can print in sorted order as before; a
@@ -365,11 +411,14 @@ def main(argv):
     rel = [os.path.join(os.path.basename(os.path.normpath(start)), n)
            for n in names]
     try:
-        exclusive = [_exclusive_names(p) for p in paths]
+        declared = [_declarations(p) for p in paths]
     except ExclusiveError as exc:
         print("test-parallel.py: %s; refusing to run it unprotected" % exc,
               file=sys.stderr)
         return 2
+
+    exclusive = [d[0] for d in declared]
+    weights = [d[1] for d in declared]
 
     live_root = os.path.dirname(os.path.abspath(start))
     before = None
@@ -385,10 +434,9 @@ def main(argv):
         signal.signal(signum, _on_signal)
 
     began = time.monotonic()
-    # Biggest file first, so the long pole starts at once; printing is by
-    # sorted name regardless.
-    order = sorted(range(len(paths)),
-                   key=lambda i: -os.stat(paths[i]).st_size)
+    # Declared-heavy modules first, then the biggest file first, so the long
+    # pole starts at once; printing is by sorted name regardless.
+    order = _start_order(paths, weights)
     failed = 0
     first_rc = 0
     total = 0
