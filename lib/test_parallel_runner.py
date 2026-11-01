@@ -609,8 +609,10 @@ class ExclusivityTests(Fixture):
         declared = {
             p.name for p in (ROOT / "lib").glob("test_*.py")
             if "udp:54321" in runner._exclusive_names(str(p))}
+        # test_miio_probe.py does not bind it; it needs it to be silent, which
+        # is the same claim on the port.
         for name in ("test_bindlocal54321.py", "test_loglimit.py",
-                     "test_run.py"):
+                     "test_miio_probe.py", "test_run.py"):
             with self.subTest(module=name):
                 self.assertIn(name, declared)
 
