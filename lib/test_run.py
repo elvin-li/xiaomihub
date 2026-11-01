@@ -342,6 +342,16 @@ class LanUnitProcess(unittest.TestCase):
         # take host :80 from this suite.
         env.setdefault("MESH_ICON_HOST", "127.0.0.1")
         env.setdefault("MESH_ICON_PORT", "0")
+        # The unit's workers keep a pidfile and a bind-state file under
+        # <root>/data/local, and with no XIAOMIHUB_ROOT the root is this
+        # checkout: a run left mdns-advertise.pid and miio-lan.bind in the
+        # store the live services use. Each has an environment override;
+        # assigned, not defaulted, so an exported value cannot send them back.
+        state = tempfile.mkdtemp(prefix="xh-lan-state-")
+        self.addCleanup(shutil.rmtree, state, True)
+        env["XH_MDNS_ADVERTISE_PIDFILE"] = os.path.join(state, "mdns-advertise.pid")
+        env["XH_MDNS_OBSERVER_PIDFILE"] = os.path.join(state, "mdns-observer.pid")
+        env["XH_MIIO_LAN_BIND_STATE"] = os.path.join(state, "miio-lan.bind")
         env.update(extra_env)
         proc = subprocess.Popen(
             cmd or [sys.executable, "-u", str(REPO / "lan" / "run.py")],
