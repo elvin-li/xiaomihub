@@ -34,9 +34,11 @@ where it happens to be installed.
 """
 import ast
 import json
+import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -2458,6 +2460,53 @@ class SuiteReachabilityTests(unittest.TestCase):
                          if str(Path(rel).parent) == directory
                          and Path(rel).match(glob)]
                 self.assertTrue(found, f"{directory} holds no test modules")
+
+    # Loads each root whole, then one file at a time, in a fresh interpreter
+    # (importing every test module here would leave them in this process).
+    # Nothing is run: countTestCases() on the loaded suite.
+    _EQUIVALENCE_PROBE = (
+        "import json, sys, unittest\n"
+        "from pathlib import Path\n"
+        "out = {}\n"
+        "for directory, glob in json.loads(sys.argv[1]):\n"
+        "    d = Path(sys.argv[2]) / directory\n"
+        "    whole = unittest.TestLoader().discover(str(d), glob)\n"
+        "    parts = {p.name: unittest.TestLoader().discover(str(d), p.name)\n"
+        "             .countTestCases()\n"
+        "             for p in sorted(d.glob(glob)) if p.is_file()}\n"
+        "    out[directory] = [whole.countTestCases(), parts]\n"
+        "print(json.dumps(out))\n")
+
+    def test_running_a_root_a_module_at_a_time_loses_no_case(self):
+        """scripts/test-parallel.py runs each module on its own; none may shrink.
+
+        A module that loads under the whole root and not alone -- one that
+        leans on a sibling having put a name on sys.path or in sys.modules
+        first -- would drop out of a per-module run as a failed import or as
+        fewer cases, and the root's total would still be a plausible number.
+        So the case count `discover` finds for each root has to equal the sum
+        of what each of its files yields by itself.
+        """
+        roots = self._roots()
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.pathsep.join(
+            [str(ROOT / "lib"), str(ROOT)])
+        res = subprocess.run(
+            [sys.executable, "-c", self._EQUIVALENCE_PROBE,
+             json.dumps(roots), str(ROOT)],
+            capture_output=True, text=True, timeout=300, env=env,
+            cwd=str(ROOT))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        counts = json.loads(res.stdout.strip().splitlines()[-1])
+        self.assertEqual(sorted(counts), sorted(d for d, _g in roots))
+        for directory, (whole, parts) in counts.items():
+            with self.subTest(root=directory):
+                self.assertTrue(parts, f"{directory} holds no test modules")
+                self.assertGreater(whole, 0)
+                self.assertEqual(
+                    sum(parts.values()), whole,
+                    f"{directory}: the root loads {whole} cases whole but its "
+                    f"modules load {sum(parts.values())} one by one: {parts}")
 
     def test_the_scan_sees_a_module_outside_every_root(self):
         """The fixture is the file that was actually verified to be skipped."""

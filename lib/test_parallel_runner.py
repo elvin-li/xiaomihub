@@ -1,0 +1,663 @@
+"""The promises scripts/test-parallel.py and scripts/test.sh make about a run.
+
+scripts/test.sh used to run five `unittest discover` roots one after another
+and `exit` at the first root that failed, so a red lib suite meant the mesh,
+lan, ot and scripts suites never ran. It now runs every root, each root a
+module at a time in separate processes, and these cases hold the parts of
+that which are easy to get wrong and silent when they are:
+
+  * a module that exits 0 without a `Ran N tests` line is a failure, not a
+    pass, and prints no `Ran` total that would let the floor count it;
+  * a hanging module is killed with the processes its tests started, and so
+    is every worker when the run is interrupted;
+  * the output is the same at -j 1 and -j 4 apart from the timings;
+  * every root runs, and the status is the first non-zero one.
+
+Everything runs against small fixture trees built in a temporary directory.
+Nothing here starts the real suite, opens a socket or leaves the machine.
+"""
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS = ROOT / "scripts"
+PARALLEL = SCRIPTS / "test-parallel.py"
+
+# The environment test_xh_help.py gives every python entrypoint: the
+# interpreter's own directory, then the system's, and nothing else.
+BARE_ENV = {
+    "PATH": os.pathsep.join(
+        [str(Path(sys.executable).resolve().parent), "/usr/bin", "/bin"]),
+    "XH_OFFLINE": "1",
+}
+
+_TIMING_RE = re.compile(r"[0-9]+\.[0-9]+s")
+_ROOTS = ("lib", "mesh", "lan", "ot", "scripts")
+
+
+def passing(count):
+    body = "".join(
+        "    def test_case_%d(self):\n        self.assertTrue(True)\n" % i
+        for i in range(count))
+    return "import unittest\n\n\nclass Cases(unittest.TestCase):\n" + body
+
+
+FAILING = textwrap.dedent("""\
+    import unittest
+
+
+    class Cases(unittest.TestCase):
+        def test_ok(self):
+            self.assertTrue(True)
+
+        def test_breaks(self):
+            self.assertEqual("left-marker-7731", "right-marker-7731")
+    """)
+
+BROKEN_IMPORT = "import no_such_module_for_the_runner_test\n"
+
+# Exits 0 from inside the import, before unittest can print anything.
+NO_SUMMARY = "import os\nos._exit(0)\n"
+
+KILLS_ITSELF = "import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n"
+
+
+def sleeper(pidfile, seconds=60):
+    """A module that records its own pid and a grandchild's, then waits."""
+    return textwrap.dedent("""\
+        import os, subprocess, time
+
+        child = subprocess.Popen(["sleep", "%(sec)d"])
+        with open(%(pidfile)r, "a") as fh:
+            fh.write("%%d %%d\\n" %% (os.getpid(), child.pid))
+        time.sleep(%(sec)d)
+        """) % {"sec": seconds, "pidfile": str(pidfile)}
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def wait_dead(pids, within=8.0):
+    """The subset of `pids` still alive after `within` seconds."""
+    end = time.monotonic() + within
+    left = list(pids)
+    while left and time.monotonic() < end:
+        left = [p for p in left if alive(p)]
+        if left:
+            time.sleep(0.05)
+    return left
+
+
+def pids_in(pidfile, expect, within=15.0):
+    """Every pid the sleepers wrote, once `expect` lines are there."""
+    end = time.monotonic() + within
+    while time.monotonic() < end:
+        if pidfile.exists():
+            with open(pidfile, encoding="utf-8") as fh:
+                lines = fh.read(65536).split("\n")
+            lines = [ln for ln in lines if ln.strip()]
+            if len(lines) >= expect:
+                return [int(w) for ln in lines for w in ln.split()]
+        time.sleep(0.05)
+    raise AssertionError("workers never wrote their pids to %s" % pidfile)
+
+
+def normalise(text):
+    return _TIMING_RE.sub("N.NNNs", text)
+
+
+def _default_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name).resolve()
+
+    # -- trees -----------------------------------------------------------
+
+    def tree(self, modules, name="lib"):
+        """tmp/<name> holding {file name: source}; returns that directory."""
+        d = self.tmp / name
+        d.mkdir(parents=True, exist_ok=True)
+        for fname, source in modules.items():
+            (d / fname).write_text(source, encoding="utf-8")
+        return d
+
+    def discover(self, d, pattern="test_*.py"):
+        return [sys.executable, "-m", "unittest", "discover",
+                "-s", str(d), "-p", pattern, "-q"]
+
+    def parallel(self, d, *opts, env=None, timeout=120):
+        cmd = [sys.executable, str(PARALLEL), *opts, "--", *self.discover(d)]
+        return subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout,
+            env=env if env is not None else dict(os.environ),
+            stdin=subprocess.DEVNULL)
+
+    # -- a copy of the runner, pointed at fixture roots -------------------
+
+    def runner(self, roots, floors=2):
+        """tmp/runner/scripts/test.sh with fixture roots and small floors.
+
+        test.sh derives ROOT from its own location, so a copy in a tree of
+        our own is the only way to drive it end to end without running the
+        real suite. {root: {file: source}} for the five roots; a root left
+        out gets one passing module so the others stay comparable.
+        """
+        base = self.tmp / "runner"
+        scripts = base / "scripts"
+        scripts.mkdir(parents=True, exist_ok=True)
+        for name in ("test.sh", "test-env.sh", "test-parallel.py"):
+            shutil.copy(SCRIPTS / name, scripts / name)
+        text = (scripts / "test.sh").read_text(encoding="utf-8")
+        text = re.sub(r"(?m)^(MIN_[A-Z]+_TESTS)=[0-9]+$",
+                      lambda m: "%s=%d" % (m.group(1), floors), text)
+        (scripts / "test.sh").write_text(text, encoding="utf-8")
+        for root in _ROOTS:
+            d = base / root
+            d.mkdir(exist_ok=True)
+            for fname, source in roots.get(
+                    root, {"test_%s_default.py" % root: passing(2)}).items():
+                (d / fname).write_text(source, encoding="utf-8")
+        return base
+
+    def bin_dir(self):
+        """A PATH directory whose `python3` is the interpreter running us."""
+        b = self.tmp / "bin"
+        if not b.exists():
+            b.mkdir()
+            (b / "python3").symlink_to(sys.executable)
+            # A bare `mktemp` is the system's own temp directory on macOS,
+            # whatever $TMPDIR says; this one honours it, so the suite log
+            # test.sh makes is somewhere these cases can look.
+            fd = os.open(str(b / "mktemp"),
+                         os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o755)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write('#!/bin/sh\nexec /usr/bin/mktemp "$TMPDIR/tmp.XXXXXX"\n')
+        return b
+
+    def sh_env(self, **extra):
+        tmpdir = self.tmp / "tmpdir"
+        tmpdir.mkdir(exist_ok=True)
+        env = {
+            "PATH": os.pathsep.join([str(self.bin_dir()), "/usr/bin", "/bin"]),
+            "TMPDIR": str(tmpdir),
+            "HOME": str(self.tmp),
+        }
+        env.update(extra)
+        return env
+
+    def run_sh(self, base, *args, env=None, timeout=180):
+        return subprocess.run(
+            ["sh", str(base / "scripts" / "test.sh"), *args],
+            capture_output=True, text=True, timeout=timeout,
+            env=env if env is not None else self.sh_env(),
+            stdin=subprocess.DEVNULL)
+
+    def start_sh(self, base, *args):
+        return subprocess.Popen(
+            ["sh", str(base / "scripts" / "test.sh"), *args],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=self.sh_env(), stdin=subprocess.DEVNULL,
+            preexec_fn=_default_sigint)
+
+    def leftover_logs(self):
+        return sorted(p.name for p in (self.tmp / "tmpdir").iterdir())
+
+
+class ModuleVerdictTests(Fixture):
+    """test-parallel.py on one fixture directory."""
+
+    def test_all_passing_modules_exit_zero_with_the_summed_total(self):
+        d = self.tree({"test_a.py": passing(2), "test_b.py": passing(3),
+                       "test_c.py": passing(5)})
+        res = self.parallel(d, "-j", "3")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertRegex(res.stdout, r"(?m)^ok   lib/test_a\.py  2 cases ")
+        self.assertRegex(res.stdout, r"(?m)^ok   lib/test_b\.py  3 cases ")
+        self.assertRegex(res.stdout, r"(?m)^ok   lib/test_c\.py  5 cases ")
+        self.assertRegex(res.stdout, r"(?m)^Ran 10 tests in [0-9.]+s$")
+        self.assertEqual(res.stdout.rstrip().splitlines()[-1], "OK")
+
+    def test_the_total_is_the_last_ran_line_and_reads_as_unittests_does(self):
+        # suite_floor takes the last `^Ran N tests? in `; a one-case total
+        # has to match the singular spelling it accepts too.
+        d = self.tree({"test_one.py": passing(1)})
+        res = self.parallel(d)
+        ran = re.findall(r"(?m)^Ran ([0-9]+) tests? in ", res.stdout)
+        self.assertEqual(ran, ["1"])
+
+    def test_one_failing_module_fails_the_run_and_the_rest_still_report(self):
+        d = self.tree({"test_a.py": passing(2), "test_b.py": FAILING,
+                       "test_c.py": passing(3)})
+        res = self.parallel(d, "-j", "2")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertRegex(res.stdout, r"(?m)^ok   lib/test_a\.py  2 cases ")
+        self.assertRegex(res.stdout, r"(?m)^ok   lib/test_c\.py  3 cases ")
+        header = res.stdout.index("--- FAIL lib/test_b.py (rc=1) ---")
+        marker = res.stdout.index("right-marker-7731")
+        end = res.stdout.index("--- end lib/test_b.py ---")
+        self.assertLess(header, marker)
+        self.assertLess(marker, end)
+        self.assertIn("FAILED (modules=1)", res.stdout)
+        # The failing module's own summary is earlier than the total.
+        self.assertEqual(
+            re.findall(r"(?m)^Ran ([0-9]+) tests? in ", res.stdout),
+            ["2", "7"])
+
+    def test_a_module_that_fails_at_import_fails_the_run(self):
+        d = self.tree({"test_a.py": passing(2), "test_b.py": BROKEN_IMPORT})
+        res = self.parallel(d)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("--- FAIL lib/test_b.py", res.stdout)
+        self.assertIn("no_such_module_for_the_runner_test", res.stdout)
+
+    def test_exit_zero_without_a_summary_is_a_refusal_and_prints_no_total(self):
+        d = self.tree({"test_a.py": passing(2), "test_b.py": NO_SUMMARY})
+        res = self.parallel(d)
+        self.assertEqual(res.returncode, 1, res.stdout)
+        self.assertIn("--- FAIL lib/test_b.py (rc=0, no 'Ran N tests' summary)",
+                      res.stdout)
+        # suite_floor reads the LAST Ran line; there must not be one that
+        # counts the modules that did report.
+        self.assertNotRegex(res.stdout, r"(?m)^Ran ")
+        self.assertIn("FAILED (modules=1)", res.stdout)
+
+    def test_a_module_killed_by_a_signal_is_a_failure(self):
+        d = self.tree({"test_a.py": passing(2), "test_b.py": KILLS_ITSELF})
+        res = self.parallel(d)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("killed by signal 9", res.stdout)
+        self.assertNotRegex(res.stdout, r"(?m)^Ran ")
+
+    def test_the_status_is_the_first_nonzero_module_in_sorted_order(self):
+        # Module a dies with 5 before unittest can report; module b fails
+        # with 1. Sorted order decides, not which finished first.
+        d = self.tree({
+            "test_a.py": "import os\nos._exit(5)\n",
+            "test_b.py": FAILING,
+        })
+        res = self.parallel(d, "-j", "2")
+        self.assertEqual(res.returncode, 5, res.stdout)
+
+    def test_zero_matches_is_status_two_not_a_pass(self):
+        d = self.tree({"helper.py": "x = 1\n"})
+        res = self.parallel(d)
+        self.assertEqual(res.returncode, 2)
+        self.assertNotRegex(res.stdout, r"(?m)^(Ran|OK)")
+        self.assertIn("no file", res.stderr)
+
+    def test_a_missing_directory_is_status_two(self):
+        res = self.parallel(self.tmp / "absent")
+        self.assertEqual(res.returncode, 2)
+
+    def test_a_command_without_s_and_p_is_refused(self):
+        res = subprocess.run(
+            [sys.executable, str(PARALLEL), "--", sys.executable, "-c", "1"],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("-s DIR and -p PATTERN", res.stderr)
+
+    def test_environment_reaches_the_modules(self):
+        probe = textwrap.dedent("""\
+            import os, unittest
+
+
+            class Cases(unittest.TestCase):
+                def test_env(self):
+                    self.assertEqual(os.environ.get("XH_REQUIRE_OPTIONAL"), "1")
+                    self.assertEqual(os.environ.get("PYTHONPATH"), "probe-path")
+            """)
+        d = self.tree({"test_env.py": probe})
+        env = dict(os.environ, XH_REQUIRE_OPTIONAL="1", PYTHONPATH="probe-path")
+        res = self.parallel(d, env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_verbose_prints_passing_output_and_the_default_does_not(self):
+        noisy = textwrap.dedent("""\
+            import unittest
+
+
+            class Cases(unittest.TestCase):
+                def test_noise(self):
+                    print("chatter-from-a-passing-case")
+            """)
+        d = self.tree({"test_noise.py": noisy})
+        quiet = self.parallel(d)
+        loud = self.parallel(d, "-v")
+        self.assertNotIn("chatter-from-a-passing-case", quiet.stdout)
+        self.assertIn("chatter-from-a-passing-case", loud.stdout)
+
+    def test_output_is_in_sorted_module_order_whichever_finishes_first(self):
+        slow = ("import time, unittest\n\n\nclass Cases(unittest.TestCase):\n"
+                "    def test_slow(self):\n        time.sleep(1.0)\n")
+        d = self.tree({"test_a_slow.py": slow, "test_b_fast.py": passing(1),
+                       "test_c_fast.py": passing(1)})
+        res = self.parallel(d, "-j", "3")
+        names = re.findall(r"(?m)^ok   lib/(test_[a-z_]+\.py)", res.stdout)
+        self.assertEqual(names,
+                         ["test_a_slow.py", "test_b_fast.py", "test_c_fast.py"])
+
+    def test_j1_and_j4_print_the_same_thing_apart_from_the_timings(self):
+        d = self.tree({"test_a.py": passing(2), "test_b.py": FAILING,
+                       "test_c.py": passing(4), "test_d.py": passing(1)})
+        one = self.parallel(d, "-j", "1")
+        four = self.parallel(d, "-j", "4")
+        self.assertEqual(one.returncode, four.returncode)
+        self.assertEqual(normalise(one.stdout), normalise(four.stdout))
+        self.assertIn("FAILED (modules=1)", one.stdout)
+
+    def test_a_pattern_is_matched_without_recursing(self):
+        d = self.tree({"test_top.py": passing(2)})
+        (d / "sub").mkdir()
+        (d / "sub" / "test_nested.py").write_text(passing(9), encoding="utf-8")
+        res = self.parallel(d)
+        self.assertEqual(res.returncode, 0, res.stdout)
+        self.assertIn("Ran 2 tests", res.stdout)
+        self.assertNotIn("nested", res.stdout)
+
+
+class HelpTests(Fixture):
+    def test_help_is_stdout_exit_zero_and_silent_on_stderr_in_a_bare_env(self):
+        for flag in ("-h", "--help"):
+            with self.subTest(flag=flag):
+                res = subprocess.run(
+                    [sys.executable, str(PARALLEL), flag],
+                    capture_output=True, text=True, timeout=60,
+                    cwd=str(ROOT), env=BARE_ENV)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("--module-timeout", res.stdout)
+                self.assertEqual(res.stderr, "")
+
+    def test_the_runner_answers_help_before_it_sources_anything(self):
+        base = self.runner({})
+        for flag in ("-h", "--help"):
+            with self.subTest(flag=flag):
+                res = self.run_sh(base, flag, env=dict(
+                    BARE_ENV, TMPDIR=str(self.tmp)))
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("usage: sh scripts/test.sh", res.stdout)
+                self.assertEqual(res.stderr, "")
+                self.assertNotIn("==>", res.stdout)
+
+    def test_a_bad_jobs_value_or_flag_is_usage_on_stderr_and_status_two(self):
+        base = self.runner({})
+        for args in (("-j", "0"), ("-j", "abc"), ("-j",), ("-j", "-3"),
+                     ("-j", "1000"), ("-j2x",), ("--jobs=0",),
+                     ("--frobnicate",), ("2",)):
+            with self.subTest(args=args):
+                res = self.run_sh(base, *args)
+                self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+                self.assertIn("usage: sh scripts/test.sh", res.stderr)
+                self.assertEqual(res.stdout, "")
+        self.assertEqual(self.leftover_logs(), [])
+
+
+class TimeoutAndSignalTests(Fixture):
+    def test_a_hanging_module_is_killed_with_the_processes_it_started(self):
+        pidfile = self.tmp / "pids"
+        d = self.tree({"test_ok.py": passing(2),
+                       "test_hang.py": sleeper(pidfile)})
+        begin = time.monotonic()
+        res = self.parallel(d, "-j", "2", "--module-timeout", "2")
+        took = time.monotonic() - begin
+        self.assertLess(took, 25, "the timeout did not cut the run short")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("timed out after 2s", res.stdout)
+        self.assertRegex(res.stdout, r"(?m)^ok   lib/test_ok\.py  2 cases ")
+        pids = pids_in(pidfile, 1)
+        self.assertEqual(len(pids), 2)
+        self.assertEqual(wait_dead(pids), [],
+                         "the hung module or its sleeper outlived the run")
+
+    def _signal_the_runner(self, signum, want):
+        pidfile = self.tmp / ("pids-%d" % signum)
+        # A directory per signal: a second tree written into the first one's
+        # directory within the same second would run its stale .pyc.
+        d = self.tree({"test_h1.py": sleeper(pidfile),
+                       "test_h2.py": sleeper(pidfile)}, name="lib%d" % signum)
+        proc = subprocess.Popen(
+            [sys.executable, str(PARALLEL), "-j", "2", "--",
+             *self.discover(d)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            stdin=subprocess.DEVNULL, preexec_fn=_default_sigint)
+        self.addCleanup(proc.kill)
+        pids = pids_in(pidfile, 2)
+        proc.send_signal(signum)
+        try:
+            rc = proc.wait(timeout=30)
+        finally:
+            proc.stdout.close()
+            proc.stderr.close()
+        self.assertEqual(rc, want)
+        self.assertEqual(wait_dead(pids), [],
+                         "workers survived signal %d" % signum)
+
+    def test_sigterm_kills_every_worker_and_exits_143(self):
+        self._signal_the_runner(signal.SIGTERM, 143)
+
+    def test_sigint_kills_every_worker_and_exits_130(self):
+        self._signal_the_runner(signal.SIGINT, 130)
+
+    def test_sighup_and_sigquit_exit_129_and_131(self):
+        self._signal_the_runner(signal.SIGHUP, 129)
+        self._signal_the_runner(signal.SIGQUIT, 131)
+
+
+class RunnerTests(Fixture):
+    """scripts/test.sh itself, on a copy pointed at fixture roots."""
+
+    def test_every_root_passing_is_status_zero_and_each_reports_its_count(self):
+        base = self.runner({})
+        res = self.run_sh(base, "-j", "2")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        for root in _ROOTS:
+            self.assertIn("==> %s test suite" % root, res.stdout)
+            self.assertIn("%s test suite: 2 cases" % root, res.stdout)
+        self.assertEqual(self.leftover_logs(), [])
+
+    def test_a_failing_root_does_not_stop_the_later_roots(self):
+        base = self.runner({"lib": {"test_lib_bad.py": FAILING}})
+        res = self.run_sh(base, "-j", "2")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("right-marker-7731", res.stdout)
+        # Everything after lib ran and reported, though lib was red.
+        for root in ("mesh", "lan", "ot", "scripts"):
+            self.assertIn("==> %s test suite" % root, res.stdout)
+            self.assertIn("%s test suite: 2 cases" % root, res.stdout)
+        self.assertEqual(self.leftover_logs(), [])
+
+    def test_the_status_is_the_first_failing_roots(self):
+        base = self.runner({
+            "lib": {"test_lib_exit.py": "import os\nos._exit(7)\n"},
+            "ot": {"test_ot_exit.py": "import os\nos._exit(9)\n"},
+        })
+        res = self.run_sh(base, "-j", "2")
+        self.assertEqual(res.returncode, 7, res.stdout + res.stderr)
+
+    def test_j1_runs_the_plain_discover_command_and_agrees_on_the_verdict(self):
+        base = self.runner({"mesh": {"test_mesh_bad.py": FAILING}})
+        serial = self.run_sh(base, "-j", "1")
+        parallel = self.run_sh(base, "-j", "4")
+        self.assertNotEqual(serial.returncode, 0)
+        self.assertEqual(serial.returncode, parallel.returncode)
+        # -j 1 is `unittest discover` whole: no per-module "ok" lines.
+        self.assertNotIn("ok   ", serial.stdout)
+        self.assertIn("ok   ", parallel.stdout)
+        for root in ("lib", "lan", "ot", "scripts"):
+            self.assertIn("%s test suite: 2 cases" % root, serial.stdout)
+            self.assertIn("%s test suite: 2 cases" % root, parallel.stdout)
+
+    def test_j2_and_j4_print_the_same_thing_apart_from_the_timings(self):
+        mods = {"test_x.py": passing(3), "test_y.py": passing(1),
+                "test_z.py": passing(2)}
+        base = self.runner({"lib": mods, "mesh": mods})
+        one = self.run_sh(base, "-j", "1")
+        self.assertEqual(one.returncode, 0, one.stdout + one.stderr)
+        self.assertIn("lib test suite: 6 cases", one.stdout)
+        outs = [normalise(self.run_sh(base, *args).stdout)
+                for args in (("-j", "2"), ("-j4",), ("--jobs", "4"),
+                             ("--jobs=3",))]
+        self.assertIn("lib test suite: 6 cases", outs[0])
+        for out in outs[1:]:
+            self.assertEqual(out, outs[0])
+
+    def _jobs_given_to_the_runner(self, cpus, *args):
+        """The -j the runner hands test-parallel.py, or None for plain discover.
+
+        A python3 that reports `cpus` cores, and a test-parallel.py that only
+        echoes the arguments it was given, make the default observable without
+        running anything.
+        """
+        base = self.runner({})
+        (base / "scripts" / "test-parallel.py").write_text(
+            "import sys\n"
+            "print('STUB', ' '.join(sys.argv[1:sys.argv.index('--')]))\n"
+            "print('Ran 99 tests in 0.001s')\n", encoding="utf-8")
+        fake = self.tmp / "fakebin"
+        fake.mkdir(exist_ok=True)
+        shim = fake / "python3"
+        fd = os.open(str(shim), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o755)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write('#!/bin/sh\ncase "$*" in\n'
+                     '  *cpu_count*) echo "$FAKE_CPUS" ;;\n'
+                     '  *) exec "%s" "$@" ;;\nesac\n' % sys.executable)
+        env = self.sh_env(FAKE_CPUS=str(cpus))
+        env["PATH"] = os.pathsep.join([str(fake), "/usr/bin", "/bin"])
+        res = self.run_sh(base, *args, env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        seen = set(re.findall(r"(?m)^STUB -j ([0-9]+)$", res.stdout))
+        if not seen:
+            self.assertNotIn("STUB", res.stdout)
+            return None
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(res.stdout.count("STUB"), 5)
+        return int(seen.pop())
+
+    def test_the_default_is_half_the_cores_at_least_1_and_at_most_6(self):
+        # 1 to 3 cores give one worker, which is the plain discover command.
+        for cpus, want in ((1, None), (2, None), (3, None), (4, 2), (10, 5),
+                           (12, 6), (64, 6)):
+            with self.subTest(cpus=cpus):
+                self.assertEqual(self._jobs_given_to_the_runner(cpus), want)
+
+    def test_an_explicit_value_beats_the_default_in_every_spelling(self):
+        for args in (("-j", "3"), ("-j3",), ("--jobs", "3"), ("--jobs=3",)):
+            with self.subTest(args=args):
+                self.assertEqual(
+                    self._jobs_given_to_the_runner(64, *args), 3)
+        self.assertIsNone(self._jobs_given_to_the_runner(64, "-j", "1"))
+
+    def test_a_deleted_module_trips_the_floor(self):
+        base = self.runner({"lib": {"test_a.py": passing(2),
+                                    "test_b.py": passing(2)}}, floors=4)
+        # Floors of 4 hold every other fixture root (2 cases) below its
+        # own, so the whole tree is short; the lib root is what this checks.
+        (base / "lib" / "test_b.py").unlink()
+        res = self.run_sh(base, "-j", "2")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("lib test suite ran only 2 cases, expected at least 4",
+                      res.stderr)
+        self.assertIn("test modules have gone missing", res.stderr)
+
+    def test_a_root_with_no_summary_is_refused_by_the_floor(self):
+        base = self.runner({"lib": {"test_a.py": passing(2),
+                                    "test_b.py": NO_SUMMARY}})
+        res = self.run_sh(base, "-j", "2")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("--- FAIL lib/test_b.py", res.stdout)
+        # The later roots still ran.
+        self.assertIn("scripts test suite: 2 cases", res.stdout)
+
+    def test_a_failing_lib_does_not_hide_mesh(self):
+        base = self.runner({"lib": {"test_l.py": FAILING},
+                            "mesh": {"test_m.py": passing(5)}}, floors=5)
+        res = self.run_sh(base, "-j", "2")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("==> mesh test suite", res.stdout)
+        self.assertIn("mesh test suite: 5 cases", res.stdout)
+
+    def _signal_the_script(self, signum, want, jobs):
+        pidfile = self.tmp / "pids"
+        base = self.runner({"lib": {"test_h1.py": sleeper(pidfile),
+                                    "test_h2.py": sleeper(pidfile)}})
+        proc = self.start_sh(base, "-j", jobs)
+        self.addCleanup(proc.kill)
+        # -j 1 is one discover process holding both sleepers in turn; it
+        # writes one line, then the second module is never reached.
+        pids = pids_in(pidfile, 2 if jobs != "1" else 1)
+        # The log exists while the root runs.
+        self.assertEqual(len(self.leftover_logs()), 1)
+        proc.send_signal(signum)
+        try:
+            rc = proc.wait(timeout=60)
+        finally:
+            proc.stdout.close()
+            proc.stderr.close()
+        self.assertEqual(rc, want)
+        self.assertEqual(self.leftover_logs(), [],
+                         "the suite log was left behind")
+        if jobs != "1":
+            # -j 1 hands the signal to the one discover process, whose own
+            # grandchildren it never knew about; the parallel runner is
+            # what owns process groups.
+            self.assertEqual(wait_dead(pids), [],
+                             "workers survived signal %d" % signum)
+        else:
+            self.assertEqual(wait_dead(pids[:1]), [])
+
+    def test_sigint_mid_run_removes_the_log_and_leaves_no_worker(self):
+        self._signal_the_script(signal.SIGINT, 130, "2")
+
+    def test_sigterm_mid_run_removes_the_log_and_leaves_no_worker(self):
+        self._signal_the_script(signal.SIGTERM, 143, "2")
+
+    def test_sigterm_at_j1_still_exits_143_and_removes_the_log(self):
+        self._signal_the_script(signal.SIGTERM, 143, "1")
+
+
+class RunnerTextTests(unittest.TestCase):
+    """What test_checked_in_config.py reads out of test.sh, kept true here
+    too, so a rewrite of the runner fails near the code that depends on it."""
+
+    def setUp(self):
+        with open(SCRIPTS / "test.sh", encoding="utf-8") as fh:
+            self.text = fh.read(1 << 20)
+
+    def test_each_root_keeps_one_literal_discover_line(self):
+        found = re.findall(
+            r"""unittest\s+discover\s+-s\s+"\$ROOT/([^"]+)"\s+-p\s+'([^']+)'""",
+            self.text)
+        self.assertEqual(found, [(r, "test_*.py") for r in _ROOTS])
+
+    def test_the_parallel_runner_is_stdlib_only_and_not_discovered(self):
+        self.assertFalse(PARALLEL.name.startswith("test_"))
+        with open(PARALLEL, encoding="utf-8") as fh:
+            src = fh.read(1 << 20)
+        imports = set(re.findall(r"(?m)^(?:import|from)\s+([A-Za-z_][\w.]*)",
+                                 src))
+        stdlib = set(sys.stdlib_module_names)
+        self.assertEqual({m.split(".")[0] for m in imports} - stdlib, set())
+
+
+if __name__ == "__main__":
+    unittest.main()
