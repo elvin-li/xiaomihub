@@ -25,13 +25,20 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
 PARALLEL = SCRIPTS / "test-parallel.py"
+
+# Seconds this module takes, roughly, on a quiet machine (~40). By file size it
+# starts about fifteenth in lib; scripts/test-parallel.py starts a module that
+# declares a weight before the ones that do not (see StartOrderTests).
+XH_TEST_WEIGHT = 45
 
 # The environment test_xh_help.py gives every python entrypoint: the
 # interpreter's own directory, then the system's, and nothing else.
@@ -129,9 +136,24 @@ def _default_sigint():
 
 class Fixture(unittest.TestCase):
     def setUp(self):
+        self._bin_lock = threading.Lock()
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name).resolve()
+
+    def together(self, *calls):
+        """What each zero-argument callable returns, run side by side.
+
+        Most of a case's time here is a child process starting up (test.sh
+        runs five roots, each a runner and a module) or a fixed wait, not
+        this process computing. Runs that only read one fixture tree, or that
+        each have a tree of their own, do not need to queue behind each
+        other. A failure inside a call is raised here, as it would have been
+        in line.
+        """
+        with ThreadPoolExecutor(max_workers=max(1, len(calls))) as pool:
+            futures = [pool.submit(call) for call in calls]
+            return [f.result() for f in futures]
 
     # -- trees -----------------------------------------------------------
 
@@ -156,15 +178,15 @@ class Fixture(unittest.TestCase):
 
     # -- a copy of the runner, pointed at fixture roots -------------------
 
-    def runner(self, roots, floors=2):
-        """tmp/runner/scripts/test.sh with fixture roots and small floors.
+    def runner(self, roots, floors=2, name="runner"):
+        """tmp/<name>/scripts/test.sh with fixture roots and small floors.
 
         test.sh derives ROOT from its own location, so a copy in a tree of
         our own is the only way to drive it end to end without running the
         real suite. {root: {file: source}} for the five roots; a root left
         out gets one passing module so the others stay comparable.
         """
-        base = self.tmp / "runner"
+        base = self.tmp / name
         scripts = base / "scripts"
         scripts.mkdir(parents=True, exist_ok=True)
         for name in ("test.sh", "test-env.sh", "test-parallel.py"):
@@ -184,16 +206,20 @@ class Fixture(unittest.TestCase):
     def bin_dir(self):
         """A PATH directory whose `python3` is the interpreter running us."""
         b = self.tmp / "bin"
-        if not b.exists():
-            b.mkdir()
-            (b / "python3").symlink_to(sys.executable)
-            # A bare `mktemp` is the system's own temp directory on macOS,
-            # whatever $TMPDIR says; this one honours it, so the suite log
-            # test.sh makes is somewhere these cases can look.
-            fd = os.open(str(b / "mktemp"),
-                         os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o755)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write('#!/bin/sh\nexec /usr/bin/mktemp "$TMPDIR/tmp.XXXXXX"\n')
+        # Under a lock: together() calls this from several threads, and two
+        # that both found the directory missing would both make it.
+        with self._bin_lock:
+            if not b.exists():
+                b.mkdir()
+                (b / "python3").symlink_to(sys.executable)
+                # A bare `mktemp` is the system's own temp directory on macOS,
+                # whatever $TMPDIR says; this one honours it, so the suite log
+                # test.sh makes is somewhere these cases can look.
+                fd = os.open(str(b / "mktemp"),
+                             os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o755)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write('#!/bin/sh\nexec /usr/bin/mktemp '
+                             '"$TMPDIR/tmp.XXXXXX"\n')
         return b
 
     def sh_env(self, **extra):
@@ -361,8 +387,8 @@ class ModuleVerdictTests(Fixture):
     def test_j1_and_j4_print_the_same_thing_apart_from_the_timings(self):
         d = self.tree({"test_a.py": passing(2), "test_b.py": FAILING,
                        "test_c.py": passing(4), "test_d.py": passing(1)})
-        one = self.parallel(d, "-j", "1")
-        four = self.parallel(d, "-j", "4")
+        one, four = self.together(lambda: self.parallel(d, "-j", "1"),
+                                  lambda: self.parallel(d, "-j", "4"))
         self.assertEqual(one.returncode, four.returncode)
         self.assertEqual(normalise(one.stdout), normalise(four.stdout))
         self.assertIn("FAILED (modules=1)", one.stdout)
@@ -848,8 +874,8 @@ class RunnerTests(Fixture):
 
     def test_j1_runs_the_plain_discover_command_and_agrees_on_the_verdict(self):
         base = self.runner({"mesh": {"test_mesh_bad.py": FAILING}})
-        serial = self.run_sh(base, "-j", "1")
-        parallel = self.run_sh(base, "-j", "4")
+        serial, parallel = self.together(lambda: self.run_sh(base, "-j", "1"),
+                                         lambda: self.run_sh(base, "-j", "4"))
         self.assertNotEqual(serial.returncode, 0)
         self.assertEqual(serial.returncode, parallel.returncode)
         # -j 1 is `unittest discover` whole: no per-module "ok" lines.
@@ -863,28 +889,39 @@ class RunnerTests(Fixture):
         mods = {"test_x.py": passing(3), "test_y.py": passing(1),
                 "test_z.py": passing(2)}
         base = self.runner({"lib": mods, "mesh": mods})
-        one = self.run_sh(base, "-j", "1")
+        spellings = (("-j", "1"), ("-j", "2"), ("-j4",), ("--jobs", "4"),
+                     ("--jobs=3",))
+        one, *rest = self.together(
+            *[lambda a=a: self.run_sh(base, *a) for a in spellings])
         self.assertEqual(one.returncode, 0, one.stdout + one.stderr)
         self.assertIn("lib test suite: 6 cases", one.stdout)
-        outs = [normalise(self.run_sh(base, *args).stdout)
-                for args in (("-j", "2"), ("-j4",), ("--jobs", "4"),
-                             ("--jobs=3",))]
+        outs = [normalise(res.stdout) for res in rest]
         self.assertIn("lib test suite: 6 cases", outs[0])
         for out in outs[1:]:
             self.assertEqual(out, outs[0])
 
-    def _jobs_given_to_the_runner(self, cpus, *args):
-        """The -j the runner hands test-parallel.py, or None for plain discover.
+    def _jobs_given_to_the_runner(self, *cases):
+        """The -j the runner hands test-parallel.py for each (cpus, args) case,
+        None where it runs plain discover instead.
 
         A python3 that reports `cpus` cores, and a test-parallel.py that only
         echoes the arguments it was given, make the default observable without
-        running anything.
+        running anything. The stand-in answers for both without starting a
+        python (it is a few lines of sh behind a python3 that is a shell
+        script), and the cases run side by side against the one tree: they
+        differ only in the environment they are given.
         """
         base = self.runner({})
+        # The stub test-parallel.py is a shell script; the python3 below hands
+        # it to sh. It prints what the real one would be given before `--`.
         (base / "scripts" / "test-parallel.py").write_text(
-            "import sys\n"
-            "print('STUB', ' '.join(sys.argv[1:sys.argv.index('--')]))\n"
-            "print('Ran 99 tests in 0.001s')\n", encoding="utf-8")
+            "printf STUB\n"
+            "for a in \"$@\"; do\n"
+            "  [ \"$a\" = -- ] && break\n"
+            "  printf ' %s' \"$a\"\n"
+            "done\n"
+            "echo\n"
+            "echo 'Ran 99 tests in 0.001s'\n", encoding="utf-8")
         fake = self.tmp / "fakebin"
         fake.mkdir(exist_ok=True)
         shim = fake / "python3"
@@ -892,32 +929,42 @@ class RunnerTests(Fixture):
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write('#!/bin/sh\ncase "$*" in\n'
                      '  *cpu_count*) echo "$FAKE_CPUS" ;;\n'
+                     '  */test-parallel.py*) exec sh "$@" ;;\n'
                      '  *) exec "%s" "$@" ;;\nesac\n' % sys.executable)
-        env = self.sh_env(FAKE_CPUS=str(cpus))
-        env["PATH"] = os.pathsep.join([str(fake), "/usr/bin", "/bin"])
-        res = self.run_sh(base, *args, env=env)
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        seen = set(re.findall(r"(?m)^STUB -j ([0-9]+)$", res.stdout))
-        if not seen:
-            self.assertNotIn("STUB", res.stdout)
-            return None
-        self.assertEqual(len(seen), 1)
-        self.assertEqual(res.stdout.count("STUB"), 5)
-        return int(seen.pop())
+
+        def one(cpus, args):
+            env = self.sh_env(FAKE_CPUS=str(cpus))
+            env["PATH"] = os.pathsep.join([str(fake), "/usr/bin", "/bin"])
+            res = self.run_sh(base, *args, env=env)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            seen = set(re.findall(r"(?m)^STUB -j ([0-9]+)$", res.stdout))
+            if not seen:
+                self.assertNotIn("STUB", res.stdout)
+                return None
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(res.stdout.count("STUB"), 5)
+            return int(seen.pop())
+
+        return self.together(
+            *[lambda c=c, a=a: one(c, a) for c, a in cases])
 
     def test_the_default_is_half_the_cores_at_least_1_and_at_most_6(self):
         # 1 to 3 cores give one worker, which is the plain discover command.
-        for cpus, want in ((1, None), (2, None), (3, None), (4, 2), (10, 5),
-                           (12, 6), (64, 6)):
+        wants = ((1, None), (2, None), (3, None), (4, 2), (10, 5),
+                 (12, 6), (64, 6))
+        got = self._jobs_given_to_the_runner(*[(c, ()) for c, _ in wants])
+        for (cpus, want), seen in zip(wants, got):
             with self.subTest(cpus=cpus):
-                self.assertEqual(self._jobs_given_to_the_runner(cpus), want)
+                self.assertEqual(seen, want)
 
     def test_an_explicit_value_beats_the_default_in_every_spelling(self):
-        for args in (("-j", "3"), ("-j3",), ("--jobs", "3"), ("--jobs=3",)):
+        spellings = (("-j", "3"), ("-j3",), ("--jobs", "3"), ("--jobs=3",))
+        *given, plain = self._jobs_given_to_the_runner(
+            *[(64, args) for args in spellings], (64, ("-j", "1")))
+        for args, seen in zip(spellings, given):
             with self.subTest(args=args):
-                self.assertEqual(
-                    self._jobs_given_to_the_runner(64, *args), 3)
-        self.assertIsNone(self._jobs_given_to_the_runner(64, "-j", "1"))
+                self.assertEqual(seen, 3)
+        self.assertIsNone(plain)
 
     def test_a_deleted_module_trips_the_floor(self):
         base = self.runner({"lib": {"test_a.py": passing(2),
@@ -1132,17 +1179,23 @@ class LiveStoreGuardTests(Fixture):
     def test_test_sh_passes_the_flag_through_at_every_job_count(self):
         writes = {"lib": {"test_w.py": store_writer(
             ("write", "data/local/x", "1"))}}
-        for args in (("-j", "1"), ("-j", "2")):
+        jobs = (("-j", "1"), ("-j", "2"))
+
+        def run(n, args):
+            # A tree of its own each: the module writes into its checkout.
+            return self.run_sh(self.runner(writes, name="runner%d" % n),
+                               self.FLAG, *args)
+
+        results = self.together(
+            *[lambda n=n, a=a: run(n, a) for n, a in enumerate(jobs)])
+        for args, res in zip(jobs, results):
             with self.subTest(args=args):
-                base = self.runner(writes)
-                res = self.run_sh(base, self.FLAG, *args)
                 self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
                 self.assertIn("created  data/local/x", res.stdout)
                 # The other roots still ran and reported their floors.
                 for root in ("mesh", "lan", "ot", "scripts"):
                     self.assertIn("%s test suite: 2 cases" % root, res.stdout)
-                self.assertEqual(self.leftover_logs(), [])
-                shutil.rmtree(base)
+        self.assertEqual(self.leftover_logs(), [])
 
     def test_test_sh_without_the_flag_does_not_check(self):
         base = self.runner({"lib": {"test_w.py": store_writer(
@@ -1179,8 +1232,12 @@ class LiveStoreGuardTests(Fixture):
         with open(ROOT / ".github" / "workflows" / "tests.yml",
                   encoding="utf-8") as fh:
             text = fh.read(1 << 20)
+        # Both: two workers named rather than left to the image's cores, and
+        # the live-store guard on.
         self.assertRegex(text, r"(?m)^\s+run: sh scripts/test\.sh "
-                               r"--check-live-store\s*$")
+                               r"-j 2 --check-live-store\s*$")
+        self.assertEqual(len(re.findall(r"(?m)^\s+run: sh scripts/test\.sh\b",
+                                        text)), 1)
 
 
 # Reports, as two cases, the dispositions the runner handed its discover

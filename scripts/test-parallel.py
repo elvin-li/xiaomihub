@@ -39,7 +39,7 @@ roughly its seconds on a quiet machine. The runner starts the modules that
 declare a weight first, heaviest first, and the rest after them biggest file
 first, so a long module that lives in a small file (a scan, a build, a wait)
 starts at once instead of at the tail of the queue. It is read the same way,
-from the source with `ast`, and is only an order: a module with no weight, or
+out of the source with `ast`, and is only an order: a module with no weight, or
 a wrong one, runs all the same and prints the same. A weight that is not a
 positive number is a refusal (status 2). Nothing is written to disk to keep
 it; the number is in the file, in review, like XH_TEST_EXCLUSIVE.
