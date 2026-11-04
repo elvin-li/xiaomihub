@@ -106,7 +106,7 @@ export PYTHONPATH="$ROOT/lib:$ROOT"
 # count and that count, so a floor cannot go stale far below the suite, and a
 # floor left above a suite that lost a module fails the run it is in.
 MIN_LIB_TESTS=2100
-MIN_MESH_TESTS=250
+MIN_MESH_TESTS=350
 # The three roots below were not discovered at all until they were added here:
 # 165 tracked cases about miio_pass, prod_splice, mac_run, cloud_bind,
 # helper_client, ota_apply, centralctl_peer, mock_ot and patch-mosq-plugin sat
