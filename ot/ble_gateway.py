@@ -194,6 +194,9 @@ def parse_mibeacon(raw: bytes, rssi: int = -70, fallback_mac: str = "") -> MiBea
                 return None
             pos += 2
 
+    rval = int(rssi)
+    if rval >= 0 or rval < -127:
+        rval = -75
     return MiBeaconFrame(
         version=version,
         frame_ctrl=fctrl,
@@ -205,7 +208,7 @@ def parse_mibeacon(raw: bytes, rssi: int = -70, fallback_mac: str = "") -> MiBea
         has_object=has_obj,
         is_mesh=is_mesh,
         payload=raw[pos:],
-        rssi=max(-127, min(0, int(rssi))),
+        rssi=rval,
     )
 
 
@@ -319,7 +322,8 @@ class BleGatewayState:
         self.authed: dict[str, AuthedDevice] = {}  # mac -> AuthedDevice
         self.denied: dict[str, float] = {}  # mac -> expires_at
         self.prods: dict[int, ProdRules] = {}  # pdid -> ProdRules
-        self._pending_auth: dict[str, int] = {}  # mac -> pdid
+        self._pending_auth: dict[str, tuple[int, int, float]] = {}  # mac -> (pdid, rssi, seen_at)
+        self._pending_rssi: dict[str, int] = {}  # mac -> rssi while query_dev_list is inflight
         self._inflight: dict[int, tuple[str, object]] = {}  # req_id -> (kind, meta)
         self._last_query_flush: float = 0.0
         self.frames_rx: int = 0
@@ -346,6 +350,7 @@ class BleGatewayState:
             self.authed.clear()
             self.denied.clear()
             self._pending_auth.clear()
+            self._pending_rssi.clear()
         if not self.mesh_enabled:
             self.mesh.clear()
             self.pending_proxy_tx.clear()
@@ -400,9 +405,26 @@ class BleGatewayState:
             kind, meta = self._inflight.pop(req_id)
             result = msg.get("result")
             if kind == "query_dev_list" and isinstance(result, dict):
-                self._on_dev_list_result(result, now, out)
+                self._on_dev_list_result(result, now, wall_ts, out)
             elif kind == "query_prod" and isinstance(result, dict) and isinstance(meta, int):
                 self._on_prod_result(meta, result, now)
+            elif kind == "keep_alive":
+                if isinstance(result, dict):
+                    intvl = result.get("intvl")
+                    _evt_log(f"keepalive ack count={meta} intvl={intvl}")
+                    flt = result.get("filter")
+                    if isinstance(flt, list):
+                        for item in flt:
+                            if not isinstance(item, dict):
+                                continue
+                            fmac = str(item.get("mac") or "").strip().upper()
+                            fttl = item.get("ttl")
+                            if _MAC_RE.fullmatch(fmac):
+                                ttl_s = float(fttl) if isinstance(fttl, (int, float)) and 60 <= fttl <= 86400 else _DENIED_TTL_S
+                                self.denied[fmac] = now + ttl_s
+                elif isinstance(msg.get("error"), dict):
+                    err = msg["error"]
+                    log(f"keepalive error code={err.get('code')} msg={err.get('message')}")
             elif kind == "mesh_ctl_info" and isinstance(result, dict) and self.mesh_enabled:
                 if self.mesh.load_ctl_info(result, seq_seed=max(1, wall_ts)):
                     log("Mesh 2.0 keys loaded in RAM (NetworkID verified; GATT Proxy ready)")
@@ -471,6 +493,9 @@ class BleGatewayState:
         elif method in ("miIO.ble_bind_notified", "miIO.ble_unbind_notified"):
             self.denied.clear()
             out.append({"id": req_id, "result": ["ok"]})
+        elif method == "miIO.get_subdev_list":
+            items = [{"did": d.did, "rssi": d.last_rssi, "online": True} for d in self.authed.values()]
+            out.append({"id": req_id, "result": {"devices": items, "next_offset": -1}})
         elif method == "miIO.ble_mesh_raw_data" and self.mesh_enabled and self.mesh.keys_ready:
             params = msg.get("params")
             sent = False
@@ -490,8 +515,15 @@ class BleGatewayState:
             out.append({"id": req_id, "result": ["ok"] if sent else {"code": -1}})
         return out
 
-    def _on_dev_list_result(self, result: dict, now: float, out: list[dict]) -> None:
+    def _on_dev_list_result(
+        self,
+        result: dict,
+        now: float,
+        wall_ts: int,
+        out: list[dict],
+    ) -> None:
         authed_list = result.get("authed_devs")
+        first_ka_items: list[dict] = []
         if isinstance(authed_list, list):
             for entry in authed_list:
                 if not isinstance(entry, dict):
@@ -509,6 +541,7 @@ class BleGatewayState:
                 ttl = entry.get("ttl")
                 ttl_s = float(ttl) if isinstance(ttl, (int, float)) and 60 <= ttl <= 86400 else _DEFAULT_AUTH_TTL_S
                 spec_sup = bool(entry.get("spec_supported"))
+                seen_rssi = self._pending_rssi.pop(mac, -75)
                 prev = self.authed.get(mac)
                 if prev is not None:
                     prev.did = did
@@ -527,14 +560,25 @@ class BleGatewayState:
                         beaconkey=bkey,
                         spec_supported=spec_sup,
                         expires_at=now + ttl_s,
+                        last_rssi=seen_rssi,
                         last_seen=now,
+                        last_keepalive=now if wall_ts > 0 else 0.0,
                     )
-                    log(f"authorized BLE child pdid={pdid} spec={int(spec_sup)} total_authed={len(self.authed)}")
+                    log(f"authorized BLE child pdid={pdid} spec={int(spec_sup)} rssi={seen_rssi} total_authed={len(self.authed)}")
+                    if wall_ts > 0:
+                        first_ka_items.append({"did": did, "rssi": seen_rssi, "ts": wall_ts})
                 self.denied.pop(mac, None)
                 if pdid not in self.prods or self.prods[pdid].expires_at <= now:
                     rid = self.next_id()
                     self._inflight[rid] = ("query_prod", pdid)
                     out.append({"id": rid, "method": "_sync.ble_query_prod", "params": {"pdid": pdid}})
+
+        if first_ka_items:
+            rid = self.next_id()
+            self.keepalives_sent += len(first_ka_items)
+            self._inflight[rid] = ("keep_alive", len(first_ka_items))
+            out.append({"id": rid, "method": "_sync.ble_keep_alive", "uptype": 3, "params": first_ka_items})
+            _evt_log(f"keepalive(first,uptype=3) count={len(first_ka_items)}")
 
         denied_list = result.get("denied_devs")
         if isinstance(denied_list, list):
@@ -542,6 +586,7 @@ class BleGatewayState:
                 if not isinstance(entry, dict):
                     continue
                 mac = str(entry.get("mac") or "").strip().upper()
+                self._pending_rssi.pop(mac, None)
                 if _MAC_RE.fullmatch(mac):
                     if len(self.denied) >= _MAX_CACHED_DEVS * 4:
                         self.denied.clear()
@@ -587,25 +632,27 @@ class BleGatewayState:
         dev = self.authed.get(mac)
         if dev is None or dev.expires_at <= now:
             if mac not in self._pending_auth and len(self._pending_auth) < 32:
-                self._pending_auth[mac] = frame.pdid
+                self._pending_auth[mac] = (frame.pdid, frame.rssi, now)
             return []
 
         dev.last_seen = now
         dev.last_rssi = frame.rssi
 
-        # Fast first-time keepalive so Mi Home App displays the device quickly
+        # First-time keepalive (uptype=3, matches miio_bt mible_gateway_first_time_keep_alive)
         if dev.last_keepalive <= 0.0:
             dev.last_keepalive = now
             self.keepalives_sent += 1
+            rid = self.next_id()
+            self._inflight[rid] = ("keep_alive", 1)
             out.append(
                 {
-                    "id": self.next_id(),
+                    "id": rid,
                     "method": "_sync.ble_keep_alive",
-                    "uptype": 0,
+                    "uptype": 3,
                     "params": [{"did": dev.did, "rssi": dev.last_rssi, "ts": wall_ts}],
                 }
             )
-            _evt_log(f"keepalive(first) pdid={dev.pdid} rssi={dev.last_rssi}")
+            _evt_log(f"keepalive(first,uptype=3) pdid={dev.pdid} rssi={dev.last_rssi}")
 
         if not frame.has_object or not frame.payload:
             return out
@@ -716,15 +763,17 @@ class BleGatewayState:
 
         # Layer 1: Batch unknown MACs into one _sync.ble_query_dev_list RPC
         if self._pending_auth and (now - self._last_query_flush) >= _QUERY_BATCH_INTERVAL_S:
-            batch = [{"pdid": pdid, "mac": mac} for mac, pdid in list(self._pending_auth.items())[:16]]
-            for item in batch:
-                self._pending_auth.pop(item["mac"], None)
+            batch = []
+            for mac, (pdid, rssi, _seen) in list(self._pending_auth.items())[:16]:
+                self._pending_auth.pop(mac, None)
+                self._pending_rssi[mac] = rssi
+                batch.append({"pdid": pdid, "mac": mac})
             rid = self.next_id()
             self._inflight[rid] = ("query_dev_list", len(batch))
             out.append({"id": rid, "method": "_sync.ble_query_dev_list", "params": {"devices": batch}})
             self._last_query_flush = now
 
-        # Periodic keepalives & offline eviction for authorized devices
+        # Periodic keepalives (uptype=2) & offline eviction for authorized devices
         ka_items: list[dict] = []
         off_items: list[dict] = []
         drop_macs: list[str] = []
@@ -732,7 +781,7 @@ class BleGatewayState:
             if (now - dev.last_seen) >= self.offline_s:
                 off_items.append({"did": dev.did, "rssi": dev.last_rssi, "ts": wall_ts})
                 drop_macs.append(mac)
-            elif (now - dev.last_keepalive) >= self.keepalive_s and (now - dev.last_seen) < self.keepalive_s * 3:
+            elif (now - dev.last_keepalive) >= self.keepalive_s:
                 dev.last_keepalive = now
                 ka_items.append({"did": dev.did, "rssi": dev.last_rssi, "ts": wall_ts})
 
@@ -740,9 +789,14 @@ class BleGatewayState:
             self.authed.pop(mac, None)
 
         if ka_items:
-            self.keepalives_sent += len(ka_items)
-            out.append({"id": self.next_id(), "method": "_sync.ble_keep_alive", "uptype": 0, "params": ka_items})
-            _evt_log(f"keepalive count={len(ka_items)}")
+            # Batch at most 10 per RPC like miio_bt (0x4207e0 cmp w21, #0x9)
+            for idx in range(0, len(ka_items), 10):
+                chunk = ka_items[idx : idx + 10]
+                rid = self.next_id()
+                self.keepalives_sent += len(chunk)
+                self._inflight[rid] = ("keep_alive", len(chunk))
+                out.append({"id": rid, "method": "_sync.ble_keep_alive", "uptype": 2, "params": chunk})
+            _evt_log(f"keepalive(uptype=2) count={len(ka_items)}")
         if off_items:
             out.append({"id": self.next_id(), "method": "_sync.ble_dev_offline", "params": {"list": off_items}})
             log(f"offline count={len(off_items)}")

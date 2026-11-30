@@ -116,7 +116,7 @@ class BleGatewayStateTests(unittest.TestCase):
         self.assertEqual(out[0]["method"], "_sync.ble_query_dev_list")
         q_id = out[0]["id"]
 
-        # 2. Cloud authorizes device + returns denied neighbor; gateway requests prod rules
+        # 2. Cloud authorizes device + returns denied neighbor; gateway requests prod rules + immediate uptype=3 keepalive
         follow = st.handle_downlink(
             {
                 "id": q_id,
@@ -135,9 +135,10 @@ class BleGatewayStateTests(unittest.TestCase):
                 },
             },
             now=16.0,
+            wall_ts=1700000016,
         )
-        self.assertEqual(len(follow), 1)
-        self.assertEqual(follow[0]["method"], "_sync.ble_query_prod")
+        self.assertEqual([f["method"] for f in follow], ["_sync.ble_query_prod", "_sync.ble_keep_alive"])
+        self.assertEqual(follow[1]["uptype"], 3)
         st.handle_downlink(
             {
                 "id": follow[0]["id"],
@@ -152,16 +153,21 @@ class BleGatewayStateTests(unittest.TestCase):
         self.assertEqual(st.ingest_frame(nb, now=17.0, wall_ts=1700000017), [])
         self.assertEqual(st.tick(now=25.0, wall_ts=1700000025), [])
 
-        # 4. Authorized device emits fast first keepalive + decrypted _async.ble_event
+        # 4. Authorized device emits decrypted _async.ble_event
         rpcs = st.ingest_frame(frame, now=26.0, wall_ts=1700000026)
         methods = [r["method"] for r in rpcs]
-        self.assertEqual(methods, ["_sync.ble_keep_alive", "_async.ble_event"])
-        self.assertEqual(rpcs[1]["params"]["evt"], [{"eid": 15, "edata": "01"}])
+        self.assertEqual(methods, ["_async.ble_event"])
+        self.assertEqual(rpcs[0]["params"]["evt"], [{"eid": 15, "edata": "01"}])
 
-        # 5. Duplicate frame counter suppressed
+        # 5. Periodic tick emits uptype=2 keepalive even if device stayed quiet for >180s
+        ka_rpcs = st.tick(now=260.0, wall_ts=1700000260)
+        self.assertEqual([r["method"] for r in ka_rpcs], ["_sync.ble_keep_alive"])
+        self.assertEqual(ka_rpcs[0]["uptype"], 2)
+
+        # 6. Duplicate frame counter suppressed
         self.assertEqual(st.ingest_frame(frame, now=27.0, wall_ts=1700000027), [])
 
-        # 6. Long silence emits _sync.ble_dev_offline
+        # 7. Long silence emits _sync.ble_dev_offline
         off_rpcs = st.tick(now=2000.0, wall_ts=1700002000)
         self.assertTrue(any(r["method"] == "_sync.ble_dev_offline" for r in off_rpcs))
 

@@ -110,7 +110,9 @@ def extract_mibeacon_datagram(
             mac = fallback_mac.upper()
         else:
             continue
-        rval = max(-127, min(0, int(rssi))) if isinstance(rssi, int) else -70
+        rval = int(rssi) if isinstance(rssi, int) and not isinstance(rssi, bool) else -75
+        if rval >= 0 or rval < -127:
+            rval = -75
         payload = json.dumps(
             {"m": mac, "p": pdid, "r": rval, "d": data.hex()},
             separators=(",", ":"),
