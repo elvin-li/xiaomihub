@@ -100,10 +100,14 @@ build_image() {
   fi
   STAGE="$(mktemp -d)"
   trap 'rm -rf "$STAGE"' EXIT
-  mkdir -p "$STAGE/image" "$STAGE/scripts"
+  mkdir -p "$STAGE/image" "$STAGE/scripts" "$STAGE/ot" "$STAGE/lib"
   cp "$ROOT/Containerfile.apple" "$STAGE/Containerfile"
   cp "$ROOT/image/armv7_image.tar" "$STAGE/image/armv7_image.tar"
   cp "$ROOT/scripts/apple-container-init.sh" "$STAGE/scripts/apple-container-init.sh"
+  cp "$ROOT/ot/linux_ota_apply.py" "$STAGE/ot/linux_ota_apply.py"
+  cp "$ROOT/ot/apple_ota_apply.py" "$STAGE/ot/apple_ota_apply.py"
+  cp "$ROOT/ot/ota_apply.py" "$STAGE/ot/ota_apply.py"
+  cp "$ROOT/lib/loglimit.py" "$STAGE/lib/loglimit.py"
   echo "apple-up: building $IMAGE (linux/arm64 + qemu-arm + miot_central rootfs)..."
   container build --arch arm64 -t "$IMAGE" -f "$STAGE/Containerfile" "$STAGE"
   rm -rf "$STAGE"
@@ -151,8 +155,8 @@ start_hostd() {
   [ "${XH_OTA_APPLY:-1}" = "0" ] && return 0
   stop_hostd
   mkdir -p "$ROOT/data/local" "$ROOT/data/log"
-  PYTHONPATH="$ROOT/lib:$ROOT/lan:$ROOT/ot:$ROOT" XIAOMIHUB_ROOT="$ROOT" \
-    nohup python3 -O -u "$ROOT/lan/apple_hostd.py" >>"$HOSTD_LOGFILE" 2>&1 </dev/null &
+  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$ROOT/lib:$ROOT/lan:$ROOT/ot:$ROOT" XIAOMIHUB_ROOT="$ROOT" \
+    nohup python3 -OO -u "$ROOT/lan/apple_hostd.py" >>"$HOSTD_LOGFILE" 2>&1 </dev/null &
   printf '%s\n' "$!" >"$HOSTD_PIDFILE"
   echo "apple-hostd: started (pid $!, log $HOSTD_LOGFILE)"
 }

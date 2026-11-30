@@ -334,7 +334,9 @@ class PayloadTests(unittest.TestCase):
 
     def test_topo_info_response_has_wired_uplink_and_magic(self):
         with patch.dict(
-            os.environ, {CAP_LAN_MAC_ENV: TEST_CAP_LAN_MAC}, clear=False
+            os.environ,
+            {CAP_LAN_MAC_ENV: TEST_CAP_LAN_MAC, "XH_ETH_SPEED_IFACE": "nonexistent0"},
+            clear=False,
         ):
             body = topo_info_response_message(TEST_IDENT, magic=7)
         self.assertIsNotNone(body)

@@ -20,6 +20,7 @@ import os
 import select
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -258,6 +259,75 @@ class CentralTcpSplice:
             self.close()
 
 
+def _start_geek_nginx(port: int) -> subprocess.Popen | None:
+    """Start ultra-lean single-process nginx (`master_process off`, ~2 MB ANON)."""
+    nginx_bin = Path("/usr/sbin/nginx")
+    if port <= 0 or not nginx_bin.is_file():
+        return None
+    for d in ("/run/nginx", "/tmp/nginx_body", "/tmp/nginx_proxy"):
+        try:
+            Path(d).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+    conf = (
+        "master_process off;\n"
+        "worker_processes 1;\n"
+        "daemon off;\n"
+        "pid /tmp/geek_nginx.pid;\n"
+        "error_log /dev/null crit;\n"
+        "events { worker_connections 32; }\n"
+        "http {\n"
+        "    access_log off;\n"
+        "    gzip off;\n"
+        "    client_body_temp_path /tmp/nginx_body;\n"
+        "    proxy_temp_path /tmp/nginx_proxy;\n"
+        "    fastcgi_temp_path /tmp/nginx_body;\n"
+        "    uwsgi_temp_path /tmp/nginx_body;\n"
+        "    scgi_temp_path /tmp/nginx_body;\n"
+        "    server {\n"
+        f"        listen {port};\n"
+        "        proxy_ssl_verify on;\n"
+        "        proxy_ssl_verify_depth 5;\n"
+        "        proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;\n"
+        "        proxy_ssl_protocols TLSv1.2 TLSv1.3;\n"
+        "        resolver 223.5.5.5 114.114.114.114 1.1.1.1 ipv6=off;\n"
+        "        resolver_timeout 10s;\n"
+        "        set $upstream_endpoint cnbj1.fds.api.xiaomi.com/mijia-tob/prod/ai-config/ai-config-v5;\n"
+        '        if ($request_uri ~* "(<|>|%3c|%3e|%3C|%3E|<script|</script)") { return 400 "Bad Request"; }\n'
+        "        location = / {\n"
+        '            add_header Cache-Control "max-age=0, no-cache, no-store, must-revalidate";\n'
+        '            add_header Pragma "no-cache";\n'
+        '            add_header x-mijia-geek-version "2.0.0";\n'
+        "            proxy_pass https://$upstream_endpoint/index.html;\n"
+        "            limit_except GET HEAD { deny all; }\n"
+        "        }\n"
+        "        location / {\n"
+        '            add_header Cache-Control "max-age=0, no-cache, no-store, must-revalidate";\n'
+        '            add_header Pragma "no-cache";\n'
+        '            add_header x-mijia-geek-version "2.0.0";\n'
+        "            proxy_pass https://$upstream_endpoint/$request_uri;\n"
+        "            limit_except GET HEAD { deny all; }\n"
+        "        }\n"
+        "        location = /centrallinkws/ {\n"
+        "            proxy_pass http://127.0.0.1:18765;\n"
+        "            proxy_http_version 1.1;\n"
+        "            proxy_set_header Upgrade $http_upgrade;\n"
+        '            proxy_set_header Connection "Upgrade";\n'
+        "            proxy_set_header Host $host;\n"
+        "            proxy_read_timeout 86400s;\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+    )
+    conf_path = Path("/tmp/geek_nginx.conf")
+    conf_path.write_text(conf, encoding="utf-8")
+    return subprocess.Popen(
+        [str(nginx_bin), "-c", str(conf_path)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
 def _run_worker(fn, name: str, stop: threading.Event, *, fatal: bool = False) -> None:
     try:
         fn()
@@ -306,6 +376,7 @@ def main(argv: list[str] | None = None) -> int:
     closers: list = [luci_shim.close, central_link.close, centralctl_peer.close]
     threads: list[threading.Thread] = []
     miio_proc = None
+    nginx_proc = None
     mesh_server = None
 
     try:
@@ -508,6 +579,27 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
 
+        # 7. Single-process native nginx for Geek UI + /centrallinkws/ (~2 MB ANON)
+        raw_geek = (os.environ.get("XH_GEEK_NGINX_PORT") or "").strip()
+        if not raw_geek:
+            raw_geek = str(hubconf.get("local.geek_ui_port", "18086") or "18086").strip()
+        geek_port = int(raw_geek) if raw_geek.isascii() and raw_geek.isdigit() and 0 <= int(raw_geek) <= 65535 else 18086
+        if geek_port > 0:
+            try:
+                nginx_proc = _start_geek_nginx(geek_port)
+            except OSError as exc:
+                log(f"geek UI nginx skipped: {exc}")
+            if nginx_proc is not None:
+                threads.append(
+                    threading.Thread(
+                        target=ot_run._watch_proc,
+                        args=(nginx_proc, stop, "geek_nginx"),
+                        name="geek_nginx",
+                        daemon=True,
+                    )
+                )
+                log(f"geek UI nginx started (single-process, port={geek_port})")
+
         for t in threads:
             t.start()
         gc.collect()
@@ -518,6 +610,7 @@ def main(argv: list[str] | None = None) -> int:
         stop.set()
     finally:
         stop.set()
+        ot_run._stop_proc(nginx_proc)
         ot_run._stop_proc(miio_proc)
         for fn in closers:
             try:

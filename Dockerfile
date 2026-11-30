@@ -2,21 +2,27 @@ ARG BUILD_FROM=public.ecr.aws/docker/library/alpine:3.20
 FROM ${BUILD_FROM}
 
 LABEL org.opencontainers.image.title="XiaomiHub" \
-      org.opencontainers.image.description="Lightweight Xiaomi Central Hub backup sidecar (~28 MB RAM) for ARM/x86 Linux Docker and Home Assistant OS" \
+      org.opencontainers.image.description="Lightweight Xiaomi Central Hub backup sidecar (~24 MB RAM) for ARM/x86 Linux Docker and Home Assistant OS" \
       org.opencontainers.image.source="https://github.com/elvin-li/xiaomihub"
 
-# Native musl Alpine runtime (~25-30 MB RAM total, zero idle qemu-arm).
+ENV PYTHONDONTWRITEBYTECODE=1
+
+# Native musl Alpine runtime (~22-24 MB private RAM, zero idle qemu-arm).
 # Install qemu-arm only on non-armv7 hosts so on-demand vendor armv7 OTA works;
 # native armv7 ARM boxes execute armv7 binaries without emulation.
 RUN apk add --no-cache \
       python3 \
       py3-cryptography \
-      openssl \
       ca-certificates \
       nginx \
       mosquitto \
     && ARCH="$(uname -m)" \
     && case "$ARCH" in armv7*|armhf) ;; *) apk add --no-cache qemu-arm || true ;; esac \
+    && find /usr/lib/python3* -depth \( -name '__pycache__' -o -name '*.pyc' -o -name '*.pyo' \) -exec rm -rf {} + \
+    && rm -rf /usr/lib/python3*/test /usr/lib/python3*/unittest /usr/lib/python3*/pydoc_data \
+              /usr/lib/python3*/idlelib /usr/lib/python3*/tkinter /usr/lib/python3*/turtledemo \
+              /usr/lib/python3*/ensurepip /usr/lib/python3*/lib2to3 \
+              /usr/share/man /usr/share/doc /usr/share/info \
     && mkdir -p /app /data /run/nginx /.tools
 
 WORKDIR /app
@@ -41,6 +47,6 @@ RUN find /app -name 'test_*.py' -delete \
 VOLUME ["/data"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD python3 -c "import os, urllib.request; p = os.environ.get('LUCI_PORT', '18088'); urllib.request.urlopen(f'http://127.0.0.1:{p}/cgi-bin/luci/api/xqsystem/init_info', timeout=3).read(16)" || exit 1
+  CMD python3 -OO -c "import os, urllib.request; p = os.environ.get('LUCI_PORT', '18088'); urllib.request.urlopen(f'http://127.0.0.1:{p}/cgi-bin/luci/api/xqsystem/init_info', timeout=3).read(16)" || exit 1
 
 ENTRYPOINT ["/app/scripts/docker-entrypoint.sh"]

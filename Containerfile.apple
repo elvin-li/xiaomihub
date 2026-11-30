@@ -1,20 +1,32 @@
 FROM public.ecr.aws/docker/library/alpine:3.20
 
-RUN apk add --no-cache \
-    qemu-arm \
-    python3 \
-    py3-cryptography \
-    openssl \
-    iproute2 \
-    ca-certificates \
-    nginx \
-    mosquitto
+ENV PYTHONDONTWRITEBYTECODE=1
 
-RUN mkdir -p /opt/miot_rootfs /work /.tools/miio /run/nginx
+# Pure-native arm64 runtime + on-demand qemu-arm/mosquitto (0 MB idle).
+# Uses Alpine BusyBox built-in `ip` (no iproute2) and Python SSL (no openssl CLI),
+# and strips Python .pyc/test stdlib bloat.
+RUN apk add --no-cache \
+      qemu-arm \
+      python3 \
+      py3-cryptography \
+      ca-certificates \
+      nginx \
+      mosquitto \
+    && find /usr/lib/python3* -depth \( -name '__pycache__' -o -name '*.pyc' -o -name '*.pyo' \) -exec rm -rf {} + \
+    && rm -rf /usr/lib/python3*/test /usr/lib/python3*/unittest /usr/lib/python3*/pydoc_data \
+              /usr/lib/python3*/idlelib /usr/lib/python3*/tkinter /usr/lib/python3*/turtledemo \
+              /usr/lib/python3*/ensurepip /usr/lib/python3*/lib2to3 \
+              /usr/share/man /usr/share/doc /usr/share/info \
+    && mkdir -p /opt/miot_rootfs /work /.tools/miio /run/nginx
 
 COPY image/armv7_image.tar /tmp/armv7_image.tar
+COPY ot/linux_ota_apply.py ot/apple_ota_apply.py ot/ota_apply.py /tmp/prune/ot/
+COPY lib/loglimit.py /tmp/prune/lib/
+
+# Extract armv7 pack and prune to exact on-demand miio_ota + busybox deps (~8 MB vs 49 MB).
 RUN tar -xf /tmp/armv7_image.tar -C /opt/miot_rootfs \
-    && rm -f /tmp/armv7_image.tar
+    && PYTHONPATH=/tmp/prune/ot:/tmp/prune/lib python3 -c "from pathlib import Path; import linux_ota_apply as m; n = m.prune_miot_rootfs(Path('/opt/miot_rootfs')); print(f'pruned {n} unused entries from /opt/miot_rootfs')" \
+    && rm -rf /tmp/armv7_image.tar /tmp/prune
 
 COPY scripts/apple-container-init.sh /usr/local/bin/xiaomihub-apple-init.sh
 RUN chmod +x /usr/local/bin/xiaomihub-apple-init.sh

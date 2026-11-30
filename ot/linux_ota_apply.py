@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import struct
 import sys
 import tarfile
 import tempfile
@@ -36,6 +37,165 @@ _HELP_WORDS = ("-h", "--help", "help")
 _POLL_S = 2.0
 _FAIL_BACKOFF_S = 15.0
 _MAX_SHEBANG_HEAD = 64
+_MAX_ELF_BYTES = 8 * 1024 * 1024
+
+
+def _read_file_capped(path: Path, max_bytes: int = _MAX_ELF_BYTES) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return b""
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        while total < max_bytes:
+            chunk = os.read(fd, min(65536, max_bytes - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    except OSError:
+        return b""
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return b"".join(chunks)
+
+
+def _elf32_needed(path: Path) -> list[str]:
+    """Return DT_NEEDED shared-library names from a 32-bit little-endian ELF."""
+    data = _read_file_capped(path)
+    if len(data) < 52 or data[:4] != b"\x7fELF" or data[4] != 1:
+        return []
+    e_shoff = struct.unpack_from("<I", data, 32)[0]
+    e_shentsize, e_shnum = struct.unpack_from("<HH", data, 46)
+    if e_shentsize < 40 or e_shoff + e_shentsize * e_shnum > len(data):
+        return []
+    dyn_off = dyn_size = dyn_link = 0
+    secs: list[tuple[int, int, int, int]] = []
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        sh_type, _, _, sh_offset, sh_size, sh_link = struct.unpack_from("<IIIIII", data, off + 4)
+        secs.append((sh_type, sh_offset, sh_size, sh_link))
+        if sh_type == 6:  # SHT_DYNAMIC
+            dyn_off, dyn_size, dyn_link = sh_offset, sh_size, sh_link
+    if not dyn_off or dyn_link >= len(secs):
+        return []
+    _, str_off, str_size, _ = secs[dyn_link]
+    if str_off + str_size > len(data) or dyn_off + dyn_size > len(data):
+        return []
+    strtab = data[str_off : str_off + str_size]
+    out: list[str] = []
+    for pos in range(dyn_off, dyn_off + dyn_size, 8):
+        if pos + 8 > len(data):
+            break
+        tag, val = struct.unpack_from("<II", data, pos)
+        if tag == 0:
+            break
+        if tag == 1:  # DT_NEEDED
+            end = strtab.find(b"\x00", val)
+            if end > val:
+                out.append(strtab[val:end].decode("ascii", "ignore"))
+    return out
+
+
+def prune_miot_rootfs(rootfs: Path) -> int:
+    """Prune vendor `central_software_pack` rootfs to exact `miio_ota` + `busybox` deps.
+
+    Only acts when both `usr/bin/miio_ota` and `usr/bin/busybox` are present
+    (so minimal/synthetic test trees remain untouched). Drops unused services
+    and libraries (~41 MB saved, ~8 MB remaining) while keeping full OTA support.
+    """
+    miio_ota = rootfs / "usr" / "bin" / "miio_ota"
+    busybox = rootfs / "usr" / "bin" / "busybox"
+    if not (miio_ota.is_file() and busybox.is_file()):
+        return 0
+
+    keep_bins = {
+        "busybox",
+        "miio_ota",
+        "miio_ota.sh",
+        "miio_ota_on_online.sh",
+        "miio_ota_post_script.sh",
+    }
+    queue: list[Path] = [
+        miio_ota,
+        busybox,
+        rootfs / "usr" / "lib" / "libnss_dns.so.2",
+        rootfs / "usr" / "lib" / "libnss_files.so.2",
+        rootfs / "usr" / "lib" / "libresolv.so.2",
+        rootfs / "usr" / "lib" / "ld-linux-armhf.so.3",
+    ]
+    keep_libs: set[str] = set()
+    seen: set[Path] = set()
+    while queue:
+        cur = queue.pop()
+        if not cur.exists() and not cur.is_symlink():
+            continue
+        keep_libs.add(cur.name)
+        try:
+            real = cur.resolve()
+        except OSError:
+            continue
+        keep_libs.add(real.name)
+        if real in seen:
+            continue
+        seen.add(real)
+        for dep in _elf32_needed(real):
+            keep_libs.add(dep)
+            for ld in (rootfs / "usr" / "lib", rootfs / "lib"):
+                cand = ld / dep
+                if cand.exists() or cand.is_symlink():
+                    queue.append(cand)
+                    break
+
+    removed = 0
+    ub = rootfs / "usr" / "bin"
+    if ub.is_dir():
+        for item in ub.iterdir():
+            if item.name in keep_bins:
+                continue
+            if item.is_symlink():
+                try:
+                    if os.readlink(item).endswith("busybox"):
+                        continue
+                except OSError:
+                    pass
+            try:
+                if item.is_dir() and not item.is_symlink():
+                    shutil.rmtree(item)
+                else:
+                    item.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                pass
+
+    ul = rootfs / "usr" / "lib"
+    if ul.is_dir():
+        for item in ul.iterdir():
+            if item.name in keep_libs or item.name == "os-release":
+                continue
+            try:
+                if item.is_dir() and not item.is_symlink():
+                    shutil.rmtree(item)
+                else:
+                    item.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                pass
+
+    for rel in ("usr/sbin", "usr/share", "usr/html", "etc/perp", "etc/init.d", "etc/nginx", "etc/mosquitto"):
+        p = rootfs / rel
+        if p.exists() and not p.is_symlink():
+            try:
+                shutil.rmtree(p)
+                removed += 1
+            except OSError:
+                pass
+    return removed
 
 
 def log(msg: str) -> None:
@@ -132,6 +292,7 @@ def apply_package_to_rootfs(pkg_path: Path, rootfs_dir: Path) -> Path:
         apple_ota_apply.extract_rootfs_tar(pkg_path, flat_tar)
         _safe_extract_tar(flat_tar, next_dir)
 
+    prune_miot_rootfs(next_dir)
     patch_rootfs_shebangs(next_dir)
 
     if prev_dir.exists():

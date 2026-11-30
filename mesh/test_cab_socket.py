@@ -69,40 +69,23 @@ _FAKE_PROFILE = CabHandshakeProfile(
 # OFFLINE_ENV_VARS is neutralised here without anyone remembering to.
 _CLEAN_ENV = {name: "" for name in OFFLINE_ENV_VARS}
 _ENV_PIN = None
+_PROFILE_PIN = None
 
 
 def setUpModule():
-    """Clear the ambient offline switches for every test in this file.
-
-    lib/test_peers.py states the invariant: a test must not assert different
-    things depending on the caller's environment, so that `XH_OFFLINE=1 sh
-    scripts/test.sh` checks what a bare run checks. This file did not hold it.
-    `XH_OFFLINE=1` (or `XH_MESH_OFFLINE=1`) turned 93 of these into failures,
-    which is loud enough — but the reason it matters is the part that is quiet.
-
-    `detect()` reads `offline_mode()` first and returns [] before touching
-    `_dial_target`, so with a switch set this suite cannot see the address
-    grammar at all. Removing the host/port check from `detect()` entirely —
-    the guard that stops a hub.yaml `production.host` from being looked up —
-    is caught by 33 cases on a clean environment, and changes the verdict
-    under `XH_OFFLINE=1` by nothing: 93 failures either way. A suite whose
-    answer does not move when the thing it guards is deleted is not guarding
-    it, and "93 failures" reads like the environment's fault rather than a
-    regression, which is how it would be dismissed.
-
-    File-scoped rather than per-test because the per-test spelling is what
-    failed: `HandshakeCeilingTests._offline_switches_cleared` below is this
-    same clearing, written for the four cases that talk to a loopback socket,
-    and the switch went on deciding every other case in the file. Tests whose
-    subject *is* a switch set it themselves, layered over this.
-    """
-    global _ENV_PIN
+    """Clear the ambient offline switches and pin fake handshake profile."""
+    global _ENV_PIN, _PROFILE_PIN
     _ENV_PIN = patch.dict(os.environ, _CLEAN_ENV, clear=False)
     _ENV_PIN.start()
+    _PROFILE_PIN = patch.object(CabHandshakeProfile, "load", return_value=_FAKE_PROFILE)
+    _PROFILE_PIN.start()
 
 
 def tearDownModule():
-    _ENV_PIN.stop()
+    if _PROFILE_PIN is not None:
+        _PROFILE_PIN.stop()
+    if _ENV_PIN is not None:
+        _ENV_PIN.stop()
 
 
 def _join_replies():
