@@ -139,7 +139,7 @@ class BleGatewayStateTests(unittest.TestCase):
             wall_ts=1700000016,
         )
         self.assertEqual([f["method"] for f in follow], ["_sync.ble_query_prod", "_sync.ble_keep_alive"])
-        self.assertEqual(follow[1]["uptype"], 3)
+        self.assertEqual(follow[1]["uptype"], 1)
         st.handle_downlink(
             {
                 "id": follow[0]["id"],
@@ -412,7 +412,8 @@ class BleMeshControlPlaneTests(unittest.TestCase):
             wall_ts=1700000014,
         )
         self.assertEqual([m["method"] for m in f1], ["_sync.ble_mesh_keep_alive", "_sync.ble_mesh_format_rules"])
-        self.assertEqual(f1[0]["uptype"], 3)
+        self.assertEqual(f1[0]["uptype"], 1)
+        self.assertEqual(f1[0]["params"][0]["hops"], 0)
         self.assertEqual(len(gw.mesh.devices_by_did), 1)
         self.assertIn(0x00A4, gw.mesh.addr_to_dev)
         self.assertIn(0x00A5, gw.mesh.addr_to_dev)
@@ -871,7 +872,7 @@ class BleMeshControlPlaneTests(unittest.TestCase):
         self.assertEqual(done_rpc["params"]["result"], 0)
         self.assertEqual(done_rpc["params"]["device_key"], decrypted_tlvs[bmprov.TLV_DEVICE_KEY].hex())
         self.assertTrue(any(m["method"] == "_sync.ble_mesh_dev_info" and m["params"]["fw_ver"] == "2.1.0_0042" for m in cloud_3))
-        self.assertTrue(any(m["method"] == "_sync.ble_mesh_keep_alive" and m["uptype"] == 3 for m in cloud_3))
+        self.assertTrue(any(m["method"] == "_sync.ble_mesh_keep_alive" and m["uptype"] == 1 for m in cloud_3))
         self.assertTrue(any(m["method"] == "_sync.ble_mesh_format_rules" for m in cloud_3))
         self.assertEqual(gw.prov.provisioned_count, 1)
         self.assertFalse(gw.prov.busy)
@@ -935,7 +936,7 @@ class BleMeshControlPlaneTests(unittest.TestCase):
             wall_ts=1700000013,
         )
         ka_first = [m for m in auth_out if m["method"] == "_sync.ble_keep_alive"][0]
-        self.assertEqual(ka_first["uptype"], 3)
+        self.assertEqual(ka_first["uptype"], 1)
         # Cloud replies with intvl=1200 (20 minutes)
         gw.handle_downlink({"id": ka_first["id"], "result": {"intvl": 1200}}, now=13.2, wall_ts=1700000013)
         # Keep refreshing last_seen so device doesn't go offline (offline_s=180)
@@ -1097,7 +1098,7 @@ class BleMeshControlPlaneTests(unittest.TestCase):
         snaps = gw.build_snapshot_keepalive_rpcs(1700000100)
         self.assertEqual(len(snaps), 2)
         self.assertEqual([len(s["params"]) for s in snaps], [10, 2])
-        self.assertTrue(all(s["uptype"] == 3 and s["method"] == "_sync.ble_keep_alive" for s in snaps))
+        self.assertTrue(all(s["uptype"] == 1 and s["method"] == "_sync.ble_keep_alive" for s in snaps))
 
         # Cloud props ACK marks props_acked and emits _sync.miot_capability + _sync.ble_mesh_ctl_info
         pr = gw.build_props_rpc()
@@ -1118,7 +1119,7 @@ class BleMeshControlPlaneTests(unittest.TestCase):
         self.assertEqual(gw.ctl_uni_address, 163)
         self.assertFalse(gw.mesh.keys_ready)
         self.assertEqual(len(ctl_follow), 2)
-        self.assertTrue(all(m["method"] == "_sync.ble_keep_alive" and m["uptype"] == 3 for m in ctl_follow))
+        self.assertTrue(all(m["method"] == "_sync.ble_keep_alive" and m["uptype"] == 1 for m in ctl_follow))
 
 
 if __name__ == "__main__":

@@ -539,7 +539,7 @@ class BleGatewayState:
         return updated
 
     def build_snapshot_keepalive_rpcs(self, wall_ts: int) -> list[dict]:
-        """Build `uptype=3` keepalive RPCs for all currently online BLE & Mesh children."""
+        """Build `uptype=1` keepalive RPCs for all currently online BLE & Mesh children."""
         out: list[dict] = []
         if wall_ts <= 0:
             return out
@@ -553,13 +553,13 @@ class BleGatewayState:
                     {
                         "id": self.next_id(),
                         "method": "_sync.ble_keep_alive",
-                        "uptype": 3,
+                        "uptype": 1,
                         "params": ble_items[idx : idx + 10],
                     }
                 )
         if self.mesh_enabled and self.mesh.devices_by_did:
             mesh_items = [
-                {"did": md.did, "rssi": md.last_rssi, "ts": wall_ts}
+                {"did": md.did, "rssi": md.last_rssi, "hops": 0, "ts": wall_ts}
                 for md in self.mesh.devices_by_did.values()
             ]
             for idx in range(0, len(mesh_items), 10):
@@ -567,7 +567,7 @@ class BleGatewayState:
                     {
                         "id": self.next_id(),
                         "method": "_sync.ble_mesh_keep_alive",
-                        "uptype": 3,
+                        "uptype": 1,
                         "params": mesh_items[idx : idx + 10],
                     }
                 )
@@ -932,8 +932,8 @@ class BleGatewayState:
                             {
                                 "id": rid,
                                 "method": "_sync.ble_mesh_keep_alive",
-                                "uptype": 3,
-                                "params": [{"did": dev.did, "rssi": dev.last_rssi, "ts": wall_ts}],
+                                "uptype": 1,
+                                "params": [{"did": dev.did, "rssi": dev.last_rssi, "hops": 0, "ts": wall_ts}],
                             }
                         )
                     if dev.pdid not in self._mesh_rules_fetched and dev.pdid not in self._mesh_rules_inflight:
@@ -1317,8 +1317,8 @@ class BleGatewayState:
             rid = self.next_id()
             self.keepalives_sent += len(first_ka_items)
             self._inflight[rid] = ("keep_alive", len(first_ka_items))
-            out.append({"id": rid, "method": "_sync.ble_keep_alive", "uptype": 3, "params": first_ka_items})
-            _evt_log(f"keepalive(first,uptype=3) count={len(first_ka_items)}")
+            out.append({"id": rid, "method": "_sync.ble_keep_alive", "uptype": 1, "params": first_ka_items})
+            _evt_log(f"keepalive(first,uptype=1) count={len(first_ka_items)}")
 
         denied_list = result.get("denied_devs")
         if isinstance(denied_list, list):
@@ -1393,8 +1393,8 @@ class BleGatewayState:
                             {
                                 "id": rid,
                                 "method": "_sync.ble_mesh_keep_alive",
-                                "uptype": 3,
-                                "params": [{"did": mdev.did, "rssi": mdev.last_rssi, "ts": wall_ts}],
+                                "uptype": 1,
+                                "params": [{"did": mdev.did, "rssi": mdev.last_rssi, "hops": 0, "ts": wall_ts}],
                             }
                         )
                 else:
@@ -1434,7 +1434,7 @@ class BleGatewayState:
             if mac not in self._pending_auth and len(self._pending_auth) < 32:
                 self._pending_auth[mac] = (frame.pdid, frame.rssi, now)
 
-        # First-time keepalive (uptype=3, matches miio_bt mible_gateway_first_time_keep_alive)
+        # First-time keepalive (uptype=1, matches miio_bt 0x41fd70 & hardware gateways)
         if dev.last_keepalive <= 0.0:
             dev.last_keepalive = now
             dev.last_ka_rssi = dev.last_rssi
@@ -1445,11 +1445,11 @@ class BleGatewayState:
                 {
                     "id": rid,
                     "method": "_sync.ble_keep_alive",
-                    "uptype": 3,
+                    "uptype": 1,
                     "params": [{"did": dev.did, "rssi": dev.last_rssi, "ts": wall_ts}],
                 }
             )
-            _evt_log(f"keepalive(first,uptype=3) pdid={dev.pdid} rssi={dev.last_rssi}")
+            _evt_log(f"keepalive(first,uptype=1) pdid={dev.pdid} rssi={dev.last_rssi}")
 
         if not frame.has_object or not frame.payload:
             return out
@@ -1536,8 +1536,8 @@ class BleGatewayState:
                     {
                         "id": rid,
                         "method": "_sync.ble_mesh_keep_alive",
-                        "uptype": 3,
-                        "params": [{"did": dev.did, "rssi": dev.last_rssi, "ts": wall_ts}],
+                        "uptype": 1,
+                        "params": [{"did": dev.did, "rssi": dev.last_rssi, "hops": 0, "ts": wall_ts}],
                     }
                 )
             if dev.pdid not in self._mesh_rules_fetched and dev.pdid not in self._mesh_rules_inflight:
@@ -1689,7 +1689,7 @@ class BleGatewayState:
                         drop_dids.append(did)
                     elif (now - mdev.last_keepalive) >= eff_mesh_ka:
                         mdev.last_keepalive = now
-                        m_ka.append({"did": mdev.did, "rssi": mdev.last_rssi, "ts": wall_ts})
+                        m_ka.append({"did": mdev.did, "rssi": mdev.last_rssi, "hops": 0, "ts": wall_ts})
                 for did in drop_dids:
                     self.mesh.remove_device(did)
                 if m_ka:

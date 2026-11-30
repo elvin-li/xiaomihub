@@ -189,9 +189,9 @@ class MipsBtBridgeTests(unittest.TestCase):
             self.assertEqual(ctl_body["params"]["uni_address"], -1)
             self.assertEqual(ctl_body["params"]["cm_version"], "4.0.11_0000")
 
-            # Verify snapshot keepalive uses uptype=3
+            # Verify snapshot keepalive uses uptype=1
             ka_msg, ka_body = master_msgs[2]
-            self.assertEqual(ka_body["uptype"], 3)
+            self.assertEqual(ka_body["uptype"], 1)
             self.assertEqual(ka_body["params"][0]["did"], "blt.3.sensor01")
 
             # Primary ACKs registration, ctl_info, and returns a multi-gateway filter on keepalive ACK
