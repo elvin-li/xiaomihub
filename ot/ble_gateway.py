@@ -65,6 +65,7 @@ import ble_config  # noqa: E402
 import ble_mesh_provision as bmprov  # noqa: E402
 import ble_mesh_proxy as bmp  # noqa: E402
 import ha_mqtt  # noqa: E402
+import mips_bt_bridge  # noqa: E402
 from loglimit import RateLimitedLog, flush_all, write_line  # noqa: E402
 
 USAGE = """usage: ble_gateway.py   (takes no arguments)
@@ -78,7 +79,9 @@ DEFAULT_MIIO_PORT = 54322
 DEFAULT_UDP_PORT = 15433
 DEFAULT_MESH_PORT = 15434
 _BT_GW_VERSION = "4.0.11_0000"
-_BT_GW_FEATURE = "BLE-CG"
+_BT_GW_FEATURE = "BLE-CG-MG-PB1-OTA-GC-AC"
+_BT_GW_BUILD_INFO = "stable-4.0/V4.0.11-0-gfb4b359/2025-09-11-15:26:00"
+_FILTER_RSSI_DELTA = 20
 
 _MAX_UDP_BYTES = 1024
 _MAX_TCP_LINE = 128 * 1024
@@ -164,6 +167,9 @@ class AuthedDevice:
     last_rssi: int = -70
     last_seen: float = 0.0
     last_keepalive: float = 0.0
+    last_ka_rssi: int = -128
+    offline_s: float = 0.0
+    filter_until: float = 0.0
     last_frm_cnt: int = -1
     last_event_ts: dict[int, float] = field(default_factory=dict)
     last_event_val: dict[int, bytes] = field(default_factory=dict)
@@ -476,13 +482,80 @@ class BleGatewayState:
             "method": "props",
             "params": {
                 "ble_mesh_switch": "enable" if gw_on else "disable",
-                "ota_ble_ability": 0,
+                "ota_ble_ability": 1 if gw_on else 0,
                 "subdev_bind_support": 1 if (mesh_ready and self.mesh_prov_enabled) else 0,
                 "group_mesh_ability": 1 if mesh_ready else 0,
                 "bt_gateway_version": _BT_GW_VERSION,
                 "bt_gateway_sdk_ver": _BT_GW_VERSION,
             },
         }
+
+    def apply_ble_filter(self, flt: list, now: float) -> int:
+        """Apply cloud/Primary `filter` / `local.bt_ble_demote` without denying the device.
+
+        Matches official `miio_bt` (`mible_gateway_refresh_filter_ttl`, `0x41ad28`):
+        demoted multi-gateway passive BLE devices stay in `self.authed`, keep updating
+        `last_seen`/`last_rssi`, and keep sending periodic `uptype=2` keepalives so
+        they remain simultaneously bound to multiple gateways; only redundant cloud
+        `_async.ble_event` uplinks are suppressed until `ttl` expires or RSSI shifts
+        by >= 20 dBm.
+        """
+        updated = 0
+        by_did: dict[str, AuthedDevice] | None = None
+        for item in flt:
+            if not isinstance(item, dict):
+                continue
+            fttl = item.get("ttl")
+            ttl_s = float(fttl) if isinstance(fttl, (int, float)) and not isinstance(fttl, bool) and 60 <= fttl <= 86400 else _DENIED_TTL_S
+            fmac = str(item.get("mac") or "").strip().upper()
+            fdid = str(item.get("did") or "").strip()
+            dev: AuthedDevice | None = None
+            if _MAC_RE.fullmatch(fmac):
+                dev = self.authed.get(fmac)
+            if dev is None and fdid:
+                if by_did is None:
+                    by_did = {d.did: d for d in self.authed.values()}
+                dev = by_did.get(fdid)
+            if dev is not None:
+                dev.filter_until = now + ttl_s
+                dev.last_ka_rssi = dev.last_rssi
+                updated += 1
+        return updated
+
+    def build_snapshot_keepalive_rpcs(self, wall_ts: int) -> list[dict]:
+        """Build `uptype=3` keepalive RPCs for all currently online BLE & Mesh children."""
+        out: list[dict] = []
+        if wall_ts <= 0:
+            return out
+        if self.enabled and self.authed:
+            ble_items = [
+                {"did": d.did, "rssi": d.last_rssi, "ts": wall_ts}
+                for d in self.authed.values()
+            ]
+            for idx in range(0, len(ble_items), 10):
+                out.append(
+                    {
+                        "id": self.next_id(),
+                        "method": "_sync.ble_keep_alive",
+                        "uptype": 3,
+                        "params": ble_items[idx : idx + 10],
+                    }
+                )
+        if self.mesh_enabled and self.mesh.devices_by_did:
+            mesh_items = [
+                {"did": md.did, "rssi": md.last_rssi, "ts": wall_ts}
+                for md in self.mesh.devices_by_did.values()
+            ]
+            for idx in range(0, len(mesh_items), 10):
+                out.append(
+                    {
+                        "id": self.next_id(),
+                        "method": "_sync.ble_mesh_keep_alive",
+                        "uptype": 3,
+                        "params": mesh_items[idx : idx + 10],
+                    }
+                )
+        return out
 
     def build_mesh_ctl_info_rpc(self) -> dict:
         rid = self.next_id()
@@ -748,17 +821,9 @@ class BleGatewayState:
                     intvl = result.get("intvl")
                     if isinstance(intvl, (int, float)) and not isinstance(intvl, bool) and 60 <= intvl <= 86400:
                         self._cloud_keepalive_s = float(intvl)
-                    _evt_log(f"keepalive ack count={meta} intvl={intvl}")
                     flt = result.get("filter")
-                    if isinstance(flt, list):
-                        for item in flt:
-                            if not isinstance(item, dict):
-                                continue
-                            fmac = str(item.get("mac") or "").strip().upper()
-                            fttl = item.get("ttl")
-                            if _MAC_RE.fullmatch(fmac):
-                                ttl_s = float(fttl) if isinstance(fttl, (int, float)) and 60 <= fttl <= 86400 else _DENIED_TTL_S
-                                self.denied[fmac] = now + ttl_s
+                    flt_n = self.apply_ble_filter(flt, now) if isinstance(flt, list) else 0
+                    _evt_log(f"keepalive ack count={meta} intvl={intvl} demoted={flt_n}")
                 elif isinstance(msg.get("error"), dict):
                     err = msg["error"]
                     log(f"keepalive error code={err.get('code')} msg={err.get('message')}")
@@ -855,6 +920,7 @@ class BleGatewayState:
                         "app_version": _BT_GW_VERSION,
                         "app_sdk": _BT_GW_VERSION,
                         "build_feature": _BT_GW_FEATURE,
+                        "cm_build_info": _BT_GW_BUILD_INFO,
                     },
                 }
             )
@@ -946,18 +1012,84 @@ class BleGatewayState:
         elif method == "miIO.get_subdev_list":
             params = msg.get("params")
             qtype = str(params.get("type") or "").strip().lower() if isinstance(params, dict) else ""
+            raw_off = params.get("offset", 0) if isinstance(params, dict) else 0
+            offset = int(raw_off) if isinstance(raw_off, int) and not isinstance(raw_off, bool) and raw_off >= 0 else 0
+            entries: list[tuple[str, int]] = []
             seen_dids: set[str] = set()
-            items: list[dict] = []
             if qtype != "mesh":
                 for d in self.authed.values():
                     seen_dids.add(d.did)
-                    items.append({"did": d.did, "rssi": d.last_rssi, "online": True})
+                    entries.append((d.did, d.last_rssi))
             if qtype != "ble" and self.mesh_enabled:
                 for md in self.mesh.devices_by_did.values():
                     if md.did not in seen_dids:
                         seen_dids.add(md.did)
-                        items.append({"did": md.did, "rssi": md.last_rssi, "online": True})
-            out.append({"id": req_id, "result": {"devices": items, "next_offset": -1}})
+                        entries.append((md.did, md.last_rssi))
+            page = entries[offset : offset + 10]
+            next_off = offset + 10 if len(entries) > offset + 10 else 0
+            res_map: dict[str, object] = {"next_offset": next_off}
+            for did_k, rssi_v in page:
+                res_map[did_k] = {"rssi": rssi_v}
+            out.append({"id": req_id, "result": res_map})
+        elif method == "miIO.check_subdev_list":
+            params = msg.get("params")
+            raw_dids: list = []
+            if isinstance(params, list):
+                raw_dids = params
+            elif isinstance(params, dict):
+                cand = params.get("did")
+                if not isinstance(cand, list):
+                    cand = params.get("list")
+                if isinstance(cand, list):
+                    raw_dids = cand
+            known_rssi: dict[str, int] = {d.did: d.last_rssi for d in self.authed.values()}
+            if self.mesh_enabled:
+                for md in self.mesh.devices_by_did.values():
+                    known_rssi.setdefault(md.did, md.last_rssi)
+            chk_res: dict[str, object] = {}
+            unknown_list: list[str] = []
+            for item in raw_dids[:64]:
+                did_k = str(item.get("did") if isinstance(item, dict) else item or "").strip()
+                if not did_k:
+                    continue
+                if did_k in known_rssi:
+                    chk_res[did_k] = {"rssi": known_rssi[did_k]}
+                else:
+                    unknown_list.append(did_k)
+            chk_res["unkown_list"] = unknown_list
+            out.append({"id": req_id, "result": chk_res})
+        elif method == "local.bt_ble_demote":
+            params = msg.get("params")
+            flt_list = None
+            if isinstance(params, list):
+                flt_list = params
+            elif isinstance(params, dict):
+                flt_list = params.get("filter") if isinstance(params.get("filter"), list) else params.get("list")
+            if isinstance(flt_list, list):
+                self.apply_ble_filter(flt_list, now)
+            out.append({"id": req_id, "result": ["ok"]})
+        elif method == "local.ble_dev_info_changed":
+            params = msg.get("params")
+            if isinstance(params, dict):
+                mac = str(params.get("mac") or "").strip().upper()
+                did = str(params.get("did") or "").strip()
+                if _MAC_RE.fullmatch(mac):
+                    self.denied.pop(mac, None)
+                    dev = self.authed.get(mac)
+                    if dev is not None:
+                        dev.expires_at = 0.0
+                        dev.filter_until = 0.0
+                elif did:
+                    for dev in self.authed.values():
+                        if dev.did == did:
+                            dev.expires_at = 0.0
+                            dev.filter_until = 0.0
+                    self.denied.clear()
+                else:
+                    self.denied.clear()
+            else:
+                self.denied.clear()
+            out.append({"id": req_id, "result": ["ok"]})
         elif method == "miIO.miot_scan_device" and self.mesh_enabled and self.mesh_prov_enabled and self.mesh.keys_ready:
             params = msg.get("params")
             if isinstance(params, dict):
@@ -1052,7 +1184,18 @@ class BleGatewayState:
                 except ValueError:
                     bkey = b""
                 ttl = entry.get("ttl")
-                ttl_s = float(ttl) if isinstance(ttl, (int, float)) and 60 <= ttl <= 86400 else _DEFAULT_AUTH_TTL_S
+                ttl_s = (
+                    float(ttl)
+                    if isinstance(ttl, (int, float)) and not isinstance(ttl, bool) and 60 <= ttl <= 86400
+                    else _DEFAULT_AUTH_TTL_S
+                )
+                raw_off = entry.get("offline")
+                if isinstance(raw_off, (int, float)) and not isinstance(raw_off, bool) and 60 <= raw_off <= 86400:
+                    dev_off = float(raw_off)
+                elif entry.get("car_iot") is True:
+                    dev_off = 60.0
+                else:
+                    dev_off = 0.0
                 spec_sup = bool(entry.get("spec_supported"))
                 seen_rssi = self._pending_rssi.pop(mac, -75)
                 prev = self.authed.get(mac)
@@ -1062,6 +1205,7 @@ class BleGatewayState:
                     prev.beaconkey = bkey
                     prev.spec_supported = spec_sup
                     prev.expires_at = now + ttl_s
+                    prev.offline_s = dev_off
                 else:
                     if len(self.authed) >= _MAX_CACHED_DEVS:
                         oldest = min(self.authed, key=lambda k: self.authed[k].last_seen)
@@ -1074,8 +1218,10 @@ class BleGatewayState:
                         spec_supported=spec_sup,
                         expires_at=now + ttl_s,
                         last_rssi=seen_rssi,
+                        last_ka_rssi=seen_rssi if wall_ts > 0 else -128,
                         last_seen=now,
                         last_keepalive=now if wall_ts > 0 else 0.0,
+                        offline_s=dev_off,
                     )
                     log(f"authorized BLE child pdid={pdid} spec={int(spec_sup)} rssi={seen_rssi} total_authed={len(self.authed)}")
                     if wall_ts > 0:
@@ -1101,6 +1247,7 @@ class BleGatewayState:
                 mac = str(entry.get("mac") or "").strip().upper()
                 self._pending_rssi.pop(mac, None)
                 if _MAC_RE.fullmatch(mac):
+                    self.authed.pop(mac, None)
                     if len(self.denied) >= _MAX_CACHED_DEVS * 4:
                         self.denied.clear()
                     self.denied[mac] = now + _DENIED_TTL_S
@@ -1181,13 +1328,12 @@ class BleGatewayState:
         if frame.rssi < self.rssi_min:
             return out
 
-        # Negative-cached neighbor/unbound device
-        den_exp = self.denied.get(mac)
-        if den_exp is not None and den_exp > now:
-            return out
-
         dev = self.authed.get(mac)
-        if dev is None or dev.expires_at <= now:
+        if dev is None:
+            # Negative-cached neighbor/unbound device
+            den_exp = self.denied.get(mac)
+            if den_exp is not None and den_exp > now:
+                return out
             if mac not in self._pending_auth and len(self._pending_auth) < 32:
                 self._pending_auth[mac] = (frame.pdid, frame.rssi, now)
             return out
@@ -1195,9 +1341,22 @@ class BleGatewayState:
         dev.last_seen = now
         dev.last_rssi = frame.rssi
 
+        # Official miio_bt (0x420130..0x420158): clear multi-gateway demotion early
+        # if RSSI shifts by >= 20 dBm relative to the last keepalive RSSI.
+        if dev.filter_until > now:
+            if dev.last_ka_rssi > -128 and abs(frame.rssi - dev.last_ka_rssi) >= _FILTER_RSSI_DELTA:
+                dev.filter_until = 0.0
+
+        # Non-blocking auth TTL refresh: keep updating last_seen & processing frames
+        # while refreshing beaconkey/TTL in the background.
+        if dev.expires_at <= now:
+            if mac not in self._pending_auth and len(self._pending_auth) < 32:
+                self._pending_auth[mac] = (frame.pdid, frame.rssi, now)
+
         # First-time keepalive (uptype=3, matches miio_bt mible_gateway_first_time_keep_alive)
         if dev.last_keepalive <= 0.0:
             dev.last_keepalive = now
+            dev.last_ka_rssi = dev.last_rssi
             self.keepalives_sent += 1
             rid = self.next_id()
             self._inflight[rid] = ("keep_alive", 1)
@@ -1226,13 +1385,18 @@ class BleGatewayState:
         if not objs:
             return out
 
-        # Local <5ms direct push to Home Assistant (unthrottled by cloud prod rules).
+        # Local <5ms direct push to Home Assistant (unthrottled by cloud prod rules / demote).
         ha_mqtt.bridge().publish_mibeacon(
             did=dev.did,
             pdid=dev.pdid,
             rssi=dev.last_rssi,
             objs=[(o.eid, o.edata) for o in objs],
         )
+
+        # Official miio_bt (0x42111c): while demoted by multi-gateway filter, suppress
+        # duplicate cloud _async.ble_event uplinks while staying bound via periodic keepalives.
+        if dev.filter_until > now:
+            return out
 
         prod = self.prods.get(dev.pdid)
         report_evts: list[dict] = []
@@ -1490,11 +1654,15 @@ class BleGatewayState:
         off_items: list[dict] = []
         drop_macs: list[str] = []
         for mac, dev in self.authed.items():
-            if (now - dev.last_seen) >= self.offline_s:
+            if dev.filter_until > 0.0 and now >= dev.filter_until:
+                dev.filter_until = 0.0
+            dev_off = dev.offline_s if dev.offline_s > 0.0 else self.offline_s
+            if (now - dev.last_seen) >= dev_off:
                 off_items.append({"did": dev.did, "rssi": dev.last_rssi, "ts": wall_ts})
                 drop_macs.append(mac)
             elif (now - dev.last_keepalive) >= eff_ka:
                 dev.last_keepalive = now
+                dev.last_ka_rssi = dev.last_rssi
                 ka_items.append({"did": dev.did, "rssi": dev.last_rssi, "ts": wall_ts})
 
         for mac in drop_macs:
@@ -1629,6 +1797,11 @@ def serve_forever(
     mesh_listen_port = _mesh_port()
     state = BleGatewayState(local_did=_read_local_did())
     state.apply_config(ble_config.load_config())
+    mips_bridge = mips_bt_bridge.MipsBtBridge(
+        state,
+        bt_gw_version=_BT_GW_VERSION,
+        started_at=time.monotonic(),
+    )
 
     udp_sock: socket.socket | None = None
     mesh_srv: socket.socket | None = None
@@ -1773,6 +1946,9 @@ def serve_forever(
                         rlist.append(mesh_srv)
                     if mesh_cli is not None:
                         rlist.append(mesh_cli)
+                    mips_sock = mips_bridge.fileno_sock()
+                    if mips_sock is not None:
+                        rlist.append(mips_sock)
                     try:
                         ready, _, _ = select.select(rlist, [], [], 1.0)
                     except (OSError, ValueError):
@@ -1797,13 +1973,31 @@ def serve_forever(
                         ble_chg, mesh_chg = state.apply_config(cfg)
                         if not state.local_did:
                             state.local_did = _read_local_did()
+                        if state.local_did and not mips_bridge.local_did:
+                            mips_bridge.local_did = state.local_did
                         _sync_local_sockets()
                         if ble_chg or mesh_chg:
                             out_msgs.append(state.build_props_rpc())
+                            mips_bridge.notify_gateway_state_change(now, wall_ts)
 
                     if not props_resent and (now - connected_at) >= 6.0:
                         props_resent = True
                         out_msgs.append(state.build_props_rpc())
+
+                    if mips_sock is not None and mips_sock in ready:
+                        prev_en = state.enabled
+                        out_msgs.extend(mips_bridge.on_readable(now, wall_ts))
+                        if state.enabled != prev_en:
+                            try:
+                                ble_config.save_config({"enabled": state.enabled})
+                            except OSError:
+                                pass
+                            if not state.enabled:
+                                state.authed.clear()
+                                state.denied.clear()
+                                state._pending_auth.clear()
+                            _sync_local_sockets()
+                            mips_bridge.notify_gateway_state_change(now, wall_ts)
 
                     if tcp_sock in ready:
                         chunk: bytes | None = None
@@ -1833,6 +2027,7 @@ def serve_forever(
                                             state.denied.clear()
                                             state._pending_auth.clear()
                                         _sync_local_sockets()
+                                        mips_bridge.notify_gateway_state_change(now, wall_ts)
 
                     if udp_sock is not None and udp_sock in ready:
                         for _ in range(32):
@@ -1893,6 +2088,7 @@ def serve_forever(
                                                 break
 
                     out_msgs.extend(state.tick(now, wall_ts))
+                    out_msgs.extend(mips_bridge.tick(now, wall_ts))
 
                     # Push updated Mesh NetworkID / config + pending proxy TX + provisioning GATT ops
                     if mesh_cli is not None:
@@ -1910,8 +2106,10 @@ def serve_forever(
                             if not _send_mesh_cli(sop):
                                 break
 
-                    for item in out_msgs:
-                        tcp_sock.sendall(_encode(item))
+                    if out_msgs:
+                        mips_bridge.forward_outbound_rpcs(out_msgs, now, wall_ts)
+                        for item in out_msgs:
+                            tcp_sock.sendall(_encode(item))
 
                     snap = _status_snap()
                     if snap != last_snap or (now - last_status_flush) >= _STATUS_FLUSH_S:
@@ -1925,6 +2123,7 @@ def serve_forever(
             _publish_status(state, running=bool(state.enabled or state.mesh_enabled), connected=False)
             stop.wait(_RECONNECT_SLEEP_S)
     finally:
+        mips_bridge.close()
         ha_mqtt.bridge().set_mesh_command_handler(None)
         _close_quiet(ha_wake_r)
         _close_quiet(ha_wake_w)

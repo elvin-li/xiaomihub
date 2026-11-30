@@ -168,8 +168,9 @@ class BleGatewayStateTests(unittest.TestCase):
         # 6. Duplicate frame counter suppressed
         self.assertEqual(st.ingest_frame(frame, now=27.0, wall_ts=1700000027), [])
 
-        # 7. Long silence emits _sync.ble_dev_offline
-        off_rpcs = st.tick(now=2000.0, wall_ts=1700002000)
+        # 7. Long silence (>7200s default, matching official miio_bt) emits _sync.ble_dev_offline
+        self.assertEqual(st.tick(now=2000.0, wall_ts=1700002000)[0]["method"], "_sync.ble_keep_alive")
+        off_rpcs = st.tick(now=7500.0, wall_ts=1700007500)
         self.assertTrue(any(r["method"] == "_sync.ble_dev_offline" for r in off_rpcs))
 
     def test_downlink_gateway_rpc_replies(self):
@@ -609,18 +610,20 @@ class BleMeshControlPlaneTests(unittest.TestCase):
             [],
         )
 
-        # 6. miIO.get_subdev_list filters mesh vs ble
+        # 6. miIO.get_subdev_list returns official miio_bt flat DID-keyed map & filters mesh vs ble
         m_list = gw.handle_downlink({"id": 807, "method": "miIO.get_subdev_list", "params": {"type": "mesh"}}, now=26.0)
-        self.assertEqual([d["did"] for d in m_list[0]["result"]["devices"]], ["100008888"])
+        self.assertEqual(m_list[0]["result"]["next_offset"], 0)
+        self.assertIn("100008888", m_list[0]["result"])
+        self.assertIn("rssi", m_list[0]["result"]["100008888"])
         b_list = gw.handle_downlink({"id": 808, "method": "miIO.get_subdev_list", "params": {"type": "ble"}}, now=26.0)
-        self.assertEqual(b_list[0]["result"]["devices"], [])
+        self.assertEqual(b_list[0]["result"], {"next_offset": 0})
 
         # 7. Periodic mesh keepalive (uptype=2) and offline eviction
         ka_out = gw.tick(now=120.0, wall_ts=1700000120)
         m_ka = [m for m in ka_out if m["method"] == "_sync.ble_mesh_keep_alive"]
         self.assertEqual(len(m_ka), 1)
         self.assertEqual(m_ka[0]["uptype"], 2)
-        off_out = gw.tick(now=2500.0, wall_ts=1700002500)
+        off_out = gw.tick(now=7500.0, wall_ts=1700007500)
         self.assertTrue(any(m["method"] == "_sync.ble_mesh_offline" for m in off_out))
         self.assertEqual(len(gw.mesh.devices_by_did), 0)
 
@@ -935,6 +938,153 @@ class BleMeshControlPlaneTests(unittest.TestCase):
         self.assertEqual(len(due), 1)
         self.assertEqual(due[0]["method"], "_sync.ble_keep_alive")
         self.assertEqual(due[0]["uptype"], 2)
+
+    @unittest.skipUnless(_HAS_CRYPTO, "cryptography not installed")
+    def test_multi_gateway_filter_demote_keeps_binding_and_keepalives(self) -> None:
+        """Multi-gateway filter/demote suppresses duplicate cloud events but keeps binding & keepalives."""
+        gw = bg.BleGatewayState(local_did="200000002")
+        mac = "02:00:00:00:33:44"
+        key = bytes.fromhex("00112233445566778899aabbccddeeff")
+        f1 = bg.parse_mibeacon(
+            _build_mibeacon_v5(mac=mac, pdid=2038, frame_cnt=1, beaconkey=key, obj_plain=struct.pack("<HBB", 0x000F, 1, 1)),
+            rssi=-75,
+        )
+        assert f1 is not None
+        gw.ingest_frame(f1, now=10.0, wall_ts=1700000010)
+        q = gw.tick(now=13.0, wall_ts=1700000013)[0]
+        auth = gw.handle_downlink(
+            {
+                "id": q["id"],
+                "result": {
+                    "authed_devs": [{"mac": mac, "did": "blt.3.multi01", "pdid": 2038, "beaconkey": key.hex(), "ttl": 3600}]
+                },
+            },
+            now=14.0,
+            wall_ts=1700000014,
+        )
+        ka_first = [m for m in auth if m["method"] == "_sync.ble_keep_alive"][0]
+
+        # Cloud returns multi-gateway filter (another gateway has stronger RSSI)
+        gw.handle_downlink(
+            {"id": ka_first["id"], "result": {"intvl": 600, "filter": [{"mac": mac, "pdid": 2038, "ttl": 1800}]}},
+            now=14.5,
+            wall_ts=1700000014,
+        )
+        # Must stay in authed and NOT be added to denied
+        self.assertIn(mac, gw.authed)
+        self.assertNotIn(mac, gw.denied)
+        self.assertGreater(gw.authed[mac].filter_until, 1800.0)
+
+        # While demoted: frames update last_seen/rssi & publish to HA MQTT, but suppress cloud _async.ble_event
+        f2 = bg.parse_mibeacon(
+            _build_mibeacon_v5(mac=mac, pdid=2038, frame_cnt=2, beaconkey=key, obj_plain=struct.pack("<HBB", 0x000F, 1, 0)),
+            rssi=-72,
+        )
+        assert f2 is not None
+        with mock.patch.object(bg.ha_mqtt.bridge(), "publish_mibeacon") as pub_ha:
+            out_demoted = gw.ingest_frame(f2, now=100.0, wall_ts=1700000100)
+        self.assertEqual(out_demoted, [])
+        pub_ha.assert_called_once()
+        self.assertEqual(gw.authed[mac].last_seen, 100.0)
+        self.assertEqual(gw.authed[mac].last_rssi, -72)
+
+        # Periodic uptype=2 keepalive STILL fires while demoted (simultaneous multi-gateway binding!)
+        ka_due = gw.tick(now=620.0, wall_ts=1700000620)
+        self.assertEqual([m["method"] for m in ka_due], ["_sync.ble_keep_alive"])
+        self.assertEqual(ka_due[0]["uptype"], 2)
+        self.assertEqual(ka_due[0]["params"][0]["did"], "blt.3.multi01")
+
+        # RSSI shift >= 20 dBm (-72 -> -50) clears demotion early and resumes cloud _async.ble_event
+        f3 = bg.parse_mibeacon(
+            _build_mibeacon_v5(mac=mac, pdid=2038, frame_cnt=3, beaconkey=key, obj_plain=struct.pack("<HBB", 0x000F, 1, 1)),
+            rssi=-50,
+        )
+        assert f3 is not None
+        out_resumed = gw.ingest_frame(f3, now=700.0, wall_ts=1700000700)
+        self.assertEqual([m["method"] for m in out_resumed], ["_async.ble_event"])
+        self.assertEqual(gw.authed[mac].filter_until, 0.0)
+
+        # Primary local.bt_ble_demote by DID also demotes cleanly and expires after TTL
+        rep = gw.handle_downlink(
+            {"id": 9901, "method": "local.bt_ble_demote", "params": [{"did": "blt.3.multi01", "ttl": 120}]},
+            now=710.0,
+            wall_ts=1700000710,
+        )
+        self.assertEqual(rep, [{"id": 9901, "result": ["ok"]}])
+        self.assertGreater(gw.authed[mac].filter_until, 800.0)
+        gw.tick(now=840.0, wall_ts=1700000840)
+        self.assertEqual(gw.authed[mac].filter_until, 0.0)
+
+    @unittest.skipUnless(_HAS_CRYPTO, "cryptography not installed")
+    def test_per_device_offline_and_nonblocking_auth_refresh(self) -> None:
+        gw = bg.BleGatewayState(local_did="200000002")
+        mac_std = "02:00:00:00:44:01"
+        mac_car = "02:00:00:00:44:02"
+        key = bytes.fromhex("00112233445566778899aabbccddeeff")
+        gw._inflight[501] = ("query_dev_list", 2)
+        gw.handle_downlink(
+            {
+                "id": 501,
+                "result": {
+                    "authed_devs": [
+                        {"mac": mac_std, "did": "blt.3.std01", "pdid": 2038, "beaconkey": key.hex(), "ttl": 120},
+                        {"mac": mac_car, "did": "blt.3.car01", "pdid": 2038, "beaconkey": key.hex(), "ttl": 1800, "car_iot": True},
+                    ]
+                },
+            },
+            now=10.0,
+            wall_ts=1700000010,
+        )
+        # car_iot goes offline at 60s; standard device stays online for 7200s
+        off1 = gw.tick(now=75.0, wall_ts=1700000075)
+        off_dids = [it["did"] for m in off1 if m["method"] == "_sync.ble_dev_offline" for it in m["params"]["list"]]
+        self.assertEqual(off_dids, ["blt.3.car01"])
+        self.assertIn(mac_std, gw.authed)
+
+        # Past expires_at (10+120=130): frame still updates last_seen & emits event while queueing refresh
+        f = bg.parse_mibeacon(
+            _build_mibeacon_v5(mac=mac_std, pdid=2038, frame_cnt=5, beaconkey=key, obj_plain=struct.pack("<HBB", 0x000F, 1, 1)),
+            rssi=-64,
+        )
+        assert f is not None
+        evts = gw.ingest_frame(f, now=200.0, wall_ts=1700000200)
+        self.assertEqual([m["method"] for m in evts], ["_async.ble_event"])
+        self.assertEqual(gw.authed[mac_std].last_seen, 200.0)
+        self.assertIn(mac_std, gw._pending_auth)
+
+    def test_subdev_list_pagination_check_and_snapshot_keepalives(self) -> None:
+        gw = bg.BleGatewayState(local_did="200000002")
+        for idx in range(12):
+            mac = f"02:00:00:00:55:{idx:02X}"
+            gw.authed[mac] = bg.AuthedDevice(
+                mac=mac,
+                did=f"blt.3.dev{idx:02d}",
+                pdid=2038,
+                beaconkey=b"",
+                spec_supported=False,
+                expires_at=9999.0,
+                last_rssi=-60 - idx,
+                last_seen=10.0,
+                last_keepalive=10.0,
+            )
+        p0 = gw.handle_downlink({"id": 1, "method": "miIO.get_subdev_list", "params": {"offset": 0}}, now=20.0)[0]["result"]
+        self.assertEqual(p0["next_offset"], 10)
+        self.assertEqual(len([k for k in p0 if k != "next_offset"]), 10)
+        p1 = gw.handle_downlink({"id": 2, "method": "miIO.get_subdev_list", "params": {"offset": 10}}, now=20.0)[0]["result"]
+        self.assertEqual(p1["next_offset"], 0)
+        self.assertEqual(len([k for k in p1 if k != "next_offset"]), 2)
+
+        chk = gw.handle_downlink(
+            {"id": 3, "method": "miIO.check_subdev_list", "params": ["blt.3.dev00", "blt.3.missing"]},
+            now=20.0,
+        )[0]["result"]
+        self.assertEqual(chk["blt.3.dev00"], {"rssi": -60})
+        self.assertEqual(chk["unkown_list"], ["blt.3.missing"])
+
+        snaps = gw.build_snapshot_keepalive_rpcs(1700000100)
+        self.assertEqual(len(snaps), 2)
+        self.assertEqual([len(s["params"]) for s in snaps], [10, 2])
+        self.assertTrue(all(s["uptype"] == 3 and s["method"] == "_sync.ble_keep_alive" for s in snaps))
 
 
 if __name__ == "__main__":

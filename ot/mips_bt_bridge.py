@@ -1,0 +1,913 @@
+#!/usr/bin/env python3
+"""Native 64-bit Python HyperConnect (MIPS) BLE/Mesh Gateway bridge.
+
+Bridges `ot/ble_gateway.py` onto the local `central_software_pack` MIPS MQTT
+bus (`/opt/miot_rootfs/tmp/mosquitto.sock`) inside the existing `select()` loop
+with zero extra processes and zero extra threads:
+
+  - Secondary mode (`role == 2`, connected to a Primary HyperConnect hub):
+      * Registers this gateway with Primary `bt_service` via
+        `master/bt/rpcReq` -> `local.gateway_info_report` (`gateway_flag` as
+        unsigned integer `1`/`0`, matching official `miio_bt`).
+      * Dual-forwards `_sync.ble_keep_alive`, `_sync.ble_dev_offline`,
+        `_async.ble_event`, `_sync.ble_mesh_keep_alive`,
+        `_sync.ble_mesh_offline`, `properties_changed`, and `event_occured` to
+        `master/bt/rpcReq` so Primary's `bt_service_nwk.db` (`network_map`)
+        tracks this gateway's BLE/Mesh children and Mi Home's 澎湃智联 → 蓝牙网关
+        displays them alongside other gateways.
+      * Handles Primary downlinks on `local/btGw/rpcReq`
+        (`local.bt_gateway_status`, `local.gateway_role_change`,
+        `local.bt_ble_demote`, `local.ble_dev_info_changed`,
+        `miIO.get_subdev_list`, `miIO.check_subdev_list`, gateway status/enable,
+        and Mesh control RPCs) and multi-gateway `filter` ACKs on
+        `local/bt/rpcAckGw`.
+  - Primary mode (`role == 1`, fallback when this hub is Primary):
+      * Answers `appMsg_service` `BTGWClient` (`local/bt/getServiceReady`,
+        `local/bt/getServiceStatus`, `local/bt/getDevList`), emits
+        `local/bt/serviceReady`, `local/bt/devOnline`, `local/bt/devOffline`,
+        and `local/bt/devMsg`, and accepts Secondary reports on `local/bt/rpcReq`.
+  - Pure-native sidecar mode (no `/opt/miot_rootfs/tmp/mosquitto.sock`):
+      * Idles silently with backoff and zero socket churn.
+"""
+from __future__ import annotations
+
+import errno
+import json
+import os
+import re
+import socket
+import struct
+import sys
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+ROOT = Path((os.environ.get("XIAOMIHUB_ROOT") or "").strip() or Path(__file__).resolve().parents[1])
+for _p in (ROOT / "lib", ROOT / "ot", ROOT):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+from loglimit import write_line  # noqa: E402
+from mips_http_service import (  # noqa: E402
+    MipsMessage,
+    _mqtt_connect_pkt,
+    _mqtt_decode_len,
+    _mqtt_publish_pkt,
+    _mqtt_subscribe_pkt,
+    format_mips_error,
+    pack_mips_message,
+    unpack_mips_message,
+)
+
+if TYPE_CHECKING:
+    from ble_gateway import BleGatewayState
+
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+_BT_SVC_VERSION = "3.1.4"
+_DEFAULT_MODEL = "xiaomi.router.rd08"
+_DEFAULT_PDID = 15740
+_DEFAULT_BT_GW_VERSION = "4.0.11_0000"
+
+_MAX_RX_BYTES = 256 * 1024
+_MAX_INFLIGHT = 128
+_MAX_REMOTE_GWS = 32
+_MAX_REMOTE_DEVS = 512
+
+_MQTT_KEEPALIVE_S = 30
+_MQTT_PING_S = 15.0
+_MQTT_IDLE_TIMEOUT_S = 50.0
+_HANDSHAKE_TIMEOUT_S = 6.0
+_RECONNECT_BACKOFF_S = 8.0
+_ROLE_RETRY_S = 10.0
+_ROLE_REFRESH_S = 120.0
+_REPORT_REFRESH_S = 300.0
+
+_TOPIC_INIT_ACK = "local/bt/initAck"
+_TOPIC_MASTER_REQ = "master/bt/rpcReq"
+_TOPIC_MASTER_ACK = "local/bt/rpcAckGw"
+_TOPIC_GW_REQ = "local/btGw/rpcReq"
+
+_SUB_TOPICS = [
+    _TOPIC_GW_REQ,
+    _TOPIC_MASTER_ACK,
+    "local/bt/genericAck",
+    _TOPIC_INIT_ACK,
+    "local/central/selfRoleChange",
+    "local/central/gwRoleChange",
+    "local/bt/getServiceReady",
+    "local/bt/getServiceStatus",
+    "local/bt/getDevList",
+    "local/bt/rpcReq",
+]
+
+_FORWARD_TO_MASTER_METHODS = frozenset(
+    {
+        "_sync.ble_keep_alive",
+        "_sync.ble_dev_offline",
+        "_async.ble_event",
+        "_sync.ble_mesh_keep_alive",
+        "_sync.ble_mesh_offline",
+        "properties_changed",
+        "event_occured",
+    }
+)
+
+_DELEGATE_GW_METHODS = frozenset(
+    {
+        "local.bt_ble_demote",
+        "local.ble_dev_info_changed",
+        "miIO.get_subdev_list",
+        "miIO.check_subdev_list",
+        "bt_gateway_status",
+        "miIO.bt_gateway_version",
+        "miIO.ble_gateway_state",
+        "miIO.ble_gateway_enable",
+        "bt_gateway_enable",
+        "bt_gateway_disable",
+        "miIO.ble_bind_notified",
+        "miIO.ble_unbind_notified",
+        "miIO.ble_mesh_dev_changed",
+        "miIO.ble_mesh_delete_dev",
+        "miIO.miot_scan_device",
+        "miIO.miot_bind_device",
+        "miIO.ble_mesh_raw_data",
+        "set_properties",
+        "get_properties",
+        "action",
+    }
+)
+
+
+def log(msg: str) -> None:
+    clean = _CTRL_RE.sub(".", msg)
+    write_line(sys.stderr, f"[mips-bt] {clean}\n")
+
+
+def _json_bytes(obj: object) -> bytes:
+    return json.dumps(obj, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+
+def _default_unix_sock() -> Path:
+    override = (os.environ.get("XH_MIPS_SOCK") or "").strip()
+    if override:
+        return Path(override)
+    rootfs = (os.environ.get("XH_MIOT_ROOTFS") or "").strip() or "/opt/miot_rootfs"
+    return Path(rootfs) / "tmp" / "mosquitto.sock"
+
+
+class MipsBtBridge:
+    """Non-blocking MIPS MQTT bridge integrated into `ble_gateway.serve_forever()`."""
+
+    def __init__(
+        self,
+        state: BleGatewayState,
+        *,
+        unix_sock: Path | None = None,
+        tcp_endpoint: tuple[str, int] | None = None,
+        bt_gw_version: str = _DEFAULT_BT_GW_VERSION,
+        model: str = _DEFAULT_MODEL,
+        pdid: int = _DEFAULT_PDID,
+        started_at: float = 0.0,
+    ) -> None:
+        self.state = state
+        self.unix_sock = unix_sock if unix_sock is not None else _default_unix_sock()
+        self.tcp_endpoint = tcp_endpoint
+        self.bt_gw_version = bt_gw_version
+        self.model = model
+        self.pdid = pdid
+        self.local_did = state.local_did
+        self.role: int = 0  # 0=unknown, 1=primary, 2=secondary
+        self.master_registered: bool = False
+        self._magic_num: int = (int.from_bytes(os.urandom(4), "little") & 0x7FFFFFFF) or 1
+        self._started_at: float = started_at
+
+        self._sock: socket.socket | None = None
+        self._mqtt_ready: bool = False
+        self._subscribed: bool = False
+        self._rx_buf = bytearray()
+        self._connect_started_at: float = 0.0
+        self._last_attempt_at: float = -999.0
+        self._last_rx_at: float = 0.0
+        self._last_ping_at: float = 0.0
+        self._last_role_req_at: float = -999.0
+        self._last_info_report_at: float = -999.0
+        self._info_ack_logged: bool = False
+        self._ka_ack_logged: bool = False
+
+        self._msg_id: int = (int.from_bytes(os.urandom(4), "little") & 0x0FFFFFFF) or 1
+        self._pkt_id: int = 1
+        self._init_inflight: dict[int, str] = {}
+        self._master_inflight: dict[int, tuple[str, int]] = {}
+
+        # Primary-mode tracking: local announced DIDs + Secondary hubs & their sub-devices
+        self._announced_local_dids: set[str] = set()
+        self._remote_gws: dict[str, dict] = {}  # gw_did -> gateway_info
+        self._remote_devs: dict[str, dict[str, tuple[int, int, int]]] = {}  # gw_did -> {did: (ctype, rssi, wall_ts)}
+
+    @property
+    def connected(self) -> bool:
+        return self._sock is not None and self._mqtt_ready
+
+    def fileno_sock(self) -> socket.socket | None:
+        return self._sock
+
+    def _next_msg_id(self) -> int:
+        self._msg_id = (self._msg_id + 1) & 0xFFFFFFFF
+        if self._msg_id == 0:
+            self._msg_id = 1
+        return self._msg_id
+
+    def _next_pkt_id(self) -> int:
+        self._pkt_id = (self._pkt_id + 1) & 0xFFFF
+        if self._pkt_id == 0:
+            self._pkt_id = 1
+        return self._pkt_id
+
+    def close(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        self._mqtt_ready = False
+        self._subscribed = False
+        self._rx_buf.clear()
+        self._init_inflight.clear()
+        self._master_inflight.clear()
+        self.master_registered = False
+
+    def _send_raw(self, data: bytes) -> bool:
+        if self._sock is None:
+            return False
+        try:
+            self._sock.sendall(data)
+            return True
+        except OSError:
+            self.close()
+            return False
+
+    def _publish_mips(
+        self,
+        topic: str,
+        payload: bytes | str | dict,
+        *,
+        msg_id: int | None = None,
+        reply_topic: str | None = None,
+        version: str = "local",
+    ) -> int:
+        if not self._mqtt_ready:
+            return 0
+        mid = self._next_msg_id() if msg_id is None else msg_id
+        body = _json_bytes(payload) if isinstance(payload, dict) else payload
+        wire = pack_mips_message(mid, body, reply_topic=reply_topic, version=version)
+        if self._send_raw(_mqtt_publish_pkt(topic, wire)):
+            return mid
+        return 0
+
+    def _try_connect(self, now: float) -> bool:
+        if self._sock is not None:
+            return True
+        if (now - self._last_attempt_at) < _RECONNECT_BACKOFF_S:
+            return False
+        self._last_attempt_at = now
+        sock: socket.socket | None = None
+        try:
+            if self.unix_sock.exists():
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(2.0)
+                sock.connect(str(self.unix_sock))
+            elif self.tcp_endpoint is not None:
+                sock = socket.create_connection(self.tcp_endpoint, timeout=2.0)
+            else:
+                return False
+            cid = f"bt-gw-{os.getpid() & 0xFFFF}-{os.urandom(3).hex()}"
+            sock.sendall(_mqtt_connect_pkt(cid, keepalive=_MQTT_KEEPALIVE_S))
+            sock.setblocking(False)
+        except OSError:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            return False
+
+        self._sock = sock
+        self._mqtt_ready = False
+        self._subscribed = False
+        self._rx_buf.clear()
+        self._connect_started_at = now
+        self._last_rx_at = now
+        self._last_ping_at = now
+        if self._started_at <= 0.0:
+            self._started_at = now
+        return True
+
+    def _gateway_info_params(self, now: float) -> dict:
+        gw_on = bool(self.state.enabled or self.state.mesh_enabled)
+        life = max(1, int(now - self._started_at)) if self._started_at > 0.0 else 1
+        return {
+            "magic_num": self._magic_num,
+            "life": life,
+            "pdid": self.pdid,
+            "gateway_flag": 1 if gw_on else 0,
+            "role": self.role if self.role in (1, 2) else 2,
+            "model": self.model,
+            "version": self.bt_gw_version,
+            "feature": {"ota": 1, "cs": 1},
+        }
+
+    def _query_gw_info(self) -> None:
+        mid = self._publish_mips("local/baseGw/getGwInfo", {}, reply_topic=_TOPIC_INIT_ACK)
+        if mid:
+            self._init_inflight[mid] = "gw_info"
+
+    def _query_role(self, now: float) -> None:
+        did = self.local_did or self.state.local_did
+        if not did:
+            self._query_gw_info()
+            return
+        self._last_role_req_at = now
+        mid = self._publish_mips("local/central/getRole", {"did": did}, reply_topic=_TOPIC_INIT_ACK)
+        if mid:
+            self._init_inflight[mid] = "get_role"
+
+    def _send_gateway_info_report(self, now: float) -> None:
+        if not self._mqtt_ready or self.role != 2:
+            return
+        rpc = {
+            "id": self.state.next_id(),
+            "method": "local.gateway_info_report",
+            "params": self._gateway_info_params(now),
+        }
+        mid = self._publish_mips(_TOPIC_MASTER_REQ, rpc, reply_topic=_TOPIC_MASTER_ACK)
+        if mid:
+            self._last_info_report_at = now
+            self._record_master_inflight(mid, "local.gateway_info_report", 1)
+
+    def _send_snapshot_to_master(self, wall_ts: int) -> int:
+        if not self._mqtt_ready or self.role != 2 or wall_ts <= 0:
+            return 0
+        rpcs = self.state.build_snapshot_keepalive_rpcs(wall_ts)
+        sent = 0
+        for rpc in rpcs:
+            mid = self._publish_mips(_TOPIC_MASTER_REQ, rpc, reply_topic=_TOPIC_MASTER_ACK)
+            if mid:
+                params = rpc.get("params")
+                cnt = len(params) if isinstance(params, list) else 1
+                self._record_master_inflight(mid, str(rpc.get("method") or ""), cnt)
+                sent += cnt
+        return sent
+
+    def _record_master_inflight(self, mid: int, method: str, count: int) -> None:
+        if len(self._master_inflight) >= _MAX_INFLIGHT:
+            self._master_inflight.clear()
+        self._master_inflight[mid] = (method, count)
+
+    def _apply_role(self, new_role: int, now: float, wall_ts: int, *, force_sync: bool = False) -> None:
+        if new_role not in (0, 1, 2):
+            return
+        changed = new_role != self.role
+        self.role = new_role
+        if changed:
+            rname = {0: "unknown", 1: "primary", 2: "secondary"}[new_role]
+            log(f"HyperConnect role={rname} ({new_role})")
+            self.master_registered = False
+            self._info_ack_logged = False
+            self._ka_ack_logged = False
+        if new_role == 2 and (changed or (force_sync and (now - self._last_info_report_at) >= 5.0)):
+            self._send_gateway_info_report(now)
+            snap_n = self._send_snapshot_to_master(wall_ts)
+            if snap_n:
+                log(f"synced {snap_n} active BLE/Mesh sub-device(s) to Primary")
+        elif new_role == 1 and (changed or force_sync):
+            self._publish_mips("local/bt/serviceReady", {})
+            self._announce_local_devices_primary()
+
+    def _announce_local_devices_primary(self) -> None:
+        if not self._mqtt_ready or self.role != 1:
+            return
+        cur_dids: set[str] = {d.did for d in self.state.authed.values()}
+        if self.state.mesh_enabled:
+            cur_dids.update(self.state.mesh.devices_by_did.keys())
+        for did in sorted(cur_dids - self._announced_local_dids):
+            self._publish_mips("local/bt/devOnline", {"did": did})
+        for did in sorted(self._announced_local_dids - cur_dids):
+            self._publish_mips("local/bt/devOffline", {"did": did})
+        self._announced_local_dids = cur_dids
+
+    def notify_gateway_state_change(self, now: float, wall_ts: int) -> None:
+        """Notify Primary / local bus when BLE/Mesh enable state changes."""
+        if not self._mqtt_ready:
+            return
+        if self.role == 2:
+            self._send_gateway_info_report(now)
+            if self.state.enabled or self.state.mesh_enabled:
+                self._send_snapshot_to_master(wall_ts)
+        elif self.role == 1:
+            self._announce_local_devices_primary()
+
+    def forward_outbound_rpcs(self, rpcs: list[dict], now: float, wall_ts: int) -> None:
+        """Mirror BLE/Mesh keepalive/offline/event RPCs onto the MIPS HyperConnect bus."""
+        if not self._mqtt_ready or not rpcs:
+            return
+        if self.role == 2:
+            for rpc in rpcs:
+                method = rpc.get("method")
+                if method not in _FORWARD_TO_MASTER_METHODS:
+                    continue
+                mid = self._publish_mips(_TOPIC_MASTER_REQ, rpc, reply_topic=_TOPIC_MASTER_ACK)
+                if mid:
+                    params = rpc.get("params")
+                    if isinstance(params, list):
+                        cnt = len(params)
+                    elif isinstance(params, dict) and isinstance(params.get("list"), list):
+                        cnt = len(params["list"])
+                    else:
+                        cnt = 1
+                    self._record_master_inflight(mid, str(method), cnt)
+        elif self.role == 1:
+            for rpc in rpcs:
+                method = rpc.get("method")
+                if method in ("_sync.ble_keep_alive", "_sync.ble_mesh_keep_alive"):
+                    params = rpc.get("params")
+                    if isinstance(params, list):
+                        for item in params:
+                            did = str(item.get("did") or "").strip() if isinstance(item, dict) else ""
+                            if did and did not in self._announced_local_dids:
+                                self._announced_local_dids.add(did)
+                                self._publish_mips("local/bt/devOnline", {"did": did})
+                elif method in ("_sync.ble_dev_offline", "_sync.ble_mesh_offline"):
+                    params = rpc.get("params")
+                    items = params.get("list") if isinstance(params, dict) else None
+                    if isinstance(items, list):
+                        for item in items:
+                            did = str(item.get("did") or "").strip() if isinstance(item, dict) else ""
+                            if did:
+                                self._announced_local_dids.discard(did)
+                                if not self._is_did_on_any_remote(did):
+                                    self._publish_mips("local/bt/devOffline", {"did": did})
+                elif method == "_async.ble_event":
+                    params = rpc.get("params")
+                    dev = params.get("dev") if isinstance(params, dict) else None
+                    did = str(dev.get("did") or "").strip() if isinstance(dev, dict) else ""
+                    if did:
+                        self._publish_mips(
+                            "local/bt/devMsg",
+                            {"did": did, "method": method, "params": params},
+                        )
+                elif method in ("properties_changed", "event_occured"):
+                    params = rpc.get("params")
+                    did = ""
+                    if isinstance(params, dict):
+                        did = str(params.get("did") or "").strip()
+                    elif isinstance(params, list) and params and isinstance(params[0], dict):
+                        did = str(params[0].get("did") or "").strip()
+                    if did:
+                        self._publish_mips(
+                            "local/bt/devMsg",
+                            {"did": did, "method": method, "params": params},
+                        )
+
+    def _is_did_on_any_remote(self, did: str) -> bool:
+        return any(did in devs for devs in self._remote_devs.values())
+
+    def tick(self, now: float, wall_ts: int) -> list[dict]:
+        """Maintain MIPS broker connection, keepalive PINGREQ, role discovery, and periodic re-report."""
+        if self._sock is None:
+            self._try_connect(now)
+            return []
+
+        if not self._mqtt_ready:
+            if (now - self._connect_started_at) >= _HANDSHAKE_TIMEOUT_S:
+                self.close()
+            return []
+
+        if (now - self._last_rx_at) >= _MQTT_IDLE_TIMEOUT_S:
+            log("MIPS broker keepalive timeout; reconnecting")
+            self.close()
+            return []
+
+        if (now - self._last_ping_at) >= _MQTT_PING_S:
+            self._last_ping_at = now
+            if not self._send_raw(b"\xc0\x00"):
+                return []
+
+        if self.role == 0:
+            if (now - self._last_role_req_at) >= _ROLE_RETRY_S:
+                self._query_role(now)
+        else:
+            if (now - self._last_role_req_at) >= _ROLE_REFRESH_S:
+                self._query_role(now)
+            if self.role == 2 and (now - self._last_info_report_at) >= _REPORT_REFRESH_S:
+                self._send_gateway_info_report(now)
+
+        return []
+
+    def on_readable(self, now: float, wall_ts: int) -> list[dict]:
+        """Drain readable bytes from the MIPS socket and return any cloud-bound RPCs."""
+        if self._sock is None:
+            return []
+        try:
+            chunk = self._sock.recv(16384)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                return []
+            self.close()
+            return []
+        if not chunk:
+            self.close()
+            return []
+
+        self._last_rx_at = now
+        self._rx_buf.extend(chunk)
+        if len(self._rx_buf) > _MAX_RX_BYTES:
+            log("MIPS rx buffer exceeded cap; reconnecting")
+            self.close()
+            return []
+
+        cloud_out: list[dict] = []
+        while self._rx_buf:
+            if len(self._rx_buf) < 2:
+                break
+            pkt_type = self._rx_buf[0] >> 4
+            flags = self._rx_buf[0] & 0x0F
+            try:
+                dec = _mqtt_decode_len(self._rx_buf, 1)
+            except ValueError:
+                self.close()
+                return cloud_out
+            if dec is None:
+                break
+            rem_len, hdr_end = dec
+            total_len = hdr_end + rem_len
+            if len(self._rx_buf) < total_len:
+                break
+            body = bytes(self._rx_buf[hdr_end:total_len])
+            del self._rx_buf[:total_len]
+
+            if pkt_type == 2:  # CONNACK
+                if len(body) >= 2 and body[1] == 0:
+                    self._mqtt_ready = True
+                    sub_pkt = _mqtt_subscribe_pkt(self._next_pkt_id(), _SUB_TOPICS)
+                    if not self._send_raw(sub_pkt):
+                        return cloud_out
+                else:
+                    self.close()
+                    return cloud_out
+            elif pkt_type == 9:  # SUBACK
+                if not self._subscribed:
+                    self._subscribed = True
+                    log(f"connected MIPS bus ({self.unix_sock.name})")
+                    self._query_gw_info()
+                    if self.local_did or self.state.local_did:
+                        self._query_role(now)
+            elif pkt_type == 3:  # PUBLISH
+                self._handle_publish(flags, body, now, wall_ts, cloud_out)
+            elif pkt_type == 13:  # PINGRESP
+                pass
+            elif pkt_type == 14:  # DISCONNECT
+                self.close()
+                return cloud_out
+        return cloud_out
+
+    def _handle_publish(
+        self,
+        flags: int,
+        body: bytes,
+        now: float,
+        wall_ts: int,
+        cloud_out: list[dict],
+    ) -> None:
+        if len(body) < 2:
+            return
+        tlen = struct.unpack_from("!H", body, 0)[0]
+        pos = 2 + tlen
+        if pos > len(body):
+            return
+        topic = body[2:pos].decode("utf-8", "replace")
+        qos = (flags >> 1) & 0x03
+        if qos > 0:
+            if pos + 2 > len(body):
+                return
+            pos += 2
+        payload = body[pos:]
+        msg = unpack_mips_message(payload)
+        if msg is None:
+            return
+        self._dispatch_mips(topic, msg, now, wall_ts, cloud_out)
+
+    def _dispatch_mips(
+        self,
+        topic: str,
+        msg: MipsMessage,
+        now: float,
+        wall_ts: int,
+        cloud_out: list[dict],
+    ) -> None:
+        if topic == _TOPIC_INIT_ACK:
+            self._handle_init_ack(msg, now, wall_ts)
+        elif topic == _TOPIC_MASTER_ACK:
+            self._handle_master_ack(msg, now)
+        elif topic == "local/central/selfRoleChange":
+            self._handle_role_change_broadcast(msg, now, wall_ts)
+        elif topic == "local/central/gwRoleChange":
+            self._query_role(now)
+        elif topic == _TOPIC_GW_REQ:
+            self._handle_gw_rpc_req(msg, now, wall_ts, cloud_out)
+        elif topic == "local/bt/getServiceReady":
+            if msg.reply_topic:
+                self._publish_mips(msg.reply_topic, {"result": True}, msg_id=msg.msg_id)
+        elif topic == "local/bt/getServiceStatus":
+            if msg.reply_topic:
+                self._publish_mips(
+                    msg.reply_topic,
+                    {"version": _BT_SVC_VERSION, "resourceSynced": True},
+                    msg_id=msg.msg_id,
+                )
+        elif topic == "local/bt/getDevList":
+            if msg.reply_topic:
+                self._publish_mips(
+                    msg.reply_topic,
+                    self._build_bt_dev_list(msg.msg_id),
+                    msg_id=msg.msg_id,
+                )
+        elif topic == "local/bt/rpcReq":
+            self._handle_primary_bt_rpc(msg, now, wall_ts, cloud_out)
+
+    def _parse_json(self, payload: bytes) -> dict | None:
+        if not payload:
+            return {}
+        try:
+            obj = json.loads(payload.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        return obj if isinstance(obj, dict) else None
+
+    def _handle_init_ack(self, msg: MipsMessage, now: float, wall_ts: int) -> None:
+        kind = self._init_inflight.pop(msg.msg_id, None)
+        if kind is None:
+            return
+        obj = self._parse_json(msg.payload)
+        if obj is None:
+            return
+        if kind == "gw_info":
+            res = obj.get("result")
+            if isinstance(res, dict):
+                did = res.get("did")
+                if isinstance(did, int) and not isinstance(did, bool):
+                    did = str(did)
+                if isinstance(did, str) and did.strip():
+                    self.local_did = did.strip()
+                    if not self.state.local_did:
+                        self.state.local_did = self.local_did
+                mdl = res.get("model")
+                if isinstance(mdl, str) and mdl.strip():
+                    self.model = _CTRL_RE.sub("", mdl.strip())[:64]
+                pd = res.get("pdid") or res.get("product_id")
+                if isinstance(pd, int) and not isinstance(pd, bool) and pd > 0:
+                    self.pdid = pd
+            if (self.local_did or self.state.local_did) and self.role == 0 and "get_role" not in self._init_inflight.values():
+                self._query_role(now)
+        elif kind == "get_role":
+            res = obj.get("result")
+            if isinstance(res, int) and not isinstance(res, bool) and res in (0, 1, 2):
+                force = res == 2 and not self.master_registered and (now - self._last_info_report_at) >= 5.0
+                self._apply_role(res, now, wall_ts, force_sync=force)
+
+    def _handle_role_change_broadcast(self, msg: MipsMessage, now: float, wall_ts: int) -> None:
+        obj = self._parse_json(msg.payload)
+        if obj is None:
+            return
+        params = obj.get("params")
+        new_role = params.get("newRole") if isinstance(params, dict) else obj.get("newRole")
+        if isinstance(new_role, int) and not isinstance(new_role, bool) and new_role in (0, 1, 2):
+            self._apply_role(new_role, now, wall_ts, force_sync=True)
+        else:
+            self._query_role(now)
+
+    def _handle_master_ack(self, msg: MipsMessage, now: float) -> None:
+        meta = self._master_inflight.pop(msg.msg_id, None)
+        obj = self._parse_json(msg.payload)
+        if obj is None:
+            return
+        err = obj.get("error")
+        if isinstance(err, dict):
+            code = err.get("code")
+            emsg = _CTRL_RE.sub(" ", str(err.get("message") or ""))[:120]
+            method = meta[0] if meta else "unknown"
+            log(f"master rpc {method} error code={code} msg={emsg}")
+            return
+        method = meta[0] if meta else ""
+        res = obj.get("result")
+        if method == "local.gateway_info_report":
+            self.master_registered = True
+            if not self._info_ack_logged:
+                self._info_ack_logged = True
+                gw_flag = 1 if (self.state.enabled or self.state.mesh_enabled) else 0
+                log(f"registered with Primary bt_service (role={self.role} gateway_flag={gw_flag})")
+        elif method == "_sync.ble_keep_alive" and isinstance(res, dict):
+            intvl = res.get("intvl")
+            if isinstance(intvl, (int, float)) and not isinstance(intvl, bool) and 60 <= intvl <= 86400:
+                self.state._cloud_keepalive_s = float(intvl)
+            flt = res.get("filter")
+            flt_n = self.state.apply_ble_filter(flt, now) if isinstance(flt, list) else 0
+            if not self._ka_ack_logged:
+                self._ka_ack_logged = True
+                cnt = meta[1] if meta else 0
+                log(f"Primary bt_service accepted BLE keepalive (count={cnt} demoted={flt_n})")
+
+    def _handle_gw_rpc_req(
+        self,
+        msg: MipsMessage,
+        now: float,
+        wall_ts: int,
+        cloud_out: list[dict],
+    ) -> None:
+        obj = self._parse_json(msg.payload)
+        if obj is None:
+            if msg.reply_topic:
+                self._publish_mips(msg.reply_topic, format_mips_error(-10002, "Invalid JSON"), msg_id=msg.msg_id)
+            return
+        method = obj.get("method")
+        rid = obj.get("id")
+        if not isinstance(method, str) or rid is None:
+            return
+
+        if method == "local.bt_gateway_status":
+            params = obj.get("params")
+            if isinstance(params, dict) and params.get("did"):
+                if msg.reply_topic:
+                    self._publish_mips(
+                        msg.reply_topic,
+                        {"id": rid, "result": self._gateway_info_params(now)},
+                        msg_id=msg.msg_id,
+                    )
+            else:
+                if msg.reply_topic:
+                    self._publish_mips(msg.reply_topic, {"id": rid, "result": ["ok"]}, msg_id=msg.msg_id)
+                self._send_gateway_info_report(now)
+                self._send_snapshot_to_master(wall_ts)
+            return
+
+        if method == "local.gateway_role_change":
+            if msg.reply_topic:
+                self._publish_mips(msg.reply_topic, {"id": rid, "result": ["ok"]}, msg_id=msg.msg_id)
+            params = obj.get("params")
+            r = params.get("role") if isinstance(params, dict) else None
+            if isinstance(r, int) and not isinstance(r, bool) and r in (1, 2):
+                self._apply_role(r, now, wall_ts, force_sync=True)
+            else:
+                self._query_role(now)
+            return
+
+        if method in _DELEGATE_GW_METHODS:
+            replies = self.state.handle_downlink(obj, now, wall_ts=wall_ts)
+            replied = False
+            for rep in replies:
+                if "method" not in rep and rep.get("id") == rid:
+                    if msg.reply_topic:
+                        self._publish_mips(msg.reply_topic, rep, msg_id=msg.msg_id)
+                    replied = True
+                else:
+                    cloud_out.append(rep)
+            if not replied and msg.reply_topic and method in ("local.bt_ble_demote", "local.ble_dev_info_changed"):
+                self._publish_mips(msg.reply_topic, {"id": rid, "result": ["ok"]}, msg_id=msg.msg_id)
+            return
+
+    def _build_bt_dev_list(self, req_id: int) -> dict:
+        devs: dict[str, dict] = {}
+        for d in self.state.authed.values():
+            devs[d.did] = {"online": True}
+        if self.state.mesh_enabled:
+            for md in self.state.mesh.devices_by_did.values():
+                devs[md.did] = {"online": True}
+        for rmap in self._remote_devs.values():
+            for did in rmap:
+                devs.setdefault(did, {"online": True})
+        return {"id": req_id, "devices": devs}
+
+    def _handle_primary_bt_rpc(
+        self,
+        msg: MipsMessage,
+        now: float,
+        wall_ts: int,
+        cloud_out: list[dict],
+    ) -> None:
+        obj = self._parse_json(msg.payload)
+        if obj is None:
+            return
+        method = obj.get("method")
+        rid = obj.get("id")
+        if not isinstance(method, str) or rid is None:
+            return
+        src_gw = (msg.version or "").strip()
+        is_remote = bool(src_gw and src_gw != "local" and src_gw != self.local_did)
+
+        if method == "local.gateway_info_report" and is_remote:
+            params = obj.get("params")
+            if isinstance(params, dict):
+                if len(self._remote_gws) >= _MAX_REMOTE_GWS and src_gw not in self._remote_gws:
+                    oldest_gw = next(iter(self._remote_gws))
+                    self._remote_gws.pop(oldest_gw, None)
+                    self._remote_devs.pop(oldest_gw, None)
+                self._remote_gws[src_gw] = {
+                    "did": src_gw,
+                    "model": str(params.get("model") or "")[:64],
+                    "version": str(params.get("version") or "")[:32],
+                    "gateway_flag": int(params.get("gateway_flag", 1)) if isinstance(params.get("gateway_flag"), int) else 1,
+                    "role": int(params.get("role", 2)) if isinstance(params.get("role"), int) else 2,
+                }
+            if msg.reply_topic:
+                self._publish_mips(msg.reply_topic, {"id": rid, "result": ["ok"]}, msg_id=msg.msg_id)
+            return
+
+        if method in ("_sync.ble_keep_alive", "_sync.ble_mesh_keep_alive") and is_remote:
+            ctype = 6 if method == "_sync.ble_keep_alive" else 16
+            params = obj.get("params")
+            rmap = self._remote_devs.setdefault(src_gw, {})
+            if isinstance(params, list):
+                for item in params[:32]:
+                    if not isinstance(item, dict):
+                        continue
+                    did = str(item.get("did") or "").strip()
+                    rssi = item.get("rssi", -75)
+                    if not did or not isinstance(rssi, int) or isinstance(rssi, bool):
+                        continue
+                    was_known = did in self._announced_local_dids or self._is_did_on_any_remote(did)
+                    if len(rmap) < _MAX_REMOTE_DEVS or did in rmap:
+                        rmap[did] = (ctype, max(-127, min(0, rssi)), wall_ts)
+                    if self.role == 1 and not was_known:
+                        self._publish_mips("local/bt/devOnline", {"did": did})
+            if msg.reply_topic:
+                self._publish_mips(msg.reply_topic, {"id": rid, "result": {"intvl": 1200}}, msg_id=msg.msg_id)
+            return
+
+        if method in ("_sync.ble_dev_offline", "_sync.ble_mesh_offline") and is_remote:
+            params = obj.get("params")
+            items = params.get("list") if isinstance(params, dict) else None
+            rmap = self._remote_devs.get(src_gw)
+            if rmap is not None and isinstance(items, list):
+                for item in items[:32]:
+                    did = str(item.get("did") or "").strip() if isinstance(item, dict) else ""
+                    if did and did in rmap:
+                        rmap.pop(did, None)
+                        if self.role == 1 and did not in self._announced_local_dids and not self._is_did_on_any_remote(did):
+                            self._publish_mips("local/bt/devOffline", {"did": did})
+            if msg.reply_topic:
+                self._publish_mips(msg.reply_topic, {"id": rid, "result": ["ok"]}, msg_id=msg.msg_id)
+            return
+
+        if method in ("_async.ble_event", "properties_changed", "event_occured") and is_remote:
+            params = obj.get("params")
+            did = ""
+            if method == "_async.ble_event" and isinstance(params, dict):
+                dev = params.get("dev")
+                did = str(dev.get("did") or "").strip() if isinstance(dev, dict) else ""
+            elif isinstance(params, dict):
+                did = str(params.get("did") or "").strip()
+            elif isinstance(params, list) and params and isinstance(params[0], dict):
+                did = str(params[0].get("did") or "").strip()
+            if self.role == 1 and did:
+                self._publish_mips("local/bt/devMsg", {"did": did, "method": method, "params": params})
+            if msg.reply_topic:
+                self._publish_mips(msg.reply_topic, {"id": rid, "result": ["ok"]}, msg_id=msg.msg_id)
+            return
+
+        if method == "miIO.bt_gateways_list" and self.role == 1:
+            gws: list[dict] = []
+            if self.local_did:
+                gws.append(
+                    {
+                        "did": self.local_did,
+                        "model": self.model,
+                        "version": self.bt_gw_version,
+                        "gateway_flag": 1 if (self.state.enabled or self.state.mesh_enabled) else 0,
+                        "role": 1,
+                    }
+                )
+            for gw_info in self._remote_gws.values():
+                gws.append(dict(gw_info))
+            if msg.reply_topic:
+                self._publish_mips(msg.reply_topic, {"id": rid, "result": {"gateways": gws}}, msg_id=msg.msg_id)
+            return
+
+        if method == "miIO.bt_gateway_sub_dev" and self.role == 1:
+            params = obj.get("params")
+            target_gw = str(params.get("did") or "").strip() if isinstance(params, dict) else ""
+            sub_devs: list[dict] = []
+            if not target_gw or target_gw == self.local_did:
+                for d in self.state.authed.values():
+                    sub_devs.append({"did": d.did, "rssi": d.last_rssi, "connect_type": 6})
+                if self.state.mesh_enabled:
+                    for md in self.state.mesh.devices_by_did.values():
+                        sub_devs.append({"did": md.did, "rssi": md.last_rssi, "connect_type": 16})
+            if target_gw and target_gw in self._remote_devs:
+                for did, (ctype, rssi, _ts) in self._remote_devs[target_gw].items():
+                    sub_devs.append({"did": did, "rssi": rssi, "connect_type": ctype})
+            if msg.reply_topic:
+                self._publish_mips(msg.reply_topic, {"id": rid, "result": {"devices": sub_devs}}, msg_id=msg.msg_id)
+            return
+
+        if method in _DELEGATE_GW_METHODS and not is_remote:
+            self._handle_gw_rpc_req(msg, now, wall_ts, cloud_out)

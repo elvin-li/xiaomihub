@@ -2328,7 +2328,7 @@ IDENTITY_HTML = """<!DOCTYPE html>
         </div>
         <div class="field">
           <label for="ble-off">离线超时 (秒)</label>
-          <input id="ble-off" name="offline_s" type="number" inputmode="numeric" min="300" max="7200" step="1" value="1200" aria-describedby="ble-off-hint" required>
+          <input id="ble-off" name="offline_s" type="number" inputmode="numeric" min="300" max="7200" step="1" value="7200" aria-describedby="ble-off-hint" required>
           <span id="ble-off-hint" class="field-hint">范围 300 ~ 7200，默认 1200</span>
         </div>
       </div>
@@ -2556,7 +2556,7 @@ async function loadBle() {
   $('#ble-enabled').checked = !!b.enabled;
   $('#ble-rssi').value = b.rssi_min ?? -95;
   $('#ble-ka').value = b.keepalive_s ?? 60;
-  $('#ble-off').value = b.offline_s ?? 1200;
+  $('#ble-off').value = b.offline_s ?? 7200;
   $('#mesh-enabled').checked = !!b.mesh_enabled;
   $('#mesh-prov-enabled').checked = !!b.mesh_prov_enabled;
   $('#mesh-rssi').value = b.mesh_proxy_rssi_min ?? -85;
