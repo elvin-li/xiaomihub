@@ -268,16 +268,27 @@ class NegotiatorState:
         self._srv: dict[str, tuple[str, int, float]] = {}  # inst -> (host_lower, port, exp)
         self._txt: dict[str, tuple[str, float]] = {}  # inst -> (profile_b64, exp)
         self._ips: dict[str, tuple[str, float]] = {}  # host_lower -> (ip, exp)
+        self._inst_ip: dict[str, tuple[str, float]] = {}  # inst -> (sender_ip, exp)
         self._seen_inst: dict[str, float] = {}  # inst -> exp
 
     def ingest_records(
         self,
         records: list[tuple[str, int, int, bytes]],
         now: float,
+        *,
+        src_ip: str = "",
     ) -> list[tuple[str, int]]:
         """Update cache from mDNS records; return follow-up `(name, qtype)` queries."""
         followups: list[tuple[str, int]] = []
         svc_suffix = "." + CENTRAL_SERVICE
+        valid_src = ""
+        if src_ip:
+            try:
+                sa = ipaddress.IPv4Address(src_ip)
+                if not (sa.is_loopback or sa.is_unspecified or sa.is_multicast) and src_ip != self.self_ip:
+                    valid_src = src_ip
+            except ValueError:
+                valid_src = ""
         for name, rtype, ttl, rdata in records:
             lname = name.lower()
             exp = now + max(15.0, float(ttl)) if ttl > 0 else now
@@ -291,6 +302,8 @@ class NegotiatorState:
                         else:
                             if len(self._seen_inst) < _MAX_PEERS or inst in self._seen_inst:
                                 self._seen_inst[inst] = exp
+                            if valid_src and (len(self._inst_ip) < _MAX_PEERS or inst in self._inst_ip):
+                                self._inst_ip[inst] = (valid_src, exp)
                             if inst not in self._srv:
                                 followups.append((f"{inst}{svc_suffix}", TYPE_SRV))
                             if inst not in self._txt:
@@ -307,7 +320,9 @@ class NegotiatorState:
                         if port > 0 and host and (len(self._srv) < _MAX_PEERS or inst in self._srv):
                             self._srv[inst] = (host, port, exp)
                             self._seen_inst[inst] = exp
-                            if hkey not in self._ips:
+                            if valid_src:
+                                self._inst_ip[inst] = (valid_src, exp)
+                            if hkey not in self._ips and not valid_src:
                                 followups.append((host, TYPE_A))
             elif rtype == TYPE_TXT and lname.endswith(svc_suffix):
                 inst = name[: -len(svc_suffix)]
@@ -318,6 +333,8 @@ class NegotiatorState:
                         prof = parse_txt_profile(rdata)
                         if prof and (len(self._txt) < _MAX_PEERS or inst in self._txt):
                             self._txt[inst] = (prof, exp)
+                            if valid_src:
+                                self._inst_ip[inst] = (valid_src, exp)
             elif rtype == TYPE_A and len(rdata) == 4:
                 if ttl == 0:
                     self._ips.pop(lname, None)
@@ -337,9 +354,10 @@ class NegotiatorState:
         self._seen_inst.pop(inst, None)
         self._srv.pop(inst, None)
         self._txt.pop(inst, None)
+        self._inst_ip.pop(inst, None)
 
     def prune(self, now: float) -> None:
-        for table in (self._seen_inst, self._srv, self._txt, self._ips):
+        for table in (self._seen_inst, self._srv, self._txt, self._ips, self._inst_ip):
             expired = [k for k, v in table.items() if (v if isinstance(v, float) else v[-1]) <= now]
             for k in expired:
                 table.pop(k, None)
@@ -348,7 +366,7 @@ class NegotiatorState:
         out: dict[str, apple_hostd.PeerHub] = {}
         for inst, (host, port, _) in self._srv.items():
             txt_entry = self._txt.get(inst)
-            ip_entry = self._ips.get(host.lower())
+            ip_entry = self._inst_ip.get(inst) or self._ips.get(host.lower())
             if txt_entry is None or ip_entry is None:
                 continue
             parsed = apple_hostd.parse_profile_blob(txt_entry[0])
@@ -452,6 +470,8 @@ def serve_forever(stop: threading.Event | None = None) -> int:
 
     last_written: tuple[str, int, int, str] | None = None
     last_peers_sig: tuple | None = None
+    fail_counts: dict[str, int] = {}
+    last_liveness = 0.0
     active_reg: tuple[str, int, str] | None = None
     last_reg_sig: tuple[int, int] | None = None
     reg_file = root / "data" / "local" / "central-register.json"
@@ -526,13 +546,15 @@ def serve_forever(stop: threading.Event | None = None) -> int:
                 break
             if ready:
                 try:
-                    data, _addr = sock.recvfrom(4096)
+                    data, src_addr = sock.recvfrom(4096)
+                    pkt_src_ip = src_addr[0] if src_addr else ""
                 except OSError:
                     data = b""
+                    pkt_src_ip = ""
                 if data:
                     questions, records = parse_packet(data)
                     if want_sec and records:
-                        followups = state.ingest_records(records, now)
+                        followups = state.ingest_records(records, now, src_ip=pkt_src_ip)
                         if active_reg is not None:
                             state._drop_instance(active_reg[0])
                         for qname, qtype in followups[:8]:
@@ -590,6 +612,45 @@ def serve_forever(stop: threading.Event | None = None) -> int:
                                 except OSError:
                                     pass
                                 break
+
+            if want_sec and (now - last_liveness) >= apple_hostd._LIVENESS_POLL_S:
+                last_liveness = now
+                evicted = False
+                for inst, peer in list(state.peers().items()):
+                    if peer.role_byte != 0x14:
+                        continue
+                    if apple_hostd.tcp_reachable(peer.ip, peer.port):
+                        fail_counts.pop(inst, None)
+                    else:
+                        fails = fail_counts.get(inst, 0) + 1
+                        fail_counts[inst] = fails
+                        if fails >= apple_hostd._LIVENESS_FAIL_LIMIT:
+                            log(f"evicted unreachable primary inst={inst} ip={peer.ip}:{peer.port} did={peer.did}")
+                            state._drop_instance(inst)
+                            fail_counts.pop(inst, None)
+                            evicted = True
+                if evicted:
+                    cur_peers = state.peers()
+                    last_peers_sig = tuple(
+                        (k, cur_peers[k].ip, cur_peers[k].port, cur_peers[k].role_byte, cur_peers[k].priority)
+                        for k in sorted(cur_peers)
+                    )
+                    apple_hostd.write_live_peers(root, cur_peers)
+                    primary = apple_hostd.select_primary(cur_peers, own_mid, own_inst, bind_ip)
+                    if primary is not None:
+                        key = (primary.ip, primary.port, primary.did, primary.priority_str)
+                        if key != last_written:
+                            _write_negotiated(root, primary)
+                            last_written = key
+                            last_seen_refresh = now
+                            log(
+                                f"negotiated primary={primary.ip}:{primary.port} "
+                                f"inst={primary.instance} did={primary.did} "
+                                f"priority={primary.priority_str} role={primary.role_name}"
+                            )
+                    elif last_written is not None:
+                        last_written = None
+                        apple_hostd._clear_negotiated(root)
 
             if want_sec and last_written is not None and (now - last_seen_refresh) >= _SEEN_REFRESH_S:
                 try:

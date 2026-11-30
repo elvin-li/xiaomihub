@@ -495,12 +495,26 @@ class DnssdBridgeServer:
                     if inst.lower() == stem:
                         ip = str(peer.get("ip") or "")
                         break
-            # 2. Fallback to peer.host match
+            # 2. Fallback to peer.host match — prefer negotiated live-primary.json IP
+            # when multiple Xiaomi routers share `XiaoQiang.local.`.
             if not ip:
-                for peer in self._peers.values():
-                    if str(peer.get("host") or "").rstrip(".").lower() == h_clean:
-                        ip = str(peer.get("ip") or "")
-                        break
+                matching = [
+                    peer
+                    for peer in self._peers.values()
+                    if str(peer.get("host") or "").rstrip(".").lower() == h_clean
+                ]
+                if len(matching) > 1:
+                    raw_pri = _read_bytes_nofollow(self.data_dir / "local" / "live-primary.json", 4096)
+                    pri_ip = ""
+                    if raw_pri:
+                        try:
+                            pri_ip = str(json.loads(raw_pri.decode("utf-8")).get("ip") or "").strip()
+                        except Exception:
+                            pri_ip = ""
+                    if pri_ip and any(str(p.get("ip") or "") == pri_ip for p in matching):
+                        ip = pri_ip
+                if not ip and matching:
+                    ip = str(matching[0].get("ip") or "")
             # 3. Fallback to self LAN IP for local hostname
             if not ip:
                 self_ip = str(os.environ.get("SIDECAR_LAN_IP") or hubconf.get("local.host", "") or "").strip()

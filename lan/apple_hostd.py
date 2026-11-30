@@ -66,6 +66,10 @@ _OFFLINE_ENVS = ("XH_OFFLINE", "XH_MDNS_ADVERTISE_OFFLINE")
 _DNSSD = "/usr/bin/dns-sd"
 _SEEN_REFRESH_S = 20.0
 _LOOKUP_TIMEOUT_S = 2.0
+_LIVENESS_POLL_S = 8.0
+_LIVENESS_FAIL_LIMIT = 2
+_REVIVE_POLL_S = 20.0
+_TCP_PROBE_TIMEOUT_S = 1.5
 _OTA_POLL_S = 2.0
 _OTA_FAIL_BACKOFF_S = 15.0
 _MAX_LINE_BYTES = 4096
@@ -277,8 +281,72 @@ def _run_dnssd_brief(
     return b"".join(chunks).decode("utf-8", "replace")
 
 
-def resolve_peer(inst: str, self_ip: str) -> PeerHub | None:
-    """Resolve one `_miot-central._tcp` instance's SRV, TXT profile, and IPv4."""
+def tcp_reachable(ip: str, port: int, timeout: float = _TCP_PROBE_TIMEOUT_S) -> bool:
+    """Return True if `(ip, port)` accepts a TCP connection within `timeout` seconds."""
+    if not ip or not (1 <= port <= 65535):
+        return False
+    sock: socket.socket | None = None
+    try:
+        sock = socket.create_connection((ip, port), timeout=timeout)
+        return True
+    except OSError:
+        return False
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def _pick_peer_ip(
+    ips: list[str],
+    port: int,
+    *,
+    role_byte: int,
+    did: int,
+    prod_did: int = 0,
+    prod_host: str = "",
+    claimed_ips: set[str] | None = None,
+    probe_fn=tcp_reachable,
+) -> str:
+    """Choose the best IPv4 for a peer when multiple routers share `XiaoQiang.local.`."""
+    unique: list[str] = []
+    for ip in ips:
+        if ip and ip not in unique:
+            unique.append(ip)
+    if not unique:
+        return ""
+    claimed = claimed_ips or set()
+
+    # For Primary hubs (role_byte == 0x14), filter strictly to TCP-reachable candidates on :18883
+    # so stale mDNSResponder entries for unplugged routers are rejected immediately.
+    if role_byte == 0x14:
+        reachable = [ip for ip in unique if probe_fn(ip, port)]
+        if not reachable:
+            return ""
+        if prod_did and did == prod_did and prod_host in reachable:
+            return prod_host
+        unclaimed = [ip for ip in reachable if ip not in claimed]
+        return unclaimed[0] if unclaimed else reachable[0]
+
+    # Backup hubs (role_byte == 0x04) do not listen on :18883; prefer matching prod_host or unclaimed IP.
+    if prod_did and did == prod_did and prod_host in unique:
+        return prod_host
+    unclaimed = [ip for ip in unique if ip not in claimed]
+    return unclaimed[0] if unclaimed else unique[0]
+
+
+def resolve_peer(
+    inst: str,
+    self_ip: str,
+    *,
+    prod_did: int = 0,
+    prod_host: str = "",
+    claimed_ips: set[str] | None = None,
+    probe_fn=tcp_reachable,
+) -> PeerHub | None:
+    """Resolve one `_miot-central._tcp` instance's SRV, TXT profile, and verified IPv4."""
     lookup = _run_dnssd_brief(
         [_DNSSD, "-L", inst, "_miot-central._tcp", "local."],
         stop_pattern=_PROFILE_RE,
@@ -300,16 +368,30 @@ def resolve_peer(inst: str, self_ip: str) -> PeerHub | None:
         if parsed is not None:
             role_byte, did, mid, priority = parsed
 
+    # Collect all A records (brief window) because multiple Xiaomi routers share `XiaoQiang.local.`
     gv4 = _run_dnssd_brief(
         [_DNSSD, "-G", "v4", host],
-        stop_pattern=_GV4_RE,
+        timeout=0.6,
+        stop_pattern=None,
     )
-    ip = ""
+    ips: list[str] = []
     for line in gv4.splitlines():
         m = _GV4_RE.search(line)
         if m and _valid_lan_ip(m.group(1), self_ip):
-            ip = m.group(1)
-            break
+            ips.append(m.group(1))
+    if not ips and prod_did and did == prod_did and _valid_lan_ip(prod_host, self_ip):
+        ips.append(prod_host)
+
+    ip = _pick_peer_ip(
+        ips,
+        port,
+        role_byte=role_byte,
+        did=did,
+        prod_did=prod_did,
+        prod_host=prod_host,
+        claimed_ips=claimed_ips,
+        probe_fn=probe_fn,
+    )
     if not ip:
         return None
 
@@ -436,9 +518,98 @@ def _mdns_negotiator_loop(
     last_reg_sig: tuple[int, int] | None = None
     browse_proc: subprocess.Popen | None = None
     peers: dict[str, PeerHub] = {}
+    fail_counts: dict[str, int] = {}
+    dormant_insts: dict[str, float] = {}  # inst -> last_revive_attempt
     last_winner_key: tuple | None = None
     last_seen_ts = 0.0
+    last_liveness_ts = 0.0
     reg_file = root / "data" / "local" / "central-register.json"
+    raw_prod_did = str(hubconf.get("production.did", "") or "").strip()
+    prod_did = int(raw_prod_did) if raw_prod_did.isdigit() else 0
+
+    def _apply_peer_changes() -> None:
+        nonlocal last_winner_key, last_seen_ts
+        write_live_peers(root, peers)
+        winner = select_primary(peers, own_mid, own_inst, self_ip)
+        if winner is not None:
+            wkey = (winner.ip, winner.port, winner.did, winner.priority, winner.role_byte)
+            if wkey != last_winner_key:
+                _write_negotiated(root, winner, winner.ip)
+                last_winner_key = wkey
+                last_seen_ts = time.monotonic()
+                log(
+                    f"negotiated primary={winner.ip}:{winner.port} "
+                    f"inst={winner.instance} did={winner.did} "
+                    f"priority={winner.priority_str} role={winner.role_name}"
+                )
+        else:
+            if last_winner_key is not None:
+                log("all LAN central hubs departed; awaiting local failover promotion")
+            last_winner_key = None
+            _clear_negotiated(root)
+
+    def _claimed_ips(exclude_inst: str) -> set[str]:
+        return {p.ip for k, p in peers.items() if k != exclude_inst and p.ip}
+
+    def _probe_liveness(now: float) -> None:
+        nonlocal last_liveness_ts
+        if (now - last_liveness_ts) < _LIVENESS_POLL_S:
+            return
+        last_liveness_ts = now
+        changed = False
+        for inst, peer in list(peers.items()):
+            if peer.role_byte != 0x14:
+                continue
+            if tcp_reachable(peer.ip, peer.port):
+                fail_counts.pop(inst, None)
+                continue
+            fails = fail_counts.get(inst, 0) + 1
+            fail_counts[inst] = fails
+            if fails < _LIVENESS_FAIL_LIMIT:
+                continue
+            # Re-verify via dns-sd before evicting in case peer changed IP or stepped down
+            refreshed = resolve_peer(
+                inst,
+                self_ip,
+                prod_did=prod_did,
+                prod_host=prod_host,
+                claimed_ips=_claimed_ips(inst),
+            )
+            if refreshed is not None and (refreshed.role_byte != 0x14 or tcp_reachable(refreshed.ip, refreshed.port)):
+                fail_counts.pop(inst, None)
+                if refreshed != peer:
+                    peers[inst] = refreshed
+                    changed = True
+            else:
+                log(f"evicted unreachable primary inst={inst} ip={peer.ip}:{peer.port} did={peer.did}")
+                peers.pop(inst, None)
+                fail_counts.pop(inst, None)
+                dormant_insts[inst] = now
+                changed = True
+
+        # Periodically re-probe dormant instances (in case an unplugged hub returns while macOS still cached its PTR)
+        for inst, last_try in list(dormant_insts.items()):
+            if inst in peers:
+                dormant_insts.pop(inst, None)
+                continue
+            if (now - last_try) < _REVIVE_POLL_S:
+                continue
+            dormant_insts[inst] = now
+            revived = resolve_peer(
+                inst,
+                self_ip,
+                prod_did=prod_did,
+                prod_host=prod_host,
+                claimed_ips=_claimed_ips(inst),
+            )
+            if revived is not None:
+                peers[inst] = revived
+                dormant_insts.pop(inst, None)
+                log(f"revived peer inst={inst} ip={revived.ip}:{revived.port} did={revived.did} role={revived.role_name}")
+                changed = True
+
+        if changed:
+            _apply_peer_changes()
 
     def _sync_central_pub() -> None:
         nonlocal central_pub_proc, active_central_reg, last_reg_sig
@@ -506,9 +677,11 @@ def _mdns_negotiator_loop(
                 while not stop.is_set():
                     now = time.monotonic()
                     _sync_central_pub()
+                    _probe_liveness(now)
                     if peers and (now - last_seen_ts >= _SEEN_REFRESH_S):
                         try:
-                            mdns_advertise._write_production_seen(prod_host)
+                            seen_ip = last_winner_key[0] if last_winner_key is not None else prod_host
+                            mdns_advertise._write_production_seen(seen_ip)
                             last_seen_ts = now
                         except OSError:
                             pass
@@ -547,33 +720,34 @@ def _mdns_negotiator_loop(
 
                         changed = False
                         if action == "Add":
-                            peer = resolve_peer(inst, self_ip)
-                            if peer is not None and peers.get(inst) != peer:
-                                peers[inst] = peer
-                                changed = True
+                            peer = resolve_peer(
+                                inst,
+                                self_ip,
+                                prod_did=prod_did,
+                                prod_host=prod_host,
+                                claimed_ips=_claimed_ips(inst),
+                            )
+                            if peer is not None:
+                                dormant_insts.pop(inst, None)
+                                fail_counts.pop(inst, None)
+                                if peers.get(inst) != peer:
+                                    peers[inst] = peer
+                                    changed = True
+                            else:
+                                # Stale macOS cache entry (e.g. unplugged router); track for later revival
+                                dormant_insts[inst] = time.monotonic()
+                                if inst in peers:
+                                    del peers[inst]
+                                    changed = True
                         elif action == "Rmv":
+                            dormant_insts.pop(inst, None)
+                            fail_counts.pop(inst, None)
                             if inst in peers:
                                 del peers[inst]
                                 changed = True
 
                         if changed:
-                            write_live_peers(root, peers)
-                            winner = select_primary(peers, own_mid, own_inst, self_ip)
-                            if winner is not None:
-                                wkey = (winner.ip, winner.port, winner.did, winner.priority, winner.role_byte)
-                                if wkey != last_winner_key:
-                                    _write_negotiated(root, winner, prod_host)
-                                    last_winner_key = wkey
-                                    last_seen_ts = time.monotonic()
-                                    log(
-                                        f"negotiated primary={winner.ip}:{winner.port} "
-                                        f"inst={winner.instance} did={winner.did} "
-                                        f"priority={winner.priority_str} role={winner.role_name}"
-                                    )
-                            else:
-                                last_winner_key = None
-                                _clear_negotiated(root)
-                                log("all LAN central hubs departed; awaiting local failover promotion")
+                            _apply_peer_changes()
             finally:
                 try:
                     os.close(master_fd)

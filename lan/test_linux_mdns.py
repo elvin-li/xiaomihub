@@ -146,6 +146,37 @@ class LinuxMdnsWireTests(unittest.TestCase):
         assert fallback is not None
         self.assertEqual(fallback.ip, "192.0.2.20")
 
+    def test_shared_xiaoqiang_hostname_uses_sender_src_ip(self):
+        mid = "0102030405060708"
+        state = linux_mdns.NegotiatorState(
+            own_mid=bytes.fromhex(mid),
+            own_inst="xiaomi-gateway-hub1-0001",
+            self_ip="192.0.2.50",
+        )
+        _, recs_a = linux_mdns.parse_packet(
+            _make_central_announcement(
+                "xiaomi-gateway-hub1-0003",
+                "XiaoQiang.local",
+                18883,
+                "192.0.2.10",
+                _make_profile(0x14, 200000003, mid, (209, 0, 0)),
+            )
+        )
+        _, recs_b = linux_mdns.parse_packet(
+            _make_central_announcement(
+                "xiaomi-gateway-hub1-0002",
+                "XiaoQiang.local",
+                18883,
+                "192.0.2.20",
+                _make_profile(0x14, 200000002, mid, (192, 0, 0)),
+            )
+        )
+        state.ingest_records(recs_a, now=100.0, src_ip="192.0.2.10")
+        state.ingest_records(recs_b, now=101.0, src_ip="192.0.2.20")
+        peers = state.peers()
+        self.assertEqual(peers["xiaomi-gateway-hub1-0003"].ip, "192.0.2.10")
+        self.assertEqual(peers["xiaomi-gateway-hub1-0002"].ip, "192.0.2.20")
+
     def test_help_and_bad_arg(self):
         self.assertEqual(linux_mdns.main(["--help"]), 0)
         self.assertEqual(linux_mdns.main(["--bogus"]), 2)
