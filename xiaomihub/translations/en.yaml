@@ -1,0 +1,43 @@
+configuration:
+  lan_ip:
+    name: Host LAN IP
+    description: Leave empty to auto-detect the primary LAN IPv4 address of your HAOS host.
+  production_host:
+    name: Primary Router / CAP IP
+    description: Optional fallback router IP used for WHC Mesh or before mDNS discovers the live primary hub.
+  production_did:
+    name: Production Router DID Guard
+    description: Optional DID of your live production router so this sidecar refuses accidental DID duplication.
+  miwifi_hostname:
+    name: MiWiFi mDNS Hostname
+    description: Unique local hostname (never XiaoQiang), e.g. MiWiFi-RD08-1234.
+  geek_ui_port:
+    name: Geek UI Port
+    description: Port for the Xiaomi Central Hub Geek UI proxy (default 18086; set 0 to disable).
+  luci_port:
+    name: LuCI & Identity Panel Port
+    description: Port for the LuCI shim and Web Identity Panel at http://<host>:<port>/identity (default 18088).
+  mqtt_lan_port:
+    name: Central MQTT TLS Splice Port
+    description: Dynamically splices LAN connections to the auto-negotiated live primary hub :18883 (0 to disable).
+  enable_secondary:
+    name: Enable Secondary Hub Mode
+    description: Connect passively over mTLS to the live primary hub as a backup hub (never competes for primary).
+  enable_mdns_auto_negotiate:
+    name: Enable mDNS Auto-Negotiation
+    description: Listen for _miot-central._tcp.local. and automatically track the highest-priority primary hub.
+  enable_miwifi_mdns:
+    name: Enable MiWiFi mDNS Responder
+    description: Advertise your unique MiWiFi hostname without advertising a competing _miot-central._tcp service.
+  enable_miio_udp:
+    name: Enable miIO UDP 54321 Discovery
+    description: Respond to local miIO discovery probes on UDP 54321.
+  enable_mqtt_splice:
+    name: Enable LAN MQTT TLS Splice
+    description: Forward connections on mqtt_lan_port to the live auto-negotiated primary hub.
+  enable_mesh_re:
+    name: Enable WHC Mesh RE Plane (Advanced)
+    description: Join Xiaomi WHC Mesh as a wired RE node (requires a dedicated spare router identity).
+  enable_cloud_ot:
+    name: Enable Vendor Cloud OT (Bring Your Own miio_client)
+    description: Requires placing your own router's arch-matched miio_client at /share/xiaomihub/miio_client.

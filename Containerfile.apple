@@ -1,0 +1,23 @@
+FROM public.ecr.aws/docker/library/alpine:3.20
+
+RUN apk add --no-cache \
+    qemu-arm \
+    python3 \
+    py3-cryptography \
+    openssl \
+    iproute2 \
+    ca-certificates \
+    nginx \
+    mosquitto
+
+RUN mkdir -p /opt/miot_rootfs /work /.tools/miio /run/nginx
+
+COPY image/armv7_image.tar /tmp/armv7_image.tar
+RUN tar -xf /tmp/armv7_image.tar -C /opt/miot_rootfs \
+    && rm -f /tmp/armv7_image.tar
+
+COPY scripts/apple-container-init.sh /usr/local/bin/xiaomihub-apple-init.sh
+RUN chmod +x /usr/local/bin/xiaomihub-apple-init.sh
+
+WORKDIR /work
+ENTRYPOINT ["/usr/local/bin/xiaomihub-apple-init.sh"]

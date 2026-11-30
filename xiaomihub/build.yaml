@@ -1,0 +1,4 @@
+build_from:
+  aarch64: public.ecr.aws/docker/library/alpine:3.20
+  armv7: public.ecr.aws/docker/library/alpine:3.20
+  amd64: public.ecr.aws/docker/library/alpine:3.20

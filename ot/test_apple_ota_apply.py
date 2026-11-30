@@ -1,0 +1,103 @@
+"""Unit tests for ot/apple_ota_apply.py."""
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+for p in (ROOT / "ot", ROOT / "lib", ROOT):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
+
+import apple_ota_apply as aoa  # noqa: E402
+
+
+def _make_oci_tar_xz(dest: Path, tag: str = "central_software_pack:v0.10.9", arch: str = "arm") -> None:
+    layer_buf = io.BytesIO()
+    with tarfile.open(fileobj=layer_buf, mode="w") as ltf:
+        content = b"XIAOMI_VERSION=v0.10.9\n"
+        info = tarfile.TarInfo("etc/os-release")
+        info.size = len(content)
+        ltf.addfile(info, io.BytesIO(content))
+    layer_bytes = layer_buf.getvalue()
+
+    cfg_bytes = json.dumps({"architecture": arch}).encode("utf-8")
+    manifest_bytes = json.dumps([
+        {
+            "Config": "blobs/sha256/cfg",
+            "RepoTags": [tag],
+            "Layers": ["blobs/sha256/layer0"],
+        }
+    ]).encode("utf-8")
+
+    with tarfile.open(dest, mode="w:xz") as tf:
+        for name, data in (
+            ("manifest.json", manifest_bytes),
+            ("blobs/sha256/cfg", cfg_bytes),
+            ("blobs/sha256/layer0", layer_bytes),
+        ):
+            ti = tarfile.TarInfo(name)
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+
+
+class AppleOtaApplyTests(unittest.TestCase):
+    def test_help_and_bad_args(self):
+        self.assertEqual(aoa.main(["--help"]), 0)
+        self.assertEqual(aoa.main(["bogus"]), 2)
+
+    def test_extract_rootfs_and_apply(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "data").mkdir()
+            (root / "external").mkdir()
+            (root / "image").mkdir()
+            old_tar = root / "image" / "armv7_image.tar"
+            old_tar.write_bytes(b"old-rootfs")
+
+            pkg = root / "data" / "ota_package.tar.xz"
+            _make_oci_tar_xz(pkg, tag="central_software_pack:v0.10.9", arch="arm")
+            (root / "external" / "ota-apply.request").write_text(
+                json.dumps({"package": "/data/ota_package.tar.xz", "ts": 1}),
+                encoding="utf-8",
+            )
+
+            called: list[tuple[list[str], dict]] = []
+
+            def fake_run(cmd, cwd=None, env=None, **_kwargs):
+                called.append((cmd, env))
+                return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+            status = aoa.process_once(root, run=fake_run)
+            self.assertEqual(status, "applied")
+            self.assertFalse((root / "external" / "ota-apply.request").exists())
+            self.assertEqual((root / "image" / "armv7_image.tar.prev").read_bytes(), b"old-rootfs")
+            self.assertEqual(len(called), 1)
+            self.assertEqual(called[0][0][-1], "rebuild")
+            self.assertEqual(called[0][1]["XH_OTA_APPLY"], "0")
+            with tarfile.open(old_tar, "r:*") as tf:
+                self.assertIn("etc/os-release", tf.getnames())
+
+    def test_refuses_traversal_package(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "data").mkdir()
+            (root / "external").mkdir()
+            (root / "external" / "ota-apply.request").write_text(
+                json.dumps({"package": "/data/../etc/passwd", "ts": 1}),
+                encoding="utf-8",
+            )
+            called = []
+            status = aoa.process_once(root, run=lambda *a, **kw: called.append(a))
+            self.assertEqual(status, "failed")
+            self.assertEqual(called, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

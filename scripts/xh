@@ -1,0 +1,365 @@
+#!/bin/sh
+# One entry for the four planes. Does not touch production config.
+set -eu
+ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+# shellcheck source=lib.sh
+. "$ROOT/scripts/lib.sh"
+
+usage() {
+  cat <<EOF
+usage: xh <up|status|clean|detect|ingest|activate|identity|luci|lan|ip|devices|role|mesh|peers|bind|bind-cloud|ot-cloud>
+  up        start local hub (miot_central + ot_host + sidecar)
+  status    local UI/OT, identity slot, production geek, mesh detect
+  clean     core units up; stop+rm the retired LAN units' leftovers
+  detect    cab_meshd TLS probe (read-only)
+  ingest    --host <new-router-ip>   (refuses production)
+  activate  promote identity/incoming -> current
+  identity  填写身份 + 重置 Mesh  http://127.0.0.1:18088/identity
+  luci      [start|stop|info|login]  小米路由 LuCI 握手 shim (init_info/login/miio_ot)
+  lan       [status|start|stop|probe|discover|devices|ip] LAN 面 (git has enabled+miwifi_discovery; sockets wait for xh lan start)
+  ip        local.host on the LAN NIC (up|down|status); alias optional when host is Mac primary
+  devices   局域网 LAN 设备清单 (topo + inventory，无云)
+  role      [show|sync|reset|gw|retry]  WHC auto-role; retry clears blocked-primary after splice/nat/heartbeat
+  mesh      [detect|join|serve|up|stop|observe|mqtt]  RE of 202 (tbus+WHC MQTT) or standalone hub
+  peers     live CAP health (geek / mqtt / cab_meshd)
+  bind      local persist only (no cloud): --uid --bind-key
+  bind-cloud  bind_v2 via local miio_client (no 18883; refuses production DID)
+  ot-cloud  [start|stop|status] vendor miio_client + helper (gate cloud_ot)
+
+Two operator modes (neither flips hub.yaml):
+  1. Mesh RE of 202 — spare DID (not 100000001); set cab_meshd_join;
+     xh mesh up (tbus :784 + optional WHC MQTT TLS :8883, --no-join).
+     Optional mqtt_username/mqtt_secret in handshake profile.
+     Check 202 topo for 192.168.1.206.
+  2. Standalone hub — same spare DID+factory token; set miio_udp_54321
+     and mdns_miot_central; xh lan start. App local bind via UDP 54321.
+     Do not set allow_production_identity. Do not enable mosquitto_18883
+     while 202 is the family hub (HA already uses 202:18883).
+
+xh mesh up is --no-join (git commits cab_meshd_join true; 206 is already a wired RE):
+  1. Put a non-production real DID/token into identity/current
+     (luci /identity :18088 or ingest — refuse 100000001)
+  2. Confirm lan_plane.cab_meshd_join: true in hub.yaml
+  3. xh mesh up (tbus :784 + optional WHC MQTT :8883; does not join)
+     Re-join (disturbs live satellites): python3 -m mesh.meshctl join
+
+MiWiFi-{HW}-srv presence (git already has miwifi_discovery true):
+  1. Confirm lan_plane.enabled: true and lan_plane.miwifi_discovery: true
+  2. xh lan start
+  3. dns-sd -G v4 <name>.local  (xh lan status prints the name; expect local.host)
+EOF
+}
+
+# Help for the python-backed commands is answered in plain shell. Forwarding
+# -h to python would need python3 on PATH, and `xh devices help` used to reach
+# lib/device_list.py and probe production.host. Help must never dispatch or
+# leave the host. `devices` keeps its usage and front-line argument check in
+# lan.sh (same command as `xh lan devices`); device_list.py still refuses
+# unknown flags if invoked directly.
+usage_detect() {
+  cat <<'EOF'
+usage: xh detect [--backend xiaomi_cab|openwrt_11s]
+  read-only cab_meshd probe: is a controller up? Never joins, never edits hub.yaml.
+  --backend  probe one backend only (default: try all)
+
+Host/port come from production.host + production.cab_meshd_port in hub.yaml.
+A value this probe will not dial is refused by name, never answered as a
+controller that did not respond.
+To override them use meshctl directly (they are global, before the subcommand):
+  python3 -m mesh.meshctl --host <ip> --port <port> detect
+
+exit codes:
+  0  at least one controller answered
+  1  no controller found
+  2  usage error, or a production.host / production.cab_meshd_port in
+     hub.yaml this probe will not dial — nothing is dialled either way
+EOF
+}
+
+# The four commands below dispatch straight to python3, and this dispatcher had
+# no preflight for it — so the shell answered for them:
+#
+#   xh peers   ->  scripts/xh: 187: exec: python3: not found
+#
+# A line number and a binary. It names neither the command nor, for the two that
+# matter, the only thing a caller wants to know from a failed run: whether
+# anything left the box. `xh detect` and `xh peers` dial production.host, and
+# `xh mesh join` mutates the live WHC mesh — "not found" says nothing about
+# which side of the socket the run died on.
+#
+# Every other entry point in this repo answers this by name and with 127:
+# scripts/status.sh ("nothing was probed"), scripts/role.sh ("'$sub' needs
+# it"), scripts/lan-ip.sh ("nothing was changed"), scripts/luci-shim.sh login,
+# scripts/miio_bind_local.sh and scripts/activate-identity.sh ("nothing was
+# activated"). This is the same refusal for the commands that reach python
+# from here.
+#
+# Kept out of scripts/lib.sh: the wording is per-command on purpose (what did
+# *not* happen differs), which is how the six scripts above spell it too.
+# Called at the dispatch site rather than at the top of the file, so `xh -h`,
+# `xh peers --help` and a usage error still answer on a box with no python3 —
+# the property the help block below is written for.
+need_python3() {  # $1 = "xh peers"-style prefix, $2 = what did not happen
+  command -v python3 >/dev/null 2>&1 && return 0
+  echo "$1: python3 not found on PATH" >&2
+  echo "$1: $2" >&2
+  exit 127
+}
+
+usage_peers() {
+  cat <<'EOF'
+usage: xh peers [--host HOST] [--offline]
+  read-only CAP health (geek / mqtt / cab_meshd). Never joins, advertises, or writes.
+  --host HOST  override production.host from hub.yaml
+  --offline    print target/policy only; never touch the network
+
+Without --host this probes production.host from hub.yaml; headless callers get a
+warning on stderr. XH_OFFLINE=1 skips the network, XH_ALLOW_DEFAULT_PEER=1
+acknowledges the default target and silences the warning.
+
+exit codes:
+  0  geek UI answered 200 and mqtt accepted a connection (or --offline)
+  1  a check failed
+  2  usage error
+EOF
+}
+
+# Counted, not `${1:-}`: that expansion cannot tell a blank word from no word
+# at all, so `xh ""` printed the no-command usage on stdout and exited 0 — the
+# answer for "you did not say what to do", given to an argv that did say
+# something. scripts/role.sh reads its own slot by count and answers
+# "unknown subcommand ''" with exit 2, and this dispatcher is the layer above
+# it; a wrapper whose `$1` never got set has to hear the same thing from both.
+# A *missing* command still prints usage on stdout and exits 0.
+if [ $# -eq 0 ]; then
+  usage
+  exit 0
+fi
+cmd="$1"
+shift
+case "$cmd" in
+  up) exec "$ROOT/scripts/up.sh" "$@" ;;
+  status) exec "$ROOT/scripts/status.sh" "$@" ;;
+  clean) exec "$ROOT/scripts/clean.sh" "$@" ;;
+  detect)
+    case "${1:-}" in -h|--help|help) usage_detect; exit 0 ;; esac
+    need_python3 "xh detect" "the cab_meshd probe needs it; nothing was probed"
+    cd "$ROOT" && exec python3 -m mesh.meshctl detect "$@"
+    ;;
+  ingest) exec "$ROOT/scripts/ingest-identity.sh" "$@" ;;
+  activate) exec "$ROOT/scripts/activate-identity.sh" "$@" ;;
+  # Both take a single subcommand. Only $1 was forwarded, so a trailing word
+  # would be dropped in silence and the default (start) would run instead.
+  #
+  # "$@" and not `"${1:-start}"`: at this point $# is 0 or 1, so the whole
+  # argument list is exactly what those scripts should see — and that expansion
+  # read a blank word as an absent one, so `xh identity ""` and `xh luci ""`
+  # arrived there spelled `start` and composed the shim up. The blank word is
+  # refused by the script that owns the grammar, which is also the answer a
+  # direct call gets; the default for a *missing* subcommand stays theirs.
+  identity)
+    [ $# -le 1 ] || { echo "xh identity: unexpected argument '$2'" >&2; usage >&2; exit 2; }
+    exec "$ROOT/scripts/identity-panel.sh" "$@"
+    ;;
+  luci)
+    [ $# -le 1 ] || { echo "xh luci: unexpected argument '$2'" >&2; usage >&2; exit 2; }
+    exec "$ROOT/scripts/luci-shim.sh" "$@"
+    ;;
+  lan) exec "$ROOT/scripts/lan.sh" "$@" ;;
+  ip) exec "$ROOT/scripts/lan-ip.sh" "$@" ;;
+  devices) exec "$ROOT/scripts/lan.sh" devices "$@" ;;
+  role) exec "$ROOT/scripts/role.sh" "$@" ;;
+  mesh)
+    # Counted, not `${1:-detect}`. That expansion reads a blank word as no word
+    # at all, so `xh mesh ""` ran a real `meshctl detect` — a cab_meshd TLS
+    # probe of production.host, the one thing in this branch that leaves the
+    # box — out of the single spelling of "the subcommand I meant to pass is
+    # missing". The same slot in scripts/luci-shim.sh and
+    # scripts/identity-panel.sh was counted for the same reason. An *absent*
+    # subcommand still means detect.
+    if [ $# -eq 0 ]; then
+      sub=detect
+    else
+      sub="$1"
+      shift
+    fi
+    case "$sub" in
+      detect)
+        need_python3 "xh mesh detect" \
+          "the cab_meshd probe needs it; nothing was probed"
+        cd "$ROOT" && exec python3 -m mesh.meshctl detect "$@"
+        ;;
+      join)
+        # mesh_role.py reads only its first word and ignores the rest, so
+        # `xh mesh join --help` asked for a real (gated) join instead of help,
+        # and a typo would have ridden along into one unnoticed.
+        #
+        # Counted, not `${1:-}` with a `"") ;;` arm: that arm let the blank word
+        # through to the join path, and the join path is the one command in this
+        # file that mutates the live WHC mesh. `python3 lib/mesh_role.py join ""`
+        # answers "unexpected argument '' after 'join' (commands take none); join
+        # was not attempted", so the two readers of one command line disagreed
+        # for exactly this spelling — and the guard below is the only one that
+        # sees it, because the word is stripped off argv before mesh_role.py runs.
+        if [ $# -gt 0 ]; then
+          case "$1" in
+            -h|--help|help)
+              echo "usage: xh mesh join   (takes no arguments)"
+              echo "  gated by lan_plane.cab_meshd_join in hub.yaml; join never edits that file."
+              exit 0
+              ;;
+          esac
+          echo "xh mesh join: unexpected argument '$1' (join takes none)" >&2
+          echo "usage: xh mesh [detect|join|serve|up|stop|observe|mqtt]" >&2
+          exit 2
+        fi
+        # The one command in this file that mutates the live WHC mesh, so the
+        # refusal has to say the join did not run: lib/mesh_role.py join()
+        # spells its own refusals "join was not attempted" for exactly this
+        # reason, and the shell's "not found" replaced that with silence.
+        need_python3 "xh mesh join" \
+          "lib/mesh_role.py needs it; join was not attempted and no state was written"
+        export PYTHONPATH="$ROOT/lib:$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+        cd "$ROOT" && exec python3 "$ROOT/lib/mesh_role.py" join
+        ;;
+      serve)
+        if [ $# -gt 0 ]; then
+          case "$1" in
+            -h|--help|help)
+              echo "usage: xh mesh serve   (takes no arguments)"
+              echo "  ubus-over-TCP netapi on XH_TBUS_BIND:XH_TBUS_PORT (default 127.0.0.1:784)."
+              echo "  Non-loopback bind needs lan_plane.cab_meshd_join; refused while XH_OFFLINE=1."
+              echo "  Run in parallel with 'xh mesh join'; join does not start this listener."
+              exit 0
+              ;;
+          esac
+          echo "xh mesh serve: unexpected argument '$1' (serve takes none)" >&2
+          echo "usage: xh mesh [detect|join|serve|up|stop|observe|mqtt]" >&2
+          exit 2
+        fi
+        cd "$ROOT" && exec python3 -m mesh.tbus_netapi
+        ;;
+      up)
+        if [ $# -gt 0 ]; then
+          case "$1" in
+            -h|--help|help)
+              echo "usage: xh mesh up   (takes no arguments)"
+              echo "  tbus netapi + optional WHC MQTT TLS :8883, --no-join."
+              echo "  206 is already a wired RE; re-join is python3 -m mesh.meshctl join."
+              echo "  One supervisor: pidfile data/local/xh-mac.pid, log data/log/xh-mac.log."
+              echo "  Children (when their lan_plane gates are open): meshctl, central-pass,"
+              echo "  mdns-advertise, miio-pass, observer, prod-splice."
+              echo "  Does not open 206:18883 or publish _miot-central while"
+              echo "  lan_plane.mosquitto_18883 / mdns_miot_central are false."
+              echo "  A second start is refused while xh-mac.pid is live."
+              echo "  stop still reaps leftover per-worker pidfiles (central-pass, mdns-advertise, ...)."
+              echo "  Bind XH_TBUS_BIND:XH_TBUS_PORT (0.0.0.0:784 when cab_meshd_join is open)."
+              echo "  Same gate as join; never edits hub.yaml. XH_OFFLINE=1 refuses and does not listen."
+              echo "  Mesh RE of 202: spare DID (not 100000001), cab_meshd_join, optional MQTT creds."
+              echo "  Standalone hub: miio_udp_54321 + mdns_miot_central; xh lan start; no 18883 while 202 is hub."
+              echo "  Stop with: xh mesh stop"
+              exit 0
+              ;;
+          esac
+          echo "xh mesh up: unexpected argument '$1' (up takes none)" >&2
+          echo "usage: xh mesh [detect|join|serve|up|stop|observe|mqtt]" >&2
+          exit 2
+        fi
+        exec "$ROOT/scripts/mesh-up.sh" up
+        ;;
+      observe)
+        if [ $# -gt 0 ]; then
+          case "$1" in
+            -h|--help|help)
+              echo "usage: xh mesh observe   (takes no arguments)"
+              echo "  Mac-side production heartbeat. Official 202 runs mdnsd on the"
+              echo "  router host; OrbStack host-net cannot see that multicast."
+              echo "  Does not advertise this box. Supervisor mode observe;"
+              echo "  pidfile data/local/xh-mac.pid (refused if already live)."
+              exit 0
+              ;;
+          esac
+          echo "xh mesh observe: unexpected argument '$1' (observe takes none)" >&2
+          echo "usage: xh mesh [detect|join|serve|up|stop|observe|mqtt]" >&2
+          exit 2
+        fi
+        exec "$ROOT/scripts/mesh-up.sh" observe
+        ;;
+      stop)
+        if [ $# -gt 0 ]; then
+          case "$1" in
+            -h|--help|help)
+              echo "usage: xh mesh stop   (takes no arguments)"
+              echo "  SIGTERM the Mac supervisor (pidfile data/local/xh-mac.pid),"
+              echo "  then reap leftover per-worker pidfiles (central-pass, mdns-advertise,"
+              echo "  mdns-observer, miio-pass, prod-splice, mesh-up)."
+              echo "  Idempotent: no daemon is still exit 0."
+              exit 0
+              ;;
+          esac
+          echo "xh mesh stop: unexpected argument '$1' (stop takes none)" >&2
+          echo "usage: xh mesh [detect|join|serve|up|stop|observe|mqtt]" >&2
+          exit 2
+        fi
+        exec "$ROOT/scripts/mesh-up.sh" stop
+        ;;
+      mqtt)
+        if [ $# -gt 0 ]; then
+          case "$1" in
+            -h|--help|help)
+              echo "usage: xh mesh mqtt   (takes no arguments)"
+              echo "  WHC MQTT TLS client to production.host:8883 (not 18883)."
+              echo "  Creds: XH_MQTT_USER / XH_MQTT_SECRET or handshake mqtt_username / mqtt_secret."
+              echo "  Missing creds: idle, exit 2, no socket. TLS is CERT_NONE/@SECLEVEL=0 like cab_meshd."
+              exit 0
+              ;;
+          esac
+          echo "xh mesh mqtt: unexpected argument '$1' (mqtt takes none)" >&2
+          echo "usage: xh mesh [detect|join|serve|up|stop|observe|mqtt]" >&2
+          exit 2
+        fi
+        export PYTHONPATH="$ROOT/lib:$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+        cd "$ROOT" && exec python3 -m mesh.mqtt_whc
+        ;;
+      -h|--help|help)
+        echo "usage: xh mesh [detect|join|serve|up|stop|observe|mqtt]"
+        echo "  detect   read-only cab_meshd probe"
+        echo "  join     gated RE join (cab HMAC)"
+        echo "  serve    tbus netapi on XH_TBUS_BIND:XH_TBUS_PORT (default 127.0.0.1:784)"
+        echo "  up       daemonize tbus + optional WHC MQTT :8883, --no-join;"
+        echo "           206:18883 and _miot-central stay off while those gates are false"
+        echo "  observe  Mac-side production heartbeat (does not advertise this box)"
+        echo "  stop     SIGTERM the Mac supervisor (xh-mac.pid), then leftover pidfiles (idempotent)"
+        echo "  mqtt     WHC MQTT TLS :8883 (creds from handshake/env)"
+        echo
+        echo "Two operator modes (neither flips hub.yaml):"
+        echo "  1. Mesh RE of 202 — spare DID (not 100000001); set cab_meshd_join;"
+        echo "     xh mesh up. Optional MQTT creds in handshake profile."
+        echo "     Check 202 topo for 192.168.1.206."
+        echo "  2. Standalone hub — same spare DID+factory token; set"
+        echo "     miio_udp_54321 and mdns_miot_central; xh lan start."
+        echo "     Do not set allow_production_identity. Do not enable"
+        echo "     mosquitto_18883 while 202 is the family hub."
+        exit 0
+        ;;
+      *)
+        # Named, like scripts/luci-shim.sh and scripts/role.sh: bare usage says
+        # nothing at all about a subcommand that is a blank word.
+        echo "xh mesh: unknown subcommand '$sub'" >&2
+        echo "usage: xh mesh [detect|join|serve|up|stop|observe|mqtt]" >&2
+        exit 2
+        ;;
+    esac
+    ;;
+  peers)
+    case "${1:-}" in -h|--help|help) usage_peers; exit 0 ;; esac
+    need_python3 "xh peers" \
+      "scripts/peers.py needs it; no check was run and nothing was probed"
+    exec python3 "$ROOT/scripts/peers.py" "$@"
+    ;;
+  bind) exec "$ROOT/scripts/miio_bind_local.sh" "$@" ;;
+  bind-cloud) exec "$ROOT/scripts/miio_bind_cloud.sh" "$@" ;;
+  ot-cloud) exec "$ROOT/scripts/miio_cloud_ot.sh" "$@" ;;
+  -h|--help|help) usage; exit 0 ;;
+  *) echo "xh: unknown command '$cmd'" >&2; usage >&2; exit 2 ;;
+esac

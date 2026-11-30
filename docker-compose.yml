@@ -1,0 +1,329 @@
+# Local hub plane only. Production (192.168.1.202) is not in this file.
+#
+# Six services:
+#   miot_central — official armv7 vendor rootfs (`miot_central:local`). Kept
+#                  as its own unit so the image can be replaced from the
+#                  vendor pack without rebuilding the python sidecar.
+#   sidecar      — unprivileged host-net: luci :18088, gated lan/run.py,
+#                  production-central observer. Never needs NET_ADMIN.
+#   ot_host      — vendor OT unit. Shares miot_central's netns because
+#                  OrbStack "host" is the Linux VM, not Mac loopback:
+#                  miio_client + helper and the geek-UI /centrallinkws/
+#                  stand-in must be 127.0.0.1:{54322,18765} inside that
+#                  netns. Not sidecar (host-net / wrong ns). Not cloud_ot
+#                  (bridge/NAT to ot.io.mi.com). Not miot_central
+#                  (official image, updated on its own).
+#   xh_lan_nat   — privileged / NET_ADMIN DNAT. Own container so sidecar
+#                  stays unprivileged.
+#   xh_vendor    — profile xh_vendor: musl mdnsd + miio_bt in
+#                  miot_central's namespaces. Not started by
+#                  `docker compose up -d` / `xh up`.
+#   cloud_ot     — profile cloud_ot: bridge/NAT to ot.io.mi.com. Must not
+#                  share miot_central's netns (needs outbound NAT) and must
+#                  not share sidecar (Mac already has UDP 54321 after
+#                  `xh lan start`).
+# Default `docker compose up -d` / `xh up` / `xh clean`:
+#   miot_central, sidecar (:18088), ot_host, xh_lan_nat.
+# LAN workers (UDP 54321 / mDNS / :80 icons) run inside sidecar as a child
+# of lan/run.py only after `xh lan start` (flag + lan_plane.enabled). There
+# is no lan_plane service and no compose profile `lan`.
+# Cloud OT (cloud_ot) is compose profile `cloud_ot` — not in the default start.
+# XIAOMIHUB_PYTHON_IMAGE is CPython only — replace when a slim image is local.
+services:
+  # Xiaoqiang LuCI + gated LAN workers + production-central observer.
+  # Host network so fetch_topo(192.168.1.202) works (bridge NAT timed out).
+  # Former :80 mapping is paused under host mode to avoid fighting other
+  # host :80 services — set LUCI_PORT=80 via env when safe.
+  # LUCI_BIND defaults to loopback; LUCI_BIND=0.0.0.0 is opt-in for LAN App.
+  # Fill identity + 重置 Mesh is /identity on this service (:18088).
+  # Observer is a child of luci/run.py (XH_MDNS_OBSERVER_ONLY is set only
+  # in that child): putting it on the container env would make lan/run.py's
+  # advertiser observer-only too. OrbStack host-net is the Linux VM, not
+  # macOS en7 — `xh up` also starts the Mac-side observer
+  # (scripts/mesh-up.sh observe) which is what actually reflects 202.
+  sidecar:
+    image: ${XIAOMIHUB_PYTHON_IMAGE:-ghcr.io/music-assistant/server:latest}
+    container_name: xiaomihub_sidecar
+    restart: unless-stopped
+    network_mode: host
+    working_dir: /work
+    labels:
+      xiaomihub.plane: local
+    environment:
+      XIAOMIHUB_ROOT: /work
+      XIAOMIHUB_LIB: /work/lib
+      IDENTITY_DIR: /work/identity/current
+      PLATFORM_CONF: /work/platform.conf
+      LUCI_BIND: "${LUCI_BIND:-127.0.0.1}"
+      # Blank on purpose, so hub.yaml local.luci_port is what this binds.
+      # A literal "18088" here was not a duplicate of that key, it *replaced*
+      # it: luci_shim reads LUCI_PORT first and only falls back to hub.yaml
+      # when it is unset or blank, while every reader that tells an operator
+      # where the shim is reads hub.yaml and nothing else — scripts/status.sh,
+      # scripts/luci-shim.sh and scripts/identity-panel.sh print the URL from
+      # it, lib/miio_discover.py _luci_ports() probes it, and xh_port in
+      # scripts/lib.sh resolves it. So `local.luci_port: 18099` moved all four
+      # onto a port nothing held and left /identity on 18088, which is the one
+      # thing _port() and _hub_yaml_port() are written to prevent ("the
+      # listener has to be where they say it is"). hub.yaml opens by saying it
+      # is the single source of truth; under compose, for this key, it was not.
+      LUCI_PORT: "${LUCI_PORT:-}"
+      # Blank for the reason LUCI_PORT above is, and the same three keys the
+      # retired lan_plane service carried: the LAN plane is not a unit any
+      # more, it is lan/run.py's children inside this one, so the container env
+      # is what miio_lan and mdns_advertise inherit. hub.yaml local.host is the
+      # address they advertise -- miio_info.advertise_ip() reads these two
+      # before that key, so a literal here is what the LAN saw and editing
+      # local.host moved nothing. Same for the version: firmware_ver() falls
+      # back to miio_info.DEFAULT_FW_VER, which is the 1.1.96 luci_shim already
+      # reports for the same fact over LuCI.
+      MIIO_ADVERTISE_IP: "${MIIO_ADVERTISE_IP:-}"
+      MDNS_IP: "${MDNS_IP:-}"
+      MIIO_FW_VER: "${MIIO_FW_VER:-}"
+      # The observer child's heartbeat, and where it reflects the 中枢's replies
+      # to. luci/run.py observer_env() derives both when they are unset, so
+      # these spell out the paths the ./data/local mount below has to satisfy
+      # rather than add a second place they are decided. 139.2 is the VM side of
+      # the OrbStack bridge: lan-nat.sh socats 15353 there onto
+      # 224.0.0.251:5353, which is how a multicast the VM cannot see on en7
+      # reaches vendor mdnsd. lan/mac_run.py sets the same two for the Mac-side
+      # observer, which is the one that actually sees 202.
+      XH_PRODUCTION_SEEN_FILE: /work/data/local/production-central.seen
+      MDNS_REFLECT_TO: "${MDNS_REFLECT_TO:-192.168.139.2}"
+      MDNS_REFLECT_PORT: "${MDNS_REFLECT_PORT:-15353}"
+      # Official 备 is the recognised _miot-central shape: prefix 0x04, the
+      # shared family mid, SRV to the live central (XiaoQiang:18883), no A
+      # for that hostname. MDNS_PROFILE_ROLE=primary published competing 主
+      # (0x14 + SRV this box) which the family election never accepts.
+      # lan_plane.allow_primary is false and is authoritative; do not set
+      # this env to primary.
+    volumes:
+      - ./luci/run.py:/app/run.py:ro
+      - ./luci/luci_shim.py:/app/luci_shim.py:ro
+      # LAN workers import from here when the supervisor spawns lan/run.py
+      - ./lan:/work/lan:ro
+      - ./lib:/work/lib:ro
+      - ./hub.yaml:/work/hub.yaml:ro
+      - ./platform.conf:/work/platform.conf:ro
+      # rw: /identity panel writes dinfo/secrets/luci_profile here
+      - ./identity/current:/work/identity/current
+      # optional file; `touch inventory.json` before up — if the host file is
+      # missing, docker creates a *directory* at this path instead
+      - ./inventory.json:/work/inventory.json:ro
+      # rw: mesh_role.json + lan-armed flag (xh lan start/stop) + seen file
+      - ./data/local:/work/data/local
+    entrypoint: ["python3", "-u", "/app/run.py"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "2"
+
+  # VM OUTPUT DNAT: live 中枢:{18883,873} → Mac splice 192.168.139.3.
+  # OrbStack host-net cannot SYN the LAN 中枢; the Mac splice can. Never
+  # DNATs geek UI. Never binds 192.168.1.206:18883. XH_CENTRAL_HOST comes
+  # from `xh up` (lib/central_host.py on the Mac). Last-resort DST is
+  # production.host inside lan-nat.sh, not a compose literal — a stale
+  # compose pin DNATs onto a router that no longer holds :18883.
+  # ./data/local is the observer heartbeat, not lib/: alpine has no python.
+  xh_lan_nat:
+    image: public.ecr.aws/docker/library/alpine:3.20
+    pull_policy: never
+    container_name: xh_lan_nat
+    restart: unless-stopped
+    network_mode: host
+    privileged: true
+    cap_add:
+      - NET_ADMIN
+    labels:
+      xiaomihub.plane: local
+    environment:
+      MDNS_REFLECT_BIND: "${MDNS_REFLECT_BIND:-192.168.139.3}"
+      XH_CENTRAL_HOST: "${XH_CENTRAL_HOST:-}"
+      XH_PRODUCTION_SEEN_FILE: /xh-local/production-central.seen
+    volumes:
+      - ./scripts/lan-nat.sh:/lan-nat.sh:ro
+      - ./data/local:/xh-local:ro
+    entrypoint: ["/bin/sh", "/lan-nat.sh"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "2"
+
+  # Vendor musl binaries that cannot run inside the armv7 qemu
+  # miot_central image. mdnsd nsenter -t 1 -m -n into busybox init
+  # (shared pid+net); /data is miot_central's bind of ./data. miio_bt
+  # uses this unit's own mounts so ./external is /tmp/miot_central.
+  # Each worker starts only when its own env flag is on (both default
+  # off). profile "xh_vendor": `docker compose up -d` / `xh up` do NOT
+  # start this. restart: unless-stopped — a leftover container comes
+  # back unless docker rm.
+  xh_vendor:
+    image: ${XIAOMIHUB_PYTHON_IMAGE:-ghcr.io/music-assistant/server:latest}
+    container_name: xh_vendor
+    profiles: ["xh_vendor"]
+    restart: unless-stopped
+    privileged: true
+    network_mode: service:miot_central
+    pid: service:miot_central
+    depends_on:
+      - miot_central
+    # music-assistant WORKDIR /app/venv is missing after nsenter into
+    # miot_central pid 1; docker exec needs a cwd that exists in that ns.
+    working_dir: /
+    # `local`, the plane of the unit whose namespaces this one runs in. It was
+    # the one service with no xiaomihub.plane at all, so nothing that selects
+    # by the label could see it — which is how it stayed missing.
+    labels:
+      xiaomihub.plane: local
+    environment:
+      XH_VENDOR_MDNSD: "${XH_VENDOR_MDNSD:-}"
+      XH_VENDOR_MIIO_BT: "${XH_VENDOR_MIIO_BT:-}"
+    volumes:
+      - ./data:/data
+      - ./external:/tmp/miot_central
+      - ./data/local/mdnsd-bin:/musl:ro
+      - ./data/local/miio_bt-bin/miio_bt:/opt/miio_bt:ro
+      - ./scripts/miio_bt-run.sh:/opt/miio_bt-run.sh:ro
+      - ./scripts/xh-vendor-run.sh:/opt/xh-vendor-run.sh:ro
+    entrypoint: ["/bin/sh", "/opt/xh-vendor-run.sh"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "2"
+
+  ot_host:
+    # mock_ot + Geek UI /centrallinkws/ stand-in. Vendor central_service never
+    # creates /tmp/central_link_server.sock; S99 rewrites nginx proxy_pass to
+    # 127.0.0.1:18765 in this netns. OrbStack "host" is the Linux VM, not Mac
+    # loopback, so this unit shares miot_central's netns: 127.0.0.1:54322/54323
+    # and :18765 must be the sockets central_service talks to. sidecar is
+    # host-net (wrong ns). cloud_ot is bridged (needs NAT to ot.io.mi.com).
+    # miot_central is the official image and stays untouched. No published
+    # ports; not a compose profile. Unprivileged.
+    image: ${XIAOMIHUB_PYTHON_IMAGE:-ghcr.io/music-assistant/server:latest}
+    container_name: xiaomihub_ot_host
+    restart: unless-stopped
+    network_mode: service:miot_central
+    depends_on:
+      - miot_central
+    labels:
+      xiaomihub.plane: local
+    environment:
+      MOCK_OT_HOST: "127.0.0.1"
+      # Blank for the reason LUCI_PORT above is: hub.yaml local.ot_ports owns
+      # these, and mock_ot._ports_spec() only reaches that key when this is
+      # unset or blank. luci_shim already reports local.ot_ports to the App on
+      # miio_ot and misystem/status, so a literal here meant editing that key
+      # changed what the shim advertised without changing what this sidecar
+      # bound. MOCK_OT_PORTS remains an override for one run.
+      MOCK_OT_PORTS: "${MOCK_OT_PORTS:-}"
+      IDENTITY_DIR: /work/identity/current
+      EXTERNAL_DIR: /work/external
+      XIAOMIHUB_LIB: /work/lib
+      XIAOMIHUB_ROOT: /work
+      # Off by default: mock_ot on 54322/54323. 1 + musl miio_client at
+      # /.tools/miio replaces mock_ot so _sync.device_get_cert hits Xiaomi
+      # cloud. Tests leave this unset.
+      XH_VENDOR_OT: "${XH_VENDOR_OT:-}"
+      SIDECAR_LAN_IP: "192.168.1.206"
+      SIDECAR_LAN_GW: "192.168.1.202"
+    volumes:
+      - ./ot/run.py:/app/run.py:ro
+      - ./ot/mock_ot.py:/app/mock_ot.py:ro
+      - ./lan/central_link.py:/app/central_link.py:ro
+      # ot/run.py always imports centralctl_peer from /app (PID 1). Without
+      # this mount the supervisor exits 1 and 54322 stays closed in this netns.
+      - ./ot/centralctl_peer.py:/app/centralctl_peer.py:ro
+      # XH_VENDOR_OT=1: helper + bind live in /app; musl miio_client is
+      # /.tools/miio (the path ot/run.py hard-codes). miio_bind_cloud.sh
+      # execs /app/cloud_bind.py in this container.
+      - ./ot/helper_client.py:/app/helper_client.py:ro
+      - ./ot/cloud_bind.py:/app/cloud_bind.py:ro
+      - ./.tools/miio:/.tools/miio:ro
+      - ./lib:/work/lib:ro
+      - ./hub.yaml:/work/hub.yaml:ro
+      # rw: helper token path persists ntoken into secrets.json / uci-miio_ot
+      - ./identity/current:/work/identity/current
+      # certs for _sync.device_get_cert (IDENTITY_DIR/../../data/local/central_service)
+      - ./data/local/central_service:/work/data/local/central_service:ro
+      # rw: stub unix sockets (central_proxy/bridge_service) live here
+      - ./external:/work/external
+    entrypoint: ["python3", "-u", "/app/run.py"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "2m"
+        max-file: "2"
+
+  miot_central:
+    image: miot_central:local
+    platform: linux/arm/v7
+    container_name: miot_central
+    hostname: miot-central-local
+    restart: unless-stopped
+    # DANGER privileged: the vendor pack boots `busybox init` + perp and its
+    # services expect to manage /dev, mount tmpfs and mknod inside the
+    # emulated armv7 rootfs. Scoped to this one container only — sidecar and
+    # ot_host must stay unprivileged.
+    privileged: true
+    network_mode: host
+    labels:
+      xiaomihub.plane: local
+    stop_grace_period: 20s
+    tmpfs:
+      - /tmp:mode=1777
+      - /run:mode=0755
+    volumes:
+      - ./platform.conf:/etc/platform.conf:ro
+      - ./data:/data
+      - ./identity/current:/data/local/identity:ro
+      - ./external:/tmp/external
+      - ./scripts/S98property-service:/etc/init.d/S98property-service:ro
+      - ./scripts/S99local-overrides:/etc/init.d/S99local-overrides:ro
+      - ./scripts/gw_runlevel.local:/usr/bin/gw_runlevel:ro
+      # CN-skip: sidecar plugin hash != sha1(did); App MQTT otherwise 盲.
+      - ./data/local/libmosq_central_plugin.so:/usr/lib/libmosq_central_plugin.so:ro
+    command: ["busybox", "init"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+
+  # profile "cloud_ot": `docker compose up -d` does NOT start this.
+  # Bridge/NAT so miio_client can reach ot.io.mi.com. Helper talks to
+  # in-container 127.0.0.1:54322. Not host-network (Mac already has UDP
+  # 54321 via sidecar's LAN child after `xh lan start`). Never publishes :18883.
+  cloud_ot:
+    image: ${XIAOMIHUB_PYTHON_IMAGE:-ghcr.io/music-assistant/server:latest}
+    pull_policy: never
+    container_name: xiaomihub_cloud_ot
+    profiles: ["cloud_ot"]
+    restart: unless-stopped
+    labels:
+      xiaomihub.plane: cloud_ot
+    environment:
+      XIAOMIHUB_ROOT: /work
+      XIAOMIHUB_LIB: /work/lib
+      IDENTITY_DIR: /work/identity/current
+      MIIO_CLIENT_HOST: "127.0.0.1"
+      MIIO_CLIENT_PORT: "54322"
+      SIDECAR_LAN_IP: "192.168.1.206"
+      SIDECAR_LAN_GW: "192.168.1.202"
+      # pass-through: previous `docker run -e XH_BIND_*` forwarded the caller env
+      XH_BIND_UID: "${XH_BIND_UID:-}"
+      XH_BIND_KEY: "${XH_BIND_KEY:-}"
+      XH_MESH_ID: "${XH_MESH_ID:-}"
+    volumes:
+      - ./:/work
+      - ./identity/current:/work/identity/current
+      - ./.tools/miio:/.tools/miio:ro
+    entrypoint: ["/bin/sh", "/work/scripts/miio_cloud_ot.sh", "inside"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "2m"
+        max-file: "2"

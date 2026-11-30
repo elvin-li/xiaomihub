@@ -1,0 +1,36 @@
+# Exclude git history, private identity/secrets, local overrides, and vendor blobs
+.git/
+.github/
+.agents/
+.diag/
+.tools/
+.xgg-private/
+.pytest_cache/
+.coverage
+htmlcov/
+__pycache__/
+**/__pycache__/
+*.pyc
+**/*.pyc
+.DS_Store
+
+# Never bake personal config, machine codes, certs, or firmware tarballs into images
+hub.local.yaml
+ID.txt
+inventory.json
+identity/current/
+identity/incoming/
+identity/panel.pid
+identity/panel.log
+identity.lock
+data/
+external/
+image/
+extract/
+tmp/
+central_docker.tar
+central_docker.zip
+小米解锁ssh/
+*.sock
+ot/*.pid
+ot/*.log

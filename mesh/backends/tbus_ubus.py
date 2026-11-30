@@ -1,0 +1,384 @@
+"""ubus-over-TCP framing used by Xiaomi `tbus` on tcp/784.
+
+Captured 2026-08-27 on CAP ↔ RP03:784. Message header fields are
+little-endian; blob_attr `id<<24|len` is big-endian and `len` includes the
+4-byte header. Each attr is padded to 4 bytes on the wire.
+
+stdlib only. No HMAC seeds, tokens, or SYNC_REQ bodies live here.
+"""
+from __future__ import annotations
+
+import struct
+from dataclasses import dataclass
+
+MSG_HELLO = 0
+MSG_STATUS = 1
+MSG_DATA = 2
+MSG_PING = 3
+MSG_LOOKUP = 4
+MSG_INVOKE = 5
+
+UBUS_ATTR_UNSPEC = 0
+UBUS_ATTR_STATUS = 1
+UBUS_ATTR_OBJPATH = 2
+UBUS_ATTR_OBJID = 3
+UBUS_ATTR_METHOD = 4
+UBUS_ATTR_OBJTYPE = 5
+UBUS_ATTR_SIGNATURE = 6
+UBUS_ATTR_DATA = 7
+
+UBUS_STATUS_OK = 0
+UBUS_STATUS_NOT_FOUND = 4
+
+BLOBMSG_TYPE_UNSPEC = 0
+BLOBMSG_TYPE_ARRAY = 1
+BLOBMSG_TYPE_TABLE = 2
+BLOBMSG_TYPE_STRING = 3
+BLOBMSG_TYPE_INT64 = 4
+BLOBMSG_TYPE_INT32 = 5
+BLOBMSG_TYPE_INT16 = 6
+BLOBMSG_TYPE_INT8 = 7
+BLOBMSG_NAMED = 0x80
+
+HDR_LEN = 8
+BLOB_HDR_LEN = 4
+BLOB_ALIGN = 4
+MAX_BLOB = 64 * 1024
+
+NETAPI_PATH = "netapi"
+NETAPI_METHOD_INIT = "init"
+
+
+def _pad4(length: int) -> int:
+    return (BLOB_ALIGN - (length % BLOB_ALIGN)) % BLOB_ALIGN
+
+
+def padded_len(length: int) -> int:
+    return length + _pad4(length)
+
+
+def encode_blob_attr(attr_id: int, payload: bytes = b"") -> bytes:
+    """One blob_attr, length-prefixed, padded to 4.
+
+    `len` in the header is 4 + len(payload) and does not include padding;
+    the returned bytes include the pad so siblings concatenate cleanly.
+    """
+    payload = bytes(payload)
+    length = BLOB_HDR_LEN + len(payload)
+    if length > 0xFFFFFF:
+        raise ValueError("blob attr too large")
+    header = struct.pack(">I", ((attr_id & 0xFF) << 24) | (length & 0xFFFFFF))
+    return header + payload + (b"\x00" * _pad4(length))
+
+
+def iter_blob_attrs(data: bytes):
+    """Yield `(id, payload)` for each attr in `data`. Stops on truncation."""
+    off = 0
+    n = len(data)
+    while off + BLOB_HDR_LEN <= n:
+        id_len = struct.unpack_from(">I", data, off)[0]
+        attr_id = (id_len >> 24) & 0xFF
+        length = id_len & 0xFFFFFF
+        if length < BLOB_HDR_LEN:
+            break
+        end = off + length
+        if end > n:
+            # Truncated last attr: still yield so a named table header can be read.
+            if off + BLOB_HDR_LEN < n:
+                yield attr_id, bytes(data[off + BLOB_HDR_LEN : n])
+            break
+        yield attr_id, bytes(data[off + BLOB_HDR_LEN : end])
+        step = padded_len(length)
+        if step <= 0:
+            break
+        off += step
+
+
+def encode_blob_string(attr_id: int, value: str) -> bytes:
+    return encode_blob_attr(attr_id, value.encode("utf-8") + b"\x00")
+
+
+def encode_blob_u32(attr_id: int, value: int) -> bytes:
+    return encode_blob_attr(attr_id, struct.pack(">I", value & 0xFFFFFFFF))
+
+
+def decode_blob_u32(payload: bytes) -> int:
+    if len(payload) < 4:
+        raise ValueError("short u32 attr")
+    return struct.unpack_from(">I", payload, 0)[0]
+
+
+def c_string(payload: bytes) -> str:
+    return payload.split(b"\x00", 1)[0].decode("utf-8", "replace")
+
+
+def _blobmsg_name_hdr(name: str) -> bytes:
+    """blobmsg name header: u16 namelen + name + NUL, padded to BLOB_ALIGN=4.
+
+    Xiaomi `tbus` uses `blob_pad_len(2+namelen+1)`. Names of length 4 pad to 8
+    either at 2 or 4; names of length 6 (`wanmac`) pad to 12, not 10.
+    """
+    raw = name.encode("utf-8")
+    hdr = struct.pack(">H", len(raw)) + raw + b"\x00"
+    return hdr + (b"\x00" * _pad4(len(hdr)))
+
+
+def split_blobmsg_name(payload: bytes) -> tuple[str, bytes]:
+    """`(name, rest)` after the 4-aligned blobmsg name header."""
+    if len(payload) < 2:
+        return "", payload
+    namelen = struct.unpack_from(">H", payload, 0)[0]
+    name_end = 2 + namelen
+    if name_end > len(payload):
+        return "", payload
+    name = payload[2:name_end].split(b"\x00", 1)[0].decode("utf-8", "replace")
+    hdr_len = padded_len(2 + namelen + 1)
+    if hdr_len > len(payload):
+        return name, b""
+    return name, payload[hdr_len:]
+
+
+def encode_blobmsg_string(name: str, value: str) -> bytes:
+    payload = _blobmsg_name_hdr(name) + value.encode("utf-8") + b"\x00"
+    return encode_blob_attr(BLOBMSG_NAMED | BLOBMSG_TYPE_STRING, payload)
+
+
+def encode_blobmsg_u32(name: str, value: int) -> bytes:
+    payload = _blobmsg_name_hdr(name) + struct.pack(">I", value & 0xFFFFFFFF)
+    return encode_blob_attr(BLOBMSG_NAMED | BLOBMSG_TYPE_INT32, payload)
+
+
+def encode_blobmsg_table(name: str, inner: bytes) -> bytes:
+    payload = _blobmsg_name_hdr(name) + inner
+    return encode_blob_attr(BLOBMSG_NAMED | BLOBMSG_TYPE_TABLE, payload)
+
+
+def named_blobmsg_strings(attrs) -> dict[str, str]:
+    """Map of named blobmsg STRING attrs. Ignores other types."""
+    out: dict[str, str] = {}
+    for attr_id, payload in attrs:
+        if (attr_id & BLOBMSG_NAMED) == 0:
+            continue
+        if (attr_id & 0x7F) != BLOBMSG_TYPE_STRING:
+            continue
+        name, rest = split_blobmsg_name(payload)
+        if name:
+            out[name] = c_string(rest)
+    return out
+
+
+def signature_methods(payload: bytes) -> list[str]:
+    """Method names from a UBUS_ATTR_SIGNATURE payload (named tables)."""
+    names: list[str] = []
+    for attr_id, data in iter_blob_attrs(payload):
+        if (attr_id & 0x7F) != BLOBMSG_TYPE_TABLE:
+            continue
+        if (attr_id & BLOBMSG_NAMED) == 0:
+            continue
+        name, _rest = split_blobmsg_name(data)
+        if name:
+            names.append(name)
+    return names
+
+
+@dataclass(frozen=True)
+class UbusMessage:
+    version: int
+    type: int
+    seq: int
+    peer: int
+    attrs: tuple[tuple[int, bytes], ...]
+
+    def attr(self, attr_id: int) -> bytes | None:
+        for aid, payload in self.attrs:
+            if aid == attr_id:
+                return payload
+        return None
+
+    def path(self) -> str:
+        raw = self.attr(UBUS_ATTR_OBJPATH)
+        return c_string(raw) if raw is not None else ""
+
+    def obj_id(self) -> int:
+        raw = self.attr(UBUS_ATTR_OBJID)
+        if raw is None or len(raw) < 4:
+            return 0
+        return decode_blob_u32(raw)
+
+    def method(self) -> str:
+        raw = self.attr(UBUS_ATTR_METHOD)
+        return c_string(raw) if raw is not None else ""
+
+    def status(self) -> int | None:
+        raw = self.attr(UBUS_ATTR_STATUS)
+        if raw is None or len(raw) < 4:
+            return None
+        return decode_blob_u32(raw)
+
+    def methods(self) -> list[str]:
+        raw = self.attr(UBUS_ATTR_SIGNATURE)
+        return signature_methods(raw) if raw is not None else []
+
+    def invoke_data(self) -> str:
+        """INVOKE named blobmsg string `data`, or ''."""
+        raw = self.attr(UBUS_ATTR_DATA)
+        if raw is None:
+            return ""
+        fields = named_blobmsg_strings(iter_blob_attrs(raw))
+        return fields.get("data", "")
+
+    def data_table(self) -> dict[str, str]:
+        """Named blobmsg strings in ATTR_DATA, else at the message root."""
+        raw = self.attr(UBUS_ATTR_DATA)
+        if raw is not None:
+            table = named_blobmsg_strings(iter_blob_attrs(raw))
+            if table:
+                return table
+        return named_blobmsg_strings(self.attrs)
+
+
+def encode_msg(msg_type: int, seq: int, peer: int, inner: bytes = b"") -> bytes:
+    """ubus_msghdr + id-0 blob wrapping `inner` (already padded attrs)."""
+    if not 0 <= msg_type <= 0xFF:
+        raise ValueError("msg_type out of range")
+    blob = encode_blob_attr(UBUS_ATTR_UNSPEC, inner)
+    return struct.pack("<BBHI", 0, msg_type, seq & 0xFFFF, peer & 0xFFFFFFFF) + blob
+
+
+def decode_msg(data: bytes) -> UbusMessage:
+    if len(data) < HDR_LEN + BLOB_HDR_LEN:
+        raise ValueError("short ubus message")
+    ver, msg_type, seq, peer = struct.unpack_from("<BBHI", data, 0)
+    wrapper = list(iter_blob_attrs(data[HDR_LEN:]))
+    if not wrapper:
+        raise ValueError("missing blob wrapper")
+    wrap_id, payload = wrapper[0]
+    if wrap_id == UBUS_ATTR_UNSPEC:
+        attrs = tuple(iter_blob_attrs(payload))
+    else:
+        attrs = tuple(wrapper)
+    return UbusMessage(
+        version=ver,
+        type=msg_type,
+        seq=seq,
+        peer=peer,
+        attrs=attrs,
+    )
+
+
+def encode_hello(peer: int) -> bytes:
+    return encode_msg(MSG_HELLO, 0, peer, b"")
+
+
+def encode_status(
+    seq: int,
+    status: int = UBUS_STATUS_OK,
+    obj_id: int | None = None,
+    peer: int = 0,
+) -> bytes:
+    """STATUS. LOOKUP keeps peer=0; INVOKE replies use the object id."""
+    inner = encode_blob_u32(UBUS_ATTR_STATUS, status)
+    if obj_id is not None:
+        inner += encode_blob_u32(UBUS_ATTR_OBJID, obj_id)
+    return encode_msg(MSG_STATUS, seq, peer, inner)
+
+
+def encode_lookup_request(path: str = NETAPI_PATH, seq: int = 1, peer: int = 0) -> bytes:
+    inner = encode_blob_string(UBUS_ATTR_OBJPATH, path) if path else b""
+    return encode_msg(MSG_LOOKUP, seq, peer, inner)
+
+
+def encode_lookup_reply(
+    seq: int,
+    path: str,
+    obj_id: int,
+    methods: dict[str, dict[str, int]],
+    objtype: int | None = None,
+) -> bytes:
+    sig = b""
+    for name, policy in methods.items():
+        nested = b"".join(encode_blobmsg_u32(key, typ) for key, typ in policy.items())
+        sig += encode_blobmsg_table(name, nested)
+    if objtype is None:
+        objtype = 0
+        for b in sig:
+            objtype = (objtype * 33 + b) & 0xFFFFFFFF
+    inner = (
+        encode_blob_string(UBUS_ATTR_OBJPATH, path)
+        + encode_blob_u32(UBUS_ATTR_OBJID, obj_id)
+        + encode_blob_u32(UBUS_ATTR_OBJTYPE, objtype)
+        + encode_blob_attr(UBUS_ATTR_SIGNATURE, sig)
+    )
+    return encode_msg(MSG_DATA, seq, 0, inner)
+
+
+def encode_invoke_request(
+    obj_id: int,
+    method: str,
+    data: str,
+    seq: int = 2,
+) -> bytes:
+    inner = (
+        encode_blob_u32(UBUS_ATTR_OBJID, obj_id)
+        + encode_blob_string(UBUS_ATTR_METHOD, method)
+        + encode_blob_attr(UBUS_ATTR_DATA, encode_blobmsg_string("data", data))
+    )
+    return encode_msg(MSG_INVOKE, seq, obj_id, inner)
+
+
+def encode_invoke_data(
+    seq: int,
+    obj_id: int,
+    fields: dict[str, str] | None = None,
+    peer: int | None = None,
+) -> bytes:
+    """INVOKE DATA reply. `peer` defaults to `obj_id` (CAP keys pending on it).
+
+    Empty `fields` still emits OBJID and empty UBUS_ATTR_DATA (`07 00 00 04`).
+    Non-empty `fields` are named blobmsg strings inside ATTR_DATA, no TABLE wrap.
+    """
+    if peer is None:
+        peer = obj_id
+    if not fields:
+        table = b""
+    else:
+        table = b"".join(
+            encode_blobmsg_string(name, value) for name, value in fields.items()
+        )
+    inner = encode_blob_u32(UBUS_ATTR_OBJID, obj_id) + encode_blob_attr(
+        UBUS_ATTR_DATA, table
+    )
+    return encode_msg(MSG_DATA, seq, peer, inner)
+
+
+def recvn(sock, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            return bytes(buf)
+        buf += chunk
+    return bytes(buf)
+
+
+def read_message(sock, max_blob: int = MAX_BLOB) -> UbusMessage | None:
+    """Read one framed message. None on clean EOF. ValueError on a bad peer."""
+    hdr = recvn(sock, HDR_LEN)
+    if not hdr:
+        return None
+    if len(hdr) < HDR_LEN:
+        raise ValueError("short ubus header")
+    lenbuf = recvn(sock, BLOB_HDR_LEN)
+    if len(lenbuf) < BLOB_HDR_LEN:
+        raise ValueError("short blob header")
+    length = struct.unpack(">I", lenbuf)[0] & 0xFFFFFF
+    if length < BLOB_HDR_LEN or length > max_blob:
+        raise ValueError("invalid blob length")
+    need = length - BLOB_HDR_LEN
+    rest = recvn(sock, need) if need else b""
+    if len(rest) < need:
+        raise ValueError("truncated blob")
+    pad = _pad4(length)
+    if pad and len(recvn(sock, pad)) < pad:
+        raise ValueError("truncated blob padding")
+    return decode_msg(hdr + lenbuf + rest)

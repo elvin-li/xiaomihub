@@ -1,0 +1,33 @@
+central_docker.tar
+central_docker.zip
+extract/
+image/
+data/
+external/
+identity/current/
+identity/incoming/
+identity/panel.pid
+identity/panel.log
+identity.lock
+.xgg-private/
+inventory.json
+*.sock
+ot/*.pid
+ot/*.log
+__pycache__/
+*.pyc
+.DS_Store
+.tools/
+小米解锁ssh/
+# NAND-dump identity notes: spare DID + miot_key + router SN/MACs, never commit
+ID.txt
+# Local personal config override (keeps real LAN/router IDs out of git)
+hub.local.yaml
+# local diagnostic scratch scripts, bundles, and logs
+.agents/
+.diag/
+tmp/
+
+.coverage
+htmlcov/
+.pytest_cache/

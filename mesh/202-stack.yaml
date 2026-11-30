@@ -1,0 +1,78 @@
+# Live BE6500 (192.168.1.202) vs this Mac sidecar. Survey 21 Aug 2026.
+# Secrets are not stored here.
+
+production_host:
+  miio_client: {cmd: "miio_client -d /data/miio_ot/ -l 2", listen: ["127.0.0.1:54322", "127.0.0.1:54323", "udp/0.0.0.0:54321"]}
+  helper: /usr/bin/miio_client_helper_nomqtt.sh
+  proxy: miio_proxy
+  radio: /usr/sbin/miio_bt
+  mdns: {mdnsd: true, ctl: "miotcentralctld -c /tmp/miot_central/centralCtl.sock"}
+  docker:
+    image: aaf21e68b739
+    network: host
+    binds:
+      - /etc/central_software_pack/platform.conf:/etc/platform.conf
+      - /tmp/miot_central:/tmp/external
+      - /var/run/mdnsd:/var/run/mdnsd
+      - /data/other/central:/data
+    priority: 192.0.0
+    role: primary
+    listen: {geek: 8086, mqtt: 18883, mips: "127.0.0.1:8884"}
+  # Live perp sticky on 202 (gw_runlevel start_primary_level, 2026-08-30).
+  # Official levels: S50 always unbind; bind starts central_service without
+  # filesync; secondary adds filesync_secondary/hotdatasync_secondary;
+  # primary adds filesync_primary + mosquitto + lan_service.
+  perp_on:
+    - ot_service
+    - basegw_service
+    - monitor_service
+    - centralctl_service
+    - othook_service
+    - bt_service
+    - http_service
+    - central_service
+    - miio_auto_ota
+    - bridge_service
+    - proxy_service
+    - devinfo_service
+    - lan_service
+    - appmsg_service
+    - filesync_primary
+    - hotdatasync_primary
+    - automation_service
+    - lightgroup_service
+    - mosquitto
+    - autolocal_service
+    - autowebconfig_service
+    - autowebconfig_nginx
+    - fds_backup_service
+  phylist: '[{"name":"br-lan","type":"ethernet"}]'
+  lan: {iface: br-lan, cidr: "192.168.1.202/24"}
+  mdnsd: {host_process: true, socket: /var/run/mdnsd, bind_into_container: true}
+
+local_sidecar:
+  ot_host: "54322/54323 in miot_central netns; helper methods + token persist"
+  identity: empty
+  priority: 160.0.0
+  role: unbind
+  listen: {geek: 18086, luci: 18088, mips: 8884, mqtt: off}
+  perp_on: [ot_service, basegw_service, monitor_service, centralctl_service, autowebconfig_nginx]
+  extra: property_service
+  gated: # built, default off — hub.yaml lan_plane.* + xh lan
+    udp_54321: lan/miio_lan.py, loopback until miio_udp_54321
+    mdns_miot_central: lan/mdns_advertise.py, idles until mdns_miot_central
+    miwifi_discovery: lan/mdns_advertise.py MiWiFi-RD08-srv.local A (not XiaoQiang); idles until gate
+    mosquitto_18883: gw_runlevel primary + MQTT_LAN=1
+    production_identity: identity_store gate allow_production_identity
+    ble_mesh: not implemented (Mac BT is not miio_bt)
+
+helper_methods: # official main() on 202
+  - _internal.request_dinfo
+  - _internal.request_ot_config
+  - _internal.req_wifi_conf_status
+  - _internal.update_dtoken
+  - _internal.info
+  - _internal.config_tz
+  - _internal.wifi_start
+  - _internal.wifi_reconnect
+  - _internal.wifi_reload

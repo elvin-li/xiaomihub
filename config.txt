@@ -1,0 +1,4 @@
+{
+    "_comment": "Unreferenced legacy capture config (no script/lib reads this file). 192.168.1.124 is a historical device address; the sidecar advertise IP is hub.yaml local.host (192.168.1.206) and production stays 192.168.1.202.",
+    "device_ip_addr": "192.168.1.124"
+}

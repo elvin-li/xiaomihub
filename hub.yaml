@@ -1,0 +1,96 @@
+# Single source of truth. Scripts read this file; they must not rewrite it.
+
+# Gated 备 on 206, not an all-off file. Competing 中枢 faces stay false
+# (allow_primary, allow_production_identity, mosquitto_18883, cab_meshd_cap,
+# ble_mesh). 备 presence is on: enabled, miio_udp_54321, mdns_miot_central
+# (prefix 0x04), miwifi_discovery, allow_secondary, cab_meshd_join, cloud_ot.
+# xh lan start still needs the arm flag. xh mesh up is --no-join. Do not
+# flip allow_primary.
+lan_plane:
+  enabled: true                     # master gate, all switches below need it
+  miio_udp_54321: true              # LAN miIO hello on 206:54321 (vendor client is loopback-only)
+  miio_bind: "192.168.1.206"        # not 0.0.0.0: vendor client keeps 127.0.0.1:54321
+  mdns_miot_central: true           # 0002 备 (prefix 0x04, shared mid, SRV XiaoQiang); 0x14 主 is competing 中枢 the election never accepts
+  mdns_instance: xiaomihub-local    # must differ from production.mdns_instance
+  miwifi_discovery: true            # mDNS A for MiWiFi-{HW}-srv.local (not XiaoQiang)
+  miwifi_hostname: MiWiFi-RD08-0206 # unique hostname (never XiaoQiang)
+  allow_secondary: true             # observer heartbeat gates bind; filesync/rsync/stunnel stay off (sidecar must not write the live CAP)
+  allow_primary: false              # off: 206 posted /masterhub and split the family in the cloud
+  allow_production_identity: false  # let 202's DID/token be written here
+  mosquitto_18883: false            # off: homemade 206:18883 blinds 主; official 备 uses 主 :18883 (central-pass splice). sidecar plane keeps vendor mosquitto ALWAYS_OFF, so true would leave :18883 owned by nobody
+  cab_meshd_join: true             # gates tbus :784 + WHC MQTT :8883; xh mesh up is --no-join (206 already wired RE); never write 202 DHCP/uci
+  # CAP luci mesh topo fetches satellite icons from this box :80 while join is on
+  ble_mesh: false                   # Mac has no miio_bt radio; 202 keeps BLE
+  cloud_ot: true                    # spare DID cloud presence (not 18883)
+  cab_meshd_cap: false              # cab_meshd CAP TLS listen (manage a satellite); loopback default
+  # Enable tbus/MQTT (git commits cab_meshd_join true; xh mesh up is --no-join):
+  #   1. Put a non-production real DID/token into identity/current (luci /identity :18088 or ingest; refuse 100000001)
+  #   2. Set lan_plane.cab_meshd_join: true in this file
+  #   3. xh mesh up (tbus :784 + optional WHC MQTT :8883; --no-join because 206 is already a wired RE)
+  #   Re-join (disturbs live satellites): python3 -m mesh.meshctl join --backend xiaomi_cab
+  # MiWiFi-{HW}-srv presence (git already has miwifi_discovery true):
+  #   1. Confirm lan_plane.enabled: true and lan_plane.miwifi_discovery: true
+  #   2. xh lan start (arm flag + sidecar child; there is no compose profile lan)
+  #   3. dns-sd -G v4 MiWiFi-RD08-0206.local  (expect local.host 192.168.1.206)
+  # Enable cloud OT bind (git commits cloud_ot true):
+  #   1. Spare DID (not 100000001); lan_plane.cloud_ot: true
+  #   2. xh ot-cloud start (compose profile cloud_ot; not host-network; not 18883)
+  #   3. xh bind-cloud --uid --bind-key  (or XH_BIND_UID / XH_BIND_KEY)
+  # Production CAP presence is .202 / XiaoQiang.local + UPnP MiniUPnPd :5351.
+
+# What each switch costs, so the decision is informed rather than remembered.
+lan_plane_risk:
+  miio_udp_54321: second miio responder on the LAN; App may reach this box
+  mdns_miot_central: 备 TXT prefix 0x04 (shared mid, SRV XiaoQiang); 0x14 主 is competing 中枢
+  miwifi_discovery: LAN mDNS A for MiWiFi-{HW}-srv.local; system discovery can see this box
+  allow_primary: local priority 160 vs production 192, election contest
+  allow_production_identity: duplicate DID in the cloud can unbind the live CAP
+  mosquitto_18883: competing broker for the same device topics
+  cab_meshd_join: gates non-loopback tbus/mqtt; explicit meshctl join mutates live WHC as RE
+  cloud_ot: vendor miio_client TLS to ot.io.mi.com; bind_v2 persists bound (not 18883)
+  cab_meshd_cap: CAP cab_meshd TLS listen to manage a satellite; loopback default; no radio-apply
+
+production:
+  host: 192.168.1.202                 # the production 中枢 (primary, RD08) and WHC CAP: :18883, mesh/tbus/geek UI/cab_meshd. The only host the heartbeat and role-policy PROD_HOST follow; the MQTT splice follows it too unless XH_CENTRAL_HOST overrides.
+  central_instance: xiaomi-gateway-hub1-0001  # live 主 instance on production.host (TXT prefix 0x14, priority 192.0.0); the observer matches host + profile, not this label
+  did: "100000001"
+  geek_ui_port: 8086
+  cab_meshd_port: 19553
+  mdns_instance: xiaomi-gateway-hub1-0001
+  mdns_host: XiaoQiang              # 备用网关 SRV target; do not publish A for this name
+  mdns_profile_mid: "0102030405060708"  # 8 bytes shared with 主 TXT (official 0003==0001 mid)
+  model: xiaomi.router.rd08
+  mesh_device_id: 00000000-0000-4000-8000-000000000202
+  lan_mac: "02:00:00:00:02:02"   # CAP br-lan; WHC topo_info uplink (XH_CAP_LAN_MAC)
+
+local:
+  host: "192.168.1.206"          # advertise uses Mac primary LAN IP (no alias required)
+  mac_host: "192.168.1.206"      # Mac DHCP IP; same as host so alias is optional
+  geek_ui: http://127.0.0.1:18086
+  geek_ui_port: 18086
+  luci: http://127.0.0.1:18088
+  luci_port: 18088
+  identity: http://127.0.0.1:18088/identity
+  identity_panel: http://127.0.0.1:18088/identity  # alias; UI is luci /identity
+  mqtt_lan_port: 18883
+  mips_port: 8884
+  ot_ports: "54322,54323"
+  identity_dir: identity/current
+  python_image: ghcr.io/music-assistant/server:latest
+  intended_role: secondary
+  priority: 160.0.0
+
+identity:
+  incoming: identity/incoming
+  current: identity/current
+  refuse_production: true
+  default_admin_password: XiaomiHub
+
+mesh:
+  ctl: python3 -m mesh.meshctl
+  survey: mesh/overview.yaml
+  production_stack: mesh/202-stack.yaml
+
+radio:
+  owner: production
+  note: mesh/bluetooth.yaml

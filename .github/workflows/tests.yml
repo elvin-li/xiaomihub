@@ -1,0 +1,82 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+# The three suites are independent — separate runners rather than three steps
+# of one job. They were sequential, and `sh scripts/test.sh` fails the job, so
+# for as long as the unit suite was red for a filesystem reason (see
+# lib/test_stat_key_fine_clock.py) the shell and init suites did not run here
+# at all. Two thousand assertions about the operator-facing entrypoints were
+# not being checked by anything, and nothing said so: the board showed one red
+# job whose first step was the only one anybody looked at.
+#
+# The timeouts are per suite and generous rather than snug. They were five
+# minutes each, set when these suites were a fraction of their current size,
+# and the unit suite now takes about four of them on this runner — so the next
+# few tests anybody added would have turned the board red for a reason that is
+# not a bug, which is exactly the failure the commit that split this file was
+# about. A timeout here is a backstop against a hang, not a performance
+# budget; if one of these ever needs the headroom, that is worth seeing as a
+# slow suite rather than as a red one.
+jobs:
+  unit:
+    name: unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the packages the optional-path tests need
+        run: python -m pip install --disable-pip-version-check -r requirements-dev.txt
+      # shellcheck is the third optional dependency and the one pip cannot
+      # supply. ubuntu-latest ships it, and this step is what makes that a
+      # stated requirement rather than a lucky one: without it the
+      # malformed-directive case in lib/test_checked_in_config.py -- the only
+      # thing in the tree that checks this repo's `# shellcheck` grammar against
+      # a real parser instead of restating it -- goes quiet, which is the
+      # failure lib/test_optional_deps.py exists to notice. `|| true` on the
+      # update alone: a stale index must not fail the job, a missing shellcheck
+      # is caught by the suite itself and reported there by name.
+      - name: Install shellcheck if the runner image does not have it
+        run: command -v shellcheck || { sudo apt-get update || true; sudo apt-get install -y shellcheck; }
+      - name: Run unit tests
+        timeout-minutes: 15
+        # A missing optional package or tool is a skip on a developer's box and
+        # a failure here; see lib/test_optional_deps.py.
+        env:
+          XH_REQUIRE_OPTIONAL: "1"
+        run: sh scripts/test.sh
+
+  shell:
+    name: shell
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the packages the optional-path tests need
+        run: python -m pip install --disable-pip-version-check -r requirements-dev.txt
+      - name: Run shell tests
+        timeout-minutes: 15
+        run: bash scripts/test-shell.sh
+
+  init:
+    name: init
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the packages the optional-path tests need
+        run: python -m pip install --disable-pip-version-check -r requirements-dev.txt
+      - name: Run init tests
+        timeout-minutes: 15
+        run: bash scripts/test-init.sh

@@ -1,0 +1,52 @@
+# Single-container ultra-lean Linux Docker deployment for ARM boxes
+# (Raspberry Pi, Armbian, N1, Orange Pi, OpenWrt, Unraid) and x86_64 Linux.
+#
+# Memory footprint: ~25-30 MB real RAM (fits easily inside a 128 MB limit).
+# Uses host networking so mDNS auto-negotiation, miIO UDP :54321, Geek UI,
+# LuCI/Identity panel, and Central MQTT TLS splice work directly on your LAN.
+#
+# Quick start:
+#   docker compose -f docker-compose.linux.yml up -d
+# Then open http://<your-box-ip>:18088/identity to configure your spare router identity.
+
+services:
+  xiaomihub:
+    image: ghcr.io/elvin-li/xiaomihub:latest
+    # Uncomment to build locally instead of pulling from GHCR:
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile
+    container_name: xiaomihub
+    restart: unless-stopped
+    network_mode: host
+    mem_limit: 128m
+    environment:
+      # Leave blank to auto-detect this box's primary LAN IPv4 address.
+      XH_LAN_IP: "${XH_LAN_IP:-}"
+      # Optional: your primary router / CAP IP (used for WHC Mesh or mDNS fallback).
+      XH_PRODUCTION_HOST: "${XH_PRODUCTION_HOST:-192.168.1.1}"
+      # Optional: your production router DID (guardrail so you never reuse its DID).
+      XH_PRODUCTION_DID: "${XH_PRODUCTION_DID:-0}"
+      # Unique mDNS hostname (never XiaoQiang).
+      XH_MIWIFI_HOSTNAME: "${XH_MIWIFI_HOSTNAME:-MiWiFi-RD08-0000}"
+      # Ports (set XH_GEEK_PORT=0 or XH_MQTT_PORT=0 to disable).
+      XH_GEEK_PORT: "${XH_GEEK_PORT:-18086}"
+      XH_LUCI_PORT: "${XH_LUCI_PORT:-18088}"
+      XH_MQTT_PORT: "${XH_MQTT_PORT:-18883}"
+      # Feature switches (competing primary hub gates stay locked off).
+      XH_ENABLE_SECONDARY: "${XH_ENABLE_SECONDARY:-true}"
+      XH_ENABLE_MDNS: "${XH_ENABLE_MDNS:-true}"
+      XH_ENABLE_MIWIFI_MDNS: "${XH_ENABLE_MIWIFI_MDNS:-true}"
+      XH_ENABLE_MIIO_UDP: "${XH_ENABLE_MIIO_UDP:-true}"
+      XH_ENABLE_MQTT_SPLICE: "${XH_ENABLE_MQTT_SPLICE:-true}"
+      XH_ENABLE_MESH_RE: "${XH_ENABLE_MESH_RE:-false}"
+      XH_ENABLE_CLOUD_OT: "${XH_ENABLE_CLOUD_OT:-false}"
+    volumes:
+      # Persistent config, identity, certs, logs, and optional user-provided
+      # /data/tools/miio/miio_client or /data/image/armv7_image.tar.
+      - ./data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"

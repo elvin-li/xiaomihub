@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  Keeps 192.168.1.204 aliased on en7 (see scripts/ensure-lan-alias.sh).
+  Installed to /Library/LaunchDaemons by scripts/install-lan-alias-daemon.sh.
+  StartInterval 30: a wiped alias is restored within half a minute of any
+  interface reconfiguration, including across reboot (RunAtLoad).
+-->
+<dict>
+	<key>Label</key>
+	<string>com.xiaomihub.lan-alias</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>__XIAOMIHUB_ROOT__/scripts/ensure-lan-alias.sh</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StartInterval</key>
+	<integer>30</integer>
+	<key>StandardOutPath</key>
+	<string>__XIAOMIHUB_ROOT__/data/log/lan-alias.log</string>
+	<key>StandardErrorPath</key>
+	<string>__XIAOMIHUB_ROOT__/data/log/lan-alias.log</string>
+</dict>
+</plist>

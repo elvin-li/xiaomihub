@@ -1,0 +1,48 @@
+name: "XiaomiHub (小米中枢备网关)"
+version: "0.2.0"
+slug: "xiaomihub"
+description: "超轻量小米中枢备网关（约 28MB 内存）：自动 mDNS 协商主中枢、极客版 Web UI、LuCI/身份配置面板与按需 OTA"
+url: "https://github.com/elvin-li/xiaomihub"
+arch:
+  - aarch64
+  - armv7
+  - amd64
+image: "ghcr.io/elvin-li/xiaomihub-addon-{arch}"
+init: false
+startup: services
+boot: auto
+host_network: true
+webui: "http://[HOST]:[PORT:18086]"
+panel_icon: "mdi:router-wireless"
+map:
+  - share:rw
+options:
+  lan_ip: ""
+  production_host: "192.168.1.1"
+  production_did: ""
+  miwifi_hostname: "MiWiFi-RD08-0000"
+  geek_ui_port: 18086
+  luci_port: 18088
+  mqtt_lan_port: 18883
+  enable_secondary: true
+  enable_mdns_auto_negotiate: true
+  enable_miwifi_mdns: true
+  enable_miio_udp: true
+  enable_mqtt_splice: true
+  enable_mesh_re: false
+  enable_cloud_ot: false
+schema:
+  lan_ip: str?
+  production_host: str?
+  production_did: str?
+  miwifi_hostname: str
+  geek_ui_port: int(0,65535)
+  luci_port: int(1,65535)
+  mqtt_lan_port: int(0,65535)
+  enable_secondary: bool
+  enable_mdns_auto_negotiate: bool
+  enable_miwifi_mdns: bool
+  enable_miio_udp: bool
+  enable_mqtt_splice: bool
+  enable_mesh_re: bool
+  enable_cloud_ot: bool

@@ -1,0 +1,536 @@
+#!/bin/sh
+# After S50: pin role, then watch identity. Empty slot stays unbind.
+# Exactly one watcher loop at a time: the pid lands in $PIDFILE and start
+# kills any previous watcher first, so restart cannot stack loops that all
+# hammer gw_runlevel every 15s.
+#
+# $GW is /usr/bin/gw_runlevel when that path is a regular executable.
+# qemu sometimes cannot see that bind-mount; /data/local/gw_runlevel.sh
+# is the same script on the data volume. Neither executable: skip, do
+# not fail init. Never exec a non-executable path.
+
+GW=/usr/bin/gw_runlevel
+GW_FALLBACK=/data/local/gw_runlevel.sh
+PIDFILE=/tmp/S99local-overrides.watch.pid
+NGINX_CONF=/tmp/autowebconfig/nginx.conf
+NGINX_PIDFILE=/var/run/autowebconfig_nginx.pid
+SOCK_UPSTREAM='http://unix:/tmp/central_link_server.sock'
+LOOPBACK_UPSTREAM='http://127.0.0.1:18765'
+PLATFORM_CONF=/etc/platform.conf
+ETH_IFACE=eth0
+ORBSTACK_IP=192.168.139.2
+ORBSTACK_PFX=24
+ORBSTACK_BRD=192.168.139.255
+ORBSTACK_GW=192.168.139.1
+# /32 has Bcast 0.0.0.0; vendor central_service then logs "No network"
+# and never primary_init. And a `via 192.168.139.1` route does not reach
+# the LAN (the OrbStack gateway does not forward onto it; the VM only
+# reaches LAN hosts through on-link ARP), so lanip must stay an on-link
+# prefix. /30 was that prefix, but it made the kernel claim .204-.207 as
+# on-link on the VM's eth0, and LAN frames for the Mac's static .204
+# landed in the VM and died there. /31 is the smallest prefix that keeps
+# a broadcast; it claims only .206/.207.
+LANIP_PFX=31
+LANIP_BRD=192.168.1.207
+BR_LAN=br-lan
+BR_LAN_DUMMY=xh-lan0
+SYS_CLASS_NET=/sys/class/net
+
+# Listed, not `[!0-9]`: that is a collation range, and under bash (which is
+# what /bin/sh is on some of the boxes that run this) glibc's UTF-8 collation
+# sorts the fullwidth digits inside it, so a pidfile holding "１２３" passed
+# the guard and was handed to kill.
+DIGITS='0123456789'
+
+stop_watch() {
+    # $PIDFILE is a fixed name in world-writable /tmp, so the *path* is not
+    # ours either — and every test and read below followed a symlink planted
+    # there. Two separate outcomes, both as root out of the init sequence:
+    #
+    #   * a symlink to an existing file: `[ -f ]` and `cat` both follow it, so
+    #     `stop` read its first line as a pid and signalled it. Any file on the
+    #     box whose first line happens to be digits — a pidfile belonging to
+    #     something else, /proc/sys/kernel/ostype-style output redirected by a
+    #     script, a counter — became a kill target nobody wrote there;
+    #   * a *dangling* symlink: `[ -f ]` is false, so this returned early and
+    #     left it in place, and start_watch's `>` then created the target it
+    #     names with our pid in it.
+    #
+    # Unlink and refuse, rather than resolve: the pidfile is ours to create
+    # (start_watch does, with O_EXCL), and a symlink at that path is not a
+    # value to read but a state to clear. Same reading as the O_NOFOLLOW in
+    # scripts/activate-identity.sh and in decrypt-unqlite-ot.py's report
+    # writer; the check-then-open window is what plain sh has, and it is
+    # narrower than the two unconditional follows it replaces.
+    if [ -h "$PIDFILE" ]; then
+        echo "S99local-overrides: $PIDFILE is a symlink; refusing to read a pid through it" >&2
+        rm -f "$PIDFILE"
+        return 0
+    fi
+    [ -f "$PIDFILE" ] || return 0
+    pid=""
+    # One line, not the whole file: `cat` pulled all of a world-writable path
+    # into a shell variable, and a pidfile has exactly one line in it. `IFS=`
+    # keeps the value byte-for-byte so the digit guard below still refuses the
+    # stray space or tab it used to refuse; a short read (no trailing newline)
+    # still assigns, so the status is deliberately ignored.
+    #
+    # `2>/dev/null` before the input redirect, not after: redirections are
+    # applied left to right, so spelled the other way round the shell's own
+    # "cannot open" for an unreadable pidfile still reached the init console.
+    IFS= read -r pid 2>/dev/null < "$PIDFILE" || :
+    case "$pid" in
+        '' | *[!$DIGITS]*) pid="" ;;
+    esac
+    # A pid is ten digits on this kernel; the padding the loop below strips is
+    # not a licence for five thousand of them. Bounded before the arithmetic
+    # for the reason xh_port gives in scripts/lib.sh: `test` hands the digits
+    # to strtol, and what it does past LONG_MAX is the shell's business.
+    if [ "${#pid}" -gt 20 ]; then
+        pid=""
+    fi
+    # Digits alone were not enough, because pid 0 is not a process: `kill 0`
+    # signals *every process in the caller's process group*. This script runs
+    # from init, so that group is the init sequence itself — and `start` calls
+    # stop_watch too, so a pidfile holding 0 made both subcommands SIGTERM the
+    # boot they were part of, starting with themselves. $PIDFILE lives in
+    # world-writable /tmp under a fixed name, so the value is not only ours to
+    # trust: anything on the box can plant it, and a truncated write leaves it
+    # behind by accident.
+    #
+    # kill reads the value as a decimal number, so the zero test has to be a
+    # numeric one: "0", "00" and "000" are all pid 0. Leading zeros are
+    # stripped rather than refused, the way xh_port does it in scripts/lib.sh,
+    # because "0000123" is pid 123 to kill and refusing it would leave a
+    # watcher running that this file names.
+    while [ "${#pid}" -gt 1 ] && [ "${pid#0}" != "$pid" ]; do
+        pid="${pid#0}"
+    done
+    case "$pid" in
+        '' | 0) ;;
+        *) kill "$pid" 2>/dev/null ;;
+    esac
+    rm -f "$PIDFILE"
+}
+
+start_watch() {
+    # `rm -f` then O_EXCL, not a bare `>`: the redirect follows a symlink at
+    # this fixed /tmp name and truncates whatever it points at, as root. The
+    # unlink covers the ordinary case (our own leftover, or a planted file) and
+    # `set -C` is what makes the create refuse a symlink outright — both dash
+    # and bash implement noclobber with O_CREAT|O_EXCL, which fails with EEXIST
+    # on a symlink whether or not its target exists, so there is no window
+    # between the unlink and the write for one to be planted in.
+    #
+    # A watcher we cannot record is worse than no watcher: nothing can stop it,
+    # and the next `start` adds another, which is exactly the stacked loops all
+    # hammering gw_runlevel every 15s that this pidfile exists to prevent. So
+    # the child goes away with the pidfile.
+    rm -f "$PIDFILE"
+    (
+        i=0
+        while [ "$i" -lt 45 ]; do
+            grep -qE ':D432[[:space:]]+00000000:0000[[:space:]]+0A' /proc/net/tcp 2>/dev/null && break
+            i=$((i + 1))
+            sleep 1
+        done
+        "$GW" -s auto
+        while true; do
+            sleep 15
+            # OrbStack DHCP / a del+readd of 139.2 puts that address first
+            # again, and vendor central_service advertises it (the first
+            # IPv4 on eth0) until S99 restart. do_start already lists lanip
+            # first; the watcher has to keep it that way. apply_eth0_lanip
+            # may drop the default route, so restore it immediately after.
+            apply_eth0_lanip || :
+            disable_stray_multicast || :
+            ensure_orbstack_default || :
+            "$GW" -s auto >/dev/null 2>&1
+            # Do not call apply_br_lan_election: that used to recreate dummy
+            # br-lan/xh-lan0. Tear-down is do_start only.
+        done
+    ) &
+    watch_pid=$!
+    if ! (set -C; printf '%s\n' "$watch_pid" >"$PIDFILE") 2>/dev/null; then
+        echo "S99local-overrides: cannot create $PIDFILE; stopping the watcher" >&2
+        kill "$watch_pid" 2>/dev/null
+        return 1
+    fi
+}
+
+usage() {
+    echo "Usage: $0 {start|stop|restart}"
+}
+
+# None of the three subcommands takes an argument, and only $1 was ever read,
+# so every word after it was dropped and the subcommand ran anyway. This
+# script is the one that pins the router's role, so "the subcommand ran" is
+# not a small thing:
+#
+#   * `S99local-overrides start --help` ran `gw_runlevel -s auto` — which
+#     switches the perp services on and off — killed the watcher that was
+#     already running and spawned a new one, then exited 0 with no usage
+#     anywhere in the output;
+#   * `S99local-overrides stop --help` killed the watcher, so the role stopped
+#     being re-applied every 15s, and again answered 0.
+#
+# scripts/gw_runlevel.local, the binary this one drives, grew the same guard
+# (a word getopts discarded left every service as it found it) and its comment
+# says this script "already answers a missing/unknown word with usage and a
+# non-zero status" — true of a word in $1, never of one after it. Same shape
+# as `argless` in scripts/lan.sh and the check in scripts/lan-ip.sh: parse the
+# subcommand, then refuse the rest, before anything runs.
+#
+# Exit 1 and not the 2 those use: it is the status this script already answers
+# every usage error with, and one script should not have two of them.
+case "${1:-}" in
+    start | stop | restart) ;;
+    *)
+        usage
+        exit 1
+        ;;
+esac
+if [ $# -gt 1 ]; then
+    echo "$0: unexpected argument '$2' ($1 takes none)" >&2
+    usage >&2
+    exit 1
+fi
+
+# Geek UI /centrallinkws/ is proxied to unix:/tmp/central_link_server.sock,
+# which vendor central_service never creates here. After the runlevel has
+# started autowebconfig_nginx, rewrite both proxy_pass lines in the active
+# config to the loopback listener (lan/central_link.py, 127.0.0.1:18765)
+# and HUP nginx so it picks the change up. Missing nginx is skip, not a
+# failed init.
+hup_autowebconfig_nginx() {
+    # Same caution as stop_watch on $PIDFILE: this path is a well-known
+    # name, `[ -f ]` and `cat` follow a symlink, and `kill -HUP 0` is the
+    # process group. Refuse a symlink rather than resolve it; one line of
+    # digits; strip leading zeros; bound the length; never HUP pid 0.
+    if [ -h "$NGINX_PIDFILE" ]; then
+        echo "S99local-overrides: $NGINX_PIDFILE is a symlink; refusing to HUP through it" >&2
+        return 0
+    fi
+    [ -f "$NGINX_PIDFILE" ] || return 0
+    pid=""
+    IFS= read -r pid 2>/dev/null < "$NGINX_PIDFILE" || :
+    case "$pid" in
+        '' | *[!$DIGITS]*) pid="" ;;
+    esac
+    if [ "${#pid}" -gt 20 ]; then
+        pid=""
+    fi
+    while [ "${#pid}" -gt 1 ] && [ "${pid#0}" != "$pid" ]; do
+        pid="${pid#0}"
+    done
+    case "$pid" in
+        '' | 0) return 0 ;;
+        *) kill -HUP "$pid" 2>/dev/null || : ;;
+    esac
+}
+
+# Vendor central_service advertises the first IPv4 on eth0 even when
+# phylist also lists empty br-lan. OrbStack puts 192.168.139.2/24 there
+# first; adding ro.sys.lanip as /32 then del+readd of 139.2/24 is the
+# live sequence that listed 206 first while keeping the default route.
+# Missing `ip`, missing/invalid lanip, or missing eth0 is skip, not a
+# failed init. A failed add of lanip must not `ip addr del` the last
+# IPv4 on eth0 — the del of 139.2 runs only after lanip is visible and
+# at least one other inet remains.
+lanip_is_unicast() {
+    _v="${1:-}"
+    case "$_v" in
+        '' | *[!$DIGITS.]* | .* | *. | *..*) return 1 ;;
+    esac
+    if [ "${#_v}" -gt 15 ]; then
+        return 1
+    fi
+    _rest="$_v"
+    _n=0
+    _first=0
+    while [ -n "$_rest" ]; do
+        _n=$((_n + 1))
+        if [ "$_n" -gt 4 ]; then
+            return 1
+        fi
+        case "$_rest" in
+            *.*) _oct="${_rest%%.*}"; _rest="${_rest#*.}" ;;
+            *) _oct="$_rest"; _rest="" ;;
+        esac
+        case "$_oct" in
+            '' | ????* | 0?*) return 1 ;;
+        esac
+        if [ "$_oct" -gt 255 ]; then
+            return 1
+        fi
+        if [ "$_n" = 1 ]; then
+            _first="$_oct"
+        fi
+    done
+    if [ "$_n" != 4 ]; then
+        return 1
+    fi
+    if [ "$_first" -lt 1 ] || [ "$_first" -gt 223 ]; then
+        return 1
+    fi
+    return 0
+}
+
+eth0_inet_info() {
+    ETH0_FIRST=""
+    ETH0_N=0
+    ETH0_HAS_LAN=0
+    _want="${2:-}"
+    while read -r _a _b _rest || [ -n "${_a:-}" ]; do
+        [ "$_a" = "inet" ] || continue
+        _addr="${_b%%/*}"
+        [ -n "$_addr" ] || continue
+        ETH0_N=$((ETH0_N + 1))
+        [ -n "$ETH0_FIRST" ] || ETH0_FIRST="$_addr"
+        if [ "$_addr" = "$_want" ]; then
+            ETH0_HAS_LAN=1
+        fi
+    done <<XH_ETH0
+$1
+XH_ETH0
+}
+
+apply_eth0_lanip() {
+    command -v ip >/dev/null 2>&1 || return 0
+    [ -f "$PLATFORM_CONF" ] || return 0
+    lanip=""
+    while IFS= read -r _pl || [ -n "${_pl:-}" ]; do
+        case "$_pl" in
+            ro.sys.lanip=*)
+                lanip="${_pl#ro.sys.lanip=}"
+                break
+                ;;
+        esac
+    done < "$PLATFORM_CONF"
+    [ -n "$lanip" ] || return 0
+    lanip_is_unicast "$lanip" || return 0
+
+    _show="$(ip addr show dev "$ETH_IFACE" 2>/dev/null)" || return 0
+    eth0_inet_info "$_show" "$lanip"
+
+    # A wider prefix left over from before the /31 fix (the old /30) still
+    # claims the extra addresses inside it, even when lanip is already
+    # listed first. The VM's network state outlives a container restart,
+    # so drop every wrong-prefix leftover before anything else looks at it.
+    if [ "$ETH0_HAS_LAN" = 1 ]; then
+        while read -r _a _b _rest || [ -n "${_a:-}" ]; do
+            [ "$_a" = "inet" ] || continue
+            case "${_b:-}" in
+                "$lanip"/*)
+                    [ "$_b" = "$lanip/$LANIP_PFX" ] || \
+                        ip addr del "$_b" dev "$ETH_IFACE" 2>/dev/null || :
+                    ;;
+            esac
+        done <<XH_ETH0_OLD
+$_show
+XH_ETH0_OLD
+        _show="$(ip addr show dev "$ETH_IFACE" 2>/dev/null)" || return 0
+        eth0_inet_info "$_show" "$lanip"
+    fi
+
+    if [ "$ETH0_FIRST" = "$lanip" ]; then
+        return 0
+    fi
+
+    if [ "$ETH0_HAS_LAN" != 1 ]; then
+        _brd="$LANIP_BRD"
+        _pfx="${lanip%.*}"
+        _last="${lanip##*.}"
+        case "$_last" in
+            '' | 0?* | *[!$DIGITS]*) ;;
+            *)
+                if [ "${#_last}" -le 3 ] && [ "$_last" -le 255 ]; then
+                    _brd="${_pfx}.$((_last | 1))"
+                fi
+                ;;
+        esac
+        ip addr add "$lanip/$LANIP_PFX" brd "$_brd" dev "$ETH_IFACE" \
+            2>/dev/null || :
+        _show="$(ip addr show dev "$ETH_IFACE" 2>/dev/null)" || return 0
+        eth0_inet_info "$_show" "$lanip"
+        if [ "$ETH0_HAS_LAN" != 1 ]; then
+            return 0
+        fi
+    fi
+    if [ "$ETH0_FIRST" = "$lanip" ]; then
+        return 0
+    fi
+
+    # 139.2 is still listed first. Del+readd it so lanip becomes first,
+    # then put 139.2 back. The del drops `default via 139.1`; do_start
+    # restores it with ensure_orbstack_default. Never del when it is the
+    # last IPv4 (add of lanip did not stick).
+    if [ "$ETH0_FIRST" = "$ORBSTACK_IP" ] && [ "$ETH0_N" -ge 2 ]; then
+        if ip addr del "$ORBSTACK_IP/$ORBSTACK_PFX" dev "$ETH_IFACE" 2>/dev/null; then
+            ip addr add "$ORBSTACK_IP/$ORBSTACK_PFX" brd "$ORBSTACK_BRD" \
+                dev "$ETH_IFACE" 2>/dev/null || :
+        fi
+    fi
+    return 0
+}
+
+# Del+readd of 139.2/24 deletes the IPv4 default route. Vendor miio_client
+# then cannot reach dns.io.mi.com / ots.io.mi.com and the App shows 0002 离线.
+# Busybox `ip route show default` prints the whole table, so match `^default `.
+ensure_orbstack_default() {
+    command -v ip >/dev/null 2>&1 || return 0
+    if ip route show 2>/dev/null | grep -q '^default '; then
+        return 0
+    fi
+    ip route add default via "$ORBSTACK_GW" dev "$ETH_IFACE" 2>/dev/null || :
+    return 0
+}
+
+# Dummy br-lan + xh-lan0 with 206 made vendor mdnsd reject LAN packets:
+# getifaddrs ifhide already hides them, but they still exist in netlink,
+# and eth0 and br-lan both had 192.168.1.206. Never create them; delete
+# them if present. 206/31 stays on eth0 only. Missing ip or iface is skip.
+apply_br_lan_election() {
+    command -v ip >/dev/null 2>&1 || return 0
+    if [ -d "$SYS_CLASS_NET/$BR_LAN_DUMMY" ]; then
+        ip link set "$BR_LAN_DUMMY" down 2>/dev/null || :
+        ip link del "$BR_LAN_DUMMY" 2>/dev/null || :
+    fi
+    if [ -d "$SYS_CLASS_NET/$BR_LAN" ]; then
+        ip addr del "192.168.1.206/$LANIP_PFX" dev "$BR_LAN" 2>/dev/null || :
+        ip link set "$BR_LAN" down 2>/dev/null || :
+        ip link del "$BR_LAN" 2>/dev/null || :
+    fi
+    return 0
+}
+
+# Vendor mdnsd (via libifhide.so preload) only knows about lo + eth0 from
+# getifaddrs. But the kernel multicast socket still delivers mDNS packets
+# from docker bridges, orbmirror, and other virtual interfaces. mdnsd then
+# rejects them as "interface mismatch" because those indices are unknown.
+# Disabling multicast on non-essential interfaces stops the kernel from
+# delivering those packets. eth0 and lo keep multicast for real mDNS.
+# Never brings interfaces down — only toggles the multicast flag.
+disable_stray_multicast() {
+    command -v ip >/dev/null 2>&1 || return 0
+    _iface=""
+    for _iface in $(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | \
+            sed 's/@.*//'); do
+        case "$_iface" in
+            lo | eth0) continue ;;
+        esac
+        ip link set "$_iface" multicast off 2>/dev/null || :
+    done
+    return 0
+}
+
+# Regular file with the execute bit. A directory is -x and is not a
+# runlevel binary; a missing bind-mount is not one either.
+gw_is_runnable() {
+    [ -f "$1" ] && [ -x "$1" ]
+}
+
+# Prefer $GW; if that path is missing or not executable, use $GW_FALLBACK
+# when that one is. Reassigns GW so start_watch hammers the same path
+# do_start just applied. Returns 1 when neither is runnable.
+resolve_gw() {
+    if gw_is_runnable "$GW"; then
+        return 0
+    fi
+    if gw_is_runnable "$GW_FALLBACK"; then
+        echo "S99local-overrides: $GW missing or not executable; using $GW_FALLBACK" >&2
+        GW="$GW_FALLBACK"
+        return 0
+    fi
+    return 1
+}
+
+rewrite_central_link_proxy() {
+    if [ -h "$NGINX_CONF" ]; then
+        echo "S99local-overrides: $NGINX_CONF is a symlink; leaving it alone" >&2
+        return 0
+    fi
+    [ -f "$NGINX_CONF" ] || return 0
+    tmp="$NGINX_CONF.xh-new"
+    # Same noclobber as start_watch's pidfile and S98's log: `>` follows a
+    # symlink planted at this well-known tmp name and truncates its target,
+    # as root. Unlink then O_EXCL so a symlink in that window is refused
+    # rather than written through. Skip (not a failed init) if we cannot
+    # create our own file.
+    rm -f "$tmp"
+    if ! (set -C; sed "s|$SOCK_UPSTREAM|$LOOPBACK_UPSTREAM|g" "$NGINX_CONF" >"$tmp") 2>/dev/null; then
+        echo "S99local-overrides: cannot create $tmp; leaving nginx.conf alone" >&2
+        rm -f "$tmp"
+        return 0
+    fi
+    if ! mv "$tmp" "$NGINX_CONF"; then
+        rm -f "$tmp"
+        return 0
+    fi
+    hup_autowebconfig_nginx
+}
+
+do_start() {
+    # Before the runlevel: central_service reads eth0's first inet as it
+    # comes up. Skip (not a failed init) when `ip` or lanip or eth0 is
+    # missing — the same reading as a missing $GW below.
+    apply_eth0_lanip || :
+    apply_br_lan_election || :
+    disable_stray_multicast || :
+    ensure_orbstack_default || :
+    # 202 miio_bt binds /tmp/miot_central/bt_gateway_server.sock; vendor
+    # bt_service opens /tmp/external/bt_gateway_server.sock. Same dir.
+    # Only when /tmp/external is already a directory (container bind).
+    if [ -d /tmp/external ]; then
+        ln -sfn /tmp/external /tmp/miot_central 2>/dev/null || :
+    fi
+    if ! resolve_gw; then
+        # Do not fail the whole init sequence over a missing override.
+        echo "S99local-overrides: $GW missing or not executable, skipping" >&2
+        return 0
+    fi
+    "$GW" -s auto
+    stop_watch
+    # Watcher uses the same $GW resolve_gw just picked, including the
+    # /data/local fallback. Returning here without start_watch is what
+    # used to leave auto applied once and never re-hammered.
+    # `|| :`, and the `exit 0` below stands: the runlevel above is the part
+    # of this that boot depends on, and start_watch already said on stderr
+    # why it gave up. Same reading as the missing-$GW branch.
+    start_watch || :
+    # After the runlevel: autowebconfig may have copied nginx.conf. Skip
+    # if the file is not there yet rather than fail init.
+    rewrite_central_link_proxy || :
+}
+
+# `restart` used to re-run this file as `"$0" stop` and `"$0" start`, so the
+# one subcommand that exists to re-pin the router's role was also the only one
+# whose work depended on how the caller had spelled the invocation:
+#
+#   * `sh S99local-overrides restart` on a copy without the execute bit —
+#     what a `cp` out of this repo, or an unpack from a tarball, leaves behind
+#     — got "Permission denied" twice from the shell and still exited 0,
+#     because the `exit 0` below covers every branch. So the watcher was
+#     neither killed nor replaced, `gw_runlevel -s auto` never ran, and the
+#     caller was told it had. The watcher already running kept re-applying
+#     whatever role it was started with, which is precisely the state restart
+#     exists to get out of;
+#   * `$0` with no slash in it (this script found through PATH) sent both
+#     halves back through a PATH lookup, so an earlier directory on PATH
+#     decided what "restart" ran — as root, out of the init sequence.
+#
+# Calling the two functions is what the subcommand always meant, and it needs
+# neither the execute bit nor a resolvable $0. The single-watcher invariant at
+# the top of this file is unaffected: do_start still calls stop_watch before
+# start_watch, so restart cannot stack loops either.
+
+case "$1" in
+    start) do_start ;;
+    stop) stop_watch ;;
+    restart)
+        stop_watch
+        do_start
+        ;;
+esac
+
+exit 0

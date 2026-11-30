@@ -1,0 +1,539 @@
+#!/usr/bin/env python3
+"""Unified single-interpreter in-container supervisor for xiaomihub on Apple `container`.
+
+Consolidates 4 separate Python interpreters + `socat` + 4 shell wrapper loops
+into ONE Python 3 process (~60 MB RAM saved, 8+ fewer processes, zero forks):
+
+1. OT plane (real native aarch64 `miio_client` + `helper_client` +
+   `miio_spec_responder` + `central_link :18765` + `centralctl_peer`).
+2. LuCI shim (`0.0.0.0:18088`).
+3. WHC Mesh RE plane (`tbus_netapi :784` + `mqtt_whc` + `tbus_apinfo`, gated).
+4. Central hub plane (`lan.central_secondary` mTLS backup client in secondary
+   mode; `lan.central_pass` only if `allow_primary` is explicitly open).
+5. Zero-fork UDP relay (`0.0.0.0:15432/udp <-> <SIDECAR_LAN_IP>:54321/udp`,
+   re-sourced from `SIDECAR_LAN_IP` so real `miio_client` accepts LAN frames).
+"""
+from __future__ import annotations
+
+import gc
+import os
+import select
+import signal
+import socket
+import sys
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+for _p in (ROOT / "lib", ROOT / "ot", ROOT / "lan", ROOT / "luci", ROOT):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+USAGE = """usage: apple_supervisor.py   (takes no arguments)
+Unified in-container supervisor for xiaomihub Apple container."""
+_HELP_WORDS = ("-h", "--help", "help")
+_UDP_LISTEN_PORT = 15432
+_UDP_TARGET_PORT = 54321
+_UDP_IDLE_TTL_S = 30.0
+_UDP_MAX_PEERS = 64
+
+
+def _write_line(stream, text: str) -> None:
+    if stream is None:
+        return
+    try:
+        stream.write(text)
+        stream.flush()
+    except (OSError, ValueError):
+        pass
+
+
+def log(msg: str) -> None:
+    _write_line(sys.stderr, f"[apple-sup] {msg}\n")
+
+
+class UdpLanRelay:
+    """Zero-fork UDP relay from `0.0.0.0:15432` to `sidecar_ip:54321` bound to `sidecar_ip`.
+
+    Replaces `socat UDP4-LISTEN:15432,fork UDP4:<ip>:54321,bind=<ip>` without
+    forking a child process per peer.
+    """
+
+    def __init__(
+        self,
+        sidecar_ip: str,
+        listen_port: int = _UDP_LISTEN_PORT,
+        target_port: int = _UDP_TARGET_PORT,
+        listen_host: str = "0.0.0.0",
+    ):
+        self.sidecar_ip = sidecar_ip
+        self.listen_host = listen_host
+        self.listen_port = listen_port
+        self.target_port = target_port
+        self._sock: socket.socket | None = None
+        self._peers: dict[tuple[str, int], tuple[socket.socket, float]] = {}
+
+    def _wait_sidecar_ip(self, stop: threading.Event, timeout_s: float = 15.0) -> bool:
+        deadline = time.monotonic() + timeout_s
+        while not stop.is_set():
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                probe.bind((self.sidecar_ip, 0))
+                return True
+            except OSError:
+                pass
+            finally:
+                probe.close()
+            if time.monotonic() >= deadline:
+                return False
+            stop.wait(0.5)
+        return False
+
+    def _drop_peer(self, peer: tuple[str, int]) -> None:
+        entry = self._peers.pop(peer, None)
+        if entry is not None:
+            try:
+                entry[0].close()
+            except OSError:
+                pass
+
+    def _prune(self, now: float) -> None:
+        stale = [p for p, (_, ts) in self._peers.items() if now - ts >= _UDP_IDLE_TTL_S]
+        for p in stale:
+            self._drop_peer(p)
+
+    def close(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        for p in list(self._peers):
+            self._drop_peer(p)
+
+    def serve(self, stop: threading.Event) -> None:
+        if not self._wait_sidecar_ip(stop):
+            if not stop.is_set():
+                log(f"udp relay: {self.sidecar_ip} not present on eth0; continuing without bind")
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((self.listen_host, self.listen_port))
+        sock.setblocking(False)
+        self._sock = sock
+        bound_port = sock.getsockname()[1]
+        log(f"udp relay {self.listen_host}:{bound_port} -> {self.sidecar_ip}:{self.target_port}")
+        last_prune = time.monotonic()
+        try:
+            while not stop.is_set():
+                rlist = [sock] + [us for us, _ in self._peers.values()]
+                try:
+                    ready, _, _ = select.select(rlist, [], [], 0.5)
+                except (OSError, ValueError):
+                    break
+                now = time.monotonic()
+                for s in ready:
+                    if s is sock:
+                        try:
+                            data, peer = sock.recvfrom(65535)
+                        except OSError:
+                            continue
+                        entry = self._peers.get(peer)
+                        if entry is None:
+                            if len(self._peers) >= _UDP_MAX_PEERS:
+                                oldest = min(self._peers, key=lambda k: self._peers[k][1])
+                                self._drop_peer(oldest)
+                            us = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                            try:
+                                us.bind((self.sidecar_ip, 0))
+                            except OSError:
+                                pass
+                            us.setblocking(False)
+                            self._peers[peer] = (us, now)
+                        else:
+                            us = entry[0]
+                            self._peers[peer] = (us, now)
+                        try:
+                            us.sendto(data, (self.sidecar_ip, self.target_port))
+                        except OSError:
+                            pass
+                    else:
+                        owner = None
+                        for p, (us, _) in self._peers.items():
+                            if us is s:
+                                owner = p
+                                break
+                        try:
+                            data, _ = s.recvfrom(65535)
+                        except OSError:
+                            continue
+                        if owner is not None:
+                            self._peers[owner] = (s, now)
+                            try:
+                                sock.sendto(data, owner)
+                            except OSError:
+                                pass
+                if now - last_prune >= 15.0:
+                    self._prune(now)
+                    last_prune = now
+        finally:
+            self.close()
+
+
+class CentralTcpSplice:
+    """In-container TCP splice on 0.0.0.0:18883 -> auto-negotiated live primary."""
+
+    def __init__(self, resolve_endpoint, listen_port: int = 18883, listen_host: str = "0.0.0.0"):
+        self._resolve = resolve_endpoint
+        self.listen_host = listen_host
+        self.listen_port = listen_port
+        self._sock: socket.socket | None = None
+
+    def close(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+    @staticmethod
+    def _pipe(src: socket.socket, dst: socket.socket) -> None:
+        try:
+            while True:
+                chunk = src.recv(16384)
+                if not chunk:
+                    break
+                dst.sendall(chunk)
+        except OSError:
+            pass
+        finally:
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    def _handle(self, client: socket.socket) -> None:
+        upstream = None
+        try:
+            host, port = self._resolve()
+            if not host:
+                return
+            upstream = socket.create_connection((host, port), timeout=5.0)
+            client.settimeout(None)
+            upstream.settimeout(None)
+            t = threading.Thread(target=self._pipe, args=(upstream, client), daemon=True)
+            t.start()
+            self._pipe(client, upstream)
+            t.join(timeout=5.0)
+        except OSError:
+            pass
+        finally:
+            for s in (client, upstream):
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+
+    def serve(self, stop: threading.Event) -> None:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((self.listen_host, self.listen_port))
+        srv.listen(32)
+        srv.settimeout(0.5)
+        self._sock = srv
+        log(f"central splice listening {self.listen_host}:{self.listen_port} -> auto-negotiated primary")
+        try:
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+        finally:
+            self.close()
+
+
+def _run_worker(fn, name: str, stop: threading.Event, *, fatal: bool = False) -> None:
+    try:
+        fn()
+    except Exception as exc:  # noqa: BLE001
+        log(f"{name} failed: {type(exc).__name__}: {exc}")
+        if fatal:
+            stop.set()
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else list(argv)
+    if args:
+        if len(args) == 1 and args[0] in _HELP_WORDS:
+            _write_line(sys.stdout, USAGE + "\n")
+            return 0
+        _write_line(sys.stderr, f"apple_supervisor.py: unexpected argument '{args[0]}'\n")
+        _write_line(sys.stderr, USAGE + "\n")
+        return 2
+
+    os.environ.setdefault("LUCI_BIND", "0.0.0.0")
+    os.environ.setdefault("XH_TBUS_BIND", "0.0.0.0")
+    os.environ.setdefault("XH_TBUS_PORT", "784")
+
+    import central_link  # noqa: E402
+    import central_secondary  # noqa: E402
+    import centralctl_peer  # noqa: E402
+    import hubconf  # noqa: E402
+    import lanplane  # noqa: E402
+    import luci_shim  # noqa: E402
+    import ot.run as ot_run  # noqa: E402
+
+    true_flags = frozenset({"1", "true", "yes", "on"})
+    linux_host_mode = (os.environ.get("XH_LINUX_HOST_MODE") or "").strip().lower() in true_flags
+
+    stop = threading.Event()
+
+    def _on_sig(_signum, _frame) -> None:
+        stop.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _on_sig)
+        except ValueError:
+            pass
+
+    closers: list = [luci_shim.close, central_link.close, centralctl_peer.close]
+    threads: list[threading.Thread] = []
+    miio_proc = None
+    mesh_server = None
+
+    try:
+        # 1. OT plane (real aarch64 miio_client + helper + spec responder + central_link + centralctl_peer)
+        if ot_run.vendor_ot_wanted():
+            import helper_client  # noqa: E402
+
+            closers.append(helper_client.close)
+            miio_proc = ot_run._start_miio_client()
+            threads.append(
+                threading.Thread(
+                    target=ot_run._watch_proc,
+                    args=(miio_proc, stop, "miio_client"),
+                    name="miio_client",
+                    daemon=True,
+                )
+            )
+            threads.append(
+                threading.Thread(
+                    target=_run_worker,
+                    args=(helper_client.main, "helper_client", stop),
+                    kwargs={"fatal": True},
+                    name="helper_client",
+                    daemon=True,
+                )
+            )
+            if ot_run._spec_responder_wanted():
+                import miio_spec_responder  # noqa: E402
+
+                closers.append(miio_spec_responder.close)
+                threads.append(
+                    threading.Thread(
+                        target=_run_worker,
+                        args=(miio_spec_responder.main, "miio_spec_responder", stop),
+                        name="miio_spec_responder",
+                        daemon=True,
+                    )
+                )
+            log("ot plane started (vendor miio_client + helper + spec_responder + central_link + centralctl)")
+        else:
+            import mock_ot  # noqa: E402
+
+            closers.append(mock_ot.close)
+            threads.append(
+                threading.Thread(
+                    target=_run_worker,
+                    args=(mock_ot.main, "mock_ot", stop),
+                    kwargs={"fatal": True},
+                    name="mock_ot",
+                    daemon=True,
+                )
+            )
+            log("ot plane started (mock_ot + central_link + centralctl)")
+
+        threads.append(
+            threading.Thread(
+                target=_run_worker,
+                args=(central_link.main, "central_link", stop),
+                name="central_link",
+                daemon=True,
+            )
+        )
+        # When XH_NATIVE_OTA_HANDLER=1, miio_spec_responder writes
+        # ota-apply.request directly without an idle centralCtl_service socket.
+        if (os.environ.get("XH_NATIVE_OTA_HANDLER") or "").strip().lower() not in frozenset({"1", "true", "yes", "on"}):
+            threads.append(
+                threading.Thread(
+                    target=_run_worker,
+                    args=(centralctl_peer.main, "centralctl_peer", stop),
+                    name="centralctl_peer",
+                    daemon=True,
+                )
+            )
+
+        # 2. LuCI shim (0.0.0.0:18088)
+        threads.append(
+            threading.Thread(
+                target=_run_worker,
+                args=(lambda: luci_shim.main([]), "luci_shim", stop),
+                kwargs={"fatal": True},
+                name="luci_shim",
+                daemon=True,
+            )
+        )
+
+        # 3. WHC Mesh RE plane (tbus :784 + MQTT WHC :8883 + tbus_apinfo)
+        if lanplane.open_gate("cab_meshd_join"):
+            from mesh.mqtt_whc import start_mqtt_thread  # noqa: E402
+            from mesh.tbus_apinfo import start_apinfo_thread  # noqa: E402
+            from mesh.tbus_netapi import NetapiServer, load_identity  # noqa: E402
+
+            try:
+                mesh_server = NetapiServer(identity=load_identity())
+                threads.append(
+                    threading.Thread(
+                        target=mesh_server.serve_forever,
+                        args=(stop,),
+                        name="tbus-netapi",
+                        daemon=True,
+                    )
+                )
+                start_mqtt_thread(stop)
+                start_apinfo_thread(stop)
+                log(f"mesh RE plane started (tbus {mesh_server.bind_host}:{mesh_server.port} + mqtt_whc)")
+            except Exception as exc:  # noqa: BLE001
+                log(f"mesh RE plane skipped: {type(exc).__name__}: {exc}")
+
+        # 4. Central backup client (auto-negotiated primary mTLS) + LAN MQTT splice
+        if linux_host_mode and lanplane.enabled():
+            import linux_mdns  # noqa: E402
+
+            threads.append(
+                threading.Thread(
+                    target=_run_worker,
+                    args=(lambda: linux_mdns.serve_forever(stop), "linux_mdns", stop),
+                    name="linux_mdns",
+                    daemon=True,
+                )
+            )
+            log("linux_mdns started (in-process mDNS auto-negotiator)")
+
+        if lanplane.open_gate("allow_secondary") and not lanplane.open_gate("allow_primary") and not lanplane.flag("mosquitto_18883"):
+            threads.append(
+                threading.Thread(
+                    target=_run_worker,
+                    args=(lambda: central_secondary.serve_forever(stop), "central_secondary", stop),
+                    name="central_secondary",
+                    daemon=True,
+                )
+            )
+            log("central_secondary started (mTLS backup client)")
+
+        raw_mqtt_port = str(hubconf.get("local.mqtt_lan_port", "18883") or "18883").strip()
+        mqtt_port = int(raw_mqtt_port) if raw_mqtt_port.isascii() and raw_mqtt_port.isdigit() else 18883
+        if not lanplane.flag("mosquitto_18883") and 1 <= mqtt_port <= 65535:
+            splice = CentralTcpSplice(central_secondary.resolve_primary_endpoint, listen_port=mqtt_port)
+            closers.append(splice.close)
+            threads.append(
+                threading.Thread(
+                    target=splice.serve,
+                    args=(stop,),
+                    name="central-splice",
+                    daemon=True,
+                )
+            )
+
+        # 5. LAN miIO UDP (:54321): Apple VM needs UdpLanRelay; Linux host-network
+        #    exposes vendor miio_client directly or falls back to miio_lan in mock mode.
+        sidecar_ip = (
+            os.environ.get("SIDECAR_LAN_IP")
+            or hubconf.get("local.host", "")
+            or "127.0.0.1"
+        ).strip()
+        if lanplane.open_gate("miio_udp_54321"):
+            if linux_host_mode:
+                if not ot_run.vendor_ot_wanted():
+                    import miio_lan  # noqa: E402
+
+                    closers.append(miio_lan.close)
+                    threads.append(
+                        threading.Thread(
+                            target=_run_worker,
+                            args=(miio_lan.main, "miio_lan", stop),
+                            name="miio_lan",
+                            daemon=True,
+                        )
+                    )
+                    log("miio_lan started (host-network UDP :54321 fallback)")
+            else:
+                relay = UdpLanRelay(sidecar_ip, _UDP_LISTEN_PORT, _UDP_TARGET_PORT)
+                closers.append(relay.close)
+                threads.append(
+                    threading.Thread(
+                        target=relay.serve,
+                        args=(stop,),
+                        name="udp-relay",
+                        daemon=True,
+                    )
+                )
+
+        # 6. In-container OTA rootfs swap watcher (Linux Docker / HAOS only)
+        want_ota = (os.environ.get("XH_OTA_APPLY") or "1").strip().lower() in true_flags
+        if linux_host_mode and want_ota:
+            import linux_ota_apply  # noqa: E402
+
+            data_dir = Path((os.environ.get("XH_DATA_DIR") or "/data").strip() or "/data")
+            rootfs_dir = Path((os.environ.get("XH_MIOT_ROOTFS") or str(data_dir / "miot_rootfs")).strip())
+            ext_raw = (os.environ.get("EXTERNAL_DIR") or "").strip()
+            ext_dir = Path(ext_raw) if ext_raw else (data_dir / "external")
+            threads.append(
+                threading.Thread(
+                    target=_run_worker,
+                    args=(
+                        lambda: linux_ota_apply.watch_forever(stop, data_dir, rootfs_dir, ext_dir),
+                        "linux_ota_apply",
+                        stop,
+                    ),
+                    name="linux_ota_apply",
+                    daemon=True,
+                )
+            )
+
+        for t in threads:
+            t.start()
+        gc.collect()
+
+        while not stop.wait(0.5):
+            pass
+    except KeyboardInterrupt:
+        stop.set()
+    finally:
+        stop.set()
+        ot_run._stop_proc(miio_proc)
+        for fn in closers:
+            try:
+                fn()
+            except Exception:
+                pass
+        if mesh_server is not None:
+            try:
+                mesh_server.server_close()
+            except Exception:
+                pass
+        for t in threads:
+            t.join(timeout=2.0)
+        log("stopped")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

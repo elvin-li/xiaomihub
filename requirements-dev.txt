@@ -1,0 +1,18 @@
+# Not the sidecar's dependencies — it has none.
+#
+# Everything this repo deploys runs on the standard library alone, on purpose:
+# ot/mock_ot.py says so where it lists what it imports, and lan/miio_lan.py
+# pulls `cryptography` in behind a try so a bare image still starts without it.
+# Nothing here is installed into the container.
+#
+# These are what the *test suite* needs to check the paths that only exist when
+# a package is present. Without them ten tests call skipTest and the run still
+# says OK, which is how the AES round trip and the compose files' agreement
+# with a real YAML parser went unchecked on CI for as long as that workflow had
+# existed. lib/test_optional_deps.py turns that back into a failure when
+# XH_REQUIRE_OPTIONAL=1 is set, which is what .github/workflows/tests.yml does.
+#
+# Unpinned: these are read-only helpers for the tests, and a floor would go
+# stale faster than it would protect anything.
+cryptography
+PyYAML

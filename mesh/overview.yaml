@@ -1,0 +1,64 @@
+# Xiaomi whole-home mesh as seen on the live RD08 (192.168.1.202).
+# Read-only survey. Passwords and tokens are not stored here.
+
+controller:
+  model: xiaomi.router.rd08
+  role: whc_cap          # Whole Home Coverage controller AP
+  mesh_version: 4
+  meshed: true
+  network_id: "00000000" # public mesh family id, not a secret
+  satellites_in_ha:
+    - {name: rn01_minet_0005, model: xiaomi.router.rn01}
+    - {name: rp03_minet_0004, model: xiaomi.router.rp03}
+
+not_80211s: true
+# Official backhaul is hidden WDS AP + Qualcomm WHC, not IEEE 802.11s.
+# Vanilla OpenWrt "mode mesh / mesh_id" will not join this fabric.
+
+backhaul:
+  ssid_prefix: MiMesh_
+  ifaces: [wl4, wl5]          # 2.4G + 5G hidden AP
+  flags: [backhaul, backhaul_ap, wds]
+  mlo: bhap_mld0              # Wi-Fi 7 MLD backhaul
+  sta_mld: bhsta_mld0         # unused on CAP; satellites use STA
+  mesh_apmac: "02:00:00:00:02:02"
+
+control_plane:
+  wireless_pair:
+    binary: /usr/sbin/meshd
+    discovery: "miwifi-discovery -v 4 -i wl5 -m whc_cap"
+    luci_api: [/api/xqnetwork/scan_mesh_node, /api/xqnetwork/add_mesh_node]
+  cable_pair:
+    binary: /usr/sbin/cab_meshd
+    listen: ["tcp/19553", "udp/19553", "udp/21285"]
+    note: ethernet mesh join; more realistic first target for generic OpenWrt
+  topo: /usr/sbin/topomon
+
+other_radios_on_cap:
+  client_ssid: ExampleWiFi       # MLO AP, 802.11k/v (rrm/wnm)
+  iot_ssid: ExampleWiFi_IoT
+  hidden_miot: "*_miwifi"        # Xiaomi IoT bind AP on br-miot
+  guest: "GuestWiFi"
+
+meshctl:
+  cli: scripts/xh detect
+  source_of_truth: ../hub.yaml
+  backends:
+    xiaomi_cab: detect CAP via TLS; join is a gated in-repo cab_meshd TLS client (lan_plane.cab_meshd_join)
+    openwrt_11s: stub — later vanilla mesh, not WHC
+
+openwrt_join_path:
+  now_without_speaking_mimesh:
+    - ethernet dumb-AP: same LAN, DHCP off, same SSID + 802.11k/v/r
+    - does not appear as a Xiaomi mesh node in MiWiFi app
+  later_cable_whc_re:
+    - implement cab_meshd client against tcp/udp 19553
+    - factory-reset-like RE handshake (mesh_ver 4 TLVs)
+    - then CAP pushes SSID/backhaul via mesh_config_sync
+  later_wireless_whc_re:
+    - WDS STA to hidden MiMesh_* + vendor IEs
+    - Qualcomm qcawificfg80211 extras; stock mac80211 often fails
+    - needs meshd on the OpenWrt node
+  do_not:
+    - clone this CAP identity onto a second radio while 202 is live
+    - advertise a second MiMesh SSID on the LAN

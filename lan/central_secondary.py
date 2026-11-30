@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""Passive mTLS MQTT v3.1.1 backup-hub client for xiaomihub (备中枢).
+
+A real Xiaomi secondary central hub (`central_service` in secondary role)
+unregisters its own `_miot-central._tcp` mDNS service and connects outbound
+over mutual TLS to the live primary hub's `:18883` broker using its own
+cloud-signed `ca.crt` + `device.crt` + `device.key` with `client_id = <did>`.
+
+When the primary's `libmosq_central_plugin.so` accepts this mTLS connection,
+it emits `local/mqttServer/clientJoin`, looks up the device model
+(`xiaomi.router.rd08` -> role 2 in `acl.json`), and includes this DID in its
+`POST /hub/topology` report to Xiaomi Cloud so Mi Home displays it under
+`中枢 -> 备` instead of `盲网关`.
+
+Safety invariants:
+- Never connects using the production DID (100000001).
+- Never connects to self (`local.host`) or loopback (`127.0.0.0/8`).
+- Strictly passive: CONNECT + PINGREQ keepalive + QoS-1 PUBACK only. Never
+  publishes `master/central/challenge`, `master/fileSync/#`,
+  `master/hotDataSync/#`, or `/masterhub`.
+- Respects `XH_OFFLINE` and `XH_CENTRAL_SECONDARY_OFFLINE`.
+"""
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import signal
+import socket
+import ssl
+import struct
+import sys
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+_LIB = ROOT / "lib"
+if str(_LIB) not in sys.path:
+    sys.path.insert(0, str(_LIB))
+
+import hubconf  # noqa: E402
+import identity_store  # noqa: E402
+import lanplane  # noqa: E402
+
+USAGE = """usage: central_secondary.py   (takes no arguments)
+Passive mTLS backup-hub client connecting the spare DID to the live primary :18883."""
+_HELP_WORDS = ("-h", "--help", "help")
+_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
+_OFFLINE_ENVS = ("XH_OFFLINE", "XH_CENTRAL_SECONDARY_OFFLINE")
+
+_DEFAULT_PORT = 18883
+_KEEPALIVE_S = 30
+_PING_INTERVAL_S = 20.0
+_RECONNECT_S = 5.0
+_CONNECT_TIMEOUT_S = 8.0
+_POLL_TIMEOUT_S = 1.0
+_MAX_STATE_BYTES = 4096
+_MAX_CERT_BYTES = 16 * 1024
+_MAX_PACKET_BYTES = 64 * 1024
+
+_STOP = threading.Event()
+
+
+def _write_line(stream, text: str) -> None:
+    if stream is None:
+        return
+    try:
+        stream.write(text)
+        stream.flush()
+    except (OSError, ValueError):
+        pass
+
+
+def log(msg: str) -> None:
+    _write_line(sys.stderr, f"[central-secondary] {msg}\n")
+
+
+def _offline_env() -> str | None:
+    for name in _OFFLINE_ENVS:
+        val = (os.environ.get(name) or "").strip().lower()
+        if val in _TRUE_FLAGS:
+            return name
+    return None
+
+
+def _repo_root() -> Path:
+    raw = (os.environ.get("XIAOMIHUB_ROOT") or "").strip()
+    if raw:
+        return Path(raw).resolve()
+    return ROOT
+
+
+def _read_bytes_capped(path: Path, max_bytes: int = _MAX_STATE_BYTES) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return b""
+    try:
+        return os.read(fd, max_bytes)
+    except OSError:
+        return b""
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _read_first_line_capped(path: Path, max_bytes: int = _MAX_STATE_BYTES) -> str:
+    data = _read_bytes_capped(path, max_bytes)
+    text = data.decode("utf-8", "replace").strip()
+    return text.splitlines()[0].strip() if text else ""
+
+
+def _valid_target_ip(raw: str, self_ip: str) -> str:
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    try:
+        addr = ipaddress.IPv4Address(text)
+    except ValueError:
+        return ""
+    if addr.is_loopback or addr.is_unspecified or addr.is_multicast:
+        return ""
+    if self_ip and text == self_ip:
+        return ""
+    return text
+
+
+def resolve_primary_endpoint(root: Path | None = None) -> tuple[str, int]:
+    """Resolve negotiated `(ip, port)`: live-primary.json -> live-primary.ip -> env -> hub.yaml."""
+    base = root if root is not None else _repo_root()
+    self_ip = str(hubconf.get("local.host", "") or "").strip()
+
+    live_json = base / "data" / "local" / "live-primary.json"
+    raw = _read_bytes_capped(live_json, _MAX_STATE_BYTES)
+    if raw:
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except Exception:
+            obj = None
+        if isinstance(obj, dict):
+            ip = _valid_target_ip(str(obj.get("ip") or ""), self_ip)
+            raw_port = obj.get("port", _DEFAULT_PORT)
+            port = raw_port if isinstance(raw_port, int) and not isinstance(raw_port, bool) and 1 <= raw_port <= 65535 else _DEFAULT_PORT
+            if ip:
+                return ip, port
+
+    live_file = base / "data" / "local" / "live-primary.ip"
+    ip = _valid_target_ip(_read_first_line_capped(live_file), self_ip)
+    if ip:
+        return ip, _DEFAULT_PORT
+
+    env_host = (os.environ.get("XH_CENTRAL_HOST") or "").strip()
+    ip = _valid_target_ip(env_host, self_ip)
+    if ip:
+        return ip, _DEFAULT_PORT
+
+    prod_host = str(hubconf.get("production.host", "192.168.1.202") or "").strip()
+    return _valid_target_ip(prod_host, self_ip), _DEFAULT_PORT
+
+
+def resolve_primary_host(root: Path | None = None) -> str:
+    """Resolve live primary IP (compat helper)."""
+    return resolve_primary_endpoint(root)[0]
+
+
+def _extract_cn_uid(cn: str) -> str:
+    """Extract Xiaomi UID from cert CN `mips.<uid>.<sha1>.<type>`."""
+    parts = (cn or "").strip().split(".")
+    if len(parts) == 4 and parts[0] == "mips" and parts[1].isascii() and parts[1].isdigit():
+        return parts[1]
+    return ""
+
+
+def _own_cert_uid(device_crt: Path) -> str:
+    raw = _read_bytes_capped(device_crt, _MAX_CERT_BYTES)
+    if not raw:
+        return ""
+    try:
+        from cryptography import x509  # type: ignore[import-not-found]
+        from cryptography.x509.oid import NameOID  # type: ignore[import-not-found]
+
+        cert = x509.load_pem_x509_certificate(raw)
+        attrs = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+        if attrs:
+            return _extract_cn_uid(str(attrs[0].value))
+    except Exception:
+        pass
+    return ""
+
+
+def _peer_cert_cn(sock) -> str:
+    getpeercert = getattr(sock, "getpeercert", None)
+    if not callable(getpeercert):
+        return ""
+    try:
+        cert = getpeercert()
+    except Exception:
+        return ""
+    if not isinstance(cert, dict):
+        return ""
+    for rdn in cert.get("subject", ()):
+        for k, v in rdn:
+            if k == "commonName":
+                return str(v)
+    return ""
+
+
+def _endpoint_stat(root: Path | None) -> tuple[int, int] | None:
+    if root is None:
+        return None
+    for name in ("live-primary.json", "live-primary.ip"):
+        try:
+            st = (root / "data" / "local" / name).stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            continue
+    return None
+
+
+def resolve_did(root: Path | None = None) -> str:
+    """Return spare DID string, or '' if missing / equals production DID."""
+    base = root if root is not None else _repo_root()
+    id_dir_env = (os.environ.get("IDENTITY_DIR") or "").strip()
+    id_dir = Path(id_dir_env) if id_dir_env else (base / "identity" / "current")
+    store = identity_store.IdentityStore(id_dir)
+    info = store.dinfo()
+    raw_did = info.get("did") if isinstance(info, dict) else None
+    did = str(raw_did).strip() if raw_did is not None else ""
+    if not did or not did.isascii() or not did.isdigit():
+        return ""
+    prod = identity_store.production_did()
+    if did == prod:
+        return ""
+    return did
+
+
+def cert_paths(root: Path | None = None) -> tuple[Path, Path, Path]:
+    base = root if root is not None else _repo_root()
+    override = (os.environ.get("XH_CENTRAL_CERT_DIR") or "").strip()
+    cdir = Path(override) if override else (base / "data" / "local" / "central_service")
+    return cdir / "ca.crt", cdir / "device.crt", cdir / "device.key"
+
+
+def encode_remaining_length(length: int) -> bytes:
+    if length < 0:
+        raise ValueError("negative MQTT remaining length")
+    out = bytearray()
+    while True:
+        byte = length % 128
+        length //= 128
+        if length > 0:
+            byte |= 0x80
+        out.append(byte)
+        if length == 0:
+            break
+    return bytes(out)
+
+
+def build_connect_packet(client_id: str, keepalive: int = _KEEPALIVE_S) -> bytes:
+    """Build MQTT 3.1.1 CONNECT packet (clean_session=1, no username/password)."""
+    cid = client_id.encode("utf-8")
+    if not cid or len(cid) > 65535:
+        raise ValueError("invalid MQTT client_id")
+    var_header = b"\x00\x04MQTT\x04\x02" + struct.pack(">H", keepalive)
+    payload = struct.pack(">H", len(cid)) + cid
+    body = var_header + payload
+    return b"\x10" + encode_remaining_length(len(body)) + body
+
+
+def build_puback_packet(packet_id: int) -> bytes:
+    return b"\x40\x02" + struct.pack(">H", packet_id & 0xFFFF)
+
+
+def build_subscribe_packet(packet_id: int, topic_filter: str, qos: int = 1) -> bytes:
+    """Build MQTT 3.1.1 SUBSCRIBE packet for one topic filter."""
+    tf = topic_filter.encode("utf-8")
+    if not tf or len(tf) > 65535:
+        raise ValueError("invalid MQTT topic filter")
+    body = struct.pack(">H", packet_id & 0xFFFF) + struct.pack(">H", len(tf)) + tf + bytes([qos & 0x03])
+    return b"\x82" + encode_remaining_length(len(body)) + body
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("EOF")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def read_mqtt_packet(sock: socket.socket) -> tuple[int, bytes]:
+    """Read one MQTT control packet; returns (header_byte, remaining_bytes)."""
+    first = _recv_exact(sock, 1)[0]
+    multiplier = 1
+    remaining = 0
+    for _ in range(4):
+        encoded = _recv_exact(sock, 1)[0]
+        remaining += (encoded & 0x7F) * multiplier
+        if (encoded & 0x80) == 0:
+            break
+        multiplier *= 128
+    else:
+        raise ValueError("malformed MQTT remaining length")
+    if remaining > _MAX_PACKET_BYTES:
+        raise ValueError(f"MQTT packet too large ({remaining} bytes)")
+    body = _recv_exact(sock, remaining) if remaining else b""
+    return first, body
+
+
+def _parse_publish_packet_id(header: int, body: bytes) -> int | None:
+    qos = (header >> 1) & 0x03
+    if qos == 0 or len(body) < 2:
+        return None
+    topic_len = struct.unpack(">H", body[:2])[0]
+    idx = 2 + topic_len
+    if len(body) < idx + 2:
+        return None
+    return struct.unpack(">H", body[idx : idx + 2])[0]
+
+
+def make_ssl_context(ca_crt: Path, device_crt: Path, device_key: Path) -> ssl.SSLContext:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.load_verify_locations(cafile=str(ca_crt))
+    ctx.load_cert_chain(certfile=str(device_crt), keyfile=str(device_key))
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    return ctx
+
+
+def run_session(
+    host: str,
+    port: int,
+    did: str,
+    ssl_ctx: ssl.SSLContext,
+    stop: threading.Event,
+    *,
+    root: Path | None = None,
+    expected_uid: str = "",
+    ping_interval: float = _PING_INTERVAL_S,
+) -> None:
+    """Run one mTLS MQTT backup session until peer closes, primary moves, or stop."""
+    raw = socket.create_connection((host, port), timeout=_CONNECT_TIMEOUT_S)
+    sock = ssl_ctx.wrap_socket(raw, server_hostname=host)
+    try:
+        peer_cn = _peer_cert_cn(sock)
+        peer_uid = _extract_cn_uid(peer_cn)
+        if expected_uid and peer_uid and peer_uid != expected_uid:
+            raise ConnectionError(f"peer home UID mismatch ({peer_uid} != {expected_uid})")
+
+        sock.settimeout(_CONNECT_TIMEOUT_S)
+        sock.sendall(build_connect_packet(did, keepalive=_KEEPALIVE_S))
+        hdr, body = read_mqtt_packet(sock)
+        if (hdr & 0xF0) != 0x20 or len(body) != 2:
+            raise ConnectionError(f"unexpected MQTT response 0x{hdr:02x}")
+        rc = body[1]
+        if rc != 0:
+            raise ConnectionError(f"MQTT CONNACK refused rc={rc}")
+        # Match vendor central_service secondary_init: subscribe to "<did>/#"
+        # so the primary broker's plugin emits local/mqttServer/clientJoin and
+        # central_service adds this DID to getGwList and POST /hub/topology.
+        sub_topic = f"{did}/#"
+        sock.sendall(build_subscribe_packet(1, sub_topic, qos=1))
+        shdr, sbody = read_mqtt_packet(sock)
+        sub_rc = sbody[2] if (shdr & 0xF0) == 0x90 and len(sbody) >= 3 else -1
+        log(f"connected primary={host}:{port} did={did} tls={sock.version()} sub={sub_topic} rc={sub_rc}")
+
+        sock.settimeout(_POLL_TIMEOUT_S)
+        last_tx = time.monotonic()
+        last_rx = last_tx
+        last_stat = _endpoint_stat(root)
+
+        while not stop.is_set():
+            now = time.monotonic()
+            cur_stat = _endpoint_stat(root)
+            if cur_stat != last_stat:
+                last_stat = cur_stat
+                new_host, new_port = resolve_primary_endpoint(root)
+                if new_host and (new_host != host or new_port != port):
+                    log(f"primary moved {host}:{port} -> {new_host}:{new_port}; reconnecting")
+                    break
+            if now - last_tx >= ping_interval:
+                sock.sendall(b"\xc0\x00")
+                last_tx = now
+            if now - last_rx >= _KEEPALIVE_S * 2.5:
+                raise TimeoutError("MQTT keepalive expired")
+            try:
+                pkt_hdr, pkt_body = read_mqtt_packet(sock)
+            except socket.timeout:
+                continue
+            last_rx = time.monotonic()
+            ptype = pkt_hdr & 0xF0
+            if ptype == 0x30:
+                pid = _parse_publish_packet_id(pkt_hdr, pkt_body)
+                if pid is not None:
+                    sock.sendall(build_puback_packet(pid))
+                    last_tx = last_rx
+            elif ptype == 0xD0:
+                continue
+        try:
+            sock.settimeout(1.0)
+            sock.sendall(b"\xe0\x00")
+        except OSError:
+            pass
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def serve_forever(stop: threading.Event, root: Path | None = None) -> int:
+    """Persistent backup-hub reconnect loop (safe to run in a worker thread)."""
+    offline = _offline_env()
+    if offline:
+        log(f"offline mode is pinned ({offline}); exiting")
+        return 0
+    if lanplane.open_gate("allow_primary") or lanplane.flag("mosquitto_18883"):
+        log("allow_primary or mosquitto_18883 is open; passive backup client disabled")
+        return 0
+
+    base = root if root is not None else _repo_root()
+    while not stop.is_set():
+        did = resolve_did(base)
+        if not did:
+            log("no non-production spare DID ready; waiting")
+            stop.wait(_RECONNECT_S)
+            continue
+        host, port = resolve_primary_endpoint(base)
+        if not host:
+            log("no primary host resolved; waiting")
+            stop.wait(_RECONNECT_S)
+            continue
+        ca_crt, dev_crt, dev_key = cert_paths(base)
+        if not (ca_crt.is_file() and dev_crt.is_file() and dev_key.is_file()):
+            log(f"central_service certs missing in {ca_crt.parent}; waiting")
+            stop.wait(_RECONNECT_S)
+            continue
+        try:
+            ctx = make_ssl_context(ca_crt, dev_crt, dev_key)
+            own_uid = _own_cert_uid(dev_crt)
+            run_session(host, port, did, ctx, stop, root=base, expected_uid=own_uid)
+        except Exception as exc:  # noqa: BLE001
+            log(f"session to {host}:{port} ended ({type(exc).__name__}: {exc})")
+        if not stop.is_set():
+            stop.wait(_RECONNECT_S)
+    log("stopped")
+    return 0
+
+
+def _handle_signal(_signum, _frame) -> None:
+    _STOP.set()
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else list(argv)
+    if args:
+        if len(args) == 1 and args[0] in _HELP_WORDS:
+            _write_line(sys.stdout, USAGE + "\n")
+            return 0
+        _write_line(sys.stderr, f"central_secondary.py: unexpected argument '{args[0]}'\n")
+        _write_line(sys.stderr, USAGE + "\n")
+        return 2
+
+    try:
+        signal.signal(signal.SIGTERM, _handle_signal)
+        signal.signal(signal.SIGINT, _handle_signal)
+    except ValueError:
+        pass
+
+    return serve_forever(_STOP, _repo_root())
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

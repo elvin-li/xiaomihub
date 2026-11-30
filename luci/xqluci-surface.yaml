@@ -1,0 +1,97 @@
+# Xiaoqiang LuCI surface as seen on the live RD08 (192.168.1.202), 21 Aug 2026.
+# Read-only survey (GET only, no writes were sent). Router password not stored.
+# luci_shim.py mirrors the shapes below with LOCAL identity values.
+
+base: /cgi-bin/luci
+
+auth:
+  scheme: stok in path
+  path_form: "/cgi-bin/luci/;stok=<stok>/api/<pkg>/<method>"
+  login:
+    endpoint: POST /cgi-bin/luci/api/xqsystem/login
+    fields: [username, password, logtype, nonce]
+    username: admin
+    logtype: 2
+    nonce: "0_<mac>_<unixtime>_<rand>"   # nonceCreat() in web/home
+    key: a2ffa5c9be07488bbb04a3a47d3c5f6a  # public, same on all Xiaomi routers
+    newEncryptMode: 1
+    hash: SHA256(nonce + SHA256(password + key))   # mode 0 would be SHA1
+    ok: {code: 0, token: "<stok>", url: "/cgi-bin/luci/;stok=<stok>/web/home"}
+  no_stok_reply: {code: 401, msg: Invalid token}
+  note: 202 answers 401 with HTTP 200 for unknown paths too, so 401 is not an
+        existence oracle. Only init_info / fac_info / web/* need no stok.
+
+unauthenticated:
+  api/xqsystem/init_info:   # the endpoint app + hub discovery actually reads
+    code: 0
+    inited: 1
+    bound: 0
+    miioVer: "2"
+    miioDid: "<did>"              # 202: 100000001 (production, never local)
+    model: xiaomi.router.rd08
+    hardware: RD08
+    romversion: 1.1.96
+    id: "<factory sn>"
+    routerId: "<uuid>"
+    routername: Xiaomi_BF8C
+    displayName: "\u5c0f\u7c73\u8def\u7531\u5668BE6500 Pro"
+    newEncryptMode: 1
+    isSupportMesh: 1
+    secAcc: 1
+    countrycode: CN
+    bdregion: CN
+    language: zh_cn
+    features: {netmode, hardware, wifi, apps, apmode, system}  # nested "0"/"1"
+  api/xqsystem/fac_info:
+    keys: [telnet, ssh, uart, init, facmode, secboot, 4kblock, rtc, version,
+           wl0_ssid, wl1_ssid]
+  api/misystem/topo_graph:  # live 202 is no-stok; CapMode local root, ReMode empty
+
+stok_only_on_202:  # exist but not needed for handshake; shim 404 unless noted
+  - api/xqsystem/device_info
+  - api/misystem/status             # shim implements (local uptime/identity)
+  - api/misystem/sys_time
+  - api/xqnetwork/wifi_detail_all
+  - api/xqnetwork/scan_mesh_node    # mesh join, see ../mesh/overview.yaml
+  - api/xqnetwork/add_mesh_node
+
+local_shim:
+  file: luci/luci_shim.py
+  listen: 18088                     # local :80 is opt-in on 206, not 202
+  identity: ../identity/current via lib/identity_store.py
+  stok_get:                         # implemented behind ;stok=<t>
+    - api/xqsystem/get_miot_did
+    - api/xqsystem/miio_ot          # local extension: handshake state
+    - api/misystem/status
+  stok_post:
+    - api/xqsystem/miio_ot          # local extension: write identity slot
+  local_routes:                     # loopback (Origin-checked) or stok
+    - GET  /identity                # 填写身份 + 重置 Mesh panel
+    - GET  /api/state               # identity + mesh public state
+    - POST /identity                # write identity slot
+    - POST /api/save                # write identity slot (JSON API)
+    - POST /api/mesh-reset          # reset mesh role, keep DID
+  # read-only mesh GETs exist; join still off
+  # local misystem/devicelist is the LAN 设备清单 (topo + inventory), not mesh routers only
+  # CAP 192.168.1.202 is one coalesced row (ip + did + isap=1); shim uses host net + data/local store
+  mesh_get:
+    - api/misystem/devicelist
+    - api/xqnetwork/wifi_connect_devices
+    - api/xqnetwork/scan_mesh_node
+    - api/xqnetwork/mesh_node_list
+    - api/xqnetwork/get_mesh_info
+    - api/misystem/topo_graph
+  mesh_join: {api/xqnetwork/add_mesh_node: {code: 403, msg: mesh join disabled}}
+  error_shapes:
+    mirrored: HTTP 200 + {code, msg}          # same as 202, incl. 401-in-200
+    local_api: real HTTP status + {code, error, msg}
+  limits:
+    body_max_bytes: 65536           # POST bodies beyond this get HTTP 413
+    stok_ttl_s: 7200
+    stok_max: 128                   # oldest session evicted beyond this
+    logs: stok values redacted; secrets/passwords never logged
+  never:
+    - serve production DID / SN / routerId
+    - bind :80 on 202 (family hub); 206 may publish :80 as opt-in
+    - forward anything to Xiaomi cloud
+    - join 202 WHC / call cab_meshd

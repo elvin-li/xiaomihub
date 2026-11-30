@@ -1,0 +1,15 @@
+# Future generic-OpenWrt satellite (whc_re). Fill after ingesting a spare Xiaoqiang
+# or after cab_meshd client exists. Do not apply this to the live 202 CAP.
+
+config wifi-iface 'bh_sta_5g'
+	option device 'radio1'
+	option mode 'sta'
+	option wds '1'
+	option hidden '1'
+	option network 'lan'
+	option ssid 'MiMesh_CHANGEME'
+	option encryption 'psk2'
+	option key 'FROM_INGEST_ONLY'
+	option disabled '1'
+
+# Keep LAN DHCP off on the satellite. CAP remains 192.168.1.202.

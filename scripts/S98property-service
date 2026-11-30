@@ -1,0 +1,106 @@
+#!/bin/sh
+# 202 runs: property_service -l /etc/platform.conf -d /data/local/miio_prop/
+# Host-like, no LAN bind.
+
+LOG=/tmp/property_service.log
+
+usage() {
+    echo "Usage: $0 {start|stop|restart}"
+}
+
+# None of the three subcommands takes an argument, and only $1 was ever read,
+# so every word after it was dropped and the subcommand ran anyway:
+#
+#   * `S98property-service start --help` created /data/local/miio_prop and
+#     launched property_service against /etc/platform.conf, then exited 0 with
+#     no usage anywhere in the output;
+#   * `S98property-service stop --help` killall'd property_service.
+#
+# scripts/gw_runlevel.local, beside this file, grew the same guard (a word
+# getopts discarded left every service as it found it) and its comment says
+# this script "already answers a missing/unknown word with usage and a
+# non-zero status" — true of a word in $1, never of one after it. Same shape
+# as `argless` in scripts/lan.sh and the check in scripts/lan-ip.sh: parse the
+# subcommand, then refuse the rest, before anything runs.
+#
+# Exit 1 and not the 2 those use: it is the status this script already answers
+# every usage error with, and one script should not have two of them.
+case "${1:-}" in
+    start | stop | restart) ;;
+    *)
+        usage
+        exit 1
+        ;;
+esac
+if [ $# -gt 1 ]; then
+    echo "$0: unexpected argument '$2' ($1 takes none)" >&2
+    usage >&2
+    exit 1
+fi
+
+do_start() {
+    # $LOG is a fixed name in world-writable /tmp, so the path is not ours
+    # even though the file is: `>` follows a symlink planted there and
+    # truncates its target, and this runs as root from the init sequence.
+    # Exactly the hole scripts/S99local-overrides had on its pidfile beside
+    # this file, one redirect instead of a pid read.
+    #
+    # Unlinked rather than refused: a symlink at our log path is a state to
+    # clear, not a value to honour. A regular file there is left alone when
+    # this is a no-op (no property_service) — the previous log is the
+    # caller's. When we actually open the log, unlink + noclobber (O_EXCL)
+    # recreates it: `>` after only `[ -h ]` still followed a symlink planted
+    # in that window, which is the hole S99 closed with `set -C`.
+    if [ -h "$LOG" ]; then
+        echo "S98property-service: $LOG is a symlink; removing it instead of logging through it" >&2
+        rm -f "$LOG"
+    fi
+    # The data directory moved inside the -x test. It exists for
+    # property_service to write into, so creating it on a box that has no
+    # property_service bought nothing, and it was the one thing that kept
+    # `start` from being a no-op there — which is what lets the symlink
+    # refusal above be exercised at all. On the 202 the binary is present,
+    # so nothing about this ordering is visible.
+    if [ -x /usr/bin/property_service ]; then
+        mkdir -p /data/local/miio_prop
+        rm -f "$LOG"
+        if ! (set -C; : >"$LOG") 2>/dev/null; then
+            echo "S98property-service: cannot create $LOG; not logging through a planted path" >&2
+            nohup /usr/bin/property_service -l /etc/platform.conf -d /data/local/miio_prop/ \
+                >/dev/null 2>&1 &
+        else
+            nohup /usr/bin/property_service -l /etc/platform.conf -d /data/local/miio_prop/ \
+                >>"$LOG" 2>&1 &
+        fi
+    fi
+}
+
+do_stop() {
+    killall property_service 2>/dev/null || true
+}
+
+# `restart` used to re-run this file as `"$0" stop` and `"$0" start`, which
+# made it the one subcommand that depended on how the caller had spelled the
+# invocation:
+#
+#   * `sh S98property-service restart` on a copy without the execute bit —
+#     which is what a `cp` from this repo onto the box, or an unpack from a
+#     tarball, leaves behind — got "Permission denied" twice from the shell
+#     and still exited 0, because the `exit 0` below covers every branch. So
+#     restart stopped nothing and started nothing while reporting success;
+#   * `$0` with no slash in it (the script found through PATH) sent both
+#     halves back through a PATH lookup, so an earlier directory on PATH
+#     decided what "restart" actually ran.
+#
+# Calling the two functions is what the subcommand always meant, and it needs
+# neither the execute bit nor a resolvable $0.
+
+case "$1" in
+    start) do_start ;;
+    stop) do_stop ;;
+    restart)
+        do_stop
+        do_start
+        ;;
+esac
+exit 0

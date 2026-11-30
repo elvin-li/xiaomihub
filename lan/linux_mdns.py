@@ -1,0 +1,532 @@
+#!/usr/bin/env python3
+"""Pure-Python Linux mDNS auto-negotiator & MiWiFi responder (stdlib only).
+
+Designed for HAOS Add-on and generic ARM/x86 Linux Docker containers running
+with host networking (`network_mode: host`): zero Avahi dependency, zero
+subprocesses, and <1 MB RAM.
+
+1. Passively listens on 224.0.0.251:5353 and sends periodic RFC 6762 PTR
+   queries for `_miot-central._tcp.local.`.
+2. Parses incoming PTR/SRV/TXT/A records (with compression pointer loop guard)
+   to decode every peer hub's 23-byte Xiaomi `profile=` TXT blob.
+3. Auto-negotiates the highest-priority primary hub in the same family
+   (`same_mid > role_byte==0x14 > priority tuple > did`, never self/loopback)
+   and atomically writes `data/local/live-primary.json`, `live-primary.ip`,
+   and refreshes `data/local/production-central.seen`.
+4. Answers A / PTR / SRV queries for `<miwifi_hostname>.local.` and
+   `_miwifi._tcp.local.` when `lan_plane.miwifi_discovery` is open.
+   Never advertises a competing `_miot-central._tcp.local.` record while
+   `lan_plane.allow_primary` is closed.
+"""
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import select
+import socket
+import struct
+import sys
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+for _p in (ROOT / "lib", ROOT / "lan", ROOT):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+import apple_hostd  # noqa: E402
+import hubconf  # noqa: E402
+import lanplane  # noqa: E402
+import mdns_advertise  # noqa: E402
+from loglimit import write_line  # noqa: E402
+
+USAGE = """usage: linux_mdns.py   (takes no arguments)
+Pure-Python Linux mDNS primary-hub auto-negotiator and MiWiFi responder."""
+_HELP_WORDS = ("-h", "--help", "help")
+_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
+_OFFLINE_ENVS = ("XH_OFFLINE", "XH_MDNS_ADVERTISE_OFFLINE")
+
+MDNS_GROUP = "224.0.0.251"
+MDNS_PORT = 5353
+CENTRAL_SERVICE = "_miot-central._tcp.local"
+MIWIFI_SERVICE = "_miwifi._tcp.local"
+
+TYPE_A = 1
+TYPE_PTR = 12
+TYPE_TXT = 16
+TYPE_SRV = 33
+CLASS_IN = 1
+CLASS_FLUSH = 0x8001
+
+_MAX_JUMPS = 16
+_MAX_PEERS = 64
+_DEFAULT_TTL_S = 120.0
+_QUERY_INTERVAL_S = 30.0
+_SEEN_REFRESH_S = 20.0
+_ANSWER_MIN_GAP_S = 1.0
+
+
+def log(msg: str) -> None:
+    write_line(sys.stderr, f"[linux-mdns] {msg}\n")
+
+
+def _offline_env() -> str | None:
+    for name in _OFFLINE_ENVS:
+        val = (os.environ.get(name) or "").strip().lower()
+        if val in _TRUE_FLAGS:
+            return name
+    return None
+
+
+def _repo_root() -> Path:
+    raw = (os.environ.get("XIAOMIHUB_ROOT") or "").strip()
+    if raw:
+        return Path(raw).resolve()
+    return ROOT
+
+
+def encode_name(name: str) -> bytes:
+    """Encode a dotted DNS name into length-prefixed wire labels."""
+    clean = name.strip(".")
+    if not clean:
+        return b"\x00"
+    out = bytearray()
+    for label in clean.split("."):
+        raw = label.encode("utf-8")[:63]
+        out.append(len(raw))
+        out.extend(raw)
+    out.append(0)
+    return bytes(out)
+
+
+def decode_name(buf: bytes, offset: int) -> tuple[str, int]:
+    """Decode a DNS name with RFC 1035 compression pointer & loop guards."""
+    labels: list[str] = []
+    pos = offset
+    end_pos = -1
+    jumps = 0
+    buf_len = len(buf)
+    while pos < buf_len:
+        length = buf[pos]
+        if length == 0:
+            if end_pos < 0:
+                end_pos = pos + 1
+            break
+        if (length & 0xC0) == 0xC0:
+            if pos + 1 >= buf_len:
+                raise ValueError("truncated pointer")
+            ptr = ((length & 0x3F) << 8) | buf[pos + 1]
+            if ptr >= buf_len:
+                raise ValueError("pointer out of bounds")
+            if end_pos < 0:
+                end_pos = pos + 2
+            jumps += 1
+            if jumps > _MAX_JUMPS:
+                raise ValueError("pointer loop")
+            pos = ptr
+            continue
+        if (length & 0xC0) != 0:
+            raise ValueError("unsupported label type")
+        pos += 1
+        if pos + length > buf_len:
+            raise ValueError("truncated label")
+        labels.append(buf[pos : pos + length].decode("utf-8", "replace"))
+        pos += length
+    if end_pos < 0:
+        raise ValueError("unterminated name")
+    return ".".join(labels), end_pos
+
+
+def build_query(name: str, qtype: int) -> bytes:
+    """Build a single-question mDNS query packet."""
+    header = struct.pack("!HHHHHH", 0, 0, 1, 0, 0, 0)
+    question = encode_name(name) + struct.pack("!HH", qtype, CLASS_IN)
+    return header + question
+
+
+def _rr(name: str, rtype: int, rclass: int, ttl: int, rdata: bytes) -> bytes:
+    return encode_name(name) + struct.pack("!HHIH", rtype, rclass, ttl, len(rdata)) + rdata
+
+
+def build_miwifi_response(hostname: str, ip: str, port: int = 80, ttl: int = 120) -> bytes:
+    """Build an mDNS response advertising `<hostname>.local.` and `_miwifi._tcp.local.`."""
+    fqdn = f"{hostname}.local"
+    inst = f"{hostname}.{MIWIFI_SERVICE}"
+    ip_bytes = socket.inet_aton(ip)
+    ptr_rdata = encode_name(inst)
+    srv_rdata = struct.pack("!HHH", 0, 0, port) + encode_name(fqdn)
+    txt_rdata = b"\x00"
+    answers = (
+        _rr(MIWIFI_SERVICE, TYPE_PTR, CLASS_IN, ttl, ptr_rdata)
+        + _rr(inst, TYPE_SRV, CLASS_FLUSH, ttl, srv_rdata)
+        + _rr(inst, TYPE_TXT, CLASS_FLUSH, ttl, txt_rdata)
+        + _rr(fqdn, TYPE_A, CLASS_FLUSH, ttl, ip_bytes)
+    )
+    return struct.pack("!HHHHHH", 0, 0x8400, 0, 4, 0, 0) + answers
+
+
+def build_a_response(hostname: str, ip: str, ttl: int = 120) -> bytes:
+    fqdn = f"{hostname}.local"
+    answer = _rr(fqdn, TYPE_A, CLASS_FLUSH, ttl, socket.inet_aton(ip))
+    return struct.pack("!HHHHHH", 0, 0x8400, 0, 1, 0, 0) + answer
+
+
+def parse_packet(buf: bytes) -> tuple[list[tuple[str, int]], list[tuple[str, int, int, bytes]]]:
+    """Parse an mDNS packet into `(questions, records)`. Never raises on bad bytes."""
+    if len(buf) < 12:
+        return [], []
+    try:
+        _tid, _flags, qdcount, ancount, nscount, arcount = struct.unpack("!HHHHHH", buf[:12])
+        pos = 12
+        questions: list[tuple[str, int]] = []
+        for _ in range(min(qdcount, 32)):
+            name, pos = decode_name(buf, pos)
+            if pos + 4 > len(buf):
+                return questions, []
+            qtype, _qclass = struct.unpack("!HH", buf[pos : pos + 4])
+            pos += 4
+            questions.append((name.rstrip(".").lower(), qtype))
+        records: list[tuple[str, int, int, bytes]] = []
+        total_rr = min(ancount + nscount + arcount, 128)
+        for _ in range(total_rr):
+            name, pos = decode_name(buf, pos)
+            if pos + 10 > len(buf):
+                break
+            rtype, _rclass, ttl, rdlen = struct.unpack("!HHIH", buf[pos : pos + 10])
+            pos += 10
+            if pos + rdlen > len(buf):
+                break
+            rdata = buf[pos : pos + rdlen]
+            # Keep raw offset context for PTR/SRV name decompression
+            if rtype == TYPE_PTR:
+                target, _ = decode_name(buf, pos)
+                rdata = target.encode("utf-8")
+            elif rtype == TYPE_SRV and rdlen >= 6:
+                _prio, _weight, port = struct.unpack("!HHH", buf[pos : pos + 6])
+                target, _ = decode_name(buf, pos + 6)
+                rdata = struct.pack("!H", port) + target.encode("utf-8")
+            pos += rdlen
+            records.append((name.rstrip("."), rtype, ttl, rdata))
+        return questions, records
+    except (ValueError, struct.error):
+        return [], []
+
+
+def parse_txt_profile(rdata: bytes) -> str:
+    """Extract `profile=<b64>` from RFC 6763 length-prefixed TXT rdata."""
+    pos = 0
+    n = len(rdata)
+    while pos < n:
+        ln = rdata[pos]
+        pos += 1
+        if pos + ln > n:
+            break
+        item = rdata[pos : pos + ln].decode("utf-8", "replace")
+        pos += ln
+        if item.startswith("profile="):
+            return item.split("=", 1)[1].strip()
+    return ""
+
+
+class NegotiatorState:
+    """In-memory mDNS cache for `_miot-central._tcp.local.` peers."""
+
+    def __init__(self, own_mid: bytes, own_inst: str, self_ip: str):
+        self.own_mid = own_mid
+        self.own_inst = own_inst
+        self.self_ip = self_ip
+        self._srv: dict[str, tuple[str, int, float]] = {}  # inst -> (host_lower, port, exp)
+        self._txt: dict[str, tuple[str, float]] = {}  # inst -> (profile_b64, exp)
+        self._ips: dict[str, tuple[str, float]] = {}  # host_lower -> (ip, exp)
+        self._seen_inst: dict[str, float] = {}  # inst -> exp
+
+    def ingest_records(
+        self,
+        records: list[tuple[str, int, int, bytes]],
+        now: float,
+    ) -> list[tuple[str, int]]:
+        """Update cache from mDNS records; return follow-up `(name, qtype)` queries."""
+        followups: list[tuple[str, int]] = []
+        svc_suffix = "." + CENTRAL_SERVICE
+        for name, rtype, ttl, rdata in records:
+            lname = name.lower()
+            exp = now + max(15.0, float(ttl)) if ttl > 0 else now
+            if rtype == TYPE_PTR and lname == CENTRAL_SERVICE:
+                full = rdata.decode("utf-8", "replace").rstrip(".")
+                if full.lower().endswith(svc_suffix):
+                    inst = full[: -len(svc_suffix)]
+                    if inst and inst != self.own_inst:
+                        if ttl == 0:
+                            self._drop_instance(inst)
+                        else:
+                            if len(self._seen_inst) < _MAX_PEERS or inst in self._seen_inst:
+                                self._seen_inst[inst] = exp
+                            if inst not in self._srv:
+                                followups.append((f"{inst}{svc_suffix}", TYPE_SRV))
+                            if inst not in self._txt:
+                                followups.append((f"{inst}{svc_suffix}", TYPE_TXT))
+            elif rtype == TYPE_SRV and lname.endswith(svc_suffix):
+                inst = name[: -len(svc_suffix)]
+                if inst and inst != self.own_inst and len(rdata) >= 2:
+                    if ttl == 0:
+                        self._drop_instance(inst)
+                    else:
+                        port = struct.unpack("!H", rdata[:2])[0]
+                        host = rdata[2:].decode("utf-8", "replace").rstrip(".")
+                        hkey = host.lower()
+                        if port > 0 and host and (len(self._srv) < _MAX_PEERS or inst in self._srv):
+                            self._srv[inst] = (host, port, exp)
+                            self._seen_inst[inst] = exp
+                            if hkey not in self._ips:
+                                followups.append((host, TYPE_A))
+            elif rtype == TYPE_TXT and lname.endswith(svc_suffix):
+                inst = name[: -len(svc_suffix)]
+                if inst and inst != self.own_inst:
+                    if ttl == 0:
+                        self._txt.pop(inst, None)
+                    else:
+                        prof = parse_txt_profile(rdata)
+                        if prof and (len(self._txt) < _MAX_PEERS or inst in self._txt):
+                            self._txt[inst] = (prof, exp)
+            elif rtype == TYPE_A and len(rdata) == 4:
+                if ttl == 0:
+                    self._ips.pop(lname, None)
+                else:
+                    try:
+                        ip = socket.inet_ntoa(rdata)
+                        addr = ipaddress.IPv4Address(ip)
+                        if not (addr.is_loopback or addr.is_unspecified or addr.is_multicast):
+                            if len(self._ips) < _MAX_PEERS or lname in self._ips:
+                                self._ips[lname] = (ip, exp)
+                    except (OSError, ValueError):
+                        pass
+        self.prune(now)
+        return followups
+
+    def _drop_instance(self, inst: str) -> None:
+        self._seen_inst.pop(inst, None)
+        self._srv.pop(inst, None)
+        self._txt.pop(inst, None)
+
+    def prune(self, now: float) -> None:
+        for table in (self._seen_inst, self._srv, self._txt, self._ips):
+            expired = [k for k, v in table.items() if (v if isinstance(v, float) else v[-1]) <= now]
+            for k in expired:
+                table.pop(k, None)
+
+    def peers(self) -> dict[str, apple_hostd.PeerHub]:
+        out: dict[str, apple_hostd.PeerHub] = {}
+        for inst, (host, port, _) in self._srv.items():
+            txt_entry = self._txt.get(inst)
+            ip_entry = self._ips.get(host.lower())
+            if txt_entry is None or ip_entry is None:
+                continue
+            parsed = apple_hostd.parse_profile_blob(txt_entry[0])
+            if parsed is None:
+                continue
+            role_byte, did, mid, priority = parsed
+            out[inst] = apple_hostd.PeerHub(
+                instance=inst,
+                host=host,
+                ip=ip_entry[0],
+                port=port,
+                role_byte=role_byte,
+                did=did,
+                mid=mid,
+                priority=priority,
+            )
+        return out
+
+    def select_primary(self) -> apple_hostd.PeerHub | None:
+        return apple_hostd.select_primary(self.peers(), self.own_mid, self.own_inst, self.self_ip)
+
+
+def _open_mdns_socket(bind_ip: str) -> socket.socket:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if hasattr(socket, "SO_REUSEPORT"):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        except OSError:
+            pass
+    sock.bind(("", MDNS_PORT))
+    group = socket.inet_aton(MDNS_GROUP)
+    any_iface = socket.inet_aton("0.0.0.0")
+    joined_iface = any_iface
+    if bind_ip:
+        try:
+            cand = socket.inet_aton(bind_ip)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, group + cand)
+            joined_iface = cand
+        except OSError:
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, group + any_iface)
+    else:
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, group + any_iface)
+    sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
+    sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 0)
+    if joined_iface != any_iface:
+        try:
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, joined_iface)
+        except OSError:
+            pass
+    sock.setblocking(False)
+    return sock
+
+
+def _write_negotiated(root: Path, primary: apple_hostd.PeerHub) -> None:
+    local_dir = root / "data" / "local"
+    apple_hostd._atomic_write_text(
+        local_dir / "live-primary.json",
+        json.dumps(primary.to_json_dict(), separators=(",", ":"), sort_keys=True) + "\n",
+    )
+    apple_hostd._atomic_write_text(local_dir / "live-primary.ip", primary.ip + "\n")
+    try:
+        mdns_advertise._write_production_seen(primary.ip)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def serve_forever(stop: threading.Event | None = None) -> int:
+    """Run the Linux mDNS negotiator + optional MiWiFi responder until `stop` is set."""
+    evt = stop if stop is not None else threading.Event()
+    offline = _offline_env()
+    if offline:
+        log(f"offline mode ({offline}); idling")
+        return 0
+    if not lanplane.enabled():
+        log("lan_plane disabled; idling")
+        return 0
+
+    root = _repo_root()
+    bind_ip = str(hubconf.get("local.host", "") or os.environ.get("SIDECAR_LAN_IP") or "").strip()
+    miwifi_host = str(hubconf.get("lan_plane.miwifi_hostname", "MiWiFi-RD08-0000") or "MiWiFi-RD08-0000").strip()
+    if miwifi_host.lower().startswith("xiaoqiang"):
+        miwifi_host = "MiWiFi-RD08-0000"
+    want_miwifi = lanplane.open_gate("miwifi_discovery")
+    want_sec = lanplane.open_gate("allow_secondary")
+    own_inst = mdns_advertise.instance_name()
+    own_mid = mdns_advertise.profile_mid()
+
+    state = NegotiatorState(own_mid=own_mid, own_inst=own_inst, self_ip=bind_ip)
+    try:
+        sock = _open_mdns_socket(bind_ip)
+    except OSError as exc:
+        log(f"cannot bind mDNS multicast socket: {exc}")
+        return 1
+
+    log(
+        f"started ip={bind_ip or '0.0.0.0'} miwifi={miwifi_host if want_miwifi else 'off'} "
+        f"negotiate={'on' if want_sec else 'off'} (no _miot-central._tcp advertised)"
+    )
+
+    last_written: tuple[str, int, int, str] | None = None
+    last_seen_refresh = 0.0
+    last_answer = 0.0
+    next_query = 0.0
+    burst_delays = [0.0, 2.0, 6.0]
+    burst_idx = 0
+    miwifi_fqdn = f"{miwifi_host}.local".lower()
+    start_ts = time.monotonic()
+
+    try:
+        if want_miwifi and bind_ip:
+            try:
+                sock.sendto(build_miwifi_response(miwifi_host, bind_ip), (MDNS_GROUP, MDNS_PORT))
+            except OSError:
+                pass
+
+        while not evt.is_set():
+            now = time.monotonic()
+            if want_sec:
+                if burst_idx < len(burst_delays):
+                    if now - start_ts >= burst_delays[burst_idx]:
+                        try:
+                            sock.sendto(build_query(CENTRAL_SERVICE, TYPE_PTR), (MDNS_GROUP, MDNS_PORT))
+                        except OSError:
+                            pass
+                        burst_idx += 1
+                        next_query = now + _QUERY_INTERVAL_S
+                elif now >= next_query:
+                    try:
+                        sock.sendto(build_query(CENTRAL_SERVICE, TYPE_PTR), (MDNS_GROUP, MDNS_PORT))
+                    except OSError:
+                        pass
+                    next_query = now + _QUERY_INTERVAL_S
+
+            try:
+                ready, _, _ = select.select([sock], [], [], 0.5)
+            except (OSError, ValueError):
+                break
+            if ready:
+                try:
+                    data, _addr = sock.recvfrom(4096)
+                except OSError:
+                    data = b""
+                if data:
+                    questions, records = parse_packet(data)
+                    if want_sec and records:
+                        followups = state.ingest_records(records, now)
+                        for qname, qtype in followups[:8]:
+                            try:
+                                sock.sendto(build_query(qname, qtype), (MDNS_GROUP, MDNS_PORT))
+                            except OSError:
+                                pass
+                        primary = state.select_primary()
+                        if primary is not None:
+                            key = (primary.ip, primary.port, primary.did, primary.priority_str)
+                            if key != last_written:
+                                _write_negotiated(root, primary)
+                                last_written = key
+                                last_seen_refresh = now
+                                log(
+                                    f"negotiated primary={primary.ip}:{primary.port} "
+                                    f"inst={primary.instance} did={primary.did} "
+                                    f"priority={primary.priority_str} role={primary.role_name}"
+                                )
+                    if want_miwifi and bind_ip and questions and (now - last_answer) >= _ANSWER_MIN_GAP_S:
+                        for qname, qtype in questions:
+                            if qname == miwifi_fqdn and qtype in (TYPE_A, 255):
+                                try:
+                                    sock.sendto(build_a_response(miwifi_host, bind_ip), (MDNS_GROUP, MDNS_PORT))
+                                    last_answer = now
+                                except OSError:
+                                    pass
+                                break
+                            if qname == MIWIFI_SERVICE and qtype in (TYPE_PTR, 255):
+                                try:
+                                    sock.sendto(build_miwifi_response(miwifi_host, bind_ip), (MDNS_GROUP, MDNS_PORT))
+                                    last_answer = now
+                                except OSError:
+                                    pass
+                                break
+
+            if want_sec and last_written is not None and (now - last_seen_refresh) >= _SEEN_REFRESH_S:
+                try:
+                    mdns_advertise._write_production_seen(last_written[0])
+                except Exception:  # noqa: BLE001
+                    pass
+                last_seen_refresh = now
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else list(argv)
+    if args:
+        if len(args) == 1 and args[0] in _HELP_WORDS:
+            write_line(sys.stdout, USAGE + "\n")
+            return 0
+        write_line(sys.stderr, f"linux_mdns.py: unexpected argument '{args[0]}'\n")
+        write_line(sys.stderr, USAGE + "\n")
+        return 2
+    return serve_forever()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
