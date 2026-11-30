@@ -69,6 +69,7 @@ _LOOKUP_TIMEOUT_S = 2.0
 _LIVENESS_POLL_S = 8.0
 _LIVENESS_FAIL_LIMIT = 2
 _REVIVE_POLL_S = 20.0
+_FAILOVER_GRACE_S = 12.0
 _TCP_PROBE_TIMEOUT_S = 1.5
 _OTA_POLL_S = 2.0
 _OTA_FAIL_BACKOFF_S = 15.0
@@ -467,6 +468,29 @@ def read_central_register(root: Path) -> tuple[str, int, str] | None:
     return inst, port, prof
 
 
+class _FailoverGrace:
+    """Hold off flushing an empty peer set during brief primary-hub handovers."""
+
+    def __init__(self, grace_s: float = _FAILOVER_GRACE_S) -> None:
+        self.grace_s = grace_s
+        self.empty_since: float | None = None
+
+    def should_flush_empty(self, now: float, *, had_winner: bool) -> bool:
+        if not had_winner:
+            self.empty_since = None
+            return True
+        if self.empty_since is None:
+            self.empty_since = now
+            return False
+        if (now - self.empty_since) >= self.grace_s:
+            self.empty_since = None
+            return True
+        return False
+
+    def reset(self) -> None:
+        self.empty_since = None
+
+
 def _write_negotiated(root: Path, winner: PeerHub, prod_host: str) -> None:
     local_dir = root / "data" / "local"
     _atomic_write_text(local_dir / "live-primary.ip", f"{winner.ip}\n")
@@ -474,7 +498,8 @@ def _write_negotiated(root: Path, winner: PeerHub, prod_host: str) -> None:
         local_dir / "live-primary.json",
         json.dumps(winner.to_json_dict(), separators=(",", ":"), sort_keys=True) + "\n",
     )
-    mdns_advertise._write_production_seen(prod_host)
+    if prod_host and winner.ip == prod_host:
+        mdns_advertise._write_production_seen(prod_host)
 
 
 def _clear_negotiated(root: Path) -> None:
@@ -523,33 +548,88 @@ def _mdns_negotiator_loop(
     last_winner_key: tuple | None = None
     last_seen_ts = 0.0
     last_liveness_ts = 0.0
+    grace = _FailoverGrace(_FAILOVER_GRACE_S)
     reg_file = root / "data" / "local" / "central-register.json"
     raw_prod_did = str(hubconf.get("production.did", "") or "").strip()
     prod_did = int(raw_prod_did) if raw_prod_did.isdigit() else 0
 
-    def _apply_peer_changes() -> None:
+    def _claimed_ips(exclude_inst: str) -> set[str]:
+        return {p.ip for k, p in peers.items() if k != exclude_inst and p.ip}
+
+    def _revive_dormant(now: float, *, force: bool = False) -> bool:
+        revived_any = False
+        for inst, last_try in list(dormant_insts.items()):
+            if inst in peers:
+                dormant_insts.pop(inst, None)
+                continue
+            if not force and (now - last_try) < _REVIVE_POLL_S:
+                continue
+            dormant_insts[inst] = now
+            revived = resolve_peer(
+                inst,
+                self_ip,
+                prod_did=prod_did,
+                prod_host=prod_host,
+                claimed_ips=_claimed_ips(inst),
+            )
+            if revived is not None:
+                peers[inst] = revived
+                dormant_insts.pop(inst, None)
+                log(f"revived peer inst={inst} ip={revived.ip}:{revived.port} did={revived.did} role={revived.role_name}")
+                revived_any = True
+        return revived_any
+
+    def _refresh_backups() -> bool:
+        refreshed_any = False
+        for inst, peer in list(peers.items()):
+            if peer.role_byte == 0x14:
+                continue
+            refreshed = resolve_peer(
+                inst,
+                self_ip,
+                prod_did=prod_did,
+                prod_host=prod_host,
+                claimed_ips=_claimed_ips(inst),
+            )
+            if refreshed is not None and refreshed != peer:
+                peers[inst] = refreshed
+                refreshed_any = True
+        return refreshed_any
+
+    def _apply_peer_changes(now: float | None = None) -> None:
         nonlocal last_winner_key, last_seen_ts
-        write_live_peers(root, peers)
+        ts = time.monotonic() if now is None else now
+        if not peers and last_winner_key is not None:
+            _revive_dormant(ts, force=True)
         winner = select_primary(peers, own_mid, own_inst, self_ip)
         if winner is not None:
+            grace.reset()
+            write_live_peers(root, peers)
             wkey = (winner.ip, winner.port, winner.did, winner.priority, winner.role_byte)
             if wkey != last_winner_key:
-                _write_negotiated(root, winner, winner.ip)
+                _write_negotiated(root, winner, prod_host)
                 last_winner_key = wkey
-                last_seen_ts = time.monotonic()
+                if prod_host and any(p.ip == prod_host for p in peers.values()):
+                    last_seen_ts = ts
                 log(
                     f"negotiated primary={winner.ip}:{winner.port} "
                     f"inst={winner.instance} did={winner.did} "
                     f"priority={winner.priority_str} role={winner.role_name}"
                 )
         else:
+            was_holding = grace.empty_since is not None
+            if not grace.should_flush_empty(ts, had_winner=last_winner_key is not None):
+                if not was_holding:
+                    log(
+                        f"all LAN central hubs temporarily absent; "
+                        f"holding failover for {_FAILOVER_GRACE_S:.0f}s grace window"
+                    )
+                return
+            write_live_peers(root, peers)
             if last_winner_key is not None:
                 log("all LAN central hubs departed; awaiting local failover promotion")
             last_winner_key = None
             _clear_negotiated(root)
-
-    def _claimed_ips(exclude_inst: str) -> set[str]:
-        return {p.ip for k, p in peers.items() if k != exclude_inst and p.ip}
 
     def _probe_liveness(now: float) -> None:
         nonlocal last_liveness_ts
@@ -605,43 +685,15 @@ def _mdns_negotiator_loop(
         # After evicting a dead primary, immediately refresh remaining backups so any newly
         # promoted primary's fresh 0x14 TXT profile propagates without waiting for dns-sd -B.
         if evicted_any or not any(p.role_byte == 0x14 for p in peers.values()):
-            for inst, peer in list(peers.items()):
-                if peer.role_byte == 0x14:
-                    continue
-                refreshed = resolve_peer(
-                    inst,
-                    self_ip,
-                    prod_did=prod_did,
-                    prod_host=prod_host,
-                    claimed_ips=_claimed_ips(inst),
-                )
-                if refreshed is not None and refreshed != peer:
-                    peers[inst] = refreshed
-                    changed = True
-
-        # Periodically re-probe dormant instances (in case an unplugged hub returns while macOS still cached its PTR)
-        for inst, last_try in list(dormant_insts.items()):
-            if inst in peers:
-                dormant_insts.pop(inst, None)
-                continue
-            if (now - last_try) < _REVIVE_POLL_S:
-                continue
-            dormant_insts[inst] = now
-            revived = resolve_peer(
-                inst,
-                self_ip,
-                prod_did=prod_did,
-                prod_host=prod_host,
-                claimed_ips=_claimed_ips(inst),
-            )
-            if revived is not None:
-                peers[inst] = revived
-                dormant_insts.pop(inst, None)
-                log(f"revived peer inst={inst} ip={revived.ip}:{revived.port} did={revived.did} role={revived.role_name}")
+            if _refresh_backups():
                 changed = True
 
+        # Periodically re-probe dormant instances (in case an unplugged hub returns while macOS still cached its PTR)
+        if _revive_dormant(now, force=False):
+            changed = True
+
         if changed:
-            _apply_peer_changes()
+            _apply_peer_changes(now)
 
     def _sync_central_pub() -> None:
         nonlocal central_pub_proc, active_central_reg, last_reg_sig
@@ -710,10 +762,11 @@ def _mdns_negotiator_loop(
                     now = time.monotonic()
                     _sync_central_pub()
                     _probe_liveness(now)
-                    if peers and (now - last_seen_ts >= _SEEN_REFRESH_S):
+                    if grace.empty_since is not None and (now - grace.empty_since) >= grace.grace_s:
+                        _apply_peer_changes(now)
+                    if prod_host and any(p.ip == prod_host for p in peers.values()) and (now - last_seen_ts >= _SEEN_REFRESH_S):
                         try:
-                            seen_ip = last_winner_key[0] if last_winner_key is not None else prod_host
-                            mdns_advertise._write_production_seen(seen_ip)
+                            mdns_advertise._write_production_seen(prod_host)
                             last_seen_ts = now
                         except OSError:
                             pass
@@ -774,12 +827,14 @@ def _mdns_negotiator_loop(
                         elif action == "Rmv":
                             dormant_insts.pop(inst, None)
                             fail_counts.pop(inst, None)
-                            if inst in peers:
-                                del peers[inst]
+                            removed_peer = peers.pop(inst, None)
+                            if removed_peer is not None:
                                 changed = True
+                                if removed_peer.role_byte == 0x14 and peers:
+                                    _refresh_backups()
 
                         if changed:
-                            _apply_peer_changes()
+                            _apply_peer_changes(time.monotonic())
             finally:
                 try:
                     os.close(master_fd)

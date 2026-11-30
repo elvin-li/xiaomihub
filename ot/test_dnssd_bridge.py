@@ -162,7 +162,36 @@ class DnssdBridgeTests(unittest.TestCase):
                         time.sleep(0.02)
                     self.assertFalse(srv.reg_file.exists())
 
-                    # 6. Peer removal in live-peers.json triggers Rmv browse event
+                    # 6. Peer profile update (e.g. backup 0x04 -> primary 0x14) emits Rmv + Add
+                    time.sleep(0.05)
+                    peers_file.write_text(
+                        json.dumps(
+                            {
+                                "peers": [
+                                    {
+                                        "instance": "xiaomi-gateway-hub1-0003",
+                                        "host": "XiaoQiang.local.",
+                                        "ip": "192.168.1.51",
+                                        "port": 18883,
+                                        "profile": "BAAAAAAL68IDAQIDBAUGBwjRAAAQAAI=",
+                                        "did": 200000003,
+                                        "mid": "0102030405060708",
+                                        "priority": "209.0.0",
+                                        "role_byte": 4,
+                                    }
+                                ]
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    op, ctx, cbf, _ifi, err, body = _read_reply(cli)
+                    self.assertEqual((op, ctx, cbf & db.FLAGS_ADD, err), (db.REPLY_BROWSE, b_ctx, 0, 0))
+                    self.assertIn(b"xiaomi-gateway-hub1-0003\x00", body)
+                    op, ctx, cbf, _ifi, err, body = _read_reply(cli)
+                    self.assertEqual((op, ctx, cbf & db.FLAGS_ADD, err), (db.REPLY_BROWSE, b_ctx, db.FLAGS_ADD, 0))
+                    self.assertIn(b"xiaomi-gateway-hub1-0003\x00", body)
+
+                    # 7. Peer removal in live-peers.json triggers Rmv browse event
                     time.sleep(0.05)
                     peers_file.write_text('{"peers":[]}\n', encoding="utf-8")
                     op, ctx, cbf, _ifi, err, body = _read_reply(cli)

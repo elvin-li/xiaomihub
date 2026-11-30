@@ -264,12 +264,20 @@ def _build_reply(op: int, ctx: bytes, cb_flags: int, cb_ifi: int, cb_err: int, b
     return hdr + payload
 
 
+def _peer_sig(peer: dict) -> tuple[str, int, str]:
+    return (
+        str(peer.get("ip") or ""),
+        int(peer.get("port", 18883)),
+        synthesize_profile_b64(peer),
+    )
+
+
 @dataclass
 class _BrowseSub:
     ctx: bytes
     regtype: str
     domain: str
-    known: set[str] = field(default_factory=set)
+    known: dict[str, tuple[str, int, str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -384,24 +392,29 @@ class DnssdBridgeServer:
     def _push_browse_deltas(self, client: _ClientConn, sub: _BrowseSub) -> bool:
         if "_miot-central._tcp" not in sub.regtype:
             return True
-        cur_set = set(self._peers.keys())
-        removed = sorted(sub.known - cur_set)
-        added = sorted(cur_set - sub.known)
+        cur_sigs = {inst: _peer_sig(peer) for inst, peer in self._peers.items()}
+        removed = {inst for inst in sub.known if inst not in cur_sigs}
+        changed = {inst for inst, sig in cur_sigs.items() if inst in sub.known and sub.known[inst] != sig}
+        added = {inst for inst in cur_sigs if inst not in sub.known}
+        # Emit Rmv then Add for peers whose IP/port/profile changed (e.g. backup 0x04 -> primary 0x14)
+        # so central_service re-resolves the updated TXT profile and IP instead of keeping stale state.
+        rmv_list = sorted(removed | changed)
+        add_list = sorted(added | changed)
         frames = bytearray()
-        total = len(removed) + len(added)
+        total = len(rmv_list) + len(add_list)
         idx = 0
-        for inst in removed:
+        for inst in rmv_list:
             idx += 1
             flags = FLAGS_MORE_COMING if idx < total else 0
             body = _put_cstr(inst) + _put_cstr("_miot-central._tcp.") + _put_cstr("local.")
             frames.extend(_build_reply(REPLY_BROWSE, sub.ctx, flags, self.ifindex, 0, body))
-            sub.known.discard(inst)
-        for inst in added:
+            sub.known.pop(inst, None)
+        for inst in add_list:
             idx += 1
             flags = FLAGS_ADD | (FLAGS_MORE_COMING if idx < total else 0)
             body = _put_cstr(inst) + _put_cstr("_miot-central._tcp.") + _put_cstr("local.")
             frames.extend(_build_reply(REPLY_BROWSE, sub.ctx, flags, self.ifindex, 0, body))
-            sub.known.add(inst)
+            sub.known[inst] = cur_sigs[inst]
         return self._send_quiet(client, bytes(frames))
 
     def _handle_message(

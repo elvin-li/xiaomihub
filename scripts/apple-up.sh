@@ -155,10 +155,24 @@ start_hostd() {
   [ "${XH_OTA_APPLY:-1}" = "0" ] && return 0
   stop_hostd
   mkdir -p "$ROOT/data/local" "$ROOT/data/log"
-  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$ROOT/lib:$ROOT/lan:$ROOT/ot:$ROOT" XIAOMIHUB_ROOT="$ROOT" \
-    nohup python3 -OO -u "$ROOT/lan/apple_hostd.py" >>"$HOSTD_LOGFILE" 2>&1 </dev/null &
-  printf '%s\n' "$!" >"$HOSTD_PIDFILE"
-  echo "apple-hostd: started (pid $!, log $HOSTD_LOGFILE)"
+  _pid="$(
+    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$ROOT/lib:$ROOT/lan:$ROOT/ot:$ROOT" XIAOMIHUB_ROOT="$ROOT" \
+      python3 -c '
+import os, subprocess, sys
+with open(sys.argv[1], "ab") as logf, open(os.devnull, "rb") as devnull:
+    p = subprocess.Popen(
+        sys.argv[2:],
+        stdin=devnull,
+        stdout=logf,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+        close_fds=True,
+    )
+print(p.pid)
+' "$HOSTD_LOGFILE" python3 -OO -u "$ROOT/lan/apple_hostd.py"
+  )"
+  printf '%s\n' "$_pid" >"$HOSTD_PIDFILE"
+  echo "apple-hostd: started (pid $_pid, log $HOSTD_LOGFILE)"
 }
 
 do_down() {

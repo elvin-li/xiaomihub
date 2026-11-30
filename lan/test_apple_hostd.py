@@ -168,6 +168,37 @@ class AppleHostdTests(unittest.TestCase):
                 th.join(timeout=2.0)
                 vm_rx.close()
 
+    def test_failover_grace_holds_brief_handover_and_flushes_after_expiry(self):
+        grace = hd._FailoverGrace(grace_s=12.0)
+        # Cold boot with no previous winner flushes empty immediately
+        self.assertTrue(grace.should_flush_empty(100.0, had_winner=False))
+        # After having a live winner, transient emptiness is held for grace_s
+        self.assertFalse(grace.should_flush_empty(200.0, had_winner=True))
+        self.assertEqual(grace.empty_since, 200.0)
+        self.assertFalse(grace.should_flush_empty(211.9, had_winner=True))
+        # Once grace_s elapses, flush proceeds and clears timer
+        self.assertTrue(grace.should_flush_empty(212.0, had_winner=True))
+        self.assertIsNone(grace.empty_since)
+        # Reset cancels pending grace window when a peer returns
+        self.assertFalse(grace.should_flush_empty(300.0, had_winner=True))
+        grace.reset()
+        self.assertIsNone(grace.empty_since)
+
+    def test_write_negotiated_only_writes_production_seen_for_prod_host(self):
+        import tempfile
+
+        mid_home = bytes.fromhex("0102030405060708")
+        other = hd.PeerHub("xiaomi-gateway-hub1-0003", "XiaoQiang.local.", "192.168.1.51", 18883, 0x14, 200000003, mid_home, (209, 0, 0))
+        prod = hd.PeerHub("xiaomi-gateway-hub1-0001", "XiaoQiang.local.", "192.168.1.202", 18883, 0x14, 100000001, mid_home, (192, 0, 0))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "data" / "local").mkdir(parents=True)
+            with mock.patch.object(hd.mdns_advertise, "_write_production_seen") as mock_seen:
+                hd._write_negotiated(root, other, "192.168.1.202")
+                mock_seen.assert_not_called()
+                hd._write_negotiated(root, prod, "192.168.1.202")
+                mock_seen.assert_called_once_with("192.168.1.202")
+
 
 if __name__ == "__main__":
     unittest.main()
