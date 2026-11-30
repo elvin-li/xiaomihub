@@ -15,6 +15,7 @@ for _p in (ROOT / "lib", ROOT / "ot", ROOT):
         sys.path.insert(0, str(_p))
 
 import ble_gateway as bg  # noqa: E402
+import ble_mesh_proxy as bmp  # noqa: E402
 
 try:
     from cryptography.hazmat.primitives.ciphers.aead import AESCCM  # noqa: F401
@@ -186,6 +187,142 @@ class BleGatewayStateTests(unittest.TestCase):
         self.assertEqual(bg.main(["--bogus"]), 2)
         with mock.patch.dict(os.environ, {"XH_OFFLINE": "1"}, clear=False):
             self.assertEqual(bg.serve_forever(), 0)
+
+    def test_rssi_min_filter_and_mesh2_lifecycle_purges_keys(self):
+        st = bg.BleGatewayState()
+        st.apply_config({"enabled": True, "rssi_min": -80, "mesh_enabled": False})
+        weak = bg.parse_mibeacon(_build_mibeacon_v5(mac="02:00:00:00:00:CC", pdid=2038), rssi=-95)
+        assert weak is not None
+        self.assertEqual(st.ingest_frame(weak, now=1.0, wall_ts=1700000001), [])
+        # Weak frame dropped before queuing cloud auth
+        self.assertEqual(st.tick(now=10.0, wall_ts=1700000010), [])
+        self.assertEqual(st.build_props_rpc()["params"]["group_mesh_ability"], 0)
+
+        # Enable Mesh 2.0 -> requests _sync.ble_mesh_ctl_info
+        st.apply_config({"enabled": True, "mesh_enabled": True})
+        out = st.tick(now=20.0, wall_ts=1700000020)
+        self.assertTrue(any(r["method"] == "_sync.ble_mesh_ctl_info" for r in out))
+        if _HAS_CRYPTO:
+            rid = [r["id"] for r in out if r["method"] == "_sync.ble_mesh_ctl_info"][0]
+            nk_hex = "f7a2a44f8e8a8029064f173ddc1e2b00"
+            ak_hex = "3216d1509884b533248541792b877f98"
+            follow = st.handle_downlink(
+                {
+                    "id": rid,
+                    "result": {
+                        "iv_index": "00000005",
+                        "uni_address": 0x0001,
+                        "ctl_group_address": 0xC000,
+                        "primary_netkey": {"id": "0", "key": nk_hex},
+                        "ctl_appkey": {"id": "0", "key": ak_hex, "bind_id": "0"},
+                    },
+                },
+                now=21.0,
+                wall_ts=1700000021,
+            )
+            self.assertTrue(st.mesh.keys_ready)
+            self.assertEqual(follow[0]["params"]["group_mesh_ability"], 1)
+            # Sanitized config for scanner carries ONLY NetworkID, never raw keys
+            mcfg = st.build_mesh_cfg_msg()
+            self.assertTrue(mcfg["enabled"])
+            self.assertEqual(mcfg["network_id"], "ff046958233db014")
+            self.assertNotIn(nk_hex, json.dumps(mcfg))
+            self.assertNotIn(ak_hex, json.dumps(mcfg))
+
+            # Proxy connect triggers encrypted Blacklist filter write
+            reps = st.handle_scanner_proxy_msg({"op": "proxy_state", "connected": True, "count": 2, "rssi": -66})
+            self.assertEqual(len(reps), 1)
+            self.assertEqual(reps[0]["op"], "proxy_tx")
+            self.assertTrue(reps[0]["chunks"])
+
+            # Disabling Mesh 2.0 purges NetKey & AppKey from memory immediately
+            st.apply_config({"enabled": True, "mesh_enabled": False})
+            self.assertFalse(st.mesh.keys_ready)
+            self.assertEqual(st.mesh.net_key, b"")
+            self.assertEqual(st.mesh.app_key, b"")
+
+
+class BleMeshProxyCryptoTests(unittest.TestCase):
+    @unittest.skipUnless(_HAS_CRYPTO, "cryptography not installed")
+    def test_sig_mesh_appendix_a_test_vectors(self):
+        # Bluetooth SIG Mesh Profile v1.0.1 Appendix A.1 / A.3 / A.4 / A.5
+        self.assertEqual(bmp.s1(b"test").hex(), "b73cefbd641ef2ea598c2b6efb62f79c")
+        nk = bytes.fromhex("f7a2a44f8e8a8029064f173ddc1e2b00")
+        nid, enc_k, priv_k = bmp.k2(nk, b"\x00")
+        self.assertEqual(nid, 0x7F)
+        self.assertEqual(enc_k.hex(), "9f589181a0f50de73c8070c7a6d27f46")
+        self.assertEqual(priv_k.hex(), "4c715bd4a64b938f99b453351653124f")
+        self.assertEqual(bmp.k3(nk).hex(), "ff046958233db014")
+        ak = bytes.fromhex("3216d1509884b533248541792b877f98")
+        self.assertEqual(bmp.k4(ak), 0x38)
+
+    @unittest.skipUnless(_HAS_CRYPTO, "cryptography not installed")
+    def test_proxy_network_id_sar_and_access_roundtrip(self):
+        nk = bytes.fromhex("f7a2a44f8e8a8029064f173ddc1e2b00")
+        ak = bytes.fromhex("3216d1509884b533248541792b877f98")
+        net_id = bmp.k3(nk)
+        self.assertTrue(bmp.match_proxy_service_data(b"\x00" + net_id, net_id))
+        self.assertFalse(bmp.match_proxy_service_data(b"\x00" + b"\x11" * 8, net_id))
+
+        tx = bmp.BleMeshProxyState()
+        rx = bmp.BleMeshProxyState()
+        ctl_info = {
+            "iv_index": "00000010",
+            "uni_address": 0x0010,
+            "ctl_group_address": 0xC000,
+            "primary_netkey": {"id": "0", "key": nk.hex()},
+            "ctl_appkey": {"id": "0", "key": ak.hex(), "bind_id": "0"},
+        }
+        self.assertTrue(tx.load_ctl_info(ctl_info, seq_seed=100))
+        self.assertTrue(rx.load_ctl_info(ctl_info, seq_seed=200))
+
+        # 1. Unsegmented Xiaomi 0x038F MIOT status round-trip via GATT Proxy SAR (MTU=23)
+        access_short = bmp.OP_MIOT_STATUS + bytes([2, 1, 1])
+        chunks = tx.build_mesh_access_tx(0x0022, access_short, mtu=23)
+        self.assertGreaterEqual(len(chunks), 1)
+        got = []
+        for c in chunks:
+            got.extend(rx.ingest_proxy_chunk(c))
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["kind"], "miot_status")
+        self.assertEqual(got[0]["siid"], 2)
+        self.assertEqual(got[0]["piid"], 1)
+        self.assertEqual(got[0]["data_hex"], "01")
+
+        # 2. Segmented Access message (>11 bytes) round-trip
+        access_long = bmp.OP_MIOT_EVENT + bytes([3, 4]) + bytes(range(14))
+        seg_chunks = tx.build_mesh_access_tx(0x0022, access_long, mtu=23)
+        self.assertGreater(len(seg_chunks), 2)
+        got_long = []
+        for c in seg_chunks:
+            got_long.extend(rx.ingest_proxy_chunk(c))
+        self.assertEqual(len(got_long), 1)
+        self.assertEqual(got_long[0]["kind"], "miot_event")
+        self.assertEqual(got_long[0]["siid"], 3)
+        self.assertEqual(got_long[0]["eiid"], 4)
+        self.assertEqual(got_long[0]["data_hex"], bytes(range(14)).hex())
+
+        # 3. Proxy Config Blacklist PDU decrypts with Proxy Nonce (0x03)
+        cfg_chunks = tx.build_proxy_set_filter_blacklist(mtu=23)
+        asm = bmp.ProxySarAssembler()
+        res = None
+        for c in cfg_chunks:
+            res = asm.feed(c)
+        self.assertIsNotNone(res)
+        assert res is not None
+        mtype, payload = res
+        self.assertEqual(mtype, bmp.PROXY_MSG_CONFIG)
+        dec = bmp.decrypt_network_pdu(
+            payload,
+            nid=rx.nid,
+            enc_key=rx.enc_key,
+            priv_key=rx.priv_key,
+            iv_index=rx.iv_index,
+            is_proxy_config=True,
+        )
+        self.assertIsNotNone(dec)
+        assert dec is not None
+        self.assertEqual(dec.transport_pdu, bytes([bmp.PROXY_CFG_SET_FILTER_TYPE, bmp.PROXY_FILTER_BLACKLIST]))
 
 
 if __name__ == "__main__":

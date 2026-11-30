@@ -46,6 +46,31 @@ class BleScannerTests(unittest.TestCase):
         self.assertTrue(dedup.allow("02:00:00:00:00:AA", 2, now=10.6))
         self.assertTrue(dedup.allow("02:00:00:00:00:AA", 1, now=12.5))
 
+    def test_mesh_proxy_service_data_match_and_best_picker(self):
+        net_id = bytes.fromhex("ff046958233db014")
+        raw_ok = b"\x00" + net_id
+        raw_other = b"\x00" + b"\x22" * 8
+        svc = bs.extract_mesh_proxy_service_data({"00001828-0000-1000-8000-00805f9b34fb": raw_ok})
+        self.assertEqual(svc, raw_ok)
+        self.assertTrue(bs.match_network_id(svc, net_id))
+        self.assertFalse(bs.match_network_id(raw_other, net_id))
+
+        proxies = {
+            "weak": ("dev-weak", "lamp-far", -96, 100.0),
+            "stale": ("dev-stale", "lamp-old", -50, 10.0),
+            "mid": ("dev-mid", "yeelink-mid", -74, 100.0),
+            "strong": ("dev-strong", "mi-plug-near", -62, 100.0),
+        }
+        picked = bs._pick_best_proxy(proxies, rssi_min=-85, name_filter="", now=105.0)
+        self.assertIsNotNone(picked)
+        assert picked is not None
+        self.assertEqual(picked[0], "strong")
+
+        picked_filt = bs._pick_best_proxy(proxies, rssi_min=-85, name_filter="yeelink", now=105.0)
+        self.assertIsNotNone(picked_filt)
+        assert picked_filt is not None
+        self.assertEqual(picked_filt[0], "mid")
+
     def test_help_bad_arg_and_offline(self):
         self.assertEqual(bs.main(["--help"]), 0)
         self.assertEqual(bs.main(["--bogus"]), 2)

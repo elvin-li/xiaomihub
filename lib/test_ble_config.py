@@ -1,0 +1,140 @@
+"""Offline unit tests for lib/ble_config.py (BLE + Mesh 2.0 runtime store)."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "lib") not in sys.path:
+    sys.path.insert(0, str(ROOT / "lib"))
+
+import ble_config  # noqa: E402
+
+
+class BleConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg_path = Path(self.tmp.name) / "ble-gateway.json"
+        self.env_patch = mock.patch.dict(
+            os.environ,
+            {"XH_BLE_CONFIG_PATH": str(self.cfg_path)},
+            clear=False,
+        )
+        self.env_patch.start()
+
+    def tearDown(self):
+        self.env_patch.stop()
+        self.tmp.cleanup()
+
+    def test_defaults_standard_ble_on_and_mesh2_off(self):
+        with mock.patch.object(ble_config.lanplane, "open_gate", return_value=False):
+            cfg = ble_config.load_config()
+        self.assertTrue(cfg["enabled"])
+        self.assertFalse(cfg["mesh_enabled"])
+        self.assertEqual(cfg["rssi_min"], ble_config.DEFAULT_RSSI_MIN)
+        self.assertEqual(cfg["keepalive_s"], ble_config.DEFAULT_KEEPALIVE_S)
+        self.assertEqual(cfg["offline_s"], ble_config.DEFAULT_OFFLINE_S)
+        self.assertEqual(cfg["mesh_proxy_rssi_min"], ble_config.DEFAULT_MESH_PROXY_RSSI_MIN)
+        self.assertEqual(cfg["mesh_proxy_filter"], "")
+        self.assertEqual(cfg["mesh_reconnect_s"], ble_config.DEFAULT_MESH_RECONNECT_S)
+        self.assertEqual(cfg["source"], "default")
+
+    def test_save_and_reload_roundtrip_and_partial_merge(self):
+        with mock.patch.object(ble_config.lanplane, "open_gate", return_value=False):
+            saved = ble_config.save_config(
+                {
+                    "mesh_enabled": True,
+                    "rssi_min": -88,
+                    "mesh_proxy_filter": "yeelink-lamp\n",
+                    "unknown_extra_field": "ignored",
+                }
+            )
+            self.assertTrue(saved["enabled"])
+            self.assertTrue(saved["mesh_enabled"])
+            self.assertEqual(saved["rssi_min"], -88)
+            self.assertEqual(saved["mesh_proxy_filter"], "yeelink-lamp")
+            self.assertEqual(saved["source"], "file")
+            self.assertNotIn("unknown_extra_field", saved)
+
+            raw = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+            self.assertNotIn("unknown_extra_field", raw)
+
+            # Partial update preserves mesh_enabled & rssi_min
+            saved2 = ble_config.save_config({"enabled": False})
+            self.assertFalse(saved2["enabled"])
+            self.assertTrue(saved2["mesh_enabled"])
+            self.assertEqual(saved2["rssi_min"], -88)
+
+    def test_validation_rejects_invalid_types_and_bounds(self):
+        bad_cases = [
+            {"enabled": "maybe"},
+            {"mesh_enabled": 2},
+            {"rssi_min": True},
+            {"rssi_min": -10},
+            {"rssi_min": -150},
+            {"keepalive_s": 5},
+            {"keepalive_s": 900},
+            {"offline_s": 100},
+            {"keepalive_s": 400, "offline_s": 350},
+            {"mesh_proxy_rssi_min": -20},
+            {"mesh_reconnect_s": 3},
+            {"mesh_proxy_filter": "x" * 65},
+            {"mesh_proxy_filter": 123},
+        ]
+        for body in bad_cases:
+            with self.subTest(body=body):
+                with self.assertRaises(ValueError):
+                    ble_config.validate_config(body)
+
+    def test_refuses_symlink_config_target(self):
+        real = Path(self.tmp.name) / "real.json"
+        real.write_text("{}\n", encoding="utf-8")
+        self.cfg_path.symlink_to(real)
+        with self.assertRaises(OSError):
+            ble_config.save_config({"mesh_enabled": True})
+
+    def test_status_roundtrip_sanitizes_control_chars(self):
+        ble_config.write_gateway_status(
+            running=True,
+            connected=True,
+            authed_count=6,
+            events_sent=12,
+            keepalives_sent=24,
+            frames_rx=50,
+            last_event_ts=1700000100,
+            mesh_active=True,
+            mesh_keys_ready=True,
+            mesh_proxy_connected=True,
+            mesh_proxy_count=3,
+            mesh_proxy_rssi=-68,
+            mesh_rx_pdus=7,
+            mesh_tx_pdus=2,
+            mesh_events_sent=4,
+            mesh_error="ok\x00\nline",
+        )
+        ble_config.write_scanner_status(
+            scanning=True,
+            bleak_available=True,
+            frames_tx=48,
+            error="warn\r\nerr",
+            proxy_connected=True,
+            proxy_count=3,
+            proxy_rssi=-68,
+        )
+        st = ble_config.read_status()
+        self.assertTrue(st["running"])
+        self.assertEqual(st["authed_count"], 6)
+        self.assertTrue(st["mesh_active"])
+        self.assertTrue(st["mesh_proxy_connected"])
+        self.assertEqual(st["mesh_proxy_rssi"], -68)
+        self.assertEqual(st["mesh_error"], "okline")
+        self.assertEqual(st["scanner_error"], "warnerr")
+
+
+if __name__ == "__main__":
+    unittest.main()

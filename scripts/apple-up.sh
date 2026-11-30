@@ -216,9 +216,8 @@ do_up() {
   if xh_gate_open miio_udp_54321; then
     set -- "$@" -p "127.0.0.1:15432:15432/udp"
   fi
-  if xh_gate_open ble_mesh; then
-    set -- "$@" -p "127.0.0.1:15433:15433/udp"
-  fi
+  # Loopback-only bridges for standard BLE (default ON) & optional Mesh 2.0 GATT Proxy (default OFF, :18088)
+  set -- "$@" -p "127.0.0.1:15433:15433/udp" -p "127.0.0.1:15434:15434"
   if ! xh_gate_open mosquitto_18883; then
     set -- "$@" -p "127.0.0.1:18884:18883"
   fi

@@ -16,11 +16,13 @@ Mirrors 192.168.1.202's /cgi-bin/luci surface (see luci/xqluci-surface.yaml):
   POST ;stok=<t>/api/xqnetwork/add_mesh_node   403 mesh join disabled
   GET  ;stok=<t>/api/xqsystem/miio_ot      local extension: handshake state
   POST ;stok=<t>/api/xqsystem/miio_ot      local extension: write identity
-  GET  /identity                           填写身份 + 重置 Mesh
+  GET  /identity                           填写身份 + 重置 Mesh + 蓝牙/Mesh 2.0 配置
   POST /identity                           write identity (loopback or stok)
   GET  /api/state                          identity + mesh public state
   POST /api/save                           write identity (loopback or stok)
   POST /api/mesh-reset                     reset Mesh role, keep DID
+  GET  /api/ble-gateway                    BLE + Mesh 2.0 gateway config & sanitized status
+  POST /api/ble-gateway                    save BLE + Mesh 2.0 gateway config (loopback or stok)
 
 Values come from identity/current (lib/identity_store.py), never from 202.
 Mesh GETs (scan_mesh_node / get_mesh_info) stay router-only via mesh_view.
@@ -207,6 +209,7 @@ from mesh_view import (  # noqa: E402
     live_devices,
     snapshot,
 )
+import ble_config  # noqa: E402
 import mesh_role  # noqa: E402
 
 def _identity_root(default: Path) -> Path:
@@ -2180,38 +2183,93 @@ def validate_identity(body: dict) -> None:
         raise ValueError(f"invalid mac {_shown(mac)}: expected aa:bb:cc:dd:ee:ff")
 
 
+def ble_gateway_state() -> dict:
+    """Public BLE + experimental Mesh 2.0 gateway config and sanitized status."""
+    try:
+        return ble_config.public_payload()
+    except Exception:  # noqa: BLE001
+        cfg = ble_config.default_config()
+        cfg["status"] = {}
+        return cfg
+
+
+def save_ble_gateway(body: dict) -> dict:
+    """Validate and persist BLE + Mesh 2.0 runtime config (never touches hub.yaml)."""
+    ble_config.save_config(body)
+    return ble_config.public_payload()
+
+
 IDENTITY_HTML = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>填写身份</title>
+<title>填写身份与蓝牙配置</title>
 <style>
-  :root { color-scheme: light dark; }
-  body { font: 15px/1.45 -apple-system, BlinkMacSystemFont, sans-serif; margin: 32px auto; max-width: 40rem; padding: 0 16px; }
-  h1 { font-size: 1.25rem; font-weight: 600; margin: 0 0 8px; }
-  p, label, .hint { color: CanvasText; }
-  .hint { opacity: .7; font-size: 13px; margin: 0 0 20px; }
+  :root { color-scheme: light dark; --accent: #1769e0; --focus: #d35400; }
+  body { font: 15px/1.45 -apple-system, BlinkMacSystemFont, sans-serif; margin: 28px auto; max-width: 42rem; padding: 0 16px 40px; }
+  h1 { font-size: 1.3rem; font-weight: 600; margin: 0 0 8px; }
+  h2 { font-size: 1.1rem; font-weight: 600; margin: 0 0 8px; }
+  p, label, legend, .hint { color: CanvasText; }
+  .hint { opacity: .74; font-size: 13px; margin: 0 0 14px; }
+  .warn { font-size: 13px; margin: 4px 0 8px; padding: 10px 12px; border-radius: 6px; border: 1px solid color-mix(in srgb, #b45309 45%, Canvas); background: color-mix(in srgb, #f59e0b 12%, Canvas); }
+  .card { margin-top: 24px; padding-top: 20px; border-top: 1px solid color-mix(in srgb, CanvasText 16%, Canvas); }
+  .auth-bar { margin: 0 0 18px; padding: 12px 14px; border-radius: 8px; border: 1px solid color-mix(in srgb, CanvasText 18%, Canvas); background: color-mix(in srgb, CanvasText 4%, Canvas); }
+  .auth-bar[hidden] { display: none; }
   form { display: grid; gap: 12px; }
+  fieldset { display: grid; gap: 10px; margin: 0; padding: 12px; border-radius: 8px; border: 1px solid color-mix(in srgb, CanvasText 16%, Canvas); }
+  legend { font-size: 13px; font-weight: 600; padding: 0 6px; }
+  .field { display: grid; gap: 4px; font-size: 13px; }
+  .field-hint { opacity: .68; font-size: 12px; }
   label { display: grid; gap: 4px; font-size: 13px; }
-  input[type=text], input[type=password] { font: inherit; padding: 8px 10px; border: 1px solid color-mix(in srgb, CanvasText 20%, Canvas); border-radius: 6px; background: Canvas; }
-  .row { display: flex; gap: 16px; flex-wrap: wrap; align-items: center; }
-  button { font: inherit; padding: 8px 14px; border-radius: 6px; border: 1px solid color-mix(in srgb, CanvasText 25%, Canvas); background: Canvas; cursor: pointer; }
+  input[type=text], input[type=password], input[type=number] {
+    font: inherit; font-size: max(1rem, 1em); padding: 8px 10px;
+    border: 1px solid color-mix(in srgb, CanvasText 24%, Canvas);
+    border-radius: 6px; background: Canvas; color: CanvasText; box-sizing: border-box;
+  }
+  input:focus-visible, button:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+  input:user-invalid { border-color: #b42318; }
+  input[type="checkbox"][switch] { accent-color: var(--accent); margin: 0; cursor: pointer; }
+  input[type="checkbox"][switch]:focus-visible { outline: 3px solid var(--focus); outline-offset: 4px; }
+  .switch-row { display: flex; gap: 10px; align-items: center; }
+  .switch-row label { display: inline; font-size: 14px; font-weight: 500; cursor: pointer; }
+  .grid-2 { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+  button {
+    font: inherit; font-size: max(1rem, 1em); padding: 8px 14px; min-height: 40px;
+    border-radius: 6px; border: 1px solid color-mix(in srgb, CanvasText 25%, Canvas);
+    background: Canvas; color: CanvasText; cursor: pointer;
+  }
   button.primary { background: color-mix(in srgb, CanvasText 88%, Canvas); color: Canvas; border-color: transparent; }
-  #msg { min-height: 1.4em; font-size: 13px; }
+  button:disabled { opacity: .55; cursor: wait; }
+  #msg, #ble-msg, #auth-msg { min-height: 1.4em; font-size: 13px; margin: 0; }
   .ok { color: #1b7f3a; }
   .err { color: #b42318; }
 </style>
 </head>
 <body>
-<h1>填写身份</h1>
+<section class="auth-bar" id="auth-box" hidden aria-labelledby="auth-heading">
+  <h2 id="auth-heading">管理密码解锁</h2>
+  <p class="hint">通过局域网或容器端口映射保存配置时，需先用管理密码解锁当前标签页（默认见 hub.yaml <code>identity.default_admin_password</code>）。</p>
+  <form id="auth-form" method="POST" aria-labelledby="auth-heading">
+    <div class="row">
+      <label for="auth-pwd" style="flex:1 1 14rem;">管理密码
+        <input id="auth-pwd" name="admin_password" type="password" autocomplete="current-password" required>
+      </label>
+      <button class="primary" type="submit" id="auth-btn" style="align-self:end;">解锁</button>
+    </div>
+    <p id="auth-msg" role="status" aria-live="polite"></p>
+  </form>
+</section>
+
+<h1 id="identity-heading">填写身份</h1>
 <p class="hint">本机 miio_client 身份。只写本机 sidecar 的身份槽，给 ot_service 的 <code>request_dinfo</code> 用。请填写独立备用路由器的身份，切勿填写正在服役的主路由 DID / 密钥。密钥不会出现在页面回显里。</p>
-<form id="f">
-  <label>DID <input name="did" type="text" autocomplete="off" placeholder="备用路由的 DID，不要填生产主路由 DID"></label>
-  <label>型号 <input name="model" type="text" value="xiaomi.router.rd08"></label>
-  <label>厂商 <input name="vendor" type="text" value="xiaomi"></label>
-  <label>WAN MAC <input name="mac" type="text" placeholder="aa:bb:cc:dd:ee:ff"></label>
-  <label>来源主机 <input name="source_host" type="text" placeholder="备用路由 IP（切勿填生产主路由 IP）"></label>
+<form id="f" action="/api/save" method="POST" aria-labelledby="identity-heading">
+  <label>DID <input name="did" type="text" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="备用路由的 DID，不要填生产主路由 DID"></label>
+  <label>型号 <input name="model" type="text" value="xiaomi.router.rd08" autocorrect="off" autocapitalize="none" spellcheck="false"></label>
+  <label>厂商 <input name="vendor" type="text" value="xiaomi" autocorrect="off" autocapitalize="none" spellcheck="false"></label>
+  <label>WAN MAC <input name="mac" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="aa:bb:cc:dd:ee:ff"></label>
+  <label>来源主机 <input name="source_host" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="备用路由 IP（切勿填生产主路由 IP）"></label>
   <label>miot_key（出厂，可留空保持原值）<input name="miot_key" type="password" autocomplete="new-password"></label>
   <label>token（可留空保持原值）<input name="token" type="password" autocomplete="new-password"></label>
   <label>管理密码（米家绑定要填这个；留空保持原值；默认见 hub.yaml <code>identity.default_admin_password</code>）<input name="luci_password" type="password" autocomplete="new-password"></label>
@@ -2221,19 +2279,175 @@ IDENTITY_HTML = """<!DOCTYPE html>
   <p class="hint" id="flags"></p>
   <p class="hint" id="mesh-flags"></p>
   <div class="row">
-    <button class="primary" type="submit">写入 identity/current</button>
+    <button class="primary" type="submit" id="id-save">写入 identity/current</button>
     <button type="button" id="reload">重新载入</button>
     <button type="button" id="mesh-reset">重置 Mesh</button>
+    <button type="button" id="show-auth">管理解锁</button>
   </div>
-  <p id="msg"></p>
+  <p id="msg" role="status" aria-live="polite"></p>
 </form>
+
+<section class="card" aria-labelledby="ble-heading">
+  <h2 id="ble-heading">蓝牙网关与 BLE Mesh 2.0</h2>
+  <p class="hint">配置实时生效，无需重启容器（仅写入 <code>data/local/ble-gateway.json</code>，不改写 <code>hub.yaml</code>）。普通蓝牙广播补盲默认开启，BLE Mesh 2.0 默认关闭。</p>
+  <form id="ble-form" action="/api/ble-gateway" method="POST" aria-labelledby="ble-heading">
+    <div class="switch-row">
+      <input id="ble-enabled" name="enabled" type="checkbox" switch checked>
+      <label for="ble-enabled">启用普通蓝牙广播网关（MiBeacon 传感器补盲，默认开启）</label>
+    </div>
+    <fieldset>
+      <legend>普通蓝牙（MiBeacon）参数</legend>
+      <div class="grid-2">
+        <div class="field">
+          <label for="ble-rssi">最小信号阈值 RSSI (dBm)</label>
+          <input id="ble-rssi" name="rssi_min" type="number" inputmode="numeric" min="-120" max="-30" step="1" value="-95" aria-describedby="ble-rssi-hint" required>
+          <span id="ble-rssi-hint" class="field-hint">范围 -120 ~ -30，默认 -95</span>
+        </div>
+        <div class="field">
+          <label for="ble-ka">心跳间隔 (秒)</label>
+          <input id="ble-ka" name="keepalive_s" type="number" inputmode="numeric" min="30" max="600" step="1" value="60" aria-describedby="ble-ka-hint" required>
+          <span id="ble-ka-hint" class="field-hint">范围 30 ~ 600，默认 60</span>
+        </div>
+        <div class="field">
+          <label for="ble-off">离线超时 (秒)</label>
+          <input id="ble-off" name="offline_s" type="number" inputmode="numeric" min="300" max="7200" step="1" value="1200" aria-describedby="ble-off-hint" required>
+          <span id="ble-off-hint" class="field-hint">范围 300 ~ 7200，默认 1200</span>
+        </div>
+      </div>
+    </fieldset>
+
+    <div class="switch-row" style="margin-top:6px;">
+      <input id="mesh-enabled" name="mesh_enabled" type="checkbox" switch>
+      <label for="mesh-enabled">启用 BLE Mesh 2.0 代理通道（实验性 GATT Proxy 0x1828，默认关闭）</label>
+    </div>
+    <p class="warn">默认关闭。开启后将向云端拉取本家 Mesh NetKey/AppKey（仅驻内存、绝不落盘），按 <code>k3(NetKey)</code> 校验本家网络后经 GATT Proxy 长连一台常供电节点。注意：多数 Mesh 设备仅支持单 GATT 连接槽，家里已有硬件小米中枢路由时建议保持关闭。</p>
+    <fieldset>
+      <legend>BLE Mesh 2.0 代理参数</legend>
+      <div class="grid-2">
+        <div class="field">
+          <label for="mesh-rssi">代理节点最小信号阈值 RSSI (dBm)</label>
+          <input id="mesh-rssi" name="mesh_proxy_rssi_min" type="number" inputmode="numeric" min="-110" max="-30" step="1" value="-85" aria-describedby="mesh-rssi-hint" required>
+          <span id="mesh-rssi-hint" class="field-hint">范围 -110 ~ -30，默认 -85</span>
+        </div>
+        <div class="field">
+          <label for="mesh-reconn">代理重连间隔 (秒)</label>
+          <input id="mesh-reconn" name="mesh_reconnect_s" type="number" inputmode="numeric" min="10" max="300" step="1" value="30" aria-describedby="mesh-reconn-hint" required>
+          <span id="mesh-reconn-hint" class="field-hint">范围 10 ~ 300，默认 30</span>
+        </div>
+      </div>
+      <div class="field">
+        <label for="mesh-filter">指定代理节点过滤（可选）</label>
+        <input id="mesh-filter" name="mesh_proxy_filter" type="text" maxlength="64" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="mesh-filter-hint" placeholder="留空自动选择信号最强的本家 0x1828 代理节点">
+        <span id="mesh-filter-hint" class="field-hint">可填代理设备名称或本地标识子串（最多 64 字符），留空自动选择。</span>
+      </div>
+    </fieldset>
+
+    <p class="hint" id="ble-status" role="status" aria-live="polite" style="margin:0;"></p>
+    <p class="hint" id="mesh-status" role="status" aria-live="polite" style="margin:0;"></p>
+    <div class="row">
+      <button class="primary" type="submit" id="ble-save">保存蓝牙配置</button>
+      <button type="button" id="ble-reload">刷新蓝牙状态</button>
+    </div>
+    <p id="ble-msg" role="status" aria-live="polite"></p>
+  </form>
+</section>
+
 <script>
 const $ = (n) => document.querySelector(n);
+const XQ_KEY = 'a2ffa5c9be07488bbb04a3a47d3c5f6a';
+let stok = '';
+try { stok = sessionStorage.getItem('xh_stok') || ''; } catch (_) {}
+
+function apiUrl(path) {
+  return stok ? '/;stok=' + encodeURIComponent(stok) + path : path;
+}
+
+// Pure-JS SHA-256 (FIPS 180-4) so login works on plain HTTP LAN origins where crypto.subtle is absent.
+function sha256Hex(str) {
+  const bytes = new TextEncoder().encode(str);
+  const K = [
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+  ];
+  const H = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+  const bitLen = bytes.length * 8;
+  const padLen = ((bytes.length + 9 + 63) >> 6) << 6;
+  const buf = new Uint8Array(padLen);
+  buf.set(bytes);
+  buf[bytes.length] = 0x80;
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000), false);
+  dv.setUint32(padLen - 4, bitLen >>> 0, false);
+  const W = new Uint32Array(64);
+  for (let off = 0; off < padLen; off += 64) {
+    for (let i = 0; i < 16; i++) W[i] = dv.getUint32(off + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const s0 = ((W[i-15]>>>7)|(W[i-15]<<25)) ^ ((W[i-15]>>>18)|(W[i-15]<<14)) ^ (W[i-15]>>>3);
+      const s1 = ((W[i-2]>>>17)|(W[i-2]<<15)) ^ ((W[i-2]>>>19)|(W[i-2]<<13)) ^ (W[i-2]>>>10);
+      W[i] = (W[i-16] + s0 + W[i-7] + s1) >>> 0;
+    }
+    let [a,b,c,d,e,f,g,h] = H;
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e>>>6)|(e<<26)) ^ ((e>>>11)|(e<<21)) ^ ((e>>>25)|(e<<7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + K[i] + W[i]) >>> 0;
+      const S0 = ((a>>>2)|(a<<30)) ^ ((a>>>13)|(a<<19)) ^ ((a>>>22)|(a<<10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0;
+      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    H[0]=(H[0]+a)>>>0; H[1]=(H[1]+b)>>>0; H[2]=(H[2]+c)>>>0; H[3]=(H[3]+d)>>>0;
+    H[4]=(H[4]+e)>>>0; H[5]=(H[5]+f)>>>0; H[6]=(H[6]+g)>>>0; H[7]=(H[7]+h)>>>0;
+  }
+  return H.map((v) => v.toString(16).padStart(8, '0')).join('');
+}
+
+function promptAuth(reason) {
+  stok = '';
+  try { sessionStorage.removeItem('xh_stok'); } catch (_) {}
+  $('#auth-box').hidden = false;
+  $('#auth-msg').className = 'err';
+  $('#auth-msg').textContent = reason || '请先输入管理密码解锁。';
+  $('#auth-pwd').focus();
+}
+
 function meshLine(s) {
   return 'Mesh 角色 ' + (s.mesh_role || '') + ' · ' + (s.mesh_reason || '') +
     ' · CAP ' + (s.cap_detected ? 'detected' : 'no') +
     ' · join_gate ' + (s.join_gate ? 'on' : 'off');
 }
+
+function renderBleStatus(b) {
+  const st = b.status || {};
+  const bleText = b.enabled
+    ? ('普通蓝牙: ' + (st.running ? (st.connected ? '运行中（已连 miio_client）' : '运行中（等待 miio_client）') : '启动中') +
+       ' · 已授权 ' + (st.authed_count || 0) + ' 个子设备 · 事件 ' + (st.events_sent || 0) +
+       ' · 心跳 ' + (st.keepalives_sent || 0) +
+       ' · 扫描器 ' + (st.scanner_active ? ('在线 (转发 ' + (st.scanner_frames_tx || 0) + ' 帧)') :
+         (st.bleak_available === false ? '未安装 bleak' : '待机')))
+    : '普通蓝牙: 已关闭';
+  $('#ble-status').textContent = bleText + (st.scanner_error ? (' · 扫描提示: ' + st.scanner_error) : '');
+
+  let meshText = 'BLE Mesh 2.0: 已关闭（默认）';
+  if (b.mesh_enabled) {
+    const keyPart = st.mesh_keys_ready ? '密钥已就绪' : '等待云端密钥';
+    const proxyPart = st.mesh_proxy_connected
+      ? ('GATT 代理已连接 (' + (st.mesh_proxy_rssi || 0) + ' dBm)')
+      : ('未连接代理 (发现 ' + (st.mesh_proxy_count || 0) + ' 个本家候选)');
+    meshText = 'BLE Mesh 2.0: 已开启 · ' + keyPart + ' · ' + proxyPart +
+      ' · 收 ' + (st.mesh_rx_pdus || 0) + ' / 发 ' + (st.mesh_tx_pdus || 0) + ' 包';
+    if (st.mesh_error) meshText += ' · ' + st.mesh_error;
+  }
+  $('#mesh-status').textContent = meshText;
+}
+
 async function load() {
   const s = await (await fetch('/api/state')).json();
   for (const k of ['did','model','vendor','mac','source_host']) $('[name='+k+']').value = s[k] || '';
@@ -2244,28 +2458,165 @@ async function load() {
   $('#flags').textContent = '密钥: ' + (s.has_key ? '已存' : '无') + ' · token: ' + (s.has_token ? '已存' : '无') + ' · 管理密码: ' + (s.has_luci_password ? '已存' : '无') + ' · 生产主路由 DID 默认拒绝';
   $('#mesh-flags').textContent = meshLine(s);
 }
-$('#reload').onclick = () => load().catch((e) => { $('#msg').className = 'err'; $('#msg').textContent = e; });
-$('#mesh-reset').onclick = async () => {
-  $('#msg').textContent = '重置 Mesh…';
-  const r = await fetch('/api/mesh-reset', { method: 'POST' });
-  const j = await r.json();
-  $('#msg').className = r.ok ? 'ok' : 'err';
-  $('#msg').textContent = r.ok ? '已重置 Mesh 角色（DID 保留）。' : (j.error || j.msg || '失败');
-  if (r.ok) load();
-};
-$('#f').onsubmit = async (ev) => {
+
+async function loadBle() {
+  const b = await (await fetch('/api/ble-gateway')).json();
+  $('#ble-enabled').checked = !!b.enabled;
+  $('#ble-rssi').value = b.rssi_min ?? -95;
+  $('#ble-ka').value = b.keepalive_s ?? 60;
+  $('#ble-off').value = b.offline_s ?? 1200;
+  $('#mesh-enabled').checked = !!b.mesh_enabled;
+  $('#mesh-rssi').value = b.mesh_proxy_rssi_min ?? -85;
+  $('#mesh-reconn').value = b.mesh_reconnect_s ?? 30;
+  $('#mesh-filter').value = b.mesh_proxy_filter || '';
+  renderBleStatus(b);
+}
+
+$('#show-auth').addEventListener('click', () => {
+  $('#auth-box').hidden = !$('#auth-box').hidden;
+  if (!$('#auth-box').hidden) $('#auth-pwd').focus();
+});
+
+$('#auth-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
+  const btn = $('#auth-btn');
+  const pwd = $('#auth-pwd').value;
+  if (!pwd) return;
+  btn.disabled = true;
+  $('#auth-msg').className = '';
+  $('#auth-msg').textContent = '验证中…';
+  try {
+    const nonce = '0_' + Math.floor(Date.now() / 1000) + '_' + Math.floor(Math.random() * 1000000);
+    const hash = sha256Hex(nonce + sha256Hex(pwd + XQ_KEY));
+    const r = await fetch('/cgi-bin/luci/api/xqsystem/login', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ username: 'admin', nonce, password: hash }),
+    });
+    const j = await r.json();
+    if (r.ok && j.code === 0 && j.token) {
+      stok = j.token;
+      try { sessionStorage.setItem('xh_stok', stok); } catch (_) {}
+      $('#auth-pwd').value = '';
+      $('#auth-msg').className = 'ok';
+      $('#auth-msg').textContent = '已解锁（当前标签页有效）。现在可以直接保存配置。';
+      $('#auth-box').hidden = true;
+    } else {
+      $('#auth-msg').className = 'err';
+      $('#auth-msg').textContent = j.msg || '密码错误，解锁失败';
+    }
+  } catch (e) {
+    $('#auth-msg').className = 'err';
+    $('#auth-msg').textContent = String(e);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('#reload').addEventListener('click', () => load().catch((e) => { $('#msg').className = 'err'; $('#msg').textContent = e; }));
+$('#ble-reload').addEventListener('click', () => loadBle().catch((e) => { $('#ble-msg').className = 'err'; $('#ble-msg').textContent = e; }));
+
+$('#mesh-reset').addEventListener('click', async () => {
+  $('#msg').className = '';
+  $('#msg').textContent = '重置 Mesh…';
+  const r = await fetch(apiUrl('/api/mesh-reset'), { method: 'POST' });
+  const j = await r.json();
+  if (j.code === 401) {
+    $('#msg').className = 'err';
+    $('#msg').textContent = '需要管理密码解锁后才能重置 Mesh。';
+    promptAuth('请先输入管理密码解锁，再点击重置 Mesh。');
+    return;
+  }
+  const ok = r.ok && !j.error && j.code !== 403 && j.code !== 503;
+  $('#msg').className = ok ? 'ok' : 'err';
+  $('#msg').textContent = ok ? '已重置 Mesh 角色（DID 保留）。' : (j.error || j.msg || '失败');
+  if (ok) load();
+});
+
+$('#f').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const btn = $('#id-save');
   const fd = new FormData(ev.target);
   const body = Object.fromEntries(fd.entries());
   body.bound = fd.has('bound');
+  btn.disabled = true;
+  $('#msg').className = '';
   $('#msg').textContent = '保存中…';
-  const r = await fetch('/api/save', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
-  const j = await r.json();
-  $('#msg').className = r.ok ? 'ok' : 'err';
-  $('#msg').textContent = r.ok ? '已写入。ot_host 下次 request_dinfo 会读到（不含密钥明文）。' : (j.error || j.msg || '失败');
-  if (r.ok) load();
-};
+  try {
+    const r = await fetch(apiUrl('/api/save'), {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body),
+    });
+    const j = await r.json();
+    if (j.code === 401) {
+      $('#msg').className = 'err';
+      $('#msg').textContent = '需要管理密码解锁后才能写入身份。';
+      promptAuth('请先输入管理密码解锁，再重新提交。');
+      return;
+    }
+    const ok = r.ok && !j.error;
+    $('#msg').className = ok ? 'ok' : 'err';
+    $('#msg').textContent = ok ? '已写入。ot_host 下次 request_dinfo 会读到（不含密钥明文）。' : (j.error || j.msg || '失败');
+    if (ok) load();
+  } catch (e) {
+    $('#msg').className = 'err';
+    $('#msg').textContent = String(e);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('#ble-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const form = ev.target;
+  if (!form.reportValidity()) return;
+  const btn = $('#ble-save');
+  const payload = {
+    enabled: $('#ble-enabled').checked,
+    rssi_min: Number($('#ble-rssi').value),
+    keepalive_s: Number($('#ble-ka').value),
+    offline_s: Number($('#ble-off').value),
+    mesh_enabled: $('#mesh-enabled').checked,
+    mesh_proxy_rssi_min: Number($('#mesh-rssi').value),
+    mesh_reconnect_s: Number($('#mesh-reconn').value),
+    mesh_proxy_filter: $('#mesh-filter').value.trim(),
+  };
+  btn.disabled = true;
+  $('#ble-msg').className = '';
+  $('#ble-msg').textContent = '保存蓝牙配置中…';
+  try {
+    const r = await fetch(apiUrl('/api/ble-gateway'), {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    const j = await r.json();
+    if (j.code === 401) {
+      $('#ble-msg').className = 'err';
+      $('#ble-msg').textContent = '需要管理密码解锁后才能保存蓝牙配置。';
+      promptAuth('请先输入管理密码解锁，再点击「保存蓝牙配置」。');
+      return;
+    }
+    const ok = r.ok && !j.error;
+    $('#ble-msg').className = ok ? 'ok' : 'err';
+    $('#ble-msg').textContent = ok
+      ? '已保存，约 2 秒内热生效（无需重启容器）。'
+      : (j.error || j.msg || '保存失败');
+    if (ok) {
+      renderBleStatus(j);
+      setTimeout(() => loadBle().catch(() => {}), 2500);
+    }
+  } catch (e) {
+    $('#ble-msg').className = 'err';
+    $('#ble-msg').textContent = String(e);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 load();
+loadBle();
 </script>
 </body>
 </html>
@@ -2756,6 +3107,23 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json(state)
 
+    def _ble_gateway_save(self, tok: str, body: dict) -> None:
+        if self._deny_identity_write(tok):
+            return
+        try:
+            state = save_ble_gateway(body)
+        except ValueError as exc:
+            msg = str(exc)
+            self._json({"code": 400, "error": msg, "msg": msg}, code=400)
+            return
+        except OSError as exc:
+            msg = f"ble gateway config could not be saved: {exc}"
+            access_log(msg)
+            self._json({"code": 503, "error": msg, "msg": msg}, code=503)
+            return
+        log("BLE gateway config written via luci shim")
+        self._json(state)
+
     # 202 answers HTTP 200 + code 401 for anything without a stok,
     # including paths that do not exist. Mirror that exactly.
     def _unauthorized(self) -> None:
@@ -2949,6 +3317,9 @@ class Handler(BaseHTTPRequestHandler):
         if api == "api/state" and not via_luci:
             self._json(public_state())
             return
+        if api == "api/ble-gateway" and not via_luci:
+            self._json(ble_gateway_state())
+            return
         if not stok_valid(tok):
             self._unauthorized()
             return
@@ -3016,6 +3387,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if api == "api/mesh-reset" and not via_luci:
             self._mesh_reset(tok)
+            return
+        if api == "api/ble-gateway" and not via_luci:
+            self._ble_gateway_save(tok, body)
             return
         if not stok_valid(tok):
             self._unauthorized()

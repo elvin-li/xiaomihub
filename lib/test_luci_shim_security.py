@@ -3136,5 +3136,89 @@ class SecretExposureTests(ShimServerTestCase):
         self.assertEqual(self.mod.password(), self.PASSWORD)
 
 
+class BleGatewayConfigRouteTests(ShimServerTestCase):
+    """Sidecar /api/ble-gateway route: defaults, validation, CSRF, and stok auth."""
+
+    def setUp(self):
+        super().setUp()
+        self._ble_cfg_env = os.environ.get("XH_BLE_CONFIG_PATH")
+        self._ble_cfg_path = Path(self.tmp.name) / "ble-gateway.json"
+        os.environ["XH_BLE_CONFIG_PATH"] = str(self._ble_cfg_path)
+
+    def tearDown(self):
+        if self._ble_cfg_env is None:
+            os.environ.pop("XH_BLE_CONFIG_PATH", None)
+        else:
+            os.environ["XH_BLE_CONFIG_PATH"] = self._ble_cfg_env
+        super().tearDown()
+
+    def test_get_defaults_standard_ble_on_and_mesh2_off(self):
+        conn = self._conn()
+        conn.request("GET", "/api/ble-gateway")
+        resp = conn.getresponse()
+        body = json.loads(resp.read())
+        conn.close()
+        self.assertEqual(resp.status, 200)
+        self.assertIs(body["enabled"], True)
+        self.assertIs(body["mesh_enabled"], False)
+        self.assertIn("status", body)
+
+    def test_post_updates_mesh2_config_and_leaves_hub_yaml_untouched(self):
+        hub_before = (ROOT / "hub.yaml").read_bytes()
+        resp, body = self._post_json(
+            "/api/ble-gateway",
+            {"mesh_enabled": True, "rssi_min": -90, "mesh_proxy_rssi_min": -80},
+        )
+        self.assertEqual(resp.status, 200)
+        self.assertIs(body["enabled"], True)
+        self.assertIs(body["mesh_enabled"], True)
+        self.assertEqual(body["rssi_min"], -90)
+        self.assertEqual(body["mesh_proxy_rssi_min"], -80)
+        self.assertEqual((ROOT / "hub.yaml").read_bytes(), hub_before)
+
+    def test_post_rejects_cross_origin_and_invalid_bounds(self):
+        resp, err = self._post_json(
+            "/api/ble-gateway",
+            {"mesh_enabled": True},
+            headers={"Origin": "http://evil.example"},
+        )
+        self.assertEqual(resp.status, 403)
+        self.assertIn("cross-origin", err.get("error") or "")
+        self.assertFalse(self._ble_cfg_path.exists())
+
+        resp2, err2 = self._post_json("/api/ble-gateway", {"rssi_min": -10})
+        self.assertEqual(resp2.status, 400)
+        self.assertIn("rssi_min", err2.get("error") or "")
+
+    def test_luci_prefix_rejected_and_stok_path_accepted(self):
+        conn = self._conn()
+        conn.request("GET", "/cgi-bin/luci/api/ble-gateway")
+        resp = conn.getresponse()
+        data = json.loads(resp.read())
+        conn.close()
+        self.assertEqual(data.get("code"), 401)
+
+        resp_p, data_p = self._post_json("/cgi-bin/luci/api/ble-gateway", {"mesh_enabled": True})
+        self.assertEqual(data_p.get("code"), 401)
+
+        tok = self.mod.new_stok()
+        resp_ok, saved = self._post_json(
+            f"/;stok={tok}/api/ble-gateway",
+            {"mesh_enabled": True},
+            headers={"Origin": "http://192.0.2.10:18088"},
+        )
+        self.assertEqual(resp_ok.status, 200)
+        self.assertIs(saved["mesh_enabled"], True)
+
+    def test_identity_page_renders_ble_and_mesh2_controls(self):
+        conn = self._conn()
+        conn.request("GET", "/identity")
+        page = conn.getresponse().read().decode("utf-8")
+        conn.close()
+        self.assertIn("ble-enabled", page)
+        self.assertIn("mesh-enabled", page)
+        self.assertIn("/api/ble-gateway", page)
+
+
 if __name__ == "__main__":
     unittest.main()

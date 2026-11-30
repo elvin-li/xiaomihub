@@ -600,8 +600,13 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 log(f"geek UI nginx started (single-process, port={geek_port})")
 
-        # 8. Optional MiBeacon BLE broadcast gateway (gated by lan_plane.ble_mesh)
-        if lanplane.open_gate("ble_mesh"):
+        # 8. MiBeacon BLE broadcast gateway (default ON) + experimental Mesh 2.0
+        #    GATT Proxy (default OFF; both live-configurable on :18088/identity).
+        ble_offline = any(
+            (os.environ.get(k) or "").strip().lower() in true_flags
+            for k in ("XH_OFFLINE", "XH_BLE_GATEWAY_OFFLINE")
+        )
+        if not ble_offline:
             import ble_gateway  # noqa: E402
 
             closers.append(ble_gateway.close)
@@ -613,7 +618,7 @@ def main(argv: list[str] | None = None) -> int:
                     daemon=True,
                 )
             )
-            log("ble_gateway started (MiBeacon UDP :15433 -> miio_client:54322)")
+            log("ble_gateway watcher started (standard BLE default ON; Mesh 2.0 default OFF, configurable on :18088)")
             if linux_host_mode:
                 import ble_scanner  # noqa: E402
 
