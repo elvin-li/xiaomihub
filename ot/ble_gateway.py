@@ -79,7 +79,7 @@ DEFAULT_MIIO_PORT = 54322
 DEFAULT_UDP_PORT = 15433
 DEFAULT_MESH_PORT = 15434
 _BT_GW_VERSION = "4.0.11_0016"
-_BT_GW_SDK_VER = "4.0.11_0007"
+_BT_GW_SDK_VER = "4.0.11_0000"
 _BT_GW_FEATURE = "BLE-CG-MG-PB1-OTA-GC-AC"
 _BT_GW_BUILD_INFO = "stable-4.0/V4.0.11-0-gfb4b359/2025-09-11-15:26:00"
 _FILTER_RSSI_DELTA = 20
@@ -406,6 +406,9 @@ class BleGatewayState:
         self._last_query_flush: float = 0.0
         self.props_acked: bool = False
         self._cap_acked: bool = False
+        self.ctl_info_acked: bool = False
+        self.ctl_uni_address: int = -1
+        self._started_at: float = 0.0
         self.bt_role_acked: int = 0
         # Layer 2 Mesh 1.0/2.0 control plane & provisioning state
         self._pending_mesh_queries: dict[tuple[str, object], dict] = {}
@@ -467,9 +470,13 @@ class BleGatewayState:
                 self.mesh.unprov_devs.clear()
         if not self.mesh_enabled:
             self._clear_mesh_runtime()
-        elif not self.mesh_prov_enabled:
-            self.prov.clear()
-            self.pending_scanner_ops.clear()
+        else:
+            if not prev_mesh and not self.mesh.keys_ready:
+                self.ctl_info_acked = False
+                self._last_mesh_ctl_req = -999.0
+            if not self.mesh_prov_enabled:
+                self.prov.clear()
+                self.pending_scanner_ops.clear()
         return self.enabled != prev_ble, (self.mesh_enabled != prev_mesh or self.mesh_prov_enabled != prev_prov)
 
     def next_id(self) -> int:
@@ -481,7 +488,6 @@ class BleGatewayState:
     def build_props_rpc(self) -> dict:
         rid = self.next_id()
         gw_on = self.enabled or self.mesh_enabled
-        mesh_ready = bool(self.mesh_enabled and self.mesh.keys_ready)
         self._inflight[rid] = ("props", "enable" if gw_on else "disable")
         return {
             "id": rid,
@@ -489,8 +495,8 @@ class BleGatewayState:
             "params": {
                 "ble_mesh_switch": "enable" if gw_on else "disable",
                 "ota_ble_ability": 1 if gw_on else 0,
-                "subdev_bind_support": 1 if (mesh_ready and self.mesh_prov_enabled) else 0,
-                "group_mesh_ability": 1 if mesh_ready else 0,
+                "subdev_bind_support": 1 if gw_on else 0,
+                "group_mesh_ability": 2 if gw_on else 0,
                 "auto_ota_ability": 1 if gw_on else 0,
                 "bt_gateway_version": _BT_GW_VERSION,
                 "bt_gateway_sdk_ver": _BT_GW_SDK_VER,
@@ -567,10 +573,31 @@ class BleGatewayState:
                 )
         return out
 
-    def build_mesh_ctl_info_rpc(self) -> dict:
+    def build_mesh_ctl_info_params(self, now: float = 0.0) -> dict:
+        """Build official RD08 `miio_bt` (`0x439eb0`) `_sync.ble_mesh_ctl_info` params."""
+        life = (
+            max(1, int(now - self._started_at))
+            if (self._started_at > 0.0 and now > self._started_at)
+            else 1
+        )
+        params: dict[str, object] = {
+            "uni_address": self.ctl_uni_address if self.ctl_uni_address > 0 else -1,
+            "life": life,
+            "cm_version": _BT_GW_SDK_VER,
+            "cm_commit_id": _BT_GW_BUILD_INFO,
+        }
+        if self.local_did:
+            params["did"] = self.local_did
+        return params
+
+    def build_mesh_ctl_info_rpc(self, now: float = 0.0) -> dict:
         rid = self.next_id()
         self._inflight[rid] = ("mesh_ctl_info", None)
-        return {"id": rid, "method": "_sync.ble_mesh_ctl_info", "params": {}}
+        return {
+            "id": rid,
+            "method": "_sync.ble_mesh_ctl_info",
+            "params": self.build_mesh_ctl_info_params(now),
+        }
 
     def build_mesh_cfg_msg(self) -> dict:
         """Sanitized config message for `lan/ble_scanner.py` (NO NetKey/AppKey!)."""
@@ -842,6 +869,9 @@ class BleGatewayState:
                                 },
                             }
                         )
+                    if (self.enabled or self.mesh_enabled) and not self.ctl_info_acked and self.local_did:
+                        self._last_mesh_ctl_req = now
+                        out.append(self.build_mesh_ctl_info_rpc(now))
             elif kind == "miot_capability":
                 if result is not None and not isinstance(msg.get("error"), dict):
                     self._cap_acked = True
@@ -865,12 +895,22 @@ class BleGatewayState:
                 elif isinstance(msg.get("error"), dict):
                     err = msg["error"]
                     log(f"keepalive error code={err.get('code')} msg={err.get('message')}")
-            elif kind == "mesh_ctl_info" and isinstance(result, dict) and self.mesh_enabled:
-                if self.mesh.load_ctl_info(result, seq_seed=max(1, wall_ts)):
-                    log("Mesh 1.0/2.0 keys loaded in RAM (NetworkID verified; GATT Proxy ready)")
-                    out.append(self.build_props_rpc())
-                else:
-                    log(f"Mesh ctl_info load failed: {self.mesh.last_error}")
+            elif kind == "mesh_ctl_info" and isinstance(result, dict):
+                uni_addr = result.get("uni_address")
+                if isinstance(uni_addr, int) and not isinstance(uni_addr, bool) and uni_addr > 0:
+                    self.ctl_uni_address = uni_addr
+                was_ctl_acked = self.ctl_info_acked
+                self.ctl_info_acked = True
+                if not was_ctl_acked:
+                    log(f"cloud _sync.ble_mesh_ctl_info accepted (uni_address={self.ctl_uni_address})")
+                if self.mesh_enabled:
+                    if self.mesh.load_ctl_info(result, seq_seed=max(1, wall_ts)):
+                        log("Mesh 1.0/2.0 keys loaded in RAM (NetworkID verified; GATT Proxy ready)")
+                        out.append(self.build_props_rpc())
+                    else:
+                        log(f"Mesh ctl_info load failed: {self.mesh.last_error}")
+                if not was_ctl_acked and wall_ts > 0 and (self.authed or (self.mesh_enabled and self.mesh.devices_by_did)):
+                    out.extend(self.build_snapshot_keepalive_rpcs(wall_ts))
             elif kind == "mesh_query_dev" and self.mesh_enabled and isinstance(meta, tuple) and len(meta) == 2:
                 qkey, rssi = meta
                 self._mesh_queries_inflight.discard(qkey)
@@ -1595,12 +1635,18 @@ class BleGatewayState:
             out.extend(self.pending_cloud_rpcs)
             self.pending_cloud_rpcs.clear()
 
+        # Register BLE/Mesh gateway controller node via _sync.ble_mesh_ctl_info
+        if self.enabled and not self.mesh_enabled and self.local_did and not self.ctl_info_acked:
+            if (now - self._last_mesh_ctl_req) >= _MESH_CTL_RETRY_S:
+                self._last_mesh_ctl_req = now
+                out.append(self.build_mesh_ctl_info_rpc(now))
+
         # Layer 2: Fetch Mesh NetKey/AppKey + device queries + provisioning + keepalive/offline
         if self.mesh_enabled:
             if not self.mesh.keys_ready:
                 if (now - self._last_mesh_ctl_req) >= _MESH_CTL_RETRY_S:
                     self._last_mesh_ctl_req = now
-                    out.append(self.build_mesh_ctl_info_rpc())
+                    out.append(self.build_mesh_ctl_info_rpc(now))
             else:
                 if self.mesh_prov_enabled:
                     s_ops, c_rpcs = self.prov.tick(now, next_id_fn=self.next_id)
@@ -1836,12 +1882,14 @@ def serve_forever(
 
     listen_port = udp_port if udp_port is not None else _udp_port()
     mesh_listen_port = _mesh_port()
+    started_mono = time.monotonic()
     state = BleGatewayState(local_did=_read_local_did())
+    state._started_at = started_mono
     state.apply_config(ble_config.load_config())
     mips_bridge = mips_bt_bridge.MipsBtBridge(
         state,
         bt_gw_version=_BT_GW_VERSION,
-        started_at=time.monotonic(),
+        started_at=started_mono,
     )
 
     udp_sock: socket.socket | None = None
@@ -1974,6 +2022,7 @@ def serve_forever(
                 tcp_sock.sendall(_encode(state.build_props_rpc()))
                 connected_at = time.monotonic()
                 state.props_acked = False
+                state.ctl_info_acked = False
                 state.bt_role_acked = 0
                 last_cfg_check = connected_at
                 last_status_flush = connected_at

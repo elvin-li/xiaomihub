@@ -68,6 +68,7 @@ from mesh.backends.xiaomi_cab import (  # noqa: E402
     tls_context,
 )
 from hubconf import get as _hub_get  # noqa: E402
+from identity_store import is_production_did  # noqa: E402
 import lanplane  # noqa: E402
 
 from mesh.tbus_netapi import (  # noqa: E402
@@ -101,6 +102,8 @@ POLL_S = 1.0
 _DINFO_PATH = Path(__file__).resolve().parents[1] / "identity" / "current" / "dinfo.json"
 _DINFO_MAX_BYTES = 1 << 20
 _SN_MAX = 256
+_DID_MAX_DIGITS = 20
+_ROUTER_NAME_MAX = 64
 _QUIRE_METHODS = frozenset({"whc_quire", "quire_request"})
 _IGNORE_RE_METHODS = frozenset(
     {"whc_sync", "access", "smartcontroller", "wifictl_sync"}
@@ -285,13 +288,60 @@ def load_optional_bound(path: Path | None = None) -> bool:
     return _dinfo_dict(path).get("bound") is True
 
 
+def report_did(value: object = None) -> str:
+    """Spare decimal DID digits, or "". Never the production DID. Never logs."""
+    if isinstance(value, bool) or value is None:
+        return ""
+    if isinstance(value, int):
+        text = str(value)
+    elif isinstance(value, str):
+        text = value.strip()
+    else:
+        return ""
+    if not text or not text.isascii() or not text.isdigit():
+        return ""
+    if len(text) > _DID_MAX_DIGITS:
+        return ""
+    if is_production_did(text):
+        return ""
+    n = int(text)
+    if n <= 0:
+        return ""
+    canonical = str(n)
+    if is_production_did(canonical):
+        return ""
+    return canonical
+
+
+def load_optional_did(path: Path | None = None) -> str:
+    """Spare decimal DID from dinfo.json, or "". Never logs the value."""
+    return report_did(_dinfo_dict(path).get("did"))
+
+
+def load_optional_router_name(path: Path | None = None) -> str:
+    """ASCII `routername` from dinfo.json, or "". Never logs."""
+    name = _dinfo_dict(path).get("routername")
+    if not isinstance(name, str):
+        return ""
+    name = name.strip()
+    if not name or len(name) > _ROUTER_NAME_MAX or not name.isascii():
+        return ""
+    if any(ord(c) < 32 or ord(c) == 127 for c in name):
+        return ""
+    return name
+
+
 def _local_hex(identity: NetapiIdentity, tag: str, n: int) -> str:
     material = f"{identity.wanmac}{identity.ip}{tag}".encode("utf-8")
     return hashlib.sha256(material).hexdigest()[:n]
 
 
 def description_payload(
-    identity: NetapiIdentity, *, sn: str = "", bound: bool = False
+    identity: NetapiIdentity,
+    *,
+    sn: str = "",
+    bound: bool = False,
+    did: object = "",
 ) -> dict:
     body: dict = {
         "bind_status": 1,
@@ -320,15 +370,25 @@ def description_payload(
     }
     if sn:
         body["sn"] = sn
+    # Spare identity DID for CAP/App Mesh-to-MiHome association (never production DID).
+    reported = report_did(did)
+    if reported:
+        body["did"] = int(reported)
     return body
 
 
 def description_message(
-    identity: NetapiIdentity, *, sn: str = "", bound: bool = False
+    identity: NetapiIdentity,
+    *,
+    sn: str = "",
+    bound: bool = False,
+    did: object = "",
 ) -> dict:
     return {
         "method": "description",
-        "payload": _dumps_inner(description_payload(identity, sn=sn, bound=bound)),
+        "payload": _dumps_inner(
+            description_payload(identity, sn=sn, bound=bound, did=did)
+        ),
     }
 
 
@@ -373,7 +433,10 @@ def _read_eth_speed() -> str:
 
 
 def topo_info_payload(
-    identity: NetapiIdentity, *, magic: int | None = None
+    identity: NetapiIdentity,
+    *,
+    magic: int | None = None,
+    router_name: str = "",
 ) -> dict | None:
     """Inner `topo_info_response` object, or None when uplink MAC is unusable."""
     uplink_mac = _cap_uplink_mac()
@@ -381,6 +444,7 @@ def topo_info_payload(
         return None
     lan_mac = canonicalize_mac(identity.wanmac).upper()
     ssid_b64 = _b64_ascii(_SSID_PLAIN)
+    rname = router_name.strip() if router_name and router_name.isascii() else _ROUTER_NAME_PLAIN
     empty = ""
     info = {
         "lan_mac": lan_mac,
@@ -388,7 +452,7 @@ def topo_info_payload(
         "backhaul_ap_bssid_5g": lan_mac,
         "uplink_mac": uplink_mac,
         "snr": 0,
-        "router_name": _b64_ascii(_ROUTER_NAME_PLAIN),
+        "router_name": _b64_ascii(rname),
         "supp_new_topo": 1,
         "eth_link_rate": _read_eth_speed(),
         "bssid_2g": lan_mac,
@@ -412,9 +476,12 @@ def topo_info_payload(
 
 
 def topo_info_response_message(
-    identity: NetapiIdentity, *, magic: int | None = None
+    identity: NetapiIdentity,
+    *,
+    magic: int | None = None,
+    router_name: str = "",
 ) -> dict | None:
-    inner = topo_info_payload(identity, magic=magic)
+    inner = topo_info_payload(identity, magic=magic, router_name=router_name)
     if inner is None:
         return None
     return {
@@ -761,8 +828,12 @@ def _publish_topo_info_response(
     topics: tuple[str, ...],
     identity: NetapiIdentity,
     payload: bytes,
+    *,
+    router_name: str = "",
 ) -> None:
-    msg = topo_info_response_message(identity, magic=_request_magic(payload))
+    msg = topo_info_response_message(
+        identity, magic=_request_magic(payload), router_name=router_name
+    )
     if msg is None:
         log(
             "topo_info_request skipped: "
@@ -777,6 +848,8 @@ def _on_incoming_publish(
     packet: bytes,
     topics: tuple[str, ...],
     identity: NetapiIdentity,
+    *,
+    router_name: str = "",
 ) -> None:
     try:
         topic, payload = parse_publish(packet)
@@ -788,7 +861,9 @@ def _on_incoming_publish(
             _publish_messages(sock, topics, (quire_response_message(identity),))
             return
         if method == _TOPO_INFO_REQUEST:
-            _publish_topo_info_response(sock, topics, identity, payload)
+            _publish_topo_info_response(
+                sock, topics, identity, payload, router_name=router_name
+            )
             return
         return
     if topic == re_identity_topic(identity):
@@ -796,7 +871,9 @@ def _on_incoming_publish(
         if method in _IGNORE_RE_METHODS:
             return
         if method == _TOPO_INFO_REQUEST:
-            _publish_topo_info_response(sock, topics, identity, payload)
+            _publish_topo_info_response(
+                sock, topics, identity, payload, router_name=router_name
+            )
             return
         return
 
@@ -812,6 +889,8 @@ def run_session(
     cap_host: str = "",
     sn: str | None = None,
     bound: bool | None = None,
+    did: object | None = None,
+    router_name: str | None = None,
 ) -> int:
     """CONNECT / SUBSCRIBE / PUBLISH, then idle until `stop` unless `once`."""
     username, password = creds
@@ -836,13 +915,18 @@ def run_session(
         raise RuntimeError("mqtt: no SUBACK")
     parse_suback(suback_re)
     topics = publish_topics(cap_host=cap_host, cap_mac=cap_mac)
+    use_disk_dinfo = sn is None
     if sn is None:
         sn = load_optional_sn()
     if bound is None:
-        bound = load_optional_bound()
+        bound = load_optional_bound() if use_disk_dinfo else False
+    if did is None:
+        did = load_optional_did() if use_disk_dinfo else ""
+    if router_name is None:
+        router_name = load_optional_router_name() if use_disk_dinfo else ""
     messages = (
         quire_response_message(identity),
-        description_message(identity, sn=sn, bound=bound),
+        description_message(identity, sn=sn, bound=bound, did=did),
     )
     _publish_messages(sock, topics, messages)
     if not once:
@@ -861,7 +945,9 @@ def run_session(
             break
         if pkt is not None and (pkt[0] & 0xF0) == PUBLISH:
             try:
-                _on_incoming_publish(sock, pkt, topics, identity)
+                _on_incoming_publish(
+                    sock, pkt, topics, identity, router_name=router_name
+                )
             except OSError:
                 break
         now = time.monotonic()
@@ -870,7 +956,7 @@ def run_session(
                 _publish_messages(
                     sock,
                     topics,
-                    (description_message(identity, sn=sn, bound=bound),),
+                    (description_message(identity, sn=sn, bound=bound, did=did),),
                 )
             except OSError:
                 break

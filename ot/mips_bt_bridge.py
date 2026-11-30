@@ -66,7 +66,7 @@ _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _BT_SVC_VERSION = "3.1.4"
 _BT_SVC_BUILD = "2026-01-19-14"
 _DEFAULT_MODEL = "xiaomi.router.rd08"
-_DEFAULT_PDID = 15740
+_DEFAULT_PDID = 78860
 _DEFAULT_BT_GW_VERSION = "4.0.11_0016"
 
 _MAX_RX_BYTES = 256 * 1024
@@ -196,6 +196,7 @@ class MipsBtBridge:
         self._last_role_cloud_sent: float = -999.0
         self._last_snapshot_sent: float = -999.0
         self._info_ack_logged: bool = False
+        self._ctl_ack_logged: bool = False
         self._ka_ack_logged: bool = False
 
         self._msg_id: int = (int.from_bytes(os.urandom(4), "little") & 0x0FFFFFFF) or 1
@@ -349,6 +350,25 @@ class MipsBtBridge:
             self._last_info_report_at = now
             self._record_master_inflight(mid, "local.gateway_info_report", 1)
 
+    def _send_ctl_info_to_master(self, now: float) -> None:
+        if not self._mqtt_ready or self.role != 2:
+            return
+        if not (self.state.enabled or self.state.mesh_enabled):
+            return
+        did = self.local_did or self.state.local_did
+        if not did:
+            return
+        params = self.state.build_mesh_ctl_info_params(now)
+        params["did"] = did
+        rpc = {
+            "id": self.state.next_id(),
+            "method": "_sync.ble_mesh_ctl_info",
+            "params": params,
+        }
+        mid = self._publish_mips(_TOPIC_MASTER_REQ, rpc, reply_topic=_TOPIC_MASTER_ACK)
+        if mid:
+            self._record_master_inflight(mid, "_sync.ble_mesh_ctl_info", 1)
+
     def _send_snapshot_to_master(self, wall_ts: int, now: float = 0.0) -> int:
         if not self._mqtt_ready or self.role != 2 or wall_ts <= 0:
             return 0
@@ -406,6 +426,7 @@ class MipsBtBridge:
             log(f"HyperConnect role={rname} ({new_role})")
             self.master_registered = False
             self._info_ack_logged = False
+            self._ctl_ack_logged = False
             self._ka_ack_logged = False
             if new_role in (1, 2):
                 self.state.props_acked = False
@@ -414,6 +435,7 @@ class MipsBtBridge:
                 cloud_out.append(self._build_bt_gateway_changed_rpc(now))
         if new_role == 2 and (changed or (force_sync and (now - self._last_info_report_at) >= 5.0)):
             self._send_gateway_info_report(now)
+            self._send_ctl_info_to_master(now)
             snap_n = self._send_snapshot_to_master(wall_ts, now)
             if snap_n:
                 log(f"synced {snap_n} active BLE/Mesh sub-device(s) to Primary")
@@ -762,6 +784,13 @@ class MipsBtBridge:
                 self._info_ack_logged = True
                 gw_flag = 1 if (self.state.enabled or self.state.mesh_enabled) else 0
                 log(f"registered with Primary bt_service (role={self.role} gateway_flag={gw_flag})")
+        elif method == "_sync.ble_mesh_ctl_info" and isinstance(res, dict):
+            uni_addr = res.get("uni_address")
+            if isinstance(uni_addr, int) and not isinstance(uni_addr, bool) and uni_addr > 0:
+                self.state.ctl_uni_address = uni_addr
+            if not self._ctl_ack_logged:
+                self._ctl_ack_logged = True
+                log(f"Primary bt_service synced _sync.ble_mesh_ctl_info (uni_address={self.state.ctl_uni_address})")
         elif method == "_sync.ble_keep_alive" and isinstance(res, dict):
             intvl = res.get("intvl")
             if isinstance(intvl, (int, float)) and not isinstance(intvl, bool) and 60 <= intvl <= 86400:

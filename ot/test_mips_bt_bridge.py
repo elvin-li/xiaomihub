@@ -170,24 +170,40 @@ class MipsBtBridgeTests(unittest.TestCase):
             sent = hk.drain_client()
             master_msgs = [(msg, json.loads(msg.payload)) for _, topic, msg in sent if topic == "master/bt/rpcReq" and msg]
             methods = [body["method"] for _, body in master_msgs]
-            self.assertEqual(methods, ["local.gateway_info_report", "_sync.ble_keep_alive"])
+            self.assertEqual(
+                methods,
+                ["local.gateway_info_report", "_sync.ble_mesh_ctl_info", "_sync.ble_keep_alive"],
+            )
 
-            # Verify gateway_flag is integer 1 (NOT bool!) matching official miio_bt
+            # Verify gateway_flag is integer 1 (NOT bool!) and pdid=78860 matching official RD08
             reg_msg, reg_body = master_msgs[0]
             self.assertIs(type(reg_body["params"]["gateway_flag"]), int)
             self.assertEqual(reg_body["params"]["gateway_flag"], 1)
             self.assertEqual(reg_body["params"]["role"], 2)
             self.assertEqual(reg_body["params"]["model"], "xiaomi.router.rd08")
+            self.assertEqual(reg_body["params"]["pdid"], 78860)
             self.assertEqual(reg_msg.reply_topic, "local/bt/rpcAckGw")
 
+            ctl_msg, ctl_body = master_msgs[1]
+            self.assertEqual(ctl_body["params"]["did"], "300000003")
+            self.assertEqual(ctl_body["params"]["uni_address"], -1)
+            self.assertEqual(ctl_body["params"]["cm_version"], "4.0.11_0000")
+
             # Verify snapshot keepalive uses uptype=3
-            ka_msg, ka_body = master_msgs[1]
+            ka_msg, ka_body = master_msgs[2]
             self.assertEqual(ka_body["uptype"], 3)
             self.assertEqual(ka_body["params"][0]["did"], "blt.3.sensor01")
 
-            # Primary ACKs registration and returns a multi-gateway filter on keepalive ACK
+            # Primary ACKs registration, ctl_info, and returns a multi-gateway filter on keepalive ACK
             hk.publish_mips("local/bt/rpcAckGw", {"id": reg_body["id"], "result": ["ok"]}, msg_id=reg_msg.msg_id, now=13.0)
             self.assertTrue(hk.bridge.master_registered)
+            hk.publish_mips(
+                "local/bt/rpcAckGw",
+                {"id": ctl_body["id"], "result": {"uni_address": 163, "iv_index": "00000000"}},
+                msg_id=ctl_msg.msg_id,
+                now=13.2,
+            )
+            self.assertEqual(st.ctl_uni_address, 163)
             hk.publish_mips(
                 "local/bt/rpcAckGw",
                 {"id": ka_body["id"], "result": {"intvl": 1200, "filter": [{"did": "blt.3.sensor01", "ttl": 600}]}},

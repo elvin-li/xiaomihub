@@ -255,6 +255,19 @@ class PayloadTests(unittest.TestCase):
         self.assertEqual(payload["sn"], "UNITTESTSN")
         self.assertNotIn("UNITTESTSN", err.getvalue())
 
+    def test_description_includes_spare_did_and_rejects_production_did(self):
+        spare = "1990000423"
+        err = io.StringIO()
+        with redirect_stderr(err):
+            body = description_message(TEST_IDENT, did=spare)
+            prod_body = description_message(TEST_IDENT, did=PROD_DID)
+        payload = _inner_payload(body)
+        self.assertEqual(payload["did"], int(spare))
+        self.assertNotIn(spare, err.getvalue())
+        prod_payload = _inner_payload(prod_body)
+        self.assertNotIn("did", prod_payload)
+        self.assertNotIn(PROD_DID, json.dumps(prod_body))
+
     def test_description_bind_record_2_when_bound(self):
         body = description_message(TEST_IDENT, bound=True)
         payload = _inner_payload(body)

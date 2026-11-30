@@ -18,8 +18,11 @@ import json
 import os
 import signal
 import socket
+import sqlite3
+import stat
 import sys
 import threading
+import urllib.parse
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -60,7 +63,7 @@ from mesh.backends.xiaomi_cab import (  # noqa: E402
     shown_port,
 )
 import lanplane  # noqa: E402
-from identity_store import is_production_host  # noqa: E402
+from identity_store import is_production_did, is_production_host  # noqa: E402
 from miio_info import advertise_ip  # noqa: E402
 
 DEFAULT_BIND = "127.0.0.1"
@@ -196,10 +199,70 @@ def devid_from_mac(mac: str) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_DNS, f"xiaomihub.re.{key}"))
 
 
+def _synced_room_locale() -> str:
+    """Room name for the local spare DID from synced devInfo.db, or ""."""
+    dinfo_path = _ROOT / "identity" / "current" / "dinfo.json"
+    try:
+        fd = os.open(dinfo_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return ""
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return ""
+        raw = os.read(fd, 65536)
+    except OSError:
+        return ""
+    finally:
+        os.close(fd)
+    try:
+        dinfo = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, ValueError, RecursionError):
+        return ""
+    if not isinstance(dinfo, dict):
+        return ""
+    raw_did = dinfo.get("did")
+    did_str = str(raw_did).strip() if isinstance(raw_did, (int, str)) and not isinstance(raw_did, bool) else ""
+    if not did_str or not did_str.isascii() or not did_str.isdigit() or is_production_did(did_str):
+        return ""
+    data_raw = (os.environ.get("XH_DATA_DIR") or "").strip()
+    data_dir = Path(data_raw) if data_raw else (_ROOT / "data")
+    db_path = data_dir / "share" / "custom" / "devInfo" / "devInfo.db"
+    if not db_path.is_file() or db_path.is_symlink():
+        return ""
+    uri = f"file:{urllib.parse.quote(str(db_path))}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+        try:
+            row = conn.execute(
+                "SELECT room_name FROM device_v4 WHERE did IN (?, ?) LIMIT 1",
+                (did_str, json.dumps(did_str)),
+            ).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return ""
+    if not row or not isinstance(row[0], str):
+        return ""
+    room = row[0].strip()
+    if len(room) >= 2 and room[0] == '"' and room[-1] == '"':
+        try:
+            parsed = json.loads(room)
+            if isinstance(parsed, str):
+                room = parsed.strip()
+        except ValueError:
+            pass
+    if not room or len(room) > 64 or any(ord(c) < 32 for c in room):
+        return ""
+    return room
+
+
 def _locale() -> str:
-    raw = os.environ.get(_LOCALE_ENV, DEFAULT_LOCALE)
-    text = ("" if raw is None else str(raw)).strip()
-    return text or DEFAULT_LOCALE
+    if _LOCALE_ENV in os.environ:
+        text = str(os.environ.get(_LOCALE_ENV) or "").strip()
+        return text or DEFAULT_LOCALE
+    room = _synced_room_locale()
+    return room or DEFAULT_LOCALE
 
 
 @dataclass(frozen=True)

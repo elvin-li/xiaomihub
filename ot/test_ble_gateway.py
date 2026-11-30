@@ -216,7 +216,14 @@ class BleGatewayStateTests(unittest.TestCase):
         self.assertEqual(st.ingest_frame(weak, now=1.0, wall_ts=1700000001), [])
         # Weak frame dropped before queuing cloud auth
         self.assertEqual(st.tick(now=10.0, wall_ts=1700000010), [])
+        # Official RD08 miio_bt (0x414964..0x414a60) reports subdev_bind_support=1 & group_mesh_ability=2 when enabled
+        props_on = st.build_props_rpc()["params"]
+        self.assertEqual(props_on["subdev_bind_support"], 1)
+        self.assertEqual(props_on["group_mesh_ability"], 2)
+        self.assertEqual(props_on["bt_gateway_sdk_ver"], "4.0.11_0000")
+        st.apply_config({"enabled": False, "rssi_min": -80, "mesh_enabled": False})
         self.assertEqual(st.build_props_rpc()["params"]["group_mesh_ability"], 0)
+        self.assertEqual(st.build_props_rpc()["params"]["subdev_bind_support"], 0)
 
         # Enable Mesh 2.0 -> requests _sync.ble_mesh_ctl_info
         st.apply_config({"enabled": True, "mesh_enabled": True})
@@ -241,7 +248,7 @@ class BleGatewayStateTests(unittest.TestCase):
                 wall_ts=1700000021,
             )
             self.assertTrue(st.mesh.keys_ready)
-            self.assertEqual(follow[0]["params"]["group_mesh_ability"], 1)
+            self.assertEqual(follow[0]["params"]["group_mesh_ability"], 2)
             # Sanitized config for scanner carries ONLY NetworkID, never raw keys
             mcfg = st.build_mesh_cfg_msg()
             self.assertTrue(mcfg["enabled"])
@@ -682,10 +689,11 @@ class BleMeshControlPlaneTests(unittest.TestCase):
     @unittest.skipUnless(_HAS_CRYPTO, "cryptography not installed")
     def test_full_mesh_secure_gatt_provisioning_end_to_end(self):
         gw, ctl = self._make_mesh_gateway()
-        # Provisioning defaults OFF -> subdev_bind_support == 0
-        self.assertEqual(gw.build_props_rpc()["params"]["subdev_bind_support"], 0)
+        # Provisioning defaults OFF -> miot_scan_device stays gated until mesh_prov_enabled=True
+        self.assertFalse(gw.mesh_prov_enabled)
+        self.assertEqual(gw.build_props_rpc()["params"]["subdev_bind_support"], 1)
 
-        # Enable gateway provisioning (mesh_prov_enabled=True) -> subdev_bind_support == 1
+        # Enable gateway provisioning (mesh_prov_enabled=True)
         gw.apply_config({"enabled": True, "mesh_enabled": True, "mesh_prov_enabled": True})
         self.assertEqual(gw.build_props_rpc()["params"]["subdev_bind_support"], 1)
 
@@ -913,7 +921,9 @@ class BleMeshControlPlaneTests(unittest.TestCase):
             wall_ts=1700000010,
         )
         q_out = gw.tick(now=12.5, wall_ts=1700000012)
-        q_req = q_out[0]
+        ctl_req = [m for m in q_out if m["method"] == "_sync.ble_mesh_ctl_info"][0]
+        gw.handle_downlink({"id": ctl_req["id"], "result": {"uni_address": 163}}, now=12.8, wall_ts=1700000012)
+        q_req = [m for m in q_out if m["method"] == "_sync.ble_query_dev_list"][0]
         auth_out = gw.handle_downlink(
             {
                 "id": q_req["id"],
@@ -951,7 +961,10 @@ class BleMeshControlPlaneTests(unittest.TestCase):
         )
         assert f1 is not None
         gw.ingest_frame(f1, now=10.0, wall_ts=1700000010)
-        q = gw.tick(now=13.0, wall_ts=1700000013)[0]
+        q_batch = gw.tick(now=13.0, wall_ts=1700000013)
+        ctl_r = [m for m in q_batch if m["method"] == "_sync.ble_mesh_ctl_info"][0]
+        gw.handle_downlink({"id": ctl_r["id"], "result": {"uni_address": 163}}, now=13.2, wall_ts=1700000013)
+        q = [m for m in q_batch if m["method"] == "_sync.ble_query_dev_list"][0]
         auth = gw.handle_downlink(
             {
                 "id": q["id"],
@@ -1086,13 +1099,26 @@ class BleMeshControlPlaneTests(unittest.TestCase):
         self.assertEqual([len(s["params"]) for s in snaps], [10, 2])
         self.assertTrue(all(s["uptype"] == 3 and s["method"] == "_sync.ble_keep_alive" for s in snaps))
 
-        # Cloud props ACK marks props_acked and emits _sync.miot_capability
+        # Cloud props ACK marks props_acked and emits _sync.miot_capability + _sync.ble_mesh_ctl_info
         pr = gw.build_props_rpc()
         self.assertFalse(gw.props_acked)
         cap_out = gw.handle_downlink({"id": pr["id"], "result": "ok"}, now=25.0)
         self.assertTrue(gw.props_acked)
-        self.assertEqual([m["method"] for m in cap_out], ["_sync.miot_capability"])
+        self.assertEqual([m["method"] for m in cap_out], ["_sync.miot_capability", "_sync.ble_mesh_ctl_info"])
         self.assertEqual(cap_out[0]["params"]["list"], {"btConsistGroupSupport": 1})
+        self.assertEqual(cap_out[1]["params"]["did"], "200000002")
+        self.assertEqual(cap_out[1]["params"]["uni_address"], -1)
+        # Cloud ctl_info ACK while mesh_enabled=False records uni_address without loading Mesh keys, and pushes snapshot keepalives
+        ctl_follow = gw.handle_downlink(
+            {"id": cap_out[1]["id"], "result": {"uni_address": 163, "iv_index": "00000000"}},
+            now=25.5,
+            wall_ts=1700000125,
+        )
+        self.assertTrue(gw.ctl_info_acked)
+        self.assertEqual(gw.ctl_uni_address, 163)
+        self.assertFalse(gw.mesh.keys_ready)
+        self.assertEqual(len(ctl_follow), 2)
+        self.assertTrue(all(m["method"] == "_sync.ble_keep_alive" and m["uptype"] == 3 for m in ctl_follow))
 
 
 if __name__ == "__main__":
