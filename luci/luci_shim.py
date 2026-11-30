@@ -2318,11 +2318,11 @@ IDENTITY_HTML = """<!DOCTYPE html>
 
     <div class="switch-row" style="margin-top:6px;">
       <input id="mesh-enabled" name="mesh_enabled" type="checkbox" switch>
-      <label for="mesh-enabled">启用 BLE Mesh 2.0 代理通道（实验性 GATT Proxy 0x1828，默认关闭）</label>
+      <label for="mesh-enabled">启用 BLE Mesh 1.0 / 2.0 代理通道（实验性 GATT Proxy 0x1828，默认关闭）</label>
     </div>
-    <p class="warn">默认关闭。开启后将向云端拉取本家 Mesh NetKey/AppKey（仅驻内存、绝不落盘），按 <code>k3(NetKey)</code> 校验本家网络后经 GATT Proxy 长连一台常供电节点。注意：多数 Mesh 设备仅支持单 GATT 连接槽，家里已有硬件小米中枢路由时建议保持关闭。</p>
+    <p class="warn">默认关闭。开启后将向云端拉取本家 Mesh NetKey/AppKey（仅驻内存、绝不落盘），按 <code>k3(NetKey)</code> 校验本家网络后经 GATT Proxy 长连一台常供电节点，并自动映射子设备与 MIoT/SIG 控制指令。注意：多数 Mesh 设备仅支持单 GATT 连接槽，家里已有硬件小米中枢路由时建议保持关闭。</p>
     <fieldset>
-      <legend>BLE Mesh 2.0 代理参数</legend>
+      <legend>BLE Mesh 1.0 / 2.0 代理参数</legend>
       <div class="grid-2">
         <div class="field">
           <label for="mesh-rssi">代理节点最小信号阈值 RSSI (dBm)</label>
@@ -2435,14 +2435,16 @@ function renderBleStatus(b) {
     : '普通蓝牙: 已关闭';
   $('#ble-status').textContent = bleText + (st.scanner_error ? (' · 扫描提示: ' + st.scanner_error) : '');
 
-  let meshText = 'BLE Mesh 2.0: 已关闭（默认）';
+  let meshText = 'BLE Mesh 1.0/2.0: 已关闭（默认）';
   if (b.mesh_enabled) {
     const keyPart = st.mesh_keys_ready ? '密钥已就绪' : '等待云端密钥';
     const proxyPart = st.mesh_proxy_connected
       ? ('GATT 代理已连接 (' + (st.mesh_proxy_rssi || 0) + ' dBm)')
       : ('未连接代理 (发现 ' + (st.mesh_proxy_count || 0) + ' 个本家候选)');
-    meshText = 'BLE Mesh 2.0: 已开启 · ' + keyPart + ' · ' + proxyPart +
-      ' · 收 ' + (st.mesh_rx_pdus || 0) + ' / 发 ' + (st.mesh_tx_pdus || 0) + ' 包';
+    meshText = 'BLE Mesh 1.0/2.0: 已开启 · ' + keyPart + ' · ' + proxyPart +
+      ' · 已映射 ' + (st.mesh_dev_count || 0) + ' 个子设备 · 控制 ' + (st.mesh_cmds_sent || 0) +
+      ' 次 · 上报 ' + (st.mesh_events_sent || 0) + ' 次 · 收 ' + (st.mesh_rx_pdus || 0) +
+      ' / 发 ' + (st.mesh_tx_pdus || 0) + ' 包';
     if (st.mesh_error) meshText += ' · ' + st.mesh_error;
   }
   $('#mesh-status').textContent = meshText;

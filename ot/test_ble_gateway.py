@@ -343,5 +343,286 @@ class BleMeshProxyCryptoTests(unittest.TestCase):
         self.assertEqual(dec.transport_pdu, bytes([bmp.PROXY_CFG_SET_FILTER_TYPE, bmp.PROXY_FILTER_BLACKLIST]))
 
 
+class BleMeshControlPlaneTests(unittest.TestCase):
+    def _make_mesh_gateway(self, local_did: str = "100000999") -> tuple[bg.BleGatewayState, dict]:
+        nk_hex = "f7a2a44f8e8a8029064f173ddc1e2b00"
+        ak_hex = "3216d1509884b533248541792b877f98"
+        ctl = {
+            "iv_index": "00000010",
+            "uni_address": 0x0001,
+            "ctl_group_address": 0xC000,
+            "primary_netkey": {"id": "0", "key": nk_hex},
+            "ctl_appkey": {"id": "0", "key": ak_hex, "bind_id": "0"},
+        }
+        gw = bg.BleGatewayState(local_did=local_did)
+        gw.apply_config({"enabled": True, "mesh_enabled": True})
+        out = gw.tick(now=10.0, wall_ts=1700000010)
+        rid = [r["id"] for r in out if r["method"] == "_sync.ble_mesh_ctl_info"][0]
+        gw.handle_downlink({"id": rid, "result": ctl}, now=10.5, wall_ts=1700000010)
+        gw.handle_scanner_proxy_msg(
+            {"op": "proxy_state", "connected": True, "count": 1, "rssi": -62, "mtu": 69},
+            now=11.0,
+            wall_ts=1700000011,
+        )
+        return gw, ctl
+
+    @unittest.skipUnless(_HAS_CRYPTO, "cryptography not installed")
+    def test_mesh_discovery_spec_rules_set_properties_and_properties_changed(self):
+        gw, ctl = self._make_mesh_gateway()
+        # Simulated Mesh light node at primary unicast 0x00A4 (2 elements: 0x00A4, 0x00A5)
+        node = bmp.BleMeshProxyState()
+        node_ctl = dict(ctl, uni_address=0x00A4)
+        self.assertTrue(node.load_ctl_info(node_ctl, seq_seed=500))
+
+        # 1. Passive 0xFE95 Mesh beacon (is_mesh=True) triggers _sync.ble_mesh_query_dev
+        mac = "02:00:00:00:00:D1"
+        mac_le = bytes(int(x, 16) for x in mac.split(":"))[::-1]
+        raw_adv = struct.pack("<HHB", (5 << 12) | 0x0010 | 0x0080, 3169, 1) + mac_le
+        frame = bg.parse_mibeacon(raw_adv, rssi=-60)
+        assert frame is not None and frame.is_mesh
+        gw.ingest_frame(frame, now=12.0, wall_ts=1700000012)
+        q_out = gw.tick(now=14.0, wall_ts=1700000014)
+        q_mesh = [r for r in q_out if r["method"] == "_sync.ble_mesh_query_dev"]
+        self.assertEqual(len(q_mesh), 1)
+        self.assertEqual(q_mesh[0]["params"], {"mac": mac, "pdid": 3169})
+
+        # 2. Cloud returns device mapping -> gateway sends uptype=3 keepalive + format_rules page 0
+        f1 = gw.handle_downlink(
+            {
+                "id": q_mesh[0]["id"],
+                "result": {
+                    "pri_address": 0x00A4,
+                    "ele_num": 2,
+                    "did": "100009999",
+                    "pdid": 3169,
+                    "mac": mac,
+                    "mesh_type": 0,
+                },
+            },
+            now=14.5,
+            wall_ts=1700000014,
+        )
+        self.assertEqual([m["method"] for m in f1], ["_sync.ble_mesh_keep_alive", "_sync.ble_mesh_format_rules"])
+        self.assertEqual(f1[0]["uptype"], 3)
+        self.assertEqual(len(gw.mesh.devices_by_did), 1)
+        self.assertIn(0x00A4, gw.mesh.addr_to_dev)
+        self.assertIn(0x00A5, gw.mesh.addr_to_dev)
+
+        # 3. Cloud returns paginated format rules (SIG 8204/824E/8266 + Xiaomi C5 + element 1)
+        f2 = gw.handle_downlink(
+            {
+                "id": f1[1]["id"],
+                "result": {
+                    "pdid": 3169,
+                    "total": 5,
+                    "key": ["siid", "piid", "format", "intvl", "delta", "index", "notify"],
+                    "value": [
+                        [2, 1, "bool", 86400, 1, 0, "8204"],
+                        [2, 2, "uint8", 86400, 1, 0, "824E"],
+                    ],
+                },
+            },
+            now=15.0,
+            wall_ts=1700000015,
+        )
+        self.assertEqual(len(f2), 1)
+        self.assertEqual(f2[0]["params"]["offset"], 2)
+        gw.handle_downlink(
+            {
+                "id": f2[0]["id"],
+                "result": {
+                    "pdid": 3169,
+                    "total": 5,
+                    "key": ["siid", "piid", "format", "intvl", "delta", "index", "notify"],
+                    "value": [
+                        [2, 3, "uint16", 86400, 1, 0, "8266"],
+                        [3, 1, "uint8", 86400, 1, 0, "C5"],
+                        [4, 1, "bool", 86400, 1, 1, "8204"],
+                    ],
+                },
+            },
+            now=15.5,
+            wall_ts=1700000015,
+        )
+
+        # 4. Downlink set_properties -> encrypted SIG & Xiaomi PDUs decrypted by simulated Mesh node
+        gw.pending_proxy_tx.clear()
+        set_rep = gw.handle_downlink(
+            {
+                "id": 701,
+                "method": "set_properties",
+                "params": [
+                    {"did": "100009999", "siid": 2, "piid": 1, "value": True},
+                    {"did": "100009999", "siid": 2, "piid": 2, "value": 50},
+                    {"did": "100009999", "siid": 2, "piid": 3, "value": 4000},
+                    {"did": "100009999", "siid": 3, "piid": 1, "value": 3},
+                    {"did": "100009999", "siid": 4, "piid": 1, "value": False},
+                ],
+            },
+            now=16.0,
+            wall_ts=1700000016,
+        )
+        self.assertEqual(len(set_rep), 1)
+        self.assertEqual([r["code"] for r in set_rep[0]["result"]], [0, 0, 0, 0, 0])
+        self.assertEqual(gw.mesh.cmds_sent, 5)
+        decoded_at_node = []
+        for chunk in gw.pending_proxy_tx:
+            decoded_at_node.extend(node.ingest_proxy_chunk(chunk))
+        self.assertEqual(len(decoded_at_node), 5)
+        # 2.1 -> SIG Generic OnOff Set (8202) to 0x00A4
+        self.assertEqual(decoded_at_node[0]["opcode"], "8202")
+        self.assertEqual(decoded_at_node[0]["dst"], 0x00A4)
+        self.assertTrue(decoded_at_node[0]["data_hex"].startswith("01"))
+        # 2.2 -> SIG Light Lightness Set (824c) 50% -> 32768 (0x8000 LE = 0080)
+        self.assertEqual(decoded_at_node[1]["opcode"], "824c")
+        self.assertTrue(decoded_at_node[1]["data_hex"].startswith("0080"))
+        # 2.3 -> SIG Light CTL Temp Set (8264) 4000K (0x0FA0 LE = a00f0000)
+        self.assertEqual(decoded_at_node[2]["opcode"], "8264")
+        self.assertTrue(decoded_at_node[2]["data_hex"].startswith("a00f0000"))
+        # 3.1 -> Xiaomi 0x038F MIoT Set (c38f03) siid=3 piid=1 val=3
+        self.assertEqual(decoded_at_node[3]["opcode"], "c38f03")
+        self.assertTrue(decoded_at_node[3]["data_hex"].startswith("030103"))
+        # 4.1 -> element index 1 -> dst = 0x00A5, OnOff=0
+        self.assertEqual(decoded_at_node[4]["opcode"], "8202")
+        self.assertEqual(decoded_at_node[4]["dst"], 0x00A5)
+        self.assertTrue(decoded_at_node[4]["data_hex"].startswith("00"))
+
+        # 5. Simulated Mesh node sends encrypted status + event notifications -> gateway emits properties_changed & event_occured
+        tx_chunks: list[bytes] = []
+        tx_chunks.extend(node.build_mesh_access_tx(0x0001, bmp.OP_GEN_ONOFF_STATUS + b"\x01", mtu=69))
+        tx_chunks.extend(node.build_mesh_access_tx(0x0001, bmp.OP_LIGHTNESS_STATUS + struct.pack("<H", 32768), mtu=69))
+        tx_chunks.extend(node.build_mesh_access_tx(0x0001, bmp.OP_MIOT_STATUS + bytes([3, 1, 3]), mtu=69))
+        tx_chunks.extend(node.build_mesh_access_tx(0x0001, bmp.OP_MIOT_EVENT + bytes([5, 1]), mtu=69))
+        for c in tx_chunks:
+            gw.handle_scanner_proxy_msg({"op": "proxy_rx", "chunk": c.hex()}, now=17.0, wall_ts=1700000017)
+        uplink = gw.tick(now=17.5, wall_ts=1700000017)
+        prop_rpcs = [u for u in uplink if u["method"] == "properties_changed"]
+        evt_rpcs = [u for u in uplink if u["method"] == "event_occured"]
+        self.assertEqual(len(prop_rpcs), 3)
+        self.assertEqual(prop_rpcs[0]["params"], [{"did": "100009999", "siid": 2, "piid": 1, "value": True}])
+        self.assertEqual(prop_rpcs[1]["params"], [{"did": "100009999", "siid": 2, "piid": 2, "value": 50}])
+        self.assertEqual(prop_rpcs[2]["params"], [{"did": "100009999", "siid": 3, "piid": 1, "value": 3}])
+        self.assertEqual(len(evt_rpcs), 1)
+        self.assertEqual(evt_rpcs[0]["params"]["did"], "100009999")
+        self.assertEqual(evt_rpcs[0]["params"]["siid"], 5)
+        self.assertEqual(evt_rpcs[0]["params"]["eiid"], 1)
+
+    @unittest.skipUnless(_HAS_CRYPTO, "cryptography not installed")
+    def test_mesh_local_did_guard_unknown_did_parking_get_action_and_offline(self):
+        gw, ctl = self._make_mesh_gateway(local_did="100000999")
+        node = bmp.BleMeshProxyState()
+        self.assertTrue(node.load_ctl_info(dict(ctl, uni_address=0x00B0), seq_seed=600))
+
+        # 1. Router's own DID is NEVER intercepted (belongs to miio_spec_responder)
+        self.assertEqual(
+            gw.handle_downlink(
+                {"id": 801, "method": "set_properties", "params": [{"did": "100000999", "siid": 5, "piid": 1, "value": False}]},
+                now=20.0,
+                wall_ts=1700000020,
+            ),
+            [],
+        )
+
+        # 2. Unknown Mesh DID parks set_properties, queries cloud, loads rules, then executes automatically
+        park_out = gw.handle_downlink(
+            {"id": 802, "method": "set_properties", "params": [{"did": "100008888", "siid": 2, "piid": 1, "value": True}]},
+            now=21.0,
+            wall_ts=1700000021,
+        )
+        self.assertEqual([m["method"] for m in park_out], ["_sync.ble_mesh_query_dev"])
+        self.assertEqual(park_out[0]["params"], {"did": "100008888"})
+
+        after_q = gw.handle_downlink(
+            {
+                "id": park_out[0]["id"],
+                "result": {"pri_address": 0x00B0, "ele_num": 1, "did": "100008888", "pdid": 4001, "mac": "02:00:00:00:00:E1"},
+            },
+            now=21.2,
+            wall_ts=1700000021,
+        )
+        # Still waiting on format_rules before executing parked set_properties
+        rules_req = [m for m in after_q if m["method"] == "_sync.ble_mesh_format_rules"][0]
+        gw.pending_proxy_tx.clear()
+        after_rules = gw.handle_downlink(
+            {
+                "id": rules_req["id"],
+                "result": {
+                    "pdid": 4001,
+                    "total": 1,
+                    "key": ["siid", "piid", "format", "intvl", "delta", "index", "notify"],
+                    "value": [[2, 1, "bool", 86400, 1, 0, "8204"]],
+                },
+            },
+            now=21.4,
+            wall_ts=1700000021,
+        )
+        self.assertEqual(after_rules, [{"id": 802, "result": [{"did": "100008888", "siid": 2, "piid": 1, "code": 0}]}])
+        self.assertTrue(gw.pending_proxy_tx)
+
+        # 3. Live get_properties waits for 0x2ADE status reply
+        gw.pending_proxy_tx.clear()
+        self.assertEqual(
+            gw.handle_downlink(
+                {"id": 803, "method": "get_properties", "params": [{"did": "100008888", "siid": 2, "piid": 1}]},
+                now=22.0,
+                wall_ts=1700000022,
+            ),
+            [],
+        )
+        self.assertTrue(gw.pending_proxy_tx)
+        for c in node.build_mesh_access_tx(0x0001, bmp.OP_GEN_ONOFF_STATUS + b"\x00", mtu=69):
+            gw.handle_scanner_proxy_msg({"op": "proxy_rx", "chunk": c.hex()}, now=22.2, wall_ts=1700000022)
+        up = gw.tick(now=22.3, wall_ts=1700000022)
+        get_reps = [m for m in up if m.get("id") == 803]
+        self.assertEqual(get_reps, [{"id": 803, "result": [{"did": "100008888", "siid": 2, "piid": 1, "value": False, "code": 0}]}])
+
+        # 4. MIoT action transmits OP_MIOT_ACTION (0xCA 8F 03)
+        gw.pending_proxy_tx.clear()
+        act_rep = gw.handle_downlink(
+            {"id": 804, "method": "action", "params": {"did": "100008888", "siid": 2, "aiid": 1, "in": []}},
+            now=23.0,
+            wall_ts=1700000023,
+        )
+        self.assertEqual(act_rep, [{"id": 804, "result": {"did": "100008888", "siid": 2, "aiid": 1, "code": 0, "out": []}}])
+        act_dec = []
+        for c in gw.pending_proxy_tx:
+            act_dec.extend(node.ingest_proxy_chunk(c))
+        self.assertEqual(act_dec[0]["opcode"], "ca8f03")
+
+        # 5. Non-Mesh DID negative-cached cleanly without emitting competing error replies
+        non_mesh = gw.handle_downlink(
+            {"id": 805, "method": "set_properties", "params": [{"did": "zigbee.999", "siid": 2, "piid": 1, "value": True}]},
+            now=24.0,
+            wall_ts=1700000024,
+        )
+        self.assertEqual([m["method"] for m in non_mesh], ["_sync.ble_mesh_query_dev"])
+        self.assertEqual(
+            gw.handle_downlink({"id": non_mesh[0]["id"], "error": {"code": -7, "message": "not found"}}, now=24.2),
+            [],
+        )
+        self.assertEqual(
+            gw.handle_downlink(
+                {"id": 806, "method": "set_properties", "params": [{"did": "zigbee.999", "siid": 2, "piid": 1, "value": True}]},
+                now=25.0,
+            ),
+            [],
+        )
+
+        # 6. miIO.get_subdev_list filters mesh vs ble
+        m_list = gw.handle_downlink({"id": 807, "method": "miIO.get_subdev_list", "params": {"type": "mesh"}}, now=26.0)
+        self.assertEqual([d["did"] for d in m_list[0]["result"]["devices"]], ["100008888"])
+        b_list = gw.handle_downlink({"id": 808, "method": "miIO.get_subdev_list", "params": {"type": "ble"}}, now=26.0)
+        self.assertEqual(b_list[0]["result"]["devices"], [])
+
+        # 7. Periodic mesh keepalive (uptype=2) and offline eviction
+        ka_out = gw.tick(now=120.0, wall_ts=1700000120)
+        m_ka = [m for m in ka_out if m["method"] == "_sync.ble_mesh_keep_alive"]
+        self.assertEqual(len(m_ka), 1)
+        self.assertEqual(m_ka[0]["uptype"], 2)
+        off_out = gw.tick(now=2500.0, wall_ts=1700002500)
+        self.assertTrue(any(m["method"] == "_sync.ble_mesh_offline" for m in off_out))
+        self.assertEqual(len(gw.mesh.devices_by_did), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

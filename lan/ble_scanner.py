@@ -217,8 +217,8 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
         name = getattr(dev, "name", "") or getattr(adv, "local_name", "") or ""
         now = time.monotonic()
 
-        # Layer 1: passive 0xFE95 MiBeacon forwarding
-        if cfg["enabled"]:
+        # Layer 1 + Mesh discovery: passive 0xFE95 MiBeacon forwarding
+        if cfg["enabled"] or cfg["mesh_enabled"]:
             item = extract_mibeacon_datagram(sdata, rval, fallback_mac=addr)
             if item is not None:
                 mac, cnt, dgram = item

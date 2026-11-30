@@ -112,6 +112,8 @@ class BleConfigTests(unittest.TestCase):
             mesh_proxy_connected=True,
             mesh_proxy_count=3,
             mesh_proxy_rssi=-68,
+            mesh_dev_count=4,
+            mesh_cmds_sent=9,
             mesh_rx_pdus=7,
             mesh_tx_pdus=2,
             mesh_events_sent=4,
@@ -132,8 +134,28 @@ class BleConfigTests(unittest.TestCase):
         self.assertTrue(st["mesh_active"])
         self.assertTrue(st["mesh_proxy_connected"])
         self.assertEqual(st["mesh_proxy_rssi"], -68)
+        self.assertEqual(st["mesh_dev_count"], 4)
+        self.assertEqual(st["mesh_cmds_sent"], 9)
         self.assertEqual(st["mesh_error"], "okline")
         self.assertEqual(st["scanner_error"], "warnerr")
+
+        # When Mesh is inactive, mesh counters read back as zero
+        ble_config.write_gateway_status(
+            running=True,
+            connected=True,
+            authed_count=6,
+            events_sent=12,
+            keepalives_sent=24,
+            frames_rx=50,
+            last_event_ts=1700000100,
+            mesh_active=False,
+            mesh_dev_count=4,
+            mesh_cmds_sent=9,
+        )
+        st_off = ble_config.read_status()
+        self.assertFalse(st_off["mesh_active"])
+        self.assertEqual(st_off["mesh_dev_count"], 0)
+        self.assertEqual(st_off["mesh_cmds_sent"], 0)
 
 
 if __name__ == "__main__":

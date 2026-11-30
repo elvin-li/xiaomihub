@@ -16,7 +16,7 @@ Layer 1 — Standard MiBeacon BLE Broadcast Gateway (DEFAULT ON, configurable on
      using `beaconkey` (never persisted, never logged) and reports
      `_sync.ble_keep_alive`, `_sync.ble_dev_offline`, and `_async.ble_event`.
 
-Layer 2 — Experimental BLE Mesh 2.0 GATT Proxy Bridge (DEFAULT OFF, configurable on :18088):
+Layer 2 — Experimental BLE Mesh 1.0/2.0 GATT Proxy Control Plane (DEFAULT OFF, configurable on :18088):
   - Completely inactive when `mesh_enabled: false` (0 GATT connections, 0 Mesh
     key RPCs, `group_mesh_ability: 0`).
   - When explicitly enabled on `:18088/identity`:
@@ -25,8 +25,16 @@ Layer 2 — Experimental BLE Mesh 2.0 GATT Proxy Bridge (DEFAULT OFF, configurab
     2. Opens loopback TCP proxy bridge (`0.0.0.0:15434`) to `lan/ble_scanner.py`,
        sharing ONLY the public 8-byte `k3(NetKey)` Network ID (never raw keys).
     3. Sends encrypted SIG Mesh Proxy Config Blacklist filter upon connect,
-       decrypts incoming `0x2ADE` notifications, and relays outbound Mesh PDUs.
-    4. Purges all Mesh keys from RAM and closes `:15434` immediately when disabled.
+       maps child devices (`did <-> pri_address + elem_idx`) via
+       `_sync.ble_mesh_query_dev` and per-product MIoT/SIG spec rules via
+       `_sync.ble_mesh_format_rules`.
+    4. Bridges cloud/App `set_properties`, `get_properties`, and `action` into
+       encrypted SIG Mesh (`0x8201`–`0x8266`) and Xiaomi `0x038F` Vendor Model
+       Access PDUs over GATT Proxy `0x2ADD`, and translates decrypted `0x2ADE`
+       notifications into `properties_changed` / `event_occured` plus
+       `_sync.ble_mesh_keep_alive` / `_sync.ble_mesh_offline`.
+    5. Purges all Mesh keys, device tables, and rules from RAM and closes
+       `:15434` immediately when disabled.
 
 Security & privacy invariants:
   - Never logs or persists `beaconkey`, `NetKey`, `AppKey`, `token`, MAC, or DID.
@@ -78,6 +86,11 @@ _DENIED_TTL_S = 1800.0
 _DEFAULT_AUTH_TTL_S = 1800.0
 _DEFAULT_PROD_TTL_S = 1800.0
 _QUERY_BATCH_INTERVAL_S = 2.0
+_MESH_QUERY_INTERVAL_S = 1.0
+_MESH_RPC_TIMEOUT_S = 3.0
+_MESH_GET_TIMEOUT_S = 2.5
+_MAX_PENDING_MESH_QUERIES = 32
+_MAX_PENDING_MESH_RPCS = 32
 _RECONNECT_SLEEP_S = 2.0
 _CONFIG_POLL_S = 2.0
 _STATUS_FLUSH_S = 5.0
@@ -305,9 +318,10 @@ def _extract_objects(buf: bytes) -> tuple[list[dict], bytes]:
 
 
 class BleGatewayState:
-    """In-memory state machine for Layer 1 MiBeacon + optional Layer 2 Mesh 2.0."""
+    """In-memory state machine for Layer 1 MiBeacon + optional Layer 2 Mesh 1.0/2.0."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, local_did: str = "") -> None:
+        self.local_did: str = local_did.strip()
         self.enabled: bool = True
         self.rssi_min: int = ble_config.DEFAULT_RSSI_MIN
         self.keepalive_s: float = float(ble_config.DEFAULT_KEEPALIVE_S)
@@ -317,7 +331,9 @@ class BleGatewayState:
         self.mesh_proxy_filter: str = ""
         self.mesh_reconnect_s: int = ble_config.DEFAULT_MESH_RECONNECT_S
         self.mesh: bmp.BleMeshProxyState = bmp.BleMeshProxyState()
+        self.proxy_mtu: int = 23
         self._last_mesh_ctl_req: float = -999.0
+        self._last_mesh_query_flush: float = 0.0
         self._seq: int = 96000
         self.authed: dict[str, AuthedDevice] = {}  # mac -> AuthedDevice
         self.denied: dict[str, float] = {}  # mac -> expires_at
@@ -326,11 +342,34 @@ class BleGatewayState:
         self._pending_rssi: dict[str, int] = {}  # mac -> rssi while query_dev_list is inflight
         self._inflight: dict[int, tuple[str, object]] = {}  # req_id -> (kind, meta)
         self._last_query_flush: float = 0.0
+        # Layer 2 Mesh 1.0/2.0 control plane state
+        self._pending_mesh_queries: dict[tuple[str, object], dict] = {}
+        self._mesh_queries_inflight: set[tuple[str, object]] = set()
+        self._mesh_denied: dict[str, float] = {}
+        self._mesh_rules_fetched: set[int] = set()
+        self._mesh_rules_inflight: set[int] = set()
+        self._pending_mesh_rpcs: list[dict] = []
+        self._pending_get_props: list[dict] = []
+        self.pending_cloud_rpcs: list[dict] = []
         self.frames_rx: int = 0
         self.events_sent: int = 0
         self.keepalives_sent: int = 0
         self.last_event_ts: int = 0
         self.pending_proxy_tx: list[bytes] = []
+
+    def _clear_mesh_runtime(self) -> None:
+        self.mesh.clear()
+        self.proxy_mtu = 23
+        self.pending_proxy_tx.clear()
+        self.pending_cloud_rpcs.clear()
+        self._pending_mesh_queries.clear()
+        self._mesh_queries_inflight.clear()
+        self._mesh_denied.clear()
+        self._mesh_rules_fetched.clear()
+        self._mesh_rules_inflight.clear()
+        self._pending_mesh_rpcs.clear()
+        self._pending_get_props.clear()
+        self._last_mesh_ctl_req = -999.0
 
     def apply_config(self, cfg: dict) -> tuple[bool, bool]:
         """Apply runtime config; returns `(ble_changed, mesh_changed)`."""
@@ -352,9 +391,7 @@ class BleGatewayState:
             self._pending_auth.clear()
             self._pending_rssi.clear()
         if not self.mesh_enabled:
-            self.mesh.clear()
-            self.pending_proxy_tx.clear()
-            self._last_mesh_ctl_req = -999.0
+            self._clear_mesh_runtime()
         return self.enabled != prev_ble, self.mesh_enabled != prev_mesh
 
     def next_id(self) -> int:
@@ -394,6 +431,233 @@ class BleGatewayState:
             "reconnect_s": self.mesh_reconnect_s,
         }
 
+    def _queue_mesh_query(self, key: tuple[str, object], payload: dict, now: float) -> None:
+        dk = f"{key[0]}:{key[1]}"
+        if self._mesh_denied.get(dk, 0.0) > now:
+            return
+        if key in self._mesh_queries_inflight or key in self._pending_mesh_queries:
+            return
+        if len(self._pending_mesh_queries) >= _MAX_PENDING_MESH_QUERIES:
+            return
+        self._pending_mesh_queries[key] = payload
+
+    def _send_mesh_query_now(self, key: tuple[str, object], payload: dict, out: list[dict]) -> None:
+        if key in self._mesh_queries_inflight:
+            return
+        self._pending_mesh_queries.pop(key, None)
+        self._mesh_queries_inflight.add(key)
+        rssi = int(payload.get("_rssi", -75)) if isinstance(payload.get("_rssi"), int) else -75
+        clean = {k: v for k, v in payload.items() if not k.startswith("_")}
+        rid = self.next_id()
+        self._inflight[rid] = ("mesh_query_dev", (key, rssi))
+        out.append({"id": rid, "method": "_sync.ble_mesh_query_dev", "params": clean})
+
+    def _request_mesh_format_rules(self, pdid: int, offset: int, out: list[dict]) -> None:
+        self._mesh_rules_inflight.add(pdid)
+        rid = self.next_id()
+        self._inflight[rid] = ("mesh_format_rules", (pdid, offset))
+        out.append(
+            {
+                "id": rid,
+                "method": "_sync.ble_mesh_format_rules",
+                "params": {"req_type": 0, "pdid": pdid, "offset": offset},
+            }
+        )
+
+    def _deny_mesh_key(self, key: tuple[str, object], now: float) -> None:
+        if len(self._mesh_denied) >= _MAX_CACHED_DEVS * 4:
+            self._mesh_denied.clear()
+        self._mesh_denied[f"{key[0]}:{key[1]}"] = now + _DENIED_TTL_S
+
+    def _flush_ready_mesh_rpcs(self, now: float, wall_ts: int, out: list[dict]) -> None:
+        if not self._pending_mesh_rpcs:
+            return
+        still_waiting: list[dict] = []
+        for entry in self._pending_mesh_rpcs:
+            dids: set[str] = entry["dids"]
+            if any(self._mesh_denied.get(f"did:{d}", 0.0) > now for d in dids):
+                continue
+            ready = True
+            for d in dids:
+                dev = self.mesh.devices_by_did.get(d)
+                if dev is None or dev.pdid in self._mesh_rules_inflight:
+                    ready = False
+                    break
+            if ready:
+                self._execute_mesh_rpc(entry["msg"], now, wall_ts, out, allow_park=False)
+            elif now >= entry["deadline"]:
+                # Timed out waiting for format_rules; execute with fallback if device resolved
+                if all(d in self.mesh.devices_by_did for d in dids):
+                    self._execute_mesh_rpc(entry["msg"], now, wall_ts, out, allow_park=False)
+            else:
+                still_waiting.append(entry)
+        self._pending_mesh_rpcs = still_waiting
+
+    def _execute_mesh_rpc(
+        self,
+        msg: dict,
+        now: float,
+        wall_ts: int,
+        out: list[dict],
+        *,
+        allow_park: bool,
+    ) -> bool:
+        """Execute or park cloud/App `set_properties`, `get_properties`, or `action` for Mesh DIDs."""
+        if not self.mesh_enabled or not self.mesh.keys_ready:
+            return False
+        req_id = msg.get("id")
+        method = msg.get("method")
+        if req_id is None or method not in ("set_properties", "get_properties", "action"):
+            return False
+
+        if method in ("set_properties", "get_properties"):
+            params = msg.get("params")
+            if not isinstance(params, list) or not params:
+                return False
+            parsed_items: list[tuple[str, int, int, object]] = []
+            dids: set[str] = set()
+            for item in params:
+                if not isinstance(item, dict):
+                    return False
+                did = str(item.get("did") or "").strip()
+                siid = item.get("siid")
+                piid = item.get("piid")
+                if not did or isinstance(siid, bool) or not isinstance(siid, int):
+                    return False
+                if isinstance(piid, bool) or not isinstance(piid, int):
+                    return False
+                if method == "set_properties" and "value" not in item:
+                    return False
+                if self.local_did and did == self.local_did:
+                    return False
+                if self._mesh_denied.get(f"did:{did}", 0.0) > now:
+                    return False
+                dids.add(did)
+                parsed_items.append((did, siid, piid, item.get("value")))
+
+            missing = [d for d in dids if d not in self.mesh.devices_by_did]
+            rules_wait = [
+                d for d in dids if d in self.mesh.devices_by_did and self.mesh.devices_by_did[d].pdid in self._mesh_rules_inflight
+            ]
+            if (missing or rules_wait) and allow_park:
+                for d in missing:
+                    self._send_mesh_query_now(("did", d), {"did": d}, out)
+                if len(self._pending_mesh_rpcs) < _MAX_PENDING_MESH_RPCS:
+                    self._pending_mesh_rpcs.append(
+                        {"msg": msg, "dids": dids, "deadline": now + _MESH_RPC_TIMEOUT_S, "wall_ts": wall_ts}
+                    )
+                return True
+            if missing:
+                return False
+
+            if method == "set_properties":
+                res_items: list[dict] = []
+                ok_cnt = 0
+                for did, siid, piid, val in parsed_items:
+                    chunks = self.mesh.build_set_property_tx(did, siid, piid, val, ack=True, mtu=self.proxy_mtu)
+                    if chunks:
+                        self.pending_proxy_tx.extend(chunks)
+                        self.mesh.devices_by_did[did].last_values[(siid, piid)] = val
+                        res_items.append({"did": did, "siid": siid, "piid": piid, "code": 0})
+                        ok_cnt += 1
+                    else:
+                        res_items.append({"did": did, "siid": siid, "piid": piid, "code": -4004})
+                out.append({"id": req_id, "result": res_items})
+                _evt_log(f"mesh set_properties count={len(res_items)} ok={ok_cnt}")
+                return True
+
+            # get_properties
+            sent_any = False
+            get_items: list[dict] = []
+            for did, siid, piid, _val in parsed_items:
+                get_items.append({"did": did, "siid": siid, "piid": piid})
+                chunks = self.mesh.build_get_property_tx(did, siid, piid, mtu=self.proxy_mtu)
+                if chunks:
+                    self.pending_proxy_tx.extend(chunks)
+                    sent_any = True
+            if self.mesh.proxy_connected and sent_any and len(self._pending_get_props) < _MAX_PENDING_MESH_RPCS:
+                self._pending_get_props.append(
+                    {
+                        "req_id": req_id,
+                        "items": get_items,
+                        "results": {},
+                        "deadline": now + _MESH_GET_TIMEOUT_S,
+                    }
+                )
+                return True
+            # Proxy disconnected: answer immediately from cache if available
+            out.append({"id": req_id, "result": self._finalize_get_props(get_items, {})})
+            return True
+
+        # action
+        params = msg.get("params")
+        if not isinstance(params, dict):
+            return False
+        did = str(params.get("did") or "").strip()
+        siid = params.get("siid")
+        aiid = params.get("aiid")
+        if not did or isinstance(siid, bool) or not isinstance(siid, int):
+            return False
+        if isinstance(aiid, bool) or not isinstance(aiid, int):
+            return False
+        if self.local_did and did == self.local_did:
+            return False
+        if self._mesh_denied.get(f"did:{did}", 0.0) > now:
+            return False
+        dev = self.mesh.devices_by_did.get(did)
+        if (dev is None or dev.pdid in self._mesh_rules_inflight) and allow_park:
+            if dev is None:
+                self._send_mesh_query_now(("did", did), {"did": did}, out)
+            if len(self._pending_mesh_rpcs) < _MAX_PENDING_MESH_RPCS:
+                self._pending_mesh_rpcs.append(
+                    {"msg": msg, "dids": {did}, "deadline": now + _MESH_RPC_TIMEOUT_S, "wall_ts": wall_ts}
+                )
+            return True
+        if dev is None:
+            return False
+        chunks = self.mesh.build_action_tx(did, siid, aiid, params.get("in"), mtu=self.proxy_mtu)
+        if chunks:
+            self.pending_proxy_tx.extend(chunks)
+            out.append({"id": req_id, "result": {"did": did, "siid": siid, "aiid": aiid, "code": 0, "out": []}})
+        else:
+            out.append({"id": req_id, "result": {"did": did, "siid": siid, "aiid": aiid, "code": -4004, "out": []}})
+        _evt_log(f"mesh action siid={siid} aiid={aiid} ok={int(bool(chunks))}")
+        return True
+
+    def _finalize_get_props(self, items: list[dict], live: dict[tuple[str, int, int], object]) -> list[dict]:
+        res: list[dict] = []
+        for it in items:
+            did, siid, piid = it["did"], it["siid"], it["piid"]
+            key = (did, siid, piid)
+            if key in live:
+                res.append({"did": did, "siid": siid, "piid": piid, "value": live[key], "code": 0})
+                continue
+            dev = self.mesh.devices_by_did.get(did)
+            if dev is not None and (siid, piid) in dev.last_values:
+                res.append({"did": did, "siid": siid, "piid": piid, "value": dev.last_values[(siid, piid)], "code": 0})
+            else:
+                res.append({"did": did, "siid": siid, "piid": piid, "code": -4004})
+        return res
+
+    def _satisfy_pending_gets(self, props: list[dict]) -> None:
+        if not self._pending_get_props or not props:
+            return
+        remaining: list[dict] = []
+        for entry in self._pending_get_props:
+            res_map: dict[tuple[str, int, int], object] = entry["results"]
+            expected = {(it["did"], it["siid"], it["piid"]) for it in entry["items"]}
+            for p in props:
+                k = (p["did"], p["siid"], p["piid"])
+                if k in expected:
+                    res_map[k] = p["value"]
+            if expected <= set(res_map):
+                self.pending_cloud_rpcs.append(
+                    {"id": entry["req_id"], "result": self._finalize_get_props(entry["items"], res_map)}
+                )
+            else:
+                remaining.append(entry)
+        self._pending_get_props = remaining
+
     def handle_downlink(self, msg: dict, now: float, wall_ts: int = 0) -> list[dict]:
         """Handle a JSON message from `miio_client:54322` (response or downlink RPC)."""
         out: list[dict] = []
@@ -427,10 +691,59 @@ class BleGatewayState:
                     log(f"keepalive error code={err.get('code')} msg={err.get('message')}")
             elif kind == "mesh_ctl_info" and isinstance(result, dict) and self.mesh_enabled:
                 if self.mesh.load_ctl_info(result, seq_seed=max(1, wall_ts)):
-                    log("Mesh 2.0 keys loaded in RAM (NetworkID verified; GATT Proxy ready)")
+                    log("Mesh 1.0/2.0 keys loaded in RAM (NetworkID verified; GATT Proxy ready)")
                     out.append(self.build_props_rpc())
                 else:
-                    log(f"Mesh 2.0 ctl_info load failed: {self.mesh.last_error}")
+                    log(f"Mesh ctl_info load failed: {self.mesh.last_error}")
+            elif kind == "mesh_query_dev" and self.mesh_enabled and isinstance(meta, tuple) and len(meta) == 2:
+                qkey, rssi = meta
+                self._mesh_queries_inflight.discard(qkey)
+                dev = self.mesh.register_device(result, now=now, rssi=rssi) if isinstance(result, dict) else None
+                if dev is not None:
+                    self._mesh_denied.pop(f"did:{dev.did}", None)
+                    if dev.mac:
+                        self._mesh_denied.pop(f"mac:{dev.mac}", None)
+                    self._mesh_denied.pop(f"addr:{dev.pri_address}", None)
+                    log(
+                        f"mapped Mesh child pdid={dev.pdid} ele={dev.ele_num} "
+                        f"type={dev.mesh_type} total_mesh={len(self.mesh.devices_by_did)}"
+                    )
+                    if dev.last_keepalive <= 0.0 and wall_ts > 0:
+                        dev.last_keepalive = now
+                        rid = self.next_id()
+                        self._inflight[rid] = ("mesh_keep_alive", 1)
+                        out.append(
+                            {
+                                "id": rid,
+                                "method": "_sync.ble_mesh_keep_alive",
+                                "uptype": 3,
+                                "params": [{"did": dev.did, "rssi": dev.last_rssi, "ts": wall_ts}],
+                            }
+                        )
+                    if dev.pdid not in self._mesh_rules_fetched and dev.pdid not in self._mesh_rules_inflight:
+                        self._request_mesh_format_rules(dev.pdid, 0, out)
+                    if dev.pdid not in self._mesh_rules_inflight:
+                        self._flush_ready_mesh_rpcs(now, wall_ts, out)
+                else:
+                    self._deny_mesh_key(qkey, now)
+                    self._flush_ready_mesh_rpcs(now, wall_ts, out)
+            elif kind == "mesh_format_rules" and self.mesh_enabled and isinstance(meta, tuple) and len(meta) == 2:
+                pdid, _offset = meta
+                prev_cnt = len(self.mesh.rules_by_pdid.get(pdid, {}))
+                loaded, total = self.mesh.load_format_rules(result) if isinstance(result, dict) else (prev_cnt, prev_cnt)
+                if loaded < total and loaded > prev_cnt:
+                    self._request_mesh_format_rules(pdid, loaded, out)
+                else:
+                    self._mesh_rules_inflight.discard(pdid)
+                    self._mesh_rules_fetched.add(pdid)
+                    log(f"loaded Mesh format rules pdid={pdid} rules={loaded}")
+                    self._flush_ready_mesh_rpcs(now, wall_ts, out)
+            elif kind == "mesh_keep_alive":
+                if isinstance(result, dict):
+                    _evt_log(f"mesh keepalive ack count={meta}")
+                elif isinstance(msg.get("error"), dict):
+                    err = msg["error"]
+                    log(f"mesh keepalive error code={err.get('code')} msg={err.get('message')}")
             return out
 
         # 2. Cloud/App downlink RPC directed at the BLE / Mesh gateway
@@ -492,10 +805,25 @@ class BleGatewayState:
             log("bt_gateway_disable -> disable")
         elif method in ("miIO.ble_bind_notified", "miIO.ble_unbind_notified"):
             self.denied.clear()
+            self._mesh_denied.clear()
             out.append({"id": req_id, "result": ["ok"]})
         elif method == "miIO.get_subdev_list":
-            items = [{"did": d.did, "rssi": d.last_rssi, "online": True} for d in self.authed.values()]
+            params = msg.get("params")
+            qtype = str(params.get("type") or "").strip().lower() if isinstance(params, dict) else ""
+            seen_dids: set[str] = set()
+            items: list[dict] = []
+            if qtype != "mesh":
+                for d in self.authed.values():
+                    seen_dids.add(d.did)
+                    items.append({"did": d.did, "rssi": d.last_rssi, "online": True})
+            if qtype != "ble" and self.mesh_enabled:
+                for md in self.mesh.devices_by_did.values():
+                    if md.did not in seen_dids:
+                        seen_dids.add(md.did)
+                        items.append({"did": md.did, "rssi": md.last_rssi, "online": True})
             out.append({"id": req_id, "result": {"devices": items, "next_offset": -1}})
+        elif method in ("set_properties", "get_properties", "action") and self.mesh_enabled and self.mesh.keys_ready:
+            self._execute_mesh_rpc(msg, now, wall_ts, out, allow_park=True)
         elif method == "miIO.ble_mesh_raw_data" and self.mesh_enabled and self.mesh.keys_ready:
             params = msg.get("params")
             sent = False
@@ -508,7 +836,7 @@ class BleGatewayState:
                     except ValueError:
                         access = b""
                     if access:
-                        chunks = self.mesh.build_mesh_access_tx(dst, access)
+                        chunks = self.mesh.build_mesh_access_tx(dst, access, mtu=self.proxy_mtu)
                         if chunks:
                             self.pending_proxy_tx.extend(chunks)
                             sent = True
@@ -616,24 +944,54 @@ class BleGatewayState:
 
     def ingest_frame(self, frame: MiBeaconFrame, now: float, wall_ts: int) -> list[dict]:
         """Process one scanned MiBeacon frame and return outbound cloud RPCs."""
-        if not self.enabled:
+        if not self.enabled and not self.mesh_enabled:
             return []
         self.frames_rx += 1
-        if frame.rssi < self.rssi_min:
-            return []
         mac = frame.mac
         out: list[dict] = []
+
+        # Layer 2 passive Mesh node discovery from 0xFE95 advertisements (is_mesh=True)
+        if self.mesh_enabled and self.mesh.keys_ready and frame.is_mesh:
+            mesh_thr = min(self.rssi_min, self.mesh_proxy_rssi_min)
+            if frame.rssi >= mesh_thr:
+                mdev = self.mesh.devices_by_mac.get(mac)
+                if mdev is not None:
+                    mdev.last_seen = now
+                    mdev.last_rssi = frame.rssi
+                    if mdev.last_keepalive <= 0.0 and wall_ts > 0:
+                        mdev.last_keepalive = now
+                        rid = self.next_id()
+                        self._inflight[rid] = ("mesh_keep_alive", 1)
+                        out.append(
+                            {
+                                "id": rid,
+                                "method": "_sync.ble_mesh_keep_alive",
+                                "uptype": 3,
+                                "params": [{"did": mdev.did, "rssi": mdev.last_rssi, "ts": wall_ts}],
+                            }
+                        )
+                else:
+                    self._queue_mesh_query(
+                        ("mac", mac),
+                        {"mac": mac, "pdid": frame.pdid, "_rssi": frame.rssi},
+                        now,
+                    )
+
+        if not self.enabled:
+            return out
+        if frame.rssi < self.rssi_min:
+            return out
 
         # Negative-cached neighbor/unbound device
         den_exp = self.denied.get(mac)
         if den_exp is not None and den_exp > now:
-            return []
+            return out
 
         dev = self.authed.get(mac)
         if dev is None or dev.expires_at <= now:
             if mac not in self._pending_auth and len(self._pending_auth) < 32:
                 self._pending_auth[mac] = (frame.pdid, frame.rssi, now)
-            return []
+            return out
 
         dev.last_seen = now
         dev.last_rssi = frame.rssi
@@ -705,10 +1063,12 @@ class BleGatewayState:
             _evt_log(f"ble_event pdid={dev.pdid} eids={eids} cnt={full_cnt} rssi={dev.last_rssi}")
         return out
 
-    def handle_scanner_proxy_msg(self, msg: dict) -> list[dict]:
+    def handle_scanner_proxy_msg(self, msg: dict, now: float = 0.0, wall_ts: int = 0) -> list[dict]:
         """Handle one JSON message from `lan/ble_scanner.py` over `:15434`."""
         op = str(msg.get("op") or "")
         replies: list[dict] = []
+        if now <= 0.0:
+            now = time.monotonic()
         if op == "proxy_state":
             was_conn = self.mesh.proxy_connected
             self.mesh.proxy_connected = bool(msg.get("connected", False))
@@ -724,12 +1084,14 @@ class BleGatewayState:
             if self.mesh.proxy_connected and not was_conn and self.mesh.keys_ready:
                 mtu = msg.get("mtu", 23)
                 eff_mtu = int(mtu) if isinstance(mtu, int) and 23 <= mtu <= 517 else 23
+                self.proxy_mtu = eff_mtu
                 chunks = self.mesh.build_proxy_set_filter_blacklist(mtu=eff_mtu)
                 if chunks:
                     replies.append({"op": "proxy_tx", "chunks": [c.hex() for c in chunks]})
-                    log(f"Mesh 2.0 GATT Proxy connected (rssi={self.mesh.proxy_rssi}, filter=blacklist)")
+                    log(f"Mesh GATT Proxy connected (rssi={self.mesh.proxy_rssi}, mtu={eff_mtu}, filter=blacklist)")
             elif not self.mesh.proxy_connected and was_conn:
-                log("Mesh 2.0 GATT Proxy disconnected")
+                self.proxy_mtu = 23
+                log("Mesh GATT Proxy disconnected")
         elif op == "proxy_rx" and self.mesh_enabled and self.mesh.keys_ready:
             chunk_hex = str(msg.get("chunk") or "").strip()
             if chunk_hex and len(chunk_hex) <= 1024:
@@ -741,24 +1103,107 @@ class BleGatewayState:
                     evts = self.mesh.ingest_proxy_chunk(raw)
                     for evt in evts:
                         kind = evt.get("kind")
-                        if kind in ("miot_status", "miot_event", "gen_onoff_status"):
+                        if kind in ("mesh_beacon", "proxy_filter_status"):
+                            continue
+                        dev, props, ev_out = self.mesh.resolve_decoded_event(evt, now, wall_ts)
+                        if dev is None:
+                            src = evt.get("src")
+                            if isinstance(src, int) and 1 <= src <= 0x7FFF and src != self.mesh.uni_address:
+                                self._queue_mesh_query(("addr", src), {"uni_address": src}, now)
+                            continue
+                        if props:
+                            self._satisfy_pending_gets(props)
+                            self.mesh.events_sent += len(props)
+                            self.pending_cloud_rpcs.append(
+                                {"id": self.next_id(), "method": "properties_changed", "params": props}
+                            )
+                            _evt_log(f"mesh properties_changed pdid={dev.pdid} count={len(props)}")
+                        if ev_out is not None:
                             self.mesh.events_sent += 1
-                            _evt_log(f"mesh2 rx kind={kind}")
+                            self.pending_cloud_rpcs.append(
+                                {"id": self.next_id(), "method": "event_occured", "params": ev_out}
+                            )
+                            _evt_log(f"mesh event_occured pdid={dev.pdid} siid={ev_out['siid']} eiid={ev_out['eiid']}")
         return replies
 
     def tick(self, now: float, wall_ts: int) -> list[dict]:
-        """Flush auth queries, keepalives, offline notices, and Mesh ctl_info fetch."""
+        """Flush auth queries, keepalives, offline notices, and Mesh control plane."""
         out: list[dict] = []
 
-        # Layer 2: Fetch Mesh NetKey/AppKey on demand when mesh_enabled=True
-        if self.mesh_enabled and not self.mesh.keys_ready:
-            if (now - self._last_mesh_ctl_req) >= _MESH_CTL_RETRY_S:
-                self._last_mesh_ctl_req = now
-                out.append(self.build_mesh_ctl_info_rpc())
+        if self.pending_cloud_rpcs:
+            out.extend(self.pending_cloud_rpcs)
+            self.pending_cloud_rpcs.clear()
+
+        # Layer 2: Fetch Mesh NetKey/AppKey + device queries + timeouts + keepalive/offline
+        if self.mesh_enabled:
+            if not self.mesh.keys_ready:
+                if (now - self._last_mesh_ctl_req) >= _MESH_CTL_RETRY_S:
+                    self._last_mesh_ctl_req = now
+                    out.append(self.build_mesh_ctl_info_rpc())
+            else:
+                if self._pending_mesh_queries and (now - self._last_mesh_query_flush) >= _MESH_QUERY_INTERVAL_S:
+                    for qkey, qpayload in list(self._pending_mesh_queries.items())[:4]:
+                        self._send_mesh_query_now(qkey, qpayload, out)
+                    self._last_mesh_query_flush = now
+
+                self._flush_ready_mesh_rpcs(now, wall_ts, out)
+
+                if self._pending_get_props:
+                    still_gets: list[dict] = []
+                    for entry in self._pending_get_props:
+                        if now >= entry["deadline"]:
+                            out.append(
+                                {
+                                    "id": entry["req_id"],
+                                    "result": self._finalize_get_props(entry["items"], entry["results"]),
+                                }
+                            )
+                        else:
+                            still_gets.append(entry)
+                    self._pending_get_props = still_gets
+
+                m_ka: list[dict] = []
+                m_off: list[dict] = []
+                drop_dids: list[str] = []
+                for did, mdev in self.mesh.devices_by_did.items():
+                    if (now - mdev.last_seen) >= self.offline_s:
+                        m_off.append({"did": mdev.did, "rssi": mdev.last_rssi, "ts": wall_ts})
+                        drop_dids.append(did)
+                    elif (now - mdev.last_keepalive) >= self.keepalive_s:
+                        mdev.last_keepalive = now
+                        m_ka.append({"did": mdev.did, "rssi": mdev.last_rssi, "ts": wall_ts})
+                for did in drop_dids:
+                    old = self.mesh.devices_by_did.pop(did, None)
+                    if old is not None:
+                        if old.mac:
+                            self.mesh.devices_by_mac.pop(old.mac, None)
+                        for off in range(old.ele_num):
+                            self.mesh.addr_to_dev.pop(old.pri_address + off, None)
+                if m_ka:
+                    for idx in range(0, len(m_ka), 10):
+                        chunk = m_ka[idx : idx + 10]
+                        rid = self.next_id()
+                        self._inflight[rid] = ("mesh_keep_alive", len(chunk))
+                        out.append(
+                            {
+                                "id": rid,
+                                "method": "_sync.ble_mesh_keep_alive",
+                                "uptype": 2,
+                                "params": chunk,
+                            }
+                        )
+                    _evt_log(f"mesh keepalive(uptype=2) count={len(m_ka)}")
+                if m_off:
+                    out.append(
+                        {"id": self.next_id(), "method": "_sync.ble_mesh_offline", "params": {"list": m_off}}
+                    )
+                    log(f"mesh offline count={len(m_off)}")
 
         if not self.enabled:
             if len(self._inflight) > 128:
                 self._inflight.clear()
+                self._mesh_queries_inflight.clear()
+                self._mesh_rules_inflight.clear()
             return out
 
         # Layer 1: Batch unknown MACs into one _sync.ble_query_dev_list RPC
@@ -804,6 +1249,8 @@ class BleGatewayState:
         # Bound inflight dict if cloud never replied
         if len(self._inflight) > 128:
             self._inflight.clear()
+            self._mesh_queries_inflight.clear()
+            self._mesh_rules_inflight.clear()
         return out
 
 
@@ -843,6 +1290,24 @@ def _mesh_port() -> int:
     return DEFAULT_MESH_PORT
 
 
+def _read_local_did() -> str:
+    """Read this gateway's own DID so Mesh control never intercepts router-self RPCs."""
+    try:
+        from identity_store import IdentityStore, usable_root  # noqa: PLC0415
+
+        raw = (os.environ.get("IDENTITY_DIR") or "").strip()
+        root = usable_root(raw) if raw else None
+        if root is None:
+            root = ROOT / "identity" / "current"
+        info = IdentityStore(root).dinfo()
+        did = info.get("did")
+        if isinstance(did, int) and not isinstance(did, bool):
+            did = str(did)
+        return did.strip() if isinstance(did, str) else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def _publish_status(state: BleGatewayState | None, *, running: bool, connected: bool) -> None:
     m = state.mesh if state is not None else None
     ble_config.write_gateway_status(
@@ -858,6 +1323,8 @@ def _publish_status(state: BleGatewayState | None, *, running: bool, connected: 
         mesh_proxy_connected=bool(m is not None and m.proxy_connected),
         mesh_proxy_count=m.proxy_count if m is not None else 0,
         mesh_proxy_rssi=m.proxy_rssi if m is not None else 0,
+        mesh_dev_count=len(m.devices_by_did) if m is not None else 0,
+        mesh_cmds_sent=m.cmds_sent if m is not None else 0,
         mesh_rx_pdus=m.rx_pdus if m is not None else 0,
         mesh_tx_pdus=m.tx_pdus if m is not None else 0,
         mesh_events_sent=m.events_sent if m is not None else 0,
@@ -887,7 +1354,7 @@ def serve_forever(
 
     listen_port = udp_port if udp_port is not None else _udp_port()
     mesh_listen_port = _mesh_port()
-    state = BleGatewayState()
+    state = BleGatewayState(local_did=_read_local_did())
     state.apply_config(ble_config.load_config())
 
     udp_sock: socket.socket | None = None
@@ -898,7 +1365,7 @@ def serve_forever(
 
     def _sync_local_sockets() -> None:
         nonlocal udp_sock, mesh_srv, mesh_cli, mesh_buf, last_mesh_cfg_sent
-        if state.enabled:
+        if state.enabled or state.mesh_enabled:
             if udp_sock is None:
                 u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 u.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -907,8 +1374,8 @@ def serve_forever(
                     u.setblocking(False)
                     udp_sock = u
                     log(
-                        f"standard BLE active: UDP 0.0.0.0:{listen_port} "
-                        f"(rssi_min={state.rssi_min} ka={int(state.keepalive_s)}s)"
+                        f"BLE receiver active: UDP 0.0.0.0:{listen_port} "
+                        f"(ble={int(state.enabled)} mesh={int(state.mesh_enabled)} rssi_min={state.rssi_min})"
                     )
                 except OSError as exc:
                     u.close()
@@ -917,7 +1384,7 @@ def serve_forever(
             if udp_sock is not None:
                 _close_quiet(udp_sock)
                 udp_sock = None
-                log("standard BLE paused (listening on miio_client for App/UI re-enable)")
+                log("BLE receiver paused (listening on miio_client for App/UI re-enable)")
 
         if state.mesh_enabled:
             if mesh_srv is None:
@@ -928,7 +1395,7 @@ def serve_forever(
                     s.listen(2)
                     s.setblocking(False)
                     mesh_srv = s
-                    log(f"Mesh 2.0 GATT Proxy bridge listening 0.0.0.0:{mesh_listen_port}")
+                    log(f"Mesh 1.0/2.0 GATT Proxy bridge listening 0.0.0.0:{mesh_listen_port}")
                 except OSError as exc:
                     s.close()
                     state.mesh.last_error = f"mesh bridge bind :{mesh_listen_port} failed: {exc}"
@@ -944,13 +1411,15 @@ def serve_forever(
             if mesh_srv is not None:
                 _close_quiet(mesh_srv)
                 mesh_srv = None
-                log("Mesh 2.0 GATT Proxy bridge stopped (disabled)")
+                log("Mesh 1.0/2.0 GATT Proxy bridge stopped (disabled)")
             last_mesh_cfg_sent = None
 
     try:
         while not stop.is_set():
             cfg = ble_config.load_config()
             state.apply_config(cfg)
+            if not state.local_did:
+                state.local_did = _read_local_did()
             _sync_local_sockets()
             _publish_status(state, running=bool(state.enabled or state.mesh_enabled), connected=False)
 
@@ -975,6 +1444,9 @@ def serve_forever(
                     state.mesh_enabled,
                     state.mesh.keys_ready,
                     state.mesh.proxy_connected,
+                    len(state.mesh.devices_by_did),
+                    state.mesh.cmds_sent,
+                    state.mesh.events_sent,
                     state.mesh.rx_pdus,
                     state.mesh.tx_pdus,
                 )
@@ -999,6 +1471,8 @@ def serve_forever(
                         last_cfg_check = now
                         cfg = ble_config.load_config()
                         ble_chg, mesh_chg = state.apply_config(cfg)
+                        if not state.local_did:
+                            state.local_did = _read_local_did()
                         _sync_local_sockets()
                         if ble_chg or mesh_chg:
                             out_msgs.append(state.build_props_rpc())
@@ -1084,7 +1558,7 @@ def serve_forever(
                                     except (UnicodeDecodeError, json.JSONDecodeError):
                                         continue
                                     if isinstance(mobj, dict):
-                                        for rep in state.handle_scanner_proxy_msg(mobj):
+                                        for rep in state.handle_scanner_proxy_msg(mobj, now=now, wall_ts=wall_ts):
                                             try:
                                                 mesh_cli.sendall(_encode(rep))
                                             except OSError:
@@ -1093,7 +1567,7 @@ def serve_forever(
                                                 state.mesh.proxy_connected = False
                                                 break
 
-                    # Push updated Mesh 2.0 NetworkID / config + pending TX to scanner
+                    # Push updated Mesh NetworkID / config + pending TX to scanner
                     if mesh_cli is not None:
                         mcfg = state.build_mesh_cfg_msg()
                         if mcfg != last_mesh_cfg_sent:
@@ -1130,6 +1604,9 @@ def serve_forever(
                         state.mesh_enabled,
                         state.mesh.keys_ready,
                         state.mesh.proxy_connected,
+                        len(state.mesh.devices_by_did),
+                        state.mesh.cmds_sent,
+                        state.mesh.events_sent,
                         state.mesh.rx_pdus,
                         state.mesh.tx_pdus,
                     )
