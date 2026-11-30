@@ -2,12 +2,12 @@ ARG BUILD_FROM=public.ecr.aws/docker/library/alpine:3.20
 FROM ${BUILD_FROM}
 
 LABEL org.opencontainers.image.title="XiaomiHub" \
-      org.opencontainers.image.description="Lightweight Xiaomi Central Hub backup sidecar (~24 MB RAM) for ARM/x86 Linux Docker and Home Assistant OS" \
+      org.opencontainers.image.description="Xiaomi Central Hub backup & failover gateway (~27 MB pure-native / ~95 MB full de-shelled central_software_pack, BLE/Mesh 2.0 & HA MQTT) for ARM/x86 Linux Docker and Home Assistant OS" \
       org.opencontainers.image.source="https://github.com/elvin-li/xiaomihub"
 
 ENV PYTHONDONTWRITEBYTECODE=1
 
-# Native musl Alpine runtime (~22-24 MB private RAM, zero idle qemu-arm).
+# Native musl Alpine runtime (~27 MB pure-native; ~95 MB PSS with full de-shelled central_software_pack).
 # Install qemu-arm only on non-armv7 hosts so on-demand vendor armv7 OTA works;
 # native armv7 ARM boxes execute armv7 binaries without emulation.
 RUN apk add --no-cache \

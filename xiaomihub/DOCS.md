@@ -1,6 +1,7 @@
 # XiaomiHub (HAOS Add-on)
 
-轻量级小米中枢备网关侧车（内存占用约 **25–30 MB**，零空闲 QEMU 进程），支持 **aarch64 / armv7 / amd64**。
+小米中枢备网关与容灾接管加载项（纯原生侧车模式约 **27 MB** 内存；加载完整去壳官方 `central_software_pack` 后约 **95 MB** PSS 内存），支持 **aarch64 / armv7 / amd64**。
+内置主中枢自动协商、官方实时主备同步（`fileSync` 按需唤醒 `rsync` + `hotDataSync`）与独立主中枢故障接管、小米 BLE 广播及 Mesh 2.0 GATT Proxy 网关、Home Assistant MQTT 自动发现、零 nginx 原生极客版 Web UI 与身份配置面板。
 
 ## 安装步骤
 

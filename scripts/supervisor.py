@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Unified single-interpreter supervisor for XiaomiHub (HAOS / Linux Docker / Apple container).
 
-Consolidates all control-plane services into ONE Python 3 process (~20-22 MB
-private RAM, zero external nginx process, zero idle polling loops):
+Consolidates all control-plane services into ONE Python 3 process (~27 MB
+pure-native / ~95 MB PSS with full de-shelled central_software_pack, zero nginx):
 
 1. OT plane (native `miio_client` + `helper_client` + `miio_spec_responder`, or `mock_ot`).
 2. Native Geek UI + `/centrallinkws/` server (`lan.geek_ui` on `:18086`, zero nginx).

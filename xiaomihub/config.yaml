@@ -1,7 +1,7 @@
 name: "XiaomiHub (小米中枢备网关)"
-version: "0.3.0"
+version: "0.3.1"
 slug: "xiaomihub"
-description: "超轻量小米中枢备网关（约 28MB 内存）：自动 mDNS 协商主中枢、极客版 Web UI、LuCI/身份配置面板与按需 OTA"
+description: "小米中枢备网关（纯原生侧车约 27MB / 完整去壳中枢约 95MB）：主备实时同步、故障接管、BLE/Mesh 2.0 与 HA MQTT 发现"
 url: "https://github.com/elvin-li/xiaomihub"
 arch:
   - aarch64

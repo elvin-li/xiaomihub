@@ -1,8 +1,8 @@
 #!/bin/sh
 # Ultra-lean native Linux entrypoint for HAOS Add-on & generic ARM/x86 Docker.
 #
-# One-shot prep then `exec python3 -OO` as PID 1 (~22-24 MB real private RAM,
-# zero idle qemu-arm, zero Avahi/systemd, zero shell polling loops):
+# One-shot prep then `exec python3 -OO` as PID 1 (~27 MB pure-native / ~95 MB
+# PSS with full de-shelled central_software_pack, zero nginx, zero shell loops):
 #   - Auto-configures /data/hub.yaml from HAOS /data/options.json or Docker env
 #   - In-process Linux mDNS primary-hub auto-negotiator & MiWiFi responder
 #   - Passive mTLS backup central hub client + dynamic :18883 TLS splice

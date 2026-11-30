@@ -1,7 +1,8 @@
 # Single-container ultra-lean Linux Docker deployment for ARM boxes
 # (Raspberry Pi, Armbian, N1, Orange Pi, OpenWrt, Unraid) and x86_64 Linux.
 #
-# Memory footprint: ~25-30 MB real RAM (fits easily inside a 128 MB limit).
+# Memory footprint: ~27 MB in pure-native sidecar mode; ~95 MB PSS when running
+# the full de-shelled official central_software_pack (fits comfortably in 256 MB).
 # Uses host networking so mDNS auto-negotiation, miIO UDP :54321, Geek UI,
 # LuCI/Identity panel, and Central MQTT TLS splice work directly on your LAN.
 #
@@ -19,7 +20,7 @@ services:
     container_name: xiaomihub
     restart: unless-stopped
     network_mode: host
-    mem_limit: 128m
+    mem_limit: 256m
     environment:
       # Leave blank to auto-detect this box's primary LAN IPv4 address.
       XH_LAN_IP: "${XH_LAN_IP:-}"

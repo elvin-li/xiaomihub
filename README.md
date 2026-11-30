@@ -1,6 +1,6 @@
-# XiaomiHub — 轻量级小米中枢备网关（HAOS Add-on / ARM Docker / macOS）
+# XiaomiHub — 小米中枢备网关与容灾网关（HAOS Add-on / ARM Docker / macOS）
 
-超轻量小米中枢备网关侧车与局域网/Mesh 工具链（原生运行约 **25–30 MB 内存**，零空闲 QEMU 进程，内置纯 Python mDNS 自动主中枢协商、极客版 Web UI、LuCI/身份导入面板与按需官方验签 OTA）。
+小米中枢备网关、BLE/Mesh 2.0 网关与局域网工具链（纯原生侧车模式约 **27 MB 内存**；加载去壳优化的完整官方 `central_software_pack` 约 **95 MB PSS 内存**，支持官方主备实时同步与独立主中枢故障接管、BLE 广播与 Mesh 2.0 GATT Proxy、Home Assistant MQTT 自动发现、零 nginx 极客版 Web UI、LuCI/身份导入面板与原地验签 OTA）。
 
 ## 快速部署
 
@@ -24,28 +24,28 @@
 docker compose -f docker-compose.linux.yml up -d
 ```
 
-或直接使用 `docker run`（内存上限 `128m` 即可宽裕运行）：
+或直接使用 `docker run`（建议内存上限 `256m`，兼容纯原生模式与完整官方中枢包模式）：
 
 ```sh
 docker run -d \
   --name xiaomihub \
   --restart unless-stopped \
   --network host \
-  --memory 128m \
+  --memory 256m \
   -v ./data:/data \
   ghcr.io/elvin-li/xiaomihub:latest
 ```
 
 常用环境变量（均可选，`XH_LAN_IP` 留空自动探测本机局域网 IP）：
 - `XH_LAN_IP` / `XH_PRODUCTION_HOST` / `XH_PRODUCTION_DID` / `XH_MIWIFI_HOSTNAME`
-- `XH_GEEK_PORT=18086`（填 `0` 关闭内置 nginx）、`XH_LUCI_PORT=18088`、`XH_MQTT_PORT=18883`（填 `0` 关闭透传）
+- `XH_GEEK_PORT=18086`（填 `0` 关闭内置极客版服务）、`XH_LUCI_PORT=18088`、`XH_MQTT_PORT=18883`（填 `0` 关闭透传）
 - `XH_ENABLE_SECONDARY=true`、`XH_ENABLE_MDNS=true`、`XH_ENABLE_CLOUD_OT=false`、`XH_ENABLE_MESH_RE=false`
 
 启动后打开 `http://<盒子IP>:18088/identity` 导入备用路由器身份信息。如需自定义 `hub.yaml`，可直接编辑持久化目录 `./data/hub.yaml`。
 
 ### 3. macOS Apple `container`
 
-本仓库同时保留了面向 macOS Apple Silicon `container` CLI 的超轻量方案（`1 CPU / 200 MiB`）：将个人配置放在被 `.gitignore` 忽略的 `hub.local.yaml` 中，运行 `scripts/apple-up.sh up`。
+本仓库同时提供面向 macOS Apple Silicon `container` CLI 的去壳完整中枢方案（`2 CPU / 384 MiB`，实测常驻约 `95 MiB` PSS）：将个人配置放在被 `.gitignore` 忽略的 `hub.local.yaml` 中，运行 `scripts/apple-up.sh up`。
 
 ---
 
