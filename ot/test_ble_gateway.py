@@ -15,6 +15,7 @@ for _p in (ROOT / "lib", ROOT / "ot", ROOT):
         sys.path.insert(0, str(_p))
 
 import ble_gateway as bg  # noqa: E402
+import ble_mesh_provision as bmprov  # noqa: E402
 import ble_mesh_proxy as bmp  # noqa: E402
 
 try:
@@ -622,6 +623,271 @@ class BleMeshControlPlaneTests(unittest.TestCase):
         off_out = gw.tick(now=2500.0, wall_ts=1700002500)
         self.assertTrue(any(m["method"] == "_sync.ble_mesh_offline" for m in off_out))
         self.assertEqual(len(gw.mesh.devices_by_did), 0)
+
+    def test_lightweight_unprov_discovery_and_dev_changed_delete_takeover(self):
+        # 1. MiBeacon v5 unprovisioned (mesh_info=0x0002 -> pb_type=2) vs provisioned (0x000E)
+        mac_u = "02:00:00:00:00:F1"
+        mac_u_le = bytes(int(x, 16) for x in mac_u.split(":"))[::-1]
+        raw_unprov = struct.pack("<HHB", (5 << 12) | 0x0010 | 0x0020 | 0x0080, 3169, 2) + mac_u_le + b"\x08" + struct.pack("<H", 0x0002)
+        f_unprov = bg.parse_mibeacon(raw_unprov, rssi=-58)
+        assert f_unprov is not None
+        self.assertTrue(f_unprov.is_mesh)
+        self.assertTrue(f_unprov.is_unprov)
+        self.assertEqual(f_unprov.pb_type, 2)
+
+        raw_prov = struct.pack("<HHB", (5 << 12) | 0x0010 | 0x0080, 3169, 3) + mac_u_le + struct.pack("<H", 0x000E)
+        f_prov = bg.parse_mibeacon(raw_prov, rssi=-58)
+        assert f_prov is not None
+        self.assertTrue(f_prov.is_mesh)
+        self.assertFalse(f_prov.is_unprov)
+
+        # 2. Passive discovery works with mesh_enabled=False (0 GATT, 0 cloud RPCs)
+        gw = bg.BleGatewayState()
+        gw.apply_config({"enabled": True, "mesh_enabled": False})
+        self.assertEqual(gw.ingest_frame(f_unprov, now=10.0, wall_ts=1700000010), [])
+        self.assertEqual(len(gw.mesh.unprov_devs), 1)
+        self.assertEqual(gw.tick(now=15.0, wall_ts=1700000015), [])
+
+        # 3. Seamless phone-added Mesh takeover via miIO.ble_mesh_dev_changed & delete_dev
+        gw, _ctl = self._make_mesh_gateway()
+        gw.ingest_frame(f_unprov, now=20.0, wall_ts=1700000020)
+        self.assertIn(mac_u, gw.mesh.unprov_devs)
+        gw._mesh_denied["did:100007777"] = 9999.0
+
+        chg_out = gw.handle_downlink(
+            {"id": 901, "method": "miIO.ble_mesh_dev_changed", "params": {"did": "100007777", "mac": mac_u, "pdid": 3169, "flag": 1}},
+            now=21.0,
+            wall_ts=1700000021,
+        )
+        self.assertEqual([m.get("method") for m in chg_out], ["_sync.ble_mesh_query_dev", None])
+        self.assertEqual(chg_out[1], {"id": 901, "result": ["ok"]})
+        self.assertNotIn(mac_u, gw.mesh.unprov_devs)
+        self.assertNotIn("did:100007777", gw._mesh_denied)
+
+        gw.handle_downlink(
+            {"id": chg_out[0]["id"], "result": {"pri_address": 0x00C0, "ele_num": 1, "did": "100007777", "pdid": 3169, "mac": mac_u}},
+            now=21.5,
+            wall_ts=1700000021,
+        )
+        self.assertIn("100007777", gw.mesh.devices_by_did)
+
+        del_out = gw.handle_downlink({"id": 902, "method": "miIO.ble_mesh_delete_dev", "params": {"did": "100007777"}}, now=22.0)
+        self.assertEqual(del_out, [{"id": 902, "result": ["ok"]}])
+        self.assertNotIn("100007777", gw.mesh.devices_by_did)
+        self.assertNotIn(0x00C0, gw.mesh.addr_to_dev)
+
+    @unittest.skipUnless(_HAS_CRYPTO, "cryptography not installed")
+    def test_full_mesh_secure_gatt_provisioning_end_to_end(self):
+        gw, ctl = self._make_mesh_gateway()
+        # Provisioning defaults OFF -> subdev_bind_support == 0
+        self.assertEqual(gw.build_props_rpc()["params"]["subdev_bind_support"], 0)
+
+        # Enable gateway provisioning (mesh_prov_enabled=True) -> subdev_bind_support == 1
+        gw.apply_config({"enabled": True, "mesh_enabled": True, "mesh_prov_enabled": True})
+        self.assertEqual(gw.build_props_rpc()["params"]["subdev_bind_support"], 1)
+
+        # 1. Discover two unprovisioned devices: pb_type=2 (GATT Secure) & pb_type=1 (PSK ADV)
+        mac_gatt = "02:00:00:00:00:A1"
+        mac_psk = "02:00:00:00:00:A2"
+        for mac_s, pb in ((mac_gatt, 2), (mac_psk, 1)):
+            mle = bytes(int(x, 16) for x in mac_s.split(":"))[::-1]
+            raw = struct.pack("<HHB", (5 << 12) | 0x0010 | 0x0080, 3169, 1) + mle + struct.pack("<H", pb)
+            fr = bg.parse_mibeacon(raw, rssi=-55)
+            assert fr is not None and fr.is_unprov
+            gw.ingest_frame(fr, now=30.0, wall_ts=1700000030)
+
+        # 2. miIO.miot_scan_device returns only pb_type=2 (GATT Secure) with official UUID format
+        scan_out = gw.handle_downlink(
+            {"id": 910, "method": "miIO.miot_scan_device", "params": {"connect_type": 16, "rssi_threshold": -80, "time_offset": 15, "limit_num": 10}},
+            now=31.0,
+            wall_ts=1700000031,
+        )
+        self.assertEqual(len(scan_out), 1)
+        found = scan_out[0]["result"]
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["mac"], mac_gatt)
+        self.assertEqual(found[0]["did"], "038f0c610000000000000200000000a1")
+
+        # 3. miIO.miot_bind_device rejects pb_type=1 into unknown_dev and enqueues pb_type=2
+        bind_out = gw.handle_downlink(
+            {
+                "id": 911,
+                "method": "miIO.miot_bind_device",
+                "params": {
+                    "connect_type": 16,
+                    "list": [
+                        {"did": found[0]["did"], "mac": mac_gatt, "pdid": 3169},
+                        {"did": "038f0c610000000000000200000000a2", "mac": mac_psk, "pdid": 3169},
+                    ],
+                },
+            },
+            now=31.5,
+            wall_ts=1700000031,
+        )
+        self.assertEqual(bind_out, [{"id": 911, "result": {"unknown_dev": ["038f0c610000000000000200000000a2"]}}])
+
+        # 4. Simulated unprovisioned Mesh device running GATT 0xFE95 + RDT + AES-CCM
+        dev_rdt = bmprov.MibleRdtChannel(att_mtu=23)
+        dev_cert = bytes(range(1, 51))  # 50 bytes (>18B dmtu -> multi-segment RDT!)
+        dev_pub = bytes([0xAA] * 64)
+        dev_sign = bytes([0xBB] * 64)
+        server_cert = bytes(range(100, 145))
+        cloud_pub = bytes([0xCC] * 64)
+        cloud_sign = bytes([0xDD] * 64)
+        static_oob = bytes.fromhex("102030405060708090a0b0c0d0e0f001")
+        decrypted_tlvs: dict[int, bytes] = {}
+        dev_stage = {"step": "idle", "sent_lost_once": False}
+
+        def drive_scanner_ops(ops: list[dict], t_now: float) -> list[dict]:
+            cloud_out: list[dict] = []
+            queue = list(ops)
+            while queue:
+                op_msg = queue.pop(0)
+                op = op_msg.get("op")
+                if op == "prov_connect":
+                    reps = gw.handle_scanner_proxy_msg(
+                        {"op": "prov_connected", "ok": True, "mtu": 23, "version": "2.1.0_0042"},
+                        now=t_now,
+                        wall_ts=1700000032,
+                    )
+                    queue.extend(reps)
+                elif op == "prov_write":
+                    ch = op_msg["char"]
+                    raw_w = bytes.fromhex(op_msg["data"])
+                    if ch == "control":
+                        code = struct.unpack_from("<I", raw_w, 0)[0]
+                        if code == bmprov.CTRL_START_REG:
+                            dev_stage["step"] = "send_cert"
+                            for p in dev_rdt.start_send(bmprov.RDT_TYPE_DEV_CERT, dev_cert):
+                                queue.extend(gw.handle_scanner_proxy_msg({"op": "prov_notify", "char": "secure_auth", "data": p.hex()}, now=t_now, wall_ts=1700000032))
+                        elif code == bmprov.CTRL_START_BIND:
+                            dev_stage["step"] = "wait_prov_data"
+                    elif ch == "secure_auth":
+                        # Exercise RDT_ACK_LOST retransmission once on segment 1 of server_cert
+                        if dev_stage["step"] == "wait_cloud" and not dev_stage["sent_lost_once"] and raw_w[:2] == b"\x01\x00":
+                            dev_stage["sent_lost_once"] = True
+                            lost_ack = bmprov.rdt_encode_ack(bmprov.RDT_ACK_LOST, [1])
+                            queue.extend(gw.handle_scanner_proxy_msg({"op": "prov_notify", "char": "secure_auth", "data": lost_ack.hex()}, now=t_now, wall_ts=1700000032))
+                            continue
+                        tx_pkts, rx_done, tx_done, err = dev_rdt.feed(raw_w)
+                        self.assertEqual(err, "")
+                        for p in tx_pkts:
+                            queue.extend(gw.handle_scanner_proxy_msg({"op": "prov_notify", "char": "secure_auth", "data": p.hex()}, now=t_now, wall_ts=1700000032))
+                        if tx_done:
+                            if dev_stage["step"] == "send_cert":
+                                dev_stage["step"] = "send_pub"
+                                for p in dev_rdt.start_send(bmprov.RDT_TYPE_PUBKEY, dev_pub):
+                                    queue.extend(gw.handle_scanner_proxy_msg({"op": "prov_notify", "char": "secure_auth", "data": p.hex()}, now=t_now, wall_ts=1700000032))
+                            elif dev_stage["step"] == "send_pub":
+                                dev_stage["step"] = "wait_cloud"
+                        if rx_done is not None:
+                            rtype, payload = rx_done
+                            if rtype == bmprov.RDT_TYPE_SIGN:
+                                self.assertEqual(payload, cloud_sign)
+                                dev_stage["step"] = "send_dev_sign"
+                                for p in dev_rdt.start_send(bmprov.RDT_TYPE_SIGN, dev_sign):
+                                    queue.extend(gw.handle_scanner_proxy_msg({"op": "prov_notify", "char": "secure_auth", "data": p.hex()}, now=t_now, wall_ts=1700000032))
+                            elif rtype == bmprov.RDT_TYPE_PROV_DATA:
+                                plain = bmprov.decrypt_provision_data(static_oob, payload)
+                                self.assertIsNotNone(plain)
+                                assert plain is not None
+                                decrypted_tlvs.update(bmprov.parse_provision_tlv(plain))
+                                ok_pkt = struct.pack("<I", bmprov.CTRL_PROV_SUCCESS)
+                                queue.extend(gw.handle_scanner_proxy_msg({"op": "prov_notify", "char": "control", "data": ok_pkt.hex()}, now=t_now, wall_ts=1700000032))
+                cloud_out.extend(gw.tick(now=t_now, wall_ts=1700000032))
+                if gw.pending_scanner_ops:
+                    queue.extend(gw.pending_scanner_ops)
+                    gw.pending_scanner_ops.clear()
+            return cloud_out
+
+        # Kick off provisioning via tick()
+        gw.tick(now=32.0, wall_ts=1700000032)
+        init_ops = gw.pending_scanner_ops[:]
+        gw.pending_scanner_ops.clear()
+        self.assertEqual(init_ops, [{"op": "prov_connect", "mac": mac_gatt, "pdid": 3169}])
+
+        # Phase A: connect -> START_REG -> dev_cert + dev_pub -> _sync.ble_mesh_device_auth
+        cloud_1 = drive_scanner_ops(init_ops, 32.1)
+        auth_req = [m for m in cloud_1 if m["method"] == "_sync.ble_mesh_device_auth"][0]
+        self.assertEqual(auth_req["params"]["dev_cert"], dev_cert.hex())
+        self.assertEqual(auth_req["params"]["dev_mesh_pub"], dev_pub.hex())
+
+        # Phase B: cloud auth reply -> server_cert (with RDT_ACK_LOST retry!) + cloud_pub + cloud_sign -> dev_sign -> _sync.ble_mesh_device_bind
+        gw.handle_downlink(
+            {"id": auth_req["id"], "result": {"did": "100005555", "server_cert": server_cert.hex(), "pub": cloud_pub.hex(), "sign": cloud_sign.hex()}},
+            now=32.5,
+            wall_ts=1700000032,
+        )
+        ops_2 = gw.pending_scanner_ops[:]
+        gw.pending_scanner_ops.clear()
+        cloud_2 = drive_scanner_ops(ops_2, 32.6)
+        self.assertTrue(dev_stage["sent_lost_once"])
+        bind_req = [m for m in cloud_2 if m["method"] == "_sync.ble_mesh_device_bind"][0]
+        self.assertEqual(bind_req["params"]["did"], "100005555")
+        self.assertEqual(bind_req["params"]["sign"], dev_sign.hex())
+
+        # Phase C: cloud bind reply -> START_BIND + encrypted 4-TLV -> device decrypts & returns CTRL_PROV_SUCCESS -> provision_done + auto-register!
+        gw.handle_downlink(
+            {
+                "id": bind_req["id"],
+                "result": {
+                    "static_oob": static_oob.hex(),
+                    "address": 0x00D2,
+                    "appkey": {"id": "0", "bind_id": "0", "key": ctl["ctl_appkey"]["key"]},
+                    "elements": [{"num": 0, "model_id": ["1000", "038f0001"]}],
+                },
+            },
+            now=33.0,
+            wall_ts=1700000033,
+        )
+        ops_3 = gw.pending_scanner_ops[:]
+        gw.pending_scanner_ops.clear()
+        cloud_3 = drive_scanner_ops(ops_3, 33.1)
+
+        # Verify every single TLV decrypted by the simulated unprovisioned Mesh device!
+        self.assertEqual(len(decrypted_tlvs[bmprov.TLV_DEVICE_KEY]), 16)
+        net_tlv = decrypted_tlvs[bmprov.TLV_NET_INFO]
+        self.assertEqual(net_tlv[:16], bytes.fromhex(ctl["primary_netkey"]["key"]))
+        nk_idx, flags, iv_val, pri_addr = struct.unpack_from("<HBIH", net_tlv, 16)
+        self.assertEqual((nk_idx, flags, iv_val, pri_addr), (0, 0, 0x10, 0x00D2))
+        app_tlv = decrypted_tlvs[bmprov.TLV_APP_KEY]
+        self.assertEqual(app_tlv[4:20], bytes.fromhex(ctl["ctl_appkey"]["key"]))
+        self.assertIn(bmprov.TLV_MODEL_BIND, decrypted_tlvs)
+
+        # Verify cloud completion RPCs & immediate Mesh device table registration!
+        done_rpc = [m for m in cloud_3 if m["method"] == "_sync.ble_mesh_provision_done"][0]
+        self.assertEqual(done_rpc["params"]["did"], "100005555")
+        self.assertEqual(done_rpc["params"]["result"], 0)
+        self.assertEqual(done_rpc["params"]["device_key"], decrypted_tlvs[bmprov.TLV_DEVICE_KEY].hex())
+        self.assertTrue(any(m["method"] == "_sync.ble_mesh_dev_info" and m["params"]["fw_ver"] == "2.1.0_0042" for m in cloud_3))
+        self.assertTrue(any(m["method"] == "_sync.ble_mesh_keep_alive" and m["uptype"] == 3 for m in cloud_3))
+        self.assertTrue(any(m["method"] == "_sync.ble_mesh_format_rules" for m in cloud_3))
+        self.assertEqual(gw.prov.provisioned_count, 1)
+        self.assertFalse(gw.prov.busy)
+        self.assertIn("100005555", gw.mesh.devices_by_did)
+        self.assertEqual(gw.mesh.devices_by_did["100005555"].pri_address, 0x00D2)
+        self.assertNotIn(mac_gatt, gw.mesh.unprov_devs)
+
+        # Immediately controllable via set_properties after provisioning!
+        gw._mesh_rules_inflight.clear()
+        gw.pending_proxy_tx.clear()
+        ctrl_rep = gw.handle_downlink(
+            {"id": 912, "method": "set_properties", "params": [{"did": "100005555", "siid": 2, "piid": 1, "value": True}]},
+            now=34.0,
+            wall_ts=1700000034,
+        )
+        self.assertEqual(ctrl_rep, [{"id": 912, "result": [{"did": "100005555", "siid": 2, "piid": 1, "code": 0}]}])
+        self.assertTrue(gw.pending_proxy_tx)
+
+        # Timeout & failure handling cleans up transient state
+        ok_q, _ = gw.prov.enqueue("02:00:00:00:00:A9", 3169)
+        self.assertTrue(ok_q)
+        gw.tick(now=40.0, wall_ts=1700000040)
+        self.assertTrue(gw.prov.busy)
+        gw.tick(now=90.0, wall_ts=1700000090)
+        self.assertFalse(gw.prov.busy)
+        self.assertEqual(gw.prov.failed_count, 1)
+        self.assertIn("timeout", gw.prov.last_error)
 
 
 if __name__ == "__main__":

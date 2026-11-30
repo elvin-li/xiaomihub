@@ -2288,8 +2288,8 @@ IDENTITY_HTML = """<!DOCTYPE html>
 </form>
 
 <section class="card" aria-labelledby="ble-heading">
-  <h2 id="ble-heading">蓝牙网关与 BLE Mesh 2.0</h2>
-  <p class="hint">配置实时生效，无需重启容器（仅写入 <code>data/local/ble-gateway.json</code>，不改写 <code>hub.yaml</code>）。普通蓝牙广播补盲默认开启，BLE Mesh 2.0 默认关闭。</p>
+  <h2 id="ble-heading">蓝牙网关与 BLE Mesh 1.0 / 2.0</h2>
+  <p class="hint">配置实时生效，无需重启容器（仅写入 <code>data/local/ble-gateway.json</code>，不改写 <code>hub.yaml</code>）。普通蓝牙广播补盲默认开启，BLE Mesh 代理与代配网默认关闭。</p>
   <form id="ble-form" action="/api/ble-gateway" method="POST" aria-labelledby="ble-heading">
     <div class="switch-row">
       <input id="ble-enabled" name="enabled" type="checkbox" switch checked>
@@ -2340,6 +2340,11 @@ IDENTITY_HTML = """<!DOCTYPE html>
         <input id="mesh-filter" name="mesh_proxy_filter" type="text" maxlength="64" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="mesh-filter-hint" placeholder="留空自动选择信号最强的本家 0x1828 代理节点">
         <span id="mesh-filter-hint" class="field-hint">可填代理设备名称或本地标识子串（最多 64 字符），留空自动选择。</span>
       </div>
+      <div class="switch-row" style="margin-top:4px;">
+        <input id="mesh-prov-enabled" name="mesh_prov_enabled" type="checkbox" switch>
+        <label for="mesh-prov-enabled">允许网关代理新 Mesh 设备入网（实验性 0xFE95 GATT 安全配网，默认关闭）</label>
+      </div>
+      <p class="field-hint">需同时开启 BLE Mesh 代理通道。支持标准 GATT 安全认证（pb_type=2）的 Mesh 1.0/2.0 灯具与开关；macOS 不支持纯广播 PSK 配网（pb_type=1）。家里已有硬件中枢时建议保持关闭。</p>
     </fieldset>
 
     <p class="hint" id="ble-status" role="status" aria-live="polite" style="margin:0;"></p>
@@ -2436,16 +2441,23 @@ function renderBleStatus(b) {
   $('#ble-status').textContent = bleText + (st.scanner_error ? (' · 扫描提示: ' + st.scanner_error) : '');
 
   let meshText = 'BLE Mesh 1.0/2.0: 已关闭（默认）';
+  if ((st.mesh_unprov_count || 0) > 0 && !b.mesh_enabled) {
+    meshText += ' · 附近待入网 ' + st.mesh_unprov_count + ' 台';
+  }
   if (b.mesh_enabled) {
     const keyPart = st.mesh_keys_ready ? '密钥已就绪' : '等待云端密钥';
     const proxyPart = st.mesh_proxy_connected
       ? ('GATT 代理已连接 (' + (st.mesh_proxy_rssi || 0) + ' dBm)')
       : ('未连接代理 (发现 ' + (st.mesh_proxy_count || 0) + ' 个本家候选)');
+    const provPart = b.mesh_prov_enabled
+      ? (' · 代配网已开启 (完成 ' + (st.mesh_prov_count || 0) + ' 台, 状态 ' + (st.mesh_prov_stage || 'idle') + ')')
+      : ' · 代配网关闭';
     meshText = 'BLE Mesh 1.0/2.0: 已开启 · ' + keyPart + ' · ' + proxyPart +
-      ' · 已映射 ' + (st.mesh_dev_count || 0) + ' 个子设备 · 控制 ' + (st.mesh_cmds_sent || 0) +
-      ' 次 · 上报 ' + (st.mesh_events_sent || 0) + ' 次 · 收 ' + (st.mesh_rx_pdus || 0) +
-      ' / 发 ' + (st.mesh_tx_pdus || 0) + ' 包';
+      ' · 已映射 ' + (st.mesh_dev_count || 0) + ' 个子设备 · 附近待入网 ' + (st.mesh_unprov_count || 0) +
+      ' 台 · 控制 ' + (st.mesh_cmds_sent || 0) + ' 次 · 上报 ' + (st.mesh_events_sent || 0) +
+      ' 次 · 收 ' + (st.mesh_rx_pdus || 0) + ' / 发 ' + (st.mesh_tx_pdus || 0) + ' 包' + provPart;
     if (st.mesh_error) meshText += ' · ' + st.mesh_error;
+    if (st.mesh_prov_error) meshText += ' · 配网提示: ' + st.mesh_prov_error;
   }
   $('#mesh-status').textContent = meshText;
 }
@@ -2468,6 +2480,7 @@ async function loadBle() {
   $('#ble-ka').value = b.keepalive_s ?? 60;
   $('#ble-off').value = b.offline_s ?? 1200;
   $('#mesh-enabled').checked = !!b.mesh_enabled;
+  $('#mesh-prov-enabled').checked = !!b.mesh_prov_enabled;
   $('#mesh-rssi').value = b.mesh_proxy_rssi_min ?? -85;
   $('#mesh-reconn').value = b.mesh_reconnect_s ?? 30;
   $('#mesh-filter').value = b.mesh_proxy_filter || '';
@@ -2580,6 +2593,7 @@ $('#ble-form').addEventListener('submit', async (ev) => {
     keepalive_s: Number($('#ble-ka').value),
     offline_s: Number($('#ble-off').value),
     mesh_enabled: $('#mesh-enabled').checked,
+    mesh_prov_enabled: $('#mesh-prov-enabled').checked,
     mesh_proxy_rssi_min: Number($('#mesh-rssi').value),
     mesh_reconnect_s: Number($('#mesh-reconn').value),
     mesh_proxy_filter: $('#mesh-filter').value.trim(),

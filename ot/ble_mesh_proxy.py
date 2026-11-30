@@ -88,33 +88,50 @@ _MAX_SAR_BYTES = 1024
 _MAX_SEG_SESSIONS = 32
 _MAX_MESH_DEVS = 256
 _MAX_MESH_PRODS = 64
+_MAX_UNPROV_DEVS = 64
+_UNPROV_TTL_S = 120.0
 _MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
 
 
-def has_crypto() -> bool:
-    try:
-        from cryptography.hazmat.primitives import cmac  # noqa: F401
-        from cryptography.hazmat.primitives.ciphers import Cipher  # noqa: F401
-        from cryptography.hazmat.primitives.ciphers.aead import AESCCM  # noqa: F401
+_CRYPTO_CACHE: tuple | None = None
+_CRYPTO_CHECKED = False
 
-        return True
-    except Exception:  # noqa: BLE001
-        return False
+
+def _crypto():
+    global _CRYPTO_CACHE, _CRYPTO_CHECKED
+    if not _CRYPTO_CHECKED:
+        _CRYPTO_CHECKED = True
+        try:
+            from cryptography.hazmat.primitives import cmac  # type: ignore[import-not-found]
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes  # type: ignore[import-not-found]
+            from cryptography.hazmat.primitives.ciphers.aead import AESCCM  # type: ignore[import-not-found]
+
+            _CRYPTO_CACHE = (cmac, Cipher, algorithms, modes, AESCCM)
+        except Exception:  # noqa: BLE001
+            _CRYPTO_CACHE = None
+    return _CRYPTO_CACHE
+
+
+def has_crypto() -> bool:
+    return _crypto() is not None
 
 
 def aes_cmac(key: bytes, msg: bytes) -> bytes:
-    from cryptography.hazmat.primitives import cmac  # type: ignore[import-not-found]
-    from cryptography.hazmat.primitives.ciphers import algorithms  # type: ignore[import-not-found]
-
-    c = cmac.CMAC(algorithms.AES(key))
+    mod = _crypto()
+    if mod is None:
+        raise RuntimeError("cryptography unavailable")
+    cmac_mod, _cipher, algorithms, _modes, _aesccm = mod
+    c = cmac_mod.CMAC(algorithms.AES(key))
     c.update(msg)
     return c.finalize()
 
 
 def aes_ecb(key: bytes, block16: bytes) -> bytes:
-    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes  # type: ignore[import-not-found]
-
-    enc = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+    mod = _crypto()
+    if mod is None:
+        raise RuntimeError("cryptography unavailable")
+    _cmac, cipher_cls, algorithms, modes, _aesccm = mod
+    enc = cipher_cls(algorithms.AES(key), modes.ECB()).encryptor()
     return enc.update(block16) + enc.finalize()
 
 
@@ -244,7 +261,10 @@ def encrypt_network_pdu(
     is_proxy_config: bool = False,
 ) -> bytes:
     """Encrypt & obfuscate a SIG Mesh Network PDU or Proxy Configuration PDU."""
-    from cryptography.hazmat.primitives.ciphers.aead import AESCCM  # type: ignore[import-not-found]
+    mod = _crypto()
+    if mod is None:
+        raise RuntimeError("cryptography unavailable")
+    aesccm = mod[4]
 
     ctl_ttl = ((1 if ctl else 0) << 7) | (ttl & 0x7F)
     seq_b = _pack_u24(seq & 0xFFFFFF)
@@ -259,7 +279,7 @@ def encrypt_network_pdu(
         nonce = bytes([0x00, ctl_ttl]) + seq_b + src_b + b"\x00\x00" + iv_b
         tag_len = 8 if ctl else 4
 
-    enc_payload = AESCCM(enc_key, tag_length=tag_len).encrypt(nonce, dst_b + transport_pdu, b"")
+    enc_payload = aesccm(enc_key, tag_length=tag_len).encrypt(nonce, dst_b + transport_pdu, b"")
     priv_rand = enc_payload[:7].ljust(7, b"\x00")
     pec = aes_ecb(priv_key, b"\x00\x00\x00\x00\x00" + iv_b + priv_rand)
     hdr6 = bytes([ctl_ttl]) + seq_b + src_b
@@ -290,10 +310,10 @@ def decrypt_network_pdu(
     is_proxy_config: bool = False,
 ) -> DecryptedNetworkPdu | None:
     """De-obfuscate & decrypt a SIG Mesh Network or Proxy Configuration PDU."""
-    from cryptography.hazmat.primitives.ciphers.aead import AESCCM  # type: ignore[import-not-found]
-
-    if len(pdu) < 14:
+    mod = _crypto()
+    if mod is None or len(pdu) < 14:
         return None
+    aesccm = mod[4]
     ivi = (pdu[0] >> 7) & 0x01
     pdu_nid = pdu[0] & 0x7F
     if pdu_nid != (nid & 0x7F):
@@ -324,7 +344,7 @@ def decrypt_network_pdu(
     if len(enc_payload) < 2 + tag_len:
         return None
     try:
-        plain = AESCCM(enc_key, tag_length=tag_len).decrypt(nonce, enc_payload, b"")
+        plain = aesccm(enc_key, tag_length=tag_len).decrypt(nonce, enc_payload, b"")
     except Exception:  # noqa: BLE001
         return None
     dst = struct.unpack(">H", plain[:2])[0]
@@ -351,14 +371,16 @@ def encrypt_access_payload(
     aszmic: int = 0,
 ) -> bytes:
     """Encrypt Upper Transport Access payload with `AppKey` (Section 3.8.5.2)."""
-    from cryptography.hazmat.primitives.ciphers.aead import AESCCM  # type: ignore[import-not-found]
-
+    mod = _crypto()
+    if mod is None:
+        raise RuntimeError("cryptography unavailable")
+    aesccm = mod[4]
     nonce = (
         bytes([0x01, (aszmic & 1) << 7])
         + _pack_u24(seq & 0xFFFFFF)
         + struct.pack(">HHI", src & 0xFFFF, dst & 0xFFFF, iv_index & 0xFFFFFFFF)
     )
-    return AESCCM(app_key, tag_length=8 if aszmic else 4).encrypt(nonce, access_payload, b"")
+    return aesccm(app_key, tag_length=8 if aszmic else 4).encrypt(nonce, access_payload, b"")
 
 
 def decrypt_access_payload(
@@ -372,18 +394,18 @@ def decrypt_access_payload(
     aszmic: int = 0,
 ) -> bytes | None:
     """Decrypt Upper Transport Access payload with `AppKey`."""
-    from cryptography.hazmat.primitives.ciphers.aead import AESCCM  # type: ignore[import-not-found]
-
+    mod = _crypto()
     tag_len = 8 if aszmic else 4
-    if len(enc_access) < tag_len + 1:
+    if mod is None or len(enc_access) < tag_len + 1:
         return None
+    aesccm = mod[4]
     nonce = (
         bytes([0x01, (aszmic & 1) << 7])
         + _pack_u24(seq & 0xFFFFFF)
         + struct.pack(">HHI", src & 0xFFFF, dst & 0xFFFF, iv_index & 0xFFFFFFFF)
     )
     try:
-        return AESCCM(app_key, tag_length=tag_len).decrypt(nonce, enc_access, b"")
+        return aesccm(app_key, tag_length=tag_len).decrypt(nonce, enc_access, b"")
     except Exception:  # noqa: BLE001
         return None
 
@@ -415,6 +437,24 @@ class MeshDevice:
     last_seen: float = 0.0
     last_keepalive: float = 0.0
     last_values: dict[tuple[int, int], object] = field(default_factory=dict)
+
+
+@dataclass
+class UnprovMeshDevice:
+    """In-memory passively discovered unprovisioned `0xFE95` Mesh device."""
+
+    mac: str
+    pdid: int
+    rssi: int
+    pb_type: int = 0  # 1 = PSK ADV, 2 = Secure GATT 0xFE95
+    mesh_ver: int = 0
+    last_seen: float = 0.0
+
+    @property
+    def uuid_did(self) -> str:
+        """Official Xiaomi unprovisioned UUID format `038f<pdid:04x>000000000000<mac>`."""
+        clean_mac = self.mac.replace(":", "").lower()
+        return f"038f{self.pdid & 0xFFFF:04x}000000000000{clean_mac}"
 
 
 def encode_miot_value(fmt: str, value: object) -> bytes | None:
@@ -714,6 +754,8 @@ class BleMeshProxyState:
         self.keys_ready: bool = False
         self.net_key: bytes = b""
         self.app_key: bytes = b""
+        self.net_key_index: int = 0
+        self.app_key_index: int = 0
         self.nid: int = 0
         self.enc_key: bytes = b""
         self.priv_key: bytes = b""
@@ -738,6 +780,8 @@ class BleMeshProxyState:
         self.devices_by_did: dict[str, MeshDevice] = {}
         self.devices_by_mac: dict[str, MeshDevice] = {}
         self.addr_to_dev: dict[int, tuple[MeshDevice, int]] = {}
+        # Passively discovered unprovisioned Mesh devices (mac -> UnprovMeshDevice)
+        self.unprov_devs: dict[str, UnprovMeshDevice] = {}
         # Product spec rules from _sync.ble_mesh_format_rules
         self.rules_by_pdid: dict[int, dict[tuple[int, int], MeshSpecRule]] = {}
         self.rules_by_notify: dict[tuple[int, int, str], MeshSpecRule] = {}
@@ -813,11 +857,94 @@ class BleMeshProxyState:
 
         if dev.mac:
             self.devices_by_mac[dev.mac] = dev
+            self.unprov_devs.pop(dev.mac, None)
         for off in range(dev.ele_num):
             addr = dev.pri_address + off
             if addr <= 0x7FFF:
                 self.addr_to_dev[addr] = (dev, off)
         return dev
+
+    def remove_device(self, did: str) -> bool:
+        """Remove a Mesh device by DID from all lookup indexes."""
+        old = self.devices_by_did.pop(did, None)
+        if old is None:
+            return False
+        if old.mac:
+            self.devices_by_mac.pop(old.mac, None)
+        for off in range(old.ele_num):
+            self.addr_to_dev.pop(old.pri_address + off, None)
+        return True
+
+    def record_unprov(
+        self,
+        mac: str,
+        pdid: int,
+        rssi: int,
+        *,
+        pb_type: int = 0,
+        mesh_ver: int = 0,
+        now: float,
+    ) -> UnprovMeshDevice | None:
+        """Record a passively scanned unprovisioned `0xFE95` Mesh device."""
+        norm = mac.strip().upper()
+        if not _MAC_RE.fullmatch(norm) or not isinstance(pdid, int) or isinstance(pdid, bool):
+            return None
+        rval = int(rssi) if isinstance(rssi, int) and -127 <= rssi < 0 else -75
+        prev = self.unprov_devs.get(norm)
+        if prev is not None:
+            prev.pdid = pdid
+            prev.rssi = rval
+            prev.pb_type = int(pb_type) & 0x03
+            prev.mesh_ver = int(mesh_ver) & 0x0F
+            prev.last_seen = now
+            return prev
+        if len(self.unprov_devs) >= _MAX_UNPROV_DEVS:
+            self.prune_unprov(now)
+            if len(self.unprov_devs) >= _MAX_UNPROV_DEVS:
+                oldest = min(self.unprov_devs, key=lambda k: self.unprov_devs[k].last_seen)
+                self.unprov_devs.pop(oldest, None)
+        entry = UnprovMeshDevice(
+            mac=norm,
+            pdid=pdid,
+            rssi=rval,
+            pb_type=int(pb_type) & 0x03,
+            mesh_ver=int(mesh_ver) & 0x0F,
+            last_seen=now,
+        )
+        self.unprov_devs[norm] = entry
+        return entry
+
+    def prune_unprov(self, now: float, *, ttl_s: float = _UNPROV_TTL_S) -> None:
+        cutoff = now - ttl_s
+        for mac in [m for m, u in self.unprov_devs.items() if u.last_seen < cutoff]:
+            self.unprov_devs.pop(mac, None)
+
+    def list_unprov(
+        self,
+        *,
+        now: float,
+        rssi_min: int = -80,
+        time_offset_s: int = 10,
+        limit: int = 40,
+        only_gatt_secure: bool = False,
+    ) -> list[dict]:
+        """Return fresh unprovisioned devices formatted for `miIO.miot_scan_device`."""
+        self.prune_unprov(now)
+        window = max(1, min(int(_UNPROV_TTL_S), int(time_offset_s)))
+        cap = max(1, min(40, int(limit)))
+        cutoff = now - window
+        cands = [
+            u
+            for u in self.unprov_devs.values()
+            if u.last_seen >= cutoff
+            and u.rssi >= rssi_min
+            and (not only_gatt_secure or u.pb_type in (0, 2))
+        ]
+        cands.sort(key=lambda u: u.rssi, reverse=True)
+        return [
+            {"did": u.uuid_did, "pdid": u.pdid, "mac": u.mac, "rssi": u.rssi}
+            for u in cands[:cap]
+        ]
 
     def load_format_rules(self, result: dict) -> tuple[int, int]:
         """Load per-product spec rules from `_sync.ble_mesh_format_rules`."""
@@ -1052,6 +1179,14 @@ class BleMeshProxyState:
 
         self.net_key = nk
         self.app_key = ak
+        try:
+            self.net_key_index = int(nk_obj.get("id", 0)) & 0x0FFF if isinstance(nk_obj, dict) else 0
+        except (TypeError, ValueError):
+            self.net_key_index = 0
+        try:
+            self.app_key_index = int(ak_obj.get("id", 0)) & 0x0FFF if isinstance(ak_obj, dict) else 0
+        except (TypeError, ValueError):
+            self.app_key_index = 0
         self.nid = nid
         self.enc_key = enc_k
         self.priv_key = priv_k

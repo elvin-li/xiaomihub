@@ -48,6 +48,9 @@ DEFAULT_UDP_PORT = 15433
 DEFAULT_MESH_PORT = 15434
 GATT_PROXY_DATA_IN_UUID = "00002add-0000-1000-8000-00805f9b34fb"
 GATT_PROXY_DATA_OUT_UUID = "00002ade-0000-1000-8000-00805f9b34fb"
+PROV_CHAR_VERSION_UUID = "00000004-0000-1000-8000-00805f9b34fb"
+PROV_CHAR_CONTROL_UUID = "00000010-0000-1000-8000-00805f9b34fb"
+PROV_CHAR_SECURE_AUTH_UUID = "00000016-0000-1000-8000-00805f9b34fb"
 
 _DEDUP_WINDOW_S = 1.5
 _MAX_DEDUP_ENTRIES = 512
@@ -55,6 +58,8 @@ _RETRY_SLEEP_S = 10.0
 _CONFIG_POLL_S = 2.0
 _PROXY_STALE_S = 60.0
 _MAX_PROXIES = 32
+_MAX_FE95_DEVS = 64
+_FE95_DEV_STALE_S = 120.0
 
 
 def log(msg: str) -> None:
@@ -195,6 +200,7 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
     mesh_state: dict[str, object] = {
         "net_id": b"",
         "gw_enabled": False,
+        "prov_enabled": False,
         "rssi_min": cfg["mesh_proxy_rssi_min"],
         "filter": cfg["mesh_proxy_filter"],
         "reconnect_s": cfg["mesh_reconnect_s"],
@@ -204,8 +210,11 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
     }
     # key -> (BLEDevice, name, rssi, last_seen_monotonic)
     proxies: dict[str, tuple[object, str, int, float]] = {}
+    # real hardware MAC -> (BLEDevice, last_seen_monotonic) for macOS CoreBluetooth 0xFE95 GATT provisioning
+    fe95_devices: dict[str, tuple[object, float]] = {}
     tx_queue: asyncio.Queue[list[bytes]] = asyncio.Queue(maxsize=64)
     rx_queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=128)
+    prov_cmd_queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=64)
     status_dirty = True
 
     def on_adv(dev, adv) -> None:
@@ -222,6 +231,11 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
             item = extract_mibeacon_datagram(sdata, rval, fallback_mac=addr)
             if item is not None:
                 mac, cnt, dgram = item
+                if cfg["mesh_enabled"] and cfg.get("mesh_prov_enabled"):
+                    if len(fe95_devices) >= _MAX_FE95_DEVS and mac not in fe95_devices:
+                        oldest_m = min(fe95_devices, key=lambda k: fe95_devices[k][1])
+                        fe95_devices.pop(oldest_m, None)
+                    fe95_devices[mac] = (dev, now)
                 if dedup.allow(mac, cnt, now):
                     try:
                         sock.sendto(dgram, target)
@@ -295,6 +309,7 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                             op = str(obj.get("op") or "")
                             if op == "mesh_cfg":
                                 mesh_state["gw_enabled"] = bool(obj.get("enabled", False))
+                                mesh_state["prov_enabled"] = bool(obj.get("prov_enabled", False))
                                 nid_hex = str(obj.get("network_id") or "").strip()
                                 try:
                                     nid = bytes.fromhex(nid_hex) if len(nid_hex) == 16 else b""
@@ -322,6 +337,11 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                                             tx_queue.put_nowait(parsed)
                                         except asyncio.QueueFull:
                                             pass
+                            elif op in ("prov_connect", "prov_write", "prov_disconnect"):
+                                try:
+                                    prov_cmd_queue.put_nowait(obj)
+                                except asyncio.QueueFull:
+                                    pass
                 finally:
                     wtask.cancel()
                     try:
@@ -331,6 +351,14 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
             except Exception:  # noqa: BLE001
                 await asyncio.sleep(2.0)
             finally:
+                mesh_state["gw_enabled"] = False
+                mesh_state["prov_enabled"] = False
+                for q in (tx_queue, prov_cmd_queue):
+                    while not q.empty():
+                        try:
+                            q.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
                 if writer is not None:
                     try:
                         writer.close()
@@ -440,8 +468,110 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                         break
                     await asyncio.sleep(1.0)
 
+    async def _prov_gatt_task() -> None:
+        """Opaque `0xFE95` GATT relay for `prov_mesh_secure` ONLY when `mesh_prov_enabled=True`."""
+        char_uuids = {
+            "control": PROV_CHAR_CONTROL_UUID,
+            "secure_auth": PROV_CHAR_SECURE_AUTH_UUID,
+        }
+        while not stop.is_set() and (cfg["enabled"] or cfg["mesh_enabled"]):
+            try:
+                cmd = await asyncio.wait_for(prov_cmd_queue.get(), timeout=1.0)
+            except asyncio.TimeoutError:
+                continue
+            if cmd.get("op") != "prov_connect":
+                continue
+            if not (cfg["mesh_enabled"] and cfg.get("mesh_prov_enabled") and mesh_state["prov_enabled"]):
+                try:
+                    rx_queue.put_nowait({"op": "prov_connected", "ok": False, "error": "provisioning disabled"})
+                except asyncio.QueueFull:
+                    pass
+                continue
+            mac = str(cmd.get("mac") or "").strip().upper()
+            now = time.monotonic()
+            cached = fe95_devices.get(mac)
+            if cached is None or (now - cached[1]) > _FE95_DEV_STALE_S:
+                try:
+                    rx_queue.put_nowait({"op": "prov_connected", "ok": False, "error": "device not in scan cache"})
+                except asyncio.QueueFull:
+                    pass
+                continue
+            dev = cached[0]
+            disc_evt = asyncio.Event()
+
+            def _on_prov_disc(_client) -> None:
+                disc_evt.set()
+
+            def _make_notify_cb(cname: str):
+                def _cb(_sender, data: bytearray) -> None:
+                    try:
+                        rx_queue.put_nowait({"op": "prov_notify", "char": cname, "data": bytes(data).hex()})
+                    except asyncio.QueueFull:
+                        pass
+
+                return _cb
+
+            try:
+                log("Mesh provision connecting 0xFE95 GATT target")
+                async with BleakClient(dev, disconnected_callback=_on_prov_disc, timeout=12.0) as client:
+                    mtu = int(getattr(client, "mtu_size", 23) or 23)
+                    ver_str = ""
+                    try:
+                        vraw = await client.read_gatt_char(PROV_CHAR_VERSION_UUID)
+                        ver_str = bytes(vraw).decode("ascii", errors="ignore").strip("\x00 ")[:32]
+                    except Exception:  # noqa: BLE001
+                        pass
+                    await client.start_notify(PROV_CHAR_CONTROL_UUID, _make_notify_cb("control"))
+                    await client.start_notify(PROV_CHAR_SECURE_AUTH_UUID, _make_notify_cb("secure_auth"))
+                    try:
+                        rx_queue.put_nowait(
+                            {"op": "prov_connected", "ok": True, "mtu": mtu, "version": ver_str, "error": ""}
+                        )
+                    except asyncio.QueueFull:
+                        pass
+                    while (
+                        not stop.is_set()
+                        and not disc_evt.is_set()
+                        and cfg["mesh_enabled"]
+                        and cfg.get("mesh_prov_enabled")
+                        and mesh_state["prov_enabled"]
+                    ):
+                        try:
+                            op_msg = await asyncio.wait_for(prov_cmd_queue.get(), timeout=1.0)
+                        except asyncio.TimeoutError:
+                            continue
+                        sub_op = str(op_msg.get("op") or "")
+                        if sub_op == "prov_disconnect":
+                            break
+                        if sub_op == "prov_write":
+                            cname = str(op_msg.get("char") or "")
+                            cuuid = char_uuids.get(cname)
+                            dhex = str(op_msg.get("data") or "").strip()
+                            if cuuid and dhex and len(dhex) <= 1024:
+                                try:
+                                    raw_w = bytes.fromhex(dhex)
+                                except ValueError:
+                                    raw_w = b""
+                                if raw_w:
+                                    await client.write_gatt_char(
+                                        cuuid, raw_w, response=(cname == "control")
+                                    )
+            except Exception as exc:  # noqa: BLE001
+                err_txt = f"{type(exc).__name__}: {exc}"[:160]
+                log(f"Mesh provision GATT session ended: {err_txt}")
+                try:
+                    rx_queue.put_nowait({"op": "prov_disconnected", "reason": err_txt})
+                except asyncio.QueueFull:
+                    pass
+            else:
+                try:
+                    rx_queue.put_nowait({"op": "prov_disconnected", "reason": "closed"})
+                except asyncio.QueueFull:
+                    pass
+
     bridge_task = asyncio.create_task(_mesh_bridge_task())
     proxy_task = asyncio.create_task(_gatt_proxy_task())
+    prov_task = asyncio.create_task(_prov_gatt_task())
     try:
         async with BleakScanner(detection_callback=on_adv):
             log(f"CoreBluetooth/BlueZ passive scan active -> {target[0]}:{target[1]}")
@@ -454,8 +584,14 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                     last_cfg_ts = now
                     cfg = ble_config.load_config()
                     if not (cfg["enabled"] or cfg["mesh_enabled"]):
-                        log("both BLE and Mesh 2.0 disabled via :18088; stopping scan")
+                        log("both BLE and Mesh disabled via :18088; stopping scan")
                         break
+                    if not cfg.get("mesh_prov_enabled"):
+                        fe95_devices.clear()
+                    elif fe95_devices:
+                        cutoff = now - _FE95_DEV_STALE_S
+                        for m in [k for k, v in fe95_devices.items() if v[1] < cutoff]:
+                            fe95_devices.pop(m, None)
                 if status_dirty or (now - last_status_ts) >= 5.0:
                     ble_config.write_scanner_status(
                         scanning=True,
@@ -471,7 +607,8 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
     finally:
         bridge_task.cancel()
         proxy_task.cancel()
-        for t in (bridge_task, proxy_task):
+        prov_task.cancel()
+        for t in (bridge_task, proxy_task, prov_task):
             try:
                 await t
             except asyncio.CancelledError:

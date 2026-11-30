@@ -64,6 +64,7 @@ MIN_OFFLINE_S = 300
 MAX_OFFLINE_S = 7200
 
 DEFAULT_MESH_ENABLED = False
+DEFAULT_MESH_PROV_ENABLED = False
 DEFAULT_MESH_PROXY_RSSI_MIN = -85
 MIN_MESH_PROXY_RSSI_MIN = -110
 MAX_MESH_PROXY_RSSI_MIN = -30
@@ -194,6 +195,7 @@ def default_config() -> dict:
         "keepalive_s": DEFAULT_KEEPALIVE_S,
         "offline_s": DEFAULT_OFFLINE_S,
         "mesh_enabled": bool(mesh_gate),
+        "mesh_prov_enabled": DEFAULT_MESH_PROV_ENABLED,
         "mesh_proxy_rssi_min": DEFAULT_MESH_PROXY_RSSI_MIN,
         "mesh_proxy_filter": "",
         "mesh_reconnect_s": DEFAULT_MESH_RECONNECT_S,
@@ -212,6 +214,7 @@ def load_config() -> dict:
     keepalive_s = _parse_int_in_range(raw.get("keepalive_s"), MIN_KEEPALIVE_S, MAX_KEEPALIVE_S)
     offline_s = _parse_int_in_range(raw.get("offline_s"), MIN_OFFLINE_S, MAX_OFFLINE_S)
     mesh_enabled = _parse_bool(raw.get("mesh_enabled"))
+    mesh_prov_enabled = _parse_bool(raw.get("mesh_prov_enabled"))
     mesh_rssi = _parse_int_in_range(
         raw.get("mesh_proxy_rssi_min"), MIN_MESH_PROXY_RSSI_MIN, MAX_MESH_PROXY_RSSI_MIN
     )
@@ -229,6 +232,7 @@ def load_config() -> dict:
         "keepalive_s": ka,
         "offline_s": off,
         "mesh_enabled": base["mesh_enabled"] if mesh_enabled is None else mesh_enabled,
+        "mesh_prov_enabled": DEFAULT_MESH_PROV_ENABLED if mesh_prov_enabled is None else mesh_prov_enabled,
         "mesh_proxy_rssi_min": DEFAULT_MESH_PROXY_RSSI_MIN if mesh_rssi is None else mesh_rssi,
         "mesh_proxy_filter": mesh_filter,
         "mesh_reconnect_s": DEFAULT_MESH_RECONNECT_S if mesh_reconn is None else mesh_reconn,
@@ -247,6 +251,7 @@ def validate_config(body: dict, *, base: dict | None = None) -> dict:
         "keepalive_s": int(cur.get("keepalive_s", DEFAULT_KEEPALIVE_S)),
         "offline_s": int(cur.get("offline_s", DEFAULT_OFFLINE_S)),
         "mesh_enabled": bool(cur.get("mesh_enabled", DEFAULT_MESH_ENABLED)),
+        "mesh_prov_enabled": bool(cur.get("mesh_prov_enabled", DEFAULT_MESH_PROV_ENABLED)),
         "mesh_proxy_rssi_min": int(cur.get("mesh_proxy_rssi_min", DEFAULT_MESH_PROXY_RSSI_MIN)),
         "mesh_proxy_filter": _clean_text(cur.get("mesh_proxy_filter", ""), _MAX_FILTER_LEN),
         "mesh_reconnect_s": int(cur.get("mesh_reconnect_s", DEFAULT_MESH_RECONNECT_S)),
@@ -279,6 +284,11 @@ def validate_config(body: dict, *, base: dict | None = None) -> dict:
         if parsed_mesh is None:
             raise ValueError("invalid mesh_enabled: expected boolean")
         out["mesh_enabled"] = parsed_mesh
+    if "mesh_prov_enabled" in body:
+        parsed_prov = _parse_bool(body["mesh_prov_enabled"])
+        if parsed_prov is None:
+            raise ValueError("invalid mesh_prov_enabled: expected boolean")
+        out["mesh_prov_enabled"] = parsed_prov
     if "mesh_proxy_rssi_min" in body:
         parsed_mr = _parse_int_in_range(
             body["mesh_proxy_rssi_min"], MIN_MESH_PROXY_RSSI_MIN, MAX_MESH_PROXY_RSSI_MIN
@@ -348,6 +358,11 @@ def write_gateway_status(
     mesh_proxy_rssi: int = 0,
     mesh_dev_count: int = 0,
     mesh_cmds_sent: int = 0,
+    mesh_unprov_count: int = 0,
+    mesh_prov_active: bool = False,
+    mesh_prov_count: int = 0,
+    mesh_prov_stage: str = "idle",
+    mesh_prov_error: str = "",
     mesh_rx_pdus: int = 0,
     mesh_tx_pdus: int = 0,
     mesh_events_sent: int = 0,
@@ -369,6 +384,11 @@ def write_gateway_status(
         "mesh_proxy_rssi": _safe_rssi(mesh_proxy_rssi),
         "mesh_dev_count": _safe_nonneg_int(mesh_dev_count),
         "mesh_cmds_sent": _safe_nonneg_int(mesh_cmds_sent),
+        "mesh_unprov_count": _safe_nonneg_int(mesh_unprov_count),
+        "mesh_prov_active": bool(mesh_prov_active),
+        "mesh_prov_count": _safe_nonneg_int(mesh_prov_count),
+        "mesh_prov_stage": _clean_text(mesh_prov_stage, 32) or "idle",
+        "mesh_prov_error": _clean_text(mesh_prov_error, _MAX_ERR_LEN),
         "mesh_rx_pdus": _safe_nonneg_int(mesh_rx_pdus),
         "mesh_tx_pdus": _safe_nonneg_int(mesh_tx_pdus),
         "mesh_events_sent": _safe_nonneg_int(mesh_events_sent),
@@ -436,6 +456,11 @@ def read_status() -> dict:
         "mesh_proxy_rssi": proxy_rssi,
         "mesh_dev_count": _safe_nonneg_int(gw.get("mesh_dev_count", 0)) if mesh_active else 0,
         "mesh_cmds_sent": _safe_nonneg_int(gw.get("mesh_cmds_sent", 0)) if mesh_active else 0,
+        "mesh_unprov_count": _safe_nonneg_int(gw.get("mesh_unprov_count", 0)) if bool(gw.get("running", False)) else 0,
+        "mesh_prov_active": mesh_active and bool(gw.get("mesh_prov_active", False)),
+        "mesh_prov_count": _safe_nonneg_int(gw.get("mesh_prov_count", 0)) if mesh_active else 0,
+        "mesh_prov_stage": (_clean_text(gw.get("mesh_prov_stage", "idle"), 32) or "idle") if mesh_active else "idle",
+        "mesh_prov_error": _clean_text(gw.get("mesh_prov_error", ""), _MAX_ERR_LEN) if mesh_active else "",
         "mesh_rx_pdus": _safe_nonneg_int(gw.get("mesh_rx_pdus", 0)) if mesh_active else 0,
         "mesh_tx_pdus": _safe_nonneg_int(gw.get("mesh_tx_pdus", 0)) if mesh_active else 0,
         "mesh_events_sent": _safe_nonneg_int(gw.get("mesh_events_sent", 0)) if mesh_active else 0,

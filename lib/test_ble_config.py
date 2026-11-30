@@ -36,6 +36,7 @@ class BleConfigTests(unittest.TestCase):
             cfg = ble_config.load_config()
         self.assertTrue(cfg["enabled"])
         self.assertFalse(cfg["mesh_enabled"])
+        self.assertFalse(cfg["mesh_prov_enabled"])
         self.assertEqual(cfg["rssi_min"], ble_config.DEFAULT_RSSI_MIN)
         self.assertEqual(cfg["keepalive_s"], ble_config.DEFAULT_KEEPALIVE_S)
         self.assertEqual(cfg["offline_s"], ble_config.DEFAULT_OFFLINE_S)
@@ -74,6 +75,7 @@ class BleConfigTests(unittest.TestCase):
         bad_cases = [
             {"enabled": "maybe"},
             {"mesh_enabled": 2},
+            {"mesh_prov_enabled": "nope"},
             {"rssi_min": True},
             {"rssi_min": -10},
             {"rssi_min": -150},
@@ -114,6 +116,11 @@ class BleConfigTests(unittest.TestCase):
             mesh_proxy_rssi=-68,
             mesh_dev_count=4,
             mesh_cmds_sent=9,
+            mesh_unprov_count=2,
+            mesh_prov_active=True,
+            mesh_prov_count=1,
+            mesh_prov_stage="wait_dev_cert",
+            mesh_prov_error="hint\x00\n1",
             mesh_rx_pdus=7,
             mesh_tx_pdus=2,
             mesh_events_sent=4,
@@ -136,10 +143,15 @@ class BleConfigTests(unittest.TestCase):
         self.assertEqual(st["mesh_proxy_rssi"], -68)
         self.assertEqual(st["mesh_dev_count"], 4)
         self.assertEqual(st["mesh_cmds_sent"], 9)
+        self.assertEqual(st["mesh_unprov_count"], 2)
+        self.assertTrue(st["mesh_prov_active"])
+        self.assertEqual(st["mesh_prov_count"], 1)
+        self.assertEqual(st["mesh_prov_stage"], "wait_dev_cert")
+        self.assertEqual(st["mesh_prov_error"], "hint1")
         self.assertEqual(st["mesh_error"], "okline")
         self.assertEqual(st["scanner_error"], "warnerr")
 
-        # When Mesh is inactive, mesh counters read back as zero
+        # When Mesh is inactive, mesh control/prov counters read zero, while passive unprov count stays readable
         ble_config.write_gateway_status(
             running=True,
             connected=True,
@@ -151,11 +163,17 @@ class BleConfigTests(unittest.TestCase):
             mesh_active=False,
             mesh_dev_count=4,
             mesh_cmds_sent=9,
+            mesh_unprov_count=2,
+            mesh_prov_active=True,
+            mesh_prov_count=1,
         )
         st_off = ble_config.read_status()
         self.assertFalse(st_off["mesh_active"])
         self.assertEqual(st_off["mesh_dev_count"], 0)
         self.assertEqual(st_off["mesh_cmds_sent"], 0)
+        self.assertFalse(st_off["mesh_prov_active"])
+        self.assertEqual(st_off["mesh_prov_count"], 0)
+        self.assertEqual(st_off["mesh_unprov_count"], 2)
 
 
 if __name__ == "__main__":
