@@ -41,3 +41,6 @@ configuration:
   enable_cloud_ot:
     name: 启用小米云 OT 在线（需自备 miio_client）
     description: 需自行从你拥有的路由器提取对应架构的 miio_client 并放入 /share/xiaomihub/miio_client。
+  enable_ble_gateway:
+    name: 启用 MiBeacon 蓝牙广播网关（可选）
+    description: 被动扫描周边小米 0xFE95 蓝牙传感器广播（温湿度/门窗/人体/门锁事件），解密后经云端 OT 上报至米家 App 补盲（需同时启用小米云 OT）。

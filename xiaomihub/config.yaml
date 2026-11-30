@@ -31,6 +31,7 @@ options:
   enable_mqtt_splice: true
   enable_mesh_re: false
   enable_cloud_ot: false
+  enable_ble_gateway: false
 schema:
   lan_ip: str?
   production_host: str?
@@ -46,3 +47,4 @@ schema:
   enable_mqtt_splice: bool
   enable_mesh_re: bool
   enable_cloud_ot: bool
+  enable_ble_gateway: bool

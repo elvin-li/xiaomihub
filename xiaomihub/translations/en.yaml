@@ -41,3 +41,6 @@ configuration:
   enable_cloud_ot:
     name: Enable Vendor Cloud OT (Bring Your Own miio_client)
     description: Requires placing your own router's arch-matched miio_client at /share/xiaomihub/miio_client.
+  enable_ble_gateway:
+    name: Enable MiBeacon BLE Broadcast Gateway (Optional)
+    description: Passively scan Xiaomi 0xFE95 MiBeacon sensors, decrypt with cloud beaconkey, and report keepalives/events via Cloud OT.

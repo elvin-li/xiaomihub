@@ -600,6 +600,32 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 log(f"geek UI nginx started (single-process, port={geek_port})")
 
+        # 8. Optional MiBeacon BLE broadcast gateway (gated by lan_plane.ble_mesh)
+        if lanplane.open_gate("ble_mesh"):
+            import ble_gateway  # noqa: E402
+
+            closers.append(ble_gateway.close)
+            threads.append(
+                threading.Thread(
+                    target=_run_worker,
+                    args=(lambda: ble_gateway.serve_forever(shutdown=stop), "ble_gateway", stop),
+                    name="ble_gateway",
+                    daemon=True,
+                )
+            )
+            log("ble_gateway started (MiBeacon UDP :15433 -> miio_client:54322)")
+            if linux_host_mode:
+                import ble_scanner  # noqa: E402
+
+                threads.append(
+                    threading.Thread(
+                        target=_run_worker,
+                        args=(lambda: ble_scanner.serve_forever(stop), "ble_scanner", stop),
+                        name="ble_scanner",
+                        daemon=True,
+                    )
+                )
+
         for t in threads:
             t.start()
         gc.collect()

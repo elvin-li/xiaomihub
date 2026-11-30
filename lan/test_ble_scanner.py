@@ -1,0 +1,57 @@
+"""Offline unit tests for lan/ble_scanner.py."""
+from __future__ import annotations
+
+import json
+import os
+import struct
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+for _p in (ROOT / "lib", ROOT / "lan", ROOT):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+import ble_scanner as bs  # noqa: E402
+
+
+class BleScannerTests(unittest.TestCase):
+    def test_extract_mibeacon_datagram_from_fe95_payload(self):
+        mac_le = bytes.fromhex("AA0000000002")
+        fctrl = (5 << 12) | 0x0010 | 0x0040
+        raw = struct.pack("<HHB", fctrl, 2038, 12) + mac_le + b"\x0f\x00\x01\x01"
+        item = bs.extract_mibeacon_datagram(
+            {"0000fe95-0000-1000-8000-00805f9b34fb": raw},
+            rssi=-63,
+        )
+        self.assertIsNotNone(item)
+        assert item is not None
+        mac, cnt, dgram = item
+        self.assertEqual(mac, "02:00:00:00:00:AA")
+        self.assertEqual(cnt, 12)
+        obj = json.loads(dgram.decode("utf-8"))
+        self.assertEqual(obj["p"], 2038)
+        self.assertEqual(obj["r"], -63)
+        self.assertEqual(obj["d"], raw.hex())
+
+        # Non-Xiaomi service UUID ignored
+        self.assertIsNone(bs.extract_mibeacon_datagram({"0000180f-0000-1000-8000-00805f9b34fb": raw}, -60))
+
+    def test_deduplicator_suppresses_burst_and_allows_next_counter(self):
+        dedup = bs.FrameDeduplicator(window_s=2.0)
+        self.assertTrue(dedup.allow("02:00:00:00:00:AA", 1, now=10.0))
+        self.assertFalse(dedup.allow("02:00:00:00:00:AA", 1, now=10.5))
+        self.assertTrue(dedup.allow("02:00:00:00:00:AA", 2, now=10.6))
+        self.assertTrue(dedup.allow("02:00:00:00:00:AA", 1, now=12.5))
+
+    def test_help_bad_arg_and_offline(self):
+        self.assertEqual(bs.main(["--help"]), 0)
+        self.assertEqual(bs.main(["--bogus"]), 2)
+        with mock.patch.dict(os.environ, {"XH_BLE_GATEWAY_OFFLINE": "1"}, clear=False):
+            self.assertEqual(bs.serve_forever(), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

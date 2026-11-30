@@ -1208,6 +1208,9 @@ class WallClockDurationTests(unittest.TestCase):
         "ot/cloud_bind.py": {
             "build_payload": "time in _sync.device_bind, read by the cloud",
         },
+        "ot/ble_gateway.py": {
+            "serve_forever": "gwts/ts unix stamp in _async.ble_event and _sync.ble_keep_alive",
+        },
     }
     # A filesystem timestamp: the first exemption, and the one the reader can
     # see for itself. st_mtime_ns and friends included.

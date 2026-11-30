@@ -195,6 +195,7 @@ def build_config_dict(
     enable_mqtt_splice = _valid_bool(pick("enable_mqtt_splice", "XH_ENABLE_MQTT_SPLICE", True), True)
     enable_mesh_re = _valid_bool(pick("enable_mesh_re", "XH_ENABLE_MESH_RE", False), False)
     enable_cloud_ot = _valid_bool(pick("enable_cloud_ot", "XH_ENABLE_CLOUD_OT", False), False)
+    enable_ble_gateway = _valid_bool(pick("enable_ble_gateway", "XH_ENABLE_BLE_GATEWAY", False), False)
 
     return {
         "lan_ip": lan_ip,
@@ -210,6 +211,7 @@ def build_config_dict(
         "enable_miio_udp": enable_miio_udp,
         "enable_mesh_re": enable_mesh_re,
         "enable_cloud_ot": enable_cloud_ot,
+        "enable_ble_gateway": enable_ble_gateway,
     }
 
 
@@ -243,7 +245,7 @@ def render_hub_yaml(cfg: dict[str, object]) -> str:
         "  allow_production_identity: false\n"
         "  mosquitto_18883: false\n"
         f"  cab_meshd_join: {_bool_yaml(cfg['enable_mesh_re'])}\n"
-        "  ble_mesh: false\n"
+        f"  ble_mesh: {_bool_yaml(cfg.get('enable_ble_gateway', False))}\n"
         f"  cloud_ot: {_bool_yaml(cfg['enable_cloud_ot'])}\n"
         "  cab_meshd_cap: false\n"
         "\n"

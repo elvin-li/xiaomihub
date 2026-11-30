@@ -520,6 +520,7 @@ def main(argv: list[str] | None = None) -> int:
     want_mqtt_tcp = not lanplane.flag("mosquitto_18883")
     want_miwifi = lanplane.open_gate("miwifi_discovery")
     want_sec = lanplane.open_gate("allow_secondary")
+    want_ble = lanplane.open_gate("ble_mesh")
     want_ota = (os.environ.get("XH_OTA_APPLY") or "1").strip().lower() in _TRUE_FLAGS
 
     def _cfg_port(key: str, default: int) -> int:
@@ -561,6 +562,24 @@ def main(argv: list[str] | None = None) -> int:
                 name="hostd-mdns",
             )
         )
+
+        if want_ble:
+            import importlib.util  # noqa: E402
+
+            if importlib.util.find_spec("bleak") is not None:
+                import ble_scanner  # noqa: E402
+
+                threads.append(
+                    threading.Thread(
+                        target=ble_scanner.serve_forever,
+                        args=(_STOP,),
+                        daemon=True,
+                        name="hostd-ble",
+                    )
+                )
+                log("CoreBluetooth MiBeacon scanner enabled (forwarding -> 127.0.0.1:15433)")
+            else:
+                log("ble_mesh gate open, but bleak is not installed on host; skipping BLE scan")
 
         if want_ota:
             threads.append(
