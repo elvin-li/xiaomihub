@@ -516,7 +516,20 @@ def serve_forever(
         flush_all()
 
 
-def main() -> int:
+USAGE = """usage: miio_spec_responder.py   (takes no arguments)
+MIoT-Spec local RPC responder and on-demand OTA handler for miio_client:54322."""
+_HELP_WORDS = ("-h", "--help", "help")
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else list(argv)
+    if args:
+        if len(args) == 1 and args[0] in _HELP_WORDS:
+            write_line(sys.stdout, USAGE + "\n")
+            return 0
+        write_line(sys.stderr, f"miio_spec_responder.py: unexpected argument '{args[0]}'\n")
+        write_line(sys.stderr, USAGE + "\n")
+        return 2
     root = _identity_root(Path(__file__).resolve().parents[1] / "identity" / "current")
     store = IdentityStore(root)
     port_raw = _env_dir("MIIO_CLIENT_PORT")

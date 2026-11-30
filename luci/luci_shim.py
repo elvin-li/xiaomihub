@@ -2241,7 +2241,7 @@ async function load() {
   $('[name=miot_key]').value = '';
   $('[name=token]').value = '';
   $('[name=luci_password]').value = '';
-  $('#flags').textContent = '密钥: ' + (s.has_key ? '已存' : '无') + ' · token: ' + (s.has_token ? '已存' : '无') + ' · 管理密码: ' + (s.has_luci_password ? '已存' : '无') + ' · 现网 DID ' + s.production_did + ' 默认拒绝';
+  $('#flags').textContent = '密钥: ' + (s.has_key ? '已存' : '无') + ' · token: ' + (s.has_token ? '已存' : '无') + ' · 管理密码: ' + (s.has_luci_password ? '已存' : '无') + ' · 生产主路由 DID 默认拒绝';
   $('#mesh-flags').textContent = meshLine(s);
 }
 $('#reload').onclick = () => load().catch((e) => { $('#msg').className = 'err'; $('#msg').textContent = e; });
