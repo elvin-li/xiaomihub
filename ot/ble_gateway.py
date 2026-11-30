@@ -78,7 +78,8 @@ LOOPBACK = "127.0.0.1"
 DEFAULT_MIIO_PORT = 54322
 DEFAULT_UDP_PORT = 15433
 DEFAULT_MESH_PORT = 15434
-_BT_GW_VERSION = "4.0.11_0000"
+_BT_GW_VERSION = "4.0.11_0016"
+_BT_GW_SDK_VER = "4.0.11_0007"
 _BT_GW_FEATURE = "BLE-CG-MG-PB1-OTA-GC-AC"
 _BT_GW_BUILD_INFO = "stable-4.0/V4.0.11-0-gfb4b359/2025-09-11-15:26:00"
 _FILTER_RSSI_DELTA = 20
@@ -403,6 +404,9 @@ class BleGatewayState:
         self._pending_rssi: dict[str, int] = {}  # mac -> rssi while query_dev_list is inflight
         self._inflight: dict[int, tuple[str, object]] = {}  # req_id -> (kind, meta)
         self._last_query_flush: float = 0.0
+        self.props_acked: bool = False
+        self._cap_acked: bool = False
+        self.bt_role_acked: int = 0
         # Layer 2 Mesh 1.0/2.0 control plane & provisioning state
         self._pending_mesh_queries: dict[tuple[str, object], dict] = {}
         self._mesh_queries_inflight: set[tuple[str, object]] = set()
@@ -475,18 +479,24 @@ class BleGatewayState:
         return self._seq
 
     def build_props_rpc(self) -> dict:
+        rid = self.next_id()
         gw_on = self.enabled or self.mesh_enabled
         mesh_ready = bool(self.mesh_enabled and self.mesh.keys_ready)
+        self._inflight[rid] = ("props", "enable" if gw_on else "disable")
         return {
-            "id": self.next_id(),
+            "id": rid,
             "method": "props",
             "params": {
                 "ble_mesh_switch": "enable" if gw_on else "disable",
                 "ota_ble_ability": 1 if gw_on else 0,
                 "subdev_bind_support": 1 if (mesh_ready and self.mesh_prov_enabled) else 0,
                 "group_mesh_ability": 1 if mesh_ready else 0,
+                "auto_ota_ability": 1 if gw_on else 0,
                 "bt_gateway_version": _BT_GW_VERSION,
-                "bt_gateway_sdk_ver": _BT_GW_VERSION,
+                "bt_gateway_sdk_ver": _BT_GW_SDK_VER,
+                "miio_bt_module_version": _BT_GW_VERSION,
+                "miio_bt_module_channel": "miio_bt",
+                "miio_bt_module_cur_rom": "1.0.0_0003",
             },
         }
 
@@ -812,7 +822,35 @@ class BleGatewayState:
         if method is None and isinstance(req_id, int) and req_id in self._inflight:
             kind, meta = self._inflight.pop(req_id)
             result = msg.get("result")
-            if kind == "query_dev_list" and isinstance(result, dict):
+            if kind == "props":
+                if result is not None and not isinstance(msg.get("error"), dict):
+                    was_acked = self.props_acked
+                    self.props_acked = True
+                    if not was_acked:
+                        log(f"cloud props accepted (ble_mesh_switch={meta})")
+                    if not self._cap_acked and (self.enabled or self.mesh_enabled):
+                        cid = self.next_id()
+                        self._inflight[cid] = ("miot_capability", None)
+                        out.append(
+                            {
+                                "id": cid,
+                                "method": "_sync.miot_capability",
+                                "params": {
+                                    "op": "set",
+                                    "persist_storage": True,
+                                    "list": {"btConsistGroupSupport": 1},
+                                },
+                            }
+                        )
+            elif kind == "miot_capability":
+                if result is not None and not isinstance(msg.get("error"), dict):
+                    self._cap_acked = True
+            elif kind == "bt_gateway_changed":
+                if result is not None and not isinstance(msg.get("error"), dict) and isinstance(meta, int):
+                    if self.bt_role_acked != meta:
+                        log(f"cloud _sync.bt_gateway_changed accepted (role={meta})")
+                    self.bt_role_acked = meta
+            elif kind == "query_dev_list" and isinstance(result, dict):
                 self._on_dev_list_result(result, now, wall_ts, out)
             elif kind == "query_prod" and isinstance(result, dict) and isinstance(meta, int):
                 self._on_prod_result(meta, result, now)
@@ -918,7 +956,7 @@ class BleGatewayState:
                     "result": {
                         "bt_gateway_version": _BT_GW_VERSION,
                         "app_version": _BT_GW_VERSION,
-                        "app_sdk": _BT_GW_VERSION,
+                        "app_sdk": _BT_GW_SDK_VER,
                         "build_feature": _BT_GW_FEATURE,
                         "cm_build_info": _BT_GW_BUILD_INFO,
                     },
@@ -951,6 +989,7 @@ class BleGatewayState:
                     st = str(raw_st or "").strip().lower()
                     self.enabled = st in ("enable", "1", "true", "on")
                 out.append({"id": req_id, "result": ["ok"]})
+                self.props_acked = False
                 out.append(self.build_props_rpc())
                 log(f"miIO.ble_gateway_enable -> {'enable' if self.enabled else 'disable'}")
             else:
@@ -958,11 +997,13 @@ class BleGatewayState:
                 out.append({"id": req_id, "result": {"state": 1 if gw_on else 0}})
         elif method == "bt_gateway_enable":
             self.enabled = True
+            self.props_acked = False
             out.append({"id": req_id, "result": ["ok"]})
             out.append(self.build_props_rpc())
             log("bt_gateway_enable -> enable")
         elif method == "bt_gateway_disable":
             self.enabled = False
+            self.props_acked = False
             out.append({"id": req_id, "result": ["ok"]})
             out.append(self.build_props_rpc())
             log("bt_gateway_disable -> disable")
@@ -1932,9 +1973,11 @@ def serve_forever(
                 )
                 tcp_sock.sendall(_encode(state.build_props_rpc()))
                 connected_at = time.monotonic()
+                state.props_acked = False
+                state.bt_role_acked = 0
                 last_cfg_check = connected_at
                 last_status_flush = connected_at
-                props_resent = False
+                last_props_sent = connected_at
                 last_snap = _status_snap()
                 _publish_status(state, running=bool(state.enabled or state.mesh_enabled), connected=True)
                 buf = b""
@@ -1977,11 +2020,14 @@ def serve_forever(
                             mips_bridge.local_did = state.local_did
                         _sync_local_sockets()
                         if ble_chg or mesh_chg:
+                            state.props_acked = False
+                            last_props_sent = now
                             out_msgs.append(state.build_props_rpc())
                             mips_bridge.notify_gateway_state_change(now, wall_ts)
 
-                    if not props_resent and (now - connected_at) >= 6.0:
-                        props_resent = True
+                    props_intvl = 1800.0 if state.props_acked else 10.0
+                    if (now - last_props_sent) >= props_intvl:
+                        last_props_sent = now
                         out_msgs.append(state.build_props_rpc())
 
                     if mips_sock is not None and mips_sock in ready:

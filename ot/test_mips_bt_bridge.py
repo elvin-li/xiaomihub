@@ -153,13 +153,20 @@ class MipsBtBridgeTests(unittest.TestCase):
                 wall_ts=1700000012,
             )
             hk.drain_client()
-            hk.publish_mips(
+            cloud_rpcs = hk.publish_mips(
                 "local/bt/initAck",
                 {"result": 2},
                 msg_id=role_q.msg_id,
                 now=12.2,
                 wall_ts=1700000012,
             )
+            # Cloud receives _sync.bt_gateway_changed (role=2) matching official bt_service
+            self.assertEqual([r["method"] for r in cloud_rpcs], ["_sync.bt_gateway_changed"])
+            self.assertEqual(cloud_rpcs[0]["params"]["type"], "gateway_role_changed")
+            self.assertEqual(cloud_rpcs[0]["params"]["arguments"], {"role": 2})
+            # Cloud ACK marks bt_role_acked=2
+            st.handle_downlink({"id": cloud_rpcs[0]["id"], "result": {}}, now=12.5)
+            self.assertEqual(st.bt_role_acked, 2)
             sent = hk.drain_client()
             master_msgs = [(msg, json.loads(msg.payload)) for _, topic, msg in sent if topic == "master/bt/rpcReq" and msg]
             methods = [body["method"] for _, body in master_msgs]
@@ -257,6 +264,20 @@ class MipsBtBridgeTests(unittest.TestCase):
             ack79 = [json.loads(m.payload) for _, t, m in rep_pkts if t == "local/btGw/ack79" and m][0]
             self.assertEqual(ack79, {"id": 503, "result": ["ok"]})
             self.assertGreater(st.authed["02:00:00:00:AA:01"].filter_until, 300.0)
+
+            # 4. local.ble_mesh_ascribe from Primary -> replies ok & syncs snapshot
+            hk.publish_mips(
+                "local/btGw/rpcReq",
+                {"id": 504, "method": "local.ble_mesh_ascribe", "params": {}},
+                msg_id=80,
+                reply_topic="local/btGw/ack80",
+                now=35.0,
+                wall_ts=1700000035,
+            )
+            rep_pkts = hk.drain_client()
+            ack80 = [json.loads(m.payload) for _, t, m in rep_pkts if t == "local/btGw/ack80" and m][0]
+            self.assertEqual(ack80, {"id": 504, "result": ["ok"]})
+            self.assertTrue(any(t == "master/bt/rpcReq" for _, t, _ in rep_pkts))
         finally:
             hk.close()
 

@@ -1086,6 +1086,14 @@ class BleMeshControlPlaneTests(unittest.TestCase):
         self.assertEqual([len(s["params"]) for s in snaps], [10, 2])
         self.assertTrue(all(s["uptype"] == 3 and s["method"] == "_sync.ble_keep_alive" for s in snaps))
 
+        # Cloud props ACK marks props_acked and emits _sync.miot_capability
+        pr = gw.build_props_rpc()
+        self.assertFalse(gw.props_acked)
+        cap_out = gw.handle_downlink({"id": pr["id"], "result": "ok"}, now=25.0)
+        self.assertTrue(gw.props_acked)
+        self.assertEqual([m["method"] for m in cap_out], ["_sync.miot_capability"])
+        self.assertEqual(cap_out[0]["params"]["list"], {"btConsistGroupSupport": 1})
+
 
 if __name__ == "__main__":
     unittest.main()

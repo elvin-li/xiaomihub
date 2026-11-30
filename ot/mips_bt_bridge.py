@@ -64,9 +64,10 @@ if TYPE_CHECKING:
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 _BT_SVC_VERSION = "3.1.4"
+_BT_SVC_BUILD = "2026-01-19-14"
 _DEFAULT_MODEL = "xiaomi.router.rd08"
 _DEFAULT_PDID = 15740
-_DEFAULT_BT_GW_VERSION = "4.0.11_0000"
+_DEFAULT_BT_GW_VERSION = "4.0.11_0016"
 
 _MAX_RX_BYTES = 256 * 1024
 _MAX_INFLIGHT = 128
@@ -81,6 +82,7 @@ _RECONNECT_BACKOFF_S = 8.0
 _ROLE_RETRY_S = 10.0
 _ROLE_REFRESH_S = 120.0
 _REPORT_REFRESH_S = 300.0
+_ROLE_CLOUD_RETRY_S = 15.0
 
 _TOPIC_INIT_ACK = "local/bt/initAck"
 _TOPIC_MASTER_REQ = "master/bt/rpcReq"
@@ -191,6 +193,8 @@ class MipsBtBridge:
         self._last_ping_at: float = 0.0
         self._last_role_req_at: float = -999.0
         self._last_info_report_at: float = -999.0
+        self._last_role_cloud_sent: float = -999.0
+        self._last_snapshot_sent: float = -999.0
         self._info_ack_logged: bool = False
         self._ka_ack_logged: bool = False
 
@@ -345,7 +349,7 @@ class MipsBtBridge:
             self._last_info_report_at = now
             self._record_master_inflight(mid, "local.gateway_info_report", 1)
 
-    def _send_snapshot_to_master(self, wall_ts: int) -> int:
+    def _send_snapshot_to_master(self, wall_ts: int, now: float = 0.0) -> int:
         if not self._mqtt_ready or self.role != 2 or wall_ts <= 0:
             return 0
         rpcs = self.state.build_snapshot_keepalive_rpcs(wall_ts)
@@ -357,14 +361,42 @@ class MipsBtBridge:
                 cnt = len(params) if isinstance(params, list) else 1
                 self._record_master_inflight(mid, str(rpc.get("method") or ""), cnt)
                 sent += cnt
+        if sent and now > 0.0:
+            self._last_snapshot_sent = now
         return sent
+
+    def _build_bt_gateway_changed_rpc(self, now: float) -> dict:
+        """Build official `bt_service` `_sync.bt_gateway_changed` cloud report."""
+        life = max(1, int(now - self._started_at)) if self._started_at > 0.0 else 1
+        rid = self.state.next_id()
+        self.state._inflight[rid] = ("bt_gateway_changed", self.role)
+        self._last_role_cloud_sent = now
+        return {
+            "id": rid,
+            "method": "_sync.bt_gateway_changed",
+            "params": {
+                "life": life,
+                "version": _BT_SVC_VERSION,
+                "build": _BT_SVC_BUILD,
+                "type": "gateway_role_changed",
+                "arguments": {"role": self.role},
+            },
+        }
 
     def _record_master_inflight(self, mid: int, method: str, count: int) -> None:
         if len(self._master_inflight) >= _MAX_INFLIGHT:
             self._master_inflight.clear()
         self._master_inflight[mid] = (method, count)
 
-    def _apply_role(self, new_role: int, now: float, wall_ts: int, *, force_sync: bool = False) -> None:
+    def _apply_role(
+        self,
+        new_role: int,
+        now: float,
+        wall_ts: int,
+        *,
+        force_sync: bool = False,
+        cloud_out: list[dict] | None = None,
+    ) -> None:
         if new_role not in (0, 1, 2):
             return
         changed = new_role != self.role
@@ -375,9 +407,14 @@ class MipsBtBridge:
             self.master_registered = False
             self._info_ack_logged = False
             self._ka_ack_logged = False
+            if new_role in (1, 2):
+                self.state.props_acked = False
+        if new_role in (1, 2) and cloud_out is not None:
+            if changed or (self.state.bt_role_acked != new_role and (now - self._last_role_cloud_sent) >= 5.0):
+                cloud_out.append(self._build_bt_gateway_changed_rpc(now))
         if new_role == 2 and (changed or (force_sync and (now - self._last_info_report_at) >= 5.0)):
             self._send_gateway_info_report(now)
-            snap_n = self._send_snapshot_to_master(wall_ts)
+            snap_n = self._send_snapshot_to_master(wall_ts, now)
             if snap_n:
                 log(f"synced {snap_n} active BLE/Mesh sub-device(s) to Primary")
         elif new_role == 1 and (changed or force_sync):
@@ -403,7 +440,7 @@ class MipsBtBridge:
         if self.role == 2:
             self._send_gateway_info_report(now)
             if self.state.enabled or self.state.mesh_enabled:
-                self._send_snapshot_to_master(wall_ts)
+                self._send_snapshot_to_master(wall_ts, now)
         elif self.role == 1:
             self._announce_local_devices_primary()
 
@@ -493,6 +530,7 @@ class MipsBtBridge:
             if not self._send_raw(b"\xc0\x00"):
                 return []
 
+        cloud_out: list[dict] = []
         if self.role == 0:
             if (now - self._last_role_req_at) >= _ROLE_RETRY_S:
                 self._query_role(now)
@@ -501,8 +539,14 @@ class MipsBtBridge:
                 self._query_role(now)
             if self.role == 2 and (now - self._last_info_report_at) >= _REPORT_REFRESH_S:
                 self._send_gateway_info_report(now)
+            if (
+                self.role in (1, 2)
+                and self.state.bt_role_acked != self.role
+                and (now - self._last_role_cloud_sent) >= _ROLE_CLOUD_RETRY_S
+            ):
+                cloud_out.append(self._build_bt_gateway_changed_rpc(now))
 
-        return []
+        return cloud_out
 
     def on_readable(self, now: float, wall_ts: int) -> list[dict]:
         """Drain readable bytes from the MIPS socket and return any cloud-bound RPCs."""
@@ -606,11 +650,11 @@ class MipsBtBridge:
         cloud_out: list[dict],
     ) -> None:
         if topic == _TOPIC_INIT_ACK:
-            self._handle_init_ack(msg, now, wall_ts)
+            self._handle_init_ack(msg, now, wall_ts, cloud_out)
         elif topic == _TOPIC_MASTER_ACK:
             self._handle_master_ack(msg, now)
         elif topic == "local/central/selfRoleChange":
-            self._handle_role_change_broadcast(msg, now, wall_ts)
+            self._handle_role_change_broadcast(msg, now, wall_ts, cloud_out)
         elif topic == "local/central/gwRoleChange":
             self._query_role(now)
         elif topic == _TOPIC_GW_REQ:
@@ -644,7 +688,13 @@ class MipsBtBridge:
             return None
         return obj if isinstance(obj, dict) else None
 
-    def _handle_init_ack(self, msg: MipsMessage, now: float, wall_ts: int) -> None:
+    def _handle_init_ack(
+        self,
+        msg: MipsMessage,
+        now: float,
+        wall_ts: int,
+        cloud_out: list[dict],
+    ) -> None:
         kind = self._init_inflight.pop(msg.msg_id, None)
         if kind is None:
             return
@@ -673,16 +723,22 @@ class MipsBtBridge:
             res = obj.get("result")
             if isinstance(res, int) and not isinstance(res, bool) and res in (0, 1, 2):
                 force = res == 2 and not self.master_registered and (now - self._last_info_report_at) >= 5.0
-                self._apply_role(res, now, wall_ts, force_sync=force)
+                self._apply_role(res, now, wall_ts, force_sync=force, cloud_out=cloud_out)
 
-    def _handle_role_change_broadcast(self, msg: MipsMessage, now: float, wall_ts: int) -> None:
+    def _handle_role_change_broadcast(
+        self,
+        msg: MipsMessage,
+        now: float,
+        wall_ts: int,
+        cloud_out: list[dict],
+    ) -> None:
         obj = self._parse_json(msg.payload)
         if obj is None:
             return
         params = obj.get("params")
         new_role = params.get("newRole") if isinstance(params, dict) else obj.get("newRole")
         if isinstance(new_role, int) and not isinstance(new_role, bool) and new_role in (0, 1, 2):
-            self._apply_role(new_role, now, wall_ts, force_sync=True)
+            self._apply_role(new_role, now, wall_ts, force_sync=True, cloud_out=cloud_out)
         else:
             self._query_role(now)
 
@@ -747,7 +803,14 @@ class MipsBtBridge:
                 if msg.reply_topic:
                     self._publish_mips(msg.reply_topic, {"id": rid, "result": ["ok"]}, msg_id=msg.msg_id)
                 self._send_gateway_info_report(now)
-                self._send_snapshot_to_master(wall_ts)
+                self._send_snapshot_to_master(wall_ts, now)
+            return
+
+        if method == "local.ble_mesh_ascribe":
+            if msg.reply_topic:
+                self._publish_mips(msg.reply_topic, {"id": rid, "result": ["ok"]}, msg_id=msg.msg_id)
+            if self.role == 2 and (now - self._last_snapshot_sent) >= 5.0:
+                self._send_snapshot_to_master(wall_ts, now)
             return
 
         if method == "local.gateway_role_change":
@@ -756,7 +819,7 @@ class MipsBtBridge:
             params = obj.get("params")
             r = params.get("role") if isinstance(params, dict) else None
             if isinstance(r, int) and not isinstance(r, bool) and r in (1, 2):
-                self._apply_role(r, now, wall_ts, force_sync=True)
+                self._apply_role(r, now, wall_ts, force_sync=True, cloud_out=cloud_out)
             else:
                 self._query_role(now)
             return
