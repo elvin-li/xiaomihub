@@ -170,17 +170,29 @@ class BleGatewayStateTests(unittest.TestCase):
         r_ver = st.handle_downlink({"id": 1, "method": "miIO.bt_gateway_version"}, now=1.0)
         self.assertEqual(r_ver[0]["result"]["bt_gateway_version"], bg._BT_GW_VERSION)
 
+        r_bt = st.handle_downlink({"id": 19, "method": "bt_gateway_status"}, now=1.0)
+        self.assertEqual(r_bt[0]["result"]["gateway_status"], "enable")
+        self.assertEqual(r_bt[0]["result"]["gateway_version"], bg._BT_GW_VERSION)
+
         r_st = st.handle_downlink({"id": 2, "method": "miIO.ble_gateway_state"}, now=1.0)
-        self.assertEqual(r_st[0]["result"]["gateway_status"], "enable")
+        self.assertEqual(r_st[0]["result"]["state"], 1)
 
         r_dis = st.handle_downlink({"id": 3, "method": "bt_gateway_disable"}, now=2.0)
         self.assertFalse(st.enabled)
         self.assertEqual(r_dis[0]["result"], ["ok"])
         self.assertEqual(r_dis[1]["params"]["ble_mesh_switch"], "disable")
+        r_bt_off = st.handle_downlink({"id": 20, "method": "bt_gateway_status"}, now=2.1)
+        self.assertEqual(r_bt_off[0]["result"]["gateway_status"], "disable")
+        r_st_off = st.handle_downlink({"id": 21, "method": "miIO.ble_gateway_state"}, now=2.1)
+        self.assertEqual(r_st_off[0]["result"]["state"], 0)
 
         r_en = st.handle_downlink({"id": 4, "method": "bt_gateway_enable"}, now=3.0)
         self.assertTrue(st.enabled)
         self.assertEqual(r_en[1]["params"]["ble_mesh_switch"], "enable")
+
+        r_cfg = st.handle_downlink({"id": 5, "method": "miIO.ble_gateway_enable", "params": {"state": 0}}, now=4.0)
+        self.assertFalse(st.enabled)
+        self.assertEqual(r_cfg[0]["result"], ["ok"])
 
     def test_help_bad_arg_and_offline(self):
         self.assertEqual(bg.main(["--help"]), 0)

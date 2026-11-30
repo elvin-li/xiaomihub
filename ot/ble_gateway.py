@@ -426,38 +426,48 @@ class BleGatewayState:
                     },
                 }
             )
-        elif method == "miIO.ble_gateway_state":
+        elif method == "bt_gateway_status":
+            gw_on = self.enabled or self.mesh_enabled
             out.append(
                 {
                     "id": req_id,
                     "result": {
                         "gateway_version": _BT_GW_VERSION,
-                        "gateway_status": "enable" if (self.enabled or self.mesh_enabled) else "disable",
+                        "gateway_status": "enable" if gw_on else "disable",
                     },
                 }
             )
+            log(f"replied bt_gateway_status -> {'enable' if gw_on else 'disable'}")
+        elif method == "miIO.ble_gateway_state":
+            gw_on = self.enabled or self.mesh_enabled
+            out.append({"id": req_id, "result": {"state": 1 if gw_on else 0}})
         elif method == "miIO.ble_gateway_enable":
             params = msg.get("params")
             if isinstance(params, dict) and "state" in params:
-                st = str(params.get("state") or "").strip().lower()
-                self.enabled = st in ("enable", "1", "true", "on")
+                raw_st = params.get("state")
+                if isinstance(raw_st, bool):
+                    self.enabled = raw_st
+                elif isinstance(raw_st, int):
+                    self.enabled = raw_st != 0
+                else:
+                    st = str(raw_st or "").strip().lower()
+                    self.enabled = st in ("enable", "1", "true", "on")
                 out.append({"id": req_id, "result": ["ok"]})
                 out.append(self.build_props_rpc())
+                log(f"miIO.ble_gateway_enable -> {'enable' if self.enabled else 'disable'}")
             else:
-                out.append(
-                    {
-                        "id": req_id,
-                        "result": {"state": "enable" if (self.enabled or self.mesh_enabled) else "disable"},
-                    }
-                )
+                gw_on = self.enabled or self.mesh_enabled
+                out.append({"id": req_id, "result": {"state": 1 if gw_on else 0}})
         elif method == "bt_gateway_enable":
             self.enabled = True
             out.append({"id": req_id, "result": ["ok"]})
             out.append(self.build_props_rpc())
+            log("bt_gateway_enable -> enable")
         elif method == "bt_gateway_disable":
             self.enabled = False
             out.append({"id": req_id, "result": ["ok"]})
             out.append(self.build_props_rpc())
+            log("bt_gateway_disable -> disable")
         elif method in ("miIO.ble_bind_notified", "miIO.ble_unbind_notified"):
             self.denied.clear()
             out.append({"id": req_id, "result": ["ok"]})
@@ -823,267 +833,267 @@ def serve_forever(
 
     listen_port = udp_port if udp_port is not None else _udp_port()
     mesh_listen_port = _mesh_port()
-    idle_logged = False
+    state = BleGatewayState()
+    state.apply_config(ble_config.load_config())
+
+    udp_sock: socket.socket | None = None
+    mesh_srv: socket.socket | None = None
+    mesh_cli: socket.socket | None = None
+    mesh_buf = b""
+    last_mesh_cfg_sent: dict | None = None
+
+    def _sync_local_sockets() -> None:
+        nonlocal udp_sock, mesh_srv, mesh_cli, mesh_buf, last_mesh_cfg_sent
+        if state.enabled:
+            if udp_sock is None:
+                u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                u.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    u.bind(("0.0.0.0", listen_port))
+                    u.setblocking(False)
+                    udp_sock = u
+                    log(
+                        f"standard BLE active: UDP 0.0.0.0:{listen_port} "
+                        f"(rssi_min={state.rssi_min} ka={int(state.keepalive_s)}s)"
+                    )
+                except OSError as exc:
+                    u.close()
+                    log(f"UDP bind :{listen_port} failed ({exc})")
+        else:
+            if udp_sock is not None:
+                _close_quiet(udp_sock)
+                udp_sock = None
+                log("standard BLE paused (listening on miio_client for App/UI re-enable)")
+
+        if state.mesh_enabled:
+            if mesh_srv is None:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    s.bind(("0.0.0.0", mesh_listen_port))
+                    s.listen(2)
+                    s.setblocking(False)
+                    mesh_srv = s
+                    log(f"Mesh 2.0 GATT Proxy bridge listening 0.0.0.0:{mesh_listen_port}")
+                except OSError as exc:
+                    s.close()
+                    state.mesh.last_error = f"mesh bridge bind :{mesh_listen_port} failed: {exc}"
+        else:
+            if mesh_cli is not None:
+                try:
+                    mesh_cli.sendall(_encode({"op": "mesh_cfg", "enabled": False}))
+                except OSError:
+                    pass
+                _close_quiet(mesh_cli)
+                mesh_cli = None
+                mesh_buf = b""
+            if mesh_srv is not None:
+                _close_quiet(mesh_srv)
+                mesh_srv = None
+                log("Mesh 2.0 GATT Proxy bridge stopped (disabled)")
+            last_mesh_cfg_sent = None
+
     try:
         while not stop.is_set():
             cfg = ble_config.load_config()
-            if not (cfg["enabled"] or cfg["mesh_enabled"]):
-                if not idle_logged:
-                    _publish_status(None, running=False, connected=False)
-                    log("both BLE and Mesh 2.0 disabled (configure on :18088/identity); idling")
-                    idle_logged = True
-                stop.wait(_CONFIG_POLL_S)
-                continue
-
-            idle_logged = False
-            udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            try:
-                udp_sock.bind(("0.0.0.0", listen_port))
-            except OSError as exc:
-                udp_sock.close()
-                log(f"UDP bind :{listen_port} failed ({exc}); retrying")
-                stop.wait(_RECONNECT_SLEEP_S)
-                continue
-            udp_sock.setblocking(False)
-            log(
-                f"active: UDP :{listen_port} -> miio_client {miio_host}:{miio_port} "
-                f"(ble={int(cfg['enabled'])} mesh2={int(cfg['mesh_enabled'])} rssi_min={cfg['rssi_min']})"
-            )
-
-            state = BleGatewayState()
             state.apply_config(cfg)
-            mesh_srv: socket.socket | None = None
-            mesh_cli: socket.socket | None = None
-            mesh_buf = b""
-            last_mesh_cfg_sent: dict | None = None
+            _sync_local_sockets()
+            _publish_status(state, running=bool(state.enabled or state.mesh_enabled), connected=False)
 
-            def _sync_mesh_listener() -> None:
-                nonlocal mesh_srv, mesh_cli, mesh_buf, last_mesh_cfg_sent
-                if state.mesh_enabled:
-                    if mesh_srv is None:
-                        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                        try:
-                            s.bind(("0.0.0.0", mesh_listen_port))
-                            s.listen(2)
-                            s.setblocking(False)
-                            mesh_srv = s
-                            log(f"Mesh 2.0 GATT Proxy bridge listening 0.0.0.0:{mesh_listen_port}")
-                        except OSError as exc:
-                            s.close()
-                            state.mesh.last_error = f"mesh bridge bind :{mesh_listen_port} failed: {exc}"
-                else:
+            tcp_sock = None
+            try:
+                tcp_sock = socket.create_connection((miio_host, miio_port), timeout=5.0)
+                tcp_sock.setblocking(False)
+                log(
+                    f"connected miio_client {miio_host}:{miio_port} "
+                    f"(ble={int(state.enabled)} mesh2={int(state.mesh_enabled)})"
+                )
+                tcp_sock.sendall(_encode(state.build_props_rpc()))
+                connected_at = time.monotonic()
+                last_cfg_check = connected_at
+                last_status_flush = connected_at
+                props_resent = False
+                last_snap = (
+                    state.enabled,
+                    len(state.authed),
+                    state.events_sent,
+                    state.keepalives_sent,
+                    state.mesh_enabled,
+                    state.mesh.keys_ready,
+                    state.mesh.proxy_connected,
+                    state.mesh.rx_pdus,
+                    state.mesh.tx_pdus,
+                )
+                _publish_status(state, running=bool(state.enabled or state.mesh_enabled), connected=True)
+                buf = b""
+                while not stop.is_set():
+                    rlist = [tcp_sock]
+                    if udp_sock is not None:
+                        rlist.append(udp_sock)
+                    if mesh_srv is not None:
+                        rlist.append(mesh_srv)
                     if mesh_cli is not None:
+                        rlist.append(mesh_cli)
+                    try:
+                        ready, _, _ = select.select(rlist, [], [], 1.0)
+                    except (OSError, ValueError):
+                        break
+                    now = time.monotonic()
+                    wall_ts = int(time.time())
+                    out_msgs: list[dict] = []
+                    if (now - last_cfg_check) >= _CONFIG_POLL_S:
+                        last_cfg_check = now
+                        cfg = ble_config.load_config()
+                        ble_chg, mesh_chg = state.apply_config(cfg)
+                        _sync_local_sockets()
+                        if ble_chg or mesh_chg:
+                            out_msgs.append(state.build_props_rpc())
+
+                    if not props_resent and (now - connected_at) >= 6.0:
+                        props_resent = True
+                        out_msgs.append(state.build_props_rpc())
+
+                    if tcp_sock in ready:
+                        chunk: bytes | None = None
                         try:
-                            mesh_cli.sendall(_encode({"op": "mesh_cfg", "enabled": False}))
+                            chunk = tcp_sock.recv(8192)
+                        except OSError as exc:
+                            if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                                break
+                        if chunk == b"":
+                            break
+                        if chunk:
+                            buf += chunk
+                            if len(buf) > _MAX_TCP_LINE:
+                                buf = b""
+                            else:
+                                msgs, buf = _extract_objects(buf)
+                                for msg in msgs:
+                                    prev_en = state.enabled
+                                    out_msgs.extend(state.handle_downlink(msg, now, wall_ts=wall_ts))
+                                    if state.enabled != prev_en:
+                                        try:
+                                            ble_config.save_config({"enabled": state.enabled})
+                                        except OSError:
+                                            pass
+                                        if not state.enabled:
+                                            state.authed.clear()
+                                            state.denied.clear()
+                                            state._pending_auth.clear()
+                                        _sync_local_sockets()
+
+                    if udp_sock is not None and udp_sock in ready:
+                        for _ in range(32):
+                            try:
+                                dgram, _addr = udp_sock.recvfrom(_MAX_UDP_BYTES)
+                            except OSError:
+                                break
+                            frame = decode_udp_datagram(dgram)
+                            if frame is not None:
+                                out_msgs.extend(state.ingest_frame(frame, now, wall_ts))
+
+                    if mesh_srv is not None and mesh_srv in ready:
+                        try:
+                            conn, _addr = mesh_srv.accept()
+                            conn.setblocking(False)
+                            _close_quiet(mesh_cli)
+                            mesh_cli = conn
+                            mesh_buf = b""
+                            last_mesh_cfg_sent = None
                         except OSError:
                             pass
-                        _close_quiet(mesh_cli)
-                        mesh_cli = None
-                        mesh_buf = b""
-                    if mesh_srv is not None:
-                        _close_quiet(mesh_srv)
-                        mesh_srv = None
-                        log("Mesh 2.0 GATT Proxy bridge stopped (disabled)")
-                    last_mesh_cfg_sent = None
 
-            _sync_mesh_listener()
-            _publish_status(state, running=True, connected=False)
-            try:
-                while not stop.is_set():
-                    cfg = ble_config.load_config()
-                    if not (cfg["enabled"] or cfg["mesh_enabled"]):
-                        state.apply_config(cfg)
-                        _sync_mesh_listener()
-                        break
-                    state.apply_config(cfg)
-                    _sync_mesh_listener()
-
-                    tcp_sock = None
-                    try:
-                        tcp_sock = socket.create_connection((miio_host, miio_port), timeout=5.0)
-                        tcp_sock.setblocking(False)
-                        log(f"connected miio_client {miio_host}:{miio_port}")
-                        tcp_sock.sendall(_encode(state.build_props_rpc()))
-                        connected_at = time.monotonic()
-                        last_cfg_check = connected_at
-                        last_status_flush = connected_at
-                        props_resent = False
-                        last_snap = (
-                            len(state.authed),
-                            state.events_sent,
-                            state.keepalives_sent,
-                            state.mesh.keys_ready,
-                            state.mesh.proxy_connected,
-                            state.mesh.rx_pdus,
-                            state.mesh.tx_pdus,
-                        )
-                        _publish_status(state, running=True, connected=True)
-                        buf = b""
-                        while not stop.is_set():
-                            rlist = [tcp_sock, udp_sock]
-                            if mesh_srv is not None:
-                                rlist.append(mesh_srv)
-                            if mesh_cli is not None:
-                                rlist.append(mesh_cli)
-                            try:
-                                ready, _, _ = select.select(rlist, [], [], 1.0)
-                            except (OSError, ValueError):
-                                break
-                            now = time.monotonic()
-                            wall_ts = int(time.time())
-                            out_msgs: list[dict] = []
-                            if (now - last_cfg_check) >= _CONFIG_POLL_S:
-                                last_cfg_check = now
-                                cfg = ble_config.load_config()
-                                ble_chg, mesh_chg = state.apply_config(cfg)
-                                _sync_mesh_listener()
-                                if not (state.enabled or state.mesh_enabled):
+                    if mesh_cli is not None and mesh_cli in ready:
+                        mchunk: bytes | None = None
+                        try:
+                            mchunk = mesh_cli.recv(8192)
+                        except OSError as exc:
+                            if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                                mchunk = b""
+                        if mchunk == b"":
+                            _close_quiet(mesh_cli)
+                            mesh_cli = None
+                            mesh_buf = b""
+                            state.mesh.proxy_connected = False
+                            last_mesh_cfg_sent = None
+                        elif mchunk:
+                            mesh_buf += mchunk
+                            if len(mesh_buf) > _MAX_MESH_LINE:
+                                mesh_buf = b""
+                            else:
+                                while b"\n" in mesh_buf:
+                                    nl = mesh_buf.index(b"\n")
+                                    raw_line = mesh_buf[:nl]
+                                    mesh_buf = mesh_buf[nl + 1 :]
                                     try:
-                                        tcp_sock.sendall(_encode(state.build_props_rpc()))
-                                    except OSError:
-                                        pass
-                                    log("BLE + Mesh 2.0 disabled via :18088 config; disconnecting")
-                                    break
-                                if ble_chg or mesh_chg:
-                                    out_msgs.append(state.build_props_rpc())
-
-                            if not props_resent and (now - connected_at) >= 6.0:
-                                props_resent = True
-                                out_msgs.append(state.build_props_rpc())
-
-                            if tcp_sock in ready:
-                                chunk: bytes | None = None
-                                try:
-                                    chunk = tcp_sock.recv(8192)
-                                except OSError as exc:
-                                    if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
-                                        break
-                                if chunk == b"":
-                                    break
-                                if chunk:
-                                    buf += chunk
-                                    if len(buf) > _MAX_TCP_LINE:
-                                        buf = b""
-                                    else:
-                                        msgs, buf = _extract_objects(buf)
-                                        for msg in msgs:
-                                            out_msgs.extend(state.handle_downlink(msg, now, wall_ts=wall_ts))
-
-                            if udp_sock in ready:
-                                for _ in range(32):
-                                    try:
-                                        dgram, _addr = udp_sock.recvfrom(_MAX_UDP_BYTES)
-                                    except OSError:
-                                        break
-                                    frame = decode_udp_datagram(dgram)
-                                    if frame is not None:
-                                        out_msgs.extend(state.ingest_frame(frame, now, wall_ts))
-
-                            if mesh_srv is not None and mesh_srv in ready:
-                                try:
-                                    conn, _addr = mesh_srv.accept()
-                                    conn.setblocking(False)
-                                    _close_quiet(mesh_cli)
-                                    mesh_cli = conn
-                                    mesh_buf = b""
-                                    last_mesh_cfg_sent = None
-                                except OSError:
-                                    pass
-
-                            if mesh_cli is not None and mesh_cli in ready:
-                                mchunk: bytes | None = None
-                                try:
-                                    mchunk = mesh_cli.recv(8192)
-                                except OSError as exc:
-                                    if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
-                                        mchunk = b""
-                                if mchunk == b"":
-                                    _close_quiet(mesh_cli)
-                                    mesh_cli = None
-                                    mesh_buf = b""
-                                    state.mesh.proxy_connected = False
-                                    last_mesh_cfg_sent = None
-                                elif mchunk:
-                                    mesh_buf += mchunk
-                                    if len(mesh_buf) > _MAX_MESH_LINE:
-                                        mesh_buf = b""
-                                    else:
-                                        while b"\n" in mesh_buf:
-                                            nl = mesh_buf.index(b"\n")
-                                            raw_line = mesh_buf[:nl]
-                                            mesh_buf = mesh_buf[nl + 1 :]
+                                        mobj = json.loads(raw_line.decode("utf-8"))
+                                    except (UnicodeDecodeError, json.JSONDecodeError):
+                                        continue
+                                    if isinstance(mobj, dict):
+                                        for rep in state.handle_scanner_proxy_msg(mobj):
                                             try:
-                                                mobj = json.loads(raw_line.decode("utf-8"))
-                                            except (UnicodeDecodeError, json.JSONDecodeError):
-                                                continue
-                                            if isinstance(mobj, dict):
-                                                for rep in state.handle_scanner_proxy_msg(mobj):
-                                                    try:
-                                                        mesh_cli.sendall(_encode(rep))
-                                                    except OSError:
-                                                        _close_quiet(mesh_cli)
-                                                        mesh_cli = None
-                                                        state.mesh.proxy_connected = False
-                                                        break
+                                                mesh_cli.sendall(_encode(rep))
+                                            except OSError:
+                                                _close_quiet(mesh_cli)
+                                                mesh_cli = None
+                                                state.mesh.proxy_connected = False
+                                                break
 
-                            # Push updated Mesh 2.0 NetworkID / config + pending TX to scanner
-                            if mesh_cli is not None:
-                                mcfg = state.build_mesh_cfg_msg()
-                                if mcfg != last_mesh_cfg_sent:
-                                    try:
-                                        mesh_cli.sendall(_encode(mcfg))
-                                        last_mesh_cfg_sent = mcfg
-                                    except OSError:
-                                        _close_quiet(mesh_cli)
-                                        mesh_cli = None
-                                        state.mesh.proxy_connected = False
-                                        last_mesh_cfg_sent = None
-                            if mesh_cli is not None and state.pending_proxy_tx:
-                                to_send = state.pending_proxy_tx[:]
-                                state.pending_proxy_tx.clear()
-                                try:
-                                    mesh_cli.sendall(
-                                        _encode({"op": "proxy_tx", "chunks": [c.hex() for c in to_send]})
-                                    )
-                                except OSError:
-                                    _close_quiet(mesh_cli)
-                                    mesh_cli = None
-                                    state.mesh.proxy_connected = False
-                                    last_mesh_cfg_sent = None
-
-                            out_msgs.extend(state.tick(now, wall_ts))
-                            for item in out_msgs:
-                                tcp_sock.sendall(_encode(item))
-
-                            snap = (
-                                len(state.authed),
-                                state.events_sent,
-                                state.keepalives_sent,
-                                state.mesh.keys_ready,
-                                state.mesh.proxy_connected,
-                                state.mesh.rx_pdus,
-                                state.mesh.tx_pdus,
+                    # Push updated Mesh 2.0 NetworkID / config + pending TX to scanner
+                    if mesh_cli is not None:
+                        mcfg = state.build_mesh_cfg_msg()
+                        if mcfg != last_mesh_cfg_sent:
+                            try:
+                                mesh_cli.sendall(_encode(mcfg))
+                                last_mesh_cfg_sent = mcfg
+                            except OSError:
+                                _close_quiet(mesh_cli)
+                                mesh_cli = None
+                                state.mesh.proxy_connected = False
+                                last_mesh_cfg_sent = None
+                    if mesh_cli is not None and state.pending_proxy_tx:
+                        to_send = state.pending_proxy_tx[:]
+                        state.pending_proxy_tx.clear()
+                        try:
+                            mesh_cli.sendall(
+                                _encode({"op": "proxy_tx", "chunks": [c.hex() for c in to_send]})
                             )
-                            if snap != last_snap or (now - last_status_flush) >= _STATUS_FLUSH_S:
-                                _publish_status(state, running=True, connected=True)
-                                last_snap = snap
-                                last_status_flush = now
-                    except OSError:
-                        pass
-                    finally:
-                        _close_quiet(tcp_sock)
-                    if not (state.enabled or state.mesh_enabled):
-                        break
-                    _publish_status(state, running=True, connected=False)
-                    stop.wait(_RECONNECT_SLEEP_S)
+                        except OSError:
+                            _close_quiet(mesh_cli)
+                            mesh_cli = None
+                            state.mesh.proxy_connected = False
+                            last_mesh_cfg_sent = None
+
+                    out_msgs.extend(state.tick(now, wall_ts))
+                    for item in out_msgs:
+                        tcp_sock.sendall(_encode(item))
+
+                    snap = (
+                        state.enabled,
+                        len(state.authed),
+                        state.events_sent,
+                        state.keepalives_sent,
+                        state.mesh_enabled,
+                        state.mesh.keys_ready,
+                        state.mesh.proxy_connected,
+                        state.mesh.rx_pdus,
+                        state.mesh.tx_pdus,
+                    )
+                    if snap != last_snap or (now - last_status_flush) >= _STATUS_FLUSH_S:
+                        _publish_status(state, running=bool(state.enabled or state.mesh_enabled), connected=True)
+                        last_snap = snap
+                        last_status_flush = now
+            except OSError:
+                pass
             finally:
-                _close_quiet(mesh_cli)
-                _close_quiet(mesh_srv)
-                _close_quiet(udp_sock)
-                _publish_status(None, running=False, connected=False)
+                _close_quiet(tcp_sock)
+            _publish_status(state, running=bool(state.enabled or state.mesh_enabled), connected=False)
+            stop.wait(_RECONNECT_SLEEP_S)
     finally:
+        _close_quiet(mesh_cli)
+        _close_quiet(mesh_srv)
+        _close_quiet(udp_sock)
+        _publish_status(None, running=False, connected=False)
         flush_all()
     return 0
 
