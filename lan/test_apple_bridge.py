@@ -90,6 +90,37 @@ class AppleBridgeTests(unittest.TestCase):
         self.assertEqual(mod.main(["--help"]), 0)
         self.assertEqual(mod.main(["bogus"]), 2)
 
+    def test_dynamic_target_resolver_tcp_bridge(self):
+        backend = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        backend.bind(("127.0.0.1", 0))
+        backend.listen(2)
+        bport = backend.getsockname()[1]
+
+        def serve_backend():
+            conn, _ = backend.accept()
+            data = conn.recv(64)
+            conn.sendall(b"DIRECT:" + data)
+            conn.close()
+            backend.close()
+
+        bt = threading.Thread(target=serve_backend, daemon=True)
+        bt.start()
+
+        stop = threading.Event()
+        bridge = mod.TcpBridge("127.0.0.1", 0, 0, target_resolver=lambda: ("127.0.0.1", bport))
+        t = threading.Thread(target=bridge.serve, args=(stop,), daemon=True)
+        t.start()
+        try:
+            with socket.create_connection(("127.0.0.1", bridge.port), timeout=2) as c:
+                c.sendall(b"mqtt")
+                c.shutdown(socket.SHUT_WR)
+                self.assertEqual(c.recv(64), b"DIRECT:mqtt")
+        finally:
+            stop.set()
+            bridge.close()
+            t.join(timeout=2)
+            bt.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

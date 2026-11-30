@@ -134,25 +134,52 @@ def _copy_tcp(src: socket.socket, dst: socket.socket, stop: threading.Event) -> 
 
 
 class TcpBridge:
-    """Splice bind_ip:listen_port -> 127.0.0.1:target_port."""
+    """Splice bind_ip:listen_port -> 127.0.0.1:target_port (or dynamic target_resolver)."""
 
-    def __init__(self, bind_ip: str, listen_port: int, target_port: int) -> None:
+    def __init__(self, bind_ip: str, listen_port: int, target_port: int = 0, target_resolver=None) -> None:
         self.bind_ip = bind_ip
         self.target_port = target_port
+        self._target_resolver = target_resolver
         self._active = 0
         self._lock = threading.Lock()
+        self._wake_r, self._wake_w = socket.socketpair()
+        self._wake_r.setblocking(False)
+        self._wake_w.setblocking(False)
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             self._sock.bind((bind_ip, listen_port))
             self._sock.listen(MAX_TCP_WORKERS)
+            self._sock.setblocking(False)
         except OSError:
             _close_sock(self._sock)
+            _close_sock(self._wake_r)
+            _close_sock(self._wake_w)
             raise
         self.port = int(self._sock.getsockname()[1])
 
     def close(self) -> None:
+        try:
+            self._wake_w.send(b"\x01")
+        except OSError:
+            pass
         _close_sock(self._sock)
+        _close_sock(self._wake_r)
+        _close_sock(self._wake_w)
+
+    def _resolve_upstream(self) -> tuple[str, int] | None:
+        if self._target_resolver is None:
+            return (LOOPBACK, self.target_port)
+        try:
+            host, port = self._target_resolver()
+        except Exception:
+            return None
+        host_str = str(host or "").strip()
+        if not host_str or not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+            return None
+        if host_str == self.bind_ip and port == self.port:
+            return None
+        return (host_str, port)
 
     def _handle(self, client: socket.socket, stop: threading.Event) -> None:
         upstream = None
@@ -161,14 +188,18 @@ class TcpBridge:
                 client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except OSError:
                 pass
+            target = self._resolve_upstream()
+            if target is None:
+                return
+            dst_host, dst_port = target
             try:
                 upstream = socket.create_connection(
-                    (LOOPBACK, self.target_port), timeout=DIAL_TIMEOUT_S
+                    (dst_host, dst_port), timeout=DIAL_TIMEOUT_S
                 )
                 upstream.settimeout(None)
                 upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except OSError as exc:
-                _err_log(f"tcp dial {LOOPBACK}:{self.target_port} failed: {type(exc).__name__}")
+                _err_log(f"tcp dial {dst_host}:{dst_port} failed: {type(exc).__name__}")
                 return
             peer = threading.Thread(
                 target=_copy_tcp,
@@ -189,36 +220,45 @@ class TcpBridge:
                 self._active = max(0, self._active - 1)
 
     def serve(self, stop: threading.Event) -> None:
+        sel = selectors.DefaultSelector()
         try:
+            sel.register(self._sock, selectors.EVENT_READ, data="accept")
+            sel.register(self._wake_r, selectors.EVENT_READ, data="wake")
             while not stop.is_set():
                 try:
-                    ready, _, _ = select.select([self._sock], [], [], ACCEPT_POLL_S)
+                    events = sel.select(timeout=None)
                 except (OSError, ValueError):
                     break
-                if not ready:
-                    continue
-                try:
-                    conn, _ = self._sock.accept()
-                except OSError:
-                    break
-                with self._lock:
-                    if self._active >= MAX_TCP_WORKERS:
-                        _close_sock(conn)
-                        continue
-                    self._active += 1
-                try:
-                    threading.Thread(
-                        target=self._handle,
-                        args=(conn, stop),
-                        daemon=True,
-                        name="apple-bridge-tcp",
-                    ).start()
-                except BaseException:
+                for key, _ in events:
+                    if key.data == "wake":
+                        return
+                    try:
+                        conn, _ = self._sock.accept()
+                    except OSError:
+                        return
+                    conn.setblocking(True)
                     with self._lock:
-                        self._active = max(0, self._active - 1)
-                    _close_sock(conn)
-                    raise
+                        if self._active >= MAX_TCP_WORKERS:
+                            _close_sock(conn)
+                            continue
+                        self._active += 1
+                    try:
+                        threading.Thread(
+                            target=self._handle,
+                            args=(conn, stop),
+                            daemon=True,
+                            name="apple-bridge-tcp",
+                        ).start()
+                    except BaseException:
+                        with self._lock:
+                            self._active = max(0, self._active - 1)
+                        _close_sock(conn)
+                        raise
         finally:
+            try:
+                sel.close()
+            except Exception:
+                pass
             self.close()
 
 
@@ -228,6 +268,9 @@ class UdpBridge:
     def __init__(self, bind_ip: str, listen_port: int, target_port: int) -> None:
         self.bind_ip = bind_ip
         self.target_port = target_port
+        self._wake_r, self._wake_w = socket.socketpair()
+        self._wake_r.setblocking(False)
+        self._wake_w.setblocking(False)
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -235,10 +278,13 @@ class UdpBridge:
             self._sock.setblocking(False)
         except OSError:
             self._sock.close()
+            _close_sock(self._wake_r)
+            _close_sock(self._wake_w)
             raise
         self.port = int(self._sock.getsockname()[1])
         self._sel = selectors.DefaultSelector()
         self._sel.register(self._sock, selectors.EVENT_READ, data=None)
+        self._sel.register(self._wake_r, selectors.EVENT_READ, data="wake")
         self._clients: dict[tuple[str, int], tuple[socket.socket, float]] = {}
 
     def _drop_client(self, peer: tuple[str, int]) -> None:
@@ -281,10 +327,18 @@ class UdpBridge:
         return usock
 
     def close(self) -> None:
+        try:
+            self._wake_w.send(b"\x01")
+        except OSError:
+            pass
         for peer in list(self._clients):
             self._drop_client(peer)
         try:
             self._sel.unregister(self._sock)
+        except Exception:
+            pass
+        try:
+            self._sel.unregister(self._wake_r)
         except Exception:
             pass
         try:
@@ -295,17 +349,22 @@ class UdpBridge:
             self._sock.close()
         except OSError:
             pass
+        _close_sock(self._wake_r)
+        _close_sock(self._wake_w)
 
     def serve(self, stop: threading.Event) -> None:
         last_prune = time.monotonic()
         try:
             while not stop.is_set():
+                wait_s = 30.0 if self._clients else None
                 try:
-                    events = self._sel.select(timeout=ACCEPT_POLL_S)
+                    events = self._sel.select(timeout=wait_s)
                 except (OSError, ValueError):
                     break
                 now = time.monotonic()
                 for key, _ in events:
+                    if key.data == "wake":
+                        return
                     if key.data is None:
                         try:
                             data, peer = self._sock.recvfrom(COPY_BUF)

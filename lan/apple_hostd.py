@@ -34,7 +34,9 @@ import os
 import pty
 import re
 import select
+import selectors
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -50,6 +52,7 @@ for _p in (ROOT / "lib", ROOT / "lan", ROOT / "ot", ROOT):
         sys.path.insert(0, str(_p))
 
 import apple_bridge  # noqa: E402
+import central_secondary  # noqa: E402
 import hubconf  # noqa: E402
 import lanplane  # noqa: E402
 import mdns_advertise  # noqa: E402
@@ -69,6 +72,12 @@ _MAX_LINE_BYTES = 4096
 _SRV_RE = re.compile(r"can be reached at\s+([A-Za-z0-9._-]+):(\d+)")
 _PROFILE_RE = re.compile(r"\bprofile=([A-Za-z0-9+/=]+)")
 _GV4_RE = re.compile(r"\bAdd\b\s+\S+\s+\S+\s+\S+\s+(\d+\.\d+\.\d+\.\d+)\b")
+
+BEACON_PORT = 53535
+BEACON_VM_PORT = 15353
+BEACON_MAGIC = b"\x01\x00\x1d\x10\x17"
+_BEACON_SYNC_S = 1.5
+_PRIMARY_BEACON_S = 60.0
 
 _STOP = threading.Event()
 
@@ -112,6 +121,7 @@ class PeerHub:
     did: int
     mid: bytes
     priority: tuple[int, int, int]
+    profile_b64: str = ""
 
     @property
     def priority_str(self) -> str:
@@ -122,7 +132,7 @@ class PeerHub:
         return "primary" if self.role_byte == 0x14 else "backup"
 
     def to_json_dict(self) -> dict:
-        return {
+        out = {
             "ip": self.ip,
             "port": self.port,
             "did": self.did,
@@ -133,6 +143,9 @@ class PeerHub:
             "host": self.host,
             "mid": self.mid.hex(),
         }
+        if self.profile_b64:
+            out["profile"] = self.profile_b64
+        return out
 
 
 def parse_profile_blob(profile_b64: str) -> tuple[int, int, bytes, tuple[int, int, int]] | None:
@@ -279,9 +292,11 @@ def resolve_peer(inst: str, self_ip: str) -> PeerHub | None:
         return None
 
     role_byte, did, mid, priority = 0x04, 0, b"", (0, 0, 0)
+    prof_b64 = ""
     prof_m = _PROFILE_RE.search(lookup)
     if prof_m:
-        parsed = parse_profile_blob(prof_m.group(1))
+        prof_b64 = prof_m.group(1)
+        parsed = parse_profile_blob(prof_b64)
         if parsed is not None:
             role_byte, did, mid, priority = parsed
 
@@ -307,7 +322,67 @@ def resolve_peer(inst: str, self_ip: str) -> PeerHub | None:
         did=did,
         mid=mid,
         priority=priority,
+        profile_b64=prof_b64,
     )
+
+
+def _read_small_nofollow(path: Path, cap: int = 4096) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return b""
+    try:
+        return os.read(fd, cap)
+    except OSError:
+        return b""
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _read_local_gw_role(root: Path) -> str:
+    raw = _read_small_nofollow(root / "data" / "local" / "gw_role", 64)
+    return raw.decode("utf-8", "replace").strip().lower()
+
+
+def write_live_peers(root: Path, peers: dict[str, PeerHub]) -> None:
+    local_dir = root / "data" / "local"
+    payload = {
+        "peers": [peers[k].to_json_dict() for k in sorted(peers)],
+    }
+    _atomic_write_text(
+        local_dir / "live-peers.json",
+        json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n",
+    )
+
+
+def read_central_register(root: Path) -> tuple[str, int, str] | None:
+    """Read `central-register.json` written by `dnssd_bridge` when local `central_service` registers."""
+    raw = _read_small_nofollow(root / "data" / "local" / "central-register.json", 4096)
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    inst = str(obj.get("instance") or "").strip()
+    port = obj.get("port", 18883)
+    prof = str(obj.get("profile") or "").strip()
+    if not inst or len(inst) > 63 or not re.fullmatch(r"[A-Za-z0-9_-]+", inst):
+        return None
+    prod_inst = str(hubconf.get("production.mdns_instance", "xiaomi-gateway-hub1-0001") or "").strip()
+    if prod_inst and inst == prod_inst:
+        return None
+    if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+        return None
+    if prof and not re.fullmatch(r"[A-Za-z0-9+/=]{1,128}", prof):
+        return None
+    return inst, port, prof
 
 
 def _write_negotiated(root: Path, winner: PeerHub, prod_host: str) -> None:
@@ -318,6 +393,15 @@ def _write_negotiated(root: Path, winner: PeerHub, prod_host: str) -> None:
         json.dumps(winner.to_json_dict(), separators=(",", ":"), sort_keys=True) + "\n",
     )
     mdns_advertise._write_production_seen(prod_host)
+
+
+def _clear_negotiated(root: Path) -> None:
+    local_dir = root / "data" / "local"
+    for leaf in ("live-primary.ip", "live-primary.json"):
+        try:
+            (local_dir / leaf).unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _terminate_proc(proc: subprocess.Popen | None) -> None:
@@ -347,10 +431,44 @@ def _mdns_negotiator_loop(
 ) -> None:
     """Persistent event-driven mDNS negotiator + MiWiFi publisher."""
     pub_proc: subprocess.Popen | None = None
+    central_pub_proc: subprocess.Popen | None = None
+    active_central_reg: tuple[str, int, str] | None = None
+    last_reg_sig: tuple[int, int] | None = None
     browse_proc: subprocess.Popen | None = None
     peers: dict[str, PeerHub] = {}
     last_winner_key: tuple | None = None
     last_seen_ts = 0.0
+    reg_file = root / "data" / "local" / "central-register.json"
+
+    def _sync_central_pub() -> None:
+        nonlocal central_pub_proc, active_central_reg, last_reg_sig
+        try:
+            st = reg_file.stat()
+            sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+        if sig == last_reg_sig and (central_pub_proc is None or central_pub_proc.poll() is None):
+            return
+        last_reg_sig = sig
+        desired = read_central_register(root) if sig is not None else None
+        if desired == active_central_reg and (central_pub_proc is None or central_pub_proc.poll() is None):
+            return
+        _terminate_proc(central_pub_proc)
+        central_pub_proc = None
+        active_central_reg = desired
+        if desired is not None:
+            r_inst, r_port, r_prof = desired
+            cmd = [_DNSSD, "-P", r_inst, "_miot-central._tcp", "local.", str(r_port), f"{miwifi_host}.local.", self_ip]
+            if r_prof:
+                cmd.append(f"profile={r_prof}")
+            central_pub_proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            log(f"advertised _miot-central._tcp inst={r_inst} -> {self_ip}:{r_port} (failover/election)")
+        else:
+            log("withdrew local _miot-central._tcp advertisement")
 
     try:
         if want_miwifi:
@@ -366,7 +484,8 @@ def _mdns_negotiator_loop(
             stop.wait()
             return
 
-        log("backup auto-negotiator started (event-driven dns-sd -B; no _miot-central._tcp advertised)")
+        write_live_peers(root, peers)
+        log("backup auto-negotiator started (event-driven dns-sd -B + dynamic failover advertisement)")
         while not stop.is_set():
             # macOS /usr/bin/dns-sd block-buffers stdout on pipes; give it a PTY
             # so Add/Rmv events flush line-by-line immediately (<5ms latency).
@@ -386,6 +505,7 @@ def _mdns_negotiator_loop(
             try:
                 while not stop.is_set():
                     now = time.monotonic()
+                    _sync_central_pub()
                     if peers and (now - last_seen_ts >= _SEEN_REFRESH_S):
                         try:
                             mdns_advertise._write_production_seen(prod_host)
@@ -421,7 +541,8 @@ def _mdns_negotiator_loop(
                             continue
                         action = parts[1]
                         inst = parts[-1]
-                        if not inst or inst == own_inst:
+                        own_reg_inst = active_central_reg[0] if active_central_reg is not None else ""
+                        if not inst or inst == own_inst or (own_reg_inst and inst == own_reg_inst):
                             continue
 
                         changed = False
@@ -436,6 +557,7 @@ def _mdns_negotiator_loop(
                                 changed = True
 
                         if changed:
+                            write_live_peers(root, peers)
                             winner = select_primary(peers, own_mid, own_inst, self_ip)
                             if winner is not None:
                                 wkey = (winner.ip, winner.port, winner.did, winner.priority, winner.role_byte)
@@ -450,6 +572,8 @@ def _mdns_negotiator_loop(
                                     )
                             else:
                                 last_winner_key = None
+                                _clear_negotiated(root)
+                                log("all LAN central hubs departed; awaiting local failover promotion")
             finally:
                 try:
                     os.close(master_fd)
@@ -462,7 +586,202 @@ def _mdns_negotiator_loop(
                 stop.wait(2.0)
     finally:
         _terminate_proc(browse_proc)
+        _terminate_proc(central_pub_proc)
         _terminate_proc(pub_proc)
+
+
+def encode_ot_beacon(profile_b64: str, port: int = 18883) -> bytes | None:
+    """Build 32-byte Xiaomi `ot_beacon_server` UDP `:53535` packet from 23-byte `profile=`."""
+    text = (profile_b64 or "").strip()
+    if not text or len(text) > 128 or not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+        return None
+    try:
+        raw = base64.b64decode(text, validate=True)
+    except Exception:
+        return None
+    if len(raw) != 23:
+        return None
+    return BEACON_MAGIC + raw + struct.pack(">BBH", 0x11, 2, port)
+
+
+class BeaconBridge:
+    """Event-driven UDP `:53535` Xiaomi `ot_beacon_server` election & failover bridge."""
+
+    def __init__(
+        self,
+        root: Path,
+        bind_ip: str,
+        lan_port: int = BEACON_PORT,
+        vm_port: int = BEACON_VM_PORT,
+        lan_bind: str = "0.0.0.0",
+    ) -> None:
+        self.root = root
+        self.bind_ip = bind_ip
+        self.vm_port = vm_port
+        self._last_voter_ip = ""
+        self._last_pri_bcast = 0.0
+        self._wake_r, self._wake_w = socket.socketpair()
+        self._wake_r.setblocking(False)
+        self._wake_w.setblocking(False)
+
+        self._vm_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._vm_sock.bind(("127.0.0.1", 0))
+        self._vm_sock.setblocking(False)
+
+        self._tx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._tx_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._tx_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        try:
+            self._tx_sock.bind((bind_ip, 0))
+        except OSError:
+            self._tx_sock.bind(("0.0.0.0", 0))
+        self._tx_sock.setblocking(False)
+
+        self._lan_sock: socket.socket | None = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            self._lan_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if hasattr(socket, "SO_REUSEPORT"):
+                try:
+                    self._lan_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                except OSError:
+                    pass
+            self._lan_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            self._lan_sock.bind((lan_bind, lan_port))
+            self._lan_sock.setblocking(False)
+            self.lan_port = int(self._lan_sock.getsockname()[1])
+        except OSError as exc:
+            log(f"beacon UDP :{lan_port} bind skipped ({exc}); using live-peers relay")
+            try:
+                self._lan_sock.close()
+            except OSError:
+                pass
+            self._lan_sock = None
+            self.lan_port = lan_port
+
+    def close(self) -> None:
+        try:
+            self._wake_w.send(b"\x01")
+        except OSError:
+            pass
+        for s in (self._lan_sock, self._tx_sock, self._vm_sock, self._wake_r, self._wake_w):
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+    def _sync_peer_beacons(self, now: float) -> None:
+        role = _read_local_gw_role(self.root)
+        if role != "secondary":
+            raw = _read_small_nofollow(self.root / "data" / "local" / "live-peers.json", 32768)
+            if raw:
+                try:
+                    doc = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    doc = None
+                if isinstance(doc, dict) and isinstance(doc.get("peers"), list):
+                    for item in doc["peers"]:
+                        if not isinstance(item, dict):
+                            continue
+                        ip = str(item.get("ip") or "").strip()
+                        if not ip or ip == self.bind_ip or ip.startswith("127."):
+                            continue
+                        prof = str(item.get("profile") or "").strip()
+                        port = item.get("port", 18883)
+                        pkt = encode_ot_beacon(prof, port if isinstance(port, int) else 18883)
+                        if pkt is not None:
+                            try:
+                                self._vm_sock.sendto(pkt, ("127.0.0.1", self.vm_port))
+                            except OSError:
+                                pass
+
+        if role == "primary" and (now - self._last_pri_bcast) >= _PRIMARY_BEACON_S:
+            reg = read_central_register(self.root)
+            if reg is not None:
+                pkt = encode_ot_beacon(reg[2], reg[1])
+                if pkt is not None:
+                    try:
+                        self._tx_sock.sendto(pkt, ("255.255.255.255", self.lan_port))
+                        self._last_pri_bcast = now
+                    except OSError:
+                        pass
+
+    def _on_lan_packet(self) -> None:
+        if self._lan_sock is None:
+            return
+        try:
+            pkt, (src_ip, _src_port) = self._lan_sock.recvfrom(512)
+        except OSError:
+            return
+        if not src_ip or src_ip == self.bind_ip or src_ip.startswith("127."):
+            return
+        if len(pkt) < 32 or pkt[:5] != BEACON_MAGIC:
+            return
+        frame = pkt[:32]
+        try:
+            self._vm_sock.sendto(frame, ("127.0.0.1", self.vm_port))
+        except OSError:
+            pass
+        role_nibble = (frame[25] >> 4) & 0x0F
+        if role_nibble == 0:
+            self._last_voter_ip = src_ip
+            if _read_local_gw_role(self.root) == "primary":
+                reg = read_central_register(self.root)
+                if reg is not None:
+                    reply = encode_ot_beacon(reg[2], reg[1])
+                    if reply is not None:
+                        try:
+                            self._tx_sock.sendto(reply, (src_ip, self.lan_port))
+                        except OSError:
+                            pass
+
+    def _on_vm_packet(self) -> None:
+        try:
+            pkt, _ = self._vm_sock.recvfrom(512)
+        except OSError:
+            return
+        if len(pkt) < 32 or pkt[:5] != BEACON_MAGIC:
+            return
+        frame = pkt[:32]
+        role_nibble = (frame[25] >> 4) & 0x0F
+        dst_ip = "255.255.255.255" if role_nibble == 0 else self._last_voter_ip
+        if dst_ip:
+            try:
+                self._tx_sock.sendto(frame, (dst_ip, self.lan_port))
+            except OSError:
+                pass
+
+    def serve(self, stop: threading.Event) -> None:
+        sel = selectors.DefaultSelector()
+        try:
+            sel.register(self._wake_r, selectors.EVENT_READ, data="wake")
+            sel.register(self._vm_sock, selectors.EVENT_READ, data="vm")
+            if self._lan_sock is not None:
+                sel.register(self._lan_sock, selectors.EVENT_READ, data="lan")
+            last_sync = 0.0
+            while not stop.is_set():
+                now = time.monotonic()
+                if (now - last_sync) >= _BEACON_SYNC_S:
+                    last_sync = now
+                    self._sync_peer_beacons(now)
+                wait_s = 2.0 if _read_local_gw_role(self.root) == "secondary" else _BEACON_SYNC_S
+                try:
+                    events = sel.select(timeout=wait_s)
+                except (OSError, ValueError):
+                    break
+                for key, _ in events:
+                    if key.data == "wake":
+                        return
+                    if key.data == "lan":
+                        self._on_lan_packet()
+                    elif key.data == "vm":
+                        self._on_vm_packet()
+        finally:
+            try:
+                sel.close()
+            except Exception:
+                pass
+            self.close()
 
 
 def _ota_watcher_loop(root: Path, stop: threading.Event) -> None:
@@ -541,18 +860,42 @@ def main(argv: list[str] | None = None) -> int:
             log(f"udp {bind_ip}:{ub.port} <-> {apple_bridge.LOOPBACK}:{apple_bridge.MIIO_TARGET_PORT}")
             threads.append(threading.Thread(target=ub.serve, args=(_STOP,), daemon=True, name="hostd-udp"))
 
-        tcp_forwards: list[tuple[str, int, int]] = [
-            ("geek-ui", geek_port, geek_port),
-            ("luci", luci_port, luci_port),
+        tcp_forwards: list[tuple[str, str, int, int]] = [
+            ("geek-ui", bind_ip, geek_port, geek_port),
+            ("luci", bind_ip, luci_port, luci_port),
+            # Bind 0.0.0.0:18873 -> 127.0.0.1:28873 so Primary filesync_primary reaches our
+            # stunnel_server whether vmnet NAT showed the primary NIC IP or alias IP.
+            ("filesync", "0.0.0.0", 18873, 28873),
         ]
-        if want_mqtt_tcp:
-            tcp_forwards.append(("central-tls", mqtt_port, apple_bridge.MQTT_TARGET_PORT))
-
-        for label, lan_port, target_port in tcp_forwards:
-            tb = apple_bridge.TcpBridge(bind_ip, lan_port, target_port)
+        for label, listen_ip, lan_port, target_port in tcp_forwards:
+            tb = apple_bridge.TcpBridge(listen_ip, lan_port, target_port)
             closables.append(tb)
-            log(f"tcp[{label}] {bind_ip}:{tb.port} <-> {apple_bridge.LOOPBACK}:{target_port}")
+            log(f"tcp[{label}] {listen_ip}:{tb.port} <-> {apple_bridge.LOOPBACK}:{target_port}")
             threads.append(threading.Thread(target=tb.serve, args=(_STOP,), daemon=True, name=f"hostd-{label}"))
+
+        if want_mqtt_tcp:
+            # Role-aware :18883 router: local Primary mosquitto (:18884) when primary;
+            # closed when secondary (matching hardware backup routers so clients use Primary).
+            def _resolve_central_tls() -> tuple[str, int]:
+                if _read_local_gw_role(root) == "primary":
+                    return (apple_bridge.LOOPBACK, 18884)
+                return ("", 0)
+
+            tb_mqtt = apple_bridge.TcpBridge(
+                bind_ip,
+                mqtt_port,
+                0,
+                target_resolver=_resolve_central_tls,
+            )
+            closables.append(tb_mqtt)
+            log(f"tcp[central-tls] {bind_ip}:{tb_mqtt.port} -> role-aware primary/failover broker")
+            threads.append(threading.Thread(target=tb_mqtt.serve, args=(_STOP,), daemon=True, name="hostd-central-tls"))
+
+        if want_sec:
+            bb = BeaconBridge(root, bind_ip)
+            closables.append(bb)
+            log(f"udp[ot-beacon] 0.0.0.0:{bb.lan_port} <-> {apple_bridge.LOOPBACK}:{BEACON_VM_PORT}")
+            threads.append(threading.Thread(target=bb.serve, args=(_STOP,), daemon=True, name="hostd-beacon"))
 
         threads.append(
             threading.Thread(

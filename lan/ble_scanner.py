@@ -46,6 +46,8 @@ _OFFLINE_ENVS = ("XH_OFFLINE", "XH_BLE_GATEWAY_OFFLINE")
 DEFAULT_TARGET_HOST = "127.0.0.1"
 DEFAULT_UDP_PORT = 15433
 DEFAULT_MESH_PORT = 15434
+FE95_SERVICE_UUID = "0000fe95-0000-1000-8000-00805f9b34fb"
+MESH_PROXY_SERVICE_UUID = "00001828-0000-1000-8000-00805f9b34fb"
 GATT_PROXY_DATA_IN_UUID = "00002add-0000-1000-8000-00805f9b34fb"
 GATT_PROXY_DATA_OUT_UUID = "00002ade-0000-1000-8000-00805f9b34fb"
 PROV_CHAR_VERSION_UUID = "00000004-0000-1000-8000-00805f9b34fb"
@@ -56,6 +58,7 @@ _DEDUP_WINDOW_S = 1.5
 _MAX_DEDUP_ENTRIES = 512
 _RETRY_SLEEP_S = 10.0
 _CONFIG_POLL_S = 2.0
+_STATUS_FLUSH_S = 30.0
 _PROXY_STALE_S = 60.0
 _MAX_PROXIES = 32
 _MAX_FE95_DEVS = 64
@@ -91,48 +94,52 @@ def _mesh_endpoint() -> tuple[str, int]:
     return host, port
 
 
+def _find_service_bytes(service_data: dict[str, bytes] | None, exact_uuid: str, needle: str) -> bytes | None:
+    if not service_data:
+        return None
+    direct = service_data.get(exact_uuid)
+    if isinstance(direct, (bytes, bytearray)):
+        return bytes(direct)
+    for uuid, raw in service_data.items():
+        if needle in str(uuid).lower() and isinstance(raw, (bytes, bytearray)):
+            return bytes(raw)
+    return None
+
+
 def extract_mibeacon_datagram(
     service_data: dict[str, bytes] | None,
     rssi: int,
     fallback_mac: str = "",
 ) -> tuple[str, int, bytes] | None:
     """Extract `(mac, frame_cnt, udp_json_bytes)` from a BLE `service_data` dict."""
-    if not service_data:
+    data = _find_service_bytes(service_data, FE95_SERVICE_UUID, "fe95")
+    if data is None or len(data) < 5 or len(data) > 256:
         return None
-    for uuid, raw in service_data.items():
-        if "fe95" not in str(uuid).lower():
-            continue
-        if not isinstance(raw, (bytes, bytearray)) or len(raw) < 5 or len(raw) > 256:
-            continue
-        data = bytes(raw)
-        fctrl, pdid, cnt = struct.unpack_from("<HHB", data, 0)
-        has_mac = bool(fctrl & 0x0010)
-        if has_mac:
-            if len(data) < 11:
-                continue
-            mac = ":".join(f"{b:02X}" for b in data[5:11][::-1])
-        elif fallback_mac and len(fallback_mac) == 17 and fallback_mac.count(":") == 5:
-            mac = fallback_mac.upper()
-        else:
-            continue
-        rval = int(rssi) if isinstance(rssi, int) and not isinstance(rssi, bool) else -75
-        if rval >= 0 or rval < -127:
-            rval = -75
-        payload = json.dumps(
-            {"m": mac, "p": pdid, "r": rval, "d": data.hex()},
-            separators=(",", ":"),
-        ).encode("utf-8")
-        return mac, cnt, payload
-    return None
+    fctrl, pdid, cnt = struct.unpack_from("<HHB", data, 0)
+    has_mac = bool(fctrl & 0x0010)
+    if has_mac:
+        if len(data) < 11:
+            return None
+        mac = ":".join(f"{b:02X}" for b in data[5:11][::-1])
+    elif fallback_mac and len(fallback_mac) == 17 and fallback_mac.count(":") == 5:
+        mac = fallback_mac.upper()
+    else:
+        return None
+    rval = int(rssi) if isinstance(rssi, int) and not isinstance(rssi, bool) else -75
+    if rval >= 0 or rval < -127:
+        rval = -75
+    payload = json.dumps(
+        {"m": mac, "p": pdid, "r": rval, "d": data.hex()},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return mac, cnt, payload
 
 
 def extract_mesh_proxy_service_data(service_data: dict[str, bytes] | None) -> bytes | None:
     """Extract raw `0x1828` SIG Mesh Proxy service data bytes, if present."""
-    if not service_data:
-        return None
-    for uuid, raw in service_data.items():
-        if "1828" in str(uuid).lower() and isinstance(raw, (bytes, bytearray)) and len(raw) >= 9:
-            return bytes(raw)
+    data = _find_service_bytes(service_data, MESH_PROXY_SERVICE_UUID, "1828")
+    if data is not None and len(data) >= 9:
+        return data
     return None
 
 
@@ -220,15 +227,23 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
     def on_adv(dev, adv) -> None:
         nonlocal forwarded
         sdata = getattr(adv, "service_data", None)
+        if not sdata:
+            return
+        want_fe95 = bool(cfg["enabled"] or cfg["mesh_enabled"])
+        want_mesh = bool(cfg["mesh_enabled"] and mesh_state["net_id"])
+        fe95_raw = _find_service_bytes(sdata, FE95_SERVICE_UUID, "fe95") if want_fe95 else None
+        psvc = _find_service_bytes(sdata, MESH_PROXY_SERVICE_UUID, "1828") if want_mesh else None
+        if fe95_raw is None and (psvc is None or len(psvc) < 9):
+            return
+
         rssi = getattr(adv, "rssi", -70)
         rval = rssi if isinstance(rssi, int) else -70
         addr = getattr(dev, "address", "") or ""
-        name = getattr(dev, "name", "") or getattr(adv, "local_name", "") or ""
         now = time.monotonic()
 
         # Layer 1 + Mesh discovery: passive 0xFE95 MiBeacon forwarding
-        if cfg["enabled"] or cfg["mesh_enabled"]:
-            item = extract_mibeacon_datagram(sdata, rval, fallback_mac=addr)
+        if fe95_raw is not None:
+            item = extract_mibeacon_datagram({FE95_SERVICE_UUID: fe95_raw}, rval, fallback_mac=addr)
             if item is not None:
                 mac, cnt, dgram = item
                 if cfg["mesh_enabled"] and cfg.get("mesh_prov_enabled"):
@@ -246,9 +261,9 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                         pass
 
         # Layer 2: passive 0x1828 Mesh Proxy discovery (verified against k3(NetKey))
-        if cfg["mesh_enabled"] and mesh_state["net_id"]:
-            psvc = extract_mesh_proxy_service_data(sdata)
+        if psvc is not None and len(psvc) >= 9:
             if match_network_id(psvc, mesh_state["net_id"]):  # type: ignore[arg-type]
+                name = getattr(dev, "name", "") or getattr(adv, "local_name", "") or ""
                 pkey = addr or name or str(id(dev))
                 if len(proxies) >= _MAX_PROXIES and pkey not in proxies:
                     oldest = min(proxies, key=lambda k: proxies[k][3])
@@ -569,30 +584,59 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                 except asyncio.QueueFull:
                     pass
 
-    bridge_task = asyncio.create_task(_mesh_bridge_task())
-    proxy_task = asyncio.create_task(_gatt_proxy_task())
-    prov_task = asyncio.create_task(_prov_gatt_task())
+    mesh_tasks: list[asyncio.Task] = []
+
+    async def _sync_mesh_tasks(want: bool) -> None:
+        if want and not mesh_tasks:
+            mesh_tasks.extend(
+                [
+                    asyncio.create_task(_mesh_bridge_task()),
+                    asyncio.create_task(_gatt_proxy_task()),
+                    asyncio.create_task(_prov_gatt_task()),
+                ]
+            )
+        elif not want and mesh_tasks:
+            for mt in mesh_tasks:
+                mt.cancel()
+            for mt in mesh_tasks:
+                try:
+                    await mt
+                except asyncio.CancelledError:
+                    pass
+            mesh_tasks.clear()
+            mesh_state["gw_enabled"] = False
+            mesh_state["prov_enabled"] = False
+            mesh_state["connected"] = False
+            mesh_state["net_id"] = b""
+            mesh_state["proxy_rssi"] = 0
+            proxies.clear()
+
     try:
+        await _sync_mesh_tasks(bool(cfg["mesh_enabled"]))
         async with BleakScanner(detection_callback=on_adv):
             log(f"CoreBluetooth/BlueZ passive scan active -> {target[0]}:{target[1]}")
             last_cfg_ts = time.monotonic()
             last_status_ts = 0.0
             while not stop.is_set():
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(1.0)
                 now = time.monotonic()
                 if (now - last_cfg_ts) >= _CONFIG_POLL_S:
                     last_cfg_ts = now
+                    prev_mesh = bool(cfg["mesh_enabled"])
                     cfg = ble_config.load_config()
                     if not (cfg["enabled"] or cfg["mesh_enabled"]):
                         log("both BLE and Mesh disabled via :18088; stopping scan")
                         break
+                    if bool(cfg["mesh_enabled"]) != prev_mesh:
+                        await _sync_mesh_tasks(bool(cfg["mesh_enabled"]))
+                        status_dirty = True
                     if not cfg.get("mesh_prov_enabled"):
                         fe95_devices.clear()
                     elif fe95_devices:
                         cutoff = now - _FE95_DEV_STALE_S
                         for m in [k for k, v in fe95_devices.items() if v[1] < cutoff]:
                             fe95_devices.pop(m, None)
-                if status_dirty or (now - last_status_ts) >= 5.0:
+                if status_dirty or (now - last_status_ts) >= _STATUS_FLUSH_S:
                     ble_config.write_scanner_status(
                         scanning=True,
                         bleak_available=True,
@@ -605,14 +649,7 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                     last_status_ts = now
                     status_dirty = False
     finally:
-        bridge_task.cancel()
-        proxy_task.cancel()
-        prov_task.cancel()
-        for t in (bridge_task, proxy_task, prov_task):
-            try:
-                await t
-            except asyncio.CancelledError:
-                pass
+        await _sync_mesh_tasks(False)
         sock.close()
 
 

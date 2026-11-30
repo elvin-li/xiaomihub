@@ -175,6 +175,31 @@ class BleConfigTests(unittest.TestCase):
         self.assertEqual(st_off["mesh_prov_count"], 0)
         self.assertEqual(st_off["mesh_unprov_count"], 2)
 
+    def test_status_writes_skip_fsync_and_deduplicate_unchanged_payloads(self):
+        with mock.patch.object(ble_config.os, "fsync") as m_fsync, mock.patch.object(
+            ble_config.os, "replace", wraps=ble_config.os.replace
+        ) as m_replace:
+            ble_config.write_scanner_status(scanning=True, bleak_available=True, frames_tx=10)
+            ble_config.write_scanner_status(scanning=True, bleak_available=True, frames_tx=10)
+            self.assertEqual(m_fsync.call_count, 0)
+            self.assertEqual(m_replace.call_count, 1)
+
+            ble_config.write_scanner_status(scanning=True, bleak_available=True, frames_tx=11)
+            self.assertEqual(m_fsync.call_count, 0)
+            self.assertEqual(m_replace.call_count, 2)
+
+    def test_load_config_stat_cache_avoids_repeated_reads(self):
+        with mock.patch.object(ble_config.lanplane, "open_gate", return_value=False):
+            ble_config.save_config({"rssi_min": -81})
+            with mock.patch.object(
+                ble_config, "_read_json_capped", wraps=ble_config._read_json_capped
+            ) as m_read:
+                c1 = ble_config.load_config()
+                c2 = ble_config.load_config()
+                self.assertEqual(c1["rssi_min"], -81)
+                self.assertEqual(c2["rssi_min"], -81)
+                self.assertLessEqual(m_read.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

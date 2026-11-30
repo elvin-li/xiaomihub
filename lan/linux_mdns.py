@@ -173,6 +173,34 @@ def build_a_response(hostname: str, ip: str, ttl: int = 120) -> bytes:
     return struct.pack("!HHHHHH", 0, 0x8400, 0, 1, 0, 0) + answer
 
 
+def build_central_response(
+    instance: str,
+    hostname: str,
+    ip: str,
+    port: int = 18883,
+    profile_b64: str = "",
+    ttl: int = 120,
+) -> bytes:
+    """Build an mDNS response advertising `<instance>._miot-central._tcp.local.`."""
+    fqdn = f"{hostname}.local"
+    inst_fqdn = f"{instance}.{CENTRAL_SERVICE}"
+    ip_bytes = socket.inet_aton(ip)
+    ptr_rdata = encode_name(inst_fqdn)
+    srv_rdata = struct.pack("!HHH", 0, 0, port) + encode_name(fqdn)
+    if profile_b64:
+        kv = f"profile={profile_b64}".encode("ascii")
+        txt_rdata = bytes([len(kv)]) + kv
+    else:
+        txt_rdata = b"\x00"
+    answers = (
+        _rr(CENTRAL_SERVICE, TYPE_PTR, CLASS_IN, ttl, ptr_rdata)
+        + _rr(inst_fqdn, TYPE_SRV, CLASS_FLUSH, ttl, srv_rdata)
+        + _rr(inst_fqdn, TYPE_TXT, CLASS_FLUSH, ttl, txt_rdata)
+        + _rr(fqdn, TYPE_A, CLASS_FLUSH, ttl, ip_bytes)
+    )
+    return struct.pack("!HHHHHH", 0, 0x8400, 0, 4, 0, 0) + answers
+
+
 def parse_packet(buf: bytes) -> tuple[list[tuple[str, int]], list[tuple[str, int, int, bytes]]]:
     """Parse an mDNS packet into `(questions, records)`. Never raises on bad bytes."""
     if len(buf) < 12:
@@ -336,6 +364,7 @@ class NegotiatorState:
                 did=did,
                 mid=mid,
                 priority=priority,
+                profile_b64=txt_entry[0],
             )
         return out
 
@@ -422,6 +451,10 @@ def serve_forever(stop: threading.Event | None = None) -> int:
     )
 
     last_written: tuple[str, int, int, str] | None = None
+    last_peers_sig: tuple | None = None
+    active_reg: tuple[str, int, str] | None = None
+    last_reg_sig: tuple[int, int] | None = None
+    reg_file = root / "data" / "local" / "central-register.json"
     last_seen_refresh = 0.0
     last_answer = 0.0
     next_query = 0.0
@@ -431,6 +464,8 @@ def serve_forever(stop: threading.Event | None = None) -> int:
     start_ts = time.monotonic()
 
     try:
+        if want_sec:
+            apple_hostd.write_live_peers(root, {})
         if want_miwifi and bind_ip:
             try:
                 sock.sendto(build_miwifi_response(miwifi_host, bind_ip), (MDNS_GROUP, MDNS_PORT))
@@ -439,6 +474,36 @@ def serve_forever(stop: threading.Event | None = None) -> int:
 
         while not evt.is_set():
             now = time.monotonic()
+            if want_sec and bind_ip:
+                try:
+                    st = reg_file.stat()
+                    rsig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+                except OSError:
+                    rsig = None
+                if rsig != last_reg_sig:
+                    last_reg_sig = rsig
+                    desired = apple_hostd.read_central_register(root) if rsig is not None else None
+                    if desired != active_reg:
+                        if active_reg is not None and desired is None:
+                            try:
+                                sock.sendto(
+                                    build_central_response(active_reg[0], miwifi_host, bind_ip, active_reg[1], active_reg[2], ttl=0),
+                                    (MDNS_GROUP, MDNS_PORT),
+                                )
+                            except OSError:
+                                pass
+                        active_reg = desired
+                        if active_reg is not None:
+                            state._drop_instance(active_reg[0])
+                            try:
+                                sock.sendto(
+                                    build_central_response(active_reg[0], miwifi_host, bind_ip, active_reg[1], active_reg[2], ttl=120),
+                                    (MDNS_GROUP, MDNS_PORT),
+                                )
+                            except OSError:
+                                pass
+                            log(f"advertised _miot-central._tcp inst={active_reg[0]} -> {bind_ip}:{active_reg[1]}")
+
             if want_sec:
                 if burst_idx < len(burst_delays):
                     if now - start_ts >= burst_delays[burst_idx]:
@@ -468,12 +533,19 @@ def serve_forever(stop: threading.Event | None = None) -> int:
                     questions, records = parse_packet(data)
                     if want_sec and records:
                         followups = state.ingest_records(records, now)
+                        if active_reg is not None:
+                            state._drop_instance(active_reg[0])
                         for qname, qtype in followups[:8]:
                             try:
                                 sock.sendto(build_query(qname, qtype), (MDNS_GROUP, MDNS_PORT))
                             except OSError:
                                 pass
-                        primary = state.select_primary()
+                        cur_peers = state.peers()
+                        cur_sig = tuple((k, cur_peers[k].ip, cur_peers[k].port, cur_peers[k].role_byte, cur_peers[k].priority) for k in sorted(cur_peers))
+                        if cur_sig != last_peers_sig:
+                            last_peers_sig = cur_sig
+                            apple_hostd.write_live_peers(root, cur_peers)
+                        primary = apple_hostd.select_primary(cur_peers, own_mid, own_inst, bind_ip)
                         if primary is not None:
                             key = (primary.ip, primary.port, primary.did, primary.priority_str)
                             if key != last_written:
@@ -485,16 +557,33 @@ def serve_forever(stop: threading.Event | None = None) -> int:
                                     f"inst={primary.instance} did={primary.did} "
                                     f"priority={primary.priority_str} role={primary.role_name}"
                                 )
-                    if want_miwifi and bind_ip and questions and (now - last_answer) >= _ANSWER_MIN_GAP_S:
+                        elif last_written is not None:
+                            last_written = None
+                            apple_hostd._clear_negotiated(root)
+                    if bind_ip and questions and (now - last_answer) >= _ANSWER_MIN_GAP_S:
                         for qname, qtype in questions:
-                            if qname == miwifi_fqdn and qtype in (TYPE_A, 255):
+                            if active_reg is not None:
+                                r_inst_fqdn = f"{active_reg[0]}.{CENTRAL_SERVICE}".lower()
+                                if (qname == CENTRAL_SERVICE and qtype in (TYPE_PTR, 255)) or (
+                                    qname == r_inst_fqdn and qtype in (TYPE_SRV, TYPE_TXT, 255)
+                                ):
+                                    try:
+                                        sock.sendto(
+                                            build_central_response(active_reg[0], miwifi_host, bind_ip, active_reg[1], active_reg[2]),
+                                            (MDNS_GROUP, MDNS_PORT),
+                                        )
+                                        last_answer = now
+                                    except OSError:
+                                        pass
+                                    break
+                            if want_miwifi and qname == miwifi_fqdn and qtype in (TYPE_A, 255):
                                 try:
                                     sock.sendto(build_a_response(miwifi_host, bind_ip), (MDNS_GROUP, MDNS_PORT))
                                     last_answer = now
                                 except OSError:
                                     pass
                                 break
-                            if qname == MIWIFI_SERVICE and qtype in (TYPE_PTR, 255):
+                            if want_miwifi and qname == MIWIFI_SERVICE and qtype in (TYPE_PTR, 255):
                                 try:
                                     sock.sendto(build_miwifi_response(miwifi_host, bind_ip), (MDNS_GROUP, MDNS_PORT))
                                     last_answer = now

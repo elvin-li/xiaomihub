@@ -210,6 +210,7 @@ from mesh_view import (  # noqa: E402
     snapshot,
 )
 import ble_config  # noqa: E402
+import ha_mqtt  # noqa: E402
 import mesh_role  # noqa: E402
 
 def _identity_root(default: Path) -> Path:
@@ -2199,6 +2200,23 @@ def save_ble_gateway(body: dict) -> dict:
     return ble_config.public_payload()
 
 
+def ha_bridge_state() -> dict:
+    """Public Home Assistant MQTT Discovery bridge config & sanitized status."""
+    try:
+        return ha_mqtt.public_payload()
+    except Exception:  # noqa: BLE001
+        cfg = ha_mqtt.default_config()
+        cfg.pop("password", None)
+        cfg["has_password"] = False
+        cfg["status"] = {}
+        return cfg
+
+
+def save_ha_bridge(body: dict) -> dict:
+    """Validate and persist Home Assistant MQTT bridge config (0600, never echoes password)."""
+    return ha_mqtt.save_config(body)
+
+
 IDENTITY_HTML = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -2242,7 +2260,7 @@ IDENTITY_HTML = """<!DOCTYPE html>
   }
   button.primary { background: color-mix(in srgb, CanvasText 88%, Canvas); color: Canvas; border-color: transparent; }
   button:disabled { opacity: .55; cursor: wait; }
-  #msg, #ble-msg, #auth-msg { min-height: 1.4em; font-size: 13px; margin: 0; }
+  #msg, #ble-msg, #ha-msg, #auth-msg { min-height: 1.4em; font-size: 13px; margin: 0; }
   .ok { color: #1b7f3a; }
   .err { color: #b42318; }
 </style>
@@ -2354,6 +2372,66 @@ IDENTITY_HTML = """<!DOCTYPE html>
       <button type="button" id="ble-reload">刷新蓝牙状态</button>
     </div>
     <p id="ble-msg" role="status" aria-live="polite"></p>
+  </form>
+</section>
+
+<section class="card" aria-labelledby="ha-heading">
+  <h2 id="ha-heading">Home Assistant 本地直连（MQTT 自动发现）</h2>
+  <p class="hint">可选开启。将本机解密后的米家蓝牙传感器/无线开关事件在局域网内 &lt;5ms 直接推送到 Home Assistant（支持 MQTT Auto-Discovery 自动建实体与 BLE Mesh 2.0 本地反向控制），断外网同样可用。默认关闭（零线程、零连接）。</p>
+  <form id="ha-form" action="/api/ha-bridge" method="POST" aria-labelledby="ha-heading">
+    <div class="switch-row">
+      <input id="ha-enabled" name="enabled" type="checkbox" switch>
+      <label for="ha-enabled">启用 Home Assistant MQTT 自动发现与本地直控桥接（默认关闭）</label>
+    </div>
+    <fieldset>
+      <legend>MQTT Broker 连接参数</legend>
+      <div class="grid-2">
+        <div class="field">
+          <label for="ha-host">Broker 地址</label>
+          <input id="ha-host" name="host" type="text" maxlength="253" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="ha-host-hint" placeholder="例如 192.168.1.10 或 core-mosquitto">
+          <span id="ha-host-hint" class="field-hint">填写 Home Assistant Mosquitto IP 或主机名。</span>
+        </div>
+        <div class="field">
+          <label for="ha-port">端口</label>
+          <input id="ha-port" name="port" type="number" inputmode="numeric" min="1" max="65535" step="1" value="1883" aria-describedby="ha-port-hint" required>
+          <span id="ha-port-hint" class="field-hint">默认 1883（TLS 常为 8883）。</span>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="ha-user">用户名（可选）</label>
+          <input id="ha-user" name="username" type="text" maxlength="128" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false">
+        </div>
+        <div class="field">
+          <label for="ha-pass">密码（留空保持原值）</label>
+          <input id="ha-pass" name="password" type="password" maxlength="256" autocomplete="new-password" aria-describedby="ha-pass-hint">
+          <span id="ha-pass-hint" class="field-hint">以 0600 权限本地保存，绝不回显到网页。</span>
+        </div>
+      </div>
+      <div class="switch-row">
+        <input id="ha-tls" name="tls" type="checkbox" switch>
+        <label for="ha-tls">启用 TLS 加密连接</label>
+      </div>
+    </fieldset>
+    <fieldset>
+      <legend>自动发现与控制主题前缀</legend>
+      <div class="grid-2">
+        <div class="field">
+          <label for="ha-disc">HA Discovery 前缀</label>
+          <input id="ha-disc" name="discovery_prefix" type="text" maxlength="64" value="homeassistant" pattern="[A-Za-z0-9_-]{1,64}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+        </div>
+        <div class="field">
+          <label for="ha-topic">状态与 Mesh 控制前缀</label>
+          <input id="ha-topic" name="topic_prefix" type="text" maxlength="64" value="xiaomihub" pattern="[A-Za-z0-9_-]{1,64}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+        </div>
+      </div>
+    </fieldset>
+    <p class="hint" id="ha-status" role="status" aria-live="polite" style="margin:0;"></p>
+    <div class="row">
+      <button class="primary" type="submit" id="ha-save">保存 HA 桥接配置</button>
+      <button type="button" id="ha-reload">刷新 HA 状态</button>
+    </div>
+    <p id="ha-msg" role="status" aria-live="polite"></p>
   </form>
 </section>
 
@@ -2631,8 +2709,116 @@ $('#ble-form').addEventListener('submit', async (ev) => {
   }
 });
 
+function renderHaStatus(h) {
+  const st = h.status || {};
+  if (!h.enabled) {
+    $('#ha-status').textContent = 'HA 本地桥接: 已关闭（默认） · 密码: ' + (h.has_password ? '已存' : '无');
+    return;
+  }
+  const connText = st.connected
+    ? ('已连接 ' + (h.host || '') + ':' + (h.port || 1883))
+    : ('连接中 / 待重连 (' + (h.host || '') + ':' + (h.port || 1883) + ')');
+  let line = 'HA 本地桥接: ' + connText +
+    ' · 已自动注册 ' + (st.entities_discovered || 0) + ' 个实体' +
+    ' · 推送 ' + (st.published || 0) + ' 条' +
+    ' · 接收控制 ' + (st.commands_rx || 0) + ' 次' +
+    ' · 密码: ' + (h.has_password ? '已存' : '无');
+  if (st.error) line += ' · 提示: ' + st.error;
+  $('#ha-status').textContent = line;
+}
+
+async function loadHa() {
+  const h = await (await fetch('/api/ha-bridge')).json();
+  $('#ha-enabled').checked = !!h.enabled;
+  $('#ha-host').value = h.host || '';
+  $('#ha-port').value = h.port ?? 1883;
+  $('#ha-user').value = h.username || '';
+  $('#ha-pass').value = '';
+  $('#ha-tls').checked = !!h.tls;
+  $('#ha-disc').value = h.discovery_prefix || 'homeassistant';
+  $('#ha-topic').value = h.topic_prefix || 'xiaomihub';
+  syncSwitchAria();
+  renderHaStatus(h);
+}
+
+function syncSwitchAria() {
+  if ('switch' in HTMLInputElement.prototype) return;
+  document.querySelectorAll('input[type="checkbox"][switch]').forEach((el) => {
+    el.setAttribute('role', 'switch');
+    el.setAttribute('aria-checked', el.checked ? 'true' : 'false');
+  });
+}
+
+if (!('switch' in HTMLInputElement.prototype)) {
+  document.querySelectorAll('input[type="checkbox"][switch]').forEach((el) => {
+    el.setAttribute('role', 'switch');
+    el.setAttribute('aria-checked', el.checked ? 'true' : 'false');
+    el.addEventListener('change', () => {
+      el.setAttribute('aria-checked', el.checked ? 'true' : 'false');
+    });
+  });
+}
+
+$('#ha-host').addEventListener('input', () => $('#ha-host').setCustomValidity(''));
+$('#ha-reload').addEventListener('click', () => loadHa().catch(() => {}));
+
+$('#ha-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const hostInput = $('#ha-host');
+  hostInput.setCustomValidity('');
+  if ($('#ha-enabled').checked && !hostInput.value.trim()) {
+    hostInput.setCustomValidity('启用前请填写 Home Assistant MQTT Broker 地址。');
+  }
+  const form = ev.target;
+  if (!form.reportValidity()) return;
+  const btn = $('#ha-save');
+  const payload = {
+    enabled: $('#ha-enabled').checked,
+    host: hostInput.value.trim(),
+    port: Number($('#ha-port').value),
+    username: $('#ha-user').value.trim(),
+    password: $('#ha-pass').value,
+    tls: $('#ha-tls').checked,
+    discovery_prefix: $('#ha-disc').value.trim(),
+    topic_prefix: $('#ha-topic').value.trim(),
+  };
+  btn.disabled = true;
+  $('#ha-msg').className = '';
+  $('#ha-msg').textContent = '保存 HA 桥接配置中…';
+  try {
+    const r = await fetch(apiUrl('/api/ha-bridge'), {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    const j = await r.json();
+    if (j.code === 401) {
+      $('#ha-msg').className = 'err';
+      $('#ha-msg').textContent = '需要管理密码解锁后才能保存 HA 桥接配置。';
+      promptAuth('请先输入管理密码解锁，再点击「保存 HA 桥接配置」。');
+      return;
+    }
+    const ok = r.ok && !j.error;
+    $('#ha-msg').className = ok ? 'ok' : 'err';
+    $('#ha-msg').textContent = ok
+      ? '已保存并即时生效（无需重启容器）。'
+      : (j.error || j.msg || '保存失败');
+    if (ok) {
+      $('#ha-pass').value = '';
+      renderHaStatus(j);
+      setTimeout(() => loadHa().catch(() => {}), 2000);
+    }
+  } catch (e) {
+    $('#ha-msg').className = 'err';
+    $('#ha-msg').textContent = String(e);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 load();
-loadBle();
+loadBle().then(syncSwitchAria).catch(() => {});
+loadHa().catch(() => {});
 </script>
 </body>
 </html>
@@ -3140,6 +3326,30 @@ class Handler(BaseHTTPRequestHandler):
         log("BLE gateway config written via luci shim")
         self._json(state)
 
+    def _ha_bridge_save(self, tok: str, body: dict) -> None:
+        if self._deny_identity_write(tok):
+            return
+        try:
+            state = save_ha_bridge(body)
+        except ValueError as exc:
+            msg = str(exc)
+            self._json({"code": 400, "error": msg, "msg": msg}, code=400)
+            return
+        except OSError as exc:
+            msg = f"ha bridge config could not be saved: {exc}"
+            access_log(msg)
+            self._json({"code": 503, "error": msg, "msg": msg}, code=503)
+            return
+        log("HA MQTT bridge config written via luci shim")
+        self._json(state)
+
+    def _ha_mesh_cmd(self, tok: str, body: dict) -> None:
+        if self._deny_identity_write(tok):
+            return
+        ok, reason = ha_mqtt.bridge().dispatch_mesh_command(body)
+        code = 200 if ok else 400
+        self._json({"code": 0 if ok else 400, "ok": ok, "msg": reason}, code=code)
+
     # 202 answers HTTP 200 + code 401 for anything without a stok,
     # including paths that do not exist. Mirror that exactly.
     def _unauthorized(self) -> None:
@@ -3336,6 +3546,9 @@ class Handler(BaseHTTPRequestHandler):
         if api == "api/ble-gateway" and not via_luci:
             self._json(ble_gateway_state())
             return
+        if api == "api/ha-bridge" and not via_luci:
+            self._json(ha_bridge_state())
+            return
         if not stok_valid(tok):
             self._unauthorized()
             return
@@ -3406,6 +3619,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if api == "api/ble-gateway" and not via_luci:
             self._ble_gateway_save(tok, body)
+            return
+        if api == "api/ha-bridge" and not via_luci:
+            self._ha_bridge_save(tok, body)
+            return
+        if api == "api/ha-mesh-cmd" and not via_luci:
+            self._ha_mesh_cmd(tok, body)
             return
         if not stok_valid(tok):
             self._unauthorized()

@@ -74,6 +74,61 @@ class AppleHostdTests(unittest.TestCase):
         winner3 = hd.select_primary(peers, mid_home, "xiaomi-gateway-hub1-0002", "192.168.1.206")
         self.assertEqual(winner3, p_cap_bak)
 
+    def test_beacon_encode_and_bridge_election_relay(self):
+        import json
+        import socket
+        import tempfile
+        import threading
+
+        pkt = hd.encode_ot_beacon("FAAAAAAL68IDAQIDBAUGBwjRAAAQAAI=", 18883)
+        self.assertIsNotNone(pkt)
+        assert pkt is not None
+        self.assertEqual(len(pkt), 32)
+        self.assertEqual(pkt[:5], hd.BEACON_MAGIC)
+        self.assertEqual(pkt[-4:], b"\x11\x02\x49\xc3")
+        self.assertIsNone(hd.encode_ot_beacon("invalid", 18883))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            local_dir = root / "data" / "local"
+            local_dir.mkdir(parents=True)
+            (local_dir / "gw_role").write_text("unbind\n", encoding="utf-8")
+            (local_dir / "live-peers.json").write_text(
+                json.dumps(
+                    {
+                        "peers": [
+                            {
+                                "did": 200000003,
+                                "instance": "xiaomi-gateway-hub1-0003",
+                                "ip": "192.168.1.129",
+                                "port": 18883,
+                                "priority": "209.0.0",
+                                "profile": "FAAAAAAL68IDAQIDBAUGBwjRAAAQAAI=",
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            vm_rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            vm_rx.bind(("127.0.0.1", 0))
+            vm_rx.settimeout(3.0)
+            vm_port = vm_rx.getsockname()[1]
+
+            stop = threading.Event()
+            bb = hd.BeaconBridge(root, "127.0.0.1", lan_port=0, vm_port=vm_port, lan_bind="127.0.0.1")
+            th = threading.Thread(target=bb.serve, args=(stop,), daemon=True)
+            th.start()
+            try:
+                got, _ = vm_rx.recvfrom(128)
+                self.assertEqual(got, pkt)
+            finally:
+                stop.set()
+                bb.close()
+                th.join(timeout=2.0)
+                vm_rx.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -889,6 +889,53 @@ class BleMeshControlPlaneTests(unittest.TestCase):
         self.assertEqual(gw.prov.failed_count, 1)
         self.assertIn("timeout", gw.prov.last_error)
 
+    def test_cloud_keepalive_intvl_honoured(self) -> None:
+        gw = bg.BleGatewayState(local_did="200000002")
+        mac = "02:00:00:00:11:22"
+        gw.ingest_frame(
+            bg.MiBeaconFrame(
+                version=4,
+                frame_ctrl=0x1010,
+                pdid=2038,
+                frame_cnt=1,
+                mac=mac,
+                mac_le=bytes.fromhex("221100000002"),
+                is_encrypted=False,
+                has_object=False,
+                is_mesh=False,
+                payload=b"",
+                rssi=-65,
+            ),
+            now=10.0,
+            wall_ts=1700000010,
+        )
+        q_out = gw.tick(now=12.5, wall_ts=1700000012)
+        q_req = q_out[0]
+        auth_out = gw.handle_downlink(
+            {
+                "id": q_req["id"],
+                "result": {
+                    "authed_devs": [{"mac": mac, "did": "ble.1122", "pdid": 2038, "beaconkey": "", "ttl": 1800}]
+                },
+            },
+            now=13.0,
+            wall_ts=1700000013,
+        )
+        ka_first = [m for m in auth_out if m["method"] == "_sync.ble_keep_alive"][0]
+        self.assertEqual(ka_first["uptype"], 3)
+        # Cloud replies with intvl=1200 (20 minutes)
+        gw.handle_downlink({"id": ka_first["id"], "result": {"intvl": 1200}}, now=13.2, wall_ts=1700000013)
+        # Keep refreshing last_seen so device doesn't go offline (offline_s=180)
+        for t in (100.0, 250.0, 400.0, 600.0, 800.0, 1000.0, 1150.0):
+            gw.authed[mac].last_seen = t
+            self.assertEqual(gw.tick(now=t, wall_ts=1700000000 + int(t)), [])
+        # At t=1214 (>= 13.0 + 1200.0), uptype=2 keepalive fires once
+        gw.authed[mac].last_seen = 1214.0
+        due = gw.tick(now=1214.0, wall_ts=1700001214)
+        self.assertEqual(len(due), 1)
+        self.assertEqual(due[0]["method"], "_sync.ble_keep_alive")
+        self.assertEqual(due[0]["uptype"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

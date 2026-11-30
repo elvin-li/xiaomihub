@@ -29,8 +29,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 _FILE_ROOT = Path(__file__).resolve().parents[1]
@@ -123,11 +125,33 @@ def _read_json_capped(path: Path, max_bytes: int = _MAX_FILE_BYTES) -> dict | No
     return obj if isinstance(obj, dict) else None
 
 
-def _atomic_write_json(path: Path, payload: dict) -> None:
+_CACHE_LOCK = threading.Lock()
+_CFG_CACHE: tuple[tuple, dict] | None = None
+_LAST_STATUS_BYTES: dict[str, tuple[tuple[int, int, int], bytes]] = {}
+
+
+def _stat_sig(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return (-1, st.st_mode, 0)
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _atomic_write_json(path: Path, payload: dict, *, sync: bool = True) -> None:
     if path.is_symlink():
         raise OSError(f"refusing to write symlink: {path.name}")
     path.parent.mkdir(parents=True, exist_ok=True)
     data = (json.dumps(payload, separators=(",", ":"), sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+    if not sync:
+        key = str(path)
+        sig = _stat_sig(path)
+        with _CACHE_LOCK:
+            prev = _LAST_STATUS_BYTES.get(key)
+            if sig is not None and prev is not None and prev[0] == sig and prev[1] == data:
+                return
     fd, tmp = tempfile.mkstemp(prefix="." + path.name + ".", dir=str(path.parent))
     try:
         try:
@@ -137,10 +161,18 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
                 if n <= 0:
                     raise OSError("short write")
                 view = view[n:]
-            os.fsync(fd)
+            if sync:
+                os.fsync(fd)
         finally:
             os.close(fd)
         os.replace(tmp, path)
+        if not sync:
+            new_sig = _stat_sig(path)
+            if new_sig is not None:
+                with _CACHE_LOCK:
+                    if len(_LAST_STATUS_BYTES) >= 16 and str(path) not in _LAST_STATUS_BYTES:
+                        _LAST_STATUS_BYTES.clear()
+                    _LAST_STATUS_BYTES[str(path)] = (new_sig, data)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -204,9 +236,19 @@ def default_config() -> dict:
 
 
 def load_config() -> dict:
-    """Return effective BLE + Mesh 2.0 config (explicit file > defaults)."""
+    """Return effective BLE + Mesh 2.0 config (explicit file > defaults, stat-cached)."""
+    global _CFG_CACHE
+    cpath = config_path()
+    mesh_gate = bool(lanplane.open_gate("ble_mesh"))
+    sig = _stat_sig(cpath)
+    cache_key = (str(cpath), sig, mesh_gate)
+    if sig is not None and sig[0] != -1:
+        with _CACHE_LOCK:
+            if _CFG_CACHE is not None and _CFG_CACHE[0] == cache_key:
+                return dict(_CFG_CACHE[1])
+
     base = default_config()
-    raw = _read_json_capped(config_path())
+    raw = _read_json_capped(cpath)
     if raw is None:
         return base
     enabled = _parse_bool(raw.get("enabled"))
@@ -226,7 +268,7 @@ def load_config() -> dict:
     off = offline_s if offline_s is not None else DEFAULT_OFFLINE_S
     if off < ka:
         off = max(ka, DEFAULT_OFFLINE_S)
-    return {
+    out = {
         "enabled": base["enabled"] if enabled is None else enabled,
         "rssi_min": DEFAULT_RSSI_MIN if rssi_min is None else rssi_min,
         "keepalive_s": ka,
@@ -238,6 +280,10 @@ def load_config() -> dict:
         "mesh_reconnect_s": DEFAULT_MESH_RECONNECT_S if mesh_reconn is None else mesh_reconn,
         "source": "file",
     }
+    if sig is not None and sig[0] != -1:
+        with _CACHE_LOCK:
+            _CFG_CACHE = (cache_key, dict(out))
+    return out
 
 
 def validate_config(body: dict, *, base: dict | None = None) -> dict:
@@ -395,7 +441,7 @@ def write_gateway_status(
         "mesh_error": _clean_text(mesh_error, _MAX_ERR_LEN),
     }
     try:
-        _atomic_write_json(gateway_status_path(), payload)
+        _atomic_write_json(gateway_status_path(), payload, sync=False)
     except OSError:
         pass
 
@@ -421,7 +467,7 @@ def write_scanner_status(
         "proxy_rssi": _safe_rssi(proxy_rssi),
     }
     try:
-        _atomic_write_json(scanner_status_path(), payload)
+        _atomic_write_json(scanner_status_path(), payload, sync=False)
     except OSError:
         pass
 

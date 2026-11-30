@@ -208,24 +208,24 @@ do_up() {
     -d \
     --name "$NAME" \
     --cap-add ALL \
-    --cpus 1 \
-    --memory 200M \
+    --cpus 2 \
+    --memory 384M \
     -p "127.0.0.1:${LUCI_PORT_OUT}:18088" \
-    -p "127.0.0.1:${GEEK_PORT_OUT}:18086"
+    -p "127.0.0.1:${GEEK_PORT_OUT}:18086" \
+    -p "127.0.0.1:28873:18873" \
+    -p "127.0.0.1:18884:18883"
 
   if xh_gate_open miio_udp_54321; then
     set -- "$@" -p "127.0.0.1:15432:15432/udp"
   fi
-  # Loopback-only bridges for standard BLE (default ON) & optional Mesh 2.0 GATT Proxy (default OFF, :18088)
-  set -- "$@" -p "127.0.0.1:15433:15433/udp" -p "127.0.0.1:15434:15434"
-  if ! xh_gate_open mosquitto_18883; then
-    set -- "$@" -p "127.0.0.1:18884:18883"
-  fi
+  # Loopback-only bridges for standard BLE (default ON), Mesh 2.0 GATT (:15434), & Central Election Beacon (:15353/udp)
+  set -- "$@" -p "127.0.0.1:15433:15433/udp" -p "127.0.0.1:15434:15434" -p "127.0.0.1:15353:53535/udp"
 
   container run "$@" \
     -e "XH_VENDOR_OT=${VENDOR_OT}" \
     -e "XH_MIIO_BINDLOCAL=0" \
     -e "XH_MIIO_SPEC_RESPONDER=1" \
+    -e "XH_ENABLE_MQTT_SPLICE=0" \
     -e "XH_CENTRAL_HOST=${LIVE_CENTRAL}" \
     -e "SIDECAR_LAN_IP=${LAN_IP}" \
     -e "SIDECAR_LAN_GW=${PROD_HOST}" \
@@ -234,7 +234,7 @@ do_up() {
     --entrypoint /work/scripts/apple-container-init.sh \
     "$IMAGE"
 
-  echo "xiaomihub started on Apple container ($NAME, 1 CPU / 200 MiB)"
+  echo "xiaomihub started on Apple container ($NAME, 2 CPU / 384 MiB)"
   echo "  geek UI:      http://${LAN_IP}:${GEEK_PORT_OUT} (local http://127.0.0.1:${GEEK_PORT_OUT})"
   echo "  luci shim:    http://${LAN_IP}:${LUCI_PORT_OUT}/cgi-bin/luci/api/xqsystem/init_info"
   echo "  identity:     http://${LAN_IP}:${LUCI_PORT_OUT}/identity"

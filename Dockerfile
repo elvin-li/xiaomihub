@@ -14,8 +14,9 @@ RUN apk add --no-cache \
       python3 \
       py3-cryptography \
       ca-certificates \
-      nginx \
       mosquitto \
+      stunnel \
+      rsync \
     && ARCH="$(uname -m)" \
     && case "$ARCH" in armv7*|armhf) ;; *) apk add --no-cache qemu-arm || true ;; esac \
     && find /usr/lib/python3* -depth \( -name '__pycache__' -o -name '*.pyc' -o -name '*.pyo' \) -exec rm -rf {} + \
@@ -23,7 +24,7 @@ RUN apk add --no-cache \
               /usr/lib/python3*/idlelib /usr/lib/python3*/tkinter /usr/lib/python3*/turtledemo \
               /usr/lib/python3*/ensurepip /usr/lib/python3*/lib2to3 \
               /usr/share/man /usr/share/doc /usr/share/info \
-    && mkdir -p /app /data /run/nginx /.tools
+    && mkdir -p /app /data /.tools
 
 WORKDIR /app
 
@@ -38,7 +39,7 @@ COPY scripts/ /app/scripts/
 
 # Strip unit test files from the runtime image and wire persistent /data symlinks.
 RUN find /app -name 'test_*.py' -delete \
-    && chmod +x /app/scripts/docker-entrypoint.sh /app/scripts/apple_supervisor.py \
+    && chmod +x /app/scripts/docker-entrypoint.sh /app/scripts/supervisor.py /app/scripts/apple_supervisor.py \
     && rm -rf /app/data /app/identity /app/external \
     && ln -s /data /app/data \
     && ln -s /data/identity /app/identity \

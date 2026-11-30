@@ -42,6 +42,7 @@ Security & privacy invariants:
 """
 from __future__ import annotations
 
+import collections
 import errno
 import json
 import os
@@ -63,6 +64,7 @@ for _p in (ROOT / "lib", ROOT / "ot", ROOT):
 import ble_config  # noqa: E402
 import ble_mesh_provision as bmprov  # noqa: E402
 import ble_mesh_proxy as bmp  # noqa: E402
+import ha_mqtt  # noqa: E402
 from loglimit import RateLimitedLog, flush_all, write_line  # noqa: E402
 
 USAGE = """usage: ble_gateway.py   (takes no arguments)
@@ -94,7 +96,7 @@ _MAX_PENDING_MESH_QUERIES = 32
 _MAX_PENDING_MESH_RPCS = 32
 _RECONNECT_SLEEP_S = 2.0
 _CONFIG_POLL_S = 2.0
-_STATUS_FLUSH_S = 5.0
+_STATUS_FLUSH_S = 30.0
 _MESH_CTL_RETRY_S = 30.0
 _MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
 
@@ -374,6 +376,8 @@ class BleGatewayState:
         self.enabled: bool = True
         self.rssi_min: int = ble_config.DEFAULT_RSSI_MIN
         self.keepalive_s: float = float(ble_config.DEFAULT_KEEPALIVE_S)
+        self._cloud_keepalive_s: float = 0.0
+        self._cloud_mesh_keepalive_s: float = 0.0
         self.offline_s: float = float(ble_config.DEFAULT_OFFLINE_S)
         self.mesh_enabled: bool = False
         self.mesh_prov_enabled: bool = False
@@ -742,6 +746,8 @@ class BleGatewayState:
             elif kind == "keep_alive":
                 if isinstance(result, dict):
                     intvl = result.get("intvl")
+                    if isinstance(intvl, (int, float)) and not isinstance(intvl, bool) and 60 <= intvl <= 86400:
+                        self._cloud_keepalive_s = float(intvl)
                     _evt_log(f"keepalive ack count={meta} intvl={intvl}")
                     flt = result.get("filter")
                     if isinstance(flt, list):
@@ -807,6 +813,9 @@ class BleGatewayState:
                     self._flush_ready_mesh_rpcs(now, wall_ts, out)
             elif kind == "mesh_keep_alive":
                 if isinstance(result, dict):
+                    m_intvl = result.get("intvl")
+                    if isinstance(m_intvl, (int, float)) and not isinstance(m_intvl, bool) and 60 <= m_intvl <= 86400:
+                        self._cloud_mesh_keepalive_s = float(m_intvl)
                     _evt_log(f"mesh keepalive ack count={meta}")
                 elif isinstance(msg.get("error"), dict):
                     err = msg["error"]
@@ -1217,6 +1226,14 @@ class BleGatewayState:
         if not objs:
             return out
 
+        # Local <5ms direct push to Home Assistant (unthrottled by cloud prod rules).
+        ha_mqtt.bridge().publish_mibeacon(
+            did=dev.did,
+            pdid=dev.pdid,
+            rssi=dev.last_rssi,
+            objs=[(o.eid, o.edata) for o in objs],
+        )
+
         prod = self.prods.get(dev.pdid)
         report_evts: list[dict] = []
         for obj in objs:
@@ -1354,6 +1371,14 @@ class BleGatewayState:
                                 {"id": self.next_id(), "method": "event_occured", "params": ev_out}
                             )
                             _evt_log(f"mesh event_occured pdid={dev.pdid} siid={ev_out['siid']} eiid={ev_out['eiid']}")
+                        if props or ev_out is not None:
+                            ha_mqtt.bridge().publish_mesh_props(
+                                did=dev.did,
+                                pdid=dev.pdid,
+                                rssi=dev.last_rssi,
+                                props=props,
+                                events=[ev_out] if ev_out is not None else None,
+                            )
         return replies
 
     def tick(self, now: float, wall_ts: int) -> list[dict]:
@@ -1399,6 +1424,11 @@ class BleGatewayState:
                             still_gets.append(entry)
                     self._pending_get_props = still_gets
 
+                eff_mesh_ka = (
+                    self._cloud_mesh_keepalive_s
+                    if self._cloud_mesh_keepalive_s > 0.0 and self.keepalive_s == float(ble_config.DEFAULT_KEEPALIVE_S)
+                    else self.keepalive_s
+                )
                 m_ka: list[dict] = []
                 m_off: list[dict] = []
                 drop_dids: list[str] = []
@@ -1406,7 +1436,7 @@ class BleGatewayState:
                     if (now - mdev.last_seen) >= self.offline_s:
                         m_off.append({"did": mdev.did, "rssi": mdev.last_rssi, "ts": wall_ts})
                         drop_dids.append(did)
-                    elif (now - mdev.last_keepalive) >= self.keepalive_s:
+                    elif (now - mdev.last_keepalive) >= eff_mesh_ka:
                         mdev.last_keepalive = now
                         m_ka.append({"did": mdev.did, "rssi": mdev.last_rssi, "ts": wall_ts})
                 for did in drop_dids:
@@ -1451,6 +1481,11 @@ class BleGatewayState:
             self._last_query_flush = now
 
         # Periodic keepalives (uptype=2) & offline eviction for authorized devices
+        eff_ka = (
+            self._cloud_keepalive_s
+            if self._cloud_keepalive_s > 0.0 and self.keepalive_s == float(ble_config.DEFAULT_KEEPALIVE_S)
+            else self.keepalive_s
+        )
         ka_items: list[dict] = []
         off_items: list[dict] = []
         drop_macs: list[str] = []
@@ -1458,7 +1493,7 @@ class BleGatewayState:
             if (now - dev.last_seen) >= self.offline_s:
                 off_items.append({"did": dev.did, "rssi": dev.last_rssi, "ts": wall_ts})
                 drop_macs.append(mac)
-            elif (now - dev.last_keepalive) >= self.keepalive_s:
+            elif (now - dev.last_keepalive) >= eff_ka:
                 dev.last_keepalive = now
                 ka_items.append({"did": dev.did, "rssi": dev.last_rssi, "ts": wall_ts})
 
@@ -1600,6 +1635,25 @@ def serve_forever(
     mesh_cli: socket.socket | None = None
     mesh_buf = b""
     last_mesh_cfg_sent: dict | None = None
+    ha_cmd_lock = threading.Lock()
+    ha_cmd_q: collections.deque[dict] = collections.deque(maxlen=64)
+    ha_wake_r, ha_wake_w = socket.socketpair()
+    ha_wake_r.setblocking(False)
+    ha_wake_w.setblocking(False)
+
+    def _enqueue_ha_mesh_cmd(rpc: dict) -> bool:
+        if not (state.mesh_enabled and state.mesh.keys_ready):
+            return False
+        with ha_cmd_lock:
+            ha_cmd_q.append(rpc)
+        try:
+            ha_wake_w.send(b"\x01")
+        except OSError:
+            pass
+        return True
+
+    ha_mqtt.bridge().set_mesh_command_handler(_enqueue_ha_mesh_cmd)
+    ha_mqtt.bridge().reload_config()
 
     def _sync_local_sockets() -> None:
         nonlocal udp_sock, mesh_srv, mesh_cli, mesh_buf, last_mesh_cfg_sent
@@ -1712,7 +1766,7 @@ def serve_forever(
                 _publish_status(state, running=bool(state.enabled or state.mesh_enabled), connected=True)
                 buf = b""
                 while not stop.is_set():
-                    rlist = [tcp_sock]
+                    rlist = [tcp_sock, ha_wake_r]
                     if udp_sock is not None:
                         rlist.append(udp_sock)
                     if mesh_srv is not None:
@@ -1726,6 +1780,17 @@ def serve_forever(
                     now = time.monotonic()
                     wall_ts = int(time.time())
                     out_msgs: list[dict] = []
+                    if ha_wake_r in ready:
+                        try:
+                            ha_wake_r.recv(256)
+                        except OSError:
+                            pass
+                        while True:
+                            with ha_cmd_lock:
+                                cmd_rpc = ha_cmd_q.popleft() if ha_cmd_q else None
+                            if cmd_rpc is None:
+                                break
+                            out_msgs.extend(state.handle_downlink(cmd_rpc, now, wall_ts=wall_ts))
                     if (now - last_cfg_check) >= _CONFIG_POLL_S:
                         last_cfg_check = now
                         cfg = ble_config.load_config()
@@ -1860,6 +1925,9 @@ def serve_forever(
             _publish_status(state, running=bool(state.enabled or state.mesh_enabled), connected=False)
             stop.wait(_RECONNECT_SLEEP_S)
     finally:
+        ha_mqtt.bridge().set_mesh_command_handler(None)
+        _close_quiet(ha_wake_r)
+        _close_quiet(ha_wake_w)
         _close_quiet(mesh_cli)
         _close_quiet(mesh_srv)
         _close_quiet(udp_sock)

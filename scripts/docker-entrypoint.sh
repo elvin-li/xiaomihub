@@ -18,8 +18,7 @@ LOGDIR="$DATA_DIR/log"
 
 mkdir -p "$DATA_DIR/identity/current" "$DATA_DIR/identity/incoming" \
   "$DATA_DIR/local/miio_prop" "$DATA_DIR/local/central_service" \
-  "$DATA_DIR/external" "$LOGDIR" "$DATA_DIR/tools/miio" "$DATA_DIR/image" \
-  /run/nginx /tmp/nginx_body /tmp/nginx_proxy
+  "$DATA_DIR/external" "$LOGDIR" "$DATA_DIR/tools/miio" "$DATA_DIR/image"
 
 log() {
   printf '[xiaomihub] %s\n' "$*"
@@ -106,9 +105,17 @@ if [ -d "$ROOTFS_DIR/usr/bin" ]; then
     esac
   done
   if [ -f /etc/resolv.conf ]; then
-    mkdir -p "$ROOTFS_DIR/etc" "$ROOTFS_DIR/tmp" "$ROOTFS_DIR/data"
+    mkdir -p "$ROOTFS_DIR/etc" "$ROOTFS_DIR/proc" "$ROOTFS_DIR/sys" "$ROOTFS_DIR/tmp" "$ROOTFS_DIR/data" "$ROOTFS_DIR/dev"
     [ -h "$ROOTFS_DIR/etc/resolv.conf" ] && rm -f "$ROOTFS_DIR/etc/resolv.conf"
     cp /etc/resolv.conf "$ROOTFS_DIR/etc/resolv.conf" 2>/dev/null || true
+    mount -t proc proc "$ROOTFS_DIR/proc" 2>/dev/null || true
+    mount -t sysfs sysfs "$ROOTFS_DIR/sys" 2>/dev/null || true
+    mount -t tmpfs -o mode=1777 tmpfs "$ROOTFS_DIR/tmp" 2>/dev/null || true
+    mkdir -p "$ROOTFS_DIR/tmp/miot_central" "$ROOTFS_DIR/tmp/external"
+    mount --bind "$DATA_DIR/external" "$ROOTFS_DIR/tmp/miot_central" 2>/dev/null || true
+    mount --rbind /dev "$ROOTFS_DIR/dev" 2>/dev/null || true
+    mount --make-rslave "$ROOTFS_DIR/dev" 2>/dev/null || true
+    mount --bind "$DATA_DIR" "$ROOTFS_DIR/data" 2>/dev/null || true
   fi
 fi
 
@@ -124,4 +131,4 @@ printf 'secondary\n' > "$DATA_DIR/local/gw_role"
 
 log "starting supervisor (lan_ip=$LAN_IP luci=$LUCI_PORT geek=$GEEK_PORT mqtt=$MQTT_PORT vendor_ot=${XH_VENDOR_OT})"
 log "identity & LuCI panel ready on http://${LAN_IP}:${LUCI_PORT}/identity"
-exec python3 -OO -u "$APP_DIR/scripts/apple_supervisor.py"
+exec python3 -OO -u "$APP_DIR/scripts/supervisor.py"

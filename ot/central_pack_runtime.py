@@ -1,0 +1,835 @@
+#!/usr/bin/env python3
+"""De-shelled (`去壳`) official `central_software_pack` runtime supervisor.
+
+Gives XiaomiHub 100% functional parity with a hardware Xiaomi central hub router
+(RD08 / RP02) while cutting container RAM in half (~42+ MiB PSS saved):
+  1. Replaces `perpd` + `sissylog` + `monitor_service` with direct Python
+     `RunlevelSupervisor` process-group management driven by `/data/local/gw_role`.
+  2. Replaces 32-bit `qemu-arm` `http_service` (`~18.8 MiB`) with native 64-bit
+     in-process `mips_http_service.MipsHttpService` (`0 MiB` extra process).
+  3. Replaces 32-bit `qemu-arm` `stunnel` (`~9.3 MiB`) + persistent `rsync`
+     (`~4.7 MiB`) in `secondary` mode with native 64-bit `/usr/bin/stunnel` on
+     `:18873` spawning `/usr/bin/rsync --daemon` on demand (`0 MiB` idle `rsync`!).
+  4. Replaces 32-bit `qemu-arm` `syslogd` (`~3.4 MiB`) with native 64-bit
+     BusyBox `/sbin/syslogd` sharing `/dev/log` across host and chroot.
+  5. Keeps 100% of Xiaomi's closed-source Secondary sync + Primary failover
+     daemons (`property_service`, `ot_service`, `basegw_service`,
+     `centralCtl_service`, `othook_service`, `central_service`, `bridge_service`,
+     `proxy_service`, `file_sync_*`, `hotdatasync_*`, `automation_service`,
+     `autoLocal_service`, `autoWebConfig_service`, `mosquitto` `:18883`, etc.).
+"""
+from __future__ import annotations
+
+import base64
+import importlib.util
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path((os.environ.get("XIAOMIHUB_ROOT") or "").strip() or Path(__file__).resolve().parents[1])
+for _p in (ROOT / "lib", ROOT / "lan", ROOT / "ot", ROOT):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+import central_secondary  # noqa: E402
+import hubconf  # noqa: E402
+import lanplane  # noqa: E402
+import mips_http_service  # noqa: E402
+from loglimit import write_line  # noqa: E402
+
+USAGE = """usage: central_pack_runtime.py   (takes no arguments)
+Supervises official central_software_pack Secondary sync and Primary failover."""
+_HELP_WORDS = ("-h", "--help", "help")
+_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
+_FALSE_FLAGS = frozenset({"0", "false", "no", "off"})
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+_IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+_PRIO_RE = re.compile(r"^\d{1,3}\.\d{1,3}\.\d{1,3}$")
+
+STUNNEL_PORT = 18873
+RSYNC_PORT = 1873
+MIPS_PORT = 8884
+MQTT_PORT = 18883
+
+_UNBIND_SVCS = (
+    "ot_service",
+    "basegw_service",
+    "centralctl_service",
+)
+_BIND_SVCS = _UNBIND_SVCS + (
+    "othook_service",
+    "central_service",
+    "bridge_service",
+    "proxy_service",
+)
+RUNLEVEL_SERVICES: dict[str, tuple[str, ...]] = {
+    "none": (),
+    "unbind": _UNBIND_SVCS,
+    "bind": _BIND_SVCS,
+    "secondary": _BIND_SVCS + (
+        "stunnel_server",
+        "filesync_secondary",
+        "hotdatasync_secondary",
+    ),
+    "primary": _BIND_SVCS + (
+        "mosquitto",
+        "devinfo_service",
+        "lan_service",
+        "appmsg_service",
+        "hotdatasync_primary",
+        "filesync_primary",
+        "automation_service",
+        "lightgroup_service",
+        "autolocal_service",
+        "autowebconfig_service",
+        "fds_backup_service",
+    ),
+}
+
+
+def log(msg: str) -> None:
+    clean = _CTRL_RE.sub(".", msg)
+    write_line(sys.stderr, f"[central-pack] {clean}\n")
+
+
+def _rootfs_dir() -> Path:
+    raw = (os.environ.get("XH_MIOT_ROOTFS") or "").strip()
+    return Path(raw) if raw else Path("/opt/miot_rootfs")
+
+
+def _data_dir() -> Path:
+    raw = (os.environ.get("XH_DATA_DIR") or "").strip()
+    if raw:
+        return Path(raw)
+    base = Path((os.environ.get("XIAOMIHUB_ROOT") or "").strip() or ROOT)
+    return base / "data"
+
+
+def _read_bytes_nofollow(path: Path, limit: int = 65536) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return b""
+    try:
+        return os.read(fd, limit)
+    except OSError:
+        return b""
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o644) -> None:
+    if path.is_symlink():
+        raise OSError(f"refusing symlink target: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        os.chmod(fd, mode)
+        view = memoryview(data)
+        while view:
+            n = os.write(fd, view)
+            if n <= 0:
+                raise OSError("short write")
+            view = view[n:]
+        os.close(fd)
+        fd = -1
+        os.replace(tmp, path)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def is_available(rootfs: Path | None = None, root: Path | None = None) -> bool:
+    """Return True when full `central_software_pack` runtime should run."""
+    flag = (os.environ.get("XH_ENABLE_CENTRAL_PACK") or "1").strip().lower()
+    if flag in _FALSE_FLAGS:
+        return False
+    if (os.environ.get("XH_OFFLINE") or "").strip().lower() in _TRUE_FLAGS:
+        return False
+    if not lanplane.open_gate("allow_secondary"):
+        return False
+    rfs = rootfs if rootfs is not None else _rootfs_dir()
+    if not (
+        (rfs / "usr" / "bin" / "central_service").is_file()
+        and (rfs / "usr" / "bin" / "basegw_service").is_file()
+    ):
+        return False
+    base = root if root is not None else ROOT
+    did = central_secondary.resolve_did(base)
+    if not did:
+        return False
+    ca_crt, dev_crt, dev_key = central_secondary.cert_paths(base)
+    return ca_crt.is_file() and dev_crt.is_file() and dev_key.is_file()
+
+
+def _detect_lan_ifname() -> str:
+    raw = _read_bytes_nofollow(Path("/proc/net/route"), 8192)
+    if raw:
+        for line in raw.decode("utf-8", "replace").splitlines()[1:]:
+            cols = line.split()
+            if len(cols) >= 2 and cols[1] == "00000000" and cols[0] != "lo":
+                clean = re.sub(r"[^A-Za-z0-9._-]", "", cols[0])
+                if clean:
+                    return clean
+    return "eth0"
+
+
+def build_platform_conf(
+    lan_ip: str,
+    priority: str = "160.0.0",
+    model: str = "xiaomi.router.rd08",
+    ifname: str | None = None,
+) -> bytes:
+    safe_ip = lan_ip if _IPV4_RE.fullmatch(lan_ip) else "192.168.1.206"
+    safe_prio = priority if _PRIO_RE.fullmatch(priority) else "160.0.0"
+    safe_model = re.sub(r"[^A-Za-z0-9._-]", "", model) or "xiaomi.router.rd08"
+    nic = re.sub(r"[^A-Za-z0-9._-]", "", ifname or _detect_lan_ifname()) or "eth0"
+    lines = [
+        "ro.sys.name=XiaomiHub local",
+        f"ro.sys.model={safe_model}",
+        "ro.sys.vendor=xiaomi",
+        f"ro.sys.priority={safe_prio}",
+        f"ro.sys.rsyncport={RSYNC_PORT}",
+        f"ro.sys.mipsport={MIPS_PORT}",
+        "ro.sys.webcfgport=18086",
+        f"ro.sys.mqttport={MQTT_PORT}",
+        "ro.sys.veventsiid=7",
+        f'ro.sys.phylist=[{{"name":"{nic}","type":"ethernet"}}]',
+        "ro.sys.loopback=[]",
+        f"ro.sys.lanip={safe_ip}",
+        "ro.hdsync.write_delay=180000",
+    ]
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def patch_stunnel_conf(rootfs: Path, stunnel_port: int = STUNNEL_PORT) -> None:
+    """Pin `accept = 0.0.0.0:18873` in `/etc/file_sync/stunnel_server.conf`."""
+    conf = rootfs / "etc" / "file_sync" / "stunnel_server.conf"
+    raw = _read_bytes_nofollow(conf, 4096)
+    if not raw:
+        return
+    text = raw.decode("utf-8", "replace")
+    updated = re.sub(r"(?m)^accept\s*=\s*.*$", f"accept = 0.0.0.0:{stunnel_port}", text)
+    if not updated.endswith("\n"):
+        updated += "\n"
+    if updated != text:
+        _atomic_write_bytes(conf, updated.encode("utf-8"), 0o644)
+
+
+def install_netstat_shim(rootfs: Path, stunnel_port: int = STUNNEL_PORT, rsync_port: int = RSYNC_PORT) -> None:
+    """Ensure chroot `netstat -nltp` reports real daemon names for any `qemu-arm` process (e.g. `file_sync_primary`)."""
+    if not (rootfs / "bin" / "busybox").exists():
+        return
+    shim = (
+        "#!/bin/sh\n"
+        '/bin/busybox netstat "$@" | while IFS= read -r line; do\n'
+        '  case "$line" in\n'
+        "    */qemu-arm*)\n"
+        '      pid="${line%%/qemu-arm*}"\n'
+        '      pid="${pid##* }"\n'
+        '      if [ -r "/proc/$pid/cmdline" ]; then\n'
+        "        prog=$(/bin/busybox tr '\\000' '\\n' < \"/proc/$pid/cmdline\" | /bin/busybox grep -E '^/' | /bin/busybox tail -n 1)\n"
+        '        prog="${prog##*/}"\n'
+        '        if [ -n "$prog" ] && [ "$prog" != "qemu-arm" ]; then\n'
+        '          line=$(printf "%s" "$line" | /bin/busybox sed "s|$pid/qemu-arm|$pid/$prog|")\n'
+        "        fi\n"
+        "      fi\n"
+        "      ;;\n"
+        "  esac\n"
+        "  printf '%s\\n' \"$line\"\n"
+        "done\n"
+    ).encode("utf-8")
+    for rel in (Path("bin/netstat"), Path("usr/bin/netstat")):
+        target = rootfs / rel
+        if not target.parent.is_dir() or target.parent.is_symlink():
+            continue
+        if target.is_symlink():
+            try:
+                target.unlink()
+            except OSError:
+                continue
+        _atomic_write_bytes(target, shim, 0o755)
+
+
+def build_deshelled_gw_runlevel() -> str:
+    """Build zero-`perp` `/usr/bin/gw_runlevel` writing target level to `/data/local/gw_role`."""
+    return (
+        "#!/bin/sh\n"
+        "start_level() {\n"
+        '    case "$1" in\n'
+        "        unbind|bind|primary|secondary|none)\n"
+        "            mkdir -p /data/local\n"
+        '            /bin/logger "gw_runlevel -> $1" 2>/dev/null || true\n'
+        '            printf "%s\\n" "$1" > "/data/local/.gw_role.$$" && mv "/data/local/.gw_role.$$" /data/local/gw_role\n'
+        "            ;;\n"
+        "        *)\n"
+        '            /bin/echo "unknow gw_runlevel"\n'
+        "            ;;\n"
+        "    esac\n"
+        "}\n"
+        "help() {\n"
+        '    /bin/echo "use like this:"\n'
+        '    /bin/echo "	gw_runlevel [-s runlevel]"\n'
+        '    /bin/echo "	runlevel can be unbind bind primary secondary none"\n'
+        "}\n"
+        "while getopts 's:h' OPT; do\n"
+        '    case "$OPT" in\n'
+        '        s) start_level "$OPTARG" ;;\n'
+        "        *) help ;;\n"
+        "    esac\n"
+        "done\n"
+        "exit 0\n"
+    )
+
+
+def prepare_native_filesync(
+    rootfs: Path,
+    data_dir: Path,
+    did: str,
+    stunnel_port: int = STUNNEL_PORT,
+) -> tuple[Path, Path]:
+    """Generate PSK + on-demand `exec = /usr/bin/rsync` config for native `stunnel`."""
+    psk_file = rootfs / "tmp" / "stunnel" / "PSK" / "serverpsk.txt"
+    psk_b64 = base64.b64encode(os.urandom(32)).decode("ascii")
+    _atomic_write_bytes(psk_file, f"{did}:{psk_b64}\n".encode("utf-8"), 0o600)
+
+    fs_dir = rootfs / "tmp" / "file_sync"
+    fs_dir.mkdir(parents=True, exist_ok=True)
+    share_root = (data_dir / "share").resolve()
+    rsync_conf = fs_dir / "native_rsyncd.conf"
+    rsync_text = (
+        "uid = root\n"
+        "gid = root\n"
+        "use chroot = no\n"
+        "max connections = 5\n"
+        "timeout = 600\n"
+        "pid file = /tmp/xh_rsyncd.pid\n"
+        "lock file = /tmp/xh_rsync.lock\n"
+        "ignore errors = true\n"
+        "read only = false\n\n"
+        "[fileSyncRoot]\n"
+        f"path = {share_root}/\n"
+        "comment = fileSyncRootPath\n\n"
+        "[fileSyncDefault]\n"
+        f"path = {share_root / 'default'}/\n"
+        "comment = deprecated\n\n"
+        "[fileSyncCustom]\n"
+        f"path = {share_root / 'custom'}/\n"
+        "comment = deprecated\n"
+    )
+    _atomic_write_bytes(rsync_conf, rsync_text.encode("utf-8"), 0o644)
+
+    stunnel_conf = fs_dir / "native_stunnel_server.conf"
+    stunnel_text = (
+        "foreground = yes\n"
+        "[StunnelRsyncServer]\n"
+        f"accept = 0.0.0.0:{stunnel_port}\n"
+        "exec = /usr/bin/rsync\n"
+        f"execArgs = rsync --daemon --config={rsync_conf}\n"
+        "ciphers = PSK\n"
+        f"PSKsecrets = {psk_file}\n"
+    )
+    _atomic_write_bytes(stunnel_conf, stunnel_text.encode("utf-8"), 0o600)
+    return stunnel_conf, rsync_conf
+
+
+def prepare_primary_mosquitto_conf(rootfs: Path, mqtt_port: int = MQTT_PORT) -> Path:
+    """Prepare `/tmp/mqtt_server_service/mosquitto.conf` inside `rootfs` for Primary `:18883`."""
+    orig = rootfs / "etc" / "mqtt_server_service" / "mosquitto.conf"
+    dst = rootfs / "tmp" / "mqtt_server_service" / "mosquitto.conf"
+    raw = _read_bytes_nofollow(orig, 16384)
+    text = raw.decode("utf-8", "replace") if raw else ""
+    updated = re.sub(r"(?m)^listener\b.*$", f"listener {mqtt_port} 0.0.0.0", text)
+    if not updated.endswith("\n"):
+        updated += "\n"
+    _atomic_write_bytes(dst, updated.encode("utf-8"), 0o600)
+    return dst
+
+
+def _patch_mosq_plugin_if_present(rootfs: Path, data_dir: Path) -> None:
+    so_path = rootfs / "usr" / "lib" / "libmosq_central_plugin.so"
+    patcher_path = ROOT / "scripts" / "patch-mosq-plugin.py"
+    if not (so_path.is_file() and not so_path.is_symlink() and patcher_path.is_file()):
+        return
+    # Keep official plugin untouched when issued a real Xiaomi Mijia Root / MIOT CENTRAL GATEWAY cert
+    ca_raw = _read_bytes_nofollow(data_dir / "local" / "central_service" / "ca.crt", 8192)
+    if ca_raw:
+        try:
+            from cryptography import x509
+
+            cert = x509.load_pem_x509_certificate(ca_raw)
+            if "Mijia Root" in cert.issuer.rfc4514_string():
+                return
+        except Exception:
+            pass
+    try:
+        spec = importlib.util.spec_from_file_location("_xh_patch_mosq", str(patcher_path))
+        if spec is None or spec.loader is None:
+            return
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        rc = mod.main(["patch-mosq-plugin.py", str(so_path), str(so_path)])
+        if rc == 0:
+            log("verified/patched libmosq_central_plugin.so for self-signed lab App MQTT")
+    except Exception as exc:  # noqa: BLE001
+        log(f"libmosq_central_plugin patch skipped: {type(exc).__name__}")
+
+
+def prepare_rootfs(rootfs: Path, data_dir: Path, lan_ip: str) -> None:
+    """Prepare `/opt/miot_rootfs` configs, directories, and de-shelled `gw_runlevel`."""
+    for sub in (
+        data_dir / "local" / "miio_prop",
+        data_dir / "local" / "central_service",
+        data_dir / "local" / "hotdatasync",
+        data_dir / "local" / "autoLocal" / "log",
+        data_dir / "local" / "autoWebConfig",
+        data_dir / "share" / "custom",
+        data_dir / "share" / "default",
+        rootfs / "tmp" / "miot_central",
+        rootfs / "run" / "lock",
+    ):
+        if not sub.is_symlink():
+            sub.mkdir(parents=True, exist_ok=True)
+
+    dst_acl = data_dir / "local" / "central_service" / "acl.json"
+    src_acl = rootfs / "etc" / "central_service" / "acl.json"
+    if not dst_acl.exists() and src_acl.is_file():
+        raw_acl = _read_bytes_nofollow(src_acl, 65536)
+        if raw_acl:
+            _atomic_write_bytes(dst_acl, raw_acl, 0o600)
+
+    prio = str(hubconf.get("local.priority", "160.0.0") or "160.0.0").strip()
+    model = str(hubconf.get("production.model", "xiaomi.router.rd08") or "xiaomi.router.rd08").strip()
+    _atomic_write_bytes(rootfs / "etc" / "platform.conf", build_platform_conf(lan_ip, prio, model), 0o644)
+
+    patch_stunnel_conf(rootfs, STUNNEL_PORT)
+    install_netstat_shim(rootfs, STUNNEL_PORT, RSYNC_PORT)
+
+    gw_path = rootfs / "usr" / "bin" / "gw_runlevel"
+    if gw_path.parent.is_dir() and not gw_path.is_symlink():
+        _atomic_write_bytes(gw_path, build_deshelled_gw_runlevel().encode("utf-8"), 0o755)
+
+    _patch_mosq_plugin_if_present(rootfs, data_dir)
+
+    # Clean up any leftover OTA archive on /data to reclaim disk
+    stale_ota = data_dir / "ota_package.tar.xz"
+    if stale_ota.is_file() and not stale_ota.is_symlink():
+        req_file = data_dir / "external" / "ota-apply.request"
+        if not req_file.exists():
+            try:
+                stale_ota.unlink()
+                log("removed leftover /data/ota_package.tar.xz")
+            except OSError:
+                pass
+
+    _atomic_write_bytes(data_dir / "local" / "gw_role", b"secondary\n", 0o644)
+
+
+def _terminate(proc: subprocess.Popen | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=2.0)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+
+
+def _start_native_mips_broker(rootfs: Path) -> subprocess.Popen:
+    """Run native host-arch `/usr/sbin/mosquitto` for `/tmp/mosquitto.sock` + `127.0.0.1:8884`."""
+    sock_path = rootfs / "tmp" / "mosquitto.sock"
+    try:
+        sock_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    conf_dir = rootfs / "tmp" / "mips"
+    conf_dir.mkdir(parents=True, exist_ok=True)
+    conf_path = conf_dir / "native_mosquitto.conf"
+    conf_text = (
+        "user root\n"
+        "per_listener_settings true\n"
+        f"listener 0 {sock_path}\n"
+        "allow_anonymous true\n"
+        f"listener {MIPS_PORT} 127.0.0.1\n"
+        "allow_anonymous true\n"
+        "log_type none\n"
+    )
+    _atomic_write_bytes(conf_path, conf_text.encode("utf-8"), 0o600)
+    return subprocess.Popen(
+        ["/usr/sbin/mosquitto", "-c", str(conf_path)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _start_native_syslogd(rootfs: Path, chroot_env: dict[str, str]) -> subprocess.Popen:
+    """Run host native `/sbin/syslogd` sharing `/dev/log` with chroot (`~0.18 MiB` vs `3.4 MiB`)."""
+    host_syslogd = Path("/sbin/syslogd")
+    if host_syslogd.exists():
+        dev_log = Path("/dev/log")
+        if dev_log.is_symlink():
+            try:
+                dev_log.unlink()
+            except OSError:
+                pass
+        return subprocess.Popen(
+            ["/sbin/syslogd", "-n", "-C", "-l", "7", "-S", "-t"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    return subprocess.Popen(
+        _chroot_cmd(rootfs, "/sbin/syslogd", "-n", "-C", "-l", "7", "-S", "-t"),
+        env=chroot_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _chroot_cmd(rootfs: Path, *args: str) -> list[str]:
+    return ["chroot", str(rootfs), *args]
+
+
+def _wait_tcp_listen(port: int, stop: threading.Event, timeout_s: float = 2.5) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline and not stop.is_set():
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(0.2)
+        try:
+            s.connect(("127.0.0.1", port))
+            return
+        except OSError:
+            pass
+        finally:
+            try:
+                s.close()
+            except OSError:
+                pass
+        stop.wait(0.08)
+
+
+class RunlevelSupervisor:
+    """Direct process-group manager replacing `perpd` + `sissylog`."""
+
+    def __init__(self, rootfs: Path, data_dir: Path, did: str, chroot_env: dict[str, str]) -> None:
+        self.rootfs = rootfs
+        self.data_dir = data_dir
+        self.did = did
+        self.chroot_env = dict(chroot_env)
+        self.current_level = "none"
+        self.procs: dict[str, subprocess.Popen] = {}
+        self._FallbackRsync: subprocess.Popen | None = None
+        self._next_restart: dict[str, float] = {}
+
+    def _spawn_service(self, name: str, stop: threading.Event) -> subprocess.Popen | None:
+        rfs = self.rootfs
+        if name == "ot_service":
+            cmd = _chroot_cmd(rfs, "/usr/bin/ot_service")
+        elif name == "basegw_service":
+            cmd = _chroot_cmd(rfs, "/usr/bin/basegw_service")
+        elif name == "centralctl_service":
+            cmd = _chroot_cmd(rfs, "/usr/bin/centralCtl_service", "-l", "/tmp/external/centralCtl.sock")
+        elif name == "othook_service":
+            cmd = _chroot_cmd(rfs, "/usr/bin/othook_service", "-f", "/etc/othook_config.json")
+        elif name == "central_service":
+            (self.data_dir / "local" / "central_service").mkdir(parents=True, exist_ok=True)
+            cmd = _chroot_cmd(rfs, "/usr/bin/central_service", "-p", str(MQTT_PORT))
+        elif name == "bridge_service":
+            cmd = _chroot_cmd(rfs, "/usr/bin/bridge_service", "-l", "/tmp/external/bridge_service.sock")
+        elif name == "proxy_service":
+            cmd = _chroot_cmd(rfs, "/usr/bin/proxy_service")
+        elif name == "stunnel_server":
+            stunnel_conf, _ = prepare_native_filesync(rfs, self.data_dir, self.did, STUNNEL_PORT)
+            if Path("/usr/bin/stunnel").is_file() and Path("/usr/bin/rsync").is_file():
+                proc = subprocess.Popen(
+                    ["/usr/bin/stunnel", str(stunnel_conf)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                _wait_tcp_listen(STUNNEL_PORT, stop, 2.5)
+                return proc
+            # Fallback if native stunnel/rsync packages are absent
+            proc = subprocess.Popen(
+                _chroot_cmd(rfs, "/usr/bin/stunnel", "/etc/file_sync/stunnel_server.conf"),
+                env=self.chroot_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            _wait_tcp_listen(STUNNEL_PORT, stop, 2.5)
+            return proc
+        elif name == "filesync_secondary":
+            (self.data_dir / "share" / "custom").mkdir(parents=True, exist_ok=True)
+            (self.data_dir / "share" / "default").mkdir(parents=True, exist_ok=True)
+            cmd = _chroot_cmd(rfs, "/usr/bin/file_sync_secondary")
+        elif name == "hotdatasync_secondary":
+            shutil.rmtree(self.data_dir / "local" / "hot_data", ignore_errors=True)
+            (self.data_dir / "local" / "hotdatasync").mkdir(parents=True, exist_ok=True)
+            cmd = _chroot_cmd(rfs, "/usr/bin/hotdatasync_secondary", "-d", "/data/local/hotdatasync")
+        elif name == "mosquitto":
+            prepare_primary_mosquitto_conf(rfs, MQTT_PORT)
+            cmd = _chroot_cmd(rfs, "/usr/sbin/mosquitto", "-c", "/tmp/mqtt_server_service/mosquitto.conf")
+        elif name == "devinfo_service":
+            cmd = _chroot_cmd(rfs, "/usr/bin/devinfo_service")
+        elif name == "lan_service":
+            cmd = _chroot_cmd(rfs, "/usr/bin/lan_service")
+        elif name == "appmsg_service":
+            cmd = _chroot_cmd(rfs, "/usr/bin/appMsg_service", "--defaultDB", "/etc/appMsgDictionary.db")
+        elif name == "hotdatasync_primary":
+            shutil.rmtree(self.data_dir / "local" / "hot_data", ignore_errors=True)
+            (self.data_dir / "local" / "hotdatasync").mkdir(parents=True, exist_ok=True)
+            cmd = _chroot_cmd(rfs, "/usr/bin/hotdatasync_primary", "-d", "/data/local/hotdatasync")
+        elif name == "filesync_primary":
+            (self.data_dir / "share" / "custom").mkdir(parents=True, exist_ok=True)
+            (self.data_dir / "share" / "default").mkdir(parents=True, exist_ok=True)
+            cmd = _chroot_cmd(rfs, "/usr/bin/file_sync_primary")
+        elif name == "automation_service":
+            cmd = _chroot_cmd(rfs, "/usr/bin/automation_service")
+        elif name == "lightgroup_service":
+            cmd = _chroot_cmd(rfs, "/usr/bin/lightGroup_service")
+        elif name == "autolocal_service":
+            subprocess.run(
+                _chroot_cmd(rfs, "/usr/bin/autolocal_upgrader.sh"),
+                env=self.chroot_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15.0,
+                check=False,
+            )
+            (self.data_dir / "local" / "autoLocal" / "log").mkdir(parents=True, exist_ok=True)
+            cmd = _chroot_cmd(rfs, "/usr/bin/autoLocal_service", "--logPath", "/data/local/autoLocal/log")
+        elif name == "autowebconfig_service":
+            cmd = _chroot_cmd(rfs, "/usr/bin/autoWebConfig_service")
+        elif name == "fds_backup_service":
+            if not (rfs / "usr" / "bin" / "fds_backup_service").is_file():
+                return None
+            cmd = _chroot_cmd(rfs, "/usr/bin/fds_backup_service")
+        else:
+            return None
+
+        return subprocess.Popen(
+            cmd,
+            env=self.chroot_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def apply_level(self, level: str, stop: threading.Event) -> None:
+        if level not in RUNLEVEL_SERVICES:
+            return
+        target = RUNLEVEL_SERVICES[level]
+        target_set = set(target)
+
+        # Stop services no longer in target level (reverse launch order)
+        for name in reversed(list(self.procs.keys())):
+            if name not in target_set:
+                _terminate(self.procs.pop(name, None))
+                self._next_restart.pop(name, None)
+
+        # Start newly required services while keeping shared daemons untouched
+        for name in target:
+            if stop.is_set():
+                break
+            existing = self.procs.get(name)
+            if existing is not None and existing.poll() is None:
+                continue
+            proc = self._spawn_service(name, stop)
+            if proc is not None:
+                self.procs[name] = proc
+                self._next_restart[name] = time.monotonic() + 1.5
+
+        self.current_level = level
+
+    def reap_and_restart(self, stop: threading.Event) -> None:
+        target = RUNLEVEL_SERVICES.get(self.current_level, ())
+        now = time.monotonic()
+        for name in target:
+            if stop.is_set():
+                break
+            proc = self.procs.get(name)
+            if proc is not None and proc.poll() is None:
+                continue
+            if now < self._next_restart.get(name, 0.0):
+                continue
+            log(f"restarting exited service {name} (level={self.current_level})")
+            new_proc = self._spawn_service(name, stop)
+            if new_proc is not None:
+                self.procs[name] = new_proc
+                self._next_restart[name] = now + 2.0
+
+    def shutdown(self) -> None:
+        for name in reversed(list(self.procs.keys())):
+            _terminate(self.procs.pop(name, None))
+        self.current_level = "none"
+
+
+def serve_forever(stop: threading.Event | None = None) -> int:
+    evt = stop if stop is not None else threading.Event()
+    rootfs = _rootfs_dir()
+    data_dir = _data_dir()
+    if not is_available(rootfs, ROOT):
+        log("central_software_pack unavailable or disabled; skipping")
+        return 0
+
+    did = central_secondary.resolve_did(ROOT) or ""
+    lan_ip = (
+        os.environ.get("SIDECAR_LAN_IP")
+        or str(hubconf.get("local.host", "192.168.1.206") or "192.168.1.206")
+    ).strip()
+
+    prepare_rootfs(rootfs, data_dir, lan_ip)
+
+    mips_proc: subprocess.Popen | None = None
+    syslog_proc: subprocess.Popen | None = None
+    prop_proc: subprocess.Popen | None = None
+    http_stop = threading.Event()
+    http_thread: threading.Thread | None = None
+
+    chroot_env = {
+        "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME": "/root",
+        "TZ": "Asia/Shanghai",
+    }
+    sup = RunlevelSupervisor(rootfs, data_dir, did, chroot_env)
+
+    try:
+        mips_proc = _start_native_mips_broker(rootfs)
+        sock_file = rootfs / "tmp" / "mosquitto.sock"
+        deadline = time.monotonic() + 5.0
+        while not sock_file.exists() and time.monotonic() < deadline and not evt.is_set():
+            evt.wait(0.05)
+        try:
+            os.chmod(sock_file, 0o777)
+        except OSError:
+            pass
+
+        syslog_proc = _start_native_syslogd(rootfs, chroot_env)
+        prop_proc = subprocess.Popen(
+            _chroot_cmd(rootfs, "/usr/bin/property_service", "-l", "/etc/platform.conf", "-d", "/data/local/miio_prop/"),
+            env=chroot_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        # Wait for property_service readiness before starting native http & runlevels
+        ready_deadline = time.monotonic() + 10.0
+        while time.monotonic() < ready_deadline and not evt.is_set():
+            r1 = subprocess.run(
+                _chroot_cmd(rootfs, "/usr/bin/mgetprop", "ro.sys.model"),
+                env=chroot_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                check=False,
+            )
+            if r1.returncode == 0 and r1.stdout.strip():
+                break
+            evt.wait(0.2)
+
+        http_svc = mips_http_service.MipsHttpService(rootfs=rootfs, data_dir=data_dir)
+        http_thread = threading.Thread(
+            target=http_svc.serve_forever,
+            args=(http_stop,),
+            name="xh-mips-http",
+            daemon=True,
+        )
+        http_thread.start()
+
+        role_file = data_dir / "local" / "gw_role"
+        if not evt.is_set():
+            _atomic_write_bytes(role_file, b"unbind\n", 0o644)
+            sup.apply_level("unbind", evt)
+            log(
+                f"started de-shelled central_software_pack (lan_ip={lan_ip}, "
+                f"native_http=on, native_stunnel=:{STUNNEL_PORT}, idle_rsync=0)"
+            )
+
+        last_reap = time.monotonic()
+        while not evt.wait(0.25):
+            role_raw = _read_bytes_nofollow(role_file, 64).decode("utf-8", "replace").strip()
+            if role_raw in RUNLEVEL_SERVICES and role_raw != sup.current_level:
+                log(f"active gw_role -> {role_raw}")
+                sup.apply_level(role_raw, evt)
+
+            now = time.monotonic()
+            if now - last_reap >= 2.0:
+                last_reap = now
+                if mips_proc.poll() is not None:
+                    log("native mips_broker exited; restarting")
+                    mips_proc = _start_native_mips_broker(rootfs)
+                    try:
+                        os.chmod(sock_file, 0o777)
+                    except OSError:
+                        pass
+                if syslog_proc.poll() is not None:
+                    syslog_proc = _start_native_syslogd(rootfs, chroot_env)
+                if prop_proc.poll() is not None:
+                    log("property_service exited; restarting")
+                    prop_proc = subprocess.Popen(
+                        _chroot_cmd(
+                            rootfs,
+                            "/usr/bin/property_service",
+                            "-l",
+                            "/etc/platform.conf",
+                            "-d",
+                            "/data/local/miio_prop/",
+                        ),
+                        env=chroot_env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                sup.reap_and_restart(evt)
+    finally:
+        http_stop.set()
+        sup.shutdown()
+        if http_thread is not None:
+            http_thread.join(timeout=2.0)
+        for p in (prop_proc, syslog_proc, mips_proc):
+            _terminate(p)
+        log("stopped")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else list(argv)
+    if args:
+        if len(args) == 1 and args[0] in _HELP_WORDS:
+            write_line(sys.stdout, USAGE + "\n")
+            return 0
+        write_line(sys.stderr, f"central_pack_runtime.py: unexpected argument '{args[0]}'\n")
+        write_line(sys.stderr, USAGE + "\n")
+        return 2
+    return serve_forever()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

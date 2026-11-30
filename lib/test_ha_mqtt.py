@@ -1,0 +1,202 @@
+"""Offline unit tests for lib/ha_mqtt.py (Home Assistant MQTT Auto-Discovery & Mesh control)."""
+from __future__ import annotations
+
+import json
+import os
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "lib") not in sys.path:
+    sys.path.insert(0, str(ROOT / "lib"))
+
+import ha_mqtt  # noqa: E402
+
+
+class HaMqttTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg_path = Path(self.tmp.name) / "ha-mqtt.json"
+        self.env_patch = mock.patch.dict(
+            os.environ,
+            {"XH_HA_MQTT_CONFIG_PATH": str(self.cfg_path)},
+            clear=False,
+        )
+        self.env_patch.start()
+
+    def tearDown(self):
+        ha_mqtt.close()
+        self.env_patch.stop()
+        self.tmp.cleanup()
+
+    def test_defaults_and_password_redaction(self):
+        st = ha_mqtt.public_payload()
+        self.assertFalse(st["enabled"])
+        self.assertEqual(st["port"], 1883)
+        self.assertFalse(st["has_password"])
+        self.assertNotIn("password", st)
+
+        saved = ha_mqtt.save_config(
+            {
+                "enabled": False,
+                "host": "127.0.0.1",
+                "port": 1884,
+                "username": "ha_user",
+                "password": "secret_value_123",
+                "discovery_prefix": "homeassistant",
+                "topic_prefix": "xiaomihub",
+            }
+        )
+        self.assertTrue(saved["has_password"])
+        self.assertNotIn("password", saved)
+        self.assertEqual(self.cfg_path.stat().st_mode & 0o777, 0o600)
+
+        # Empty password preserves stored secret
+        saved2 = ha_mqtt.save_config({"password": ""})
+        self.assertTrue(saved2["has_password"])
+
+        # Explicit clear_password erases it
+        saved3 = ha_mqtt.save_config({"clear_password": True})
+        self.assertFalse(saved3["has_password"])
+
+    def test_validation_rejects_bad_hosts_ports_and_prefixes(self):
+        for bad in (
+            {"enabled": True, "host": ""},
+            {"host": "http://evil.example"},
+            {"host": "-flag"},
+            {"port": 0},
+            {"port": 70000},
+            {"discovery_prefix": "bad/slash"},
+            {"topic_prefix": "bad space"},
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    ha_mqtt.validate_and_merge(bad)
+
+    def test_decode_mibeacon_eid_sensors_and_buttons(self):
+        # Temperature + Humidity combined (0x100D: 25.4 C, 48.2 %)
+        th = ha_mqtt.decode_mibeacon_eid(0x100D, struct.pack("<hH", 254, 482))
+        self.assertEqual([(k, v, c) for k, v, c, _ in th], [("temperature", 25.4, "sensor"), ("humidity", 48.2, "sensor")])
+
+        # Door sensor (0x1019: 0=open -> ON, 1=closed -> OFF)
+        self.assertEqual(ha_mqtt.decode_mibeacon_eid(0x1019, b"\x00")[0][:3], ("opening", "ON", "binary_sensor"))
+        self.assertEqual(ha_mqtt.decode_mibeacon_eid(0x1019, b"\x01")[0][:3], ("opening", "OFF", "binary_sensor"))
+
+        # Battery (0x100A: 93%)
+        self.assertEqual(ha_mqtt.decode_mibeacon_eid(0x100A, b"\x5d")[0][:3], ("battery", 93, "sensor"))
+
+        # MIoT BLE Float32 temperature (0x4C01) & double-click button (0x4E0D)
+        t_f = ha_mqtt.decode_mibeacon_eid(0x4C01, struct.pack("<f", 23.5))
+        self.assertEqual(t_f[0][:3], ("temperature", 23.5, "sensor"))
+        btn = ha_mqtt.decode_mibeacon_eid(0x4E0D, b"\x01")
+        self.assertEqual(btn[0][:3], ("action", "double", "sensor"))
+
+    def test_live_loopback_mqtt_discovery_and_mesh_downlink_command(self):
+        # Minimal fake MQTT 3.1.1 broker on 127.0.0.1:0
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(2)
+        bport = srv.getsockname()[1]
+
+        received_pubs: list[tuple[str, bytes]] = []
+        pub_event = threading.Event()
+        cmd_event = threading.Event()
+        dispatched_rpcs: list[dict] = []
+
+        nid = ha_mqtt.node_id_for_did("1049590360")
+
+        def run_broker():
+            conn = None
+            try:
+                srv.settimeout(3.0)
+                conn, _ = srv.accept()
+                conn.settimeout(3.0)
+                buf = bytearray()
+                sent_cmd = False
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    try:
+                        chunk = conn.recv(4096)
+                    except TimeoutError:
+                        break
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    for ptype, _flags, body in ha_mqtt._parse_mqtt_packets(buf):
+                        if ptype == 1:  # CONNECT -> CONNACK 0
+                            conn.sendall(b"\x20\x02\x00\x00")
+                        elif ptype == 8:  # SUBSCRIBE -> SUBACK + send Mesh ON command
+                            pkt_id = body[:2]
+                            conn.sendall(b"\x90\x03" + pkt_id + b"\x00")
+                            if not sent_cmd:
+                                sent_cmd = True
+                                conn.sendall(ha_mqtt.build_mqtt_publish(f"xiaomihub/mesh/{nid}/set", b"ON"))
+                        elif ptype == 3:  # PUBLISH
+                            tlen = struct.unpack_from(">H", body, 0)[0]
+                            topic = body[2 : 2 + tlen].decode("utf-8")
+                            payload = body[2 + tlen :]
+                            received_pubs.append((topic, payload))
+                            if topic == f"xiaomihub/{nid}/state":
+                                pub_event.set()
+            finally:
+                if conn is not None:
+                    conn.close()
+                srv.close()
+
+        bt = threading.Thread(target=run_broker, daemon=True)
+        bt.start()
+
+        b = ha_mqtt.HaMqttBridge()
+        b.set_mesh_command_handler(lambda rpc: (dispatched_rpcs.append(rpc), cmd_event.set(), True)[2])
+        try:
+            ha_mqtt._atomic_write_0600(
+                self.cfg_path,
+                {
+                    "enabled": True,
+                    "host": "127.0.0.1",
+                    "port": bport,
+                    "tls": False,
+                    "username": "ha",
+                    "password": "pw",
+                    "discovery_prefix": "homeassistant",
+                    "topic_prefix": "xiaomihub",
+                },
+            )
+            b.reload_config()
+            b.publish_mibeacon(
+                did="1049590360",
+                pdid=2038,
+                rssi=-61,
+                objs=[(0x1004, struct.pack("<h", 246)), (0x100A, b"\x58")],
+            )
+            self.assertTrue(pub_event.wait(timeout=2.5))
+            self.assertTrue(cmd_event.wait(timeout=2.5))
+
+            topics = [t for t, _ in received_pubs]
+            self.assertIn("xiaomihub/bridge/availability", topics)
+            self.assertIn(f"homeassistant/sensor/{nid}/temperature/config", topics)
+            self.assertIn(f"homeassistant/sensor/{nid}/battery/config", topics)
+            self.assertIn(f"xiaomihub/{nid}/state", topics)
+
+            state_payloads = [json.loads(p.decode("utf-8")) for t, p in received_pubs if t == f"xiaomihub/{nid}/state"]
+            self.assertEqual(state_payloads[-1]["temperature"], 24.6)
+            self.assertEqual(state_payloads[-1]["battery"], 88)
+
+            self.assertEqual(len(dispatched_rpcs), 1)
+            self.assertEqual(dispatched_rpcs[0]["method"], "set_properties")
+            self.assertEqual(dispatched_rpcs[0]["params"][0], {"did": "1049590360", "siid": 2, "piid": 1, "value": True})
+        finally:
+            b.stop_worker()
+            bt.join(timeout=2.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

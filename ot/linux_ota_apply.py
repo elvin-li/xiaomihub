@@ -103,98 +103,81 @@ def _elf32_needed(path: Path) -> list[str]:
 
 
 def prune_miot_rootfs(rootfs: Path) -> int:
-    """Prune vendor `central_software_pack` rootfs to exact `miio_ota` + `busybox` deps.
+    """Prune unused vendor bloat & de-shelled binaries from `central_software_pack`.
 
-    Only acts when both `usr/bin/miio_ota` and `usr/bin/busybox` are present
-    (so minimal/synthetic test trees remain untouched). Drops unused services
-    and libraries (~41 MB saved, ~8 MB remaining) while keeping full OTA support.
+    Preserves 100% of Xiaomi's official Primary + Secondary central hub services
+    (`central_service`, `file_sync_*`, `hotdatasync_*`, `automation_service`,
+    `autoLocal_service`, `autoWebConfig_service`, `mosquitto` + `libmosq_central_plugin.so`,
+    `miio_ota`, `stunnel`, `rsync`, and all required glibc/SDK shared libraries)
+    while removing replaced shells (`perpd`, `sissylog`, `http_service`,
+    `monitor_service`, `nginx`) and dead compiler/debug libraries (`libgfortran`,
+    `libstdc++`, `libpcap`, `libnl-*`, `libpcre2-*`).
     """
     miio_ota = rootfs / "usr" / "bin" / "miio_ota"
     busybox = rootfs / "usr" / "bin" / "busybox"
     if not (miio_ota.is_file() and busybox.is_file()):
         return 0
 
-    keep_bins = {
-        "busybox",
-        "miio_ota",
-        "miio_ota.sh",
-        "miio_ota_on_online.sh",
-        "miio_ota_post_script.sh",
-    }
-    queue: list[Path] = [
-        miio_ota,
-        busybox,
-        rootfs / "usr" / "lib" / "libnss_dns.so.2",
-        rootfs / "usr" / "lib" / "libnss_files.so.2",
-        rootfs / "usr" / "lib" / "libresolv.so.2",
-        rootfs / "usr" / "lib" / "ld-linux-armhf.so.3",
-    ]
-    keep_libs: set[str] = set()
-    seen: set[Path] = set()
-    while queue:
-        cur = queue.pop()
-        if not cur.exists() and not cur.is_symlink():
-            continue
-        keep_libs.add(cur.name)
-        try:
-            real = cur.resolve()
-        except OSError:
-            continue
-        keep_libs.add(real.name)
-        if real in seen:
-            continue
-        seen.add(real)
-        for dep in _elf32_needed(real):
-            keep_libs.add(dep)
-            for ld in (rootfs / "usr" / "lib", rootfs / "lib"):
-                cand = ld / dep
-                if cand.exists() or cand.is_symlink():
-                    queue.append(cand)
-                    break
-
     removed = 0
-    ub = rootfs / "usr" / "bin"
-    if ub.is_dir():
-        for item in ub.iterdir():
-            if item.name in keep_bins:
-                continue
-            if item.is_symlink():
+    for rel in (
+        "usr/sbin/nginx",
+        "etc/nginx",
+        "etc/autowebconfig",
+        "usr/html",
+        "usr/bin/tcpdump",
+        "usr/bin/hexedit",
+        "usr/bin/htop",
+        "usr/sbin/iw",
+        "usr/bin/pcre2grep",
+        "usr/bin/pcre2test",
+        "usr/bin/bt_service",
+        "usr/bin/miio_auto_ota",
+        "usr/bin/monitor_service",
+        "usr/bin/http_service",
+        "usr/sbin/perpboot",
+        "usr/sbin/perpctl",
+        "usr/sbin/perpd",
+        "usr/sbin/perphup",
+        "usr/sbin/perpls",
+        "usr/sbin/perpok",
+        "usr/sbin/perpstat",
+        "usr/sbin/sissylog",
+        "etc/perp",
+        "usr/share/zoneinfo/posix",
+        "usr/share/zoneinfo/right",
+    ):
+        p = rootfs / rel
+        if p.exists() or p.is_symlink():
+            try:
+                if p.is_dir() and not p.is_symlink():
+                    shutil.rmtree(p)
+                else:
+                    p.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                pass
+
+    lib_dir = rootfs / "usr" / "lib"
+    if lib_dir.is_dir() and not lib_dir.is_symlink():
+        dead_prefixes = (
+            "libgfortran.so",
+            "libgomp.so",
+            "libpcap.so",
+            "libnl-",
+            "libpcre2-",
+            "libstdc++.so",
+            "libform.so",
+            "libmenu.so",
+            "libpanel.so",
+            "libatomic_ops",
+        )
+        for entry in list(lib_dir.iterdir()):
+            if entry.name.startswith(dead_prefixes):
                 try:
-                    if os.readlink(item).endswith("busybox"):
-                        continue
+                    entry.unlink(missing_ok=True)
+                    removed += 1
                 except OSError:
                     pass
-            try:
-                if item.is_dir() and not item.is_symlink():
-                    shutil.rmtree(item)
-                else:
-                    item.unlink(missing_ok=True)
-                removed += 1
-            except OSError:
-                pass
-
-    ul = rootfs / "usr" / "lib"
-    if ul.is_dir():
-        for item in ul.iterdir():
-            if item.name in keep_libs or item.name == "os-release":
-                continue
-            try:
-                if item.is_dir() and not item.is_symlink():
-                    shutil.rmtree(item)
-                else:
-                    item.unlink(missing_ok=True)
-                removed += 1
-            except OSError:
-                pass
-
-    for rel in ("usr/sbin", "usr/share", "usr/html", "etc/perp", "etc/init.d", "etc/nginx", "etc/mosquitto"):
-        p = rootfs / rel
-        if p.exists() and not p.is_symlink():
-            try:
-                shutil.rmtree(p)
-                removed += 1
-            except OSError:
-                pass
     return removed
 
 
