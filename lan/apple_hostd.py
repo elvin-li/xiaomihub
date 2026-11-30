@@ -557,8 +557,22 @@ def _mdns_negotiator_loop(
             return
         last_liveness_ts = now
         changed = False
+        evicted_any = False
         for inst, peer in list(peers.items()):
             if peer.role_byte != 0x14:
+                # If a known backup hub opens :18883, it just promoted to Primary:
+                # dns-sd -B does not re-fire Add on TXT-only updates, so refresh its profile now.
+                if tcp_reachable(peer.ip, peer.port):
+                    promoted = resolve_peer(
+                        inst,
+                        self_ip,
+                        prod_did=prod_did,
+                        prod_host=prod_host,
+                        claimed_ips=_claimed_ips(inst),
+                    )
+                    if promoted is not None and promoted != peer:
+                        peers[inst] = promoted
+                        changed = True
                 continue
             if tcp_reachable(peer.ip, peer.port):
                 fail_counts.pop(inst, None)
@@ -586,6 +600,24 @@ def _mdns_negotiator_loop(
                 fail_counts.pop(inst, None)
                 dormant_insts[inst] = now
                 changed = True
+                evicted_any = True
+
+        # After evicting a dead primary, immediately refresh remaining backups so any newly
+        # promoted primary's fresh 0x14 TXT profile propagates without waiting for dns-sd -B.
+        if evicted_any or not any(p.role_byte == 0x14 for p in peers.values()):
+            for inst, peer in list(peers.items()):
+                if peer.role_byte == 0x14:
+                    continue
+                refreshed = resolve_peer(
+                    inst,
+                    self_ip,
+                    prod_did=prod_did,
+                    prod_host=prod_host,
+                    claimed_ips=_claimed_ips(inst),
+                )
+                if refreshed is not None and refreshed != peer:
+                    peers[inst] = refreshed
+                    changed = True
 
         # Periodically re-probe dormant instances (in case an unplugged hub returns while macOS still cached its PTR)
         for inst, last_try in list(dormant_insts.items()):
