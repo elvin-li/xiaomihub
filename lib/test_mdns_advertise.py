@@ -566,7 +566,7 @@ class MdnsAdvertiseTests(_EnvPinned):
         bad = b"profile=" + b"!!not base64!!"
         short = b"profile=" + base64.b64encode(PROFILE_202[:20])
         cases = {
-            "same packet from the old backup .129": (self._production_packet(), ("192.168.1.129", 5353)),
+            "same packet from another router": (self._production_packet(), ("192.168.1.51", 5353)),
             "same packet from this box": (self._production_packet(), ("192.168.1.206", 5353)),
             "same packet from loopback": (self._production_packet(), ("127.0.0.1", 5353)),
             ".202 with prefix 0x04": (self._production_packet(backup), prod),
@@ -596,7 +596,7 @@ class MdnsAdvertiseTests(_EnvPinned):
     def test_heartbeat_refuses_any_host_but_production_host(self):
         heartbeat = self.root / "observer" / "production.seen"
         os.environ["XH_PRODUCTION_SEEN_FILE"] = str(heartbeat)
-        self.mod._write_production_seen("192.168.1.129")
+        self.mod._write_production_seen("192.168.1.51")
         self.assertFalse(heartbeat.exists())
         self.assertLogged("only production.host")
     def test_observer_heartbeat_is_atomic_and_clearable(self):
@@ -655,7 +655,7 @@ class MdnsAdvertiseTests(_EnvPinned):
                 "GW_POLICY": str(policy),
                 "GW_ROLEFILE": str(role),
                 "XH_CENTRAL_MDNS": "0",
-                "XH_CENTRAL_HOST": "192.168.1.129",
+                "XH_CENTRAL_HOST": "192.168.1.51",
             },
             clear=False,
         ):
@@ -2221,7 +2221,7 @@ class MainExitStatusTests(_EnvPinned):
         # Not to whatever host the last heartbeat named (the removed read_seen hint).
         self.seen_hint = self.root / "data" / "local" / "production-central.seen"
         self.seen_hint.parent.mkdir(parents=True, exist_ok=True)
-        self.seen_hint.write_text(f"{int(time.time())} 192.168.1.129\n", encoding="ascii")
+        self.seen_hint.write_text(f"{int(time.time())} 192.168.1.51\n", encoding="ascii")
         os.environ["XH_PRODUCTION_SEEN_FILE"] = str(self.seen_hint)
         sock = _StubMulticastSocket()
         event = _NoWaitEvent()
@@ -2312,7 +2312,7 @@ class CentralGateTests(_EnvPinned):
         cases = {
             "absent": lambda: None,
             "stale": lambda: self.beat(age=100),
-            "another router": lambda: self.beat(ip="192.168.1.129"),
+            "another router": lambda: self.beat(ip="192.168.1.51"),
             "this box": lambda: self.beat(ip="192.168.1.206"),
         }
         for name, arrange in cases.items():

@@ -393,7 +393,7 @@ class ComposeLanProfileTests(unittest.TestCase):
         self.assertIn("./data/local:/xh-local:ro", block)
         self.assertIn('XH_CENTRAL_HOST: "${XH_CENTRAL_HOST:-}"', block)
         self.assertIn("XH_PRODUCTION_SEEN_FILE: /xh-local/production-central.seen", block)
-        self.assertNotIn("192.168.1.129", block)
+        self.assertNotIn("192.168.1.51", block)
         self.assertNotIn("XH_LAN_NAT_DST:", block)
         self.assertNotIn('XH_LAN_NAT_DST: "192.168.1.202"', block)
         self.assertNotIn("8086", block)

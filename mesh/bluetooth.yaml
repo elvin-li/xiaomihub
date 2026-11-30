@@ -1,15 +1,17 @@
-# Can the local central pack use this Mac's built-in Bluetooth?
-# Answer: not as 米家中枢 BLE/Mesh radio. Different stacks.
+# Can the local central pack use a macOS host's built-in Bluetooth?
+# Answer: not as a native vendor miio_bt radio (different stacks).
+# Note: Layer 1 MiBeacon / BLE Mesh 2.0 GATT Proxy is supported separately via
+# CoreBluetooth on macOS or BlueZ on Linux (see lan/ble_scanner.py & ot/ble_gateway.py).
 
-on_202_rd08:
+on_primary_router:
   container: bt_service          # device DB, keepalive, multi-gateway
   host_radio: /usr/sbin/miio_bt  # mible + BLE Mesh provision, aarch64
   ipc: /tmp/miot_central/bt_gateway_server.sock
-  local_mesh_cfg: /data/bt_mesh  # primary_addr etc. (not a Mac HCI)
+  local_mesh_cfg: /data/bt_mesh  # primary_addr etc. (not a macOS HCI)
 
-on_this_mac:
-  chip: BCM_4387                 # CoreBluetooth / IOBluetooth, PCIe
-  docker: no /dev/hci0           # OrbStack does not pass the controller
+on_macos_container:
+  stack: CoreBluetooth / IOBluetooth
+  docker: no /dev/hci0           # Linux VM containers do not pass through Apple BT HCI
   # ot/mock_ot.py stubs central_proxy.sock + bridge_service.sock (accept-and-close).
   # bt_gateway_server.sock is NOT stubbed: bt_service stays gated off (gw_runlevel GATED).
   host_sim: stubs central_proxy.sock / bridge_service.sock
@@ -17,11 +19,10 @@ on_this_mac:
 why_not_drop_in:
   - miio_bt speaks Xiaomi mible / BLE-Mesh, not generic BlueZ GATT
   - macOS never exposes a Linux HCI for that binary
-  - qemu-arm central pack cannot mmap the Apple controller
-  - AirPods / keyboard already own the radio
+  - qemu-arm central pack cannot mmap the host controller directly
 
-what_can_use_mac_bt:
-  - Home Assistant bleak/CoreBluetooth for *some* BLE ads (separate from 米家)
-  - later: a real USB BLE dongle in a Linux VM still needs miio_bt or a rewrite
+what_can_use_host_bt:
+  - Native BLE scanner (CoreBluetooth on macOS / BlueZ on Linux) via lan/ble_scanner.py
+  - Home Assistant bleak/CoreBluetooth for standard BLE advertisements
 
-keep_ble_mesh_on: 192.168.1.202
+keep_ble_mesh_on: production.host

@@ -9,7 +9,7 @@ One function, resolve(), with this precedence:
   2. production.host
 production.host (192.168.1.202) is the production 中枢: the primary that owns
 :18883. The resolver used to prefer a fresh heartbeat from any host and then
-mDNS, so a second router (the old RP02 backup at 192.168.1.129) could become
+mDNS, so another router on the LAN (e.g. a secondary router) could become
 "the 中枢", and role-policy PROD_HOST, the heartbeat gate and the MQTT splice
 all followed it. The heartbeat writer (lan/mdns_advertise.py) now accepts
 only production.host's own primary profile, and nothing here looks at any

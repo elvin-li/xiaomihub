@@ -88,7 +88,7 @@ SSID = "Wireless"
 COLOR = 100
 BIND_STATUS = 1
 ROUTER_NAME = _ROUTER_NAME_PLAIN
-# luci list `name` (RP03 is MiWiFi-RP03-AF42). Suffix matches ROUTER_NAME.
+# luci list `name` (e.g. MiWiFi-RP03-0004). Suffix matches ROUTER_NAME.
 HOSTNAME = "MiWiFi-RD08-0206"
 
 

@@ -80,16 +80,16 @@ class CentralSecondaryTests(unittest.TestCase):
             root = Path(td)
             d = root / "data" / "local"
             d.mkdir(parents=True)
-            (d / "live-primary.ip").write_text("192.168.1.129\n", encoding="utf-8")
-            self.assertEqual(cs.resolve_primary_host(root), "192.168.1.129")
+            (d / "live-primary.ip").write_text("192.168.1.51\n", encoding="utf-8")
+            self.assertEqual(cs.resolve_primary_host(root), "192.168.1.51")
             # Self IP must be rejected and fall back
             (d / "live-primary.ip").write_text("192.168.1.206\n", encoding="utf-8")
-            with mock.patch.dict(os.environ, {"XH_CENTRAL_HOST": "192.168.1.129"}, clear=False):
-                self.assertEqual(cs.resolve_primary_host(root), "192.168.1.129")
+            with mock.patch.dict(os.environ, {"XH_CENTRAL_HOST": "192.168.1.51"}, clear=False):
+                self.assertEqual(cs.resolve_primary_host(root), "192.168.1.51")
             # Loopback must be rejected
             (d / "live-primary.ip").write_text("127.0.0.1\n", encoding="utf-8")
-            with mock.patch.dict(os.environ, {"XH_CENTRAL_HOST": "192.168.1.129"}, clear=False):
-                self.assertEqual(cs.resolve_primary_host(root), "192.168.1.129")
+            with mock.patch.dict(os.environ, {"XH_CENTRAL_HOST": "192.168.1.51"}, clear=False):
+                self.assertEqual(cs.resolve_primary_host(root), "192.168.1.51")
             # Negotiated JSON takes precedence with port
             (d / "live-primary.json").write_text(
                 json.dumps({"ip": "192.168.1.202", "port": 18884, "did": 100000001}),
@@ -98,7 +98,7 @@ class CentralSecondaryTests(unittest.TestCase):
             self.assertEqual(cs.resolve_primary_endpoint(root), ("192.168.1.202", 18884))
 
     def test_extract_cn_uid_checks_format(self):
-        self.assertEqual(cs._extract_cn_uid("mips.300000001.a9c97573e84ebfaddd35bb70c8ea36755a2a9023.14"), "300000001")
+        self.assertEqual(cs._extract_cn_uid("mips.300000001.0123456789abcdef0123456789abcdef01234567.14"), "300000001")
         self.assertEqual(cs._extract_cn_uid("invalid-cn"), "")
 
     def test_run_session_connect_ping_puback_disconnect(self):

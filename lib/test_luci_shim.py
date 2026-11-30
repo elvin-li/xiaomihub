@@ -377,8 +377,8 @@ class LuciShimTests(unittest.TestCase):
                     {
                         "mac": "",
                         "onip": "192.168.1.202",
-                        "name": "Xiaomi_BF8C",
-                        "hostname": "Xiaomi_BF8C",
+                        "name": "Xiaomi_0001",
+                        "hostname": "Xiaomi_0001",
                         "online": 1,
                         "isap": 1,
                         "parent": "",
@@ -391,14 +391,14 @@ class LuciShimTests(unittest.TestCase):
                     {
                         "mac": "",
                         "onip": "",
-                        "name": "主卧灯带",
-                        "hostname": "主卧灯带",
+                        "name": "测试灯带",
+                        "hostname": "测试灯带",
                         "online": 1,
                         "isap": 0,
                         "parent": "",
                         "type": 0,
                         "ip": [],
-                        "did": "1116054873",
+                        "did": "200000102",
                         "model": "lemesh.light.wy0c15",
                     },
                 ],
@@ -413,7 +413,7 @@ class LuciShimTests(unittest.TestCase):
             dids = [item.get("did") for item in listed.get("list") or []]
             onips = [item.get("onip") for item in listed.get("list") or []]
             self.assertIn("192.168.1.202", onips)
-            self.assertIn("1116054873", dids)
+            self.assertIn("200000102", dids)
             self.assertTrue(
                 any("light" in str(item.get("model") or "") for item in listed["list"])
             )
@@ -1153,32 +1153,32 @@ class LuciShimTests(unittest.TestCase):
         self.mod._inventory_payload = lambda: {
             "devices": [
                 {
-                    "id": "blt.3.1d1p7tcdg5o01",
-                    "name": "尿布台无线开关",
+                    "id": "blt.3.synthetic0001",
+                    "name": "无线开关1",
                     "model": "lumi.remote.mcn001",
                     "roomName": "主卧",
                 },
                 {
-                    "id": "1091735977",
-                    "name": "主卧阅读灯3",
+                    "id": "200000103",
+                    "name": "阅读灯",
                     "model": "lemesh.switch.sw0a02",
                     "roomName": "主卧",
                 },
                 {
-                    "id": "blt.3.1b8frjm9sec00",
-                    "name": "主卧灯开关",
+                    "id": "blt.3.synthetic0002",
+                    "name": "灯开关",
                     "model": "yeelink.remote.contrl",
                     "roomName": "主卧",
                 },
                 {
-                    "id": "blt.3.1pqtbufk44800",
-                    "name": "床头开关",
+                    "id": "blt.3.synthetic0003",
+                    "name": "无线开关2",
                     "model": "linp.sensor_ht.ks1bp",
                     "roomName": "主卧",
                 },
                 {
-                    "id": "blt.3.1p20sebts4003",
-                    "name": "厨房垃圾清理器开关",
+                    "id": "blt.3.synthetic0004",
+                    "name": "插座开关",
                     "model": "linp.sensor_ht.ks2bb",
                     "roomName": "厨房",
                 },
@@ -1201,22 +1201,22 @@ class LuciShimTests(unittest.TestCase):
         self.assertEqual(
             [leaf.get("did") for leaf in leafs].count("100000001"), 1
         )
-        self.assertIn("blt.3.1d1p7tcdg5o01", by_did)
-        self.assertIn("blt.3.1b8frjm9sec00", by_did)
-        self.assertIn("blt.3.1pqtbufk44800", by_did)
-        self.assertNotIn("1091735977", by_did)
-        self.assertNotIn("blt.3.1p20sebts4003", by_did)
+        self.assertIn("blt.3.synthetic0001", by_did)
+        self.assertIn("blt.3.synthetic0002", by_did)
+        self.assertIn("blt.3.synthetic0003", by_did)
+        self.assertNotIn("200000103", by_did)
+        self.assertNotIn("blt.3.synthetic0004", by_did)
         self.assertNotIn("1990000423", by_did)
-        remote = by_did["blt.3.1d1p7tcdg5o01"]
+        remote = by_did["blt.3.synthetic0001"]
         self.assertEqual(remote.get("ip"), "")
-        self.assertEqual(remote.get("name"), "尿布台无线开关")
+        self.assertEqual(remote.get("name"), "无线开关1")
         self.assertEqual(remote.get("hardware"), "MCN001")
         self.assertEqual(remote.get("mode"), 0)
         self.assertEqual(remote.get("leafs"), [])
         self.assertNotIn("link_type", remote)
         self.assertNotIn("scanForCap", remote)
-        self.assertEqual(by_did["blt.3.1b8frjm9sec00"].get("hardware"), "CONTRL")
-        self.assertEqual(by_did["blt.3.1pqtbufk44800"].get("hardware"), "KS1BP")
+        self.assertEqual(by_did["blt.3.synthetic0002"].get("hardware"), "CONTRL")
+        self.assertEqual(by_did["blt.3.synthetic0003"].get("hardware"), "KS1BP")
 
     def test_topo_graph_remode_skips_portable_remotes(self):
         self.mod.current_mesh_role = lambda: {
@@ -1244,8 +1244,8 @@ class LuciShimTests(unittest.TestCase):
         self.mod._inventory_payload = lambda: {
             "devices": [
                 {
-                    "id": "blt.3.1d1p7tcdg5o01",
-                    "name": "尿布台无线开关",
+                    "id": "blt.3.synthetic0001",
+                    "name": "无线开关1",
                     "model": "lumi.remote.mcn001",
                 }
             ]
@@ -1269,8 +1269,8 @@ class LuciShimTests(unittest.TestCase):
         self.assertNotIn("note", graph)
         dumped = json.dumps(data)
         self.assertNotIn(PROD_DID, dumped)
-        self.assertNotIn("blt.3.1d1p7tcdg5o01", dumped)
-        self.assertNotIn("尿布台无线开关", dumped)
+        self.assertNotIn("blt.3.synthetic0001", dumped)
+        self.assertNotIn("无线开关1", dumped)
         self.assertNotIn("客厅路由器", dumped)
         self.assertNotEqual(graph.get("ip"), "192.168.1.202")
 

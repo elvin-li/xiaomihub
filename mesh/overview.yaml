@@ -1,4 +1,4 @@
-# Xiaomi whole-home mesh as seen on the live RD08 (192.168.1.202).
+# Xiaomi whole-home mesh reference architecture (RD08 CAP example).
 # Read-only survey. Passwords and tokens are not stored here.
 
 controller:
@@ -60,5 +60,5 @@ openwrt_join_path:
     - Qualcomm qcawificfg80211 extras; stock mac80211 often fails
     - needs meshd on the OpenWrt node
   do_not:
-    - clone this CAP identity onto a second radio while 202 is live
+    - clone this CAP identity onto a second radio while the primary CAP is live
     - advertise a second MiMesh SSID on the LAN

@@ -1,5 +1,5 @@
-# Live BE6500 (192.168.1.202) vs this Mac sidecar. Survey 21 Aug 2026.
-# Secrets are not stored here.
+# Reference BE6500 Pro / RD08 primary stack (example production.host 192.168.1.202)
+# vs local sidecar. Secrets are not stored here.
 
 production_host:
   miio_client: {cmd: "miio_client -d /data/miio_ot/ -l 2", listen: ["127.0.0.1:54322", "127.0.0.1:54323", "udp/0.0.0.0:54321"]}
@@ -8,7 +8,7 @@ production_host:
   radio: /usr/sbin/miio_bt
   mdns: {mdnsd: true, ctl: "miotcentralctld -c /tmp/miot_central/centralCtl.sock"}
   docker:
-    image: aaf21e68b739
+    image: "<vendor-image-id>"
     network: host
     binds:
       - /etc/central_software_pack/platform.conf:/etc/platform.conf
@@ -18,7 +18,7 @@ production_host:
     priority: 192.0.0
     role: primary
     listen: {geek: 8086, mqtt: 18883, mips: "127.0.0.1:8884"}
-  # Live perp sticky on 202 (gw_runlevel start_primary_level, 2026-08-30).
+  # Reference perp sticky services on primary (gw_runlevel start_primary_level).
   # Official levels: S50 always unbind; bind starts central_service without
   # filesync; secondary adds filesync_secondary/hotdatasync_secondary;
   # primary adds filesync_primary + mosquitto + lan_service.

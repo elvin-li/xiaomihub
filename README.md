@@ -152,28 +152,28 @@ process on loopback.
 This box can sit on the live CAP as a cable-mesh RE, or be the family hub
 by itself. Neither mode rewrites `hub.yaml`.
 
-**Mesh RE of 202.** Spare identity DID (never production `100000001`). Set
+**Mesh RE of the primary CAP.** Spare identity DID (never production `100000001`). Set
 `lan_plane.cab_meshd_join` by hand, then `xh mesh up` — tbus netapi on 784
 plus optional WHC MQTT TLS on the CAP's **8883** (not 18883), then cab join,
 then serve until SIGTERM. MQTT username/password come from `XH_MQTT_USER` /
 `XH_MQTT_SECRET` or optional handshake-profile keys `mqtt_username` /
 `mqtt_secret` in owner-only `.xgg-private/cab_meshd/handshake.json` (same
 file as `hmac_seed`). If those keys are missing the process stays tbus-only
-and says so; it does not invent a password. Check CAP topo for
-`192.168.1.206`. TLS to WHC MQTT uses the same unauthenticated
-`CERT_NONE` / `@SECLEVEL=0` context as `cab_meshd`.
+and says so; it does not invent a password. Check CAP topo for your configured
+`local.host` (default example `192.168.1.206`). TLS to WHC MQTT uses the same
+unauthenticated `CERT_NONE` / `@SECLEVEL=0` context as `cab_meshd`.
 
 **Standalone hub (no other Xiaomi device).** Same spare DID and 16-byte
 factory token already in `identity/current`. Set `lan_plane.miio_udp_54321`
 and `lan_plane.mdns_miot_central`, then `xh lan start`. The App finds the
 box via miio UDP 54321 and `_miot-central._tcp`. Do not set
-`allow_production_identity`. Do not enable `mosquitto_18883` while 202 is
-still the family hub (Home Assistant already uses 202:18883). Bind a local
-broker only when *this* box is the hub.
+`allow_production_identity`. Do not enable `mosquitto_18883` while another
+primary hub is still active on the LAN (e.g., if Home Assistant already uses
+the primary hub's `:18883`). Bind a local broker only when *this* box is the hub.
 
 WHC MQTT (`tls 8883`, cert CN=`xiaoqiang`) is the CAP mesh bus.
 Central-hub MQTT (`tls 18883`, cert O=`MIOT CENTRAL GATEWAY`) is a
-different plane. `lan_plane.mosquitto_18883` stays false while 202 is up.
+different plane. `lan_plane.mosquitto_18883` stays false while a primary hub is up.
 
 `xh lan status` prints one row per gate and, for a gate that is **ON**, the
 matching `lan_plane_risk` note beside it. That note is the only free text
@@ -200,7 +200,7 @@ same way `response_dinfo` emits it (`int()`, so `+100000001`, `0100000001`
 and `100_000_001` all fold onto `100000001`), and a host through the full
 `inet_aton` grammar plus IPv6 (`192.168.1.202.:80`, `0xc0a801ca`,
 `3232235978`, `0300.0250.01.0312` all fold onto `192.168.1.202`), so no
-alternate spelling of 202's identity can be smuggled into the store.
+alternate spelling of the production gateway's identity can be smuggled into the store.
 
 `$IDENTITY_DIR` is pinned when the store opens: made absolute, and refused if
 it contains `..`. The store reads only its own fixed leaf names, with
@@ -1153,7 +1153,7 @@ quietly taking the built-in value.
 
 `local.priority` was the same disagreement with no key read at all. The number
 is what the native election compares — `gw_runlevel.local` says "higher
-`ro.sys.priority` wins (202=192, local=160 → backup)" — and
+`ro.sys.priority` wins (primary=192, local=160 → backup)" — and
 `lan/mdns_advertise.py` `txt_rdata()` publishes whatever `hub.yaml` says as the
 `version=` value in the `_miot-central` TXT record, with `platform.conf`
 carrying the same value as `ro.sys.priority` for the container init. The two

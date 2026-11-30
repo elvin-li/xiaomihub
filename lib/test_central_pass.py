@@ -174,10 +174,10 @@ class DefaultsTests(_Base):
     def test_dial_default_is_resolved_central(self):
         with patch.object(
             self.mod, "resolve_central",
-            return_value=type("R", (), {"host": "192.168.1.129", "source": "hub.yaml"})(),
+            return_value=type("R", (), {"host": "192.168.1.51", "source": "hub.yaml"})(),
         ):
             host, why = self.mod.dial_target()
-        self.assertEqual(host, "192.168.1.129")
+        self.assertEqual(host, "192.168.1.51")
         self.assertEqual(why, "hub.yaml")
         self.assertEqual(self.mod.MQTT_PORT, 18883)
         self.assertNotEqual(host, "192.168.1.202")

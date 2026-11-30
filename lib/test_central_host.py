@@ -115,9 +115,9 @@ class CentralHostTests(unittest.TestCase):
                     central_host.resolve()
                 self.assertIn("this box", str(ctx.exception))
     def test_fresh_seen_from_another_host_does_not_move_the_central(self):
-        # The old resolver trusted a fresh heartbeat from any host, which is how
-        # the RP02 backup at .129 became "the 中枢".
-        self.seen.write_text(f"{int(time.time())} 192.168.1.129\n", encoding="ascii")
+        # The old resolver trusted a fresh heartbeat from any host, which let
+        # another backup router become "the 中枢".
+        self.seen.write_text(f"{int(time.time())} 192.168.1.51\n", encoding="ascii")
         got = central_host.resolve()
         self.assertEqual(got, central_host.Resolved("192.168.1.202", "production.host"))
     def test_resolve_takes_no_mdns_or_seen_steps(self):
@@ -134,7 +134,7 @@ class CentralHostTests(unittest.TestCase):
     def test_leftover_central_host_key_is_not_a_resolve_step(self):
         # A hand-edited leftover must not beat production.host the way the
         # removed production.central_host step used to.
-        self._rewrite(**{"production.central_host": "192.168.1.129"})
+        self._rewrite(**{"production.central_host": "192.168.1.51"})
         got = central_host.resolve()
         self.assertEqual(got, central_host.Resolved("192.168.1.202", "production.host"))
     def test_yaml_central_hints_at_production_host(self):
@@ -144,11 +144,11 @@ class CentralHostTests(unittest.TestCase):
 
     def test_a_for_instance_reads_srv_a(self):
         packet = _mdns_packet(
-            "xiaomi-gateway-hub1-0003", "XiaoQiang.local", "192.168.1.129"
+            "xiaomi-gateway-hub1-0003", "XiaoQiang.local", "192.168.1.51"
         )
         self.assertEqual(
             central_host.a_for_instance(packet, "xiaomi-gateway-hub1-0003"),
-            "192.168.1.129",
+            "192.168.1.51",
         )
         self.assertEqual(
             central_host.a_for_instance(packet, "xiaomi-gateway-hub1-0001"),
@@ -167,7 +167,7 @@ class CentralHostTests(unittest.TestCase):
     def test_sync_role_policy_writes_prod_host_and_allow_primary(self):
         policy = self.root / "data" / "local" / "role-policy"
         policy.write_text(
-            "PROD_DID=100000001\nPROD_HOST=192.168.1.129\nALLOW_PRIMARY=1\n",
+            "PROD_DID=100000001\nPROD_HOST=192.168.1.51\nALLOW_PRIMARY=1\n",
             encoding="ascii",
         )
         changes = central_host.sync_role_policy(
@@ -188,7 +188,7 @@ class CentralHostTests(unittest.TestCase):
         self.assertEqual(role.read_text(encoding="utf-8").strip(), "primary")
     def test_sync_role_policy_prod_host_ignores_env_override(self):
         policy = self.root / "data" / "local" / "role-policy"
-        with patch.dict(os.environ, {"XH_CENTRAL_HOST": "192.168.1.129"}, clear=False):
+        with patch.dict(os.environ, {"XH_CENTRAL_HOST": "192.168.1.51"}, clear=False):
             central_host.sync_role_policy(policy, self.root / "data" / "local" / "gw_role")
         self.assertIn("PROD_HOST=192.168.1.202", policy.read_text(encoding="ascii"))
 
@@ -212,7 +212,7 @@ class CentralHostTests(unittest.TestCase):
         self.assertTrue(central_host.is_self("192.168.1.204"))
         self.assertTrue(central_host.is_self("192.168.1.206"))
         self.assertTrue(central_host.is_self("127.0.0.1"))
-        self.assertFalse(central_host.is_self("192.168.1.129"))
+        self.assertFalse(central_host.is_self("192.168.1.51"))
         self.assertFalse(central_host.is_self("192.168.1.202"))
 
 

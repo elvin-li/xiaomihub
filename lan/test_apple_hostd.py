@@ -25,7 +25,7 @@ class AppleHostdTests(unittest.TestCase):
             self.assertEqual(hd.main([]), 0)
 
     def test_parse_profile_blob_live_samples(self):
-        # Sample primary hub (192.168.1.129): role 0x14, did 200000003, priority 209.0.0
+        # Sample primary hub (192.168.1.51): role 0x14, did 200000003, priority 209.0.0
         parsed = hd.parse_profile_blob("FAAAAAAL68IDAQIDBAUGBwjRAAAQAAI=")
         self.assertIsNotNone(parsed)
         role_byte, did, mid, prio = parsed
@@ -52,7 +52,7 @@ class AppleHostdTests(unittest.TestCase):
         p_foreign = hd.PeerHub("xiaomi-gateway-hub1-9999", "Other.local.", "192.168.1.99", 18883, 0x14, 999999999, mid_other, (250, 0, 0))
         p_cap_bak = hd.PeerHub("xiaomi-gateway-hub1-0001", "XiaoQiang.local.", "192.168.1.202", 18883, 0x04, 100000001, mid_home, (192, 0, 0))
         p_cap_pri = hd.PeerHub("xiaomi-gateway-hub1-0001", "XiaoQiang.local.", "192.168.1.202", 18883, 0x14, 100000001, mid_home, (192, 0, 0))
-        p_rp02_pri = hd.PeerHub("xiaomi-gateway-hub1-0003", "XiaoQiang.local.", "192.168.1.129", 18883, 0x14, 200000003, mid_home, (209, 0, 0))
+        p_rp02_pri = hd.PeerHub("xiaomi-gateway-hub1-0003", "XiaoQiang.local.", "192.168.1.51", 18883, 0x14, 200000003, mid_home, (209, 0, 0))
 
         # 1. RP02 (same family, 0x14, 209.0.0) beats CAP (192.0.0), foreign (250.0.0), and self
         peers = {
@@ -100,7 +100,7 @@ class AppleHostdTests(unittest.TestCase):
                             {
                                 "did": 200000003,
                                 "instance": "xiaomi-gateway-hub1-0003",
-                                "ip": "192.168.1.129",
+                                "ip": "192.168.1.51",
                                 "port": 18883,
                                 "priority": "209.0.0",
                                 "profile": "FAAAAAAL68IDAQIDBAUGBwjRAAAQAAI=",

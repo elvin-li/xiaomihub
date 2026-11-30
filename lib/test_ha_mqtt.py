@@ -111,7 +111,7 @@ class HaMqttTests(unittest.TestCase):
         cmd_event = threading.Event()
         dispatched_rpcs: list[dict] = []
 
-        nid = ha_mqtt.node_id_for_did("1049590360")
+        nid = ha_mqtt.node_id_for_did("200000101")
 
         def run_broker():
             conn = None
@@ -172,7 +172,7 @@ class HaMqttTests(unittest.TestCase):
             )
             b.reload_config()
             b.publish_mibeacon(
-                did="1049590360",
+                did="200000101",
                 pdid=2038,
                 rssi=-61,
                 objs=[(0x1004, struct.pack("<h", 246)), (0x100A, b"\x58")],
@@ -192,7 +192,7 @@ class HaMqttTests(unittest.TestCase):
 
             self.assertEqual(len(dispatched_rpcs), 1)
             self.assertEqual(dispatched_rpcs[0]["method"], "set_properties")
-            self.assertEqual(dispatched_rpcs[0]["params"][0], {"did": "1049590360", "siid": 2, "piid": 1, "value": True})
+            self.assertEqual(dispatched_rpcs[0]["params"][0], {"did": "200000101", "siid": 2, "piid": 1, "value": True})
         finally:
             b.stop_worker()
             bt.join(timeout=2.0)

@@ -74,7 +74,7 @@ RP03_IP = "192.168.1.30"
 RP03_DID = "200000004"
 RN01_IP = "192.168.1.40"
 RN01_DID = "200000005"
-LAMP_DID = "1116054873"
+LAMP_DID = "200000102"
 MIIO_DID = "200000008"
 MIIO_IP = "192.168.1.53"
 
@@ -88,7 +88,7 @@ TOPO = {
         "ip": CAP_IP,
         "locale": "客厅",
         "renumber": 2,
-        "name": "Xiaomi_BF8C",
+        "name": "Xiaomi_0001",
         "channel": "release",
         "hardware": "RD08",
         "mode": 0,
@@ -136,7 +136,7 @@ INVENTORY = {
     "devices": [
         {
             "id": LAMP_DID,
-            "name": "主卧灯带",
+            "name": "测试灯带",
             "model": "lemesh.light.wy0c15",
             "online": True,
         }
@@ -165,7 +165,7 @@ ROUTER_INVENTORY = {
         },
         {
             "id": LAMP_DID,
-            "name": "主卧灯带",
+            "name": "测试灯带",
             "model": "lemesh.light.wy0c15",
             "online": True,
         },
@@ -311,7 +311,7 @@ class DeviceListTests(EnvBase):
         self.assertIn(RP03_IP, ips)
         self.assertIn(RN01_IP, ips)
         cap = next(r for r in rows if r["ip"] == CAP_IP)
-        self.assertEqual(cap["name"], "Xiaomi_BF8C")
+        self.assertEqual(cap["name"], "Xiaomi_0001")
         self.assertEqual(cap["locale"], "客厅")
         self.assertEqual(cap["hardware"], "RD08")
         self.assertEqual(cap["onlines"], 13)
@@ -464,7 +464,7 @@ class DeviceListTests(EnvBase):
             [
                 {
                     "ip": CAP_IP,
-                    "name": "Xiaomi_BF8C",
+                    "name": "Xiaomi_0001",
                     "did": "",
                     "isap": 1,
                     "source": "topo",
@@ -1582,7 +1582,7 @@ class CapPairKeysTests(EnvBase):
     key.
     """
 
-    CAP_NAME = "Xiaomi_BF8C"
+    CAP_NAME = "Xiaomi_0001"
     INV_NAME = "客厅路由器"
 
     def setUp(self):
@@ -2377,7 +2377,7 @@ class UnstokUnitTests(unittest.TestCase):
         self.assertEqual(out["n"], "/luci/;stok=<redacted>/api")
 
     def test_ordinary_values_come_through_untouched(self):
-        for keep in ("phone", "客厅", "Xiaomi_BF8C", "10.0.0.9", "", "no stok here",
+        for keep in ("phone", "客厅", "Xiaomi_0001", "10.0.0.9", "", "no stok here",
                      "stokholm", "restock"):
             with self.subTest(value=keep):
                 self.assertEqual(device_list._unstok(keep, "abc123DEF", 0), keep)

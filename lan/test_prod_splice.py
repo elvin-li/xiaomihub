@@ -91,10 +91,10 @@ class CentralDialTests(_Base):
     def test_default_dial_uses_resolver_not_production_host(self):
         with patch.object(
             self.mod, "resolve_central",
-            return_value=type("R", (), {"host": "192.168.1.129", "source": "hub.yaml"})(),
+            return_value=type("R", (), {"host": "192.168.1.51", "source": "hub.yaml"})(),
         ):
             host, why = self.mod.dial_target()
-        self.assertEqual(host, "192.168.1.129")
+        self.assertEqual(host, "192.168.1.51")
         self.assertEqual(why, "hub.yaml")
         self.assertNotEqual(host, "192.168.1.202")
 
@@ -232,7 +232,7 @@ class SourceInvariantTests(unittest.TestCase):
         self.assertIn("OUTPUT", text)
         self.assertIn("DNAT", text)
         self.assertIn("192.168.1.202", text)
-        self.assertNotIn("192.168.1.129", text)
+        self.assertNotIn("192.168.1.51", text)
         self.assertIn("MQTT=18883", text)
         self.assertIn("XH_LAN_NAT_DST", text)
         self.assertIn("production-central.seen", text)

@@ -71,9 +71,9 @@ class DnssdBridgeTests(unittest.TestCase):
                     {
                         "peers": [
                             {
-                                "instance": "xiaomi-gateway-hub1-0306",
+                                "instance": "xiaomi-gateway-hub1-0003",
                                 "host": "XiaoQiang.local.",
-                                "ip": "192.168.1.129",
+                                "ip": "192.168.1.51",
                                 "port": 18883,
                                 "profile": "FAAAAAAL68IDAQIDBAUGBwjRAAAQAAI=",
                                 "did": 200000003,
@@ -109,11 +109,11 @@ class DnssdBridgeTests(unittest.TestCase):
                     self.assertEqual(_send_shared_req(cli, db.OP_BROWSE, b_ctx, b_body), 0)
                     op, ctx, cbf, _ifi, err, body = _read_reply(cli)
                     self.assertEqual((op, ctx, cbf & db.FLAGS_ADD, err), (db.REPLY_BROWSE, b_ctx, db.FLAGS_ADD, 0))
-                    self.assertIn(b"xiaomi-gateway-hub1-0306\x00", body)
+                    self.assertIn(b"xiaomi-gateway-hub1-0003\x00", body)
 
                     # 3. DNSServiceResolve
                     r_ctx = b"RESOLV01"
-                    r_body = struct.pack(">II", 0, 0) + b"xiaomi-gateway-hub1-0306\x00_miot-central._tcp.\x00local.\x00"
+                    r_body = struct.pack(">II", 0, 0) + b"xiaomi-gateway-hub1-0003\x00_miot-central._tcp.\x00local.\x00"
                     self.assertEqual(_send_shared_req(cli, db.OP_RESOLVE, r_ctx, r_body), 0)
                     op, ctx, _cbf, _ifi, err, body = _read_reply(cli)
                     self.assertEqual((op, ctx, err), (db.REPLY_RESOLVE, r_ctx, 0))
@@ -121,21 +121,21 @@ class DnssdBridgeTests(unittest.TestCase):
                     target, pos = db._get_cstr(body, pos)
                     port, txtlen = struct.unpack_from(">HH", body, pos)
                     txt = body[pos + 4 : pos + 4 + txtlen]
-                    self.assertEqual(full, "xiaomi-gateway-hub1-0306._miot-central._tcp.local.")
-                    self.assertEqual(target, "xiaomi-gateway-hub1-0306.local.")
+                    self.assertEqual(full, "xiaomi-gateway-hub1-0003._miot-central._tcp.local.")
+                    self.assertEqual(target, "xiaomi-gateway-hub1-0003.local.")
                     self.assertEqual(port, 18883)
                     self.assertIn(b"profile=FAAAAAAL68IDAQIDBAUGBwjRAAAQAAI=", txt)
 
                     # 4. DNSServiceGetAddrInfo
                     a_ctx = b"ADDRIN01"
-                    a_body = struct.pack(">III", 0, 0, 1) + b"xiaomi-gateway-hub1-0306.local.\x00"
+                    a_body = struct.pack(">III", 0, 0, 1) + b"xiaomi-gateway-hub1-0003.local.\x00"
                     self.assertEqual(_send_shared_req(cli, db.OP_GET_HOST, a_ctx, a_body), 0)
                     op, ctx, cbf, _ifi, err, body = _read_reply(cli)
                     self.assertEqual((op, ctx, cbf, err), (db.REPLY_GET_HOST, a_ctx, db.FLAGS_ADD, 0))
                     _hn, pos = db._get_cstr(body, 0)
                     rrtype, rrclass, rdlen = struct.unpack_from(">HHH", body, pos)
                     ip_raw = body[pos + 6 : pos + 10]
-                    self.assertEqual((rrtype, rrclass, rdlen, socket.inet_ntoa(ip_raw)), (1, 1, 4, "192.168.1.129"))
+                    self.assertEqual((rrtype, rrclass, rdlen, socket.inet_ntoa(ip_raw)), (1, 1, 4, "192.168.1.51"))
 
                     # 5. DNSServiceRegister writes central-register.json & Cancel removes it
                     reg_ctx = b"REGSVC01"
@@ -143,7 +143,7 @@ class DnssdBridgeTests(unittest.TestCase):
                     txt_wire = bytes([len(kv)]) + kv
                     reg_body = (
                         struct.pack(">II", 0, 0)
-                        + b"xiaomi-gateway-hub1-1043\x00_miot-central._tcp\x00local.\x00\x00"
+                        + b"xiaomi-gateway-hub1-0002\x00_miot-central._tcp\x00local.\x00\x00"
                         + struct.pack(">HH", 18883, len(txt_wire))
                         + txt_wire
                     )
@@ -152,7 +152,7 @@ class DnssdBridgeTests(unittest.TestCase):
                     self.assertEqual((op, ctx, cbf, err), (db.REPLY_REG_SERVICE, reg_ctx, db.FLAGS_ADD, 0))
                     self.assertTrue(srv.reg_file.is_file())
                     saved = json.loads(srv.reg_file.read_text(encoding="utf-8"))
-                    self.assertEqual(saved["instance"], "xiaomi-gateway-hub1-1043")
+                    self.assertEqual(saved["instance"], "xiaomi-gateway-hub1-0002")
                     self.assertEqual(saved["port"], 18883)
 
                     # Cancel registration -> central-register.json deleted immediately
@@ -167,7 +167,7 @@ class DnssdBridgeTests(unittest.TestCase):
                     peers_file.write_text('{"peers":[]}\n', encoding="utf-8")
                     op, ctx, cbf, _ifi, err, body = _read_reply(cli)
                     self.assertEqual((op, ctx, cbf & db.FLAGS_ADD, err), (db.REPLY_BROWSE, b_ctx, 0, 0))
-                    self.assertIn(b"xiaomi-gateway-hub1-0306\x00", body)
+                    self.assertIn(b"xiaomi-gateway-hub1-0003\x00", body)
                 finally:
                     cli.close()
             finally:

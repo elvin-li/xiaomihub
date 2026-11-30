@@ -1,4 +1,4 @@
-# Xiaoqiang LuCI surface as seen on the live RD08 (192.168.1.202), 21 Aug 2026.
+# Xiaoqiang LuCI surface reference (RD08 CAP example).
 # Read-only survey (GET only, no writes were sent). Router password not stored.
 # luci_shim.py mirrors the shapes below with LOCAL identity values.
 
@@ -33,7 +33,7 @@ unauthenticated:
     romversion: 1.1.96
     id: "<factory sn>"
     routerId: "<uuid>"
-    routername: Xiaomi_BF8C
+    routername: Xiaomi_0001
     displayName: "\u5c0f\u7c73\u8def\u7531\u5668BE6500 Pro"
     newEncryptMode: 1
     isSupportMesh: 1
