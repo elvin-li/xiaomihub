@@ -115,7 +115,7 @@ MIN_MESH_TESTS=350
 # adding a root widens that scan and dropping one narrows it.
 MIN_LAN_TESTS=60
 MIN_OT_TESTS=220
-MIN_SCRIPTS_TESTS=28
+MIN_SCRIPTS_TESTS=50
 
 # unittest writes its summary to stderr, so the run is captured whole and
 # printed back rather than streamed. Nothing is lost by that: -q is verbosity 0,
