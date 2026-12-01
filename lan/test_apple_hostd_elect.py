@@ -676,6 +676,62 @@ class ReconfirmBackstopTests(unittest.TestCase):
         h.finish()
         self.assertEqual(h.errors, [])
 
+    BACKUP = "xiaomi-gateway-hub1-0009"
+
+    def _with_backup(self, primary_answers):
+        """A backup 0x04 is listed too, so no forced revive runs when the primary goes."""
+        calls = {"n": 0}
+
+        def resolve(inst):
+            if inst == self.BACKUP:
+                hd._RESOLVE_FAIL.pop(inst, None)
+                return _peer(inst=inst, ip="192.0.2.30", role=0x04, did=100000002, prio=(160, 0, 0))
+            calls["n"] += 1
+            if primary_answers(calls["n"]):
+                hd._RESOLVE_FAIL.pop(inst, None)
+                return _peer()
+            hd._RESOLVE_FAIL[inst] = NO_SRV
+            return None
+
+        h = self._start(resolve)
+        self._patch_rc(-65540)
+        h.emit(_line("Add", self.BACKUP))
+        self.assertTrue(h.wait_for(lambda: h.peers() == sorted([PRIMARY_INST, self.BACKUP])
+                                   and h.primary() == PRIMARY_INST, 5.0), h.logs)
+        return h, calls
+
+    def test_one_lost_lookup_while_the_hub_is_up_keeps_it(self) -> None:
+        # The 16:17 case plus one -L lost to host load: the first re-resolve
+        # while failing finds no SRV, every other lookup answers.
+        h, calls = self._with_backup(lambda n: n != 2)
+        departed = lambda: any("departed" in m or "temporarily absent" in m for m in h.logs)  # noqa: E731
+        # Five more re-resolves at 0.5 s span well over the 1.5 s grace.
+        self.assertTrue(h.wait_for(lambda: departed() or calls["n"] >= 7, 10.0), h.logs)
+        self.assertFalse(departed(), h.logs)
+        self.assertEqual(h.peers(), sorted([PRIMARY_INST, self.BACKUP]), h.logs)
+        self.assertEqual(h.primary(), PRIMARY_INST)
+        self.assertTrue(any("1 of 3 in a row" in m for m in h.logs), h.logs)
+        h.finish()
+        self.assertEqual(h.errors, [])
+
+    def test_lookups_missing_in_a_row_remove_the_hub_with_a_backup_listed(self) -> None:
+        h, calls = self._with_backup(lambda n: n <= 1)
+        self.assertTrue(h.wait_for(lambda: h.peers() == [self.BACKUP], GRACE_S + 8.0), h.logs)
+        self.assertIsNone(h.primary())
+        self.assertTrue(any("3 times in a row" in m and "treated as Rmv" in m for m in h.logs), h.logs)
+        self.assertGreaterEqual(calls["n"], 4)  # the Add, then three misses
+        h.finish()
+        self.assertEqual(h.errors, [])
+
+
+class NoSrvStringTests(unittest.TestCase):
+    def test_real_resolve_peer_failure_matches_the_backstop_prefix(self) -> None:
+        # The backstop keys on this text; a fake resolver cannot catch a rename.
+        with mock.patch.object(hd, "_run_dnssd_brief", return_value="Lookup started\n"):
+            self.assertIsNone(hd.resolve_peer("xiaomi-gateway-hub1-0001", SELF_IP))
+        self.assertTrue(hd.last_resolve_failure("xiaomi-gateway-hub1-0001").startswith(hd._NO_SRV_PREFIX))
+        self.assertEqual(NO_SRV, hd.last_resolve_failure("xiaomi-gateway-hub1-0001"))
+
 
 class FlappingPathTests(unittest.TestCase):
     """R-elect-b fix B: one TCP success does not reset the 300 s reconfirm floor or the log limit."""

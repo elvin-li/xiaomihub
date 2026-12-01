@@ -88,6 +88,11 @@ _RECONFIRM_REPEAT_S = 300.0
 # cached record expired and nobody answered the query) counts as its Rmv.
 _RERESOLVE_FAILING_S = 60.0
 _NO_SRV_PREFIX = "dns-sd -L found no SRV"
+# One -L miss is not evidence: a 2 s window can be lost to host load, a
+# dropped multicast packet or a busy mDNSResponder while the hub is up. Only
+# this many misses in a row (each re-resolve at least _RERESOLVE_FAILING_S
+# apart, no SRV found and no TCP success in between) count as its Rmv.
+_NO_SRV_LIMIT = 3
 # After a `dns-sd -B` restart, an instance it has not listed again within
 # this long is treated as removed (the old browse may have missed its Rmv).
 _RELIST_S = 5.0
@@ -520,7 +525,8 @@ def _load_dnssd():
     """`DNSServiceReconfirmRecord` from libSystem (macOS dns_sd API), or None."""
     global _dnssd_reconfirm_fn, _dnssd_load_tried
     if _offline_env():
-        # Tripwire: an offline run never reaches the real mDNSResponder.
+        # Tripwire: an offline run never calls DNSServiceReconfirmRecord. It
+        # does not stop dns-sd -B/-L/-G; main() already exits when offline.
         return None
     if _dnssd_load_tried:
         return _dnssd_reconfirm_fn
@@ -791,6 +797,7 @@ def _mdns_negotiator_loop(
     # from Add, an IP change or the peer's removal does.
     reconfirm_at: dict[str, float] = {}  # inst -> last reconfirm request
     resolve_at: dict[str, float] = {}  # inst -> last re-resolve while failing
+    nosrv_counts: dict[str, int] = {}  # inst -> -L misses in a row while failing
     noif_logged: set[str] = set()
     relist_pending: set[str] = set()
     probe_log: dict[str, tuple[str, float]] = {}  # inst -> (last logged reason, when)
@@ -951,6 +958,7 @@ def _mdns_negotiator_loop(
         fail_counts.pop(inst, None)
         reconfirm_at.pop(inst, None)
         resolve_at.pop(inst, None)
+        nosrv_counts.pop(inst, None)
         noif_logged.discard(inst)
 
     def _probe_liveness(now: float) -> None:
@@ -980,6 +988,7 @@ def _mdns_negotiator_loop(
                 # re-resolve times stay, so a flapping path is not reconfirmed
                 # on every second check.
                 _note_probe(inst, peer, True, fail_counts.pop(inst, 0), now)
+                nosrv_counts.pop(inst, None)  # it answers: earlier -L misses were not a departure
                 continue
             fails = fail_counts.get(inst, 0) + 1
             fail_counts[inst] = fails
@@ -1004,13 +1013,24 @@ def _mdns_negotiator_loop(
                 prod_host=prod_host,
                 claimed_ips=_claimed_ips(inst),
             )
-            if refreshed is None and last_resolve_failure(inst).startswith(_NO_SRV_PREFIX):
-                # mDNS evidence: its SRV left every cache and nobody answered
-                # the query. Same as an Rmv (the 12 s grace applies); a revive
-                # brings it back if it answers again.
+            no_srv = refreshed is None and last_resolve_failure(inst).startswith(_NO_SRV_PREFIX)
+            misses = nosrv_counts.get(inst, 0) + 1 if no_srv else 0
+            if misses:
+                nosrv_counts[inst] = misses
+            else:
+                nosrv_counts.pop(inst, None)
+            if 0 < misses < _NO_SRV_LIMIT:
                 log(
                     f"primary inst={inst} ip={peer.ip}:{peer.port}: {last_resolve_failure(inst)} "
-                    f"while its TCP check fails; treated as Rmv"
+                    f"while its TCP check fails ({misses} of {_NO_SRV_LIMIT} in a row); kept"
+                )
+            elif misses:
+                # mDNS evidence: its SRV left every cache and nobody answered
+                # _NO_SRV_LIMIT queries in a row. Same as an Rmv (the 12 s
+                # grace applies); a revive brings it back if it answers again.
+                log(
+                    f"primary inst={inst} ip={peer.ip}:{peer.port}: {last_resolve_failure(inst)} "
+                    f"{misses} times in a row while its TCP check fails; treated as Rmv"
                 )
                 peers.pop(inst, None)
                 browse_ifs.pop(inst, None)
