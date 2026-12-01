@@ -27,6 +27,7 @@ ot/apple_ota_apply.py) with one lightweight Python process:
 from __future__ import annotations
 
 import base64
+import errno
 import gc
 import ipaddress
 import json
@@ -85,6 +86,16 @@ _SERVICE_FQDN = "_miot-central._tcp.local."
 _DNS_TYPE_A = 1
 _DNS_TYPE_PTR = 12
 _DNS_CLASS_IN = 1
+# Probe diagnostics: a failed check is logged once per peer and reason,
+# again at most this often while it lasts; a dormant instance whose revive
+# failed this many times gets one line naming the step that failed.
+_PROBE_LOG_REPEAT_S = 600.0
+_REVIVE_LOG_AFTER = 3
+_PROBE_MEANING = {
+    "EHOSTUNREACH": "macOS is blocking this process (Local Network privacy) or there is no route",
+    "ECONNREFUSED": "the broker on the peer is down",
+    "timeout": "the path is down",
+}
 _SAFE_INST_RE = re.compile(r"[A-Za-z0-9_-]{1,63}")
 _SAFE_HOST_RE = re.compile(r"[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})*\.?")
 _OTA_POLL_S = 2.0
@@ -298,15 +309,51 @@ def _run_dnssd_brief(
     return b"".join(chunks).decode("utf-8", "replace")
 
 
+_PROBE_ERRORS: dict[tuple[str, int], str] = {}
+_RESOLVE_FAIL: dict[str, str] = {}
+_DIAG_CAP = 64
+
+
+def _probe_reason(exc: BaseException) -> str:
+    if isinstance(exc, socket.timeout):
+        return "timeout"
+    code = getattr(exc, "errno", None)
+    if isinstance(code, int):
+        return errno.errorcode.get(code, f"errno {code}")
+    return type(exc).__name__
+
+
+def _remember(table: dict, key, value: str) -> None:
+    if key not in table and len(table) >= _DIAG_CAP:
+        table.clear()
+    table[key] = value
+
+
+def last_probe_error(ip: str, port: int) -> str:
+    """Why the last `tcp_reachable(ip, port)` failed ("" after a success or none yet)."""
+    return _PROBE_ERRORS.get((ip, port), "")
+
+
+def last_resolve_failure(inst: str) -> str:
+    """The step at which the last `resolve_peer(inst)` failed ("" after a success)."""
+    return _RESOLVE_FAIL.get(inst, "")
+
+
 def tcp_reachable(ip: str, port: int, timeout: float = _TCP_PROBE_TIMEOUT_S) -> bool:
-    """Return True if `(ip, port)` accepts a TCP connection within `timeout` seconds."""
+    """Return True if `(ip, port)` accepts a TCP connection within `timeout` seconds.
+
+    The reason of a failure (errno name, or "timeout") is kept for
+    `last_probe_error()`.
+    """
     if not ip or not (1 <= port <= 65535):
         return False
     sock: socket.socket | None = None
     try:
         sock = socket.create_connection((ip, port), timeout=timeout)
+        _PROBE_ERRORS.pop((ip, port), None)
         return True
-    except OSError:
+    except OSError as exc:
+        _remember(_PROBE_ERRORS, (ip, port), _probe_reason(exc))
         return False
     finally:
         if sock is not None:
@@ -374,10 +421,12 @@ def resolve_peer(
     )
     srv_m = _SRV_RE.search(lookup)
     if not srv_m:
+        _remember(_RESOLVE_FAIL, inst, f"dns-sd -L found no SRV within {_LOOKUP_TIMEOUT_S:g}s")
         return None
     host = srv_m.group(1)
     port = int(srv_m.group(2))
     if not (1 <= port <= 65535):
+        _remember(_RESOLVE_FAIL, inst, f"dns-sd -L gave SRV port {port}")
         return None
 
     role_byte, did, mid, priority = 0x04, 0, b"", (0, 0, 0)
@@ -414,8 +463,10 @@ def resolve_peer(
         probe_fn=probe_fn,
     )
     if not ip:
+        _remember(_RESOLVE_FAIL, inst, f"dns-sd -G v4 {host} found no usable IPv4 address within 0.6s")
         return None
 
+    _RESOLVE_FAIL.pop(inst, None)
     return PeerHub(
         instance=inst,
         host=host,
@@ -684,6 +735,8 @@ def _mdns_negotiator_loop(
     browse_ifs: dict[str, set[int]] = {}
     reconfirm_at: dict[str, float] = {}  # inst -> last reconfirm request
     relist_pending: set[str] = set()
+    probe_log: dict[str, tuple[str, float]] = {}  # inst -> (last logged reason, when)
+    revive_fails: dict[str, int] = {}
     relist_until: float | None = None
     browse_started = False
     last_winner_key: tuple | None = None
@@ -716,9 +769,37 @@ def _mdns_negotiator_loop(
             if revived is not None:
                 peers[inst] = revived
                 dormant_insts.pop(inst, None)
+                revive_fails.pop(inst, None)
                 log(f"revived peer inst={inst} ip={revived.ip}:{revived.port} did={revived.did} role={revived.role_name}")
                 revived_any = True
+            else:
+                n = revive_fails.get(inst, 0) + 1
+                revive_fails[inst] = n
+                if n == _REVIVE_LOG_AFTER:
+                    log(
+                        f"revive of inst={inst} failed {n} times; last failed step: "
+                        f"{last_resolve_failure(inst) or 'unknown'}"
+                    )
+        for inst in [k for k in revive_fails if k not in dormant_insts]:
+            revive_fails.pop(inst, None)
         return revived_any
+
+    def _note_probe(inst: str, peer: PeerHub, ok: bool, fails: int, now: float) -> None:
+        if ok:
+            if probe_log.pop(inst, None) is not None:
+                log(f"TCP check of inst={inst} {peer.ip}:{peer.port} succeeds again after {fails} failure(s)")
+            return
+        reason = last_probe_error(peer.ip, peer.port) or "unknown"
+        prev = probe_log.get(inst)
+        if prev is not None and prev[0] == reason and (now - prev[1]) < _PROBE_LOG_REPEAT_S:
+            return
+        probe_log[inst] = (reason, now)
+        meaning = _PROBE_MEANING.get(reason)
+        log(
+            f"TCP check of inst={inst} {peer.ip}:{peer.port} failed: {reason}"
+            + (f" ({meaning})" if meaning else "")
+            + f"; {fails} in a row"
+        )
 
     def _refresh_backups() -> bool:
         refreshed_any = False
@@ -803,11 +884,12 @@ def _mdns_negotiator_loop(
                         changed = True
                 continue
             if tcp_reachable(peer.ip, peer.port):
-                fail_counts.pop(inst, None)
+                _note_probe(inst, peer, True, fail_counts.pop(inst, 0), now)
                 reconfirm_at.pop(inst, None)
                 continue
             fails = fail_counts.get(inst, 0) + 1
             fail_counts[inst] = fails
+            _note_probe(inst, peer, False, fails, now)
             if fails < _LIVENESS_FAIL_LIMIT:
                 continue
             last_rc = reconfirm_at.get(inst)
@@ -1006,13 +1088,22 @@ def _mdns_negotiator_loop(
                                 dormant_insts.pop(inst, None)
                                 fail_counts.pop(inst, None)
                                 reconfirm_at.pop(inst, None)
+                                probe_log.pop("resolve:" + inst, None)
                                 if peers.get(inst) != peer:
                                     peers[inst] = peer
                                     changed = True
-                            elif inst not in peers:
-                                # Listed but not resolvable yet; track for later revival.
-                                # A known peer keeps its last resolved record: mDNS still lists it.
-                                dormant_insts[inst] = time.monotonic()
+                            else:
+                                why = last_resolve_failure(inst) or "unknown"
+                                key = "resolve:" + inst
+                                prev = probe_log.get(key)
+                                t_now = time.monotonic()
+                                if prev is None or prev[0] != why or (t_now - prev[1]) >= _PROBE_LOG_REPEAT_S:
+                                    probe_log[key] = (why, t_now)
+                                    log(f"resolve of listed inst={inst} failed: {why}")
+                                if inst not in peers:
+                                    # Listed but not resolvable yet; track for later revival.
+                                    # A known peer keeps its last resolved record: mDNS still lists it.
+                                    dormant_insts[inst] = t_now
                         elif action == "Rmv":
                             listed_on = browse_ifs.get(inst)
                             if listed_on is not None and ifi is not None:

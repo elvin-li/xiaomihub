@@ -268,6 +268,65 @@ class PeerSetFollowsMdnsTests(unittest.TestCase):
         self.assertEqual(h.errors, [])
 
 
+class ProbeDiagnosticsTests(unittest.TestCase):
+    def test_tcp_reachable_keeps_the_errno_name_of_a_failure(self) -> None:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(1)
+        self.assertTrue(hd.tcp_reachable("127.0.0.1", port, timeout=1.0))
+        self.assertEqual(hd.last_probe_error("127.0.0.1", port), "")
+        srv.close()  # nothing listens there now: refused
+        self.assertFalse(hd.tcp_reachable("127.0.0.1", port, timeout=1.0))
+        self.assertEqual(hd.last_probe_error("127.0.0.1", port), "ECONNREFUSED")
+        self.assertEqual(hd._probe_reason(socket.timeout("timed out")), "timeout")
+        self.assertEqual(hd._probe_reason(OSError(65, "No route to host")), "EHOSTUNREACH")
+
+    def test_a_failing_check_is_logged_once_with_its_meaning_and_once_on_recovery(self) -> None:
+        state = {"ok": False}
+
+        def tcp_ok(ip: str) -> bool:
+            if not state["ok"]:
+                hd._PROBE_ERRORS[(ip, 18883)] = "EHOSTUNREACH"
+                return False
+            hd._PROBE_ERRORS.pop((ip, 18883), None)
+            return True
+
+        h = _Harness(self, resolve=lambda inst: _peer(), tcp_ok=tcp_ok)
+        h.emit(_line("Add", PRIMARY_INST))
+        self.assertTrue(h.wait_for(lambda: h.primary() == PRIMARY_INST, 5.0), h.logs)
+        self.assertTrue(h.wait_for(lambda: bool(h.reconfirms), 5.0), h.logs)
+        time.sleep(1.0)  # several more failed checks
+        failed = [m for m in h.logs if "TCP check" in m and "failed: EHOSTUNREACH" in m]
+        self.assertEqual(len(failed), 1, h.logs)
+        self.assertIn("macOS is blocking this process", failed[0])
+        state["ok"] = True
+        self.assertTrue(h.wait_for(lambda: any("succeeds again" in m for m in h.logs), 3.0), h.logs)
+        time.sleep(0.6)
+        self.assertEqual(len([m for m in h.logs if "succeeds again" in m]), 1, h.logs)
+        h.finish()
+        self.assertEqual(h.errors, [])
+
+    def test_a_revive_that_keeps_failing_names_the_failed_step_once(self) -> None:
+        lone = "xiaomi-gateway-hub1-0007"
+
+        def resolve(inst):
+            hd._RESOLVE_FAIL[inst] = "dns-sd -L found no SRV within 2s"
+            return None
+
+        with mock.patch.object(hd, "_REVIVE_POLL_S", 0.1):
+            h = _Harness(self, resolve=resolve, tcp_ok=lambda ip: True)
+            h.emit(_line("Add", lone))
+            self.assertTrue(h.wait_for(lambda: any("revive of inst=" + lone in m for m in h.logs), 5.0), h.logs)
+            time.sleep(0.8)
+            h.finish()
+        revive = [m for m in h.logs if "revive of inst=" in m]
+        self.assertEqual(len(revive), 1, h.logs)
+        self.assertIn("failed 3 times; last failed step: dns-sd -L found no SRV", revive[0])
+        self.assertEqual(len([m for m in h.logs if "resolve of listed inst=" + lone in m]), 1, h.logs)
+        self.assertEqual(h.errors, [])
+
+
 class ReconfirmApiTests(unittest.TestCase):
     def test_reconfirm_peer_without_the_api_reports_minus_one(self) -> None:
         with mock.patch.object(hd, "_load_dnssd", return_value=None):
