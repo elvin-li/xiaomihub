@@ -78,6 +78,20 @@ def log(msg: str) -> None:
     write_line(sys.stderr, f"[dnssd-bridge] {clean}\n")
 
 
+_LOG_RL_S = 30.0
+_log_rl_last: dict[str, float] = {}
+
+
+def log_rate_limited(key: str, msg: str, interval: float = _LOG_RL_S) -> None:
+    """`log` at most once per `interval` seconds per `key` (repeated every poll otherwise)."""
+    now = time.monotonic()
+    last = _log_rl_last.get(key)
+    if last is not None and now - last < interval:
+        return
+    _log_rl_last[key] = now
+    log(msg)
+
+
 def _data_dir() -> Path:
     raw = (os.environ.get("XH_DATA_DIR") or "").strip()
     if raw:
@@ -153,8 +167,21 @@ def _atomic_write_json(path: Path, obj: dict) -> None:
         raise
 
 
+def _valid_port(port: object) -> bool:
+    return isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535
+
+
 def load_live_peers(data_dir: Path) -> dict[str, dict]:
     """Load `live-peers.json` (with fallback to `live-primary.json`)."""
+    return load_live_peers_checked(data_dir)[0]
+
+
+def load_live_peers_checked(data_dir: Path) -> tuple[dict[str, dict], str | None]:
+    """Like `load_live_peers`, plus why the input was rejected (None when it was read fine).
+
+    A rejected input never raises; the caller decides whether to keep its last good peers.
+    """
+    bad: str | None = None
     peers: dict[str, dict] = {}
     raw = _read_bytes_nofollow(data_dir / "local" / "live-peers.json", 32768)
     if raw:
@@ -186,7 +213,7 @@ def load_live_peers(data_dir: Path) -> dict[str, dict]:
                     "priority": str(item.get("priority") or "192.0.0").strip(),
                     "role_byte": item.get("role_byte", 0x14),
                 }
-            return peers
+            return peers, bad
 
     # Fallback if only live-primary.json exists before first live-peers flush
     raw_pri = _read_bytes_nofollow(data_dir / "local" / "live-primary.json", 4096)
@@ -198,19 +225,22 @@ def load_live_peers(data_dir: Path) -> dict[str, dict]:
         if isinstance(item, dict):
             inst = str(item.get("instance") or "").strip()
             ip = str(item.get("ip") or "").strip()
-            if inst and ip:
+            port = item.get("port", 18883)
+            if inst and ip and not _valid_port(port):
+                bad = "live-primary.json has an invalid port"
+            elif inst and ip:
                 peers[inst] = {
                     "instance": inst,
                     "host": str(item.get("host") or f"{inst}.local.").strip(),
                     "ip": ip,
-                    "port": int(item.get("port", 18883)),
+                    "port": port,
                     "profile": str(item.get("profile") or "").strip(),
                     "did": item.get("did", 0),
                     "mid": str(item.get("mid") or "").strip(),
                     "priority": str(item.get("priority") or "192.0.0").strip(),
                     "role_byte": item.get("role_byte", 0x14),
                 }
-    return peers
+    return peers, bad
 
 
 def synthesize_profile_b64(peer: dict) -> str:
@@ -304,6 +334,7 @@ class DnssdBridgeServer:
         self._next_id = 1
         self._reg_owner: tuple[int, bytes] | None = None
         self._peers: dict[str, dict] = {}
+        self._peers_good = False  # True once a peers input was read without complaint
         self._peers_sig: tuple[int, int] | None = None
 
     @property
@@ -385,8 +416,19 @@ class DnssdBridgeServer:
             sig = None
         if not force and sig == self._peers_sig:
             return False
+        try:
+            peers, bad = load_live_peers_checked(self.data_dir)
+        except Exception as exc:  # never let a peers file end the bridge
+            peers, bad = {}, f"peers input failed to load ({type(exc).__name__})"
+        if bad is not None and self._peers_good:
+            log_rate_limited("peers-bad", f"{bad}; keeping the last good peers")
+            return False
+        if bad is not None:
+            log_rate_limited("peers-bad", bad)
+        else:
+            self._peers_good = True
         self._peers_sig = sig
-        self._peers = load_live_peers(self.data_dir)
+        self._peers = peers
         return True
 
     def _push_browse_deltas(self, client: _ClientConn, sub: _BrowseSub) -> bool:
@@ -663,7 +705,12 @@ class DnssdBridgeServer:
             self._drop_client(sel, client)
             return
 
-        if not self._handle_message(client, op, ipc_flags, ctx, payload, err_fd):
+        try:
+            keep = self._handle_message(client, op, ipc_flags, ctx, payload, err_fd)
+        except Exception as exc:  # one bad request must not end the bridge for every client
+            log_rate_limited("handle-msg", f"dropping client after {type(exc).__name__} in op {op}")
+            keep = False
+        if not keep:
             self._drop_client(sel, client)
 
     def serve(self, stop: threading.Event | None = None) -> int:
@@ -727,7 +774,12 @@ class DnssdBridgeServer:
                     if self._refresh_peers():
                         for c in list(self._clients.values()):
                             for sub in list(c.browsers.values()):
-                                if not self._push_browse_deltas(c, sub):
+                                try:
+                                    pushed = self._push_browse_deltas(c, sub)
+                                except Exception as exc:
+                                    log_rate_limited("push-deltas", f"browse push failed ({type(exc).__name__})")
+                                    pushed = False
+                                if not pushed:
                                     self._drop_client(sel, c)
                                     break
         finally:
