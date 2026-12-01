@@ -227,6 +227,23 @@ def _trim_seen_devices(scanner: object) -> int:
     return dropped
 
 
+async def _get_or_wake(queue: "asyncio.Queue", wake: asyncio.Event):
+    """Return the next item of `queue`, or None when `wake` is set first (no timeout, no polling).
+
+    `wake` is cleared on entry: the caller has just evaluated its loop condition
+    with no await in between, so a change that set it earlier is already seen.
+    """
+    wake.clear()
+    getter = asyncio.ensure_future(queue.get())
+    waker = asyncio.ensure_future(wake.wait())
+    try:
+        await asyncio.wait({getter, waker}, return_when=asyncio.FIRST_COMPLETED)
+        return getter.result() if getter.done() else None
+    finally:
+        getter.cancel()
+        waker.cancel()
+
+
 async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target: tuple[str, int]) -> None:
     from bleak import BleakClient, BleakScanner  # type: ignore[import-not-found]
 
@@ -254,6 +271,14 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
     rx_queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=128)
     prov_cmd_queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=64)
     status_dirty = True
+    # One Event per open GATT session (Proxy tx loop, provisioning relay). Set whenever a flag the
+    # session loops used to poll once a second changes (gateway link, prov flag, config), so they
+    # can block on their queue instead of waking up to look.
+    mesh_wake: set[asyncio.Event] = set()
+
+    def _wake_sessions() -> None:
+        for ev in list(mesh_wake):
+            ev.set()
 
     def on_adv(dev, adv) -> None:
         nonlocal forwarded
@@ -308,6 +333,7 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                 mesh_state["gw_enabled"] = False
                 mesh_state["net_id"] = b""
                 proxies.clear()
+                _wake_sessions()
                 await asyncio.sleep(1.0)
                 continue
             reader = writer = None
@@ -320,22 +346,17 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
 
                 async def _writer_loop() -> None:
                     assert writer is not None
-                    while not stop.is_set() and cfg["mesh_enabled"]:
-                        try:
-                            msg = await asyncio.wait_for(rx_queue.get(), timeout=1.0)
-                        except asyncio.TimeoutError:
-                            continue
+                    # Ends when the reader loop below cancels it; stop / mesh off cancel the whole bridge task.
+                    while True:
+                        msg = await rx_queue.get()
                         writer.write((json.dumps(msg, separators=(",", ":")) + "\n").encode("utf-8"))
                         await writer.drain()
 
                 wtask = asyncio.create_task(_writer_loop())
                 rbuf = b""
                 try:
-                    while not stop.is_set() and cfg["mesh_enabled"]:
-                        try:
-                            chunk = await asyncio.wait_for(reader.read(4096), timeout=1.0)
-                        except asyncio.TimeoutError:
-                            continue
+                    while True:
+                        chunk = await reader.read(4096)
                         if not chunk:
                             break
                         rbuf += chunk
@@ -368,6 +389,7 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                                     mesh_state["filter"] = obj["filter"]
                                 if isinstance(obj.get("reconnect_s"), int):
                                     mesh_state["reconnect_s"] = int(obj["reconnect_s"])
+                                _wake_sessions()
                             elif op == "proxy_tx":
                                 raw_chunks = obj.get("chunks")
                                 if isinstance(raw_chunks, list):
@@ -399,6 +421,7 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
             finally:
                 mesh_state["gw_enabled"] = False
                 mesh_state["prov_enabled"] = False
+                _wake_sessions()
                 for q in (tx_queue, prov_cmd_queue):
                     while not q.empty():
                         try:
@@ -454,9 +477,12 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
 
             _pkey, dev, prssi = picked
             disconnected = asyncio.Event()
+            tx_wake = asyncio.Event()
+            mesh_wake.add(tx_wake)
 
             def _on_disc(_client) -> None:
                 disconnected.set()
+                tx_wake.set()
 
             def _on_notify(_sender, data: bytearray) -> None:
                 try:
@@ -492,9 +518,8 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                         and cfg["mesh_enabled"]
                         and mesh_state["gw_enabled"]
                     ):
-                        try:
-                            chunks = await asyncio.wait_for(tx_queue.get(), timeout=1.0)
-                        except asyncio.TimeoutError:
+                        chunks = await _get_or_wake(tx_queue, tx_wake)
+                        if chunks is None:
                             continue
                         for c in chunks:
                             await client.write_gatt_char(GATT_PROXY_DATA_IN_UUID, c, response=False)
@@ -503,6 +528,7 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                 _proxy_end_log(f"Mesh 2.0 GATT Proxy session ended: {mesh_state['error']}")
                 failed_sessions["proxy"] += 1
             finally:
+                mesh_wake.discard(tx_wake)
                 mesh_state["connected"] = False
                 try:
                     rx_queue.put_nowait(
@@ -531,10 +557,7 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
             "secure_auth": PROV_CHAR_SECURE_AUTH_UUID,
         }
         while not stop.is_set() and (cfg["enabled"] or cfg["mesh_enabled"]):
-            try:
-                cmd = await asyncio.wait_for(prov_cmd_queue.get(), timeout=1.0)
-            except asyncio.TimeoutError:
-                continue
+            cmd = await prov_cmd_queue.get()
             if cmd.get("op") != "prov_connect":
                 continue
             if not (cfg["mesh_enabled"] and cfg.get("mesh_prov_enabled") and mesh_state["prov_enabled"]):
@@ -554,9 +577,12 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                 continue
             dev = cached[0]
             disc_evt = asyncio.Event()
+            prov_wake = asyncio.Event()
+            mesh_wake.add(prov_wake)
 
             def _on_prov_disc(_client) -> None:
                 disc_evt.set()
+                prov_wake.set()
 
             def _make_notify_cb(cname: str):
                 def _cb(_sender, data: bytearray) -> None:
@@ -593,9 +619,8 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                         and cfg.get("mesh_prov_enabled")
                         and mesh_state["prov_enabled"]
                     ):
-                        try:
-                            op_msg = await asyncio.wait_for(prov_cmd_queue.get(), timeout=1.0)
-                        except asyncio.TimeoutError:
+                        op_msg = await _get_or_wake(prov_cmd_queue, prov_wake)
+                        if op_msg is None:
                             continue
                         sub_op = str(op_msg.get("op") or "")
                         if sub_op == "prov_disconnect":
@@ -626,6 +651,8 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                     rx_queue.put_nowait({"op": "prov_disconnected", "reason": "closed"})
                 except asyncio.QueueFull:
                     pass
+            finally:
+                mesh_wake.discard(prov_wake)
 
     mesh_tasks: list[asyncio.Task] = []
 
@@ -668,6 +695,7 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                 if (now - last_cfg_ts) >= _CONFIG_POLL_S:
                     last_cfg_ts = now
                     prev_mesh = bool(cfg["mesh_enabled"])
+                    prev_prov = bool(cfg.get("mesh_prov_enabled"))
                     cfg = ble_config.load_config()
                     if not (cfg["enabled"] or cfg["mesh_enabled"]):
                         log("both BLE and Mesh disabled via :18088; stopping scan")
@@ -675,6 +703,8 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                     if bool(cfg["mesh_enabled"]) != prev_mesh:
                         await _sync_mesh_tasks(bool(cfg["mesh_enabled"]))
                         status_dirty = True
+                    if bool(cfg.get("mesh_prov_enabled")) != prev_prov:
+                        _wake_sessions()
                     if not cfg.get("mesh_prov_enabled"):
                         fe95_devices.clear()
                     elif fe95_devices:
