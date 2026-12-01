@@ -135,6 +135,35 @@ class AcceptIdleTests(unittest.TestCase):
         t.join(2)
         self.assertFalse(t.is_alive())
 
+    def test_workers_that_ended_during_a_long_select_do_not_count_against_the_cap(self):
+        import mesh.tbus_netapi as mod
+
+        self.addCleanup(setattr, mod, "MAX_WORKERS", mod.MAX_WORKERS)
+        mod.MAX_WORKERS = 1
+        srv = self._server()
+        seen = []
+        orig = srv._handle_safe
+
+        def handle(conn):
+            seen.append(threading.current_thread())
+            orig(conn)
+
+        srv._handle_safe = handle
+        self._run(srv)
+        a = socket.create_connection(("127.0.0.1", srv.port), 2.0)
+        a.settimeout(2.0)
+        self.assertEqual(read_message(a).type, MSG_HELLO)
+        a.close()
+        seen[0].join(5)  # the only worker ends while the loop sleeps in select()
+        self.assertFalse(seen[0].is_alive())
+        b = socket.create_connection(("127.0.0.1", srv.port), 2.0)
+        self.addCleanup(b.close)
+        b.settimeout(2.0)
+        # A count taken before select() still held the ended worker: 1 >= 1,
+        # so this client was closed without a HELLO.
+        self.assertEqual(read_message(b).type, MSG_HELLO)
+        srv.close()
+
     def test_serves_many_clients_between_idle_periods(self):
         srv = self._server()
         self._run(srv)

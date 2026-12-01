@@ -439,7 +439,6 @@ class NetapiServer:
                 sel.register(sock, selectors.EVENT_READ)
                 sel.register(wake_r, selectors.EVENT_READ)
                 while not (stop.is_set() or own.is_set()):
-                    workers = [t for t in workers if t.is_alive()]
                     try:
                         ready = sel.select()
                     except OSError:
@@ -458,6 +457,10 @@ class NetapiServer:
                         if stop.is_set() or own.is_set():
                             break
                         continue
+                    # Counted after accept, not before select(): select() can
+                    # sleep for hours, and workers that ended meanwhile must
+                    # not count against MAX_WORKERS.
+                    workers = [t for t in workers if t.is_alive()]
                     if len(workers) >= MAX_WORKERS:
                         try:
                             conn.close()
