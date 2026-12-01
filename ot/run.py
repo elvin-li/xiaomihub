@@ -351,7 +351,8 @@ def supervise_miio_client(
     now = time.monotonic()
     wd.note_started(now)
     last_check = now
-    while not stop.wait(0.5):
+    wait_s = min(2.0, max(0.05, poll_s))
+    while not stop.wait(wait_s):
         proc = proc_box[0] if proc_box else None
         if proc is None or proc.poll() is not None:
             rc = proc.returncode if proc is not None else None

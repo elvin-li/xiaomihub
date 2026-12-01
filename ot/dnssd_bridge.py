@@ -228,7 +228,7 @@ def load_live_peers_checked(data_dir: Path) -> tuple[dict[str, dict], str | None
                     "instance": inst,
                     "host": str(item.get("host") or f"{inst}.local.").strip(),
                     "ip": ip,
-                    "port": int(port) if isinstance(port, int) and 1 <= port <= 65535 else 18883,
+                    "port": port if _valid_port(port) else 18883,
                     "profile": str(item.get("profile") or "").strip(),
                     "did": item.get("did", 0),
                     "mid": str(item.get("mid") or "").strip(),
@@ -236,6 +236,8 @@ def load_live_peers_checked(data_dir: Path) -> tuple[dict[str, dict], str | None
                     "role_byte": item.get("role_byte", 0x14),
                 }
             return peers, bad
+        if doc is not None and bad is None:
+            bad = "live-peers.json has invalid structure"
 
     # Fallback if only live-primary.json exists before first live-peers flush
     raw_pri = _read_bytes_nofollow(data_dir / "local" / "live-primary.json", 4096)
@@ -244,6 +246,8 @@ def load_live_peers_checked(data_dir: Path) -> tuple[dict[str, dict], str | None
             item = json.loads(raw_pri.decode("utf-8"))
         except Exception:
             item = None
+            if bad is None:
+                bad = "live-primary.json is not valid JSON"
         if isinstance(item, dict):
             inst = str(item.get("instance") or "").strip()
             ip = str(item.get("ip") or "").strip()
@@ -262,6 +266,8 @@ def load_live_peers_checked(data_dir: Path) -> tuple[dict[str, dict], str | None
                     "priority": str(item.get("priority") or "192.0.0").strip(),
                     "role_byte": item.get("role_byte", 0x14),
                 }
+        elif item is not None and bad is None:
+            bad = "live-primary.json has invalid structure"
     return peers, bad
 
 

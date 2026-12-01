@@ -384,6 +384,34 @@ def _encode(body: dict) -> bytes:
     return (json.dumps(body, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
 
 
+_MAX_JSON_DEPTH = 64
+
+
+def _exceeds_json_depth(segment: str, limit: int = _MAX_JSON_DEPTH) -> bool:
+    """True when `segment` opens more than `limit` nested `{`/`[` outside strings."""
+    depth = 0
+    in_str = False
+    esc = False
+    for ch in segment:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            depth += 1
+            if depth > limit:
+                return True
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+    return False
+
+
 def _extract_objects(buf: bytes) -> tuple[list[dict], bytes]:
     """Split the miio_client stream into JSON objects; return them and the unparsed tail.
 
@@ -392,10 +420,11 @@ def _extract_objects(buf: bytes) -> tuple[list[dict], bytes]:
     * a UTF-8 character cut by the recv() boundary stays as raw bytes in the tail
       (an incremental decoder holds it back) instead of being turned into U+FFFD
       for good;
-    * an object that cannot be parsed is dropped up to the next newline, which is
-      how miio_client frames its messages, so one bad object no longer blocks every
-      later one until the buffer cap. An object that is merely unfinished (the
-      parser ran into the end of the data) is kept and waits for the rest.
+    * top-level non-object lines (e.g. stray `[` floods) and objects that cannot
+      be parsed (or exceed `_MAX_JSON_DEPTH` across a newline) are dropped up to
+      the next newline, which is how miio_client frames its messages, so one bad
+      line no longer blocks every later one regardless of Python's C stack limit.
+      An object that is merely unfinished is kept and waits for the rest.
     """
     objs: list[dict] = []
     dec = mips_bt_bridge.FINITE_DECODER
@@ -409,12 +438,22 @@ def _extract_objects(buf: bytes) -> tuple[list[dict], bytes]:
             pos += 1
         if pos >= n:
             return objs, pending
+        if text[pos] != "{":
+            nl = text.find("\n", pos)
+            if nl < 0:
+                break
+            pos = nl + 1
+            continue
         try:
             obj, end = dec.raw_decode(text, pos)
         except mips_bt_bridge.JSON_ERRORS as exc:
             if isinstance(exc, json.JSONDecodeError) and (
                 exc.msg.startswith("Unterminated string") or exc.pos >= len(text.rstrip())
             ):
+                nl = text.find("\n", pos)
+                if nl >= 0 and _exceeds_json_depth(text[pos:nl]):
+                    pos = nl + 1
+                    continue
                 break  # unfinished, not malformed: wait for more bytes
             # Search from where the parser gave up, not from the object's start: a
             # multi-line object still arriving has newlines of its own before that.

@@ -55,6 +55,7 @@ import apple_bridge  # noqa: E402
 import central_secondary  # noqa: E402
 import hubconf  # noqa: E402
 import lanplane  # noqa: E402
+from loglimit import LogFileCap  # noqa: E402
 import mdns_advertise  # noqa: E402
 
 USAGE = """usage: apple_hostd.py   (takes no arguments)
@@ -1237,11 +1238,26 @@ def main(argv: list[str] | None = None) -> int:
             t.start()
         gc.collect()
 
-        while not _STOP.wait(0.5):
+        hostd_log_cap = LogFileCap(str(root / "data" / "log" / "apple-hostd.log"))
+        if hostd_log_cap._is_path():
+            try:
+                hostd_log_cap.trim_at_start()
+            except OSError as exc:
+                log(f"log cap: cannot trim {hostd_log_cap.path}: {exc}")
+        else:
+            hostd_log_cap = None
+        last_log_check = time.monotonic()
+
+        while not _STOP.wait(2.0):
             if any(not t.is_alive() for t in threads):
                 log("a hostd worker exited unexpectedly; stopping")
                 _STOP.set()
                 return 1
+            if hostd_log_cap is not None:
+                now = time.monotonic()
+                if (now - last_log_check) >= 60.0:
+                    last_log_check = now
+                    hostd_log_cap.rotate_if_needed()
     except KeyboardInterrupt:
         _STOP.set()
     finally:

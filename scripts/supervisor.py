@@ -375,65 +375,59 @@ class CentralTcpSplice:
             self._release()
 
 
-class StderrLogCap:
-    """Keep the file behind stderr (`exec ... >>file 2>&1`) from growing for ever.
+from loglimit import LogFileCap as StderrLogCap  # noqa: E402
 
-    At most `cap` bytes stay in `path` and the newest `cap` bytes before that in
-    `path.1`. Nothing is written per line: the size is read once per interval and
-    a rotation is one rename plus one dup2 (no line is lost, none is copied).
-    Only acts while `fd` really is `path`.
+
+class _OrphanZombieReaper:
+    """Reap orphaned grandchildren reparented to PID 1 without racing `Popen.poll()`.
+
+    Only acts when running as PID 1 on Linux (`/proc` available). A zombie whose
+    `PPid` is 1 must still be zombie across two consecutive checks before
+    `waitpid(pid, WNOHANG)` is called, so direct `Popen` children handled by
+    supervisor/pack loops are never touched while they are about to be reaped.
     """
 
-    def __init__(self, path: str, cap: int = _LOG_CAP_BYTES, fd: int = 2) -> None:
-        self.path = path
-        self.cap = cap
-        self.fd = fd
+    def __init__(self) -> None:
+        self._seen: set[int] = set()
 
-    def _is_path(self) -> bool:
+    def sweep(self) -> int:
+        if os.getpid() != 1 or not os.path.isdir("/proc"):
+            return 0
+        current: set[int] = set()
         try:
-            a, b = os.fstat(self.fd), os.stat(self.path)
+            entries = os.listdir("/proc")
         except OSError:
-            return False
-        return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
-
-    def trim_at_start(self) -> bool:
-        """An existing oversized file keeps only its newest `cap` bytes, in `path.1`."""
-        try:
-            size = os.stat(self.path).st_size
-        except OSError:
-            return False
-        if size <= self.cap or not self._is_path():
-            return False
-        tmp = f"{self.path}.1.tmp"
-        with open(self.path, "rb") as src:
-            src.seek(size - self.cap)
-            tail = src.read(self.cap)
-        nl = tail.find(b"\n")
-        if 0 <= nl < len(tail) - 1:
-            tail = tail[nl + 1 :]  # drop the line the cut went through
-        with open(tmp, "wb") as dst:
-            dst.write(tail)
-        os.replace(tmp, f"{self.path}.1")
-        os.truncate(self.path, 0)  # fd is O_APPEND: the next write lands at the new end
-        return True
-
-    def rotate_if_needed(self) -> bool:
-        try:
-            if os.fstat(self.fd).st_size <= self.cap or not self._is_path():
-                return False
-            os.replace(self.path, f"{self.path}.1")
-            new_fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-        except OSError:
-            return False
-        try:
-            os.dup2(new_fd, self.fd)
-        finally:
-            os.close(new_fd)
-        return True
-
-    def serve(self, stop: threading.Event, interval: float = _LOG_CAP_CHECK_S) -> None:
-        while not stop.wait(interval):
-            self.rotate_if_needed()
+            return 0
+        for name in entries:
+            if not name.isdigit():
+                continue
+            pid = int(name)
+            if pid <= 1:
+                continue
+            try:
+                with open(f"/proc/{pid}/stat", "rb") as fh:
+                    raw = fh.read(256)
+            except OSError:
+                continue
+            rp = raw.rfind(b")")
+            if rp < 0:
+                continue
+            fields = raw[rp + 2 :].split()
+            if len(fields) >= 2 and fields[0] == b"Z" and fields[1] == b"1":
+                current.add(pid)
+        reaped = 0
+        for pid in list(self._seen & current):
+            try:
+                wpid, _ = os.waitpid(pid, os.WNOHANG)
+                if wpid == pid:
+                    reaped += 1
+                    current.discard(pid)
+            except ChildProcessError:
+                current.discard(pid)
+            except OSError:
+                pass
+        self._seen = current
+        return reaped
 
 
 def log_cap_for_stderr(environ, fd: int = 2) -> "StderrLogCap | None":
@@ -446,7 +440,7 @@ def log_cap_for_stderr(environ, fd: int = 2) -> "StderrLogCap | None":
     root = (environ.get("XIAOMIHUB_ROOT") or "").strip()
     if not root:
         return None
-    cap = StderrLogCap(os.path.join(root, "data", "log", "apple-supervisor.log"), fd=fd)
+    cap = StderrLogCap(os.path.join(root, "data", "log", "apple-supervisor.log"), cap=_LOG_CAP_BYTES, fd=fd)
     return cap if cap._is_path() else None
 
 
@@ -513,16 +507,29 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
         raw_geek = str(hubconf.get("local.geek_ui_port", "18086") or "18086").strip()
     geek_port = int(raw_geek) if raw_geek.isascii() and raw_geek.isdigit() and 0 <= int(raw_geek) <= 65535 else 18086
 
+    reaper = _OrphanZombieReaper() if os.getpid() == 1 else None
     log_cap = log_cap_for_stderr(os.environ)
     if log_cap is not None:
-        # Apple container: stderr is data/log/apple-supervisor.log on the host's disk.
+        # Apple container: stderr (and stdout) is data/log/apple-supervisor.log on the host's disk.
         try:
             log_cap.trim_at_start()
         except OSError as exc:
             log(f"log cap: cannot trim {log_cap.path}: {exc}")
         threads.append(
-            threading.Thread(target=log_cap.serve, args=(stop,), name="log-cap", daemon=True)
+            threading.Thread(
+                target=log_cap.serve,
+                args=(stop,),
+                kwargs={"interval": _LOG_CAP_CHECK_S, "on_tick": reaper.sweep if reaper is not None else None},
+                name="log-cap",
+                daemon=True,
+            )
         )
+    elif reaper is not None:
+        def _reap_loop() -> None:
+            while not stop.wait(_LOG_CAP_CHECK_S):
+                reaper.sweep()
+
+        threads.append(threading.Thread(target=_reap_loop, name="zombie-reaper", daemon=True))
 
     try:
         # 1. OT plane (real aarch64 miio_client + helper + spec responder, or mock_ot)

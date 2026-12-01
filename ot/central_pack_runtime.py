@@ -408,7 +408,9 @@ def prepare_native_filesync(
         f"accept = 0.0.0.0:{stunnel_port}\n"
         "exec = /usr/bin/rsync\n"
         f"execArgs = rsync --daemon --config={rsync_conf}\n"
-        "ciphers = PSK\n"
+        # Exclude DHE-PSK so stunnel 5.x skips 2048-bit DH prime generation (saves ~76s CPU on boot & daily);
+        # ECDHE-PSK (X25519/P-256), TLS 1.3 PSK, and standard PSK-AES-* ciphers remain enabled.
+        "ciphers = PSK:!kDHEPSK:!eNULL\n"
         f"PSKsecrets = {psk_file}\n"
     )
     _atomic_write_bytes(stunnel_conf, stunnel_text.encode("utf-8"), 0o600)
@@ -884,12 +886,20 @@ def _run_pack(evt: threading.Event, rootfs: Path, data_dir: Path, did: str, lan_
             return new
 
         last_reap = time.monotonic()
-        while not evt.wait(0.25):
+        last_role_sig: tuple[int, int] | None = None
+        while not evt.wait(0.5):
             try:
-                role_raw = _read_bytes_nofollow(role_file, 64).decode("utf-8", "replace").strip()
-                if role_raw in RUNLEVEL_SERVICES and role_raw != sup.current_level:
-                    log(f"active gw_role -> {role_raw}")
-                    sup.apply_level(role_raw, evt)
+                try:
+                    rst = role_file.stat()
+                    role_sig: tuple[int, int] | None = (rst.st_mtime_ns, rst.st_size)
+                except OSError:
+                    role_sig = None
+                if role_sig != last_role_sig:
+                    last_role_sig = role_sig
+                    role_raw = _read_bytes_nofollow(role_file, 64).decode("utf-8", "replace").strip()
+                    if role_raw in RUNLEVEL_SERVICES and role_raw != sup.current_level:
+                        log(f"active gw_role -> {role_raw}")
+                        sup.apply_level(role_raw, evt)
 
                 now = time.monotonic()
                 if now - last_reap >= 2.0:

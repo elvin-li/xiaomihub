@@ -263,7 +263,7 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                     try:
                         sock.sendto(dgram, target)
                         forwarded += 1
-                        if forwarded == 1 or forwarded % 100 == 0:
+                        if forwarded in (1, 100) or forwarded % 1000 == 0:
                             _scan_log(f"forwarded {forwarded} MiBeacon frames -> {target[0]}:{target[1]}")
                     except OSError:
                         pass

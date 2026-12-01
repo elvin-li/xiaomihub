@@ -654,7 +654,7 @@ class MipsBtBridge:
             if not rmap:
                 del self._remote_devs[gw]
         if self.role == 1:
-            for did in gone:
+            for did in dict.fromkeys(gone):
                 if did not in self._announced_local_dids and not self._is_did_on_any_remote(did):
                     self._publish_mips("local/bt/devOffline", {"did": did})
 

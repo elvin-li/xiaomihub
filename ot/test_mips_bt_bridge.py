@@ -516,6 +516,18 @@ class MipsRemoteDeviceBoundsTests(unittest.TestCase):
         finally:
             hk.close()
 
+    def test_stale_remote_device_on_multiple_gateways_goes_offline_once(self) -> None:
+        hk = self._hk(1)
+        try:
+            self._keepalive(hk, "400000004", "blt.3.shared", now=1000.0)
+            self._keepalive(hk, "400000005", "blt.3.shared", now=1000.0)
+            hk.drain_client()
+            hk.bridge.tick(1000.0 + mbb._REMOTE_DEV_TTL_S + 1, 1_764_000_000)
+            offline = [json.loads(m.payload) for _, t, m in hk.drain_client() if t == "local/bt/devOffline" and m]
+            self.assertEqual(offline, [{"did": "blt.3.shared"}])
+        finally:
+            hk.close()
+
 
 if __name__ == "__main__":
     unittest.main()

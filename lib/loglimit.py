@@ -542,3 +542,98 @@ class RateLimitedLog:
             self._window_start = None
             self._shown = 0
             self._dropped = 0
+
+
+class LogFileCap:
+    """Keep a redirected log file (`>>file 2>&1`) bounded at ~`cap` bytes plus one `.1` copy.
+
+    Nothing is written per line: the size is checked once per interval and a
+    rotation is one atomic rename plus `dup2`. When `fd == 2` and `also_fds` is
+    not given, `fd 1` (stdout) is also updated whenever it shares the same
+    `(st_dev, st_ino)` as `fd` before rotation, so stdout writers (e.g.
+    `helper_client`, `mock_ot`) never keep appending to `.1` or an unlinked inode.
+    """
+
+    def __init__(
+        self,
+        path: str,
+        cap: int = 1024 * 1024,
+        fd: int = 2,
+        also_fds: tuple[int, ...] | None = None,
+    ) -> None:
+        self.path = path
+        self.cap = cap
+        self.fd = fd
+        self.also_fds: tuple[int, ...] = (1,) if (also_fds is None and fd == 2) else tuple(also_fds or ())
+
+    def _is_path(self) -> bool:
+        try:
+            a, b = os.fstat(self.fd), os.stat(self.path)
+        except OSError:
+            return False
+        return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+    def _matching_also_fds(self, target_id: tuple[int, int]) -> list[int]:
+        out: list[int] = []
+        for afd in self.also_fds:
+            if afd == self.fd:
+                continue
+            try:
+                st = os.fstat(afd)
+            except OSError:
+                continue
+            if (st.st_dev, st.st_ino) == target_id:
+                out.append(afd)
+        return out
+
+    def trim_at_start(self) -> bool:
+        """An existing oversized file keeps only its newest `cap` bytes, in `path.1`."""
+        try:
+            size = os.stat(self.path).st_size
+        except OSError:
+            return False
+        if size <= self.cap or not self._is_path():
+            return False
+        tmp = f"{self.path}.1.tmp"
+        with open(self.path, "rb") as src:
+            src.seek(size - self.cap)
+            tail = src.read(self.cap)
+        nl = tail.find(b"\n")
+        if 0 <= nl < len(tail) - 1:
+            tail = tail[nl + 1 :]  # drop the line the cut went through
+        with open(tmp, "wb") as dst:
+            dst.write(tail)
+        os.replace(tmp, f"{self.path}.1")
+        os.truncate(self.path, 0)  # fd is O_APPEND: the next write lands at the new end
+        return True
+
+    def rotate_if_needed(self) -> bool:
+        try:
+            cur = os.fstat(self.fd)
+            path_st = os.stat(self.path)
+            if cur.st_size <= self.cap or (cur.st_dev, cur.st_ino) != (path_st.st_dev, path_st.st_ino):
+                return False
+            follow = self._matching_also_fds((cur.st_dev, cur.st_ino))
+            os.replace(self.path, f"{self.path}.1")
+            new_fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        except OSError:
+            return False
+        try:
+            os.dup2(new_fd, self.fd)
+            for afd in follow:
+                try:
+                    os.dup2(new_fd, afd)
+                except OSError:
+                    pass
+        finally:
+            os.close(new_fd)
+        return True
+
+    def serve(self, stop: threading.Event, interval: float = 60.0, on_tick=None) -> None:
+        while not stop.wait(interval):
+            self.rotate_if_needed()
+            if on_tick is not None:
+                try:
+                    on_tick()
+                except Exception:  # noqa: BLE001
+                    pass

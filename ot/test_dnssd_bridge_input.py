@@ -240,6 +240,25 @@ class BadPeersFileTests(unittest.TestCase):
         self.assertEqual(b.browse_names(b.client()), [])
         self.assertTrue(b.thread.is_alive())
 
+    def test_wrong_structure_and_bool_port_and_corrupt_primary(self) -> None:
+        b = _Bridge(self)
+        b.write("live-peers.json", peers_doc(INST))
+        self.assertEqual(b.browse_names(b.client()), [INST])
+        for bad_json in (b"{}", b"[]", b'{"peers": null}'):
+            b.write("live-peers.json", bad_json)
+            _peers, err = db.load_live_peers_checked(b.base)
+            self.assertIsNotNone(err, bad_json)
+            self.assertEqual(b.browse_names(b.client()), [INST])
+        # bool port in live-peers.json must fall back to 18883, never port 1
+        b.write("live-peers.json", json.dumps({"peers": [primary_doc(port=True)]}))
+        peers, err = db.load_live_peers_checked(b.base)
+        self.assertIsNone(err)
+        self.assertEqual(peers[INST]["port"], 18883)
+        # corrupt live-primary.json when live-peers.json is absent sets bad
+        (b.base / "local" / "live-peers.json").unlink()
+        b.write("live-primary.json", b"{not-json")
+        self.assertIsNotNone(db.load_live_peers_checked(b.base)[1])
+
 
 if __name__ == "__main__":
     unittest.main()

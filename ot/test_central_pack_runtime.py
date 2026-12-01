@@ -68,6 +68,7 @@ class CentralPackRuntimeTests(unittest.TestCase):
             st_txt = st_conf.read_text(encoding="utf-8")
             rs_txt = rs_conf.read_text(encoding="utf-8")
             self.assertIn("accept = 0.0.0.0:18873", st_txt)
+            self.assertIn("ciphers = PSK:!kDHEPSK:!eNULL", st_txt)
             self.assertIn("exec = /usr/bin/rsync", st_txt)
             self.assertIn("rsync --daemon --config=", st_txt)
             self.assertIn("[fileSyncRoot]", rs_txt)

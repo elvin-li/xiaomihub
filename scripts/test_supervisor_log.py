@@ -100,6 +100,26 @@ class StderrLogCapTests(unittest.TestCase):
         self.assertFalse(th.is_alive())
         self.assertTrue(os.path.exists(self.path + ".1"))
 
+    def test_rotation_also_follows_matching_stdout_fd_without_touching_unrelated_fd(self) -> None:
+        fd_err = self._open_append()
+        fd_out = os.dup(fd_err)
+        self.addCleanup(lambda: os.close(fd_out) if _open(fd_out) else None)
+        other_path = os.path.join(self._td.name, "unrelated.log")
+        fd_other = os.open(other_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        self.addCleanup(lambda: os.close(fd_other) if _open(fd_other) else None)
+
+        cap = core_sup.StderrLogCap(self.path, CAP, fd_err, also_fds=(fd_out, fd_other))
+        for round_i in range(3):
+            os.write(fd_err, _lines(round_i * 20_000, 18_000))
+            self.assertTrue(cap.rotate_if_needed())
+            os.write(fd_out, f"stdout-after-rot-{round_i}\n".encode())
+            os.write(fd_other, f"other-{round_i}\n".encode())
+
+        # fd_out followed every rotation into the live log file (not .1 or an unlinked inode)
+        self.assertIn(b"stdout-after-rot-2\n", Path(self.path).read_bytes())
+        # unrelated fd was never touched
+        self.assertEqual(Path(other_path).read_bytes(), b"other-0\nother-1\nother-2\n")
+
 
 class LogCapWiringTests(unittest.TestCase):
     def test_active_only_when_stderr_is_the_apple_supervisor_log(self) -> None:

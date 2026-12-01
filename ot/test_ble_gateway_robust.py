@@ -320,7 +320,14 @@ class ExtractObjectsStreamTests(unittest.TestCase):
         )
 
     def test_rejected_values_and_deep_nesting_are_skipped_to_the_next_line(self) -> None:
-        for bad in (b'{"id":1,"v":NaN}', b'{"id":1,"v":1e999}', b"[" * 20000, b'{"id":1,"v":' + b"[" * 5000 + b"}"):
+        for bad in (
+            b'{"id":1,"v":NaN}',
+            b'{"id":1,"v":1e999}',
+            b"[" * 500,
+            b"[" * 20000,
+            b'{"id":1,"v":' + b"[" * 5000 + b"}",
+            b'{"id":1,"v":' + b"[" * 5000,
+        ):
             with self.subTest(bad=bad[:20]):
                 self.assertEqual(self._feed([bad + b'\n{"id":2}\n']), [{"id": 2}])
 
