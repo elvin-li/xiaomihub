@@ -92,5 +92,7 @@ export XH_MIIO_SPEC_RESPONDER="${XH_MIIO_SPEC_RESPONDER:-1}"
 export XH_NATIVE_OTA_HANDLER="${XH_NATIVE_OTA_HANDLER:-1}"
 export PYTHONDONTWRITEBYTECODE="1"
 export MALLOC_ARENA_MAX="2"
+# The supervisor keeps this file to ~1 MiB (+ one .1 copy); see StderrLogCap.
+export XH_SUPERVISOR_LOG="$LOGDIR/apple-supervisor.log"
 
 exec python3 -OO -u "$ROOT/scripts/supervisor.py" >>"$LOGDIR/apple-supervisor.log" 2>&1

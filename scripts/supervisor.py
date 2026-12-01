@@ -38,6 +38,8 @@ _UDP_TARGET_PORT = 54321
 _UDP_IDLE_TTL_S = 30.0
 _UDP_MAX_PEERS = 64
 _MAX_SPLICE_CLIENTS = 24
+_LOG_CAP_BYTES = 1024 * 1024
+_LOG_CAP_CHECK_S = 60.0
 
 
 def _write_line(stream, text: str) -> None:
@@ -373,6 +375,67 @@ class CentralTcpSplice:
             self._release()
 
 
+class StderrLogCap:
+    """Keep the file behind stderr (`exec ... >>file 2>&1`) from growing for ever.
+
+    At most `cap` bytes stay in `path` and the newest `cap` bytes before that in
+    `path.1`. Nothing is written per line: the size is read once per interval and
+    a rotation is one rename plus one dup2 (no line is lost, none is copied).
+    Only acts while `fd` really is `path`.
+    """
+
+    def __init__(self, path: str, cap: int = _LOG_CAP_BYTES, fd: int = 2) -> None:
+        self.path = path
+        self.cap = cap
+        self.fd = fd
+
+    def _is_path(self) -> bool:
+        try:
+            a, b = os.fstat(self.fd), os.stat(self.path)
+        except OSError:
+            return False
+        return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+    def trim_at_start(self) -> bool:
+        """An existing oversized file keeps only its newest `cap` bytes, in `path.1`."""
+        try:
+            size = os.stat(self.path).st_size
+        except OSError:
+            return False
+        if size <= self.cap or not self._is_path():
+            return False
+        tmp = f"{self.path}.1.tmp"
+        with open(self.path, "rb") as src:
+            src.seek(size - self.cap)
+            tail = src.read(self.cap)
+        nl = tail.find(b"\n")
+        if 0 <= nl < len(tail) - 1:
+            tail = tail[nl + 1 :]  # drop the line the cut went through
+        with open(tmp, "wb") as dst:
+            dst.write(tail)
+        os.replace(tmp, f"{self.path}.1")
+        os.truncate(self.path, 0)  # fd is O_APPEND: the next write lands at the new end
+        return True
+
+    def rotate_if_needed(self) -> bool:
+        try:
+            if os.fstat(self.fd).st_size <= self.cap or not self._is_path():
+                return False
+            os.replace(self.path, f"{self.path}.1")
+            new_fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        except OSError:
+            return False
+        try:
+            os.dup2(new_fd, self.fd)
+        finally:
+            os.close(new_fd)
+        return True
+
+    def serve(self, stop: threading.Event, interval: float = _LOG_CAP_CHECK_S) -> None:
+        while not stop.wait(interval):
+            self.rotate_if_needed()
+
+
 def _run_worker(fn, name: str, stop: threading.Event, *, fatal: bool = False) -> None:
     try:
         fn()
@@ -436,6 +499,18 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
     raw_geek = (os.environ.get("XH_GEEK_NGINX_PORT") or "").strip()
     if not raw_geek:
         raw_geek = str(hubconf.get("local.geek_ui_port", "18086") or "18086").strip()
+    log_path = (os.environ.get("XH_SUPERVISOR_LOG") or "").strip()
+    if log_path:
+        # Apple container: stderr is data/log/apple-supervisor.log on the host's disk.
+        log_cap = StderrLogCap(log_path)
+        try:
+            log_cap.trim_at_start()
+        except OSError as exc:
+            log(f"log cap: cannot trim {log_path}: {exc}")
+        threads.append(
+            threading.Thread(target=log_cap.serve, args=(stop,), name="log-cap", daemon=True)
+        )
+
     geek_port = int(raw_geek) if raw_geek.isascii() and raw_geek.isdigit() and 0 <= int(raw_geek) <= 65535 else 18086
 
     try:
