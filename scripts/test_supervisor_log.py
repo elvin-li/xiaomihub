@@ -101,6 +101,28 @@ class StderrLogCapTests(unittest.TestCase):
         self.assertTrue(os.path.exists(self.path + ".1"))
 
 
+class LogCapWiringTests(unittest.TestCase):
+    def test_active_only_when_stderr_is_the_apple_supervisor_log(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            logdir = Path(td) / "data" / "log"
+            logdir.mkdir(parents=True)
+            log = logdir / "apple-supervisor.log"
+            log.write_bytes(b"x\n")
+            fd = os.open(log, os.O_WRONLY | os.O_APPEND)
+            other = os.open(logdir / "other.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+            try:
+                env = {"XIAOMIHUB_ROOT": td}
+                cap = core_sup.log_cap_for_stderr(env, fd)
+                self.assertIsNotNone(cap)
+                self.assertEqual(cap.path, str(log))
+                self.assertIsNone(core_sup.log_cap_for_stderr(env, other))  # stderr is another file
+                self.assertIsNone(core_sup.log_cap_for_stderr({}, fd))  # no XIAOMIHUB_ROOT
+                self.assertIsNone(core_sup.log_cap_for_stderr({"XIAOMIHUB_ROOT": td + "/nope"}, fd))
+            finally:
+                os.close(fd)
+                os.close(other)
+
+
 def _open(fd: int) -> bool:
     try:
         os.fstat(fd)

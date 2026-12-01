@@ -436,6 +436,20 @@ class StderrLogCap:
             self.rotate_if_needed()
 
 
+def log_cap_for_stderr(environ, fd: int = 2) -> "StderrLogCap | None":
+    """The cap for `$XIAOMIHUB_ROOT/data/log/apple-supervisor.log`, when stderr is that file.
+
+    apple-container-init.sh starts PID 1 as `>>data/log/apple-supervisor.log 2>&1`
+    with XIAOMIHUB_ROOT=/work. No other launch mode has stderr on that file, so
+    no other mode is touched (and no new environment name is read).
+    """
+    root = (environ.get("XIAOMIHUB_ROOT") or "").strip()
+    if not root:
+        return None
+    cap = StderrLogCap(os.path.join(root, "data", "log", "apple-supervisor.log"), fd=fd)
+    return cap if cap._is_path() else None
+
+
 def _run_worker(fn, name: str, stop: threading.Event, *, fatal: bool = False) -> None:
     try:
         fn()
@@ -499,14 +513,13 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
         raw_geek = str(hubconf.get("local.geek_ui_port", "18086") or "18086").strip()
     geek_port = int(raw_geek) if raw_geek.isascii() and raw_geek.isdigit() and 0 <= int(raw_geek) <= 65535 else 18086
 
-    log_path = (os.environ.get("XH_SUPERVISOR_LOG") or "").strip()
-    if log_path:
+    log_cap = log_cap_for_stderr(os.environ)
+    if log_cap is not None:
         # Apple container: stderr is data/log/apple-supervisor.log on the host's disk.
-        log_cap = StderrLogCap(log_path)
         try:
             log_cap.trim_at_start()
         except OSError as exc:
-            log(f"log cap: cannot trim {log_path}: {exc}")
+            log(f"log cap: cannot trim {log_cap.path}: {exc}")
         threads.append(
             threading.Thread(target=log_cap.serve, args=(stop,), name="log-cap", daemon=True)
         )
