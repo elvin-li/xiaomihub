@@ -162,22 +162,25 @@ start_hostd() {
   [ "${XH_OTA_APPLY:-1}" = "0" ] && return 0
   stop_hostd
   mkdir -p "$ROOT/data/local" "$ROOT/data/log"
-  # hostd writes its important lines to $HOSTD_LOGFILE itself and keeps the rest
-  # in RAM (see hostd-log), so its stdout and stderr go nowhere.
+  # hostd keeps its routine lines in RAM (see hostd-log) and writes its important
+  # lines to $HOSTD_LOGFILE itself. Its stderr is that file until the RAM log is
+  # up, so an import error or a crash before that still reaches disk; stdout is
+  # nowhere.
   _pid="$(
     PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$ROOT/lib:$ROOT/lan:$ROOT/ot:$ROOT" XIAOMIHUB_ROOT="$ROOT" \
       python3 -c '
 import subprocess, sys
-p = subprocess.Popen(
-    sys.argv[1:],
-    stdin=subprocess.DEVNULL,
-    stdout=subprocess.DEVNULL,
-    stderr=subprocess.DEVNULL,
-    start_new_session=True,
-    close_fds=True,
-)
+with open(sys.argv[1], "ab") as logf:
+    p = subprocess.Popen(
+        sys.argv[2:],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=logf,
+        start_new_session=True,
+        close_fds=True,
+    )
 print(p.pid)
-' python3 -OO -u "$ROOT/lan/apple_hostd.py"
+' "$HOSTD_LOGFILE" python3 -OO -u "$ROOT/lan/apple_hostd.py"
   )"
   printf '%s\n' "$_pid" >"$HOSTD_PIDFILE"
   echo "apple-hostd: started (pid $_pid, important lines in $HOSTD_LOGFILE, all lines: apple-up.sh hostd-log)"

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import faulthandler
 import gc
 import ipaddress
 import json
@@ -108,26 +109,60 @@ def log(msg: str) -> None:
 LOG_SOCKET_NAME = "apple-hostd.log.sock"
 
 
+_CRASH_FILE = None  # keeps the faulthandler file object alive
+
+
+def _keep_crash_output_on_disk(disk_path: str):
+    """Point faulthandler at the disk log, then silence fd 2.
+
+    scripts/apple-up.sh starts hostd with stderr appended to data/log/apple-hostd.log,
+    so anything written before the Tee exists (an import error, a syntax error)
+    reaches disk. Once the Tee is installed, fd 2 would only repeat every routine
+    line there, so it goes to /dev/null, and a Python crash dump (faulthandler
+    writes straight to a descriptor) keeps a dup of the disk file. Only done when
+    fd 2 really is that file; a terminal or a pipe is left alone. Never raises.
+    """
+    global _CRASH_FILE
+    try:
+        a, b = os.fstat(2), os.stat(disk_path)
+        if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino):
+            return None
+        crash = os.fdopen(os.dup(2), "w")
+        faulthandler.enable(file=crash)
+        null = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(null, 2)
+        finally:
+            os.close(null)
+        _CRASH_FILE = crash
+        return crash
+    except Exception:  # noqa: BLE001 - fd 2 stays on the disk log
+        return None
+
+
 def _install_ramlog(root: Path):
     """Routine log lines live in RAM, important ones go to data/log/apple-hostd.log.
 
-    scripts/apple-up.sh starts hostd with stdout/stderr on /dev/null. The RAM
-    ring is served on data/local/apple-hostd.log.sock (`dump` / `follow`, see
-    lib/loglines.py and `apple-up.sh hostd-log`). Never raises; returns the
-    uninstall function or None.
+    scripts/apple-up.sh starts hostd with stdout on /dev/null and stderr appended
+    to that log. The RAM ring is served on data/local/apple-hostd.log.sock
+    (`dump` / `follow`, see lib/loglines.py and `apple-up.sh hostd-log`). If the
+    Tee cannot be installed, fd 2 stays on the disk log and every line reaches it
+    as before. Never raises; returns the uninstall function or None.
     """
     try:
         import loglines  # noqa: E402
 
+        disk_path = str(root / "data" / "log" / "apple-hostd.log")
         _ring, _server, uninstall = loglines.install(
-            str(root / "data" / "log" / "apple-hostd.log"),
+            disk_path,
             str(root / "data" / "local" / LOG_SOCKET_NAME),
         )
-        atexit.register(uninstall)
-        return uninstall
     except Exception as exc:  # noqa: BLE001 - logging must never stop the daemon
         _write_line(sys.stderr, f"[apple-hostd] ram log not installed: {type(exc).__name__}: {exc}\n")
         return None
+    _keep_crash_output_on_disk(disk_path)
+    atexit.register(uninstall)
+    return uninstall
 
 
 def _offline_env() -> str | None:

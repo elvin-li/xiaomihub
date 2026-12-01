@@ -157,12 +157,13 @@ class RamLogWiringTests(unittest.TestCase):
     def setUp(self) -> None:
         self.text = SCRIPT.read_text(encoding="utf-8")
 
-    def test_hostd_output_goes_nowhere_it_writes_its_important_lines_itself(self) -> None:
+    def test_hostd_stdout_goes_nowhere_and_stderr_stays_on_the_disk_log(self) -> None:
+        # stderr is the disk log until hostd's own RAM log is up (an import error
+        # or crash before that must reach disk); hostd then silences fd 2 itself.
         body = self.text[self.text.index("start_hostd() {") : self.text.index("do_down() {")]
-        code = "\n".join(ln for ln in body.splitlines() if not ln.lstrip().startswith("#"))
-        self.assertNotIn("HOSTD_LOGFILE", code.split("echo \"apple-hostd: started")[0])
         self.assertIn("stdout=subprocess.DEVNULL", body)
-        self.assertIn("stderr=subprocess.DEVNULL", body)
+        self.assertIn("stderr=logf", body)
+        self.assertIn('"$HOSTD_LOGFILE"', body)
         self.assertNotIn("subprocess.STDOUT", body)
 
     def test_status_and_logs_show_the_disk_files_and_the_ram_side(self) -> None:
