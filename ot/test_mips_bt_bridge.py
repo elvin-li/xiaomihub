@@ -441,5 +441,80 @@ class MipsMalformedInputTests(unittest.TestCase):
             hk.close()
 
 
+class MipsRemoteDeviceBoundsTests(unittest.TestCase):
+    """P1b F8: remote sub-device maps stay within the gateway cap and expire."""
+
+    def _hk(self, role: int = 1) -> _SocketPairBroker:
+        hk = _SocketPairBroker(bg.BleGatewayState(local_did="300000003"))
+        hk.complete_handshake()
+        hk.bridge.role = role
+        return hk
+
+    @staticmethod
+    def _keepalive(hk: _SocketPairBroker, gw: str, did: str, wall_ts: int = 1700000020) -> None:
+        hk.publish_mips(
+            "local/bt/rpcReq",
+            {"id": 1, "method": "_sync.ble_keep_alive", "params": [{"did": did, "rssi": -60}]},
+            msg_id=1,
+            version=gw,
+            wall_ts=wall_ts,
+        )
+        hk.drain_client()
+
+    def test_flood_of_distinct_gateway_versions_is_capped(self) -> None:
+        hk = self._hk()
+        try:
+            for i in range(100):
+                self._keepalive(hk, f"gw{i:06d}", f"d{i}")
+            self.assertLessEqual(len(hk.bridge._remote_devs), mbb._MAX_REMOTE_GWS)
+            # newest wins over oldest among unregistered senders
+            self.assertIn("gw000099", hk.bridge._remote_devs)
+            self.assertNotIn("gw000000", hk.bridge._remote_devs)
+        finally:
+            hk.close()
+
+    def test_registered_gateways_are_not_evicted_by_unregistered_ones(self) -> None:
+        hk = self._hk()
+        try:
+            for i in range(mbb._MAX_REMOTE_GWS):
+                gw = f"4000000{i:02d}"
+                hk.publish_mips(
+                    "local/bt/rpcReq",
+                    {"id": 1, "method": "local.gateway_info_report", "params": {"model": "m", "version": "v", "role": 2}},
+                    msg_id=1,
+                    version=gw,
+                )
+                self._keepalive(hk, gw, f"d{i}")
+            self.assertEqual(len(hk.bridge._remote_devs), mbb._MAX_REMOTE_GWS)
+            self._keepalive(hk, "stranger", "dX")
+            self.assertNotIn("stranger", hk.bridge._remote_devs)
+            self.assertEqual(len(hk.bridge._remote_devs), mbb._MAX_REMOTE_GWS)
+            self.assertIn("400000000", hk.bridge._remote_devs)
+        finally:
+            hk.close()
+
+    def test_oversized_gateway_version_is_not_tracked(self) -> None:
+        hk = self._hk()
+        try:
+            self._keepalive(hk, "g" * 4000, "dA")
+            self.assertEqual(hk.bridge._remote_devs, {})
+        finally:
+            hk.close()
+
+    def test_stale_remote_devices_expire_and_go_offline_on_primary(self) -> None:
+        hk = self._hk(1)
+        try:
+            self._keepalive(hk, "400000004", "blt.3.old", wall_ts=1_000_000)
+            self._keepalive(hk, "400000005", "blt.3.new", wall_ts=1_000_000 + mbb._REMOTE_DEV_TTL_S)
+            hk.drain_client()
+            hk.bridge.tick(10.0, 1_000_000 + mbb._REMOTE_DEV_TTL_S + 1)
+            self.assertNotIn("400000004", hk.bridge._remote_devs)
+            self.assertIn("400000005", hk.bridge._remote_devs)
+            offline = [json.loads(m.payload) for _, t, m in hk.drain_client() if t == "local/bt/devOffline" and m]
+            self.assertEqual(offline, [{"did": "blt.3.old"}])
+        finally:
+            hk.close()
+
+
 if __name__ == "__main__":
     unittest.main()

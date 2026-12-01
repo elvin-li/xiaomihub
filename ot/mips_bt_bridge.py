@@ -74,6 +74,11 @@ _MAX_RX_BYTES = 256 * 1024
 _MAX_INFLIGHT = 128
 _MAX_REMOTE_GWS = 32
 _MAX_REMOTE_DEVS = 512
+_MAX_SRC_GW_LEN = 64
+# A Secondary refreshes its list at the keep-alive interval we hand back (1200 s);
+# a map nobody has refreshed for six of those belongs to a gateway that is gone.
+_REMOTE_DEV_TTL_S = 7200
+_REMOTE_SWEEP_S = 60
 
 _MQTT_KEEPALIVE_S = 30
 _MQTT_PING_S = 15.0
@@ -236,6 +241,7 @@ class MipsBtBridge:
         self._announced_local_dids: set[str] = set()
         self._remote_gws: dict[str, dict] = {}  # gw_did -> gateway_info
         self._remote_devs: dict[str, dict[str, tuple[int, int, int]]] = {}  # gw_did -> {did: (ctype, rssi, wall_ts)}
+        self._last_remote_sweep: int = 0
 
     @property
     def connected(self) -> bool:
@@ -560,11 +566,53 @@ class MipsBtBridge:
                             {"did": did, "method": method, "params": params},
                         )
 
+    def _remote_map(self, src_gw: str) -> dict[str, tuple[int, int, int]] | None:
+        """The device map of a remote gateway, created within the same cap as _remote_gws.
+
+        `src_gw` is the `version` string of whatever published on the bus, so an
+        unbounded set of names; gateway_info_report already holds that set to
+        _MAX_REMOTE_GWS and the keep-alive path has to as well. At the cap an
+        unregistered gateway's map is evicted first (oldest first); when every
+        slot is a registered gateway the newcomer is simply not tracked.
+        """
+        rmap = self._remote_devs.get(src_gw)
+        if rmap is not None:
+            return rmap
+        if len(src_gw) > _MAX_SRC_GW_LEN:
+            return None
+        if len(self._remote_devs) >= _MAX_REMOTE_GWS:
+            victim = next((k for k in self._remote_devs if k not in self._remote_gws), None)
+            if victim is None:
+                return None
+            del self._remote_devs[victim]
+        rmap = self._remote_devs[src_gw] = {}
+        return rmap
+
+    def _sweep_remote_devs(self, now_wall: int) -> None:
+        """Forget remote sub-devices (and empty maps) not refreshed within _REMOTE_DEV_TTL_S."""
+        if now_wall <= 0 or (now_wall - self._last_remote_sweep) < _REMOTE_SWEEP_S:
+            return
+        self._last_remote_sweep = now_wall
+        cutoff = now_wall - _REMOTE_DEV_TTL_S
+        gone: list[str] = []
+        for gw in list(self._remote_devs):
+            rmap = self._remote_devs[gw]
+            for did in [d for d, (_c, _r, ts) in rmap.items() if ts < cutoff]:
+                del rmap[did]
+                gone.append(did)
+            if not rmap:
+                del self._remote_devs[gw]
+        if self.role == 1:
+            for did in gone:
+                if did not in self._announced_local_dids and not self._is_did_on_any_remote(did):
+                    self._publish_mips("local/bt/devOffline", {"did": did})
+
     def _is_did_on_any_remote(self, did: str) -> bool:
         return any(did in devs for devs in self._remote_devs.values())
 
     def tick(self, now: float, wall_ts: int) -> list[dict]:
         """Maintain MIPS broker connection, keepalive PINGREQ, role discovery, and periodic re-report."""
+        self._sweep_remote_devs(wall_ts)
         if self._sock is None:
             self._try_connect(now)
             return []
@@ -954,8 +1002,8 @@ class MipsBtBridge:
         if method in ("_sync.ble_keep_alive", "_sync.ble_mesh_keep_alive") and is_remote:
             ctype = 6 if method == "_sync.ble_keep_alive" else 16
             params = obj.get("params")
-            rmap = self._remote_devs.setdefault(src_gw, {})
-            if isinstance(params, list):
+            rmap = self._remote_map(src_gw)
+            if rmap is not None and isinstance(params, list):
                 for item in params[:32]:
                     if not isinstance(item, dict):
                         continue
