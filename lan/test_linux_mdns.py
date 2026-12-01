@@ -242,6 +242,23 @@ class LivenessReconfirmTests(unittest.TestCase):
             self.assertEqual(state.peers(), {})
             self.assertEqual(tracker.pending, {})
 
+    def test_a_flapping_path_is_reconfirmed_once_per_repeat_interval(self) -> None:
+        # R-elect-b fix B: fail, fail, ok repeated must not restart the floor.
+        tracker = linux_mdns.LivenessTracker()
+        sent: list = []
+        state = self._state(100.0)
+        with unittest.mock.patch.object(linux_mdns, "log", lambda _m: None):
+            ts = 100.0
+            for cycle in range(10):
+                for ok in (False, False, True):
+                    self._announce(state, ts)  # it answers mDNS throughout
+                    tracker.check(state, ts, lambda ip, port, ok=ok: ok, lambda q, t: sent.append(t))
+                    tracker.expire(state, ts + 0.5, lambda q, t: sent.append(t))
+                    ts += 8.0
+        self.assertLess(ts - 100.0, 300.0)
+        self.assertEqual(len(sent), 2, sent)  # one SRV + PTR pair
+        self.assertIn(self.INST, state.peers())
+
     def test_a_reachable_primary_is_never_queried(self) -> None:
         state = self._state(100.0)
         tracker = linux_mdns.LivenessTracker()

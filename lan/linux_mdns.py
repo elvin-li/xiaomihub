@@ -438,12 +438,15 @@ class LivenessTracker:
         live = state.peers()
         for inst in [k for k in self.fail_counts if k not in live]:
             self.fail_counts.pop(inst, None)
+        for inst in [k for k in self.last_start if k not in live]:
+            self.last_start.pop(inst, None)
         for inst, peer in live.items():
             if peer.role_byte != 0x14:
                 continue
             if probe(peer.ip, peer.port):
+                # Only the failure count: one success must not reset the
+                # repeat floor, or a flapping path is reconfirmed every cycle.
                 self.fail_counts.pop(inst, None)
-                self.last_start.pop(inst, None)
                 continue
             fails = self.fail_counts.get(inst, 0) + 1
             self.fail_counts[inst] = fails
