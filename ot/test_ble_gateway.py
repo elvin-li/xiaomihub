@@ -1198,5 +1198,69 @@ class MeshQueryFlushTimingTests(unittest.TestCase):
         self.assertEqual(st.select_timeout(-5000.0), 1.0)
 
 
+class PreloadMeshCacheTest(unittest.TestCase):
+    def test_preload_mesh_cache_registers_devices_and_rules_and_publishes_to_link(self):
+        import json
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "bt_service_rpc.db"
+            con = sqlite3.connect(db)
+            con.execute("CREATE TABLE _sync_ble_mesh_query_dev (req TEXT, offset INTEGER, ack TEXT, timeout INTEGER)")
+            con.execute("CREATE TABLE _sync_ble_mesh_format_rules (req TEXT, offset INTEGER, ack TEXT, timeout INTEGER)")
+            con.execute(
+                "INSERT INTO _sync_ble_mesh_query_dev VALUES (?, ?, ?, ?)",
+                (
+                    "{}",
+                    0,
+                    json.dumps({
+                        "result": {
+                            "did": "1049567818",
+                            "mac": "AA:BB:CC:DD:EE:01",
+                            "pdid": 3169,
+                            "pri_address": 42,
+                            "ele_num": 1,
+                        }
+                    }),
+                    0,
+                ),
+            )
+            con.execute(
+                "INSERT INTO _sync_ble_mesh_format_rules VALUES (?, ?, ?, ?)",
+                (
+                    "3169",
+                    0,
+                    json.dumps({
+                        "result": {
+                            "pdid": 3169,
+                            "total": 1,
+                            "key": ["siid", "piid", "format", "intvl", "delta", "index", "notify"],
+                            "value": [[2, 1, "bool", 86400, 1, 0, "8204"]],
+                        }
+                    }),
+                    0,
+                ),
+            )
+            con.commit()
+            con.close()
+
+            st = bg.BleGatewayState(local_did="100000001")
+            st.mesh_enabled = True
+            with unittest.mock.patch.object(bg.unihome_link, "server") as mock_srv_fn:
+                srv = unittest.mock.MagicMock()
+                mock_srv_fn.return_value = srv
+                added = st.preload_mesh_cache(123.0, db_path=db)
+                self.assertEqual(added, 1)
+                self.assertIn("1049567818", st.mesh.devices_by_did)
+                self.assertIn(3169, st._mesh_rules_fetched)
+                srv.publish_mesh_props.assert_called_once_with(
+                    did="1049567818", pdid=3169, rssi=-75, props=[],
+                )
+                # Idempotent on second call
+                self.assertEqual(st.preload_mesh_cache(124.0, db_path=db), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

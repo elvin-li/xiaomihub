@@ -622,6 +622,7 @@ class BleGatewayState:
         self.events_sent: int = 0
         self.keepalives_sent: int = 0
         self.last_event_ts: int = 0
+        self._preload_cache: bool = False
         self.pending_proxy_tx: list[bytes] = []
         self.pending_scanner_ops: list[dict] = []
 
@@ -677,6 +678,36 @@ class BleGatewayState:
                 self.prov.clear()
                 self.pending_scanner_ops.clear()
         return self.enabled != prev_ble, (self.mesh_enabled != prev_mesh or self.mesh_prov_enabled != prev_prov)
+
+    def preload_mesh_cache(self, now: float, *, db_path: Path | None = None) -> int:
+        """Seed all cached BLE Mesh nodes & format rules from bt_service_rpc.db."""
+        if not self.mesh_enabled:
+            return 0
+        mesh_devs, fmt_rules = ha_mqtt.load_bt_mesh_cache(db_path)
+        for rule in fmt_rules:
+            pdid = rule.get("pdid")
+            loaded, total = self.mesh.load_format_rules(rule)
+            if isinstance(pdid, int) and not isinstance(pdid, bool) and total > 0 and loaded >= total:
+                self._mesh_rules_fetched.add(pdid)
+        added = 0
+        srv = unihome_link.server()
+        for doc in mesh_devs:
+            did = str(doc.get("did") or "").strip()
+            if not did or did in self.mesh.devices_by_did:
+                continue
+            dev = self.mesh.register_device(doc, now=now, rssi=-75)
+            if dev is None:
+                continue
+            srv.publish_mesh_props(
+                did=dev.did,
+                pdid=dev.pdid,
+                rssi=dev.last_rssi,
+                props=[],
+            )
+            added += 1
+        if added > 0:
+            log(f"preloaded {added} cached BLE Mesh node(s) from bt_service_rpc.db")
+        return added
 
     def _trim_inflight(self) -> None:
         """Keep at most _MAX_INFLIGHT unanswered requests by forgetting the oldest.
@@ -1131,6 +1162,8 @@ class BleGatewayState:
                 if self.mesh_enabled:
                     if self.mesh.load_ctl_info(result, seq_seed=max(1, wall_ts)):
                         log("Mesh 1.0/2.0 keys loaded in RAM (NetworkID verified; GATT Proxy ready)")
+                        if self._preload_cache:
+                            self.preload_mesh_cache(now)
                         out.append(self.build_props_rpc())
                     else:
                         log(f"Mesh ctl_info load failed: {self.mesh.last_error}")
@@ -2157,6 +2190,7 @@ def serve_forever(
     mesh_listen_port = _mesh_port()
     started_mono = time.monotonic()
     state = BleGatewayState(local_did=_read_local_did())
+    state._preload_cache = True
     state._started_at = started_mono
     state.apply_config(ble_config.load_config())
     mips_bridge = mips_bt_bridge.MipsBtBridge(
@@ -2191,6 +2225,8 @@ def serve_forever(
     ha_mqtt.bridge().reload_config()
     unihome_link.server().set_mesh_command_handler(_enqueue_ha_mesh_cmd)
     unihome_link.server().reload_config()
+    if state.mesh_enabled:
+        state.preload_mesh_cache(started_mono)
 
     def _sync_local_sockets() -> None:
         nonlocal udp_sock, mesh_srv, mesh_cli, mesh_buf, last_mesh_cfg_sent

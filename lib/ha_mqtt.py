@@ -114,6 +114,74 @@ def devinfo_db_path(override: str | Path | None = None) -> Path | None:
     return repo_root() / "data" / "share" / "custom" / "devInfo" / "devInfo.db"
 
 
+def bt_service_rpc_db_path(override: str | Path | None = None) -> Path | None:
+    if override is not None:
+        raw = str(override).strip()
+        return Path(raw) if raw else None
+    env_db = os.environ.get("XH_BT_RPC_DB_PATH")
+    if env_db is not None:
+        raw = env_db.strip()
+        return Path(raw) if raw else None
+    data_dir = (os.environ.get("XH_DATA_DIR") or "").strip()
+    if data_dir:
+        return Path(data_dir) / "share" / "custom" / "bt_service" / "bt_service_rpc.db"
+    return repo_root() / "data" / "share" / "custom" / "bt_service" / "bt_service_rpc.db"
+
+
+def load_bt_mesh_cache(
+    db_path: Path | None = None,
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    """Read cached BLE Mesh nodes and format rules from bt_service_rpc.db (read-only)."""
+    path = db_path if db_path is not None else bt_service_rpc_db_path()
+    if path is None:
+        return [], []
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return [], []
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return [], []
+    try:
+        import sqlite3
+    except ImportError:
+        return [], []
+
+    def _parse_rows(rows: list[tuple[object]]) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        for (raw,) in rows:
+            if not isinstance(raw, (str, bytes)):
+                continue
+            try:
+                doc = json.loads(raw)
+            except (ValueError, UnicodeDecodeError):
+                continue
+            res = doc.get("result") if isinstance(doc, dict) else None
+            if isinstance(res, dict):
+                out.append(res)
+        return out
+
+    uri = f"file:{urllib.parse.quote(str(path))}?mode=ro"
+    mesh_devs: list[dict[str, object]] = []
+    fmt_rules: list[dict[str, object]] = []
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+        try:
+            for tbl, dst in (
+                ("_sync_ble_mesh_query_dev", mesh_devs),
+                ("_sync_ble_mesh_format_rules", fmt_rules),
+            ):
+                try:
+                    rows = conn.execute(f"SELECT ack FROM {tbl} LIMIT 512").fetchall()
+                except sqlite3.Error:
+                    continue
+                dst.extend(_parse_rows(rows))
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return [], []
+    return mesh_devs, fmt_rules
+
+
 def _unquote_devinfo(val: object, max_len: int = 128) -> str:
     if not isinstance(val, str):
         return ""
