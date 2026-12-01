@@ -99,6 +99,61 @@ def log(msg: str) -> None:
     write_line(sys.stderr, f"[central-pack] {clean}\n")
 
 
+_LOG_EVERY_S = 30.0
+_log_last: dict[str, float] = {}
+
+
+def log_limited(key: str, msg: str, every: float = _LOG_EVERY_S) -> None:
+    """`log()` at most once per `every` seconds for each `key`."""
+    now = time.monotonic()
+    last = _log_last.get(key)
+    if last is not None and now - last < every:
+        return
+    if len(_log_last) > 256:
+        _log_last.clear()
+    _log_last[key] = now
+    log(msg)
+
+
+class RestartBackoff:
+    """Per-key restart gate: delay `first`, doubling to `cap`, reset after `healthy` s up."""
+
+    def __init__(self, first: float = 2.0, cap: float = 300.0, healthy: float = 600.0) -> None:
+        self.first = first
+        self.cap = cap
+        self.healthy = healthy
+        self._delay: dict[str, float] = {}
+        self._next: dict[str, float] = {}
+        self._since: dict[str, float] = {}
+
+    def started(self, key: str, now: float, gate: float = 0.0) -> None:
+        """Record a start that is not a retry; a restart is not due for `gate` s."""
+        self._since[key] = now
+        self._next[key] = now + gate
+
+    def due(self, key: str, now: float) -> bool:
+        return now >= self._next.get(key, 0.0)
+
+    def note_alive(self, key: str, now: float) -> None:
+        since = self._since.get(key)
+        if since is not None and now - since >= self.healthy:
+            self._delay.pop(key, None)
+
+    def restarted(self, key: str, now: float) -> float:
+        """Call on every restart attempt (even a failed one); returns the gate set."""
+        self.note_alive(key, now)
+        delay = self._delay.get(key, self.first)
+        self._next[key] = now + delay
+        self._delay[key] = min(delay * 2.0, self.cap)
+        self._since[key] = now
+        return delay
+
+    def forget(self, key: str) -> None:
+        self._delay.pop(key, None)
+        self._next.pop(key, None)
+        self._since.pop(key, None)
+
+
 def _rootfs_dir() -> Path:
     raw = (os.environ.get("XH_MIOT_ROOTFS") or "").strip()
     return Path(raw) if raw else Path("/opt/miot_rootfs")
@@ -544,7 +599,7 @@ class RunlevelSupervisor:
         self.current_level = "none"
         self.procs: dict[str, subprocess.Popen] = {}
         self._FallbackRsync: subprocess.Popen | None = None
-        self._next_restart: dict[str, float] = {}
+        self.backoff = RestartBackoff()
 
     def _spawn_service(self, name: str, stop: threading.Event) -> subprocess.Popen | None:
         rfs = self.rootfs
@@ -614,14 +669,17 @@ class RunlevelSupervisor:
         elif name == "lightgroup_service":
             cmd = _chroot_cmd(rfs, "/usr/bin/lightGroup_service")
         elif name == "autolocal_service":
-            subprocess.run(
-                _chroot_cmd(rfs, "/usr/bin/autolocal_upgrader.sh"),
-                env=self.chroot_env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=15.0,
-                check=False,
-            )
+            try:
+                subprocess.run(
+                    _chroot_cmd(rfs, "/usr/bin/autolocal_upgrader.sh"),
+                    env=self.chroot_env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=15.0,
+                    check=False,
+                )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                log_limited("autolocal-upgrader", f"autolocal_upgrader.sh did not finish: {exc!r}; starting autoLocal_service anyway")
             (self.data_dir / "local" / "autoLocal" / "log").mkdir(parents=True, exist_ok=True)
             cmd = _chroot_cmd(rfs, "/usr/bin/autoLocal_service", "--logPath", "/data/local/autoLocal/log")
         elif name == "autowebconfig_service":
@@ -641,6 +699,14 @@ class RunlevelSupervisor:
             stderr=subprocess.DEVNULL,
         )
 
+    def _spawn_guarded(self, name: str, stop: threading.Event) -> subprocess.Popen | None:
+        """`_spawn_service` that never raises: a failed start is logged and retried with backoff."""
+        try:
+            return self._spawn_service(name, stop)
+        except Exception as exc:  # noqa: BLE001 - one service must not stop the pack
+            log_limited(f"spawn:{name}", f"starting {name} failed: {exc!r}")
+            return None
+
     def apply_level(self, level: str, stop: threading.Event) -> None:
         if level not in RUNLEVEL_SERVICES:
             return
@@ -651,7 +717,7 @@ class RunlevelSupervisor:
         for name in reversed(list(self.procs.keys())):
             if name not in target_set:
                 _terminate(self.procs.pop(name, None))
-                self._next_restart.pop(name, None)
+                self.backoff.forget(name)
 
         # Start newly required services while keeping shared daemons untouched
         for name in target:
@@ -660,10 +726,13 @@ class RunlevelSupervisor:
             existing = self.procs.get(name)
             if existing is not None and existing.poll() is None:
                 continue
-            proc = self._spawn_service(name, stop)
+            proc = self._spawn_guarded(name, stop)
             if proc is not None:
                 self.procs[name] = proc
-                self._next_restart[name] = time.monotonic() + 1.5
+                self.backoff.started(name, time.monotonic(), 1.5)
+            else:
+                # a failed start is retried by reap_and_restart, behind the backoff
+                self.backoff.started(name, time.monotonic(), 0.0)
 
         self.current_level = level
 
@@ -675,14 +744,15 @@ class RunlevelSupervisor:
                 break
             proc = self.procs.get(name)
             if proc is not None and proc.poll() is None:
+                self.backoff.note_alive(name, now)
                 continue
-            if now < self._next_restart.get(name, 0.0):
+            if not self.backoff.due(name, now):
                 continue
-            log(f"restarting exited service {name} (level={self.current_level})")
-            new_proc = self._spawn_service(name, stop)
+            delay = self.backoff.restarted(name, now)
+            log(f"restarting exited service {name} (level={self.current_level}, next retry gate {delay:g}s)")
+            new_proc = self._spawn_guarded(name, stop)
             if new_proc is not None:
                 self.procs[name] = new_proc
-                self._next_restart[name] = now + 2.0
 
     def shutdown(self) -> None:
         for name in reversed(list(self.procs.keys())):
@@ -690,20 +760,22 @@ class RunlevelSupervisor:
         self.current_level = "none"
 
 
-def serve_forever(stop: threading.Event | None = None) -> int:
-    evt = stop if stop is not None else threading.Event()
-    rootfs = _rootfs_dir()
-    data_dir = _data_dir()
-    if not is_available(rootfs, ROOT):
-        log("central_software_pack unavailable or disabled; skipping")
-        return 0
+_START_BACKOFF_FIRST_S = 1.0
+_START_BACKOFF_CAP_S = 60.0
 
-    did = central_secondary.resolve_did(ROOT) or ""
-    lan_ip = (
-        os.environ.get("SIDECAR_LAN_IP")
-        or str(hubconf.get("local.host", "192.168.1.206") or "192.168.1.206")
-    ).strip()
 
+def _spawn_chroot_property_service(rootfs: Path, chroot_env: dict[str, str]) -> subprocess.Popen:
+    return subprocess.Popen(
+        _chroot_cmd(rootfs, "/usr/bin/property_service", "-l", "/etc/platform.conf", "-d", "/data/local/miio_prop/"),
+        env=chroot_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _run_pack(evt: threading.Event, rootfs: Path, data_dir: Path, did: str, lan_ip: str) -> None:
+    """One start-to-stop life of the pack. Raises when it cannot start; returns on `evt`."""
     prepare_rootfs(rootfs, data_dir, lan_ip)
 
     mips_proc: subprocess.Popen | None = None
@@ -718,6 +790,7 @@ def serve_forever(stop: threading.Event | None = None) -> int:
         "TZ": "Asia/Shanghai",
     }
     sup = RunlevelSupervisor(rootfs, data_dir, did, chroot_env)
+    gate = RestartBackoff()
 
     try:
         mips_proc = _start_native_mips_broker(rootfs)
@@ -731,25 +804,27 @@ def serve_forever(stop: threading.Event | None = None) -> int:
             pass
 
         syslog_proc = _start_native_syslogd(rootfs, chroot_env)
-        prop_proc = subprocess.Popen(
-            _chroot_cmd(rootfs, "/usr/bin/property_service", "-l", "/etc/platform.conf", "-d", "/data/local/miio_prop/"),
-            env=chroot_env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        prop_proc = _spawn_chroot_property_service(rootfs, chroot_env)
+        t0 = time.monotonic()
+        for key in ("mips_broker", "syslogd", "property_service"):
+            gate.started(key, t0)
 
         # Wait for property_service readiness before starting native http & runlevels
         ready_deadline = time.monotonic() + 10.0
         while time.monotonic() < ready_deadline and not evt.is_set():
-            r1 = subprocess.run(
-                _chroot_cmd(rootfs, "/usr/bin/mgetprop", "ro.sys.model"),
-                env=chroot_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                timeout=3.0,
-                check=False,
-            )
+            try:
+                r1 = subprocess.run(
+                    _chroot_cmd(rootfs, "/usr/bin/mgetprop", "ro.sys.model"),
+                    env=chroot_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.0,
+                    check=False,
+                )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                log_limited("mgetprop", f"mgetprop ro.sys.model failed: {exc!r}")
+                evt.wait(0.2)
+                continue
             if r1.returncode == 0 and r1.stdout.strip():
                 break
             evt.wait(0.2)
@@ -772,42 +847,53 @@ def serve_forever(stop: threading.Event | None = None) -> int:
                 f"native_http=on, native_stunnel=:{STUNNEL_PORT}, idle_rsync=0)"
             )
 
+        def restart_if_dead(key: str, proc: subprocess.Popen | None, label: str, start) -> subprocess.Popen | None:
+            now = time.monotonic()
+            if proc is not None and proc.poll() is None:
+                gate.note_alive(key, now)
+                return proc
+            if not gate.due(key, now):
+                return proc
+            delay = gate.restarted(key, now)
+            log(f"{label} exited; restarting (next retry gate {delay:g}s)")
+            try:
+                return start()
+            except Exception as exc:  # noqa: BLE001 - keep the loop alive, retry behind the gate
+                log_limited(f"restart:{key}", f"restarting {label} failed: {exc!r}")
+                return proc
+
+        def start_mips() -> subprocess.Popen:
+            new = _start_native_mips_broker(rootfs)
+            try:
+                os.chmod(sock_file, 0o777)
+            except OSError:
+                pass
+            return new
+
         last_reap = time.monotonic()
         while not evt.wait(0.25):
-            role_raw = _read_bytes_nofollow(role_file, 64).decode("utf-8", "replace").strip()
-            if role_raw in RUNLEVEL_SERVICES and role_raw != sup.current_level:
-                log(f"active gw_role -> {role_raw}")
-                sup.apply_level(role_raw, evt)
+            try:
+                role_raw = _read_bytes_nofollow(role_file, 64).decode("utf-8", "replace").strip()
+                if role_raw in RUNLEVEL_SERVICES and role_raw != sup.current_level:
+                    log(f"active gw_role -> {role_raw}")
+                    sup.apply_level(role_raw, evt)
 
-            now = time.monotonic()
-            if now - last_reap >= 2.0:
-                last_reap = now
-                if mips_proc.poll() is not None:
-                    log("native mips_broker exited; restarting")
-                    mips_proc = _start_native_mips_broker(rootfs)
-                    try:
-                        os.chmod(sock_file, 0o777)
-                    except OSError:
-                        pass
-                if syslog_proc.poll() is not None:
-                    syslog_proc = _start_native_syslogd(rootfs, chroot_env)
-                if prop_proc.poll() is not None:
-                    log("property_service exited; restarting")
-                    prop_proc = subprocess.Popen(
-                        _chroot_cmd(
-                            rootfs,
-                            "/usr/bin/property_service",
-                            "-l",
-                            "/etc/platform.conf",
-                            "-d",
-                            "/data/local/miio_prop/",
-                        ),
-                        env=chroot_env,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
+                now = time.monotonic()
+                if now - last_reap >= 2.0:
+                    last_reap = now
+                    mips_proc = restart_if_dead("mips_broker", mips_proc, "native mips_broker", start_mips)
+                    syslog_proc = restart_if_dead(
+                        "syslogd", syslog_proc, "syslogd", lambda: _start_native_syslogd(rootfs, chroot_env)
                     )
-                sup.reap_and_restart(evt)
+                    prop_proc = restart_if_dead(
+                        "property_service",
+                        prop_proc,
+                        "property_service",
+                        lambda: _spawn_chroot_property_service(rootfs, chroot_env),
+                    )
+                    sup.reap_and_restart(evt)
+            except Exception as exc:  # noqa: BLE001 - one bad iteration must not stop the pack
+                log_limited("pack-loop", f"pack loop iteration failed: {exc!r}")
     finally:
         http_stop.set()
         sup.shutdown()
@@ -816,6 +902,35 @@ def serve_forever(stop: threading.Event | None = None) -> int:
         for p in (prop_proc, syslog_proc, mips_proc):
             _terminate(p)
         log("stopped")
+
+
+def serve_forever(stop: threading.Event | None = None) -> int:
+    evt = stop if stop is not None else threading.Event()
+    rootfs = _rootfs_dir()
+    data_dir = _data_dir()
+    if not is_available(rootfs, ROOT):
+        log("central_software_pack unavailable or disabled; skipping")
+        return 0
+
+    did = central_secondary.resolve_did(ROOT) or ""
+    lan_ip = (
+        os.environ.get("SIDECAR_LAN_IP")
+        or str(hubconf.get("local.host", "192.168.1.206") or "192.168.1.206")
+    ).strip()
+
+    delay = _START_BACKOFF_FIRST_S
+    while not evt.is_set():
+        began = time.monotonic()
+        try:
+            _run_pack(evt, rootfs, data_dir, did, lan_ip)
+            break
+        except Exception as exc:  # noqa: BLE001 - a start failure is retried, never fatal
+            if time.monotonic() - began >= _START_BACKOFF_CAP_S:
+                delay = _START_BACKOFF_FIRST_S
+            log_limited("pack-start", f"central pack failed: {exc!r}; restarting in {delay:g}s")
+            if evt.wait(delay):
+                break
+            delay = min(delay * 2.0, _START_BACKOFF_CAP_S)
     return 0
 
 
