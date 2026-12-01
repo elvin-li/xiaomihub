@@ -26,6 +26,7 @@ ot/apple_ota_apply.py) with one lightweight Python process:
 """
 from __future__ import annotations
 
+import atexit
 import base64
 import gc
 import ipaddress
@@ -102,6 +103,31 @@ def _write_line(stream, text: str) -> None:
 
 def log(msg: str) -> None:
     _write_line(sys.stderr, f"[apple-hostd] {msg}\n")
+
+
+LOG_SOCKET_NAME = "apple-hostd.log.sock"
+
+
+def _install_ramlog(root: Path):
+    """Routine log lines live in RAM, important ones go to data/log/apple-hostd.log.
+
+    scripts/apple-up.sh starts hostd with stdout/stderr on /dev/null. The RAM
+    ring is served on data/local/apple-hostd.log.sock (`dump` / `follow`, see
+    lib/loglines.py and `apple-up.sh hostd-log`). Never raises; returns the
+    uninstall function or None.
+    """
+    try:
+        import loglines  # noqa: E402
+
+        _ring, _server, uninstall = loglines.install(
+            str(root / "data" / "log" / "apple-hostd.log"),
+            str(root / "data" / "local" / LOG_SOCKET_NAME),
+        )
+        atexit.register(uninstall)
+        return uninstall
+    except Exception as exc:  # noqa: BLE001 - logging must never stop the daemon
+        _write_line(sys.stderr, f"[apple-hostd] ram log not installed: {type(exc).__name__}: {exc}\n")
+        return None
 
 
 def _offline_env() -> str | None:
@@ -1114,6 +1140,9 @@ def main(argv: list[str] | None = None) -> int:
         _write_line(sys.stderr, USAGE + "\n")
         return 2
 
+    if argv is None:
+        _install_ramlog(_repo_root())
+
     offline = _offline_env()
     if offline:
         log(f"offline mode is pinned ({offline}); exiting")
@@ -1131,6 +1160,7 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError:
         pass
 
+    log(f"started pid={os.getpid()}")
     root = _repo_root()
     prod_host = str(hubconf.get("production.host", "192.168.1.202") or "192.168.1.202").strip()
     miwifi_host = str(hubconf.get("lan_plane.miwifi_hostname", "MiWiFi-RD08-0206") or "MiWiFi-RD08-0206").strip()
