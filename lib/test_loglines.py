@@ -9,6 +9,7 @@ import io
 import os
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -520,6 +521,40 @@ class RepeatAndSizeTests(unittest.TestCase):
         tee.write("[x] error other\n")
         self.assertNotIn("not written", d.read())
         self.assertIn("error other", d.read())
+
+    def test_a_count_never_follows_a_line_the_limit_kept_off_disk(self):
+        d = _Disk(self)
+        tee = Tee(io.StringIO(), d.path, per_minute=2, clock=lambda: self.now[0])
+        self.addCleanup(tee.close_disk)
+        tee.write("[x] error 1\n")
+        tee.write("[x] error 2\n")
+        for _ in range(3):
+            tee.write("[x] error dropped\n")  # over the limit: RAM only
+        self.now[0] += 61
+        tee.write("[x] error next\n")
+        text = d.read()
+        self.assertNotIn("repeated", text)  # "error 2" did not repeat
+        self.assertIn("3 important lines not written", text)
+
+    def test_a_crash_dump_after_two_rotations_lands_in_the_live_file(self):
+        d = _Disk(self)
+        code = (
+            "import sys, faulthandler\n"
+            "sys.path.insert(0, %r)\n"
+            "import loglines\n"
+            "tee = loglines.Tee(open(%r, 'w'), %r, cap=50)\n"
+            "assert tee.crash_dumps_to_disk()\n"
+            "tee._disk.check_s = 0\n"
+            "tee._disk._next_check = 0\n"
+            "for i in range(6):\n"
+            "    tee.write('[x] restarting %%d %%s\\n' %% (i, 'y' * 40))\n"
+            "faulthandler._sigsegv()\n"
+        ) % (os.path.dirname(loglines.__file__), os.devnull, d.path)
+        r = subprocess.run([sys.executable, "-c", code], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        self.assertLess(r.returncode, 0)
+        self.assertTrue(os.path.exists(d.path + ".1"))
+        self.assertIn("Fatal Python error", d.read())
 
     def test_an_identical_traceback_block_is_counted_too(self):
         for _ in range(3):

@@ -14,7 +14,7 @@ pure-native / ~95 MB PSS with full de-shelled central_software_pack, zero nginx)
 """
 from __future__ import annotations
 
-import faulthandler
+import atexit
 import gc
 import os
 import selectors
@@ -504,13 +504,11 @@ def install_ram_log(environ, fd: int = 1, paths=_RAM_LOG_PATHS):
         return cap, None
     try:
         a, b = os.fstat(2), os.fstat(fd)
-        if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino):
-            crash = os.fdopen(os.dup(2), "w")
-            faulthandler.enable(file=crash)
-            _CRASH_FILE = crash
+        if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino) and sys.stderr.crash_dumps_to_disk():
+            _CRASH_FILE = sys.stderr
             os.dup2(fd, 2)
             cap.alias_fds = (2,)
-    except OSError as exc:
+    except Exception as exc:  # noqa: BLE001 - never raises: fd 2 stays on the disk log
         _write_line(sys.stderr, f"[supervisor] crash log not redirected: {type(exc).__name__}: {exc}\n")
     return cap, uninstall
 
@@ -540,6 +538,11 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
     # until the install. Installed before the imports below so that nothing
     # captures the plain stream first. Any other launch mode is left alone.
     ram_cap, uninstall_log = install_ram_log(os.environ)
+    if uninstall_log is not None:
+        # atexit, not the finally below: an exception escaping main() must still
+        # find the Tee's excepthook (it runs before atexit), or its traceback
+        # lands only in the RAM file, which dies with the container.
+        atexit.register(uninstall_log)
 
     os.environ.setdefault("LUCI_BIND", "0.0.0.0")
     os.environ.setdefault("XH_TBUS_BIND", "0.0.0.0")
@@ -886,10 +889,9 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
             except Exception:
                 pass
         for t in threads:
-            t.join(timeout=2.0)
+            if t.ident is not None:  # a start-up failure leaves some never started
+                t.join(timeout=2.0)
         log("stopped")
-        if uninstall_log is not None:
-            uninstall_log()
     return 0
 
 

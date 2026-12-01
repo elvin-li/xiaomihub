@@ -273,5 +273,42 @@ def _open(fd: int) -> bool:
         return False
 
 
+_MAIN_FAILS_SCRIPT = r"""
+import sys
+sys.path[:0] = [%(lib)r, %(scripts)r, %(root)r + "/ot", %(root)r + "/lan", %(root)r + "/luci", %(root)r]
+import supervisor as sv
+sv.install_ram_log.__defaults__ = (1, (sys.argv[1],))
+import ot.run as ot_run
+ot_run.vendor_ot_wanted = lambda: True
+def boom():
+    raise FileNotFoundError(2, "No such file or directory", "/opt/miot_rootfs/bin/miio_client")
+ot_run._start_miio_client = boom
+sys.argv = [sys.argv[0]]
+raise SystemExit(sv.main())
+"""
+
+
+class MainFailureTests(unittest.TestCase):
+    """An exception escaping supervisor.main() after the install reaches data/log (R-ramlog3 Q1b)."""
+
+    def test_a_start_up_exception_is_whole_on_disk(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "data", "log"))
+            os.makedirs(os.path.join(td, "data", "local"))
+            ram = os.path.join(td, "ram.log")
+            disk = os.path.join(td, "data", "log", "apple-supervisor.log")
+            code = _MAIN_FAILS_SCRIPT % {"lib": str(ROOT / "lib"), "scripts": str(ROOT / "scripts"), "root": str(ROOT)}
+            env = {"PATH": "/usr/bin:/bin", "HOME": td, "XIAOMIHUB_ROOT": td, "IDENTITY_DIR": os.path.join(td, "id")}
+            with open(ram, "ab") as ramf, open(disk, "ab") as diskf:
+                r = subprocess.run([sys.executable, "-c", code, ram], env=env, stdin=subprocess.DEVNULL,
+                                   stdout=ramf, stderr=diskf, timeout=60)
+            self.assertEqual(r.returncode, 1)
+            text = Path(disk).read_text()
+            self.assertIn("in main", text)
+            self.assertIn("FileNotFoundError: [Errno 2] No such file or directory: '/opt/miot_rootfs/bin/miio_client'", text)
+            self.assertNotIn("cannot join thread", text)
+            self.assertIn("[supervisor] stopped", text)
+
+
 if __name__ == "__main__":
     unittest.main()

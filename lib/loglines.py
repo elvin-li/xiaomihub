@@ -21,6 +21,7 @@ Stdlib only; runs on the Mac's /usr/bin/python3 (3.9).
 from __future__ import annotations
 
 import collections
+import faulthandler
 import os
 import re
 import select
@@ -129,11 +130,24 @@ class _DiskLog:
         self._repeats = 0
         self._next_check = 0.0
         self.bytes_written = 0
+        self.crash_dumps = False  # faulthandler follows this file across reopen/rotation
+        self._crash_fd = -1
 
     def _open(self) -> int:
         if self._fd < 0:
             self._fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+            if self.crash_dumps:
+                self._arm_crash_dumps()
         return self._fd
+
+    def _arm_crash_dumps(self) -> None:
+        # A dup of its own: _close_fd() may close self._fd, and faulthandler would
+        # then hold a number the next socket or file could get.
+        new = os.dup(self._fd)
+        faulthandler.enable(file=new)
+        old, self._crash_fd = self._crash_fd, new
+        if old >= 0:
+            os.close(old)
 
     def _append(self, data: bytes) -> None:
         os.write(self._open(), data)
@@ -179,7 +193,6 @@ class _DiskLog:
                 self._last_seen = now
                 return
             self._flush_repeats(now)
-            self._last, self._last_seen, self._run_start = line, now, now
             if block:
                 if self._blocks >= BLOCKS_PER_MIN:
                     self._dropped += 1
@@ -191,6 +204,8 @@ class _DiskLog:
             self._rotate_if_needed(now)
             self._written += 1
             self._append(line.encode("utf-8", "backslashreplace"))
+            # Only a line that is on disk can be "the previous line" of a count.
+            self._last, self._last_seen, self._run_start = line, now, now
         except (OSError, ValueError):
             # Disk full, read-only, directory gone: logging goes on in RAM.
             self._fd = self._close_fd()
@@ -350,6 +365,25 @@ class Tee:
                 self._partial = ""
             if self._disk is not None:
                 self._disk.close()
+
+    def crash_dumps_to_disk(self) -> bool:
+        """Point faulthandler at the disk log, and keep it there after a rotation.
+
+        Without this a dump written after the second rotation lands in an
+        unlinked inode. False (faulthandler untouched) when there is no disk log
+        or it cannot be opened. Never raises.
+        """
+        if self._disk is None:
+            return False
+        with self._lock:
+            try:
+                self._disk.crash_dumps = True
+                self._disk._fd = self._disk._close_fd()
+                self._disk._open()
+                return True
+            except (OSError, ValueError, RuntimeError):
+                self._disk.crash_dumps = False
+                return False
 
     @property
     def disk_bytes(self) -> int:

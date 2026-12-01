@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import atexit
 import base64
-import faulthandler
 import gc
 import ipaddress
 import json
@@ -127,15 +126,15 @@ def _keep_crash_output_on_disk(disk_path: str):
         a, b = os.fstat(2), os.stat(disk_path)
         if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino):
             return None
-        crash = os.fdopen(os.dup(2), "w")
-        faulthandler.enable(file=crash)
+        if not sys.stderr.crash_dumps_to_disk():
+            return None
         null = os.open(os.devnull, os.O_WRONLY)
         try:
             os.dup2(null, 2)
         finally:
             os.close(null)
-        _CRASH_FILE = crash
-        return crash
+        _CRASH_FILE = sys.stderr
+        return sys.stderr
     except Exception:  # noqa: BLE001 - fd 2 stays on the disk log
         return None
 
