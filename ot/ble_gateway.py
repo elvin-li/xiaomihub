@@ -97,6 +97,10 @@ _DEFAULT_AUTH_TTL_S = 1800.0
 _DEFAULT_PROD_TTL_S = 1800.0
 _QUERY_BATCH_INTERVAL_S = 2.0
 _MESH_QUERY_INTERVAL_S = 1.0
+# The loop's select() pause: never longer than this (the loop's own timers are
+# polled on it), shorter when a Mesh query flush falls due sooner.
+_SELECT_MAX_S = 1.0
+_SELECT_MIN_S = 0.02
 _MESH_RPC_TIMEOUT_S = 3.0
 _MESH_GET_TIMEOUT_S = 2.5
 _MAX_PENDING_MESH_QUERIES = 32
@@ -122,6 +126,93 @@ _drop_log = RateLimitedLog(log, burst=3, window=60.0)
 # holds for _LINK_STABLE_S gets one line of its own (see serve_forever()).
 _conn_log = RateLimitedLog(log, burst=1, window=60.0)
 _LINK_STABLE_S = 10.0
+# Mesh GATT Proxy up/down lines: one of each per minute however fast the proxy
+# flaps (the suppressed count is logged when the window closes), and one line
+# when the proxy has held for _LINK_STABLE_S after short-lived connections.
+_proxy_up_log = RateLimitedLog(log, burst=1, window=60.0)
+_proxy_down_log = RateLimitedLog(log, burst=1, window=60.0)
+
+
+class _PeriodicLog(RateLimitedLog):
+    """One line per kind of routine event, then one summary every `interval` s.
+
+    The first event after start (or after `rearm()`, which a failure calls)
+    is logged as it is. After that the events are only counted; the next event
+    that arrives once `interval` has passed emits one line with the totals
+    since the last line. An event the caller marks `urgent`, or whose `key`
+    differs from the previous one, is logged at once. There is no timer
+    thread: like RateLimitedLog the window closes on the next call, and
+    flush() (registered with flush_all()) reports what is still pending.
+    """
+
+    def __init__(self, emit, label: str, *, interval: float = 600.0, time_fn=time.monotonic):
+        super().__init__(emit, window=interval, burst=1, time_fn=time_fn)
+        self._label = label
+        self._interval = float(interval)
+        self._last: float | None = None
+        self._key = None
+        self._n = 0
+        self._items = 0
+
+    def event(self, msg: str, items: int = 1, *, key=None, urgent: bool = False) -> None:
+        now = self._time()
+        out: list[str] = []
+        with self._lock:
+            changed = self._last is not None and key != self._key
+            if self._last is None or urgent or changed:
+                if self._n:
+                    out.append(self._summary_locked(now))
+                out.append(msg)
+                self._last = now
+                self._key = key
+            else:
+                self._n += 1
+                self._items += items
+                if now - self._last >= self._interval:
+                    out.append(self._summary_locked(now))
+                    self._last = now
+        for line in out:
+            self._emit(line)
+
+    def _summary_locked(self, now: float) -> str:
+        span = 0.0 if self._last is None else now - self._last
+        line = f"{self._label}: {self._n} more in the last {span:.0f}s (count total={self._items})"
+        self._n = 0
+        self._items = 0
+        return line
+
+    def rearm(self) -> None:
+        """A failure happened: the next event is logged in full."""
+        with self._lock:
+            pending = self._summary_locked(self._time()) if self._n else ""
+            self._last = None
+            self._key = None
+        if pending:
+            self._emit(pending)
+
+    def flush(self) -> None:
+        with self._lock:
+            pending = self._summary_locked(self._time()) if self._n else ""
+        if pending:
+            self._emit(pending.replace(" more in the last ", " more in the final ", 1))
+
+    def reset(self) -> None:
+        with self._lock:
+            self._last = None
+            self._key = None
+            self._n = 0
+            self._items = 0
+
+
+# Routine keepalives and their acks: first one, then a summary every 10 minutes.
+# A failure (keepalive error), a changed interval or a non-zero `demoted` is
+# still logged at once.
+_KA_LOG_S = 600.0
+_ka_ack_log = _PeriodicLog(log, "keepalive ack", interval=_KA_LOG_S)
+_mesh_ka_ack_log = _PeriodicLog(log, "mesh keepalive ack", interval=_KA_LOG_S)
+_ka_sent_log = _PeriodicLog(log, "keepalive(uptype=2)", interval=_KA_LOG_S)
+_mesh_ka_sent_log = _PeriodicLog(log, "mesh keepalive(uptype=2)", interval=_KA_LOG_S)
+_ka_logs = (_ka_ack_log, _mesh_ka_ack_log, _ka_sent_log, _mesh_ka_sent_log)
 
 
 def close() -> None:
@@ -462,6 +553,8 @@ class BleGatewayState:
         self.proxy_mtu: int = 23
         self._last_mesh_ctl_req: float = -999.0
         self._last_mesh_query_flush: float = 0.0
+        self._proxy_up_at: float | None = None
+        self._proxy_short: int = 0
         self._seq: int = 96000
         self.authed: dict[str, AuthedDevice] = {}  # mac -> AuthedDevice
         self.denied: dict[str, float] = {}  # mac -> expires_at
@@ -976,8 +1069,15 @@ class BleGatewayState:
                         self._cloud_keepalive_s = float(intvl)
                     flt = result.get("filter")
                     flt_n = self.apply_ble_filter(flt, now) if isinstance(flt, list) else 0
-                    _evt_log(f"keepalive ack count={meta} intvl={intvl} demoted={flt_n}")
+                    _ka_ack_log.event(
+                        f"keepalive ack count={meta} intvl={intvl} demoted={flt_n}",
+                        meta if isinstance(meta, int) else 1,
+                        key=intvl,
+                        urgent=bool(flt_n),
+                    )
                 elif isinstance(msg.get("error"), dict):
+                    for ka_log in _ka_logs:
+                        ka_log.rearm()
                     err = msg["error"]
                     log(f"keepalive error code={err.get('code')} msg={err.get('message')}")
             elif kind == "mesh_ctl_info" and isinstance(result, dict):
@@ -1044,8 +1144,12 @@ class BleGatewayState:
                     m_intvl = result.get("intvl")
                     if isinstance(m_intvl, (int, float)) and not isinstance(m_intvl, bool) and 60 <= m_intvl <= 86400:
                         self._cloud_mesh_keepalive_s = float(m_intvl)
-                    _evt_log(f"mesh keepalive ack count={meta}")
+                    _mesh_ka_ack_log.event(
+                        f"mesh keepalive ack count={meta}", meta if isinstance(meta, int) else 1
+                    )
                 elif isinstance(msg.get("error"), dict):
+                    for ka_log in _ka_logs:
+                        ka_log.rearm()
                     err = msg["error"]
                     log(f"mesh keepalive error code={err.get('code')} msg={err.get('message')}")
             elif kind == "prov_dev_auth" and self.mesh_enabled and self.mesh_prov_enabled:
@@ -1665,10 +1769,16 @@ class BleGatewayState:
                 chunks = self.mesh.build_proxy_set_filter_blacklist(mtu=eff_mtu)
                 if chunks:
                     replies.append({"op": "proxy_tx", "chunks": [c.hex() for c in chunks]})
-                    log(f"Mesh GATT Proxy connected (rssi={self.mesh.proxy_rssi}, mtu={eff_mtu}, filter=blacklist)")
+                    _proxy_up_log(
+                        f"Mesh GATT Proxy connected (rssi={self.mesh.proxy_rssi}, mtu={eff_mtu}, filter=blacklist)"
+                    )
+                self._proxy_up_at = now
             elif not self.mesh.proxy_connected and was_conn:
                 self.proxy_mtu = 23
-                log("Mesh GATT Proxy disconnected")
+                if self._proxy_up_at is not None and (now - self._proxy_up_at) < _LINK_STABLE_S:
+                    self._proxy_short += 1
+                self._proxy_up_at = None
+                _proxy_down_log("Mesh GATT Proxy disconnected")
         elif op == "proxy_rx" and self.mesh_enabled and self.mesh.keys_ready:
             chunk_hex = str(msg.get("chunk") or "").strip()
             if chunk_hex and len(chunk_hex) <= 1024:
@@ -1711,10 +1821,32 @@ class BleGatewayState:
                             )
         return replies
 
+    def select_timeout(self, now: float) -> float:
+        """Seconds the loop may wait in select() before the next pass is due.
+
+        _SELECT_MAX_S, or less when queued Mesh get queries are due for their
+        next flush (tick() sends them once _MESH_QUERY_INTERVAL_S has passed
+        since the last flush) so that the flush goes out when it is due and
+        not up to one pass later. Same condition as in tick(); never below
+        _SELECT_MIN_S, so a tick that keeps failing cannot spin the loop.
+        """
+        wait = _SELECT_MAX_S
+        if self.mesh_enabled and self.mesh.keys_ready and self._pending_mesh_queries:
+            wait = min(wait, self._last_mesh_query_flush + _MESH_QUERY_INTERVAL_S - now)
+        return max(_SELECT_MIN_S, wait)
+
     def tick(self, now: float, wall_ts: int) -> list[dict]:
         """Flush auth queries, keepalives, offline notices, Mesh control & provisioning."""
         out: list[dict] = []
 
+        if (
+            self._proxy_short
+            and self._proxy_up_at is not None
+            and self.mesh.proxy_connected
+            and (now - self._proxy_up_at) >= _LINK_STABLE_S
+        ):
+            log(f"Mesh GATT Proxy stable again after {self._proxy_short} short-lived connection(s)")
+            self._proxy_short = 0
         self.mesh.prune_unprov(now)
         if self.pending_cloud_rpcs:
             out.extend(self.pending_cloud_rpcs)
@@ -1790,7 +1922,7 @@ class BleGatewayState:
                                 "params": chunk,
                             }
                         )
-                    _evt_log(f"mesh keepalive(uptype=2) count={len(m_ka)}")
+                    _mesh_ka_sent_log.event(f"mesh keepalive(uptype=2) count={len(m_ka)}", len(m_ka))
                 if m_off:
                     out.append(
                         {"id": self.next_id(), "method": "_sync.ble_mesh_offline", "params": {"list": m_off}}
@@ -1845,7 +1977,7 @@ class BleGatewayState:
                 self.keepalives_sent += len(chunk)
                 self._inflight[rid] = ("keep_alive", len(chunk))
                 out.append({"id": rid, "method": "_sync.ble_keep_alive", "uptype": 2, "params": chunk})
-            _evt_log(f"keepalive(uptype=2) count={len(ka_items)}")
+            _ka_sent_log.event(f"keepalive(uptype=2) count={len(ka_items)}", len(ka_items))
         if off_items:
             out.append({"id": self.next_id(), "method": "_sync.ble_dev_offline", "params": {"list": off_items}})
             log(f"offline count={len(off_items)}")
@@ -2123,7 +2255,7 @@ def serve_forever(
                     if mips_sock is not None:
                         rlist.append(mips_sock)
                     try:
-                        ready, _, _ = select.select(rlist, [], [], 1.0)
+                        ready, _, _ = select.select(rlist, [], [], state.select_timeout(time.monotonic()))
                     except (OSError, ValueError):
                         break
                     now = time.monotonic()

@@ -1213,14 +1213,38 @@ def _clear_production_seen() -> None:
         log(f"cannot clear production heartbeat {path}: {exc}")
 
 
+# A refused heartbeat repeats for as long as the same peer keeps announcing
+# (every few seconds), so the refusal is logged once per distinct (peer,
+# production.host) pair per hour. The refusal itself is not rate limited.
+_IGNORED_LOG_S = 3600.0
+_IGNORED_LOG_MAX = 64
+_ignored_logged: dict[tuple[str, str], float] = {}
+_ignored_lock = threading.Lock()
+
+
+def _log_ignored_heartbeat(peer: str, prod: str, msg: str, now: float | None = None) -> None:
+    now = time.monotonic() if now is None else now
+    key = (peer, prod)
+    with _ignored_lock:
+        last = _ignored_logged.get(key)
+        if last is not None and 0.0 <= now - last < _IGNORED_LOG_S:
+            return
+        if key not in _ignored_logged and len(_ignored_logged) >= _IGNORED_LOG_MAX:
+            # Bounded: peers are LAN-supplied. Drop the entry logged longest ago.
+            del _ignored_logged[min(_ignored_logged, key=_ignored_logged.__getitem__)]
+        _ignored_logged[key] = now
+    log(msg)
+
+
 def _write_production_seen(peer_ip: str) -> None:
     ip = _unicast_ip(peer_ip)
     if not ip or central_is_self(ip):
-        log(f"ignoring production heartbeat from this box ({peer_ip})")
+        _log_ignored_heartbeat(str(peer_ip)[:64], "self", f"ignoring production heartbeat from this box ({peer_ip})")
         return
-    if ip != production_ip():
-        log(f"ignoring production heartbeat from {ip}: only production.host "
-            f"({production_ip() or 'unset'}) may write it")
+    prod = production_ip()
+    if ip != prod:
+        _log_ignored_heartbeat(ip, prod, f"ignoring production heartbeat from {ip}: only production.host "
+                               f"({prod or 'unset'}) may write it")
         return
     path = production_seen_path()
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
