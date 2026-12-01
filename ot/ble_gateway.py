@@ -42,9 +42,11 @@ Security & privacy invariants:
 """
 from __future__ import annotations
 
+import codecs
 import collections
 import errno
 import json
+import math
 import os
 import re
 import select
@@ -88,6 +90,7 @@ _MAX_UDP_BYTES = 1024
 _MAX_TCP_LINE = 128 * 1024
 _MAX_MESH_LINE = 16 * 1024
 _MAX_CACHED_DEVS = 256
+_MAX_INFLIGHT = 128
 _MAX_CACHED_PRODS = 64
 _DENIED_TTL_S = 1800.0
 _DEFAULT_AUTH_TTL_S = 1800.0
@@ -112,6 +115,13 @@ def log(msg: str) -> None:
 
 
 _evt_log = RateLimitedLog(log, burst=20, window=60.0)
+# Messages dropped because a handler could not digest them (see _guarded()).
+_drop_log = RateLimitedLog(log, burst=3, window=60.0)
+# "connected miio_client" once a minute however fast miio_client flaps; the
+# window's count of suppressed lines is logged when it closes. A link that then
+# holds for _LINK_STABLE_S gets one line of its own (see serve_forever()).
+_conn_log = RateLimitedLog(log, burst=1, window=60.0)
+_LINK_STABLE_S = 10.0
 
 
 def close() -> None:
@@ -350,29 +360,85 @@ def _obj_delta_exceeds(old: bytes, new: bytes, delta: int) -> bool:
     return abs(struct.unpack(fmt, new)[0] - struct.unpack(fmt, old)[0]) >= delta
 
 
+def _guarded(label: str, fn, *args, **kwargs):
+    """Call a per-message handler; a message it cannot digest costs only itself.
+
+    serve_forever() used to catch OSError and nothing else, so one malformed
+    message (a deeply nested line, a NaN a handler could not re-encode, a
+    number past what int() takes) ended the BLE/Mesh worker for good: the
+    supervisor does not restart it. Returns None when the message was dropped.
+    OSError is re-raised: it is the loop's signal to reconnect. Only the
+    exception's type name is logged, never its text, which can carry key or
+    device material.
+    """
+    try:
+        return fn(*args, **kwargs)
+    except OSError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        _drop_log(f"dropped malformed {label} ({type(exc).__name__})")
+        return None
+
+
 def _encode(body: dict) -> bytes:
     return (json.dumps(body, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
 
 
 def _extract_objects(buf: bytes) -> tuple[list[dict], bytes]:
+    """Split the miio_client stream into JSON objects; return them and the unparsed tail.
+
+    The tail is what a later call must be given in front of the next recv():
+
+    * a UTF-8 character cut by the recv() boundary stays as raw bytes in the tail
+      (an incremental decoder holds it back) instead of being turned into U+FFFD
+      for good;
+    * an object that cannot be parsed is dropped up to the next newline, which is
+      how miio_client frames its messages, so one bad object no longer blocks every
+      later one until the buffer cap. An object that is merely unfinished (the
+      parser ran into the end of the data) is kept and waits for the rest.
+    """
     objs: list[dict] = []
-    dec = json.JSONDecoder()
-    text = buf.decode("utf-8", errors="replace")
+    dec = mips_bt_bridge.FINITE_DECODER
+    udec = codecs.getincrementaldecoder("utf-8")("replace")
+    text = udec.decode(buf, False)
+    pending = udec.getstate()[0]  # bytes of a character that has not fully arrived
     pos = 0
     n = len(text)
     while pos < n:
         while pos < n and text[pos] in " \t\r\n":
             pos += 1
         if pos >= n:
-            return objs, b""
+            return objs, pending
         try:
             obj, end = dec.raw_decode(text, pos)
-        except json.JSONDecodeError:
-            break
+        except mips_bt_bridge.JSON_ERRORS as exc:
+            if isinstance(exc, json.JSONDecodeError) and (
+                exc.msg.startswith("Unterminated string") or exc.pos >= len(text.rstrip())
+            ):
+                break  # unfinished, not malformed: wait for more bytes
+            # Search from where the parser gave up, not from the object's start: a
+            # multi-line object still arriving has newlines of its own before that.
+            nl = text.find("\n", exc.pos if isinstance(exc, json.JSONDecodeError) else pos)
+            if nl < 0:
+                break  # no boundary to resynchronise on yet
+            pos = nl + 1
+            continue
         if isinstance(obj, dict):
             objs.append(obj)
         pos = end
-    return objs, text[pos:].encode("utf-8")
+    return objs, text[pos:].encode("utf-8") + pending
+
+
+def _rule_int(value: object) -> int:
+    """A product rule's interval / delta as a non-negative int; junk counts as 0.
+
+    The cloud's upRule is a JSON value: null, a string, a list or an infinite
+    float used to raise out of int() and, from there, end the worker.
+    """
+    try:
+        return max(0, int(value))  # type: ignore[call-overload]
+    except (TypeError, ValueError, OverflowError):
+        return 0
 
 
 class BleGatewayState:
@@ -478,6 +544,23 @@ class BleGatewayState:
                 self.prov.clear()
                 self.pending_scanner_ops.clear()
         return self.enabled != prev_ble, (self.mesh_enabled != prev_mesh or self.mesh_prov_enabled != prev_prov)
+
+    def _trim_inflight(self) -> None:
+        """Keep at most _MAX_INFLIGHT unanswered requests by forgetting the oldest.
+
+        Used to clear() everything past the cap, which also dropped the live
+        props / mesh_ctl_info / query_dev_list requests: their replies were then
+        ignored and the state waited for the next retry (10 s / 30 s). The dict is
+        insertion-ordered, so the front is the request that has waited longest.
+        """
+        while len(self._inflight) > _MAX_INFLIGHT:
+            _rid, (kind, meta) = next(iter(self._inflight.items()))
+            del self._inflight[_rid]
+            # the "in flight" markers that gate re-sending go with their request
+            if kind == "mesh_query_dev" and isinstance(meta, tuple):
+                self._mesh_queries_inflight.discard(meta[0])
+            elif kind == "mesh_format_rules" and isinstance(meta, tuple):
+                self._mesh_rules_inflight.discard(meta[0])
 
     def next_id(self) -> int:
         self._seq += 1
@@ -708,6 +791,8 @@ class BleGatewayState:
                 if isinstance(piid, bool) or not isinstance(piid, int):
                     return False
                 if method == "set_properties" and "value" not in item:
+                    return False
+                if method == "set_properties" and isinstance(item["value"], float) and not math.isfinite(item["value"]):
                     return False
                 if self.local_did and did == self.local_did:
                     return False
@@ -1348,7 +1433,7 @@ class BleGatewayState:
                 intvl = item.get("intvl", 0)
                 delta = item.get("delta", 0)
                 if isinstance(eid, int):
-                    rules[eid] = (max(0, int(intvl)), max(0, int(delta)))
+                    rules[eid] = (_rule_int(intvl), _rule_int(delta))
         if len(self.prods) >= _MAX_CACHED_PRODS and pdid not in self.prods:
             oldest = min(self.prods, key=lambda k: self.prods[k].expires_at)
             self.prods.pop(oldest, None)
@@ -1713,10 +1798,7 @@ class BleGatewayState:
                     log(f"mesh offline count={len(m_off)}")
 
         if not self.enabled:
-            if len(self._inflight) > 128:
-                self._inflight.clear()
-                self._mesh_queries_inflight.clear()
-                self._mesh_rules_inflight.clear()
+            self._trim_inflight()
             return out
 
         # Layer 1: Batch unknown MACs into one _sync.ble_query_dev_list RPC
@@ -1769,10 +1851,7 @@ class BleGatewayState:
             log(f"offline count={len(off_items)}")
 
         # Bound inflight dict if cloud never replied
-        if len(self._inflight) > 128:
-            self._inflight.clear()
-            self._mesh_queries_inflight.clear()
-            self._mesh_rules_inflight.clear()
+        self._trim_inflight()
         return out
 
 
@@ -1781,8 +1860,8 @@ def decode_udp_datagram(raw: bytes) -> MiBeaconFrame | None:
     if not raw or len(raw) > _MAX_UDP_BYTES:
         return None
     try:
-        obj = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        obj = mips_bt_bridge.FINITE_DECODER.decode(raw.decode("utf-8"))
+    except mips_bt_bridge.JSON_ERRORS:
         return None
     if not isinstance(obj, dict):
         return None
@@ -1956,7 +2035,7 @@ def serve_forever(
         else:
             if mesh_cli is not None:
                 try:
-                    mesh_cli.sendall(_encode({"op": "mesh_cfg", "enabled": False}))
+                    mips_bt_bridge.send_all_nb(mesh_cli, _encode({"op": "mesh_cfg", "enabled": False}))
                 except OSError:
                     pass
                 _close_quiet(mesh_cli)
@@ -1973,7 +2052,7 @@ def serve_forever(
         if mesh_cli is None:
             return False
         try:
-            mesh_cli.sendall(_encode(payload))
+            mips_bt_bridge.send_all_nb(mesh_cli, _encode(payload))
             return True
         except OSError:
             _close_quiet(mesh_cli)
@@ -1983,25 +2062,25 @@ def serve_forever(
             return False
 
     def _status_snap() -> tuple:
+        # State only. The event / keep-alive / PDU counters are in the status file
+        # too but not in this tuple: they change on nearly every pass of a busy
+        # loop and rewrote ble-gateway-status.json each time. They ride the
+        # _STATUS_FLUSH_S flush below (its only reader, luci_shim via
+        # ble_config.public_payload(), shows them and does not look at mtime).
         return (
             state.enabled,
             len(state.authed),
-            state.events_sent,
-            state.keepalives_sent,
             state.mesh_enabled,
             state.mesh_prov_enabled,
             state.mesh.keys_ready,
             state.mesh.proxy_connected,
             len(state.mesh.devices_by_did),
             len(state.mesh.unprov_devs),
-            state.mesh.cmds_sent,
-            state.mesh.events_sent,
-            state.mesh.rx_pdus,
-            state.mesh.tx_pdus,
             state.prov.provisioned_count,
             state.prov.active_stage,
         )
 
+    short_links = 0
     try:
         while not stop.is_set():
             cfg = ble_config.load_config()
@@ -2012,15 +2091,17 @@ def serve_forever(
             _publish_status(state, running=bool(state.enabled or state.mesh_enabled), connected=False)
 
             tcp_sock = None
+            link_started: float | None = None
             try:
                 tcp_sock = socket.create_connection((miio_host, miio_port), timeout=5.0)
                 tcp_sock.setblocking(False)
-                log(
+                _conn_log(
                     f"connected miio_client {miio_host}:{miio_port} "
                     f"(ble={int(state.enabled)} mesh={int(state.mesh_enabled)} prov={int(state.mesh_prov_enabled)})"
                 )
-                tcp_sock.sendall(_encode(state.build_props_rpc()))
+                mips_bt_bridge.send_all_nb(tcp_sock, _encode(state.build_props_rpc()))
                 connected_at = time.monotonic()
+                link_started = connected_at
                 state.props_acked = False
                 state.ctl_info_acked = False
                 state.bt_role_acked = 0
@@ -2047,6 +2128,9 @@ def serve_forever(
                         break
                     now = time.monotonic()
                     wall_ts = int(time.time())
+                    if short_links and (now - connected_at) >= _LINK_STABLE_S:
+                        log(f"miio_client link stable again after {short_links} short-lived connection(s)")
+                        short_links = 0
                     out_msgs: list[dict] = []
                     if ha_wake_r in ready:
                         try:
@@ -2058,7 +2142,9 @@ def serve_forever(
                                 cmd_rpc = ha_cmd_q.popleft() if ha_cmd_q else None
                             if cmd_rpc is None:
                                 break
-                            out_msgs.extend(state.handle_downlink(cmd_rpc, now, wall_ts=wall_ts))
+                            out_msgs.extend(
+                                _guarded("HA mesh command", state.handle_downlink, cmd_rpc, now, wall_ts=wall_ts) or ()
+                            )
                     if (now - last_cfg_check) >= _CONFIG_POLL_S:
                         last_cfg_check = now
                         cfg = ble_config.load_config()
@@ -2072,7 +2158,7 @@ def serve_forever(
                             state.props_acked = False
                             last_props_sent = now
                             out_msgs.append(state.build_props_rpc())
-                            mips_bridge.notify_gateway_state_change(now, wall_ts)
+                            _guarded("MIPS notify", mips_bridge.notify_gateway_state_change, now, wall_ts)
 
                     props_intvl = 1800.0 if state.props_acked else 10.0
                     if (now - last_props_sent) >= props_intvl:
@@ -2081,7 +2167,7 @@ def serve_forever(
 
                     if mips_sock is not None and mips_sock in ready:
                         prev_en = state.enabled
-                        out_msgs.extend(mips_bridge.on_readable(now, wall_ts))
+                        out_msgs.extend(_guarded("MIPS packet", mips_bridge.on_readable, now, wall_ts) or ())
                         if state.enabled != prev_en:
                             try:
                                 ble_config.save_config({"enabled": state.enabled})
@@ -2092,7 +2178,7 @@ def serve_forever(
                                 state.denied.clear()
                                 state._pending_auth.clear()
                             _sync_local_sockets()
-                            mips_bridge.notify_gateway_state_change(now, wall_ts)
+                            _guarded("MIPS notify", mips_bridge.notify_gateway_state_change, now, wall_ts)
 
                     if tcp_sock in ready:
                         chunk: bytes | None = None
@@ -2111,7 +2197,9 @@ def serve_forever(
                                 msgs, buf = _extract_objects(buf)
                                 for msg in msgs:
                                     prev_en = state.enabled
-                                    out_msgs.extend(state.handle_downlink(msg, now, wall_ts=wall_ts))
+                                    out_msgs.extend(
+                                        _guarded("miio message", state.handle_downlink, msg, now, wall_ts=wall_ts) or ()
+                                    )
                                     if state.enabled != prev_en:
                                         try:
                                             ble_config.save_config({"enabled": state.enabled})
@@ -2122,7 +2210,7 @@ def serve_forever(
                                             state.denied.clear()
                                             state._pending_auth.clear()
                                         _sync_local_sockets()
-                                        mips_bridge.notify_gateway_state_change(now, wall_ts)
+                                        _guarded("MIPS notify", mips_bridge.notify_gateway_state_change, now, wall_ts)
 
                     if udp_sock is not None and udp_sock in ready:
                         for _ in range(32):
@@ -2130,9 +2218,9 @@ def serve_forever(
                                 dgram, _addr = udp_sock.recvfrom(_MAX_UDP_BYTES)
                             except OSError:
                                 break
-                            frame = decode_udp_datagram(dgram)
+                            frame = _guarded("BLE datagram", decode_udp_datagram, dgram)
                             if frame is not None:
-                                out_msgs.extend(state.ingest_frame(frame, now, wall_ts))
+                                out_msgs.extend(_guarded("BLE frame", state.ingest_frame, frame, now, wall_ts) or ())
 
                     if mesh_srv is not None and mesh_srv in ready:
                         try:
@@ -2159,7 +2247,9 @@ def serve_forever(
                             state.mesh.proxy_connected = False
                             last_mesh_cfg_sent = None
                             if state.prov.busy:
-                                state.handle_scanner_proxy_msg(
+                                _guarded(
+                                    "mesh scanner message",
+                                    state.handle_scanner_proxy_msg,
                                     {"op": "prov_disconnected", "reason": "scanner bridge disconnected"},
                                     now=now,
                                     wall_ts=wall_ts,
@@ -2174,16 +2264,23 @@ def serve_forever(
                                     raw_line = mesh_buf[:nl]
                                     mesh_buf = mesh_buf[nl + 1 :]
                                     try:
-                                        mobj = json.loads(raw_line.decode("utf-8"))
-                                    except (UnicodeDecodeError, json.JSONDecodeError):
+                                        mobj = mips_bt_bridge.FINITE_DECODER.decode(raw_line.decode("utf-8"))
+                                    except mips_bt_bridge.JSON_ERRORS:
                                         continue
                                     if isinstance(mobj, dict):
-                                        for rep in state.handle_scanner_proxy_msg(mobj, now=now, wall_ts=wall_ts):
+                                        reps = _guarded(
+                                            "mesh scanner message",
+                                            state.handle_scanner_proxy_msg,
+                                            mobj,
+                                            now=now,
+                                            wall_ts=wall_ts,
+                                        )
+                                        for rep in reps or ():
                                             if not _send_mesh_cli(rep):
                                                 break
 
-                    out_msgs.extend(state.tick(now, wall_ts))
-                    out_msgs.extend(mips_bridge.tick(now, wall_ts))
+                    out_msgs.extend(_guarded("gateway tick", state.tick, now, wall_ts) or ())
+                    out_msgs.extend(_guarded("MIPS tick", mips_bridge.tick, now, wall_ts) or ())
 
                     # Push updated Mesh NetworkID / config + pending proxy TX + provisioning GATT ops
                     if mesh_cli is not None:
@@ -2202,9 +2299,11 @@ def serve_forever(
                                 break
 
                     if out_msgs:
-                        mips_bridge.forward_outbound_rpcs(out_msgs, now, wall_ts)
+                        _guarded("MIPS forward", mips_bridge.forward_outbound_rpcs, out_msgs, now, wall_ts)
                         for item in out_msgs:
-                            tcp_sock.sendall(_encode(item))
+                            wire = _guarded("miio reply", _encode, item)
+                            if wire is not None:
+                                mips_bt_bridge.send_all_nb(tcp_sock, wire)
 
                     snap = _status_snap()
                     if snap != last_snap or (now - last_status_flush) >= _STATUS_FLUSH_S:
@@ -2215,10 +2314,12 @@ def serve_forever(
                 pass
             finally:
                 _close_quiet(tcp_sock)
+            if link_started is not None and (time.monotonic() - link_started) < _LINK_STABLE_S:
+                short_links += 1
             _publish_status(state, running=bool(state.enabled or state.mesh_enabled), connected=False)
             stop.wait(_RECONNECT_SLEEP_S)
     finally:
-        mips_bridge.close()
+        mips_bridge.shutdown()
         ha_mqtt.bridge().set_mesh_command_handler(None)
         _close_quiet(ha_wake_r)
         _close_quiet(ha_wake_w)

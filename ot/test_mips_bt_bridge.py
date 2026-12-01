@@ -354,5 +354,168 @@ class MipsBtBridgeTests(unittest.TestCase):
             hk.close()
 
 
+class MipsMalformedInputTests(unittest.TestCase):
+    """P1b F7: one bad bus message must not raise out of on_readable and end the worker."""
+
+    def _bridge(self, role: int) -> _SocketPairBroker:
+        hk = _SocketPairBroker(bg.BleGatewayState(local_did="300000003"))
+        hk.complete_handshake()
+        hk.bridge.role = role
+        return hk
+
+    @staticmethod
+    def _publish_big(hk: _SocketPairBroker, topic: str, payload: bytes, **kw) -> None:
+        """publish_mips for a payload bigger than the socketpair buffer: feed it in slices."""
+        raw = mhs._mqtt_publish_pkt(topic, mhs.pack_mips_message(kw.get("msg_id", 1), payload, reply_topic=kw.get("reply_topic"), version=kw.get("version", "local")))
+        for i in range(0, len(raw), 4096):
+            hk.send_from_broker(raw[i : i + 4096])
+
+    def test_deeply_nested_payload_on_every_json_topic_is_dropped(self) -> None:
+        hk = self._bridge(1)
+        try:
+            hk.bridge._init_inflight[7] = "get_role"
+            hk.bridge._master_inflight[8] = ("local.gateway_info_report", 1)
+            for topic, mid in (
+                ("local/btGw/rpcReq", 1),
+                ("local/bt/rpcReq", 2),
+                ("local/bt/initAck", 7),
+                ("local/bt/rpcAckGw", 8),
+                ("local/central/selfRoleChange", 3),
+            ):
+                with self.subTest(topic=topic):
+                    self._publish_big(hk, topic, b"[" * 20000, msg_id=mid, reply_topic="local/app/r", version="400000004")
+                    self.assertTrue(hk.bridge.connected)
+                    hk.drain_client()
+            # the request topic still gets its invalid-JSON reply
+            self._publish_big(hk, "local/btGw/rpcReq", b"[" * 20000, msg_id=1, reply_topic="local/app/r")
+            replies = [m for _, t, m in hk.drain_client() if t == "local/app/r" and m is not None]
+            self.assertTrue(replies)
+            self.assertIn(b"Invalid JSON", replies[0].payload)
+        finally:
+            hk.close()
+
+    def test_non_finite_numbers_from_a_remote_gateway_are_not_relayed(self) -> None:
+        hk = self._bridge(1)
+        try:
+            for body in (
+                b'{"id":1,"method":"_async.ble_event","params":{"dev":{"did":"400000009"},"evt":[{"eid":4100,"edata":NaN}]}}',
+                b'{"id":2,"method":"properties_changed","params":[{"did":"400000009","siid":2,"piid":1,"value":Infinity}]}',
+                b'{"id":3,"method":"properties_changed","params":[{"did":"400000009","siid":2,"piid":1,"value":1e999}]}',
+            ):
+                hk.publish_mips("local/bt/rpcReq", body, msg_id=5, version="400000009")
+                self.assertTrue(hk.bridge.connected)
+            self.assertEqual([t for _, t, _ in hk.drain_client() if t == "local/bt/devMsg"], [])
+            # a finite one still goes through
+            hk.publish_mips(
+                "local/bt/rpcReq",
+                b'{"id":4,"method":"properties_changed","params":[{"did":"400000009","siid":2,"piid":1,"value":1.5}]}',
+                msg_id=6,
+                version="400000009",
+            )
+            self.assertEqual([t for _, t, _ in hk.drain_client() if t == "local/bt/devMsg"], ["local/bt/devMsg"])
+        finally:
+            hk.close()
+
+    def test_unencodable_publish_is_dropped_not_raised(self) -> None:
+        hk = self._bridge(1)
+        try:
+            self.assertEqual(hk.bridge._publish_mips("local/bt/devMsg", {"v": float("nan")}), 0)
+            self.assertTrue(hk.bridge.connected)
+        finally:
+            hk.close()
+
+    def test_delegated_handler_error_is_dropped_and_session_stays_up(self) -> None:
+        hk = self._bridge(2)
+        try:
+            from unittest import mock
+
+            with mock.patch.object(hk.bridge.state, "handle_downlink", side_effect=OverflowError("x")):
+                hk.publish_mips(
+                    "local/btGw/rpcReq",
+                    {"id": 1, "method": "get_properties", "params": []},
+                    msg_id=9,
+                    reply_topic="local/app/r",
+                )
+            self.assertTrue(hk.bridge.connected)
+        finally:
+            hk.close()
+
+
+class MipsRemoteDeviceBoundsTests(unittest.TestCase):
+    """P1b F8: remote sub-device maps stay within the gateway cap and expire."""
+
+    def _hk(self, role: int = 1) -> _SocketPairBroker:
+        hk = _SocketPairBroker(bg.BleGatewayState(local_did="300000003"))
+        hk.complete_handshake()
+        hk.bridge.role = role
+        return hk
+
+    @staticmethod
+    def _keepalive(hk: _SocketPairBroker, gw: str, did: str, now: float = 10.0) -> None:
+        hk.publish_mips(
+            "local/bt/rpcReq",
+            {"id": 1, "method": "_sync.ble_keep_alive", "params": [{"did": did, "rssi": -60}]},
+            msg_id=1,
+            version=gw,
+            now=now,
+        )
+        hk.drain_client()
+
+    def test_flood_of_distinct_gateway_versions_is_capped(self) -> None:
+        hk = self._hk()
+        try:
+            for i in range(100):
+                self._keepalive(hk, f"gw{i:06d}", f"d{i}")
+            self.assertLessEqual(len(hk.bridge._remote_devs), mbb._MAX_REMOTE_GWS)
+            # newest wins over oldest among unregistered senders
+            self.assertIn("gw000099", hk.bridge._remote_devs)
+            self.assertNotIn("gw000000", hk.bridge._remote_devs)
+        finally:
+            hk.close()
+
+    def test_registered_gateways_are_not_evicted_by_unregistered_ones(self) -> None:
+        hk = self._hk()
+        try:
+            for i in range(mbb._MAX_REMOTE_GWS):
+                gw = f"4000000{i:02d}"
+                hk.publish_mips(
+                    "local/bt/rpcReq",
+                    {"id": 1, "method": "local.gateway_info_report", "params": {"model": "m", "version": "v", "role": 2}},
+                    msg_id=1,
+                    version=gw,
+                )
+                self._keepalive(hk, gw, f"d{i}")
+            self.assertEqual(len(hk.bridge._remote_devs), mbb._MAX_REMOTE_GWS)
+            self._keepalive(hk, "stranger", "dX")
+            self.assertNotIn("stranger", hk.bridge._remote_devs)
+            self.assertEqual(len(hk.bridge._remote_devs), mbb._MAX_REMOTE_GWS)
+            self.assertIn("400000000", hk.bridge._remote_devs)
+        finally:
+            hk.close()
+
+    def test_oversized_gateway_version_is_not_tracked(self) -> None:
+        hk = self._hk()
+        try:
+            self._keepalive(hk, "g" * 4000, "dA")
+            self.assertEqual(hk.bridge._remote_devs, {})
+        finally:
+            hk.close()
+
+    def test_stale_remote_devices_expire_and_go_offline_on_primary(self) -> None:
+        hk = self._hk(1)
+        try:
+            self._keepalive(hk, "400000004", "blt.3.old", now=1000.0)
+            self._keepalive(hk, "400000005", "blt.3.new", now=1000.0 + mbb._REMOTE_DEV_TTL_S)
+            hk.drain_client()
+            # a wall-clock step (NTP at boot) must not age anything out
+            hk.bridge.tick(1000.0 + mbb._REMOTE_DEV_TTL_S + 1, 1_764_000_000)
+            self.assertNotIn("400000004", hk.bridge._remote_devs)
+            self.assertIn("400000005", hk.bridge._remote_devs)
+            offline = [json.loads(m.payload) for _, t, m in hk.drain_client() if t == "local/bt/devOffline" and m]
+            self.assertEqual(offline, [{"did": "blt.3.old"}])
+        finally:
+            hk.close()
+
+
 if __name__ == "__main__":
     unittest.main()
