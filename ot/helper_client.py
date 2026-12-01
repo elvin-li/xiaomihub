@@ -736,6 +736,7 @@ def serve_forever(
     attempts = 0
     idle_rounds = 0
     logged = False
+    need_ready = False
     try:
         send_reply(host, port, {"method": "_internal.helper_ready"}, timeout)
         log("helper_ready sent", store)
@@ -750,17 +751,29 @@ def serve_forever(
             idle_rounds += 1
             attempts = 0
             continue
+        if need_ready:
+            try:
+                send_reply(host, port, {"method": "_internal.helper_ready"}, timeout)
+                log("helper_ready sent", store)
+                need_ready = False
+            except (OSError, socket.timeout):
+                stop.wait(_RECONNECT_SLEEP)
+                continue
         try:
             req = recv_request(host, port, timeout, shutdown=stop)
         except (OSError, socket.timeout):
-            if not logged:
+            if logged:
+                need_ready = True
+            else:
                 attempts += 1
             stop.wait(_RECONNECT_SLEEP)
             continue
         if req is None:
             if stop.is_set():
                 break
-            if not logged:
+            if logged:
+                need_ready = True
+            else:
                 attempts += 1
             stop.wait(_RECONNECT_SLEEP)
             continue

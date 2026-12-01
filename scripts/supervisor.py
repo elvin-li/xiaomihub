@@ -505,7 +505,7 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
         centralctl_peer.close,
     ]
     threads: list[threading.Thread] = []
-    miio_proc = None
+    miio_proc_box: list = [None]
     mesh_server = None
 
     raw_geek = (os.environ.get("XH_GEEK_NGINX_PORT") or "").strip()
@@ -530,11 +530,11 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
             import helper_client  # noqa: E402
 
             closers.append(helper_client.close)
-            miio_proc = ot_run._start_miio_client()
+            miio_proc_box[0] = ot_run._start_miio_client()
             threads.append(
                 threading.Thread(
-                    target=ot_run._watch_proc,
-                    args=(miio_proc, stop, "miio_client"),
+                    target=ot_run.supervise_miio_client,
+                    args=(miio_proc_box, stop),
                     name="miio_client",
                     daemon=True,
                 )
@@ -799,7 +799,7 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
         stop.set()
     finally:
         stop.set()
-        ot_run._stop_proc(miio_proc)
+        ot_run._stop_proc(miio_proc_box[0])
         for fn in closers:
             try:
                 fn()

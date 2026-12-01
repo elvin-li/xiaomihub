@@ -30,8 +30,10 @@ worker and exits 1.
 """
 from __future__ import annotations
 
+import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -44,6 +46,11 @@ _MIIO_LOADER = Path("/.tools/miio/musl/ld-musl-aarch64.so.1")
 _MIIO_LIB = Path("/.tools/miio/musl")
 _MIIO_BINDLOCAL = Path("/.tools/miio/musl/libbindlocal54321.so")
 _MIIO_DIR = Path("/tmp/miio_ot")
+_MIIO_LOG_MAX_BYTES = 200 * 1024
+_WATCHDOG_POLL_S = 30.0
+_WATCHDOG_STARTUP_GRACE_S = 90.0
+_WATCHDOG_OFFLINE_GRACE_S = 180.0
+_WATCHDOG_COOLDOWN_S = 300.0
 _HELP_WORDS = ("-h", "--help", "help")
 USAGE = """usage: run.py   (takes no arguments)
   One ot_host process: OT on 54322/54323 (mock_ot or vendor miio_client +
@@ -229,8 +236,13 @@ def _start_miio_client():
         "-l",
         _miio_loglevel(),
     ])
+    log_path = _MIIO_DIR / "miio_client.log"
     try:
-        logf = open(_MIIO_DIR / "miio_client.log", "ab", buffering=0)
+        if log_path.is_file() and not log_path.is_symlink() and log_path.stat().st_size >= _MIIO_LOG_MAX_BYTES:
+            mode = "wb"
+        else:
+            mode = "ab"
+        logf = open(log_path, mode, buffering=0)
     except OSError:
         return subprocess.Popen(
             cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT
@@ -241,11 +253,136 @@ def _start_miio_client():
         logf.close()
 
 
+def query_miio_status(
+    host: str = "127.0.0.1",
+    port: int = 54322,
+    timeout: float = 2.0,
+) -> str:
+    """Query `local.query_status` from vendor `miio_client`; return status string or ''."""
+    sock = None
+    try:
+        sock = socket.create_connection((host, port), timeout=timeout)
+        sock.settimeout(timeout)
+        sock.sendall(b'{"id":1,"method":"local.query_status","params":""}\n')
+        raw = sock.recv(4096)
+    except OSError:
+        return ""
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    if not raw:
+        return ""
+    line = raw.split(b"\n", 1)[0].strip()
+    try:
+        obj = json.loads(line.decode("utf-8", "replace"))
+    except (ValueError, RecursionError):
+        return ""
+    if not isinstance(obj, dict):
+        return ""
+    params = obj.get("params")
+    return params.strip() if isinstance(params, str) else ""
+
+
+class _CloudOfflineWatchdog:
+    """Detect vendor `miio_client` wedged in `cloud_retry`/offline and request restart."""
+
+    def __init__(
+        self,
+        *,
+        startup_grace_s: float = _WATCHDOG_STARTUP_GRACE_S,
+        offline_grace_s: float = _WATCHDOG_OFFLINE_GRACE_S,
+        cooldown_s: float = _WATCHDOG_COOLDOWN_S,
+    ) -> None:
+        self.startup_grace_s = startup_grace_s
+        self.offline_grace_s = offline_grace_s
+        self.cooldown_s = cooldown_s
+        self.started_at: float | None = None
+        self.offline_since: float | None = None
+        self.last_restart_at: float | None = None
+
+    def note_started(self, now: float) -> None:
+        self.started_at = now
+        self.offline_since = None
+
+    def should_restart(self, now: float, status: str) -> bool:
+        if self.started_at is None:
+            self.started_at = now
+        if (now - self.started_at) < self.startup_grace_s:
+            return False
+        if status == "cloud_connected":
+            self.offline_since = None
+            return False
+        if self.offline_since is None:
+            self.offline_since = now
+            return False
+        if (now - self.offline_since) < self.offline_grace_s:
+            return False
+        if self.last_restart_at is not None and (now - self.last_restart_at) < self.cooldown_s:
+            return False
+        self.last_restart_at = now
+        self.offline_since = None
+        return True
+
+
 def _watch_proc(proc, stop: threading.Event, name: str) -> None:
     while not stop.wait(0.5):
         if proc.poll() is not None:
             log(f"{name} exited {proc.returncode}")
             return
+
+
+def supervise_miio_client(
+    proc_box: list,
+    stop: threading.Event,
+    *,
+    name: str = "miio_client",
+    start_fn=None,
+    status_fn=None,
+    poll_s: float = _WATCHDOG_POLL_S,
+    watchdog: _CloudOfflineWatchdog | None = None,
+) -> None:
+    """Supervise vendor `miio_client`: auto-restart on crash or stuck `cloud_retry`."""
+    starter = _start_miio_client if start_fn is None else start_fn
+    querier = query_miio_status if status_fn is None else status_fn
+    wd = _CloudOfflineWatchdog() if watchdog is None else watchdog
+    now = time.monotonic()
+    wd.note_started(now)
+    last_check = now
+    while not stop.wait(0.5):
+        proc = proc_box[0] if proc_box else None
+        if proc is None or proc.poll() is not None:
+            rc = proc.returncode if proc is not None else None
+            log(f"{name} exited {rc}; restarting")
+            if stop.wait(2.0):
+                return
+            try:
+                proc_box[0] = starter()
+                now = time.monotonic()
+                wd.note_started(now)
+                last_check = now
+            except OSError as exc:
+                log(f"cannot restart {name}: {exc}")
+            continue
+        now = time.monotonic()
+        if (now - last_check) < poll_s:
+            continue
+        last_check = now
+        status = querier()
+        if wd.should_restart(now, status):
+            log(f"{name} stuck offline (status={status or 'timeout'}); restarting")
+            _stop_proc(proc)
+            if stop.wait(1.0):
+                return
+            try:
+                proc_box[0] = starter()
+                now = time.monotonic()
+                wd.note_started(now)
+                last_check = now
+            except OSError as exc:
+                log(f"cannot restart {name}: {exc}")
 
 
 def _stop_proc(proc) -> None:

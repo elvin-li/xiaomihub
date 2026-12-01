@@ -486,5 +486,103 @@ class RunProcessTests(unittest.TestCase):
         self.assertNotIn("Traceback", log)
 
 
+class MiioWatchdogTests(unittest.TestCase):
+    def setUp(self):
+        self.mod = _load_run()
+
+    def test_cloud_offline_watchdog_grace_reset_and_cooldown(self):
+        wd = self.mod._CloudOfflineWatchdog(
+            startup_grace_s=90.0, offline_grace_s=180.0, cooldown_s=300.0
+        )
+        wd.note_started(100.0)
+        # During startup grace window, cloud_retry does not trigger restart
+        self.assertFalse(wd.should_restart(150.0, "cloud_retry"))
+        self.assertIsNone(wd.offline_since)
+        # After startup grace, first offline observation starts the offline timer
+        self.assertFalse(wd.should_restart(200.0, "cloud_retry"))
+        self.assertEqual(wd.offline_since, 200.0)
+        # Recovery to cloud_connected clears offline timer
+        self.assertFalse(wd.should_restart(350.0, "cloud_connected"))
+        self.assertIsNone(wd.offline_since)
+        # Sustained cloud_retry >= offline_grace_s triggers restart
+        self.assertFalse(wd.should_restart(400.0, "cloud_retry"))
+        self.assertFalse(wd.should_restart(579.0, "cloud_retry"))
+        self.assertTrue(wd.should_restart(580.0, "cloud_retry"))
+        # Cooldown prevents rapid restart loops even if still offline
+        self.assertFalse(wd.should_restart(600.0, "cloud_retry"))
+        self.assertFalse(wd.should_restart(800.0, "cloud_retry"))
+        self.assertTrue(wd.should_restart(880.0, "cloud_retry"))
+
+    def test_query_miio_status_reads_local_status_reply(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        port = srv.getsockname()[1]
+        self.addCleanup(srv.close)
+
+        def responder():
+            conn, _ = srv.accept()
+            try:
+                conn.recv(1024)
+                conn.sendall(b'{"id":1,"method":"local.status","params":"cloud_retry"}\n')
+            finally:
+                conn.close()
+
+        th = threading.Thread(target=responder, daemon=True)
+        th.start()
+        self.assertEqual(self.mod.query_miio_status("127.0.0.1", port, timeout=2.0), "cloud_retry")
+        th.join(timeout=2.0)
+
+    def test_supervise_miio_client_restarts_wedged_process(self):
+        class FakeProc:
+            def __init__(self, pid):
+                self.pid = pid
+                self.returncode = None
+                self.terminated = False
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                self.terminated = True
+                self.returncode = -15
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+        p1 = FakeProc(1)
+        p2 = FakeProc(2)
+        box = [p1]
+        stop = threading.Event()
+        restarted = threading.Event()
+
+        def start_fn():
+            restarted.set()
+            return p2
+
+        wd = self.mod._CloudOfflineWatchdog(
+            startup_grace_s=0.0, offline_grace_s=0.0, cooldown_s=60.0
+        )
+        t = threading.Thread(
+            target=self.mod.supervise_miio_client,
+            args=(box, stop),
+            kwargs={
+                "start_fn": start_fn,
+                "status_fn": lambda: "cloud_retry",
+                "poll_s": 0.05,
+                "watchdog": wd,
+            },
+            daemon=True,
+        )
+        t.start()
+        try:
+            self.assertTrue(restarted.wait(5.0), "watchdog never restarted wedged miio_client")
+            self.assertTrue(p1.terminated)
+            self.assertIs(box[0], p2)
+        finally:
+            stop.set()
+            t.join(timeout=3.0)
+
+
 if __name__ == "__main__":
     unittest.main()
