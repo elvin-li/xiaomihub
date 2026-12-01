@@ -127,10 +127,14 @@ class InitLogChoiceTests(unittest.TestCase):
 
 
 class InitScriptWiringTests(unittest.TestCase):
-    def test_pid1_output_goes_to_the_chosen_file_not_to_data_log(self) -> None:
+    def test_pid1_stdout_goes_to_ram_and_stderr_stays_on_the_disk_log(self) -> None:
+        # stderr stays on data/log until supervisor.py has installed lib/loglines,
+        # so an error before that point still reaches disk (review R-ramlog Q1).
         text = INIT.read_text()
+        self.assertIn('>>"$SUPLOG" 2>>"$LOGDIR/apple-supervisor.log"', text)
+        # No tmpfs: both streams are the disk log, as before this branch.
         self.assertIn('>>"$SUPLOG" 2>&1', text)
-        self.assertNotIn('>>"$LOGDIR/apple-supervisor.log"', text)
+        self.assertIn('if [ "$SUPLOG" = "$LOGDIR/apple-supervisor.log" ]', text)
 
     def test_syntax_under_each_shell(self) -> None:
         for shell in SHELLS:

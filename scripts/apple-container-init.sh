@@ -123,4 +123,10 @@ export XH_NATIVE_OTA_HANDLER="${XH_NATIVE_OTA_HANDLER:-1}"
 export PYTHONDONTWRITEBYTECODE="1"
 export MALLOC_ARENA_MAX="2"
 
-exec python3 -OO -u "$ROOT/scripts/supervisor.py" >>"$SUPLOG" 2>&1
+# stdout goes to the RAM file; stderr stays on the disk log until supervisor.py has
+# installed lib/loglines (then it moves stderr to the RAM file too), so an error
+# before that point still reaches disk. Without a tmpfs both are the disk log.
+if [ "$SUPLOG" = "$LOGDIR/apple-supervisor.log" ]; then
+  exec python3 -OO -u "$ROOT/scripts/supervisor.py" >>"$SUPLOG" 2>&1
+fi
+exec python3 -OO -u "$ROOT/scripts/supervisor.py" >>"$SUPLOG" 2>>"$LOGDIR/apple-supervisor.log"
