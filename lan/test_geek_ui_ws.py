@@ -79,13 +79,13 @@ class StubIdleTests(_WsBase):
             self.assertTrue(self.wait_closed(s, 3.0), "idle websocket still open")  # old code: 24 h
 
     def test_traffic_keeps_the_websocket_open(self) -> None:
-        with mock.patch.object(gu, "WS_IDLE_TIMEOUT_S", 0.6):
+        with mock.patch.object(gu, "WS_IDLE_TIMEOUT_S", 1.5):
             s, head = self.ws()
             self.assertIn(b"101", head)
-            for _ in range(6):  # 1.2 s of traffic, twice the idle limit
+            for _ in range(15):  # 3 s of traffic, twice the idle limit, a frame every 0.2 s
                 time.sleep(0.2)
                 s.sendall(b"\x81\x00")
-            self.assertTrue(self.wait_closed(s, 3.0))  # then silence closes it
+            self.assertTrue(self.wait_closed(s, 6.0))  # then silence closes it
 
 
 class ProxyIdleTests(_WsBase):

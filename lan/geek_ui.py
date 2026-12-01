@@ -78,8 +78,8 @@ UPSTREAM_TIMEOUT_S = 8.0
 HOLD_TIMEOUT_S = 86400.0
 # A /centrallinkws/ WebSocket that moves no byte for this long is closed, and one peer may hold
 # only a few: 16 idle sockets from one LAN host used to lock the whole UI for HOLD_TIMEOUT_S.
-WS_IDLE_TIMEOUT_S = 600.0
-MAX_WS_PER_PEER = 4
+WS_IDLE_TIMEOUT_S = 3600.0
+MAX_WS_PER_PEER = 8
 _MAX_ASSET_BYTES = 2 * 1024 * 1024
 _MAX_CACHE_BYTES = 4 * 1024 * 1024
 _MAX_CACHE_ITEMS = 48
