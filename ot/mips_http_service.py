@@ -71,6 +71,7 @@ _BODY_LIMIT_BYTES = 2 * 1024 * 1024
 _CACHE_READ_LIMIT = 16 * 1024
 _MQTT_KEEPALIVE_S = 30
 _MQTT_PING_S = 15.0
+_TOKEN_CHECK_S = 30.0
 _DEFAULT_CONNECT_TIMEOUT_S = 20.0
 _DEFAULT_TOTAL_TIMEOUT_S = 60.0
 _MAX_HTTP_JOBS = 32  # queued + running `local/http/*` jobs; more get an immediate error reply
@@ -942,6 +943,19 @@ class MipsHttpService:
             "local/ot/rpcDown/local.country",
             "local/baseGw/restore",
         ]
+        # A stop request wakes the selector through this pair, so the loop can sleep until the
+        # next ping / token check instead of polling the stop event once a second.
+        wake_r, wake_w = socket.socketpair()
+        wake_r.setblocking(False)
+
+        def _wake_on_stop() -> None:
+            evt.wait()
+            try:
+                wake_w.send(b"x")
+            except OSError:
+                pass
+
+        threading.Thread(target=_wake_on_stop, name="xh-mips-http-stop", daemon=True).start()
         try:
             while not evt.is_set():
                 sock = self._open_broker_socket()
@@ -964,6 +978,7 @@ class MipsHttpService:
                     sock.sendall(_mqtt_subscribe_pkt(1, subscribe_topics))
                     sock.setblocking(False)
                     sel.register(sock, selectors.EVENT_READ)
+                    sel.register(wake_r, selectors.EVENT_READ)
 
                     threading.Thread(
                         target=self._bootstrap_after_connect,
@@ -977,9 +992,10 @@ class MipsHttpService:
                     last_ping = time.monotonic()
                     last_token_check = time.monotonic()
                     while not evt.is_set():
-                        events = sel.select(timeout=1.0)
+                        next_due = min(last_ping + _MQTT_PING_S, last_token_check + _TOKEN_CHECK_S)
+                        events = sel.select(timeout=max(0.01, next_due - time.monotonic()))
                         now_mono = time.monotonic()
-                        if events:
+                        if any(key.fileobj is sock for key, _mask in events):
                             try:
                                 chunk = sock.recv(65536)
                             except BlockingIOError:
@@ -1029,7 +1045,7 @@ class MipsHttpService:
                                 break
                             last_ping = now_mono
 
-                        if now_mono - last_token_check >= 30.0:
+                        if now_mono - last_token_check >= _TOKEN_CHECK_S:
                             last_token_check = now_mono
                             now_ep = _epoch_sec()
                             with self._lock:
@@ -1057,6 +1073,11 @@ class MipsHttpService:
                     evt.wait(0.5)
         finally:
             self._executor.shutdown(wait=False, cancel_futures=True)
+            for _s in (wake_r, wake_w):
+                try:
+                    _s.close()
+                except OSError:
+                    pass
         return 0
 
 

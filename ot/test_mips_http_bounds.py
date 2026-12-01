@@ -8,7 +8,9 @@ import struct
 import sys
 import tempfile
 import threading
+import selectors
 import unittest
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -98,6 +100,7 @@ class _ScriptedBroker:
         self.conn: socket.socket | None = None
         self.connected = threading.Event()
         self.topics: list[tuple[str, int]] = []  # (topic, msg_id) of publishes the service sent
+        self.pings = 0
         self._buf = bytearray()
         self.lock = threading.Lock()
 
@@ -131,6 +134,8 @@ class _ScriptedBroker:
             first = self._buf[0]
             body = bytes(self._buf[hdr_end:end])
             del self._buf[:end]
+            if (first & 0xF0) == 0xC0:
+                self.pings += 1
             if (first & 0xF0) == 0x30:
                 tlen = struct.unpack_from("!H", body, 0)[0]
                 m = mhs.unpack_mips_message(body[2 + tlen:])
@@ -213,6 +218,64 @@ class OversizePacketTests(unittest.TestCase):
         self.assertTrue(t.is_alive())
         stop.set()
         t.join(5.0)
+        self.assertFalse(t.is_alive())
+
+
+class IdleWakeupTests(unittest.TestCase):
+    def _start(self, **consts: float):
+        broker = _ScriptedBroker()
+        self.addCleanup(broker.close)
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        base = Path(td.name)
+        svc = mhs.MipsHttpService(
+            unix_sock=base / "none.sock", tcp_endpoint=("127.0.0.1", broker.port),
+            rootfs=base / "rootfs", data_dir=base / "data",
+        )
+        timeouts: list[float | None] = []
+
+        class _RecordingSelector(selectors.DefaultSelector):
+            def select(self, timeout=None):  # noqa: ANN001
+                timeouts.append(timeout)
+                return super().select(timeout)
+
+        patches = [
+            mock.patch.object(mhs, "log", lambda _m: None),
+            mock.patch.object(mhs.selectors, "DefaultSelector", _RecordingSelector),
+            mock.patch.dict(os.environ, {"XH_OFFLINE": "1"}),
+        ] + [mock.patch.object(mhs, k, v, create=True) for k, v in consts.items()]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        t = threading.Thread(target=svc.serve_forever, args=(stop,), daemon=True)
+        t.start()
+        broker.accept_and_handshake()
+        return broker, stop, t, timeouts
+
+    def test_idle_loop_sleeps_until_the_next_timer_and_still_stops_promptly(self) -> None:
+        broker, stop, t, timeouts = self._start(_MQTT_PING_S=40.0, _TOKEN_CHECK_S=60.0)
+        deadline = time.monotonic() + 5.0
+        while not timeouts and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(timeouts)
+        self.assertGreater(timeouts[0], 30.0, "idle loop still wakes every second")
+        t0 = time.monotonic()
+        stop.set()
+        t.join(2.0)
+        self.assertFalse(t.is_alive(), "stop must not wait for the long select timeout")
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+    def test_ping_is_still_sent_on_schedule(self) -> None:
+        broker, stop, t, timeouts = self._start(_MQTT_PING_S=0.3, _TOKEN_CHECK_S=60.0)
+        assert broker.conn is not None
+        broker.conn.settimeout(3.0)
+        while broker.pings < 2:
+            list(broker._read_frames())
+        self.assertGreaterEqual(broker.pings, 2)
+        stop.set()
+        t.join(2.0)
         self.assertFalse(t.is_alive())
 
 
