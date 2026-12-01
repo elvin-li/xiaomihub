@@ -783,9 +783,11 @@ def _spawn_chroot_property_service(rootfs: Path, chroot_env: dict[str, str]) -> 
 
 
 def _run_pack(evt: threading.Event, rootfs: Path, data_dir: Path, did: str, lan_ip: str) -> None:
-    """One start-to-stop life of the pack. Raises when it cannot start; returns on `evt`."""
-    prepare_rootfs(rootfs, data_dir, lan_ip)
+    """One start-to-stop life of the pack. Raises when it cannot start; returns on `evt`.
 
+    The rootfs is prepared by serve_forever, once: prepare_rootfs() ends by writing
+    gw_role, and a retried start must not rewrite it on every attempt.
+    """
     mips_proc: subprocess.Popen | None = None
     syslog_proc: subprocess.Popen | None = None
     prop_proc: subprocess.Popen | None = None
@@ -927,9 +929,13 @@ def serve_forever(stop: threading.Event | None = None) -> int:
     ).strip()
 
     delay = _START_BACKOFF_FIRST_S
+    prepared = False
     while not evt.is_set():
         began = time.monotonic()
         try:
+            if not prepared:
+                prepare_rootfs(rootfs, data_dir, lan_ip)
+                prepared = True
             _run_pack(evt, rootfs, data_dir, did, lan_ip)
             break
         except Exception as exc:  # noqa: BLE001 - a start failure is retried, never fatal

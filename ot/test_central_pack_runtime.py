@@ -288,6 +288,52 @@ class PackSurvivesFailuresTests(unittest.TestCase):
             self.assertGreaterEqual(len(prepare_calls), 2)
             self.assertFalse(th.is_alive())
 
+    def test_a_retried_start_prepares_the_rootfs_once(self) -> None:
+        # prepare_rootfs() ends by writing gw_role=secondary. Run inside the
+        # retried start, it rewrote gw_role on every attempt (1, 2, 4 .. 60 s,
+        # for ever while the start kept failing), over whatever another writer
+        # had put there in between.
+        with tempfile.TemporaryDirectory() as td:
+            started = threading.Event()
+            prepare_calls: list[int] = []
+            http_calls: list[int] = []
+
+            class _Http:
+                def __init__(self, **_kw: object) -> None:
+                    pass
+
+                def serve_forever(self, stop: threading.Event) -> None:
+                    stop.wait(30)
+
+            def flaky_http() -> object:
+                http_calls.append(1)
+                if len(http_calls) <= 2:
+                    raise RuntimeError("mips http service failed to load")
+                return types.SimpleNamespace(MipsHttpService=_Http)
+
+            def spawn(self_: object, name: str, _stop: threading.Event) -> _Proc:
+                if name == "ot_service":
+                    started.set()
+                return _Proc()
+
+            stop, th, _data, errors = self._run_serve(
+                td,
+                spawn,
+                [
+                    mock.patch.object(cpr, "prepare_rootfs", side_effect=lambda *a, **k: prepare_calls.append(1)),
+                    mock.patch.object(cpr, "_mips_http_service", side_effect=flaky_http, create=True),
+                ],
+            )
+            try:
+                self.assertTrue(started.wait(10), "pack did not come back after two failed starts")
+            finally:
+                stop.set()
+                th.join(10)
+            self.assertEqual(errors, [])
+            self.assertEqual(len(http_calls), 3)
+            self.assertEqual(prepare_calls, [1])
+            self.assertFalse(th.is_alive())
+
     def test_serve_forever_survives_a_loop_exception(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             bound = threading.Event()
