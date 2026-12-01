@@ -40,6 +40,13 @@ _UDP_MAX_PEERS = 64
 _MAX_SPLICE_CLIENTS = 24
 _LOG_CAP_BYTES = 1024 * 1024
 _LOG_CAP_CHECK_S = 60.0
+# Where apple-container-init.sh points PID 1's stdout/stderr: a file on a tmpfs
+# (the first is /dev/shm, the second the small tmpfs it mounts when /dev/shm is
+# not one). Routine lines stay there; important ones also go to data/log.
+_RAM_LOG_PATHS = (
+    "/dev/shm/xiaomihub/apple-supervisor.log",
+    "/run/xiaomihub-ram/apple-supervisor.log",
+)
 
 
 def _write_line(stream, text: str) -> None:
@@ -450,6 +457,18 @@ def log_cap_for_stderr(environ, fd: int = 2) -> "StderrLogCap | None":
     return cap if cap._is_path() else None
 
 
+def ram_log_cap_for_stderr(fd: int = 2, paths=_RAM_LOG_PATHS) -> "StderrLogCap | None":
+    """The cap for the tmpfs log file, when stderr is that file (see _RAM_LOG_PATHS).
+
+    The file lives in RAM, so ~1 MiB + one `.1` (about 2 MiB) is the most it holds.
+    """
+    for path in paths:
+        cap = StderrLogCap(path, fd=fd)
+        if cap._is_path():
+            return cap
+    return None
+
+
 def _run_worker(fn, name: str, stop: threading.Event, *, fatal: bool = False) -> None:
     try:
         fn()
@@ -468,6 +487,19 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
         _write_line(sys.stderr, f"{prog}: unexpected argument '{args[0]}'\n")
         _write_line(sys.stderr, usage_text + "\n")
         return 2
+
+    # Apple container: stderr is a file in RAM. Routine lines stay there, the
+    # important ones (roles, elections, lifecycle, errors) are also appended to
+    # data/log/apple-supervisor.log. Installed before the imports below so that
+    # nothing captures the plain stream first. Any other launch mode is left alone.
+    ram_cap = ram_log_cap_for_stderr()
+    uninstall_log = None
+    if ram_cap is not None:
+        import loglines  # noqa: E402
+
+        root_dir = (os.environ.get("XIAOMIHUB_ROOT") or "").strip()
+        disk_log = os.path.join(root_dir, "data", "log", "apple-supervisor.log") if root_dir else None
+        _ring, _server, uninstall_log = loglines.install(disk_log)
 
     os.environ.setdefault("LUCI_BIND", "0.0.0.0")
     os.environ.setdefault("XH_TBUS_BIND", "0.0.0.0")
@@ -514,8 +546,11 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
     geek_port = int(raw_geek) if raw_geek.isascii() and raw_geek.isdigit() and 0 <= int(raw_geek) <= 65535 else 18086
 
     log_cap = log_cap_for_stderr(os.environ)
+    if ram_cap is not None:
+        log_cap = ram_cap  # the RAM file is the one that must not grow without bound
     if log_cap is not None:
-        # Apple container: stderr is data/log/apple-supervisor.log on the host's disk.
+        # Apple container: stderr is a log file that must not grow for ever (the
+        # tmpfs copy, or data/log/apple-supervisor.log when no tmpfs was available).
         try:
             log_cap.trim_at_start()
         except OSError as exc:
@@ -813,6 +848,8 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
         for t in threads:
             t.join(timeout=2.0)
         log("stopped")
+        if uninstall_log is not None:
+            uninstall_log()
     return 0
 
 

@@ -123,6 +123,39 @@ class LogCapWiringTests(unittest.TestCase):
                 os.close(other)
 
 
+class RamLogWiringTests(unittest.TestCase):
+    """PID 1 logs to a tmpfs file; only that file is capped there (item 3)."""
+
+    def test_ram_cap_follows_stderr_to_the_tmpfs_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ram = Path(td) / "apple-supervisor.log"
+            fallback = Path(td) / "fallback" / "apple-supervisor.log"
+            ram.write_bytes(b"x\n")
+            other = Path(td) / "other.log"
+            fd = os.open(ram, os.O_WRONLY | os.O_APPEND)
+            ofd = os.open(other, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+            try:
+                paths = (str(fallback), str(ram))
+                cap = core_sup.ram_log_cap_for_stderr(fd, paths)
+                self.assertIsNotNone(cap)
+                self.assertEqual(cap.path, str(ram))
+                self.assertIsNone(core_sup.ram_log_cap_for_stderr(ofd, paths))
+                self.assertIsNone(core_sup.ram_log_cap_for_stderr(fd, ()))
+            finally:
+                os.close(fd)
+                os.close(ofd)
+
+    def test_the_tmpfs_paths_are_the_ones_the_init_script_uses(self) -> None:
+        init = (ROOT / "scripts" / "apple-container-init.sh").read_text()
+        for path in core_sup._RAM_LOG_PATHS:
+            self.assertIn(os.path.dirname(path), init)
+        self.assertTrue(all(p.endswith("/apple-supervisor.log") for p in core_sup._RAM_LOG_PATHS))
+
+    def test_plain_launch_modes_have_no_ram_cap(self) -> None:
+        # Linux Docker / HAOS / the test runners: stderr is not the tmpfs file.
+        self.assertIsNone(core_sup.ram_log_cap_for_stderr(2, ("/nonexistent/apple-supervisor.log",)))
+
+
 def _open(fd: int) -> bool:
     try:
         os.fstat(fd)
