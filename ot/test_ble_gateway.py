@@ -1122,5 +1122,81 @@ class BleMeshControlPlaneTests(unittest.TestCase):
         self.assertTrue(all(m["method"] == "_sync.ble_keep_alive" and m["uptype"] == 1 for m in ctl_follow))
 
 
+class MeshQueryFlushTimingTests(unittest.TestCase):
+    """The select() pause is cut short when a Mesh get-query flush falls due (fake clock)."""
+
+    KEY = "00112233445566778899aabbccddeeff"
+
+    def _state(self) -> "bg.BleGatewayState":
+        st = bg.BleGatewayState(local_did="100000001")
+        st.mesh_enabled = True
+        ok = st.mesh.load_ctl_info(
+            {"primary_netkey": {"key": self.KEY, "id": 0}, "ctl_appkey": {"key": self.KEY, "id": 0},
+             "iv_index": 0, "uni_address": 1},
+            seq_seed=1,
+        )
+        self.assertTrue(ok, st.mesh.last_error)
+        return st
+
+    def _flush_times(self, fixed_timeout: bool, arrivals: list[float]) -> list[float]:
+        """Fake loop: wake on the next arrival or at the select timeout, whichever is first."""
+        st = self._state()
+        clock = 100.0
+        pending = sorted(100.0 + a for a in arrivals)
+        flushed: list[float] = []
+        n = 0
+        # pass at t0 with one query already flushed, so the 1 s pacing is running
+        st._last_mesh_query_flush = clock
+        end = clock + 30.0
+        while clock < end:
+            timeout = 1.0 if fixed_timeout else st.select_timeout(clock)
+            wake = clock + timeout
+            if pending and pending[0] <= wake:
+                wake = max(clock, pending[0])
+                while pending and pending[0] <= wake:
+                    pending.pop(0)
+                    n += 1
+                    st._queue_mesh_query(("did", f"10000{n:04d}"), {"did": f"10000{n:04d}"}, wake)
+            clock = wake
+            out = st.tick(clock, 1700000000)
+            if any(m.get("method") == "_sync.ble_mesh_query_dev" for m in out):
+                flushed.append(clock - 100.0)
+        return flushed
+
+    def test_a_due_flush_goes_out_when_due_not_one_pass_later(self):
+        arrivals = [0.3, 5.2, 9.9]
+        old = self._flush_times(True, arrivals)
+        new = self._flush_times(False, arrivals)
+        # the first query arrives 0.3 s after a flush: due at 1.0
+        self.assertAlmostEqual(old[0], 1.3, places=6)
+        self.assertAlmostEqual(new[0], 1.0, places=6)
+        self.assertEqual(len(old), len(new))
+        # never later than before, and later than the due time by no more than the 20 ms floor
+        for o, n_ in zip(old, new):
+            self.assertLessEqual(n_, o + 1e-9)
+
+    def test_pacing_between_flushes_is_unchanged(self):
+        new = self._flush_times(False, [0.3 + 0.05 * i for i in range(12)])
+        self.assertGreaterEqual(len(new), 3)
+        for a, b in zip(new, new[1:]):
+            self.assertGreaterEqual(b - a, bg._MESH_QUERY_INTERVAL_S - 1e-9)
+
+    def test_timeout_is_the_old_one_when_nothing_is_queued(self):
+        st = self._state()
+        self.assertEqual(st.select_timeout(500.0), 1.0)
+        plain = bg.BleGatewayState(local_did="100000001")
+        plain._pending_mesh_queries[("did", "x")] = {}  # mesh off: tick() would not flush it
+        self.assertEqual(plain.select_timeout(500.0), 1.0)
+
+    def test_timeout_never_exceeds_one_second_and_has_a_floor(self):
+        st = self._state()
+        st._queue_mesh_query(("did", "100000009"), {"did": "100000009"}, 0.0)
+        st._last_mesh_query_flush = 100.0
+        self.assertAlmostEqual(st.select_timeout(100.25), 0.75, places=6)
+        self.assertEqual(st.select_timeout(100.0), 1.0)
+        self.assertEqual(st.select_timeout(200.0), bg._SELECT_MIN_S)  # overdue: 20 ms floor, no spin
+        self.assertEqual(st.select_timeout(-5000.0), 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()

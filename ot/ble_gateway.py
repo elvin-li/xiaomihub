@@ -97,6 +97,10 @@ _DEFAULT_AUTH_TTL_S = 1800.0
 _DEFAULT_PROD_TTL_S = 1800.0
 _QUERY_BATCH_INTERVAL_S = 2.0
 _MESH_QUERY_INTERVAL_S = 1.0
+# The loop's select() pause: never longer than this (the loop's own timers are
+# polled on it), shorter when a Mesh query flush falls due sooner.
+_SELECT_MAX_S = 1.0
+_SELECT_MIN_S = 0.02
 _MESH_RPC_TIMEOUT_S = 3.0
 _MESH_GET_TIMEOUT_S = 2.5
 _MAX_PENDING_MESH_QUERIES = 32
@@ -1817,6 +1821,20 @@ class BleGatewayState:
                             )
         return replies
 
+    def select_timeout(self, now: float) -> float:
+        """Seconds the loop may wait in select() before the next pass is due.
+
+        _SELECT_MAX_S, or less when queued Mesh get queries are due for their
+        next flush (tick() sends them once _MESH_QUERY_INTERVAL_S has passed
+        since the last flush) so that the flush goes out when it is due and
+        not up to one pass later. Same condition as in tick(); never below
+        _SELECT_MIN_S, so a tick that keeps failing cannot spin the loop.
+        """
+        wait = _SELECT_MAX_S
+        if self.mesh_enabled and self.mesh.keys_ready and self._pending_mesh_queries:
+            wait = min(wait, self._last_mesh_query_flush + _MESH_QUERY_INTERVAL_S - now)
+        return max(_SELECT_MIN_S, wait)
+
     def tick(self, now: float, wall_ts: int) -> list[dict]:
         """Flush auth queries, keepalives, offline notices, Mesh control & provisioning."""
         out: list[dict] = []
@@ -2237,7 +2255,7 @@ def serve_forever(
                     if mips_sock is not None:
                         rlist.append(mips_sock)
                     try:
-                        ready, _, _ = select.select(rlist, [], [], 1.0)
+                        ready, _, _ = select.select(rlist, [], [], state.select_timeout(time.monotonic()))
                     except (OSError, ValueError):
                         break
                     now = time.monotonic()
