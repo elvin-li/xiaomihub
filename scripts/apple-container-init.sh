@@ -15,6 +15,36 @@ fi
 LOGDIR="$ROOT/data/log"
 mkdir -p "$LOGDIR" "$ROOT/external"
 
+# Routine log lines live in RAM, important ones are appended to $LOGDIR by
+# supervisor.py (lib/loglines.py). PID 1's stdout/stderr therefore go to a file
+# on a tmpfs, not to $ROOT/data (a virtiofs bind of the Mac's internal disk).
+# BEGIN ramlog
+# xh_log_medium MOUNTS DIR: prints "tmpfs" when DIR is a mount point of type
+# tmpfs in the /proc/mounts-style file MOUNTS (the last matching line wins, as
+# with stacked mounts), else "none".
+xh_log_medium() {
+  _xm_fs=none
+  while IFS=' ' read -r _xm_dev _xm_mp _xm_fs_now _xm_rest; do
+    [ "$_xm_mp" = "$2" ] && _xm_fs="$_xm_fs_now"
+  done 2>/dev/null <"$1" || _xm_fs=none
+  if [ "$_xm_fs" = tmpfs ]; then echo tmpfs; else echo none; fi
+}
+RAMLOG_DIR=/dev/shm/xiaomihub
+if [ "$(xh_log_medium /proc/mounts /dev/shm)" != tmpfs ]; then
+  RAMLOG_DIR=/run/xiaomihub-ram
+  mkdir -p "$RAMLOG_DIR" 2>/dev/null &&
+    mount -t tmpfs -o size=4m,mode=0700 tmpfs "$RAMLOG_DIR" 2>/dev/null || true
+  [ "$(xh_log_medium /proc/mounts "$RAMLOG_DIR")" = tmpfs ] || RAMLOG_DIR=""
+fi
+SUPLOG="$LOGDIR/apple-supervisor.log"
+if [ -n "$RAMLOG_DIR" ] && mkdir -p "$RAMLOG_DIR" && chmod 0700 "$RAMLOG_DIR" &&
+  : >>"$RAMLOG_DIR/apple-supervisor.log"; then
+  SUPLOG="$RAMLOG_DIR/apple-supervisor.log"
+else
+  echo "apple-container-init: no tmpfs for the supervisor log; keeping $SUPLOG on disk" >&2
+fi
+# END ramlog
+
 SIDECAR_IP="${SIDECAR_LAN_IP:-192.168.1.206}"
 
 # 1. Register qemu-arm in binfmt_misc for armv7 central_software_pack & miio_ota.
@@ -93,4 +123,10 @@ export XH_NATIVE_OTA_HANDLER="${XH_NATIVE_OTA_HANDLER:-1}"
 export PYTHONDONTWRITEBYTECODE="1"
 export MALLOC_ARENA_MAX="2"
 
-exec python3 -OO -u "$ROOT/scripts/supervisor.py" >>"$LOGDIR/apple-supervisor.log" 2>&1
+# stdout goes to the RAM file; stderr stays on the disk log until supervisor.py has
+# installed lib/loglines (then it moves stderr to the RAM file too), so an error
+# before that point still reaches disk. Without a tmpfs both are the disk log.
+if [ "$SUPLOG" = "$LOGDIR/apple-supervisor.log" ]; then
+  exec python3 -OO -u "$ROOT/scripts/supervisor.py" >>"$SUPLOG" 2>&1
+fi
+exec python3 -OO -u "$ROOT/scripts/supervisor.py" >>"$SUPLOG" 2>>"$LOGDIR/apple-supervisor.log"

@@ -14,6 +14,7 @@ pure-native / ~95 MB PSS with full de-shelled central_software_pack, zero nginx)
 """
 from __future__ import annotations
 
+import atexit
 import gc
 import os
 import selectors
@@ -40,6 +41,13 @@ _UDP_MAX_PEERS = 64
 _MAX_SPLICE_CLIENTS = 24
 _LOG_CAP_BYTES = 1024 * 1024
 _LOG_CAP_CHECK_S = 60.0
+# Where apple-container-init.sh points PID 1's stdout/stderr: a file on a tmpfs
+# (the first is /dev/shm, the second the small tmpfs it mounts when /dev/shm is
+# not one). Routine lines stay there; important ones also go to data/log.
+_RAM_LOG_PATHS = (
+    "/dev/shm/xiaomihub/apple-supervisor.log",
+    "/run/xiaomihub-ram/apple-supervisor.log",
+)
 
 
 def _write_line(stream, text: str) -> None:
@@ -388,6 +396,7 @@ class StderrLogCap:
         self.path = path
         self.cap = cap
         self.fd = fd
+        self.alias_fds: tuple = ()  # descriptors that must follow `fd` to the new file
 
     def _is_path(self) -> bool:
         try:
@@ -427,6 +436,8 @@ class StderrLogCap:
             return False
         try:
             os.dup2(new_fd, self.fd)
+            for alias in self.alias_fds:
+                os.dup2(new_fd, alias)
         finally:
             os.close(new_fd)
         return True
@@ -450,6 +461,58 @@ def log_cap_for_stderr(environ, fd: int = 2) -> "StderrLogCap | None":
     return cap if cap._is_path() else None
 
 
+def ram_log_cap_for_stderr(fd: int = 1, paths=_RAM_LOG_PATHS) -> "StderrLogCap | None":
+    """The cap for the tmpfs log file, when stdout (fd 1) is that file (see _RAM_LOG_PATHS).
+
+    apple-container-init.sh starts PID 1 with stdout on the tmpfs file and stderr
+    on data/log/apple-supervisor.log, so whatever happens before the RAM log is
+    installed (an interpreter or import error) reaches disk. The file lives in
+    RAM, so ~1 MiB + one `.1` (about 2 MiB) is the most it holds.
+    """
+    for path in paths:
+        cap = StderrLogCap(path, fd=fd)
+        if cap._is_path():
+            return cap
+    return None
+
+
+_CRASH_FILE = None  # keeps the faulthandler file object alive
+
+
+def install_ram_log(environ, fd: int = 1, paths=_RAM_LOG_PATHS):
+    """Apple container: routine lines to the RAM file, important ones also to data/log.
+
+    Returns (cap, uninstall); (None, None) in any other launch mode. Never
+    raises. If the Tee cannot be installed, fd 2 stays on the disk log and every
+    line reaches it as before. After a successful install, faulthandler keeps a
+    dup of the disk file (a Python crash dump writes straight to a descriptor)
+    and fd 2 is pointed at the RAM file, so the rest of what the process writes
+    to stderr is routine too.
+    """
+    global _CRASH_FILE
+    cap = ram_log_cap_for_stderr(fd, paths)
+    if cap is None:
+        return None, None
+    try:
+        import loglines  # noqa: E402
+
+        root_dir = (environ.get("XIAOMIHUB_ROOT") or "").strip()
+        disk_log = os.path.join(root_dir, "data", "log", "apple-supervisor.log") if root_dir else None
+        _ring, _server, uninstall = loglines.install(disk_log)
+    except Exception as exc:  # noqa: BLE001 - logging must never stop PID 1
+        _write_line(sys.stderr, f"[supervisor] ram log not installed: {type(exc).__name__}: {exc}\n")
+        return cap, None
+    try:
+        a, b = os.fstat(2), os.fstat(fd)
+        if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino) and sys.stderr.crash_dumps_to_disk():
+            _CRASH_FILE = sys.stderr
+            os.dup2(fd, 2)
+            cap.alias_fds = (2,)
+    except Exception as exc:  # noqa: BLE001 - never raises: fd 2 stays on the disk log
+        _write_line(sys.stderr, f"[supervisor] crash log not redirected: {type(exc).__name__}: {exc}\n")
+    return cap, uninstall
+
+
 def _run_worker(fn, name: str, stop: threading.Event, *, fatal: bool = False) -> None:
     try:
         fn()
@@ -468,6 +531,18 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
         _write_line(sys.stderr, f"{prog}: unexpected argument '{args[0]}'\n")
         _write_line(sys.stderr, usage_text + "\n")
         return 2
+
+    # Apple container: stdout is a file in RAM. Routine lines stay there, the
+    # important ones (roles, elections, lifecycle, errors, whole tracebacks) are
+    # also appended to data/log/apple-supervisor.log, which stays PID 1's stderr
+    # until the install. Installed before the imports below so that nothing
+    # captures the plain stream first. Any other launch mode is left alone.
+    ram_cap, uninstall_log = install_ram_log(os.environ)
+    if uninstall_log is not None:
+        # atexit, not the finally below: an exception escaping main() must still
+        # find the Tee's excepthook (it runs before atexit), or its traceback
+        # lands only in the RAM file, which dies with the container.
+        atexit.register(uninstall_log)
 
     os.environ.setdefault("LUCI_BIND", "0.0.0.0")
     os.environ.setdefault("XH_TBUS_BIND", "0.0.0.0")
@@ -513,9 +588,12 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
         raw_geek = str(hubconf.get("local.geek_ui_port", "18086") or "18086").strip()
     geek_port = int(raw_geek) if raw_geek.isascii() and raw_geek.isdigit() and 0 <= int(raw_geek) <= 65535 else 18086
 
-    log_cap = log_cap_for_stderr(os.environ)
-    if log_cap is not None:
-        # Apple container: stderr is data/log/apple-supervisor.log on the host's disk.
+    # Apple container: every log file this process writes must not grow for ever:
+    # the tmpfs copy, and data/log/apple-supervisor.log while fd 2 is still on it
+    # (no tmpfs available, or the RAM log could not be installed).
+    for log_cap in (ram_cap, log_cap_for_stderr(os.environ)):
+        if log_cap is None:
+            continue
         try:
             log_cap.trim_at_start()
         except OSError as exc:
@@ -811,7 +889,8 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
             except Exception:
                 pass
         for t in threads:
-            t.join(timeout=2.0)
+            if t.ident is not None:  # a start-up failure leaves some never started
+                t.join(timeout=2.0)
         log("stopped")
     return 0
 
