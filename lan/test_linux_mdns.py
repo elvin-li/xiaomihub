@@ -6,6 +6,7 @@ import socket
 import struct
 import sys
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -112,7 +113,7 @@ class LinuxMdnsWireTests(unittest.TestCase):
         self.assertEqual(chosen.did, 200000003)
         self.assertEqual(chosen.role_name, "primary")
 
-    def test_ttl_zero_goodbye_evicts_peer_and_falls_back(self):
+    def test_ttl_zero_goodbye_evicts_peer_and_leaves_no_primary(self):
         mid = "0102030405060708"
         state = linux_mdns.NegotiatorState(
             own_mid=bytes.fromhex(mid),
@@ -141,10 +142,10 @@ class LinuxMdnsWireTests(unittest.TestCase):
             )
         )
         state.ingest_records(goodbye, now=105.0)
-        fallback = state.select_primary()
-        self.assertIsNotNone(fallback)
-        assert fallback is not None
-        self.assertEqual(fallback.ip, "192.0.2.20")
+        # The backup stays a peer, but a backup is never the negotiated
+        # primary: the vendor follows only same-family 0x14 hubs.
+        self.assertIsNone(state.select_primary())
+        self.assertEqual([p.ip for p in state.peers().values()], ["192.0.2.20"])
 
     def test_shared_xiaoqiang_hostname_uses_sender_src_ip(self):
         mid = "0102030405060708"
@@ -180,6 +181,92 @@ class LinuxMdnsWireTests(unittest.TestCase):
     def test_help_and_bad_arg(self):
         self.assertEqual(linux_mdns.main(["--help"]), 0)
         self.assertEqual(linux_mdns.main(["--bogus"]), 2)
+
+
+
+class LivenessReconfirmTests(unittest.TestCase):
+    """A failed TCP check reconfirms over mDNS (RFC 6762 10.4); it never evicts by itself."""
+
+    INST = "xiaomi-gateway-hub1-0003"
+    MID = "0102030405060708"
+
+    def _state(self, now: float) -> "linux_mdns.NegotiatorState":
+        state = linux_mdns.NegotiatorState(own_mid=bytes.fromhex(self.MID), own_inst="own-inst", self_ip="192.0.2.50")
+        self._announce(state, now)
+        return state
+
+    def _announce(self, state, now: float) -> None:
+        _, recs = linux_mdns.parse_packet(
+            _make_central_announcement(self.INST, "h-3.local", 18883, "192.0.2.10",
+                                       _make_profile(0x14, 200000003, self.MID, (209, 0, 0)))
+        )
+        state.ingest_records(recs, now=now)
+
+    def test_a_peer_that_answers_the_reconfirmation_stays(self) -> None:
+        state = self._state(100.0)
+        tracker = linux_mdns.LivenessTracker()
+        sent: list = []
+        probe = lambda ip, port: False  # noqa: E731
+        with unittest.mock.patch.object(linux_mdns, "log", lambda _m: None):
+            tracker.check(state, 100.0, probe, lambda q, t: sent.append((q, t)))
+            self.assertEqual(sent, [], "one failure is not enough")
+            tracker.check(state, 108.0, probe, lambda q, t: sent.append((q, t)))
+            self.assertEqual(sent, [(f"{self.INST}.{linux_mdns.CENTRAL_SERVICE}", linux_mdns.TYPE_SRV),
+                                    (linux_mdns.CENTRAL_SERVICE, linux_mdns.TYPE_PTR)])
+            self.assertFalse(tracker.expire(state, 109.0, lambda q, t: sent.append((q, t))))
+            self._announce(state, 110.0)  # the hub answers
+            self.assertFalse(tracker.expire(state, 111.0, lambda q, t: sent.append((q, t))))
+            self.assertEqual(tracker.pending, {})
+            self.assertIn(self.INST, state.peers())
+            # Still failing: not reconfirmed again before the repeat interval.
+            n = len(sent)
+            tracker.check(state, 116.0, probe, lambda q, t: sent.append((q, t)))
+            tracker.check(state, 124.0, probe, lambda q, t: sent.append((q, t)))
+            self.assertEqual(len(sent), n)
+            self.assertIn(self.INST, state.peers())
+
+    def test_a_peer_that_does_not_answer_is_flushed_after_ten_seconds(self) -> None:
+        state = self._state(100.0)
+        tracker = linux_mdns.LivenessTracker()
+        sent: list = []
+        probe = lambda ip, port: False  # noqa: E731
+        with unittest.mock.patch.object(linux_mdns, "log", lambda _m: None):
+            tracker.check(state, 100.0, probe, lambda q, t: sent.append(t))
+            tracker.check(state, 108.0, probe, lambda q, t: sent.append(t))
+            self.assertEqual(len(sent), 2)
+            self.assertFalse(tracker.expire(state, 111.5, lambda q, t: sent.append(t)))
+            self.assertEqual(len(sent), 4, "queried again after 3 s")
+            self.assertFalse(tracker.expire(state, 117.9, lambda q, t: sent.append(t)))
+            self.assertIn(self.INST, state.peers())
+            self.assertTrue(tracker.expire(state, 118.0, lambda q, t: sent.append(t)))
+            self.assertEqual(state.peers(), {})
+            self.assertEqual(tracker.pending, {})
+
+    def test_a_flapping_path_is_reconfirmed_once_per_repeat_interval(self) -> None:
+        # R-elect-b fix B: fail, fail, ok repeated must not restart the floor.
+        tracker = linux_mdns.LivenessTracker()
+        sent: list = []
+        state = self._state(100.0)
+        with unittest.mock.patch.object(linux_mdns, "log", lambda _m: None):
+            ts = 100.0
+            for cycle in range(10):
+                for ok in (False, False, True):
+                    self._announce(state, ts)  # it answers mDNS throughout
+                    tracker.check(state, ts, lambda ip, port, ok=ok: ok, lambda q, t: sent.append(t))
+                    tracker.expire(state, ts + 0.5, lambda q, t: sent.append(t))
+                    ts += 8.0
+        self.assertLess(ts - 100.0, 300.0)
+        self.assertEqual(len(sent), 2, sent)  # one SRV + PTR pair
+        self.assertIn(self.INST, state.peers())
+
+    def test_a_reachable_primary_is_never_queried(self) -> None:
+        state = self._state(100.0)
+        tracker = linux_mdns.LivenessTracker()
+        sent: list = []
+        for ts in (100.0, 108.0, 116.0):
+            tracker.check(state, ts, lambda ip, port: True, lambda q, t: sent.append(t))
+        self.assertEqual(sent, [])
+        self.assertEqual(tracker.fail_counts, {})
 
 
 if __name__ == "__main__":

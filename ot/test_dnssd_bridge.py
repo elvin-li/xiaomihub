@@ -60,6 +60,32 @@ class DnssdBridgeTests(unittest.TestCase):
         self.assertEqual(db.main(["--help"]), 0)
         self.assertEqual(db.main(["--bogus"]), 2)
 
+    def test_a_registration_left_by_a_killed_bridge_is_removed_at_start(self) -> None:
+        # P1d F7: unlinked only on cancel, disconnect or a clean stop, the file
+        # outlived a SIGKILL and hostd went on publishing it on the LAN.
+        with tempfile.TemporaryDirectory(prefix="d") as td:
+            base = Path(td)
+            if len(str(base / "mdnsd").encode()) > 100:
+                self.skipTest(f"TMPDIR too long for an AF_UNIX socket path: {base}")
+            (base / "local").mkdir(parents=True)
+            reg = base / "local" / "central-register.json"
+            reg.write_text('{"instance":"xiaomi-gateway-hub1-0002","port":18883,"profile":""}\n', encoding="utf-8")
+            srv = db.DnssdBridgeServer(uds_path=base / "mdnsd", data_dir=base)
+            stop = threading.Event()
+            th = threading.Thread(target=srv.serve, args=(stop,), daemon=True)
+            th.start()
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not (base / "mdnsd").exists():
+                    time.sleep(0.02)
+                self.assertTrue((base / "mdnsd").exists())
+                self.assertFalse(reg.exists())
+            finally:
+                stop.set()
+                srv.close()
+                th.join(5.0)
+            self.assertFalse(th.is_alive())
+
     def test_full_shared_browse_resolve_addrinfo_register_and_cancel_lifecycle(self) -> None:
         # TMPDIR-based dir (never /tmp); the socket path must fit the AF_UNIX sun_path limit (104 on macOS)
         with tempfile.TemporaryDirectory(prefix="d") as td:

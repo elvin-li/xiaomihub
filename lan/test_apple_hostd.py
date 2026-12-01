@@ -69,12 +69,13 @@ class AppleHostdTests(unittest.TestCase):
         winner2 = hd.select_primary(peers, mid_home, "xiaomi-gateway-hub1-0002", "192.168.1.206")
         self.assertEqual(winner2, p_cap_pri)
 
-        # 3. Same family 0x04 backup still beats foreign 0x14
+        # 3. A backup (0x04) or another family's primary is never the
+        #    negotiated primary: the vendor follows only same-family 0x14.
         peers[p_cap_bak.instance] = p_cap_bak
         winner3 = hd.select_primary(peers, mid_home, "xiaomi-gateway-hub1-0002", "192.168.1.206")
-        self.assertEqual(winner3, p_cap_bak)
+        self.assertIsNone(winner3)
 
-    def test_pick_peer_ip_rejects_unreachable_primary_and_disambiguates_xiaoqiang(self):
+    def test_pick_peer_ip_prefers_reachable_primary_and_disambiguates_xiaoqiang(self):
         # Dead RP02 (.51) + live CAP (.202) sharing XiaoQiang.local.: primary probe picks only reachable IP
         live_only = lambda ip, port: ip == "192.168.1.202" and port == 18883
         self.assertEqual(
@@ -89,16 +90,32 @@ class AppleHostdTests(unittest.TestCase):
             ),
             "192.168.1.202",
         )
-        # Stale unplugged primary whose only IP is unreachable -> rejected immediately
+        # A primary whose only IP does not answer this process is kept: mDNS
+        # presence decides whether it left (reconfirm -> Rmv), not one connect.
+        probed: list = []
         self.assertEqual(
             hd._pick_peer_ip(
                 ["192.168.1.51"],
                 18883,
                 role_byte=0x14,
                 did=200000003,
-                probe_fn=live_only,
+                probe_fn=lambda ip, port: probed.append(ip) or False,
             ),
-            "",
+            "192.168.1.51",
+        )
+        self.assertEqual(probed, [], "one address: nothing to choose, no probe")
+        # Several addresses, none reachable from here: chosen like a backup's
+        self.assertEqual(
+            hd._pick_peer_ip(
+                ["192.168.1.51", "192.168.1.202"],
+                18883,
+                role_byte=0x14,
+                did=100000001,
+                prod_did=100000001,
+                prod_host="192.168.1.202",
+                probe_fn=lambda _ip, _p: False,
+            ),
+            "192.168.1.202",
         )
         # Backup hub (role 0x04) does not open :18883 -> still accepted and prefers unclaimed IP
         self.assertEqual(
