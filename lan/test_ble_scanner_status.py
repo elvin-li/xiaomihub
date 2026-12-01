@@ -161,14 +161,25 @@ class StatusGateTests(unittest.TestCase):
         self.assertIsNone(g.due(121.0, 171, ("", False)))
         self.assertEqual(g.due(150.0, 210, ("", False)), 170)
 
-    def test_state_change_is_written_at_once_with_fresh_counter(self) -> None:
+    def test_state_change_is_written_within_five_seconds_with_fresh_counter(self) -> None:
         g = bs._StatusGate()
         g.due(0.0, 5, ("", False), True)
-        self.assertEqual(g.due(7.0, 9, ("", True)), 9)  # proxy connected
+        self.assertEqual(g.due(7.0, 9, ("", True)), 9)  # proxy connected, 7 s after the last write: at once
         self.assertIsNone(g.due(8.0, 10, ("", True)))
-        self.assertEqual(g.due(9.0, 12, ("OSError: x", False)), 12)  # error text changed
-        self.assertEqual(g.due(10.0, 13, ("OSError: x", False), True), 13)  # dirty flag (mesh toggled)
-        self.assertIsNone(g.due(11.0, 14, ("OSError: x", False)))
+        self.assertIsNone(g.due(9.0, 12, ("OSError: x", False)))  # error text changed 2 s after a write: held
+        self.assertEqual(g.due(12.0, 15, ("OSError: x", False)), 15)  # written 5 s after the last write
+        self.assertEqual(g.due(13.0, 16, ("OSError: x", False), True), 16)  # dirty flag (mesh toggled): at once
+        self.assertIsNone(g.due(14.0, 17, ("OSError: x", False)))
+
+    def test_a_flapping_proxy_link_is_not_one_write_per_flip(self) -> None:
+        # R-p4hostd Q3: the proxy link flipping on every scan-loop tick (1 s) for a
+        # minute. Before the 5 s floor every flip was a file replacement (61).
+        g = bs._StatusGate()
+        writes = sum(
+            g.due(float(t), t, ("", t % 2 == 1), t == 0) is not None for t in range(61)
+        )
+        self.assertLessEqual(writes, 13)
+        self.assertGreaterEqual(writes, 12)  # still written every 5 s while it keeps changing
 
 
 if __name__ == "__main__":

@@ -62,6 +62,10 @@ _STATUS_FLUSH_S = 30.0
 # `frames_tx` grows with every forwarded frame, so a write for it alone is the
 # one that used to happen every 30 s forever; it is refreshed this often instead.
 _STATUS_FRAMES_S = 120.0
+# A changed state (error text, proxy link) is written at once unless the last
+# write was less than this long ago; then on the first tick after it. A proxy
+# link that flaps every reconnect cycle costs at most 12 writes a minute.
+_STATUS_STATE_MIN_S = 5.0
 # "forwarded N MiBeacon frames": the first frame, then one line per this many seconds.
 _FORWARD_LOG_S = 600.0
 _PROXY_STALE_S = 60.0
@@ -222,7 +226,9 @@ def _trim_seen_devices(scanner: object) -> int:
     Returns the number of entries dropped. `_backend.seen_devices` is a bleak
     private attribute: when it is missing or not a dict (other bleak version or
     backend) nothing happens. Runs on the event loop, like bleak's own
-    detection callbacks, so it cannot interleave with an insert.
+    detection callbacks, so it cannot interleave with an insert. bleak 3.0.2
+    never reads an old entry back; a future bleak that merged scan responses
+    through this map would lose one merge per clear.
     """
     seen = getattr(getattr(scanner, "_backend", None), "seen_devices", None)
     if not isinstance(seen, dict) or len(seen) <= _SEEN_DEVICES_MAX:
@@ -235,16 +241,24 @@ def _trim_seen_devices(scanner: object) -> int:
 class _StatusGate:
     """Decide when `ble-scanner-status.json` is rewritten and which `frames_tx` it carries.
 
-    A write is due at once when `dirty` is set or `state` (error text, proxy link) differs
-    from the last write; otherwise every `flush_s`, as before (ble_config skips the disk
+    A write is due at once when `dirty` is set. A changed `state` (error text, proxy
+    link) is due at once too, unless the last write was under `state_min_s` ago; then
+    the first tick after that writes it (a flapping link is not one write per flip).
+    Otherwise a write is due every `flush_s`, as before (ble_config skips the disk
     write when the bytes are unchanged, and a deleted file comes back). Only `frames_tx`
     is held back: unless a write is forced by a state change it keeps the value written
     last, and moves on at most every `frames_s`.
     """
 
-    def __init__(self, flush_s: float = _STATUS_FLUSH_S, frames_s: float = _STATUS_FRAMES_S) -> None:
+    def __init__(
+        self,
+        flush_s: float = _STATUS_FLUSH_S,
+        frames_s: float = _STATUS_FRAMES_S,
+        state_min_s: float = _STATUS_STATE_MIN_S,
+    ) -> None:
         self._flush_s = flush_s
         self._frames_s = frames_s
+        self._state_min_s = state_min_s
         self._last_ts: float | None = None
         self._state: object = None
         self._frames = 0
@@ -252,7 +266,11 @@ class _StatusGate:
 
     def due(self, now: float, forwarded: int, state: object, dirty: bool = False) -> int | None:
         """Return the `frames_tx` to write now, or None when no write is due."""
-        changed = dirty or self._last_ts is None or state != self._state
+        changed = (
+            dirty
+            or self._last_ts is None
+            or (state != self._state and (now - self._last_ts) >= self._state_min_s)
+        )
         if not changed and (now - self._last_ts) < self._flush_s:  # type: ignore[operator]
             return None
         if changed or (now - self._frames_ts) >= self._frames_s:
