@@ -69,10 +69,11 @@ class AppleHostdTests(unittest.TestCase):
         winner2 = hd.select_primary(peers, mid_home, "xiaomi-gateway-hub1-0002", "192.168.1.206")
         self.assertEqual(winner2, p_cap_pri)
 
-        # 3. Same family 0x04 backup still beats foreign 0x14
+        # 3. A backup (0x04) or another family's primary is never the
+        #    negotiated primary: the vendor follows only same-family 0x14.
         peers[p_cap_bak.instance] = p_cap_bak
         winner3 = hd.select_primary(peers, mid_home, "xiaomi-gateway-hub1-0002", "192.168.1.206")
-        self.assertEqual(winner3, p_cap_bak)
+        self.assertIsNone(winner3)
 
     def test_pick_peer_ip_prefers_reachable_primary_and_disambiguates_xiaoqiang(self):
         # Dead RP02 (.51) + live CAP (.202) sharing XiaoQiang.local.: primary probe picks only reachable IP

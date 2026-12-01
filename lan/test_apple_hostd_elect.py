@@ -192,8 +192,8 @@ class PeerSetFollowsMdnsTests(unittest.TestCase):
 
         before = len(h.resolved)
         h.emit(_line("Add", PRIMARY_INST))
-        self.assertTrue(h.wait_for(lambda: h.peers() == [PRIMARY_INST], 3.0), h.logs)
-        self.assertEqual(h.primary(), PRIMARY_INST)
+        # live-peers.json is written just before live-primary.*: wait for both.
+        self.assertTrue(h.wait_for(lambda: h.peers() == [PRIMARY_INST] and h.primary() == PRIMARY_INST, 3.0), h.logs)
         self.assertEqual(len(h.resolved), before + 1, h.resolved)
         h.finish()
         self.assertEqual(h.errors, [])
@@ -324,6 +324,54 @@ class ProbeDiagnosticsTests(unittest.TestCase):
         self.assertEqual(len(revive), 1, h.logs)
         self.assertIn("failed 3 times; last failed step: dns-sd -L found no SRV", revive[0])
         self.assertEqual(len([m for m in h.logs if "resolve of listed inst=" + lone in m]), 1, h.logs)
+        self.assertEqual(h.errors, [])
+
+
+OTHA = "xiaomi-gateway-hub1-4801"  # hub1-OTHA of P1d section 5 (masked)
+FOREIGN = "xiaomi-gateway-hub1-9999"
+OTHER_MID = b"\x00\x11\x22\x33\x44\x55\x66\x77"
+
+
+class SameFamilyPrimaryTests(unittest.TestCase):
+    def test_select_primary_takes_only_a_same_family_0x14(self) -> None:
+        peers = {
+            OTHA: _peer(inst=OTHA, ip="192.0.2.31", role=0x04, did=100000004, prio=(209, 0, 0)),
+            FOREIGN: _peer(inst=FOREIGN, ip="192.0.2.99", role=0x14, did=100000009, prio=(250, 0, 0), mid=OTHER_MID),
+        }
+        # P1d E1: production gone, a same-family backup and another family's
+        # primary left. Old code made the backup "negotiated primary".
+        self.assertIsNone(hd.select_primary(peers, MID, "own-inst", SELF_IP))
+        # E2: the same hub now advertises 0x14 (it won its election): followed.
+        peers[OTHA] = _peer(inst=OTHA, ip="192.0.2.31", role=0x14, did=100000004, prio=(209, 0, 0))
+        self.assertEqual(hd.select_primary(peers, MID, "own-inst", SELF_IP).instance, OTHA)
+        # Unknown family (empty own mid): any 0x14, best priority.
+        self.assertEqual(hd.select_primary(peers, b"", "own-inst", SELF_IP).instance, FOREIGN)
+
+    def test_the_production_hubs_mid_is_the_family(self) -> None:
+        prod = _peer(mid=OTHER_MID)
+        self.assertEqual(hd.learn_family_mid({PRIMARY_INST: prod}, MID, 100000001), OTHER_MID)
+        self.assertEqual(hd.learn_family_mid({PRIMARY_INST: prod}, MID, 0), MID)
+        self.assertEqual(hd.learn_family_mid({}, MID, 100000001), MID)
+
+    def test_production_leaving_a_backup_and_a_foreign_primary_writes_no_live_primary(self) -> None:
+        def resolve(inst):
+            if inst == OTHA:
+                return _peer(inst=OTHA, ip="192.0.2.31", role=0x04, did=100000004, prio=(209, 0, 0))
+            if inst == FOREIGN:
+                return _peer(inst=FOREIGN, ip="192.0.2.99", role=0x14, did=100000009, prio=(250, 0, 0), mid=OTHER_MID)
+            return _peer()
+
+        h = _Harness(self, resolve=resolve, tcp_ok=lambda ip: ip != "192.0.2.31")
+        h.emit(_line("Add", PRIMARY_INST, flags=3) + _line("Add", OTHA, flags=3) + _line("Add", FOREIGN))
+        self.assertTrue(h.wait_for(lambda: h.peers() == sorted([PRIMARY_INST, OTHA, FOREIGN]), 5.0), h.logs)
+        self.assertEqual(h.primary(), PRIMARY_INST)
+        h.emit(_line("Rmv", PRIMARY_INST))
+        # Held like an empty set for the grace, then written without a primary.
+        self.assertTrue(h.wait_for(lambda: h.peers() == sorted([OTHA, FOREIGN]), GRACE_S + 3.0), h.logs)
+        self.assertIsNone(h.primary())
+        self.assertFalse(any("negotiated primary" in m and (OTHA in m or FOREIGN in m) for m in h.logs), h.logs)
+        self.assertTrue(any("not followed (other family)" in m and FOREIGN in m for m in h.logs), h.logs)
+        h.finish()
         self.assertEqual(h.errors, [])
 
 

@@ -220,24 +220,44 @@ def select_primary(
     own_inst: str,
     self_ip: str,
 ) -> PeerHub | None:
-    """Auto-negotiate the best primary hub following Xiaomi election rules."""
+    """The primary the vendor follows: the best 0x14 hub of this family.
+
+    Factory hubs follow only primaries of their own family (TXT `profile=`
+    byte 0 == 0x14, bytes 9-16 == family mid). Backups and other families'
+    hubs stay in live-peers.json, where the vendor sees them as a factory hub
+    would, but are never the negotiated primary. Among the rest: higher
+    priority, then higher DID; never self or a loopback/own address. An empty
+    `own_mid` means the family is unknown, and any 0x14 qualifies.
+    """
     candidates: list[PeerHub] = []
     for inst, peer in peers.items():
         if inst == own_inst:
             continue
         if not _valid_lan_ip(peer.ip, self_ip):
             continue
+        if peer.role_byte != 0x14:
+            continue
+        if own_mid and peer.mid != own_mid:
+            continue
         candidates.append(peer)
     if not candidates:
         return None
+    return max(candidates, key=lambda p: (p.priority, p.did))
 
-    def _rank(p: PeerHub) -> tuple[int, int, tuple[int, int, int], int]:
-        same_family = 1 if (own_mid and p.mid == own_mid) else 0
-        is_primary = 1 if p.role_byte == 0x14 else 0
-        return (same_family, is_primary, p.priority, p.did)
 
-    candidates.sort(key=_rank, reverse=True)
-    return candidates[0]
+def learn_family_mid(peers: dict[str, PeerHub], family_mid: bytes, prod_did: int) -> bytes:
+    """The family mid to follow: the production hub's, once seen, else `family_mid`.
+
+    The production hub (`production.did`) is this family's primary by
+    definition, so the mid in its TXT is the family's even when
+    `production.mdns_profile_mid` is not configured (the placeholder default).
+    """
+    if not prod_did:
+        return family_mid
+    for peer in peers.values():
+        if peer.did == prod_did and len(peer.mid) == 8 and peer.mid != family_mid:
+            return peer.mid
+    return family_mid
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -740,6 +760,8 @@ def _mdns_negotiator_loop(
     relist_until: float | None = None
     browse_started = False
     last_winner_key: tuple | None = None
+    family_mid = own_mid
+    last_unfollowed: tuple[str, ...] = ()
     last_seen_ts = 0.0
     last_liveness_ts = 0.0
     grace = _FailoverGrace(_FAILOVER_GRACE_S, startup_s=_STARTUP_HOLD_S)
@@ -819,15 +841,23 @@ def _mdns_negotiator_loop(
         return refreshed_any
 
     def _apply_peer_changes(now: float | None = None) -> None:
-        nonlocal last_winner_key, last_seen_ts
+        nonlocal last_winner_key, last_seen_ts, family_mid, last_unfollowed
         ts = time.monotonic() if now is None else now
         if not peers and last_winner_key is not None:
             _revive_dormant(ts, force=True)
-        winner = select_primary(peers, own_mid, own_inst, self_ip)
-        if winner is not None and winner.role_byte != 0x14 and grace.in_startup_hold(ts):
-            # Only backups so far: the file on disk may still name the primary
-            # the container follows. Keep it until a primary or the hold's end.
-            return
+        learned = learn_family_mid(peers, family_mid, prod_did)
+        if learned != family_mid:
+            log("family mid taken from the production hub's TXT (it differs from production.mdns_profile_mid)")
+            family_mid = learned
+        # Only a same-family 0x14 is a winner. Backups only, or other families
+        # only, is held like an empty set: during the startup hold the file
+        # on disk may still name the primary the container follows.
+        winner = select_primary(peers, family_mid, own_inst, self_ip)
+        unfollowed = tuple(sorted(k for k, p in peers.items() if p.role_byte == 0x14 and p is not winner
+                                  and family_mid and p.mid != family_mid))
+        if unfollowed and unfollowed != last_unfollowed:
+            log(f"not followed (other family): {', '.join(unfollowed)}")
+        last_unfollowed = unfollowed
         if winner is not None:
             grace.reset()
             grace.note_winner()

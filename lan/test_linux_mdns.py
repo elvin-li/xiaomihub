@@ -112,7 +112,7 @@ class LinuxMdnsWireTests(unittest.TestCase):
         self.assertEqual(chosen.did, 200000003)
         self.assertEqual(chosen.role_name, "primary")
 
-    def test_ttl_zero_goodbye_evicts_peer_and_falls_back(self):
+    def test_ttl_zero_goodbye_evicts_peer_and_leaves_no_primary(self):
         mid = "0102030405060708"
         state = linux_mdns.NegotiatorState(
             own_mid=bytes.fromhex(mid),
@@ -141,10 +141,10 @@ class LinuxMdnsWireTests(unittest.TestCase):
             )
         )
         state.ingest_records(goodbye, now=105.0)
-        fallback = state.select_primary()
-        self.assertIsNotNone(fallback)
-        assert fallback is not None
-        self.assertEqual(fallback.ip, "192.0.2.20")
+        # The backup stays a peer, but a backup is never the negotiated
+        # primary: the vendor follows only same-family 0x14 hubs.
+        self.assertIsNone(state.select_primary())
+        self.assertEqual([p.ip for p in state.peers().values()], ["192.0.2.20"])
 
     def test_shared_xiaoqiang_hostname_uses_sender_src_ip(self):
         mid = "0102030405060708"
