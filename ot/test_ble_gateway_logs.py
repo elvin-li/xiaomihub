@@ -174,5 +174,68 @@ class KeepaliveVolumeTests(unittest.TestCase):
             self.assertTrue(lines[-1].startswith("keepalive ack count=1"))
 
 
+KEY = "00112233445566778899aabbccddeeff"
+
+
+class ProxyFlapLogTests(unittest.TestCase):
+    def _state(self):
+        st = bg.BleGatewayState(local_did="100000001")
+        st.mesh_enabled = True
+        ok = st.mesh.load_ctl_info(
+            {"primary_netkey": {"key": KEY, "id": 0}, "ctl_appkey": {"key": KEY, "id": 0}, "iv_index": 0,
+             "uni_address": 1},
+            seq_seed=1,
+        )
+        assert ok, st.mesh.last_error
+        return st
+
+    def _run(self, st, clock, lines, up_s, down_s, cycles):
+        up = RateLimitedLog(lines.append, burst=1, window=60.0, time_fn=clock, owner="t")
+        down = RateLimitedLog(lines.append, burst=1, window=60.0, time_fn=clock, owner="t")
+        n_proxy_tx = 0
+        with mock.patch.object(bg, "_proxy_up_log", up), mock.patch.object(bg, "_proxy_down_log", down), \
+                mock.patch.object(bg, "log", lines.append):
+            for _ in range(cycles):
+                reps = st.handle_scanner_proxy_msg({"op": "proxy_state", "connected": True, "mtu": 69}, now=clock.t)
+                n_proxy_tx += sum(1 for r in reps if r.get("op") == "proxy_tx")
+                clock.t += up_s
+                st.tick(clock.t, 1700000000)
+                st.handle_scanner_proxy_msg({"op": "proxy_state", "connected": False}, now=clock.t)
+                clock.t += down_s
+        return n_proxy_tx
+
+    def test_fast_flapping_is_once_a_minute_and_the_wire_is_unchanged(self):
+        clock, lines = _Clock(), []
+        st = self._state()
+        cycles = 600  # up 2 s, down 4 s: an hour
+        tx = self._run(st, clock, lines, 2.0, 4.0, cycles)
+        self.assertEqual(tx, cycles)  # every connect still sends its filter
+        before = 2 * cycles  # old code: a line per connect and per disconnect
+        # per minute: up + down + one suppressed-count line for each
+        self.assertLessEqual(len(lines), 4 * 60)
+        self.assertLess(len(lines), before // 4)
+        self.assertTrue(any("further log lines suppressed" in s for s in lines))
+
+    def test_stable_again_line_after_short_connections(self):
+        clock, lines = _Clock(), []
+        st = self._state()
+        self._run(st, clock, lines, 2.0, 4.0, 5)
+        self.assertEqual(st._proxy_short, 5)
+        with mock.patch.object(bg, "log", lines.append), mock.patch.object(bg, "_proxy_up_log", lines.append):
+            st.handle_scanner_proxy_msg({"op": "proxy_state", "connected": True}, now=clock.t)
+            st.tick(clock.t + 5.0, 1700000000)
+            self.assertFalse(any("stable again" in s for s in lines))
+            st.tick(clock.t + 11.0, 1700000000)
+            st.tick(clock.t + 12.0, 1700000000)
+        stable = [s for s in lines if "stable again after 5 short-lived" in s]
+        self.assertEqual(len(stable), 1)
+
+    def test_slow_flaps_each_logged(self):
+        clock, lines = _Clock(), []
+        st = self._state()
+        self._run(st, clock, lines, 120.0, 120.0, 10)
+        self.assertEqual(len(lines), 20)
+
+
 if __name__ == "__main__":
     unittest.main()

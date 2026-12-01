@@ -122,6 +122,11 @@ _drop_log = RateLimitedLog(log, burst=3, window=60.0)
 # holds for _LINK_STABLE_S gets one line of its own (see serve_forever()).
 _conn_log = RateLimitedLog(log, burst=1, window=60.0)
 _LINK_STABLE_S = 10.0
+# Mesh GATT Proxy up/down lines: one of each per minute however fast the proxy
+# flaps (the suppressed count is logged when the window closes), and one line
+# when the proxy has held for _LINK_STABLE_S after short-lived connections.
+_proxy_up_log = RateLimitedLog(log, burst=1, window=60.0)
+_proxy_down_log = RateLimitedLog(log, burst=1, window=60.0)
 
 
 class _PeriodicLog(RateLimitedLog):
@@ -544,6 +549,8 @@ class BleGatewayState:
         self.proxy_mtu: int = 23
         self._last_mesh_ctl_req: float = -999.0
         self._last_mesh_query_flush: float = 0.0
+        self._proxy_up_at: float | None = None
+        self._proxy_short: int = 0
         self._seq: int = 96000
         self.authed: dict[str, AuthedDevice] = {}  # mac -> AuthedDevice
         self.denied: dict[str, float] = {}  # mac -> expires_at
@@ -1758,10 +1765,16 @@ class BleGatewayState:
                 chunks = self.mesh.build_proxy_set_filter_blacklist(mtu=eff_mtu)
                 if chunks:
                     replies.append({"op": "proxy_tx", "chunks": [c.hex() for c in chunks]})
-                    log(f"Mesh GATT Proxy connected (rssi={self.mesh.proxy_rssi}, mtu={eff_mtu}, filter=blacklist)")
+                    _proxy_up_log(
+                        f"Mesh GATT Proxy connected (rssi={self.mesh.proxy_rssi}, mtu={eff_mtu}, filter=blacklist)"
+                    )
+                self._proxy_up_at = now
             elif not self.mesh.proxy_connected and was_conn:
                 self.proxy_mtu = 23
-                log("Mesh GATT Proxy disconnected")
+                if self._proxy_up_at is not None and (now - self._proxy_up_at) < _LINK_STABLE_S:
+                    self._proxy_short += 1
+                self._proxy_up_at = None
+                _proxy_down_log("Mesh GATT Proxy disconnected")
         elif op == "proxy_rx" and self.mesh_enabled and self.mesh.keys_ready:
             chunk_hex = str(msg.get("chunk") or "").strip()
             if chunk_hex and len(chunk_hex) <= 1024:
@@ -1808,6 +1821,14 @@ class BleGatewayState:
         """Flush auth queries, keepalives, offline notices, Mesh control & provisioning."""
         out: list[dict] = []
 
+        if (
+            self._proxy_short
+            and self._proxy_up_at is not None
+            and self.mesh.proxy_connected
+            and (now - self._proxy_up_at) >= _LINK_STABLE_S
+        ):
+            log(f"Mesh GATT Proxy stable again after {self._proxy_short} short-lived connection(s)")
+            self._proxy_short = 0
         self.mesh.prune_unprov(now)
         if self.pending_cloud_rpcs:
             out.extend(self.pending_cloud_rpcs)
