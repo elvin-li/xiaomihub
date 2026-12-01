@@ -86,6 +86,9 @@ class UdpLanRelay:
         self._wake_r.setblocking(False)
         self._wake_w.setblocking(False)
         self._peers: dict[tuple[str, int], tuple[socket.socket, float]] = {}
+        self._state = threading.Lock()
+        self._serving = False
+        self._closing = False
 
     def _wait_sidecar_ip(self, stop: threading.Event, timeout_s: float = 15.0) -> bool:
         deadline = time.monotonic() + timeout_s
@@ -119,10 +122,19 @@ class UdpLanRelay:
             self._drop_peer(sel, p)
 
     def close(self) -> None:
+        """Ask `serve` to stop. The serving thread closes the sockets itself: closing
+        the wake pipe from here would hide the wake byte from its select()."""
+        with self._state:
+            self._closing = True
+            serving = self._serving
         try:
             self._wake_w.send(b"\x01")
         except OSError:
             pass
+        if not serving:
+            self._release()
+
+    def _release(self) -> None:
         _close_quiet(self._sock)
         self._sock = None
         for p in list(self._peers):
@@ -131,19 +143,25 @@ class UdpLanRelay:
         _close_quiet(self._wake_w)
 
     def serve(self, stop: threading.Event) -> None:
-        if not self._wait_sidecar_ip(stop):
-            if not stop.is_set():
-                log(f"udp relay: {self.sidecar_ip} not present on eth0; continuing without bind")
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind((self.listen_host, self.listen_port))
-        sock.setblocking(False)
-        self._sock = sock
-        bound_port = sock.getsockname()[1]
-        log(f"udp relay {self.listen_host}:{bound_port} -> {self.sidecar_ip}:{self.target_port}")
-        sel = selectors.DefaultSelector()
-        last_prune = time.monotonic()
+        with self._state:
+            if self._closing:
+                return
+            self._serving = True
+        sock = None
+        sel = None
         try:
+            if not self._wait_sidecar_ip(stop):
+                if not stop.is_set():
+                    log(f"udp relay: {self.sidecar_ip} not present on eth0; continuing without bind")
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((self.listen_host, self.listen_port))
+            sock.setblocking(False)
+            self._sock = sock
+            bound_port = sock.getsockname()[1]
+            log(f"udp relay {self.listen_host}:{bound_port} -> {self.sidecar_ip}:{self.target_port}")
+            sel = selectors.DefaultSelector()
+            last_prune = time.monotonic()
             sel.register(sock, selectors.EVENT_READ, data=None)
             sel.register(self._wake_r, selectors.EVENT_READ, data="wake")
             while not stop.is_set():
@@ -203,11 +221,16 @@ class UdpLanRelay:
                     self._prune(sel, now)
                     last_prune = now
         finally:
-            try:
-                sel.close()
-            except Exception:
-                pass
-            self.close()
+            if sel is not None:
+                try:
+                    sel.close()
+                except Exception:
+                    pass
+            _close_quiet(sock)
+            with self._state:
+                self._serving = False
+                self._closing = True
+            self._release()
 
 
 class CentralTcpSplice:
@@ -230,12 +253,26 @@ class CentralTcpSplice:
         self._wake_r, self._wake_w = socket.socketpair()
         self._wake_r.setblocking(False)
         self._wake_w.setblocking(False)
+        self._state = threading.Lock()
+        self._serving = False
+        self._closing = False
+        # Set once `listen_port` holds the bound port and the socket is listening.
+        self.listening = threading.Event()
 
     def close(self) -> None:
+        """Ask `serve` to stop. The serving thread closes the sockets itself: closing
+        the wake pipe from here would hide the wake byte from its select()."""
+        with self._state:
+            self._closing = True
+            serving = self._serving
         try:
             self._wake_w.send(b"\x01")
         except OSError:
             pass
+        if not serving:
+            self._release()
+
+    def _release(self) -> None:
         _close_quiet(self._sock)
         self._sock = None
         _close_quiet(self._wake_r)
@@ -279,16 +316,23 @@ class CentralTcpSplice:
                 self._active = max(0, self._active - 1)
 
     def serve(self, stop: threading.Event) -> None:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind((self.listen_host, self.listen_port))
-        srv.listen(min(32, max(4, self.max_clients)))
-        srv.setblocking(False)
-        self._sock = srv
-        self.listen_port = int(srv.getsockname()[1])
-        log(f"central splice listening {self.listen_host}:{self.listen_port} -> auto-negotiated primary (max={self.max_clients})")
-        sel = selectors.DefaultSelector()
+        with self._state:
+            if self._closing:
+                return
+            self._serving = True
+        srv = None
+        sel = None
         try:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind((self.listen_host, self.listen_port))
+            srv.listen(min(32, max(4, self.max_clients)))
+            srv.setblocking(False)
+            self.listen_port = int(srv.getsockname()[1])
+            self._sock = srv
+            self.listening.set()
+            log(f"central splice listening {self.listen_host}:{self.listen_port} -> auto-negotiated primary (max={self.max_clients})")
+            sel = selectors.DefaultSelector()
             sel.register(srv, selectors.EVENT_READ, data="accept")
             sel.register(self._wake_r, selectors.EVENT_READ, data="wake")
             while not stop.is_set():
@@ -317,11 +361,16 @@ class CentralTcpSplice:
                         _close_quiet(conn)
                         raise
         finally:
-            try:
-                sel.close()
-            except Exception:
-                pass
-            self.close()
+            if sel is not None:
+                try:
+                    sel.close()
+                except Exception:
+                    pass
+            _close_quiet(srv)
+            with self._state:
+                self._serving = False
+                self._closing = True
+            self._release()
 
 
 def _run_worker(fn, name: str, stop: threading.Event, *, fatal: bool = False) -> None:
