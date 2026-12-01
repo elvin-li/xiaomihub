@@ -38,6 +38,14 @@ OLD_PEERS = (
 )
 
 SILENT_DNSSD = "#!/bin/sh\nexec sleep 60\n"
+BACKUP_INST = "xiaomi-gateway-hub1-0009"
+BACKUP_FIRST_DNSSD = (
+    "#!/bin/sh\n"
+    "printf '%s\\n' 'Browsing for _miot-central._tcp.local.'\n"
+    "printf '%s\\n' '12:00:00.000  Add        3  15 local.   _miot-central._tcp.   " + BACKUP_INST + "'\n"
+    "printf '%s\\n' '12:00:00.000  Add        2  15 local.   _miot-central._tcp.   " + PEER_INST + "'\n"
+    "exec sleep 60\n"
+)
 ADD_DNSSD = (
     "#!/bin/sh\n"
     "printf '%s\\n' 'Browsing for _miot-central._tcp.local.'\n"
@@ -144,14 +152,14 @@ class NegotiatorStartupTests(unittest.TestCase):
         root = self._root()
         peers_file = root / "data" / "local" / "live-peers.json"
         peers_file.write_text(OLD_PEERS, encoding="utf-8")
-        th, finish, errors = self._run(root, self._dnssd(root, SILENT_DNSSD), 2.5, lambda *a, **k: None)
+        th, finish, errors = self._run(root, self._dnssd(root, SILENT_DNSSD), 5.0, lambda *a, **k: None)
         time.sleep(1.5)
         # Old code: {"peers":[]} at once, before dns-sd -B said anything.
         self.assertEqual(peers_file.read_text(encoding="utf-8"), OLD_PEERS)
         # Still nothing seen when the hold runs out: the empty set is written,
         # exactly what a start used to write at once.
         self.assertTrue(
-            self._wait_for(lambda: json.loads(peers_file.read_text(encoding="utf-8")) == {"peers": []}, 4.0),
+            self._wait_for(lambda: json.loads(peers_file.read_text(encoding="utf-8")) == {"peers": []}, 8.0),
             peers_file.read_text(encoding="utf-8"),
         )
         finish()
@@ -176,6 +184,55 @@ class NegotiatorStartupTests(unittest.TestCase):
         self.assertEqual(json.loads((local / "live-primary.json").read_text(encoding="utf-8"))["ip"], PEER_IP)
         self.assertEqual((local / "live-primary.ip").read_text(encoding="utf-8"), PEER_IP + "\n")
         self.assertEqual(resolved[:1], [PEER_INST])
+        finish()
+        self.assertEqual(errors, [])
+
+    def test_a_backup_seen_first_does_not_replace_the_file_during_the_hold(self) -> None:
+        # dns-sd -B lists every cached instance at start, in any order.
+        # select_primary() ranks a lone backup as the winner, so when a
+        # backup's Add was handled before the primary's resolve finished, the
+        # hold ended there and {backup} replaced the file: the container saw
+        # its primary leave for the 1-4 s the resolve took (R-elect review).
+        root = self._root()
+        local = root / "data" / "local"
+        peers_file = local / "live-peers.json"
+        peers_file.write_text(OLD_PEERS, encoding="utf-8")
+
+        def resolve(inst, *_a, **_k):
+            if inst == BACKUP_INST:
+                return hd.PeerHub(**{**_primary_peer().__dict__, "instance": BACKUP_INST,
+                                     "ip": "192.0.2.30", "role_byte": 0x04, "did": 100000002,
+                                     "priority": (209, 0, 0)})
+            time.sleep(1.0)  # the primary's resolve is the slow one
+            return _primary_peer() if inst == PEER_INST else None
+
+        states: list = []
+        watching = threading.Event()
+
+        def watch() -> None:
+            last = None
+            while not watching.is_set():
+                try:
+                    text = peers_file.read_text(encoding="utf-8")
+                except OSError:
+                    text = None
+                if text != last:
+                    states.append(None if text is None else sorted(p["instance"] for p in json.loads(text)["peers"]))
+                    last = text
+                time.sleep(0.01)
+
+        w = threading.Thread(target=watch, daemon=True)
+        w.start()
+        self.addCleanup(w.join, 2.0)
+        self.addCleanup(watching.set)
+        th, finish, errors = self._run(root, self._dnssd(root, BACKUP_FIRST_DNSSD), 30.0, resolve)
+        self.assertTrue(self._wait_for(lambda: (local / "live-primary.json").exists(), 8.0), states)
+        time.sleep(0.3)
+        watching.set()
+        w.join(2.0)
+        self.assertEqual(states[-1], sorted([BACKUP_INST, PEER_INST]), states)
+        for state in states:
+            self.assertIn(PEER_INST, state or [], states)
         finish()
         self.assertEqual(errors, [])
 

@@ -633,6 +633,10 @@ def _mdns_negotiator_loop(
         if not peers and last_winner_key is not None:
             _revive_dormant(ts, force=True)
         winner = select_primary(peers, own_mid, own_inst, self_ip)
+        if winner is not None and winner.role_byte != 0x14 and grace.in_startup_hold(ts):
+            # Only backups so far: the file on disk may still name the primary
+            # the container follows. Keep it until a primary or the hold's end.
+            return
         if winner is not None:
             grace.reset()
             grace.note_winner()
