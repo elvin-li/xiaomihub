@@ -2222,7 +2222,7 @@ IDENTITY_HTML = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>XiaomiHub 管理 · 身份与蓝牙配置</title>
+<title>Xiaomi Hub 管理 · 身份与蓝牙配置</title>
 <style>
   :root { color-scheme: light dark; --bg:#f3f5f9; --card:#fff; --text:#18202c; --muted:#556070; --line:#c9d1dc; --edge:#7a8595; --accent:#1457c8; --ink:#fff; --ok:#16692f; --ok-bg:#e7f6ec; --err:#b3261e; --err-bg:#fdecea; --warn:#6f3a00; --warn-bg:#fff3dc; --soft:#eef1f6; --track:#6f7a8b; --focus:#b54708; }
   @media (prefers-color-scheme: dark) {
@@ -2300,7 +2300,7 @@ IDENTITY_HTML = """<!DOCTYPE html>
 <body>
 <div class="wrap">
 <header class="top">
-  <p class="brand"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="2.5"/><path d="M12 3v6.5M12 14.5V21M3.5 8l6.3 3.6M14.2 12.4l6.3 3.6M20.5 8l-6.3 3.6M9.8 12.4L3.5 16"/></svg><span>XiaomiHub 管理<small>身份 · Mesh · 蓝牙网关 · Home Assistant</small></span></p>
+  <p class="brand"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="2.5"/><path d="M12 3v6.5M12 14.5V21M3.5 8l6.3 3.6M14.2 12.4l6.3 3.6M20.5 8l-6.3 3.6M9.8 12.4L3.5 16"/></svg><span>Xiaomi Hub 管理<small>身份 · Mesh · 蓝牙网关 · Home Assistant</small></span></p>
   <nav aria-label="页面分区">
     <a href="#sec-identity">身份</a>
     <a href="#sec-mesh">Mesh</a>

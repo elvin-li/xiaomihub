@@ -169,7 +169,8 @@ PAGE_MUST_CONTAIN = (
     'name="did"', 'name="luci_password"', "ble-enabled", "mesh-enabled",
     "/api/ble-gateway", "/api/ha-bridge", "/api/save", "/api/mesh-reset",
 )
-PAGE_MUST_NOT_CONTAIN = ("allow_production", 'value="XiaomiHub"', "100000001")
+# "XiaomiHub" is the factory admin password: it must never be on the page.
+PAGE_MUST_NOT_CONTAIN = ("allow_production", "XiaomiHub", "100000001")
 
 
 def identity_html() -> str:
