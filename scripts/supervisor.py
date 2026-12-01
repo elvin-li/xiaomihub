@@ -463,7 +463,6 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
     import central_pack_runtime  # noqa: E402
     import central_secondary  # noqa: E402
     import centralctl_peer  # noqa: E402
-    import dnssd_bridge  # noqa: E402
     import geek_ui  # noqa: E402
     import ha_mqtt  # noqa: E402
     import hubconf  # noqa: E402
@@ -488,7 +487,6 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
         luci_shim.close,
         geek_ui.close,
         ha_mqtt.close,
-        dnssd_bridge.close,
         central_link.close,
         centralctl_peer.close,
     ]
@@ -499,6 +497,8 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
     raw_geek = (os.environ.get("XH_GEEK_NGINX_PORT") or "").strip()
     if not raw_geek:
         raw_geek = str(hubconf.get("local.geek_ui_port", "18086") or "18086").strip()
+    geek_port = int(raw_geek) if raw_geek.isascii() and raw_geek.isdigit() and 0 <= int(raw_geek) <= 65535 else 18086
+
     log_path = (os.environ.get("XH_SUPERVISOR_LOG") or "").strip()
     if log_path:
         # Apple container: stderr is data/log/apple-supervisor.log on the host's disk.
@@ -510,8 +510,6 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
         threads.append(
             threading.Thread(target=log_cap.serve, args=(stop,), name="log-cap", daemon=True)
         )
-
-    geek_port = int(raw_geek) if raw_geek.isascii() and raw_geek.isdigit() and 0 <= int(raw_geek) <= 65535 else 18086
 
     try:
         # 1. OT plane (real aarch64 miio_client + helper + spec responder, or mock_ot)
@@ -635,6 +633,9 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
 
         pack_active = ot_run.vendor_ot_wanted() and central_pack_runtime.is_available()
         if pack_active:
+            import dnssd_bridge  # noqa: E402  (only a running pack needs it)
+
+            closers.append(dnssd_bridge.close)
             threads.append(
                 threading.Thread(
                     target=_run_worker,

@@ -41,7 +41,6 @@ for _p in (ROOT / "lib", ROOT / "lan", ROOT / "ot", ROOT):
 import central_secondary  # noqa: E402
 import hubconf  # noqa: E402
 import lanplane  # noqa: E402
-import mips_http_service  # noqa: E402
 from loglimit import write_line  # noqa: E402
 
 USAGE = """usage: central_pack_runtime.py   (takes no arguments)
@@ -92,6 +91,15 @@ RUNLEVEL_SERVICES: dict[str, tuple[str, ...]] = {
         "fds_backup_service",
     ),
 }
+
+
+def _mips_http_service():
+    """Import the native MIPS http service on first use: the supervisor imports this
+    module only to ask `is_available()`, and the service pulls in ssl, http.client
+    and concurrent.futures (about 2 MiB of RSS) that a pack-off container never needs."""
+    import mips_http_service  # noqa: E402
+
+    return mips_http_service
 
 
 def log(msg: str) -> None:
@@ -829,7 +837,7 @@ def _run_pack(evt: threading.Event, rootfs: Path, data_dir: Path, did: str, lan_
                 break
             evt.wait(0.2)
 
-        http_svc = mips_http_service.MipsHttpService(rootfs=rootfs, data_dir=data_dir)
+        http_svc = _mips_http_service().MipsHttpService(rootfs=rootfs, data_dir=data_dir)
         http_thread = threading.Thread(
             target=http_svc.serve_forever,
             args=(http_stop,),

@@ -240,7 +240,7 @@ class PackSurvivesFailuresTests(unittest.TestCase):
                 "run",
                 return_value=subprocess.CompletedProcess([], 0, stdout=b"model\n"),
             ),
-            mock.patch.object(cpr.mips_http_service, "MipsHttpService", _Http),
+            mock.patch.object(cpr, "_mips_http_service", return_value=types.SimpleNamespace(MipsHttpService=_Http), create=True),
             mock.patch.object(cpr.RunlevelSupervisor, "_spawn_service", spawn),
             mock.patch.object(cpr, "_START_BACKOFF_FIRST_S", 0.01, create=True),
             *extra_patches,
