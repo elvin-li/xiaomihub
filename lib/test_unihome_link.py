@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import secrets
 import socket
+import sqlite3
 import stat
 import struct
 import sys
@@ -149,7 +150,10 @@ class TestUnihomeLinkConfig(unittest.TestCase):
 class TestUnihomeLinkServer(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="xh_link_srv_")
-        self._env = mock.patch.dict(os.environ, {"XH_OFFLINE": "", "XH_UNIHOME_LINK_OFFLINE": ""})
+        self._env = mock.patch.dict(
+            os.environ,
+            {"XH_OFFLINE": "", "XH_UNIHOME_LINK_OFFLINE": "", "XH_DEVINFO_DB_PATH": ""},
+        )
         self._env.start()
         self._logs = mock.patch.object(ul, "_link_log", lambda _m: None)
         self._logs.start()
@@ -310,6 +314,114 @@ class TestUnihomeLinkServer(unittest.TestCase):
 
         srv.stop()
         self.assertFalse(os.path.exists(sock_path))
+
+    def test_devinfo_db_enriches_names_preseeds_ble_and_refuses_symlink(self) -> None:
+        db_path = Path(self._tmp.name) / "devInfo.db"
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(
+                "CREATE TABLE device_v4("
+                "did TEXT NOT NULL PRIMARY KEY, dev_name TEXT, room_name TEXT, "
+                "model TEXT, pdid TEXT, urn TEXT, connect_type TEXT, online TEXT)"
+            )
+            conn.executemany(
+                "INSERT INTO device_v4 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        '"blt.3.night1"',
+                        '"走廊夜灯"',
+                        '"走廊"',
+                        '"yeelink.light.nl1"',
+                        '"2038"',
+                        '"urn:miot-spec-v2:device:night-light:0000A0AB:yeelink-nl1:1"',
+                        "6",
+                        "true",
+                    ),
+                    (
+                        '"blt.3.sleep1"',
+                        '"儿童房温湿度计"',
+                        '"儿童房"',
+                        '"miaomiaoce.sensor_ht.t2"',
+                        '"1371"',
+                        '"urn:miot-spec-v2:device:temperature-humidity-sensor:0000A00A:miaomiaoce-t2:1"',
+                        "6",
+                        "false",
+                    ),
+                    (
+                        '"200000202"',
+                        '"餐厅灯带"',
+                        '"餐厅"',
+                        '"linju.switch.sw0a01"',
+                        '"12261"',
+                        '"urn:miot-spec-v2:device:switch:0000A003:linju-sw0a01:1"',
+                        "16",
+                        "true",
+                    ),
+                    (
+                        '"300000303"',
+                        '"客厅空调"',
+                        '"客厅"',
+                        '"xiaomi.aircondition.mc1"',
+                        '"999"',
+                        '"urn:miot-spec-v2:device:air-conditioner:0000A004:xiaomi-mc1:1"',
+                        "8",
+                        "true",
+                    ),
+                ],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Symlinked devInfo.db must be refused
+        sym_path = Path(self._tmp.name) / "link.db"
+        os.symlink(db_path, sym_path)
+        self.assertEqual(ul.ha_mqtt.load_devinfo_catalog(sym_path), (None, {}))
+
+        srv = ul.UniHomeLinkServer({
+            "enabled": True,
+            "host": "127.0.0.1",
+            "tcp_port": 0,
+            "_allow_ephemeral_port": True,
+            "socket_path": "",
+            "key": "",
+            "require_auth_on_unix": False,
+            "server_name": "xh-devinfo",
+            "devinfo_db": str(db_path),
+        })
+        self.addCleanup(srv.stop)
+        self.assertTrue(srv.start())
+        port = srv.bound_tcp_port
+
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+            dec, _ = _handshake(s)
+            s.sendall(ul.encode_frame(ul.SUB, 1, None))
+            ftype, seq, snap = _recv_frame(s, dec)
+            self.assertEqual((ftype, seq), (ul.RESULT, 1))
+            dids = {rec[1]: rec for rec in snap["devices"]}
+            # Standard BLE devices pre-seeded; Mesh/Wi-Fi are not pre-seeded
+            self.assertEqual(set(dids), {"blt.3.night1", "blt.3.sleep1"})
+            self.assertEqual(dids["blt.3.night1"][2:6], ["yeelink.light.nl1", "走廊夜灯", "ble", True])
+            self.assertEqual(dids["blt.3.night1"][6]["room"], "走廊")
+            self.assertIn("yeelink-nl1", dids["blt.3.night1"][6]["urn"])
+            self.assertEqual(dids["blt.3.sleep1"][2:6], ["miaomiaoce.sensor_ht.t2", "儿童房温湿度计", "ble", False])
+
+            # Live beacon flips pre-seeded offline BLE device online and keeps real name
+            sleep_ref = dids["blt.3.sleep1"][0]
+            srv.publish_mibeacon(did="blt.3.sleep1", pdid=1371, rssi=-55, objs=[(0x100A, b"\x5a")])
+            pushed = _recv_frames(s, dec, 2)
+            self.assertEqual(pushed[0], (ul.AVAIL, 0, [[sleep_ref, True]]))
+            self.assertEqual(pushed[1][0], ul.PROPS)
+
+            # Mapped Mesh device gets enriched with real Chinese name/model/room/urn
+            srv.publish_mesh_props(did="200000202", pdid=12261, rssi=-48, props=[{"siid": 2, "piid": 1, "value": True}])
+            pushed2 = _recv_frames(s, dec, 2)
+            self.assertEqual(pushed2[0][0], ul.DEVICES)
+            mesh_dids = {rec[1]: rec for rec in pushed2[0][2]}
+            self.assertIn("200000202", mesh_dids)
+            self.assertEqual(mesh_dids["200000202"][2:6], ["linju.switch.sw0a01", "餐厅灯带", "mesh", True])
+            self.assertEqual(mesh_dids["200000202"][6]["room"], "餐厅")
+            self.assertIn("linju-sw0a01", mesh_dids["200000202"][6]["urn"])
 
 
 if __name__ == "__main__":

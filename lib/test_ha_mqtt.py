@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import sqlite3
 import struct
 import sys
 import tempfile
@@ -26,7 +27,7 @@ class HaMqttTests(unittest.TestCase):
         self.cfg_path = Path(self.tmp.name) / "ha-mqtt.json"
         self.env_patch = mock.patch.dict(
             os.environ,
-            {"XH_HA_MQTT_CONFIG_PATH": str(self.cfg_path)},
+            {"XH_HA_MQTT_CONFIG_PATH": str(self.cfg_path), "XH_DEVINFO_DB_PATH": ""},
             clear=False,
         )
         self.env_patch.start()
@@ -196,6 +197,39 @@ class HaMqttTests(unittest.TestCase):
         finally:
             b.stop_worker()
             bt.join(timeout=2.0)
+
+    def test_devinfo_catalog_enriches_mqtt_discovery(self):
+        db_path = Path(self.tmp.name) / "devInfo.db"
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(
+                "CREATE TABLE device_v4("
+                "did TEXT NOT NULL PRIMARY KEY, dev_name TEXT, room_name TEXT, "
+                "model TEXT, pdid TEXT, urn TEXT, connect_type TEXT, online TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO device_v4 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                ('"blt.3.demo"', '"走廊夜灯"', '"走廊"', '"yeelink.light.nl1"', '"2038"', '""', "6", "true"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        with mock.patch.dict(os.environ, {"XH_DEVINFO_DB_PATH": str(db_path)}):
+            b = ha_mqtt.HaMqttBridge()
+            b._ensure_discovery(
+                cfg=ha_mqtt.default_config(),
+                node_id="xh_deadbeef01",
+                pdid=2038,
+                key="illuminance",
+                component="sensor",
+                meta={},
+                did="blt.3.demo",
+            )
+            self.assertEqual(len(b._queue), 1)
+            payload = json.loads(b._queue[0][1].decode("utf-8"))
+            self.assertEqual(payload["device"]["name"], "走廊夜灯")
+            self.assertEqual(payload["device"]["model"], "yeelink.light.nl1")
+            self.assertEqual(payload["device"]["suggested_area"], "走廊")
 
 
 if __name__ == "__main__":

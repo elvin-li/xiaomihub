@@ -491,6 +491,12 @@ class UniHomeLinkServer:
     def __init__(self, cfg: dict[str, Any] | None = None) -> None:
         self._lock = threading.Lock()
         self._cfg: dict[str, Any] = dict(cfg) if cfg is not None else load_raw_config()
+        self._devinfo_override: str | Path | None = (
+            self._cfg["devinfo_db"] if "devinfo_db" in self._cfg else None
+        )
+        self._devinfo_stat: tuple[int, int] | None = None
+        self._devinfo_catalog: dict[str, dict[str, Any]] = {}
+        self._devinfo_last_check: float = 0.0
         self._devices: dict[str, LinkDevice] = {}
         self._by_ref: dict[int, LinkDevice] = {}
         self._next_ref = 0
@@ -604,6 +610,98 @@ class UniHomeLinkServer:
             del self._outbox[: len(self._outbox) - 512]
         self._tx_frames += 1
 
+    @staticmethod
+    def _is_placeholder_model(model: str) -> bool:
+        m = (model or "").strip().lower()
+        return not m or m in ("miot.ble", "miot.mesh", "xiaomi.unknown") or m.startswith(("miot.ble.", "miot.mesh."))
+
+    @staticmethod
+    def _is_placeholder_name(name: str) -> bool:
+        s = (name or "").strip()
+        if not s:
+            return True
+        head, _, tail = s.partition(" ")
+        return head in ("BLE", "Mesh") and (tail.isdigit() or tail == "Device")
+
+    def _apply_catalog_entry_locked(self, dev: LinkDevice, entry: dict[str, Any]) -> bool:
+        changed = False
+        cname = str(entry.get("name") or "")
+        if cname and dev.name != cname:
+            dev.name = cname
+            changed = True
+        cmodel = str(entry.get("model") or "")
+        if cmodel and dev.model != cmodel:
+            dev.model = cmodel
+            changed = True
+        croom = str(entry.get("room") or "")
+        if croom and dev.extra.get("room") != croom:
+            dev.extra["room"] = croom
+            changed = True
+        curn = str(entry.get("urn") or "")
+        if curn and dev.extra.get("urn") != curn:
+            dev.extra["urn"] = curn
+            changed = True
+        cpdid = int(entry.get("pdid") or 0)
+        if cpdid and not dev.extra.get("pdid"):
+            dev.extra["pdid"] = cpdid
+            changed = True
+        return changed
+
+    def _sync_devinfo_locked(self, *, force: bool = False) -> bool:
+        now = time.monotonic()
+        if not force and (now - self._devinfo_last_check) < 15.0:
+            return False
+        self._devinfo_last_check = now
+        db_path = ha_mqtt.devinfo_db_path(self._devinfo_override)
+        if db_path is None:
+            return False
+        st, catalog = ha_mqtt.load_devinfo_catalog(db_path)
+        if st is None:
+            return False
+        if not force and st == self._devinfo_stat:
+            return False
+        self._devinfo_stat = st
+        self._devinfo_catalog = catalog
+        changed = False
+        for dev in self._devices.values():
+            entry = catalog.get(dev.did)
+            if entry is not None:
+                changed |= self._apply_catalog_entry_locked(dev, entry)
+        # Pre-seed standard BLE devices (connect_type == 6) so passive MiBeacon
+        # devices are immediately visible locally with real names/models/rooms/URNs.
+        # Unmapped BLE Mesh nodes (connect_type == 16) wait for ble_gateway unicast mapping.
+        for did, entry in catalog.items():
+            if entry.get("connect_type") != 6 or did in self._devices:
+                continue
+            if len(self._devices) >= _MAX_DEVICES:
+                break
+            pdid = int(entry.get("pdid") or 0)
+            model = str(entry.get("model") or "") or (f"miot.ble.{pdid}" if pdid else "miot.ble")
+            name = str(entry.get("name") or "") or (f"BLE {pdid}" if pdid else "BLE Device")
+            extra: dict[str, Any] = {}
+            if pdid:
+                extra["pdid"] = pdid
+            if entry.get("room"):
+                extra["room"] = str(entry["room"])
+            if entry.get("urn"):
+                extra["urn"] = str(entry["urn"])
+            ref = self._next_ref
+            self._next_ref += 1
+            dev = LinkDevice(
+                ref=ref,
+                did=did,
+                model=model,
+                name=name,
+                protocol="ble",
+                online=entry.get("online") is not False,
+                writable=False,
+                extra=extra,
+            )
+            self._devices[did] = dev
+            self._by_ref[ref] = dev
+            changed = True
+        return changed
+
     def _ensure_device_locked(
         self,
         *,
@@ -614,13 +712,45 @@ class UniHomeLinkServer:
         writable: bool,
         extra: dict[str, Any] | None = None,
     ) -> tuple[LinkDevice, bool]:
+        if not self._devinfo_catalog and self._devinfo_last_check == 0.0:
+            self._sync_devinfo_locked(force=True)
+        entry = self._devinfo_catalog.get(did)
+        eff_extra = dict(extra or {})
+        if entry is not None:
+            if entry.get("name"):
+                name = str(entry["name"])
+            if entry.get("model"):
+                model = str(entry["model"])
+            if entry.get("room"):
+                eff_extra["room"] = str(entry["room"])
+            if entry.get("urn"):
+                eff_extra["urn"] = str(entry["urn"])
+            if entry.get("pdid") and not eff_extra.get("pdid"):
+                eff_extra["pdid"] = int(entry["pdid"])
         dev = self._devices.get(did)
         if dev is not None:
+            meta_changed = False
             if writable and not dev.writable:
                 dev.writable = True
-            if extra:
-                dev.extra.update(extra)
-            return dev, False
+                meta_changed = True
+            if protocol and dev.protocol != protocol and protocol == "mesh":
+                dev.protocol = protocol
+                meta_changed = True
+            if name and self._is_placeholder_name(dev.name) and not self._is_placeholder_name(name):
+                dev.name = name
+                meta_changed = True
+            if model and self._is_placeholder_model(dev.model) and not self._is_placeholder_model(model):
+                dev.model = model
+                meta_changed = True
+            if entry is not None:
+                meta_changed |= self._apply_catalog_entry_locked(dev, entry)
+            if eff_extra:
+                for k, v in eff_extra.items():
+                    if dev.extra.get(k) != v:
+                        dev.extra[k] = v
+                        if k in ("room", "urn"):
+                            meta_changed = True
+            return dev, meta_changed
         if len(self._devices) >= _MAX_DEVICES:
             oldest = next(iter(self._devices))
             old = self._devices.pop(oldest)
@@ -635,7 +765,7 @@ class UniHomeLinkServer:
             protocol=protocol,
             online=True,
             writable=writable,
-            extra=dict(extra or {}),
+            extra=eff_extra,
         )
         self._devices[did] = dev
         self._by_ref[ref] = dev
@@ -645,10 +775,11 @@ class UniHomeLinkServer:
     def register_ble_device(self, *, did: str, pdid: int, rssi: int = -128) -> None:
         if not did or _is_offline():
             return
+        wake = False
         with self._lock:
             if not self._cfg["enabled"]:
                 return
-            _dev, is_new = self._ensure_device_locked(
+            dev, is_new = self._ensure_device_locked(
                 did=did,
                 model=f"miot.ble.{pdid}" if pdid else "miot.ble",
                 name=f"BLE {pdid}" if pdid else "BLE Device",
@@ -656,9 +787,15 @@ class UniHomeLinkServer:
                 writable=False,
                 extra={"pdid": int(pdid), "rssi": int(rssi)},
             )
+            was_offline = not dev.online
+            dev.online = True
             if is_new:
                 self._broadcast_locked(DEVICES, [d.to_record() for d in self._devices.values()])
-        if is_new:
+                wake = True
+            elif was_offline:
+                self._broadcast_locked(AVAIL, [[dev.ref, True]])
+                wake = True
+        if wake:
             self._wake()
 
     def publish_mibeacon(
@@ -682,6 +819,7 @@ class UniHomeLinkServer:
                 writable=False,
                 extra={"pdid": int(pdid), "rssi": int(rssi)},
             )
+            was_offline = not dev.online
             dev.online = True
             updates: list[list[Any]] = []
             for eid, edata in objs:
@@ -706,6 +844,8 @@ class UniHomeLinkServer:
                 updates.append([dev.ref, SENSOR_SIID, SENSOR_PIIDS["rssi"], rssi])
             if is_new:
                 self._broadcast_locked(DEVICES, [d.to_record() for d in self._devices.values()])
+            elif was_offline:
+                self._broadcast_locked(AVAIL, [[dev.ref, True]])
             if updates:
                 self._broadcast_locked(PROPS, updates)
         self._wake()
@@ -732,6 +872,7 @@ class UniHomeLinkServer:
                 writable=True,
                 extra={"pdid": int(pdid), "rssi": int(rssi)},
             )
+            was_offline = not dev.online
             dev.online = True
             updates: list[list[Any]] = []
             for p in props or ():
@@ -750,6 +891,8 @@ class UniHomeLinkServer:
                 updates.append([dev.ref, SENSOR_SIID, SENSOR_PIIDS["rssi"], rssi])
             if is_new:
                 self._broadcast_locked(DEVICES, [d.to_record() for d in self._devices.values()])
+            elif was_offline:
+                self._broadcast_locked(AVAIL, [[dev.ref, True]])
             if updates:
                 self._broadcast_locked(PROPS, updates)
             for ev in events or ():
@@ -821,11 +964,15 @@ class UniHomeLinkServer:
         clients: dict[socket.socket, _ClientConn] = {}
         try:
             sel.register(wake_r, selectors.EVENT_READ, data=("wake", False))
+            with self._lock:
+                self._sync_devinfo_locked(force=True)
             listeners = self._open_listeners(cfg, sel)
             self._started_ev.set()
             while not stop.is_set():
-                # Drain broadcast frames to subscribed clients
+                # Drain broadcast frames to subscribed clients & refresh devInfo.db if updated
                 with self._lock:
+                    if self._sync_devinfo_locked(force=False):
+                        self._broadcast_locked(DEVICES, [d.to_record() for d in self._devices.values()])
                     frames = self._outbox[:]
                     self._outbox.clear()
                 if frames:

@@ -30,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Callable
 
@@ -92,6 +93,106 @@ def config_path() -> Path:
     if data_dir:
         return Path(data_dir) / "local" / "ha-mqtt.json"
     return repo_root() / "data" / "local" / "ha-mqtt.json"
+
+
+_DEVINFO_CACHE_LOCK = threading.Lock()
+_DEVINFO_CACHE_KEY: tuple[str, int, int] | None = None
+_DEVINFO_CACHE_DATA: dict[str, dict[str, object]] = {}
+
+
+def devinfo_db_path(override: str | Path | None = None) -> Path | None:
+    if override is not None:
+        raw = str(override).strip()
+        return Path(raw) if raw else None
+    env_db = os.environ.get("XH_DEVINFO_DB_PATH")
+    if env_db is not None:
+        raw = env_db.strip()
+        return Path(raw) if raw else None
+    data_dir = (os.environ.get("XH_DATA_DIR") or "").strip()
+    if data_dir:
+        return Path(data_dir) / "share" / "custom" / "devInfo" / "devInfo.db"
+    return repo_root() / "data" / "share" / "custom" / "devInfo" / "devInfo.db"
+
+
+def _unquote_devinfo(val: object, max_len: int = 128) -> str:
+    if not isinstance(val, str):
+        return ""
+    s = val.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, str):
+                s = parsed.strip()
+        except ValueError:
+            pass
+    return _CTRL_RE.sub("", s).strip()[:max_len]
+
+
+def load_devinfo_catalog(
+    db_path: Path | None = None,
+) -> tuple[tuple[int, int] | None, dict[str, dict[str, object]]]:
+    """Read non-secret device metadata (name, room, model, pdid, urn, connect_type, online) from devInfo.db."""
+    global _DEVINFO_CACHE_KEY, _DEVINFO_CACHE_DATA
+    path = db_path if db_path is not None else devinfo_db_path()
+    if path is None:
+        return None, {}
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None, {}
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None, {}
+    stat_sig = (int(st.st_mtime_ns), int(st.st_size))
+    cache_key = (str(path), stat_sig[0], stat_sig[1])
+    with _DEVINFO_CACHE_LOCK:
+        if _DEVINFO_CACHE_KEY == cache_key:
+            return stat_sig, dict(_DEVINFO_CACHE_DATA)
+    try:
+        import sqlite3
+    except ImportError:
+        return None, {}
+    uri = f"file:{urllib.parse.quote(str(path))}?mode=ro"
+    out: dict[str, dict[str, object]] = {}
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+        try:
+            rows = conn.execute(
+                "SELECT did, dev_name, room_name, model, pdid, urn, connect_type, online "
+                "FROM device_v4 LIMIT 2048"
+            ).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None, {}
+    for row in rows:
+        did = _unquote_devinfo(row[0], 64)
+        if not did:
+            continue
+        pdid_s = _unquote_devinfo(row[4], 16)
+        ct_s = _unquote_devinfo(row[6], 8)
+        onl_s = _unquote_devinfo(row[7], 8).lower()
+        online: bool | None = True if onl_s in _TRUE_FLAGS else (False if onl_s in _FALSE_FLAGS else None)
+        out[did] = {
+            "did": did,
+            "name": _unquote_devinfo(row[1], 128),
+            "room": _unquote_devinfo(row[2], 64),
+            "model": _unquote_devinfo(row[3], 128),
+            "pdid": int(pdid_s) if pdid_s.isdigit() else 0,
+            "urn": _unquote_devinfo(row[5], 128),
+            "connect_type": int(ct_s) if ct_s.isdigit() else -1,
+            "online": online,
+        }
+    with _DEVINFO_CACHE_LOCK:
+        _DEVINFO_CACHE_KEY = cache_key
+        _DEVINFO_CACHE_DATA = out
+    return stat_sig, dict(out)
+
+
+def get_devinfo_entry(did: str) -> dict[str, object] | None:
+    if not did:
+        return None
+    _st, cat = load_devinfo_catalog()
+    return cat.get(did)
 
 
 def _clean_text(val: object, max_len: int) -> str:
@@ -575,6 +676,7 @@ class HaMqttBridge:
         component: str,
         meta: dict,
         cmd_topic: str = "",
+        did: str = "",
     ) -> None:
         pair = (node_id, key)
         with self._lock:
@@ -590,19 +692,33 @@ class HaMqttBridge:
         state_topic = f"{top_prefix}/{node_id}/state"
         uid = f"{node_id}_{key}"
         disc_topic = f"{disc_prefix}/{component}/{node_id}/{key}/config"
+        info = get_devinfo_entry(did) if did else None
+        dev_model = (
+            str(info.get("model") or "")
+            if info
+            else ""
+        ) or (f"MIoT BLE/Mesh (PDID {pdid})" if pdid else "MIoT Subdevice")
+        dev_name = (
+            str(info.get("name") or "")
+            if info
+            else ""
+        ) or f"Xiaomi {pdid or node_id[-4:]} ({node_id[-4:]})"
+        dev_doc: dict[str, object] = {
+            "identifiers": [node_id],
+            "manufacturer": "Xiaomi",
+            "model": dev_model,
+            "name": dev_name,
+            "via_device": "xiaomihub_bridge",
+        }
+        if info and info.get("room"):
+            dev_doc["suggested_area"] = str(info["room"])
         doc: dict[str, object] = {
             "name": key.replace("_", " ").title(),
             "unique_id": uid,
             "state_topic": state_topic,
             "value_template": f"{{{{ value_json.{key} }}}}",
             "availability_topic": avail_topic,
-            "device": {
-                "identifiers": [node_id],
-                "manufacturer": "Xiaomi",
-                "model": f"MIoT BLE/Mesh (PDID {pdid})" if pdid else "MIoT Subdevice",
-                "name": f"Xiaomi {pdid or node_id[-4:]} ({node_id[-4:]})",
-                "via_device": "xiaomihub_bridge",
-            },
+            "device": dev_doc,
         }
         if cmd_topic:
             doc["command_topic"] = cmd_topic
@@ -634,7 +750,7 @@ class HaMqttBridge:
             state_doc[f"eid_{eid:04x}"] = edata.hex()
             for key, val, comp, meta in decode_mibeacon_eid(eid, edata):
                 state_doc[key] = val
-                self._ensure_discovery(cfg=cfg, node_id=nid, pdid=pdid, key=key, component=comp, meta=meta)
+                self._ensure_discovery(cfg=cfg, node_id=nid, pdid=pdid, key=key, component=comp, meta=meta, did=did)
 
         self._ensure_discovery(
             cfg=cfg,
@@ -643,6 +759,7 @@ class HaMqttBridge:
             key="rssi",
             component="sensor",
             meta={"device_class": "signal_strength", "unit_of_measurement": "dBm", "state_class": "measurement"},
+            did=did,
         )
         self._enqueue(f"{cfg['topic_prefix']}/{nid}/state", state_doc, retain=False)
 
@@ -686,9 +803,10 @@ class HaMqttBridge:
                         component="switch",
                         meta={"payload_on": "ON", "payload_off": "OFF"},
                         cmd_topic=cmd_topic,
+                        did=did,
                     )
                 state_doc[key] = val
-                self._ensure_discovery(cfg=cfg, node_id=nid, pdid=pdid, key=key, component="sensor", meta={})
+                self._ensure_discovery(cfg=cfg, node_id=nid, pdid=pdid, key=key, component="sensor", meta={}, did=did)
         for ev in events or ():
             siid = ev.get("siid")
             eiid = ev.get("eiid")
@@ -701,6 +819,7 @@ class HaMqttBridge:
                     key="event",
                     component="sensor",
                     meta={"icon": "mdi:bell-ring-outline"},
+                    did=did,
                 )
         if len(state_doc) > 1:
             self._enqueue(f"{top_prefix}/{nid}/state", state_doc, retain=False)
