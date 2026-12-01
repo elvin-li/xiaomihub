@@ -637,7 +637,7 @@ def serve_forever(port: int | None = None, bind_host: str = DEFAULT_HOST, stop: 
 
     try:
         log(f"listening http://{bind_host}:{srv.server_address[1]} (role-aware Geek UI + /centrallinkws/, zero nginx)")
-        srv.serve_forever(poll_interval=0.5)
+        srv.serve_forever(poll_interval=1.0)  # bounds shutdown() latency; supervisor join is 2 s
     finally:
         with _SERVER_LOCK:
             if _ACTIVE_SERVER is srv:

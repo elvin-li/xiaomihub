@@ -4142,7 +4142,9 @@ def main(argv: list[str] | None = None) -> int:
         bound = httpd.server_address[1] if httpd.server_address else PORT
         log(f"luci shim http://{BIND}:{bound}/cgi-bin/luci/api/xqsystem/init_info")
         log(f"identity  http://{BIND}:{bound}/identity  (填写身份 + 重置 Mesh)")
-        httpd.serve_forever()
+        # poll_interval only bounds how late close()/SIGTERM is seen (join
+        # deadline in scripts/supervisor.py is 2 s); the default was 0.5 s.
+        httpd.serve_forever(poll_interval=1.0)
     except KeyboardInterrupt:
         log("interrupted; shutting down")
     finally:
