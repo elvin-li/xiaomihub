@@ -72,6 +72,8 @@ FLAGS_ADD = 0x2
 _MAX_PAYLOAD = 16 * 1024
 _MAX_CLIENTS = 16
 _PEER_POLL_S = 0.5
+_MAX_OUT = 256 * 1024  # queued reply bytes per client before it is dropped as a non-reader
+_STALL_S = 2.0  # how long a client may leave a reply unread, or hold back the last byte of a request
 
 
 def log(msg: str) -> None:
@@ -337,6 +339,10 @@ class _ClientConn:
     shared: bool = False
     buf: bytearray = field(default_factory=bytearray)
     browsers: dict[bytes, _BrowseSub] = field(default_factory=dict)
+    out: bytearray = field(default_factory=bytearray)  # reply bytes the socket did not take yet
+    out_since: float = 0.0  # monotonic time of the last progress on `out`
+    writing: bool = False  # registered for EVENT_WRITE
+    scm_since: float | None = None  # waiting for the SCM_RIGHTS byte of a request
 
 
 class DnssdBridgeServer:
@@ -356,6 +362,7 @@ class DnssdBridgeServer:
         self._peers: dict[str, dict] = {}
         self._peers_good = False  # True once a peers input was read without complaint
         self._peers_sig: tuple[int, int] | None = None
+        self._sel: selectors.BaseSelector | None = None
 
     @property
     def reg_file(self) -> Path:
@@ -368,16 +375,60 @@ class DnssdBridgeServer:
             pass
 
     def _send_quiet(self, client: _ClientConn, data: bytes) -> bool:
+        """Send without ever blocking the event loop; what the socket does not take is queued."""
         if not data:
             return True
-        try:
-            client.sock.setblocking(True)
-            client.sock.settimeout(2.0)
-            client.sock.sendall(data)
-            client.sock.setblocking(False)
-            return True
-        except OSError:
+        if not client.out:
+            try:
+                sent = client.sock.send(data)
+            except (BlockingIOError, InterruptedError):
+                sent = 0
+            except OSError:
+                return False
+            data = data[sent:]
+            if not data:
+                return True
+        if self._sel is None or len(client.out) + len(data) > _MAX_OUT:
             return False
+        if not client.out:
+            client.out_since = time.monotonic()
+        client.out.extend(data)
+        if not client.writing:
+            try:
+                self._sel.modify(client.sock, selectors.EVENT_READ | selectors.EVENT_WRITE, data=client)
+            except (KeyError, ValueError, OSError):
+                return False
+            client.writing = True
+        return True
+
+    def _flush_client(self, client: _ClientConn) -> bool:
+        """Push queued reply bytes; False when the client is gone."""
+        while client.out:
+            try:
+                sent = client.sock.send(client.out)
+            except (BlockingIOError, InterruptedError):
+                return True
+            except OSError:
+                return False
+            if sent <= 0:
+                return False
+            del client.out[:sent]
+            client.out_since = time.monotonic()
+        if client.writing and self._sel is not None:
+            try:
+                self._sel.modify(client.sock, selectors.EVENT_READ, data=client)
+            except (KeyError, ValueError, OSError):
+                return False
+            client.writing = False
+        return True
+
+    def _stalled_clients(self, now: float) -> list[_ClientConn]:
+        """Clients that left a reply unread, or the last byte of a request unsent, for `_STALL_S`."""
+        return [
+            c
+            for c in self._clients.values()
+            if (c.out and now - c.out_since > _STALL_S) or (c.scm_since is not None and now - c.scm_since > _STALL_S)
+        ]
 
     def _ack_request(self, client: _ClientConn, ipc_flags: int, err_fd: int = -1, err_code: int = 0) -> bool:
         ack = struct.pack(">i", err_code)
@@ -490,6 +541,11 @@ class DnssdBridgeServer:
         err_fd: int = -1,
     ) -> bool:
         if op == OP_CONNECTION:
+            if err_fd >= 0:  # a repeated OP_CONNECTION on a shared client still carries an fd
+                try:
+                    os.close(err_fd)
+                except OSError:
+                    pass
             client.shared = True
             return self._send_quiet(client, b"\x00\x00\x00\x00")
 
@@ -687,10 +743,13 @@ class DnssdBridgeServer:
                     client.buf.extend(chunk)
                     if len(client.buf) < pre_len:
                         return
-                client.sock.setblocking(True)
-                client.sock.settimeout(2.0)
-                last_byte, fds, _mflags, _maddr = socket.recv_fds(client.sock, 1, 1)
-                client.sock.setblocking(False)
+                try:
+                    last_byte, fds, _mflags, _maddr = socket.recv_fds(client.sock, 1, 1)
+                except BlockingIOError:
+                    if client.scm_since is None:  # the last byte is not here yet; the loop drops a client that never sends it
+                        client.scm_since = time.monotonic()
+                    return
+                client.scm_since = None
                 if not last_byte:
                     for xfd in fds:
                         try:
@@ -758,15 +817,18 @@ class DnssdBridgeServer:
         try:
             sel.register(srv, selectors.EVENT_READ, data="accept")
             sel.register(self._wake_r, selectors.EVENT_READ, data="wake")
+            self._sel = sel
             last_poll = time.monotonic()
             while stop is None or not stop.is_set():
                 has_browsers = any(c.browsers for c in self._clients.values())
                 wait_s = _PEER_POLL_S if has_browsers else None
+                if any(c.out or c.scm_since is not None for c in self._clients.values()):
+                    wait_s = _PEER_POLL_S  # notice a stalled client even when nobody is browsing
                 try:
                     events = sel.select(timeout=wait_s)
                 except (OSError, ValueError):
                     break
-                for key, _ in events:
+                for key, mask in events:
                     if key.data == "wake":
                         return 0
                     if key.data == "accept":
@@ -787,9 +849,19 @@ class DnssdBridgeServer:
                         self._clients[cid] = cobj
                         sel.register(conn, selectors.EVENT_READ, data=cobj)
                     elif isinstance(key.data, _ClientConn):
-                        self._on_client_readable(sel, key.data)
+                        cobj = key.data
+                        if cobj.conn_id not in self._clients:
+                            continue  # dropped earlier in this batch
+                        if mask & selectors.EVENT_WRITE and not self._flush_client(cobj):
+                            self._drop_client(sel, cobj)
+                            continue
+                        if mask & selectors.EVENT_READ:
+                            self._on_client_readable(sel, cobj)
 
                 now = time.monotonic()
+                for stalled in self._stalled_clients(now):
+                    log_rate_limited("stalled", "dropping a client that stopped reading or sending")
+                    self._drop_client(sel, stalled)
                 if has_browsers and (now - last_poll) >= _PEER_POLL_S:
                     last_poll = now
                     if self._refresh_peers():
@@ -804,6 +876,7 @@ class DnssdBridgeServer:
                                     self._drop_client(sel, c)
                                     break
         finally:
+            self._sel = None
             for c in list(self._clients.values()):
                 self._drop_client(sel, c)
             try:
