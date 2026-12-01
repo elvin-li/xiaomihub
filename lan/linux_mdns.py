@@ -9,14 +9,15 @@ subprocesses, and <1 MB RAM.
    queries for `_miot-central._tcp.local.`.
 2. Parses incoming PTR/SRV/TXT/A records (with compression pointer loop guard)
    to decode every peer hub's 23-byte Xiaomi `profile=` TXT blob.
-3. Auto-negotiates the highest-priority primary hub in the same family
-   (`same_mid > role_byte==0x14 > priority tuple > did`, never self/loopback)
+3. Auto-negotiates the highest-priority 0x14 primary hub of the same family
+   (`mid` match, then priority tuple, then did; never self/loopback; backups
+   never win; a failed TCP check reconfirms over mDNS, it never evicts),
    and atomically writes `data/local/live-primary.json`, `live-primary.ip`,
    and refreshes `data/local/production-central.seen`.
 4. Answers A / PTR / SRV queries for `<miwifi_hostname>.local.` and
    `_miwifi._tcp.local.` when `lan_plane.miwifi_discovery` is open.
-   Never advertises a competing `_miot-central._tcp.local.` record while
-   `lan_plane.allow_primary` is closed.
+   Answers for the vendor's own `_miot-central._tcp.local.` registration
+   only while the vendor holds it (it registers as primary).
 """
 from __future__ import annotations
 

@@ -10,17 +10,20 @@ ot/apple_ota_apply.py) with one lightweight Python process:
      (zero 20s polling fork storms).
    - Decodes every peer's 23-byte Xiaomi `profile=` TXT blob (role byte 0x14
      primary vs 0x04 backup, DID u32be, 8-byte family mid, 3-byte priority).
-   - Auto-selects the highest-priority primary in our family (`mid` match,
-     0x14 > 0x04, higher priority tuple, higher DID; never self or loopback).
+   - Keeps every peer while mDNS lists it (goes on Rmv; a failed TCP check
+     only asks mDNSResponder to reconfirm the records) and selects the
+     highest-priority 0x14 primary of our family (`mid` match, then priority
+     tuple, then DID; never self or loopback). Backups never win.
    - Atomically writes `data/local/live-primary.json` and `live-primary.ip` on
      changes and refreshes `data/local/production-central.seen` in-process via
      `mdns_advertise._write_production_seen` without spawning subprocesses.
-   - Publishes `_miwifi._tcp` for `MiWiFi-RD08-0206.local.` only (never
-     `XiaoQiang.local.`, never `xiaomi-gateway-hub1-0001`, and never a
-     competing `_miot-central._tcp` while `allow_primary` is closed).
+   - Publishes `_miwifi._tcp` for `MiWiFi-RD08-0206.local.` (never
+     `XiaoQiang.local.`, never `xiaomi-gateway-hub1-0001`), and the vendor's
+     own `_miot-central._tcp` registration exactly while the vendor holds it
+     (it registers as primary; the official election decides).
    - Cleans up every child `dns-sd` process deterministically on exit.
 2. In-process LAN bridge (`apple_bridge.UdpBridge` for `local.host:54321/udp`,
-   and `TcpBridge` for `:18883/tcp` only when `allow_primary` is open).
+   and `TcpBridge` for `:18883/tcp` only while gw_role is primary).
 3. In-process Apple container OTA watcher (`apple_ota_apply.process_once`)
    unless `XH_OTA_APPLY=0`.
 """
