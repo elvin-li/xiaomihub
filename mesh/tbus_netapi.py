@@ -414,27 +414,29 @@ class NetapiServer:
         sock = self._sock
         if sock is None:
             return
-        sock.settimeout(ACCEPT_POLL_S)
         wake_r, wake_w = socket.socketpair()
-        wake_r.setblocking(False)
-        wake_w.setblocking(False)
-        with self._wake_lock:
-            self._wake_w = wake_w
         done = threading.Event()
-        if stop is not own:
-            # An event set by someone else cannot poke the socketpair, so one
-            # parked thread does it. It costs no wake-ups while idle.
-            def _watch() -> None:
-                while not done.is_set():
-                    if stop.wait(_WATCH_RECHECK_S):
-                        self._poke()
-                        return
-
-            threading.Thread(
-                target=_watch, name="tbus-netapi-stop", daemon=True
-            ).start()
         workers: list[threading.Thread] = []
         try:
+            wake_r.setblocking(False)
+            wake_w.setblocking(False)
+            with self._wake_lock:
+                self._wake_w = wake_w
+            # close() from another thread may already have closed the
+            # listener; settimeout() then raises EBADF, which is a stop.
+            sock.settimeout(ACCEPT_POLL_S)
+            if stop is not own:
+                # An event set by someone else cannot poke the socketpair, so
+                # one parked thread does it. It costs no wake-ups while idle.
+                def _watch() -> None:
+                    while not done.is_set():
+                        if stop.wait(_WATCH_RECHECK_S):
+                            self._poke()
+                            return
+
+                threading.Thread(
+                    target=_watch, name="tbus-netapi-stop", daemon=True
+                ).start()
             with selectors.DefaultSelector() as sel:
                 sel.register(sock, selectors.EVENT_READ)
                 sel.register(wake_r, selectors.EVENT_READ)
