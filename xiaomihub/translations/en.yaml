@@ -1,46 +1,46 @@
 configuration:
   lan_ip:
-    name: Host LAN IP
-    description: Leave empty to auto-detect the primary LAN IPv4 address of your HAOS host.
+    name: "Host LAN IP"
+    description: "Leave empty to auto-detect the host IPv4 address; set it on multi-NIC hosts. An invalid address is treated as empty."
   production_host:
-    name: Primary Router / CAP IP
-    description: Optional fallback router IP used for WHC Mesh or before mDNS discovers the live primary hub.
+    name: "Primary Router / CAP IP"
+    description: "Fallback address used before mDNS finds the live primary hub, or for WHC Mesh; empty or invalid falls back to 192.168.1.1."
   production_did:
-    name: Production Router DID Guard
-    description: Optional DID of your live production router so this sidecar refuses accidental DID duplication.
+    name: "Production Router DID Guard"
+    description: "Optional, 4-16 digits. DID of your live primary router; the identity panel refuses to import it."
   miwifi_hostname:
-    name: MiWiFi mDNS Hostname
-    description: Unique local hostname (never XiaoQiang), e.g. MiWiFi-RD08-1234.
+    name: "MiWiFi mDNS Hostname"
+    description: "Own mDNS hostname: letters, digits and hyphens, up to 63 characters, not starting with XiaoQiang; otherwise the default is used."
   geek_ui_port:
-    name: Geek UI Port
-    description: Port for the Xiaomi Central Hub Geek UI proxy (default 18086; set 0 to disable).
+    name: "Geek UI Port"
+    description: "Port of the built-in Geek UI web page (default 18086; 0 turns it off)."
   luci_port:
-    name: LuCI & Identity Panel Port
-    description: Port for the LuCI shim and Web Identity Panel at http://<host>:<port>/identity (default 18088).
+    name: "LuCI & Identity Panel Port"
+    description: "Identity panel is at http://<HAOS-IP>:<port>/identity (default 18088, range 1-65535)."
   mqtt_lan_port:
-    name: Central MQTT TLS Splice Port
-    description: Dynamically splices LAN connections to the auto-negotiated live primary hub :18883 (0 to disable).
+    name: "Central MQTT TLS Splice Port"
+    description: "Forwards connections on this port to the auto-negotiated primary hub :18883 (default 18883; 0 turns it off)."
   enable_secondary:
-    name: Enable Secondary Hub Mode
-    description: Connect passively over mTLS to the live primary hub as a backup hub (never competes for primary).
+    name: "Enable Secondary Hub Mode"
+    description: "Connect over mTLS to the live primary hub as a backup hub (never competes for primary)."
   enable_mdns_auto_negotiate:
-    name: Enable mDNS Auto-Negotiation
-    description: Listen for _miot-central._tcp.local. and automatically track the highest-priority primary hub.
+    name: "Enable mDNS Auto-Negotiation"
+    description: "Listen for _miot-central._tcp.local. and track the current primary hub."
   enable_miwifi_mdns:
-    name: Enable MiWiFi mDNS Responder
-    description: Advertise your unique MiWiFi hostname without advertising a competing _miot-central._tcp service.
+    name: "Enable MiWiFi mDNS Responder"
+    description: "Advertise only your own MiWiFi hostname, never a competing _miot-central._tcp service."
   enable_miio_udp:
-    name: Enable miIO UDP 54321 Discovery
-    description: Respond to local miIO discovery probes on UDP 54321.
+    name: "Enable miIO UDP 54321 Discovery"
+    description: "Answer local miIO discovery probes on UDP 54321 so the app can find this node."
   enable_mqtt_splice:
-    name: Enable LAN MQTT TLS Splice
-    description: Forward connections on mqtt_lan_port to the live auto-negotiated primary hub.
+    name: "Enable LAN MQTT TLS Splice"
+    description: "Forward mqtt_lan_port to the primary hub; turning it off is the same as mqtt_lan_port 0."
   enable_mesh_re:
-    name: Enable WHC Mesh RE Plane (Advanced)
-    description: Join Xiaomi WHC Mesh as a wired RE node (requires a dedicated spare router identity).
+    name: "Enable WHC Mesh RE Plane (Advanced)"
+    description: "Joining changes the live WHC Mesh; enable only with a dedicated spare identity and WHC Mesh know-how."
   enable_cloud_ot:
-    name: Enable Vendor Cloud OT (Bring Your Own miio_client)
-    description: Requires placing your own router's arch-matched miio_client at /share/xiaomihub/miio_client.
+    name: "Enable Vendor Cloud OT (Bring Your Own miio_client)"
+    description: "Requires your own arch-matched miio_client at /share/xiaomihub/miio_client."
   enable_ble_gateway:
-    name: Enable MiBeacon BLE Broadcast Gateway (Optional)
-    description: Passively scan Xiaomi 0xFE95 MiBeacon sensors, decrypt with cloud beaconkey, and report keepalives/events via Cloud OT.
+    name: "Enable MiBeacon BLE Broadcast Gateway (Optional)"
+    description: "Passively scan 0xFE95 MiBeacon advertisements and report them via Cloud OT (enable Cloud OT too)."
