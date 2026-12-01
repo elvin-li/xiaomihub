@@ -341,5 +341,38 @@ class ExtractObjectsStreamTests(unittest.TestCase):
         self.assertEqual(lp.crash, [])
 
 
+class InflightBoundTests(unittest.TestCase):
+    """F15: past the cap the oldest requests are forgotten, not the live ones."""
+
+    def test_live_props_request_survives_inflight_overflow(self) -> None:
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                st = bg.BleGatewayState(local_did="100000001")
+                st.enabled = enabled
+                for i in range(129):
+                    st._inflight[100000 + i] = ("keep_alive", 1)
+                rpc = st.build_props_rpc()
+                st.tick(now=50.0, wall_ts=1700000050)
+                self.assertLessEqual(len(st._inflight), 128)
+                self.assertIn(rpc["id"], st._inflight)
+                st.handle_downlink({"id": rpc["id"], "result": ["ok"]}, now=51.0)
+                self.assertTrue(st.props_acked)
+
+    def test_forgotten_mesh_requests_release_their_in_flight_markers(self) -> None:
+        st = bg.BleGatewayState(local_did="100000001")
+        st._inflight[1] = ("mesh_query_dev", (("did", "100000002"), -60))
+        st._mesh_queries_inflight.add(("did", "100000002"))
+        st._inflight[2] = ("mesh_format_rules", (77, 0))
+        st._mesh_rules_inflight.add(77)
+        for i in range(128):
+            st._inflight[1000 + i] = ("keep_alive", 1)
+        st.tick(now=50.0, wall_ts=1700000050)
+        self.assertEqual(len(st._inflight), 128)
+        self.assertNotIn(1, st._inflight)
+        self.assertNotIn(2, st._inflight)
+        self.assertEqual(st._mesh_queries_inflight, set())
+        self.assertEqual(st._mesh_rules_inflight, set())
+
+
 if __name__ == "__main__":
     unittest.main()

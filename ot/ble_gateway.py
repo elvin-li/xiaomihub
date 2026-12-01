@@ -90,6 +90,7 @@ _MAX_UDP_BYTES = 1024
 _MAX_TCP_LINE = 128 * 1024
 _MAX_MESH_LINE = 16 * 1024
 _MAX_CACHED_DEVS = 256
+_MAX_INFLIGHT = 128
 _MAX_CACHED_PRODS = 64
 _DENIED_TTL_S = 1800.0
 _DEFAULT_AUTH_TTL_S = 1800.0
@@ -536,6 +537,23 @@ class BleGatewayState:
                 self.prov.clear()
                 self.pending_scanner_ops.clear()
         return self.enabled != prev_ble, (self.mesh_enabled != prev_mesh or self.mesh_prov_enabled != prev_prov)
+
+    def _trim_inflight(self) -> None:
+        """Keep at most _MAX_INFLIGHT unanswered requests by forgetting the oldest.
+
+        Used to clear() everything past the cap, which also dropped the live
+        props / mesh_ctl_info / query_dev_list requests: their replies were then
+        ignored and the state waited for the next retry (10 s / 30 s). The dict is
+        insertion-ordered, so the front is the request that has waited longest.
+        """
+        while len(self._inflight) > _MAX_INFLIGHT:
+            _rid, (kind, meta) = next(iter(self._inflight.items()))
+            del self._inflight[_rid]
+            # the "in flight" markers that gate re-sending go with their request
+            if kind == "mesh_query_dev" and isinstance(meta, tuple):
+                self._mesh_queries_inflight.discard(meta[0])
+            elif kind == "mesh_format_rules" and isinstance(meta, tuple):
+                self._mesh_rules_inflight.discard(meta[0])
 
     def next_id(self) -> int:
         self._seq += 1
@@ -1773,10 +1791,7 @@ class BleGatewayState:
                     log(f"mesh offline count={len(m_off)}")
 
         if not self.enabled:
-            if len(self._inflight) > 128:
-                self._inflight.clear()
-                self._mesh_queries_inflight.clear()
-                self._mesh_rules_inflight.clear()
+            self._trim_inflight()
             return out
 
         # Layer 1: Batch unknown MACs into one _sync.ble_query_dev_list RPC
@@ -1829,10 +1844,7 @@ class BleGatewayState:
             log(f"offline count={len(off_items)}")
 
         # Bound inflight dict if cloud never replied
-        if len(self._inflight) > 128:
-            self._inflight.clear()
-            self._mesh_queries_inflight.clear()
-            self._mesh_rules_inflight.clear()
+        self._trim_inflight()
         return out
 
 
