@@ -416,7 +416,9 @@ def _extract_objects(buf: bytes) -> tuple[list[dict], bytes]:
                 exc.msg.startswith("Unterminated string") or exc.pos >= len(text.rstrip())
             ):
                 break  # unfinished, not malformed: wait for more bytes
-            nl = text.find("\n", pos)
+            # Search from where the parser gave up, not from the object's start: a
+            # multi-line object still arriving has newlines of its own before that.
+            nl = text.find("\n", exc.pos if isinstance(exc, json.JSONDecodeError) else pos)
             if nl < 0:
                 break  # no boundary to resynchronise on yet
             pos = nl + 1

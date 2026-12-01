@@ -325,7 +325,11 @@ class ExtractObjectsStreamTests(unittest.TestCase):
                 self.assertEqual(self._feed([bad + b'\n{"id":2}\n']), [{"id": 2}])
 
     def test_unfinished_object_is_kept_not_dropped(self) -> None:
-        for whole in (b'{"id":1,\n"a":"x y"}\n', b'{"id":1,"a":"x\\n y","b":[1,2]}\n', b'{"id":1,\n'):
+        # The two multi-line objects with a literal or a number in the second line:
+        # a cut inside `true` / `1.5e3` used to read as malformed, and the
+        # resync skipped to the newline INSIDE the object and lost it.
+        for whole in (b'{"id":1,\n"a":"x y"}\n', b'{"id":1,"a":"x\\n y","b":[1,2]}\n', b'{"id":1,\n',
+                      b'{"id":1,\n"a":true}\n', b'{"id":1,\n"a":1.5e3}\n', b'{"id":1,\n"a":-2}\n'):
             for cut in range(1, len(whole)):
                 got = self._feed([whole[:cut], whole[cut:]])
                 if whole.endswith(b"}\n"):
