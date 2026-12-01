@@ -436,6 +436,42 @@ class BackPressureTests(unittest.TestCase):
         a.setblocking(False)
         return a, b
 
+    def test_send_all_nb_bounds_a_peer_that_reads_a_little_at_a_time(self) -> None:
+        # The stall deadline was reset after every partial send, so a peer that
+        # read a little now and then held the single gateway loop for as long as
+        # it liked (the R-ble review measured 42.7 s at 64 KiB per 1.5 s). The
+        # whole message now has `stall_s` to go out.
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        a = socket.create_connection(srv.getsockname())
+        b, _ = srv.accept()
+        srv.close()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        a.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        b.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        a.setblocking(False)
+        stop = threading.Event()
+
+        def trickle() -> None:
+            b.settimeout(0.05)
+            while not stop.is_set():
+                try:
+                    b.recv(65536)
+                except (socket.timeout, OSError):
+                    pass
+                stop.wait(0.2)
+
+        t = threading.Thread(target=trickle)
+        t.start()
+        self.addCleanup(t.join, 5.0)
+        self.addCleanup(stop.set)
+        t0 = time.monotonic()
+        with self.assertRaises(OSError):
+            mips_bt_bridge.send_all_nb(a, b"z" * 8_000_000, stall_s=0.5)
+        self.assertLess(time.monotonic() - t0, 2.0)
+
     def test_send_all_nb_waits_for_a_slow_reader(self) -> None:
         a, b = self._small_pair()
         self.addCleanup(a.close)

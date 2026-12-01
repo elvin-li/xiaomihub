@@ -160,9 +160,12 @@ def send_all_nb(sock, data: bytes, stall_s: float = SEND_STALL_S) -> None:
     BlockingIOError, leaving a prefix of the message on the wire (half a JSON
     object on the miio stream, half an MQTT packet on the MIPS socket). This
     keeps going until every byte is written, waiting for the socket to become
-    writable between attempts. If no byte is accepted for `stall_s` seconds it
-    raises TimeoutError (an OSError), which every caller already treats as a
-    dead connection. Blocking sockets and test fakes go straight to sendall().
+    writable between attempts. If the whole message is not accepted within
+    `stall_s` seconds it raises TimeoutError (an OSError), which every caller
+    already treats as a dead connection. The deadline is for the whole
+    message, not per byte: a peer that reads a little now and then must not
+    hold the single gateway loop for longer than that. Blocking sockets and
+    test fakes go straight to sendall().
     """
     try:
         nonblocking = sock.gettimeout() == 0.0
@@ -180,7 +183,6 @@ def send_all_nb(sock, data: bytes, stall_s: float = SEND_STALL_S) -> None:
             sent = 0
         if sent:
             view = view[sent:]
-            deadline = time.monotonic() + stall_s
             continue
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
