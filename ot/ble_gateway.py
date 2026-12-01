@@ -45,6 +45,7 @@ from __future__ import annotations
 import collections
 import errno
 import json
+import math
 import os
 import re
 import select
@@ -112,6 +113,8 @@ def log(msg: str) -> None:
 
 
 _evt_log = RateLimitedLog(log, burst=20, window=60.0)
+# Messages dropped because a handler could not digest them (see _guarded()).
+_drop_log = RateLimitedLog(log, burst=3, window=60.0)
 
 
 def close() -> None:
@@ -350,13 +353,33 @@ def _obj_delta_exceeds(old: bytes, new: bytes, delta: int) -> bool:
     return abs(struct.unpack(fmt, new)[0] - struct.unpack(fmt, old)[0]) >= delta
 
 
+def _guarded(label: str, fn, *args, **kwargs):
+    """Call a per-message handler; a message it cannot digest costs only itself.
+
+    serve_forever() used to catch OSError and nothing else, so one malformed
+    message (a deeply nested line, a NaN a handler could not re-encode, a
+    number past what int() takes) ended the BLE/Mesh worker for good: the
+    supervisor does not restart it. Returns None when the message was dropped.
+    OSError is re-raised: it is the loop's signal to reconnect. Only the
+    exception's type name is logged, never its text, which can carry key or
+    device material.
+    """
+    try:
+        return fn(*args, **kwargs)
+    except OSError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        _drop_log(f"dropped malformed {label} ({type(exc).__name__})")
+        return None
+
+
 def _encode(body: dict) -> bytes:
     return (json.dumps(body, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
 
 
 def _extract_objects(buf: bytes) -> tuple[list[dict], bytes]:
     objs: list[dict] = []
-    dec = json.JSONDecoder()
+    dec = mips_bt_bridge.FINITE_DECODER
     text = buf.decode("utf-8", errors="replace")
     pos = 0
     n = len(text)
@@ -367,12 +390,24 @@ def _extract_objects(buf: bytes) -> tuple[list[dict], bytes]:
             return objs, b""
         try:
             obj, end = dec.raw_decode(text, pos)
-        except json.JSONDecodeError:
+        except mips_bt_bridge.JSON_ERRORS:
             break
         if isinstance(obj, dict):
             objs.append(obj)
         pos = end
     return objs, text[pos:].encode("utf-8")
+
+
+def _rule_int(value: object) -> int:
+    """A product rule's interval / delta as a non-negative int; junk counts as 0.
+
+    The cloud's upRule is a JSON value: null, a string, a list or an infinite
+    float used to raise out of int() and, from there, end the worker.
+    """
+    try:
+        return max(0, int(value))  # type: ignore[call-overload]
+    except (TypeError, ValueError, OverflowError):
+        return 0
 
 
 class BleGatewayState:
@@ -708,6 +743,8 @@ class BleGatewayState:
                 if isinstance(piid, bool) or not isinstance(piid, int):
                     return False
                 if method == "set_properties" and "value" not in item:
+                    return False
+                if method == "set_properties" and isinstance(item["value"], float) and not math.isfinite(item["value"]):
                     return False
                 if self.local_did and did == self.local_did:
                     return False
@@ -1348,7 +1385,7 @@ class BleGatewayState:
                 intvl = item.get("intvl", 0)
                 delta = item.get("delta", 0)
                 if isinstance(eid, int):
-                    rules[eid] = (max(0, int(intvl)), max(0, int(delta)))
+                    rules[eid] = (_rule_int(intvl), _rule_int(delta))
         if len(self.prods) >= _MAX_CACHED_PRODS and pdid not in self.prods:
             oldest = min(self.prods, key=lambda k: self.prods[k].expires_at)
             self.prods.pop(oldest, None)
@@ -1781,8 +1818,8 @@ def decode_udp_datagram(raw: bytes) -> MiBeaconFrame | None:
     if not raw or len(raw) > _MAX_UDP_BYTES:
         return None
     try:
-        obj = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        obj = mips_bt_bridge.FINITE_DECODER.decode(raw.decode("utf-8"))
+    except mips_bt_bridge.JSON_ERRORS:
         return None
     if not isinstance(obj, dict):
         return None
@@ -2058,7 +2095,9 @@ def serve_forever(
                                 cmd_rpc = ha_cmd_q.popleft() if ha_cmd_q else None
                             if cmd_rpc is None:
                                 break
-                            out_msgs.extend(state.handle_downlink(cmd_rpc, now, wall_ts=wall_ts))
+                            out_msgs.extend(
+                                _guarded("HA mesh command", state.handle_downlink, cmd_rpc, now, wall_ts=wall_ts) or ()
+                            )
                     if (now - last_cfg_check) >= _CONFIG_POLL_S:
                         last_cfg_check = now
                         cfg = ble_config.load_config()
@@ -2072,7 +2111,7 @@ def serve_forever(
                             state.props_acked = False
                             last_props_sent = now
                             out_msgs.append(state.build_props_rpc())
-                            mips_bridge.notify_gateway_state_change(now, wall_ts)
+                            _guarded("MIPS notify", mips_bridge.notify_gateway_state_change, now, wall_ts)
 
                     props_intvl = 1800.0 if state.props_acked else 10.0
                     if (now - last_props_sent) >= props_intvl:
@@ -2081,7 +2120,7 @@ def serve_forever(
 
                     if mips_sock is not None and mips_sock in ready:
                         prev_en = state.enabled
-                        out_msgs.extend(mips_bridge.on_readable(now, wall_ts))
+                        out_msgs.extend(_guarded("MIPS packet", mips_bridge.on_readable, now, wall_ts) or ())
                         if state.enabled != prev_en:
                             try:
                                 ble_config.save_config({"enabled": state.enabled})
@@ -2092,7 +2131,7 @@ def serve_forever(
                                 state.denied.clear()
                                 state._pending_auth.clear()
                             _sync_local_sockets()
-                            mips_bridge.notify_gateway_state_change(now, wall_ts)
+                            _guarded("MIPS notify", mips_bridge.notify_gateway_state_change, now, wall_ts)
 
                     if tcp_sock in ready:
                         chunk: bytes | None = None
@@ -2111,7 +2150,9 @@ def serve_forever(
                                 msgs, buf = _extract_objects(buf)
                                 for msg in msgs:
                                     prev_en = state.enabled
-                                    out_msgs.extend(state.handle_downlink(msg, now, wall_ts=wall_ts))
+                                    out_msgs.extend(
+                                        _guarded("miio message", state.handle_downlink, msg, now, wall_ts=wall_ts) or ()
+                                    )
                                     if state.enabled != prev_en:
                                         try:
                                             ble_config.save_config({"enabled": state.enabled})
@@ -2122,7 +2163,7 @@ def serve_forever(
                                             state.denied.clear()
                                             state._pending_auth.clear()
                                         _sync_local_sockets()
-                                        mips_bridge.notify_gateway_state_change(now, wall_ts)
+                                        _guarded("MIPS notify", mips_bridge.notify_gateway_state_change, now, wall_ts)
 
                     if udp_sock is not None and udp_sock in ready:
                         for _ in range(32):
@@ -2130,9 +2171,9 @@ def serve_forever(
                                 dgram, _addr = udp_sock.recvfrom(_MAX_UDP_BYTES)
                             except OSError:
                                 break
-                            frame = decode_udp_datagram(dgram)
+                            frame = _guarded("BLE datagram", decode_udp_datagram, dgram)
                             if frame is not None:
-                                out_msgs.extend(state.ingest_frame(frame, now, wall_ts))
+                                out_msgs.extend(_guarded("BLE frame", state.ingest_frame, frame, now, wall_ts) or ())
 
                     if mesh_srv is not None and mesh_srv in ready:
                         try:
@@ -2159,7 +2200,9 @@ def serve_forever(
                             state.mesh.proxy_connected = False
                             last_mesh_cfg_sent = None
                             if state.prov.busy:
-                                state.handle_scanner_proxy_msg(
+                                _guarded(
+                                    "mesh scanner message",
+                                    state.handle_scanner_proxy_msg,
                                     {"op": "prov_disconnected", "reason": "scanner bridge disconnected"},
                                     now=now,
                                     wall_ts=wall_ts,
@@ -2174,16 +2217,23 @@ def serve_forever(
                                     raw_line = mesh_buf[:nl]
                                     mesh_buf = mesh_buf[nl + 1 :]
                                     try:
-                                        mobj = json.loads(raw_line.decode("utf-8"))
-                                    except (UnicodeDecodeError, json.JSONDecodeError):
+                                        mobj = mips_bt_bridge.FINITE_DECODER.decode(raw_line.decode("utf-8"))
+                                    except mips_bt_bridge.JSON_ERRORS:
                                         continue
                                     if isinstance(mobj, dict):
-                                        for rep in state.handle_scanner_proxy_msg(mobj, now=now, wall_ts=wall_ts):
+                                        reps = _guarded(
+                                            "mesh scanner message",
+                                            state.handle_scanner_proxy_msg,
+                                            mobj,
+                                            now=now,
+                                            wall_ts=wall_ts,
+                                        )
+                                        for rep in reps or ():
                                             if not _send_mesh_cli(rep):
                                                 break
 
-                    out_msgs.extend(state.tick(now, wall_ts))
-                    out_msgs.extend(mips_bridge.tick(now, wall_ts))
+                    out_msgs.extend(_guarded("gateway tick", state.tick, now, wall_ts) or ())
+                    out_msgs.extend(_guarded("MIPS tick", mips_bridge.tick, now, wall_ts) or ())
 
                     # Push updated Mesh NetworkID / config + pending proxy TX + provisioning GATT ops
                     if mesh_cli is not None:
@@ -2202,9 +2252,11 @@ def serve_forever(
                                 break
 
                     if out_msgs:
-                        mips_bridge.forward_outbound_rpcs(out_msgs, now, wall_ts)
+                        _guarded("MIPS forward", mips_bridge.forward_outbound_rpcs, out_msgs, now, wall_ts)
                         for item in out_msgs:
-                            tcp_sock.sendall(_encode(item))
+                            wire = _guarded("miio reply", _encode, item)
+                            if wire is not None:
+                                tcp_sock.sendall(wire)
 
                     snap = _status_snap()
                     if snap != last_snap or (now - last_status_flush) >= _STATUS_FLUSH_S:

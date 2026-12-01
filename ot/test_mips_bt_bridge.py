@@ -354,5 +354,92 @@ class MipsBtBridgeTests(unittest.TestCase):
             hk.close()
 
 
+class MipsMalformedInputTests(unittest.TestCase):
+    """P1b F7: one bad bus message must not raise out of on_readable and end the worker."""
+
+    def _bridge(self, role: int) -> _SocketPairBroker:
+        hk = _SocketPairBroker(bg.BleGatewayState(local_did="300000003"))
+        hk.complete_handshake()
+        hk.bridge.role = role
+        return hk
+
+    @staticmethod
+    def _publish_big(hk: _SocketPairBroker, topic: str, payload: bytes, **kw) -> None:
+        """publish_mips for a payload bigger than the socketpair buffer: feed it in slices."""
+        raw = mhs._mqtt_publish_pkt(topic, mhs.pack_mips_message(kw.get("msg_id", 1), payload, reply_topic=kw.get("reply_topic"), version=kw.get("version", "local")))
+        for i in range(0, len(raw), 4096):
+            hk.send_from_broker(raw[i : i + 4096])
+
+    def test_deeply_nested_payload_on_every_json_topic_is_dropped(self) -> None:
+        hk = self._bridge(1)
+        try:
+            hk.bridge._init_inflight[7] = "get_role"
+            hk.bridge._master_inflight[8] = ("local.gateway_info_report", 1)
+            for topic, mid in (
+                ("local/btGw/rpcReq", 1),
+                ("local/bt/rpcReq", 2),
+                ("local/bt/initAck", 7),
+                ("local/bt/rpcAckGw", 8),
+                ("local/central/selfRoleChange", 3),
+            ):
+                with self.subTest(topic=topic):
+                    self._publish_big(hk, topic, b"[" * 20000, msg_id=mid, reply_topic="local/app/r", version="400000004")
+                    self.assertTrue(hk.bridge.connected)
+                    hk.drain_client()
+            # the request topic still gets its invalid-JSON reply
+            self._publish_big(hk, "local/btGw/rpcReq", b"[" * 20000, msg_id=1, reply_topic="local/app/r")
+            replies = [m for _, t, m in hk.drain_client() if t == "local/app/r" and m is not None]
+            self.assertTrue(replies)
+            self.assertIn(b"Invalid JSON", replies[0].payload)
+        finally:
+            hk.close()
+
+    def test_non_finite_numbers_from_a_remote_gateway_are_not_relayed(self) -> None:
+        hk = self._bridge(1)
+        try:
+            for body in (
+                b'{"id":1,"method":"_async.ble_event","params":{"dev":{"did":"400000009"},"evt":[{"eid":4100,"edata":NaN}]}}',
+                b'{"id":2,"method":"properties_changed","params":[{"did":"400000009","siid":2,"piid":1,"value":Infinity}]}',
+                b'{"id":3,"method":"properties_changed","params":[{"did":"400000009","siid":2,"piid":1,"value":1e999}]}',
+            ):
+                hk.publish_mips("local/bt/rpcReq", body, msg_id=5, version="400000009")
+                self.assertTrue(hk.bridge.connected)
+            self.assertEqual([t for _, t, _ in hk.drain_client() if t == "local/bt/devMsg"], [])
+            # a finite one still goes through
+            hk.publish_mips(
+                "local/bt/rpcReq",
+                b'{"id":4,"method":"properties_changed","params":[{"did":"400000009","siid":2,"piid":1,"value":1.5}]}',
+                msg_id=6,
+                version="400000009",
+            )
+            self.assertEqual([t for _, t, _ in hk.drain_client() if t == "local/bt/devMsg"], ["local/bt/devMsg"])
+        finally:
+            hk.close()
+
+    def test_unencodable_publish_is_dropped_not_raised(self) -> None:
+        hk = self._bridge(1)
+        try:
+            self.assertEqual(hk.bridge._publish_mips("local/bt/devMsg", {"v": float("nan")}), 0)
+            self.assertTrue(hk.bridge.connected)
+        finally:
+            hk.close()
+
+    def test_delegated_handler_error_is_dropped_and_session_stays_up(self) -> None:
+        hk = self._bridge(2)
+        try:
+            from unittest import mock
+
+            with mock.patch.object(hk.bridge.state, "handle_downlink", side_effect=OverflowError("x")):
+                hk.publish_mips(
+                    "local/btGw/rpcReq",
+                    {"id": 1, "method": "get_properties", "params": []},
+                    msg_id=9,
+                    reply_topic="local/app/r",
+                )
+            self.assertTrue(hk.bridge.connected)
+        finally:
+            hk.close()
+
+
 if __name__ == "__main__":
     unittest.main()

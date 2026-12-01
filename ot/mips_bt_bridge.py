@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import errno
 import json
+import math
 import os
 import re
 import socket
@@ -46,7 +47,7 @@ for _p in (ROOT / "lib", ROOT / "ot", ROOT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from loglimit import write_line  # noqa: E402
+from loglimit import RateLimitedLog, write_line  # noqa: E402
 from mips_http_service import (  # noqa: E402
     MipsMessage,
     _mqtt_connect_pkt,
@@ -143,6 +144,33 @@ _DELEGATE_GW_METHODS = frozenset(
 def log(msg: str) -> None:
     clean = _CTRL_RE.sub(".", msg)
     write_line(sys.stderr, f"[mips-bt] {clean}\n")
+
+
+# One malformed message must cost that message, not the worker: whatever a
+# handler raises on input it cannot digest is dropped and counted here. Burst 3
+# per minute because every drop of the same kind reads the same.
+_drop_log = RateLimitedLog(log, burst=3, window=60.0, owner="ble_gateway")
+
+
+def _reject_constant(name: str):
+    raise ValueError(f"non-finite JSON constant {name}")
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    return value
+
+
+# json.loads accepts NaN / Infinity / -Infinity and turns 1e999 into inf, none of
+# which json.dumps(allow_nan=False) can send back out. Refusing them where the
+# text enters means no later relay or reply has to find them the hard way.
+FINITE_DECODER = json.JSONDecoder(parse_float=_finite_float, parse_constant=_reject_constant)
+# What FINITE_DECODER.decode() raises on text it refuses: a syntax error, a
+# non-finite number, an int over the interpreter's digit limit (all ValueError,
+# UnicodeDecodeError included) or nesting past the recursion limit.
+JSON_ERRORS = (ValueError, RecursionError)
 
 
 def _json_bytes(obj: object) -> bytes:
@@ -264,7 +292,11 @@ class MipsBtBridge:
         if not self._mqtt_ready:
             return 0
         mid = self._next_msg_id() if msg_id is None else msg_id
-        body = _json_bytes(payload) if isinstance(payload, dict) else payload
+        try:
+            body = _json_bytes(payload) if isinstance(payload, dict) else payload
+        except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+            _drop_log(f"dropped unencodable {topic} message ({type(exc).__name__})")
+            return 0
         wire = pack_mips_message(mid, body, reply_topic=reply_topic, version=version)
         if self._send_raw(_mqtt_publish_pkt(topic, wire)):
             return mid
@@ -658,10 +690,15 @@ class MipsBtBridge:
                 return
             pos += 2
         payload = body[pos:]
-        msg = unpack_mips_message(payload)
-        if msg is None:
-            return
-        self._dispatch_mips(topic, msg, now, wall_ts, cloud_out)
+        try:
+            msg = unpack_mips_message(payload)
+            if msg is None:
+                return
+            self._dispatch_mips(topic, msg, now, wall_ts, cloud_out)
+        except OSError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a bad message must not end the worker
+            _drop_log(f"dropped malformed MIPS message on {_CTRL_RE.sub('.', topic)[:64]} ({type(exc).__name__})")
 
     def _dispatch_mips(
         self,
@@ -705,8 +742,8 @@ class MipsBtBridge:
         if not payload:
             return {}
         try:
-            obj = json.loads(payload.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+            obj = FINITE_DECODER.decode(payload.decode("utf-8"))
+        except JSON_ERRORS:
             return None
         return obj if isinstance(obj, dict) else None
 
