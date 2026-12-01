@@ -147,6 +147,9 @@ IMPORTANT = [
     "[apple-hostd] DNSServiceReconfirmRecord returned rc=-65540 for hub._miot-central._tcp.local. type 33 on interface 4; that record was not reconfirmed\n",
     "[apple-hostd] primary inst=hub: no interface index known from dns-sd -B; nothing to reconfirm, re-resolving every 60s instead\n",
     "[apple-hostd] primary inst=hub ip=192.168.1.202:18883: dns-sd -L found no SRV within 2s while its TCP check fails; treated as Rmv\n",
+    # fix A2 (a784117): each counted miss, and the departure after 3 in a row
+    "[apple-hostd] primary inst=hub ip=192.168.1.202:18883: dns-sd -L found no SRV within 2s while its TCP check fails (1 of 3 in a row); kept\n",
+    "[apple-hostd] primary inst=hub ip=192.168.1.202:18883: dns-sd -L found no SRV within 2s 3 times in a row while its TCP check fails; treated as Rmv\n",
     "[apple-hostd] no live primary: the family mid is the placeholder and production.did was not seen; set production.mdns_profile_mid and production.did in hub.local.yaml\n",
     "[x] sync done failed=2\n",
 ]

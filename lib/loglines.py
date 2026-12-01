@@ -64,7 +64,7 @@ _MARKERS = (
     "tcp[central-tls] listening", "tcp[central-tls] closed", "listens only while",
     "predates this hostd", "succeeds again",
     "left by a previous bridge", "asked mdnsresponder to reconfirm",
-    "reconfirm", "no live primary",
+    "reconfirm", "no live primary", "found no srv",
 )
 _MARKER_RE = re.compile("|".join(re.escape(m) for m in _MARKERS))
 _OTA_RE = re.compile(r"\b(?:ota|exit)\b")
