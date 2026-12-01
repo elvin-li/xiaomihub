@@ -385,7 +385,11 @@ def _extract_objects(buf: bytes) -> tuple[list[dict], bytes]:
 
     * a UTF-8 character cut by the recv() boundary stays as raw bytes in the tail
       (an incremental decoder holds it back) instead of being turned into U+FFFD
-      for good.
+      for good;
+    * an object that cannot be parsed is dropped up to the next newline, which is
+      how miio_client frames its messages, so one bad object no longer blocks every
+      later one until the buffer cap. An object that is merely unfinished (the
+      parser ran into the end of the data) is kept and waits for the rest.
     """
     objs: list[dict] = []
     dec = mips_bt_bridge.FINITE_DECODER
@@ -401,8 +405,16 @@ def _extract_objects(buf: bytes) -> tuple[list[dict], bytes]:
             return objs, pending
         try:
             obj, end = dec.raw_decode(text, pos)
-        except mips_bt_bridge.JSON_ERRORS:
-            break
+        except mips_bt_bridge.JSON_ERRORS as exc:
+            if isinstance(exc, json.JSONDecodeError) and (
+                exc.msg.startswith("Unterminated string") or exc.pos >= len(text.rstrip())
+            ):
+                break  # unfinished, not malformed: wait for more bytes
+            nl = text.find("\n", pos)
+            if nl < 0:
+                break  # no boundary to resynchronise on yet
+            pos = nl + 1
+            continue
         if isinstance(obj, dict):
             objs.append(obj)
         pos = end

@@ -307,6 +307,39 @@ class ExtractObjectsStreamTests(unittest.TestCase):
         full = b"".join(json.dumps(m, ensure_ascii=False).encode() + b"\n" for m in msgs)
         self.assertEqual(self._feed([full[i : i + 1] for i in range(len(full))]), msgs)
 
+    def test_malformed_object_does_not_block_the_stream(self) -> None:
+        objs, rest = bg._extract_objects(b'{"id":1,]}\n{"id":2,"method":"x"}\n')
+        self.assertEqual(objs, [{"id": 2, "method": "x"}])
+        self.assertEqual(rest, b"")
+
+    def test_malformed_then_good_across_chunks(self) -> None:
+        self.assertEqual(
+            self._feed([b'{"id":1,]}', b'\n{"id":2}', b"\n"]),
+            [{"id": 2}],
+        )
+
+    def test_rejected_values_and_deep_nesting_are_skipped_to_the_next_line(self) -> None:
+        for bad in (b'{"id":1,"v":NaN}', b'{"id":1,"v":1e999}', b"[" * 20000, b'{"id":1,"v":' + b"[" * 5000 + b"}"):
+            with self.subTest(bad=bad[:20]):
+                self.assertEqual(self._feed([bad + b'\n{"id":2}\n']), [{"id": 2}])
+
+    def test_unfinished_object_is_kept_not_dropped(self) -> None:
+        for whole in (b'{"id":1,\n"a":"x y"}\n', b'{"id":1,"a":"x\\n y","b":[1,2]}\n', b'{"id":1,\n'):
+            for cut in range(1, len(whole)):
+                got = self._feed([whole[:cut], whole[cut:]])
+                if whole.endswith(b"}\n"):
+                    self.assertEqual(got, [json.loads(whole)], (whole, cut))
+                else:
+                    self.assertEqual(got, [])
+
+    def test_resynchronised_stream_still_serves_the_worker(self) -> None:
+        lp = _Loop(self)
+        lp.start()
+        lp.lines(lambda g: g)
+        lp.send(b'{"id":1,]}\n' + b"[" * 20000 + b"\n" + b'{"id":2,"v":NaN}\n')
+        self.assertIsNotNone(lp.ask(77), "stream stayed blocked behind malformed objects")
+        self.assertEqual(lp.crash, [])
+
 
 if __name__ == "__main__":
     unittest.main()
