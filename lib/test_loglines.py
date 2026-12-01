@@ -310,6 +310,57 @@ class TeeTests(unittest.TestCase):
         self.assertEqual(len(self.tee.ring.snapshot()), 1200)
 
 
+class HourOfTrafficTests(unittest.TestCase):
+    """Bytes appended to data/log per simulated hour: before (every line) and after."""
+
+    @staticmethod
+    def simulate():
+        """One hour at 1 line/s per process: the census mix plus a few incidents."""
+        sup, host = [], []
+        for i in range(3600):
+            r = i % 10
+            if r < 8:
+                sup.append("[ble-gw] keepalive ack count=%d intvl=60 demoted=%d\n" % (i, i % 4))
+            elif r == 8:
+                sup.append("[ble-gw] mesh keepalive ack count=%d\n" % i)
+            else:
+                sup.append("[ble-gw] ble_event pdid=%d eids=[4106] cnt=1 rssi=-60\n" % i)
+            if r < 6:
+                host.append("[ble-scan] forwarded %d MiBeacon frames -> 127.0.0.1:15433\n" % (i * 100))
+            elif r < 8:
+                host.append("[ble-scan] Mesh 2.0 connecting verified 0x1828 GATT Proxy (rssi=-61, candidates=2)\n")
+            else:
+                host.append("[mdns] ignoring production heartbeat from this box (192.0.2.10)\n")
+        incidents = [
+            "[apple-hostd] evicted unreachable primary inst=hub ip=192.0.2.20:18883 did=100000001\n",
+            "[apple-hostd] all LAN central hubs temporarily absent; holding failover for 12s grace window\n",
+            "[apple-hostd] all LAN central hubs departed; awaiting local failover promotion\n",
+            "[miot] active gw_role -> primary\n",
+            "[supervisor] ot failed: OSError: boom\n",
+        ]
+        return sup, host, incidents
+
+    def test_routine_traffic_writes_zero_bytes_and_every_incident_line_lands(self):
+        d = _Disk(self)
+        sup, host, incidents = self.simulate()
+        tee = Tee(io.StringIO(), d.path, per_minute=60)
+        self.addCleanup(tee.close_disk)
+        before = 0
+        mixed = []
+        for i, (a, b) in enumerate(zip(sup, host)):
+            mixed += [a, b]
+            if i in (100, 900, 901, 1800, 2700):
+                mixed.append(incidents[[100, 900, 901, 1800, 2700].index(i)])
+        for line in mixed:
+            before += len(line.encode())  # the old code: every line appended to disk
+            tee.write(line)
+        after = tee.disk_bytes
+        self.assertEqual(after, sum(len(x.encode()) for x in incidents))
+        self.assertEqual(d.read(), "".join(incidents))
+        self.assertGreater(before, 400000)
+        self.assertLess(after, 500)
+
+
 class InstallTests(unittest.TestCase):
     def test_install_replaces_and_restores_both_streams(self):
         d = _Disk(self)
