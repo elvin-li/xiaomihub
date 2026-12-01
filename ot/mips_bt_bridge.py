@@ -49,7 +49,7 @@ for _p in (ROOT / "lib", ROOT / "ot", ROOT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from loglimit import RateLimitedLog, write_line  # noqa: E402
+from loglimit import RateLimitedLog, flush_all, write_line  # noqa: E402
 from mips_http_service import (  # noqa: E402
     MipsMessage,
     _mqtt_connect_pkt,
@@ -196,7 +196,7 @@ def log(msg: str) -> None:
 # One malformed message must cost that message, not the worker: whatever a
 # handler raises on input it cannot digest is dropped and counted here. Burst 3
 # per minute because every drop of the same kind reads the same.
-_drop_log = RateLimitedLog(log, burst=3, window=60.0, owner="ble_gateway")
+_drop_log = RateLimitedLog(log, burst=3, window=60.0)
 
 
 def _reject_constant(name: str):
@@ -317,6 +317,13 @@ class MipsBtBridge:
         self._init_inflight.clear()
         self._master_inflight.clear()
         self.master_registered = False
+
+    def shutdown(self) -> None:
+        """close() for the end of the worker: also report what _drop_log suppressed."""
+        try:
+            self.close()
+        finally:
+            flush_all()
 
     def _send_raw(self, data: bytes) -> bool:
         if self._sock is None:

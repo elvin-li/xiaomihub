@@ -2317,7 +2317,7 @@ def serve_forever(
             _publish_status(state, running=bool(state.enabled or state.mesh_enabled), connected=False)
             stop.wait(_RECONNECT_SLEEP_S)
     finally:
-        mips_bridge.close()
+        mips_bridge.shutdown()
         ha_mqtt.bridge().set_mesh_command_handler(None)
         _close_quiet(ha_wake_r)
         _close_quiet(ha_wake_w)

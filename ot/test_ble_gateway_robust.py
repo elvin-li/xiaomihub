@@ -555,5 +555,21 @@ class ReconnectLogTests(unittest.TestCase):
         self.assertEqual(lp.crash, [])
 
 
+class ShutdownReportTests(unittest.TestCase):
+    """F4/F7 follow-up: the MIPS drop limiter's last window is reported when the worker stops."""
+
+    def test_shutdown_flushes_the_drop_limiter(self) -> None:
+        lines: list[str] = []
+        lim = mips_bt_bridge.RateLimitedLog(lines.append, burst=1, window=60.0, owner="mips_bt_bridge")
+        st = bg.BleGatewayState(local_did="100000001")
+        br = mips_bt_bridge.MipsBtBridge(st, unix_sock=Path("/nonexistent/mosquitto.sock"))
+        with mock.patch.object(mips_bt_bridge, "_drop_log", lim):
+            for _ in range(5):
+                mips_bt_bridge._drop_log("dropped malformed thing")
+            br.shutdown()
+        self.assertEqual(lines[0], "dropped malformed thing")
+        self.assertTrue(any("4 further log lines suppressed" in x for x in lines), lines)
+
+
 if __name__ == "__main__":
     unittest.main()
