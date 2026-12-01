@@ -280,5 +280,33 @@ class HostileValueHandlerTests(unittest.TestCase):
         self.assertIsNone(bg.decode_udp_datagram(b'{"m":"02:00:00:00:00:AA","r":NaN,"d":"00"}'))
 
 
+class ExtractObjectsStreamTests(unittest.TestCase):
+    """F5/F6: the miio_client stream decoder keeps characters whole and resynchronises."""
+
+    @staticmethod
+    def _feed(chunks: list[bytes]) -> list[dict]:
+        out: list[dict] = []
+        buf = b""
+        for chunk in chunks:
+            objs, buf = bg._extract_objects(buf + chunk)
+            out.extend(objs)
+        return out
+
+    def test_utf8_character_split_across_recv_boundaries_survives(self) -> None:
+        msg = {"id": 1, "method": "m", "params": {"name": "客厅 \U0001F600 é", "list": ["卧室", "书房"]}}
+        full = json.dumps(msg, ensure_ascii=False).encode("utf-8") + b"\n"
+        for cut in range(len(full) + 1):
+            with self.subTest(cut=cut):
+                self.assertEqual(self._feed([full[:cut], full[cut:]]), [msg])
+        for a in range(0, len(full), 3):
+            for b in range(a, len(full), 5):
+                self.assertEqual(self._feed([full[:a], full[a:b], full[b:]]), [msg])
+
+    def test_byte_at_a_time_matches_whole(self) -> None:
+        msgs = [{"id": i, "params": {"n": "客厅%d" % i}} for i in range(3)]
+        full = b"".join(json.dumps(m, ensure_ascii=False).encode() + b"\n" for m in msgs)
+        self.assertEqual(self._feed([full[i : i + 1] for i in range(len(full))]), msgs)
+
+
 if __name__ == "__main__":
     unittest.main()

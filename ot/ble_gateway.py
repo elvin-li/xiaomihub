@@ -42,6 +42,7 @@ Security & privacy invariants:
 """
 from __future__ import annotations
 
+import codecs
 import collections
 import errno
 import json
@@ -378,16 +379,26 @@ def _encode(body: dict) -> bytes:
 
 
 def _extract_objects(buf: bytes) -> tuple[list[dict], bytes]:
+    """Split the miio_client stream into JSON objects; return them and the unparsed tail.
+
+    The tail is what a later call must be given in front of the next recv():
+
+    * a UTF-8 character cut by the recv() boundary stays as raw bytes in the tail
+      (an incremental decoder holds it back) instead of being turned into U+FFFD
+      for good.
+    """
     objs: list[dict] = []
     dec = mips_bt_bridge.FINITE_DECODER
-    text = buf.decode("utf-8", errors="replace")
+    udec = codecs.getincrementaldecoder("utf-8")("replace")
+    text = udec.decode(buf, False)
+    pending = udec.getstate()[0]  # bytes of a character that has not fully arrived
     pos = 0
     n = len(text)
     while pos < n:
         while pos < n and text[pos] in " \t\r\n":
             pos += 1
         if pos >= n:
-            return objs, b""
+            return objs, pending
         try:
             obj, end = dec.raw_decode(text, pos)
         except mips_bt_bridge.JSON_ERRORS:
@@ -395,7 +406,7 @@ def _extract_objects(buf: bytes) -> tuple[list[dict], bytes]:
         if isinstance(obj, dict):
             objs.append(obj)
         pos = end
-    return objs, text[pos:].encode("utf-8")
+    return objs, text[pos:].encode("utf-8") + pending
 
 
 def _rule_int(value: object) -> int:
