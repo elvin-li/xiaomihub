@@ -282,7 +282,7 @@ class MipsBtBridge:
         # Primary-mode tracking: local announced DIDs + Secondary hubs & their sub-devices
         self._announced_local_dids: set[str] = set()
         self._remote_gws: dict[str, dict] = {}  # gw_did -> gateway_info
-        self._remote_devs: dict[str, dict[str, tuple[int, int, int]]] = {}  # gw_did -> {did: (ctype, rssi, wall_ts)}
+        self._remote_devs: dict[str, dict[str, tuple[int, int, int]]] = {}  # gw_did -> {did: (ctype, rssi, monotonic s of last keep-alive)}
         self._last_remote_sweep: int = 0
 
     @property
@@ -637,12 +637,12 @@ class MipsBtBridge:
         rmap = self._remote_devs[src_gw] = {}
         return rmap
 
-    def _sweep_remote_devs(self, now_wall: int) -> None:
+    def _sweep_remote_devs(self, now_s: int) -> None:
         """Forget remote sub-devices (and empty maps) not refreshed within _REMOTE_DEV_TTL_S."""
-        if now_wall <= 0 or (now_wall - self._last_remote_sweep) < _REMOTE_SWEEP_S:
+        if (now_s - self._last_remote_sweep) < _REMOTE_SWEEP_S:
             return
-        self._last_remote_sweep = now_wall
-        cutoff = now_wall - _REMOTE_DEV_TTL_S
+        self._last_remote_sweep = now_s
+        cutoff = now_s - _REMOTE_DEV_TTL_S
         gone: list[str] = []
         for gw in list(self._remote_devs):
             rmap = self._remote_devs[gw]
@@ -661,7 +661,7 @@ class MipsBtBridge:
 
     def tick(self, now: float, wall_ts: int) -> list[dict]:
         """Maintain MIPS broker connection, keepalive PINGREQ, role discovery, and periodic re-report."""
-        self._sweep_remote_devs(wall_ts)
+        self._sweep_remote_devs(int(now))
         if self._sock is None:
             self._try_connect(now)
             return []
@@ -1062,7 +1062,7 @@ class MipsBtBridge:
                         continue
                     was_known = did in self._announced_local_dids or self._is_did_on_any_remote(did)
                     if len(rmap) < _MAX_REMOTE_DEVS or did in rmap:
-                        rmap[did] = (ctype, max(-127, min(0, rssi)), wall_ts)
+                        rmap[did] = (ctype, max(-127, min(0, rssi)), int(now))
                     if self.role == 1 and not was_known:
                         self._publish_mips("local/bt/devOnline", {"did": did})
             if msg.reply_topic:

@@ -451,13 +451,13 @@ class MipsRemoteDeviceBoundsTests(unittest.TestCase):
         return hk
 
     @staticmethod
-    def _keepalive(hk: _SocketPairBroker, gw: str, did: str, wall_ts: int = 1700000020) -> None:
+    def _keepalive(hk: _SocketPairBroker, gw: str, did: str, now: float = 10.0) -> None:
         hk.publish_mips(
             "local/bt/rpcReq",
             {"id": 1, "method": "_sync.ble_keep_alive", "params": [{"did": did, "rssi": -60}]},
             msg_id=1,
             version=gw,
-            wall_ts=wall_ts,
+            now=now,
         )
         hk.drain_client()
 
@@ -504,10 +504,11 @@ class MipsRemoteDeviceBoundsTests(unittest.TestCase):
     def test_stale_remote_devices_expire_and_go_offline_on_primary(self) -> None:
         hk = self._hk(1)
         try:
-            self._keepalive(hk, "400000004", "blt.3.old", wall_ts=1_000_000)
-            self._keepalive(hk, "400000005", "blt.3.new", wall_ts=1_000_000 + mbb._REMOTE_DEV_TTL_S)
+            self._keepalive(hk, "400000004", "blt.3.old", now=1000.0)
+            self._keepalive(hk, "400000005", "blt.3.new", now=1000.0 + mbb._REMOTE_DEV_TTL_S)
             hk.drain_client()
-            hk.bridge.tick(10.0, 1_000_000 + mbb._REMOTE_DEV_TTL_S + 1)
+            # a wall-clock step (NTP at boot) must not age anything out
+            hk.bridge.tick(1000.0 + mbb._REMOTE_DEV_TTL_S + 1, 1_764_000_000)
             self.assertNotIn("400000004", hk.bridge._remote_devs)
             self.assertIn("400000005", hk.bridge._remote_devs)
             offline = [json.loads(m.payload) for _, t, m in hk.drain_client() if t == "local/bt/devOffline" and m]
