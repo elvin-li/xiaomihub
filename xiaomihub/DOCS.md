@@ -49,7 +49,7 @@ XiaomiHub 是运行在 Home Assistant OS 上的小米中枢**备网关**：被�
 | `geek_ui_port` | `18086` | 极客版页面端口（默认 18086，填 0 关闭内置极客版服务）。 |
 | `luci_port` | `18088` | 身份面板地址为 http://<HAOS-IP>:<端口>/identity（默认 18088，范围 1–65535）。 |
 | `mqtt_lan_port` | `18883` | 将此端口的连接转发至自动协商出的主中枢 :18883（默认 18883；端口冲突时填 0 关闭）。 |
-| `enable_secondary` | `true` | 通过 mTLS 接入局域网主中枢，作为「备中枢」（绝不抢主）。 |
+| `enable_secondary` | `true` | 通过 mTLS 接入局域网主中枢，平时作为「备中枢」。主备由官方选举决定：只有主中枢真正离线时才会接管，主中枢回来后交还。 |
 | `enable_mdns_auto_negotiate` | `true` | 监听 _miot-central._tcp.local. 并自动跟踪当前主中枢。 |
 | `enable_miwifi_mdns` | `true` | 仅广播独立的 MiWiFi 主机名，不广播竞争性的 _miot-central._tcp 服务。 |
 | `enable_miio_udp` | `true` | 响应局域网内 UDP 54321 的 miIO 发现请求，使 App 能发现本节点。 |
@@ -69,8 +69,9 @@ XiaomiHub 是运行在 Home Assistant OS 上的小米中枢**备网关**：被�
 
 ## 安全说明
 
-- `allow_primary`、`allow_production_identity`、`mosquitto_18883` 由配置生成器固定写为 `false`，不会抢占家里现有的主中枢，也没有对应的加载项选项。
-- 备模式下只监听 mDNS `_miot-central._tcp.local.`，只要 `allow_primary` 关闭，就不会广播竞争性的中枢服务记录。
+- 主备切换用官方逻辑：加载了官方中枢软件包时，由官方 `central_service`（和小米云）决定本机是备中枢还是主中枢。平时它是备中枢；只有家里的主中枢真正离线（局域网 mDNS 里它消失了）时，官方选举才可能让本机接管；主中枢回来后，本机按官方逻辑交还，退回备中枢。
+- 本机做备中枢时只监听 mDNS `_miot-central._tcp.local.`，不广播中枢服务记录；只有官方软件选本机为主中枢时，才按官方注册的内容广播，退回备中枢时撤回。
+- `allow_primary`、`allow_production_identity`、`mosquitto_18883` 由配置生成器固定写为 `false`，也没有对应的加载项选项；它们只作用于旧的 compose 部署，不改变上面的官方选举。
 - 身份面板拒绝导入生产 DID 与生产主机地址。切勿导入正在服役的主路由身份：云端出现重复 DID 会让真正的主路由掉线。
 - `enable_mesh_re` 会改动现网 WHC Mesh，默认关闭；`enable_cloud_ot`、`enable_ble_gateway` 默认也是关闭。
 - 密钥类内容（`beaconkey`、token 等）不写入日志。
@@ -93,4 +94,4 @@ XiaomiHub 是运行在 Home Assistant OS 上的小米中枢**备网关**：被�
 
 ## English summary
 
-XiaomiHub is a **standby** Xiaomi central-hub gateway for Home Assistant OS. It joins your live primary hub passively, offers BLE / Mesh 2.0 and Home Assistant MQTT discovery. Install it from `https://github.com/elvin-li/xiaomihub`, open `http://<HAOS-IP>:18088/identity` and import the identity of a **spare** router, never the live one. The table above lists every option and its default; the add-on never competes with the live primary hub. With your own `central_software_pack` it also supports primary/backup sync and failover.
+XiaomiHub is a **standby** Xiaomi central-hub gateway for Home Assistant OS. It joins your live primary hub passively, offers BLE / Mesh 2.0 and Home Assistant MQTT discovery. Install it from `https://github.com/elvin-li/xiaomihub`, open `http://<HAOS-IP>:18088/identity` and import the identity of a **spare** router, never the live one. The table above lists every option and its default. With your own `central_software_pack` it also supports primary/backup sync and failover, and the official election decides the roles: normally it is a backup hub; it takes over only when the primary hub is really gone from the LAN, and hands back when that hub returns.
