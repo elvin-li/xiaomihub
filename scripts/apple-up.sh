@@ -20,13 +20,14 @@ HOSTD_LOGFILE="$ROOT/data/log/apple-hostd.log"
 
 usage() {
   cat <<'EOF'
-usage: scripts/apple-up.sh [up|down|status|logs|rebuild|shell]
+usage: scripts/apple-up.sh [up|down|status|logs|rebuild|shell|hostd]
   up       prepare state, build image if missing, start xiaomihub + hostd
   down     stop and delete the xiaomihub container + unified hostd
   status   show container state, negotiated primary, OT cloud, and version
   logs     print container + unified hostd/supervisor logs
   rebuild  rebuild xiaomihub-apple:local image and restart container
   shell    open /bin/sh inside the running xiaomihub container
+  hostd    restart only the unified hostd; the container keeps running
 EOF
 }
 
@@ -309,5 +310,6 @@ case "$sub" in
   logs) do_logs ;;
   rebuild) need_container; build_image; do_up ;;
   shell) need_container; exec container exec -it "$NAME" /bin/sh ;;
+  hostd) start_hostd ;;
   *) echo "apple-up: unknown subcommand '$sub'" >&2; usage >&2; exit 2 ;;
 esac
