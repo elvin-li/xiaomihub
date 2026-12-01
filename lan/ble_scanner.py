@@ -63,6 +63,13 @@ _PROXY_STALE_S = 60.0
 _MAX_PROXIES = 32
 _MAX_FE95_DEVS = 64
 _FE95_DEV_STALE_S = 120.0
+# bleak keeps one (BLEDevice, AdvertisementData) per address in the backend's
+# `seen_devices` and drops them only when a scan (re)starts. This scanner runs
+# for the whole process and neighbours' phones rotate random addresses, so the
+# map grew without bound (~0.5 MiB/min of dirty memory in hostd). Nothing here
+# reads it (we keep our own `proxies` / `fe95_devices`), so it is emptied once
+# it passes this many entries.
+_SEEN_DEVICES_MAX = 256
 
 
 def log(msg: str) -> None:
@@ -202,6 +209,22 @@ def _pick_best_proxy(
     if best is None:
         return None
     return best[1], best[2], best[0]
+
+
+def _trim_seen_devices(scanner: object) -> int:
+    """Empty bleak's backend `seen_devices` once it holds more than `_SEEN_DEVICES_MAX` entries.
+
+    Returns the number of entries dropped. `_backend.seen_devices` is a bleak
+    private attribute: when it is missing or not a dict (other bleak version or
+    backend) nothing happens. Runs on the event loop, like bleak's own
+    detection callbacks, so it cannot interleave with an insert.
+    """
+    seen = getattr(getattr(scanner, "_backend", None), "seen_devices", None)
+    if not isinstance(seen, dict) or len(seen) <= _SEEN_DEVICES_MAX:
+        return 0
+    dropped = len(seen)
+    seen.clear()
+    return dropped
 
 
 async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target: tuple[str, int]) -> None:
@@ -633,12 +656,14 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
 
     try:
         await _sync_mesh_tasks(bool(cfg["mesh_enabled"]))
-        async with BleakScanner(detection_callback=on_adv):
+        scanner = BleakScanner(detection_callback=on_adv)
+        async with scanner:
             log(f"CoreBluetooth/BlueZ passive scan active -> {target[0]}:{target[1]}")
             last_cfg_ts = time.monotonic()
             last_status_ts = 0.0
             while not stop.is_set():
                 await asyncio.sleep(1.0)
+                _trim_seen_devices(scanner)
                 now = time.monotonic()
                 if (now - last_cfg_ts) >= _CONFIG_POLL_S:
                     last_cfg_ts = now
