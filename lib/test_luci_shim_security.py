@@ -14,6 +14,7 @@ import random
 import select
 import socket
 import struct
+import sys
 import tempfile
 import time
 import unittest
@@ -27,9 +28,27 @@ PROD_DID = "100000001"
 PROD_MAC = "02:00:00:00:02:02"
 
 
-def _load_shim(identity_dir: Path):
+def _sandbox_root(base: Path) -> Path:
+    """A throwaway XIAOMIHUB_ROOT holding the two tracked files the shim reads.
+
+    The shim and the libraries it imports build every path they write from
+    XIAOMIHUB_ROOT: data/local/device_list.json, data/local/mesh_role.json.
+    Pointing it at the checkout (the old `setdefault`) made a suite run write
+    the checkout's data/local, which in the main tree is the live store the
+    running services share. hub.yaml and platform.conf are copied byte for
+    byte, so every gate reads the same values it read from the checkout.
+    """
+    root = base / "xh-root"
+    root.mkdir()
+    for name in ("hub.yaml", "platform.conf"):
+        (root / name).write_bytes((ROOT / name).read_bytes())
+    return root
+
+
+def _load_shim(identity_dir: Path, root: Path):
     os.environ["IDENTITY_DIR"] = str(identity_dir)
-    os.environ.setdefault("XIAOMIHUB_ROOT", str(ROOT))
+    os.environ["XIAOMIHUB_ROOT"] = str(root)
+    os.environ["XIAOMIHUB_LIB"] = str(ROOT / "lib")
     spec = importlib.util.spec_from_file_location(
         "luci_shim_security_under_test", ROOT / "luci" / "luci_shim.py"
     )
@@ -55,11 +74,20 @@ class ShimServerTestCase(unittest.TestCase):
     """Shared server setup: fresh identity dir + running shim per test."""
 
     def setUp(self):
+        # Snapshot the environment before anything below sets a value, so
+        # the cleanup (which runs after tearDown) restores the caller's
+        # environment rather than putting XH_OFFLINE=1 back.
+        env_patch = patch.dict(os.environ)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         self._ident_env = os.environ.get("IDENTITY_DIR")
         self._offline_env = os.environ.get("XH_OFFLINE")
         os.environ["XH_OFFLINE"] = "1"
         self.tmp = tempfile.TemporaryDirectory()
         ident = Path(self.tmp.name)
+        self.root_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.root_tmp.cleanup)
+        root = _sandbox_root(Path(self.root_tmp.name))
         (ident / "dinfo.json").write_text(json.dumps({
             "did": "1990000423",
             "model": "xiaomi.router.rd08",
@@ -67,11 +95,18 @@ class ShimServerTestCase(unittest.TestCase):
             "bound": False,
         }))
         (ident / "secrets.json").write_text("{}\n")
-        self.mod = _load_shim(ident)
-        self._orig_store_path = None
-        if hasattr(self.mod, "device_list") and hasattr(self.mod.device_list, "STORE_PATH"):
-            self._orig_store_path = self.mod.device_list.STORE_PATH
-            self.mod.device_list.STORE_PATH = ident / "device_list.json"
+        self.mod = _load_shim(ident, root)
+        # device_list fixes these four paths when it is first imported, and
+        # in a one-process `unittest discover` that import happened under
+        # whatever XIAOMIHUB_ROOT the first module had. Re-point them here.
+        dl = sys.modules["device_list"]
+        for attr, rel in (("REPO", ""),
+                          ("STORE_PATH", "data/local/device_list.json"),
+                          ("DEFAULT_INVENTORY", "inventory.json"),
+                          ("STOK_FILE", "identity/incoming/xq_stok")):
+            patcher = patch.object(dl, attr, root / rel if rel else root)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.httpd = self.mod.BoundedHTTPServer(("127.0.0.1", 0), self.mod.Handler)
         self.port = self.httpd.server_address[1]
         Thread(
@@ -83,8 +118,6 @@ class ShimServerTestCase(unittest.TestCase):
     def tearDown(self):
         self.httpd.shutdown()
         self.httpd.server_close()
-        if self._orig_store_path is not None:
-            self.mod.device_list.STORE_PATH = self._orig_store_path
         if self._offline_env is None:
             os.environ.pop("XH_OFFLINE", None)
         else:
