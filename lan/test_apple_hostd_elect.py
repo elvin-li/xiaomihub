@@ -15,6 +15,7 @@ import json
 import os
 import socket
 import stat
+import struct
 import sys
 import tempfile
 import threading
@@ -376,6 +377,99 @@ class SameFamilyPrimaryTests(unittest.TestCase):
         self.assertIsNone(h.primary())
         self.assertFalse(any("negotiated primary" in m and (OTHA in m or FOREIGN in m) for m in h.logs), h.logs)
         self.assertTrue(any("not followed (other family)" in m and FOREIGN in m for m in h.logs), h.logs)
+        h.finish()
+        self.assertEqual(h.errors, [])
+
+
+class HandBackTests(unittest.TestCase):
+    """While this hub is primary, a returning hub reaches the vendor within seconds.
+
+    The vendor steps down by itself once it sees the higher-priority
+    production 0x14 again (P1d section 3, live E3). Our side must show it at
+    once: dns-sd Add -> resolve -> live-peers.json -> dnssd_bridge browse
+    reply to central_service. Same for a lower-priority same-family 0x14:
+    shown, and the vendor decides. Real hostd loop and real bridge, fakes
+    for dns-sd and the resolver.
+    """
+
+    def _browse(self, h: "_Harness"):
+        sys.path.insert(0, str(ROOT / "ot"))
+        import dnssd_bridge as db  # noqa: E402
+
+        uds = h.root / "m"
+        if len(str(uds).encode()) > 100:
+            self.skipTest(f"TMPDIR too long for an AF_UNIX socket path: {uds}")
+        srv = db.DnssdBridgeServer(uds_path=uds, data_dir=h.root / "data")
+        stop = threading.Event()
+        th = threading.Thread(target=srv.serve, args=(stop,), daemon=True)
+        th.start()
+
+        def finish() -> None:
+            stop.set()
+            srv.close()
+            th.join(5.0)
+
+        self.addCleanup(finish)
+        self.assertTrue(h.wait_for(lambda: srv._srv is not None, 5.0), "bridge did not listen")
+        cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(cli.close)
+        cli.connect(str(uds))
+        cli.sendall(struct.pack(db.HDR_FMT, 1, 0, 0, db.OP_CONNECTION, b"MAINCONN", 0))
+        self.assertEqual(cli.recv(4), b"\x00\x00\x00\x00")
+        body = b"\x00" + struct.pack(">II", 0, 0) + b"_miot-central._tcp\x00local.\x00"
+        full = struct.pack(db.HDR_FMT, db.IPC_VERSION, len(body), 0, db.OP_BROWSE, b"BROWSE01", 0) + body
+        sp0, sp1 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        cli.sendall(full[:-1])
+        socket.send_fds(cli, [full[-1:]], [sp1.fileno()])
+        sp1.close()
+        sp0.settimeout(2.0)
+        self.assertEqual(struct.unpack(">i", sp0.recv(4))[0], 0)
+        sp0.close()
+        return db, cli
+
+    @staticmethod
+    def _next_browse_event(db, cli: socket.socket, timeout: float):
+        cli.settimeout(timeout)
+        hdr = b""
+        while len(hdr) < db.HDR_LEN:
+            hdr += cli.recv(db.HDR_LEN - len(hdr))
+        _ver, datalen, _f, op, _ctx, _r = struct.unpack(db.HDR_FMT, hdr)
+        payload = b""
+        while len(payload) < datalen:
+            payload += cli.recv(datalen - len(payload))
+        cb_flags = struct.unpack_from(">I", payload, 0)[0]
+        name = payload[12:].split(b"\x00", 1)[0].decode()
+        return op, bool(cb_flags & db.FLAGS_ADD), name
+
+    def test_the_returning_production_hub_reaches_the_vendor_within_seconds(self) -> None:
+        low = "xiaomi-gateway-hub1-0003"
+
+        def resolve(inst):
+            if inst == low:
+                return _peer(inst=low, ip="192.0.2.33", did=100000003, prio=(150, 0, 0))
+            return _peer()
+
+        def as_primary(harness: "_Harness") -> None:
+            (harness.local / "gw_role").write_text("primary\n", encoding="ascii")
+            (harness.local / "live-peers.json").write_text('{"peers":[]}\n', encoding="utf-8")
+
+        h = _Harness(self, resolve=resolve, tcp_ok=lambda ip: True, prepare=as_primary)
+        db, cli = self._browse(h)
+        # Production (192.0.0) comes back while this hub is primary.
+        t0 = time.monotonic()
+        h.emit(_line("Add", PRIMARY_INST))
+        op, added, name = self._next_browse_event(db, cli, 5.0)
+        elapsed = time.monotonic() - t0
+        self.assertEqual((op, added, name), (db.REPLY_BROWSE, True, PRIMARY_INST))
+        self.assertLess(elapsed, 3.0, f"the vendor saw the production hub after {elapsed:.2f}s")
+        # A lower-priority same-family primary appears: shown as well; the
+        # vendor decides what to do with it.
+        t1 = time.monotonic()
+        h.emit(_line("Add", low))
+        op, added, name = self._next_browse_event(db, cli, 5.0)
+        self.assertEqual((op, added, name), (db.REPLY_BROWSE, True, low))
+        self.assertLess(time.monotonic() - t1, 3.0)
+        self.assertEqual(h.primary(), PRIMARY_INST, "live-primary follows the higher priority")
         h.finish()
         self.assertEqual(h.errors, [])
 
