@@ -749,6 +749,14 @@ def _mdns_negotiator_loop(
     central_pub_proc: subprocess.Popen | None = None
     active_central_reg: tuple[str, int, str] | None = None
     last_reg_sig: tuple[int, int] | None = None
+    # A 0x14 registration file that is already there when hostd starts may
+    # be left by a container that was killed (P1d F7): publish it only once
+    # the local broker it advertises answers. A registration written while
+    # hostd runs is the vendor's own event and is published at once.
+    start_reg_sig: tuple[int, int] | None = None
+    start_reg_checked = False
+    start_reg_probe_ts = -1e9
+    start_reg_logged = False
     browse_proc: subprocess.Popen | None = None
     peers: dict[str, PeerHub] = {}
     fail_counts: dict[str, int] = {}
@@ -974,11 +982,32 @@ def _mdns_negotiator_loop(
 
     def _sync_central_pub() -> None:
         nonlocal central_pub_proc, active_central_reg, last_reg_sig
+        nonlocal start_reg_sig, start_reg_checked, start_reg_probe_ts, start_reg_logged
         try:
             st = reg_file.stat()
             sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
         except OSError:
             sig = None
+        if not start_reg_checked:
+            start_reg_checked = True
+            start_reg_sig = sig
+        if start_reg_sig is not None and sig == start_reg_sig:
+            pre = read_central_register(root)
+            parsed = parse_profile_blob(pre[2]) if pre is not None else None
+            if parsed is not None and parsed[0] == 0x14:
+                now_ts = time.monotonic()
+                if (now_ts - start_reg_probe_ts) < _LIVENESS_POLL_S:
+                    return
+                start_reg_probe_ts = now_ts
+                if not tcp_reachable(apple_bridge.LOOPBACK, _LOCAL_BROKER_PORT):
+                    if not start_reg_logged:
+                        start_reg_logged = True
+                        log(
+                            "central-register.json (0x14) predates this hostd and the local broker "
+                            f"({apple_bridge.LOOPBACK}:{_LOCAL_BROKER_PORT}) does not answer; not published until it does"
+                        )
+                    return
+        start_reg_sig = None  # verified, changed or gone: the normal path from here on
         if sig == last_reg_sig and (central_pub_proc is None or central_pub_proc.poll() is None):
             return
         last_reg_sig = sig

@@ -54,6 +54,9 @@ if [ "$1" = "-B" ]; then
   fi
   exec tail -n +1 -f "$ev"
 fi
+if [ "$1" = "-P" ]; then
+  echo "$*" >> "{state}/published"
+fi
 exec sleep 60
 """
 
@@ -68,7 +71,7 @@ def _peer(inst: str = PRIMARY_INST, ip: str = PRIMARY_IP, role: int = 0x14, did:
 
 
 class _Harness:
-    def __init__(self, case: unittest.TestCase, resolve, tcp_ok, reconfirm=None) -> None:
+    def __init__(self, case: unittest.TestCase, resolve, tcp_ok, reconfirm=None, prepare=None) -> None:
         td = tempfile.TemporaryDirectory()
         case.addCleanup(td.cleanup)
         self.root = Path(td.name)
@@ -112,6 +115,8 @@ class _Harness:
             case.addCleanup(p.stop)
         self.stop = threading.Event()
         self.errors: list[BaseException] = []
+        if prepare is not None:
+            prepare(self)
 
         def target() -> None:
             try:
@@ -371,6 +376,50 @@ class SameFamilyPrimaryTests(unittest.TestCase):
         self.assertIsNone(h.primary())
         self.assertFalse(any("negotiated primary" in m and (OTHA in m or FOREIGN in m) for m in h.logs), h.logs)
         self.assertTrue(any("not followed (other family)" in m and FOREIGN in m for m in h.logs), h.logs)
+        h.finish()
+        self.assertEqual(h.errors, [])
+
+
+class StaleRegistrationTests(unittest.TestCase):
+    """P1d F7: a 0x14 registration left by a killed container is not republished."""
+
+    PROFILE_0X14 = "FAAAAAAL68IDAQIDBAUGBwjRAAAQAAI="
+    OWN = "xiaomi-gateway-hub1-0002"
+
+    def _published(self, h: "_Harness") -> list[str]:
+        try:
+            return [ln for ln in (h.state / "published").read_text(encoding="ascii").splitlines() if "_miot-central" in ln]
+        except OSError:
+            return []
+
+    def _write_reg(self, local: Path) -> None:
+        (local / "central-register.json").write_text(
+            json.dumps({"instance": self.OWN, "port": 18883, "profile": self.PROFILE_0X14}) + "\n", encoding="utf-8"
+        )
+
+    def test_a_file_older_than_hostd_waits_for_the_local_broker(self) -> None:
+        broker = {"up": False}
+
+        def tcp_ok(ip: str) -> bool:
+            return broker["up"] if ip == "127.0.0.1" else True
+
+        h = _Harness(self, resolve=lambda inst: _peer(), tcp_ok=tcp_ok,
+                     prepare=lambda harness: self._write_reg(harness.local))
+        time.sleep(1.0)
+        self.assertEqual(self._published(h), [], "a stale 0x14 registration must not be published")
+        self.assertTrue(any("predates this hostd" in m for m in h.logs), h.logs)
+        broker["up"] = True
+        self.assertTrue(h.wait_for(lambda: bool(self._published(h)), 3.0), h.logs)
+        self.assertIn(f"-P {self.OWN} _miot-central._tcp local. 18883", self._published(h)[0])
+        h.finish()
+        self.assertEqual(h.errors, [])
+
+    def test_a_registration_made_while_hostd_runs_is_published_at_once(self) -> None:
+        h = _Harness(self, resolve=lambda inst: _peer(), tcp_ok=lambda ip: ip != "127.0.0.1")
+        time.sleep(0.3)
+        self._write_reg(h.local)
+        self.assertTrue(h.wait_for(lambda: bool(self._published(h)), 3.0), h.logs)
+        self.assertFalse(any("predates this hostd" in m for m in h.logs), h.logs)
         h.finish()
         self.assertEqual(h.errors, [])
 
