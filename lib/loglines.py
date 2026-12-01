@@ -89,10 +89,19 @@ _ROUTINE_RE = re.compile(
 )
 
 
+# `"GET /identity HTTP/1.1" 200 -`: the path is whatever a LAN peer asked for, so
+# only the status decides (5xx, 401, 403 are kept).
+_ACCESS_RE = re.compile(r'"[A-Z]{3,7} \S* HTTP/\d(?:\.\d)?" (\d{3}) ')
+
+
 def is_important(line: str) -> bool:
     """True for a line that must outlive a restart (see the module docstring)."""
     if not line:
         return False
+    m = _ACCESS_RE.search(line)
+    if m:
+        code = m.group(1)
+        return code[0] == "5" or code in ("401", "403")
     text = _COUNTER_RE.sub(" ", _DEMOTED_RE.sub(" ", line.lower()))
     if _ROUTINE_RE.match(text):
         # An ack line may still carry a real problem word outside the counters.
@@ -598,6 +607,14 @@ class LogServer:
             pass
 
 
+def _is_file(stream, path) -> bool:
+    try:
+        a, b = os.fstat(stream.fileno()), os.stat(path)
+    except (AttributeError, OSError, TypeError, ValueError):
+        return False
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
 def install(disk_path, socket_path=None):
     """Replace sys.stdout and sys.stderr with Tees sharing one ring and one disk log.
 
@@ -614,7 +631,7 @@ def install(disk_path, socket_path=None):
         t_out._disk = t_err._disk
         t_out._lock = t_err._lock
     sys.stdout, sys.stderr = t_out, t_err
-    old_hooks = (sys.excepthook, threading.excepthook)
+    old_hooks = (sys.excepthook, threading.excepthook, sys.unraisablehook)
 
     def _excepthook(exc_type, exc, tb):
         try:
@@ -634,14 +651,31 @@ def install(disk_path, socket_path=None):
         except Exception:  # noqa: BLE001
             old_hooks[1](args)
 
+    def _unraisable_hook(u):
+        # "Exception ignored in: ..." (a __del__, a weakref callback): whole on disk.
+        try:
+            head = "%s: %r\n" % (u.err_msg or "Exception ignored in", u.object)
+            t_err.write_block(head + "".join(
+                traceback.format_exception(u.exc_type, u.exc_value, u.exc_traceback)))
+        except Exception:  # noqa: BLE001
+            old_hooks[2](u)
+
     sys.excepthook, threading.excepthook = _excepthook, _thread_hook
+    sys.unraisablehook = _unraisable_hook
     server = None
     if socket_path:
         server = LogServer(ring, socket_path)
         if not server.start():
             err_msg = server.error
             server = None
-            t_err.write("[loglines] log socket failed to start: %s (%s)\n" % (socket_path, err_msg))
+            msg = "[loglines] log socket failed to start: %s (%s)\n" % (socket_path, err_msg)
+            with t_err._lock:
+                t_err._line(msg)  # ring + disk once
+            if not _is_file(err, disk_path):  # fd 2 that IS the disk log would repeat it
+                try:
+                    err.write(msg)
+                except (OSError, ValueError):
+                    pass
 
     def uninstall() -> None:
         if server is not None:
@@ -650,6 +684,8 @@ def install(disk_path, socket_path=None):
             sys.excepthook = old_hooks[0]
         if threading.excepthook is _thread_hook:
             threading.excepthook = old_hooks[1]
+        if sys.unraisablehook is _unraisable_hook:
+            sys.unraisablehook = old_hooks[2]
         t_err.close_disk()
         if sys.stderr is t_err:
             sys.stderr = err

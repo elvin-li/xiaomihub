@@ -20,6 +20,10 @@ import loglines
 from loglines import LineRing, LogServer, Tee, is_important
 
 ROUTINE = [
+    # HTTP access lines: the path is whatever a LAN peer sent, only the status counts
+    '[luci-shim] "GET /identity HTTP/1.1" 200 -\n',
+    '[luci-shim] "GET /cgi-bin/luci/api/xqsystem/error HTTP/1.1" 404 -\n',
+    '[geek-ui] "GET /failover/restarting HTTP/1.0" 304 -\n',
     # supervisor census
     "[ble-gw] keepalive ack count=12 intvl=60 demoted=0\n",
     "[ble-gw] keepalive ack count=12 intvl=60 demoted=3\n",
@@ -58,6 +62,9 @@ ROUTINE = [
 ]
 
 IMPORTANT = [
+    '[luci-shim] "POST /identity HTTP/1.1" 500 -\n',
+    '[geek-ui] "GET /api/peers HTTP/1.1" 401 -\n',
+    '[geek-ui] "GET /api/peers HTTP/1.1" 403 -\n',
     # role and election
     "[miot] active gw_role -> primary\n",
     "[miot] HyperConnect role=1 (primary)\n",
@@ -464,6 +471,39 @@ class SocketFailureTests(unittest.TestCase):
         lines = d.read().splitlines()
         self.assertEqual(len(lines), 1)
         self.assertIn("log socket failed to start", lines[0])
+
+    def _run_installed(self, d, body: str) -> None:
+        """Run `body` after loglines.install(d.path) in a child whose fd 2 IS the disk log."""
+        code = (
+            "import sys\n"
+            "sys.path.insert(0, %r)\n"
+            "import loglines\n"
+            "_r, _s, uninstall = loglines.install(%r, %r)\n"
+        ) % (os.path.dirname(loglines.__file__), d.path,
+             os.path.join(d.dir, "s" * 120 + ".sock")) + body + "uninstall()\n"
+        with open(d.path, "ab") as disk:
+            r = subprocess.run([sys.executable, "-c", code], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=disk, timeout=60)
+        self.assertEqual(r.returncode, 0)
+
+    def test_the_socket_line_is_on_disk_once_when_fd_2_is_the_disk_log(self):
+        d = _Disk(self)
+        self._run_installed(d, "")
+        self.assertEqual(d.read().count("log socket failed to start"), 1)
+
+    def test_an_exception_ignored_in_del_reaches_disk_whole(self):
+        d = _Disk(self)
+        self._run_installed(d, (
+            "class D:\n"
+            "    def __del__(self):\n"
+            "        raise KeyError('in del')\n"
+            "x = D()\n"
+            "del x\n"
+        ))
+        text = d.read()
+        self.assertIn("Exception ignored in", text)
+        self.assertIn("in __del__", text)        # the frame line is routine on its own
+        self.assertIn("KeyError: 'in del'", text)
 
 
 class RepeatAndSizeTests(unittest.TestCase):
