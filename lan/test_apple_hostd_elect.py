@@ -1,0 +1,295 @@
+"""apple_hostd's peer set follows mDNS presence, the way a factory hub's does.
+
+A factory hub learns that another hub left from mDNS: a goodbye, TTL expiry,
+or a failed reconfirmation (RFC 6762 10.4-10.5). hostd used to evict a primary
+after two failed TCP connects made by its own process, and then told the
+container that every hub had left; on 2026-12-01 16:17-17:07 that happened
+while .202 was up and listed by mDNS. These cases run the real negotiator loop
+against a fake `dns-sd -B` (it tails an event file the test appends to), a fake
+resolver and a fake `DNSServiceReconfirmRecord`. Nothing reaches the LAN or the
+real mDNSResponder; every address is in 192.0.2.0/24.
+"""
+from __future__ import annotations
+
+import json
+import os
+import socket
+import stat
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+for _p in (ROOT / "lib", ROOT / "lan", ROOT):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+import apple_hostd as hd  # noqa: E402
+
+SELF_IP = "192.0.2.10"
+PRIMARY_IP = "192.0.2.20"
+PRIMARY_INST = "xiaomi-gateway-hub1-0001"
+HOST = "XiaoQiang.local."
+GRACE_S = 1.5
+MID = b"\x01\x02\x03\x04\x05\x06\x07\x08"
+
+FAKE_DNSSD = """#!/bin/sh
+# -B: replay and follow the event file; a restart counter lets a test end one
+# browse and start the next (the loop restarts dns-sd -B when it exits).
+if [ "$1" = "-B" ]; then
+  n=$(cat "{state}/count" 2>/dev/null || echo 0)
+  n=$((n + 1))
+  echo "$n" > "{state}/count"
+  ev="{state}/events.$n"
+  [ -f "$ev" ] || ev="{state}/events"
+  touch "$ev"
+  printf '%s\\n' 'Browsing for _miot-central._tcp.local.'
+  if [ -f "{state}/exit.$n" ]; then
+    cat "$ev"
+    exit 0
+  fi
+  exec tail -n +1 -f "$ev"
+fi
+exec sleep 60
+"""
+
+
+def _line(action: str, inst: str, ifi: int = 4, flags: int = 2) -> str:
+    return f"12:00:00.000  {action}        {flags}  {ifi} local.   _miot-central._tcp.   {inst}\n"
+
+
+def _peer(inst: str = PRIMARY_INST, ip: str = PRIMARY_IP, role: int = 0x14, did: int = 100000001,
+          prio=(192, 0, 0), mid: bytes = MID) -> "hd.PeerHub":
+    return hd.PeerHub(instance=inst, host=HOST, ip=ip, port=18883, role_byte=role, did=did, mid=mid, priority=prio)
+
+
+class _Harness:
+    def __init__(self, case: unittest.TestCase, resolve, tcp_ok, reconfirm=None) -> None:
+        td = tempfile.TemporaryDirectory()
+        case.addCleanup(td.cleanup)
+        self.root = Path(td.name)
+        self.local = self.root / "data" / "local"
+        self.local.mkdir(parents=True)
+        self.state = self.root / "dnssd-state"
+        self.state.mkdir()
+        self.events = self.state / "events"
+        self.events.write_text("", encoding="ascii")
+        dnssd = self.root / "fake-dns-sd"
+        dnssd.write_text(FAKE_DNSSD.replace("{state}", str(self.state)), encoding="ascii")
+        os.chmod(dnssd, stat.S_IRWXU)
+        self.logs: list[str] = []
+        self.reconfirms: list[tuple] = []
+        self.resolved: list[str] = []
+        self._reconfirm_hook = reconfirm
+
+        def fake_reconfirm(flags, ifi, fullname, rrtype, rrclass, rdlen, rdata):
+            self.reconfirms.append((flags, ifi, fullname, rrtype, rrclass, rdlen, rdata))
+            if self._reconfirm_hook is not None:
+                self._reconfirm_hook(self, fullname, rrtype, ifi)
+            return 0
+
+        def fake_resolve(inst, *_a, **_k):
+            self.resolved.append(inst)
+            return resolve(inst)
+
+        patches = [
+            mock.patch.object(hd, "_DNSSD", str(dnssd)),
+            mock.patch.object(hd, "_STARTUP_HOLD_S", 30.0),
+            mock.patch.object(hd, "_FAILOVER_GRACE_S", GRACE_S),
+            mock.patch.object(hd, "_LIVENESS_POLL_S", 0.2),
+            mock.patch.object(hd, "_RELIST_S", 0.5),
+            mock.patch.object(hd, "resolve_peer", side_effect=fake_resolve),
+            mock.patch.object(hd, "tcp_reachable", side_effect=lambda ip, port, *a, **k: tcp_ok(ip)),
+            mock.patch.object(hd, "_load_dnssd", return_value=fake_reconfirm),
+            mock.patch.object(hd, "log", self.logs.append),
+        ]
+        for p in patches:
+            p.start()
+            case.addCleanup(p.stop)
+        self.stop = threading.Event()
+        self.errors: list[BaseException] = []
+
+        def target() -> None:
+            try:
+                hd._mdns_negotiator_loop(
+                    self.root, SELF_IP, "", "own-inst", MID, "MiWiFi-RD08-0000", False, True, self.stop
+                )
+            except BaseException as exc:  # noqa: BLE001
+                self.errors.append(exc)
+
+        self.thread = threading.Thread(target=target, daemon=True)
+        self.thread.start()
+        case.addCleanup(self.finish)
+
+    def finish(self) -> None:
+        self.stop.set()
+        self.thread.join(10)
+
+    def emit(self, text: str, path: Path | None = None) -> None:
+        with open(path or self.events, "a", encoding="ascii") as fh:
+            fh.write(text)
+
+    def peers(self) -> list[str] | None:
+        try:
+            doc = json.loads((self.local / "live-peers.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return sorted(p["instance"] for p in doc["peers"])
+
+    def primary(self) -> str | None:
+        try:
+            return json.loads((self.local / "live-primary.json").read_text(encoding="utf-8"))["instance"]
+        except (OSError, ValueError, KeyError):
+            return None
+
+    @staticmethod
+    def wait_for(cond, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if cond():
+                return True
+            time.sleep(0.02)
+        return bool(cond())
+
+
+class PeerSetFollowsMdnsTests(unittest.TestCase):
+    def test_failed_tcp_checks_keep_a_primary_mdns_still_lists(self) -> None:
+        # (i) The 16:17 incident: the TCP check from hostd fails, mDNS lists the hub.
+        h = _Harness(self, resolve=lambda inst: _peer(), tcp_ok=lambda ip: False)
+        h.emit(_line("Add", PRIMARY_INST))
+        self.assertTrue(h.wait_for(lambda: h.primary() == PRIMARY_INST, 5.0), h.logs)
+        self.assertTrue(h.wait_for(lambda: bool(h.reconfirms), 5.0), h.logs)
+        time.sleep(GRACE_S + 1.0)  # longer than probe limit + grace together
+        self.assertEqual(h.peers(), [PRIMARY_INST], h.logs)
+        self.assertEqual(h.primary(), PRIMARY_INST)
+        self.assertFalse([m for m in h.logs if "departed" in m or "evicted" in m], h.logs)
+        # Reconfirmation is asked once, not on every failed check.
+        n = len(h.reconfirms)
+        time.sleep(1.0)
+        self.assertEqual(len(h.reconfirms), n, h.reconfirms)
+        h.finish()
+        self.assertEqual(h.errors, [])
+
+    def test_rmv_of_the_only_primary_keeps_the_grace_then_empties(self) -> None:
+        # (ii) a real goodbye: 12 s grace in production (GRACE_S here), then empty;
+        # (iv) a new Add puts it back within one resolve.
+        h = _Harness(self, resolve=lambda inst: _peer(), tcp_ok=lambda ip: True)
+        h.emit(_line("Add", PRIMARY_INST))
+        self.assertTrue(h.wait_for(lambda: h.primary() == PRIMARY_INST, 5.0), h.logs)
+        t0 = time.monotonic()
+        h.emit(_line("Rmv", PRIMARY_INST))
+        self.assertTrue(h.wait_for(lambda: any("temporarily absent" in m for m in h.logs), 3.0), h.logs)
+        self.assertEqual(h.peers(), [PRIMARY_INST], "the grace keeps the old file")
+        self.assertTrue(h.wait_for(lambda: h.peers() == [], GRACE_S + 3.0), h.logs)
+        self.assertGreaterEqual(time.monotonic() - t0, GRACE_S - 0.1)
+        self.assertIsNone(h.primary())
+        self.assertTrue(any("departed" in m for m in h.logs), h.logs)
+        self.assertEqual(h.reconfirms, [])
+
+        before = len(h.resolved)
+        h.emit(_line("Add", PRIMARY_INST))
+        self.assertTrue(h.wait_for(lambda: h.peers() == [PRIMARY_INST], 3.0), h.logs)
+        self.assertEqual(h.primary(), PRIMARY_INST)
+        self.assertEqual(len(h.resolved), before + 1, h.resolved)
+        h.finish()
+        self.assertEqual(h.errors, [])
+
+    def test_a_stale_primary_that_does_not_answer_is_reconfirmed_away(self) -> None:
+        # (iii) a cached 0x14 of an unplugged router: reconfirm, mDNSResponder
+        # flushes it and the browse reports Rmv (the fake does that here).
+        def flushed(harness: _Harness, fullname: bytes, rrtype: int, ifi: int) -> None:
+            if rrtype == hd._DNS_TYPE_PTR:
+                harness.emit(_line("Rmv", PRIMARY_INST, ifi=ifi))
+
+        h = _Harness(self, resolve=lambda inst: _peer(), tcp_ok=lambda ip: False, reconfirm=flushed)
+        h.emit(_line("Add", PRIMARY_INST, ifi=7))
+        self.assertTrue(h.wait_for(lambda: h.primary() == PRIMARY_INST, 5.0), h.logs)
+        self.assertTrue(h.wait_for(lambda: h.peers() == [], GRACE_S + 5.0), h.logs)
+        ptr = [r for r in h.reconfirms if r[3] == hd._DNS_TYPE_PTR]
+        a = [r for r in h.reconfirms if r[3] == hd._DNS_TYPE_A]
+        wire = b"\x18xiaomi-gateway-hub1-0001\x0d_miot-central\x04_tcp\x05local\x00"
+        self.assertEqual(ptr[0], (0, 7, b"_miot-central._tcp.local.", 12, 1, len(wire), wire))
+        self.assertEqual(a[0], (0, 7, b"XiaoQiang.local.", 1, 1, 4, socket.inet_aton(PRIMARY_IP)))
+        h.finish()
+        self.assertEqual(h.errors, [])
+
+    def test_rmv_on_one_of_two_interfaces_keeps_the_peer(self) -> None:
+        h = _Harness(self, resolve=lambda inst: _peer(), tcp_ok=lambda ip: True)
+        h.emit(_line("Add", PRIMARY_INST, ifi=4) + _line("Add", PRIMARY_INST, ifi=5))
+        self.assertTrue(h.wait_for(lambda: h.primary() == PRIMARY_INST and len(h.resolved) >= 2, 5.0), h.logs)
+        h.emit(_line("Rmv", PRIMARY_INST, ifi=4))
+        time.sleep(GRACE_S + 0.8)
+        self.assertEqual(h.peers(), [PRIMARY_INST], h.logs)
+        self.assertFalse([m for m in h.logs if "absent" in m or "departed" in m], h.logs)
+        h.emit(_line("Rmv", PRIMARY_INST, ifi=5))
+        self.assertTrue(h.wait_for(lambda: h.peers() == [], GRACE_S + 3.0), h.logs)
+        h.finish()
+        self.assertEqual(h.errors, [])
+
+    def test_known_peer_survives_a_failed_re_resolve_on_add(self) -> None:
+        answers = {"n": 0}
+
+        def resolve(inst):
+            answers["n"] += 1
+            return _peer() if answers["n"] == 1 else None
+
+        h = _Harness(self, resolve=resolve, tcp_ok=lambda ip: True)
+        h.emit(_line("Add", PRIMARY_INST, ifi=4))
+        self.assertTrue(h.wait_for(lambda: h.primary() == PRIMARY_INST, 5.0), h.logs)
+        h.emit(_line("Add", PRIMARY_INST, ifi=5))  # resolve times out this time
+        self.assertTrue(h.wait_for(lambda: answers["n"] >= 2, 3.0))
+        time.sleep(GRACE_S + 0.5)
+        self.assertEqual(h.peers(), [PRIMARY_INST], h.logs)
+        h.finish()
+        self.assertEqual(h.errors, [])
+
+    def test_an_instance_not_relisted_after_a_browse_restart_is_removed(self) -> None:
+        backup = "xiaomi-gateway-hub1-0009"
+
+        def resolve(inst):
+            if inst == backup:
+                return _peer(inst=backup, ip="192.0.2.30", role=0x04, did=100000002, prio=(209, 0, 0))
+            return _peer()
+
+        h = _Harness(self, resolve=resolve, tcp_ok=lambda ip: True)
+        # Browse 1 lists both and exits; browse 2 lists only the primary.
+        (h.state / "exit.1").write_text("", encoding="ascii")
+        (h.state / "events.1").write_text(_line("Add", backup, flags=3) + _line("Add", PRIMARY_INST), encoding="ascii")
+        (h.state / "events.2").write_text(_line("Add", PRIMARY_INST), encoding="ascii")
+        self.assertTrue(h.wait_for(lambda: h.peers() == sorted([backup, PRIMARY_INST]), 5.0), h.logs)
+        self.assertTrue(h.wait_for(lambda: h.peers() == [PRIMARY_INST], 8.0), (h.peers(), h.logs))
+        self.assertTrue(any("not listed again" in m and backup in m for m in h.logs), h.logs)
+        self.assertEqual(h.primary(), PRIMARY_INST)
+        h.finish()
+        self.assertEqual(h.errors, [])
+
+
+class ReconfirmApiTests(unittest.TestCase):
+    def test_reconfirm_peer_without_the_api_reports_minus_one(self) -> None:
+        with mock.patch.object(hd, "_load_dnssd", return_value=None):
+            self.assertEqual(hd.reconfirm_peer(_peer(), {4}), -1)
+
+    def test_reconfirm_peer_needs_an_interface_and_safe_names(self) -> None:
+        calls: list = []
+        fn = lambda *a: calls.append(a) or 0  # noqa: E731
+        with mock.patch.object(hd, "_load_dnssd", return_value=fn):
+            self.assertEqual(hd.reconfirm_peer(_peer(), set()), 0)
+            self.assertEqual(calls, [])
+            odd = hd.PeerHub("bad name!", "bad host!", PRIMARY_IP, 18883, 0x14, 1, MID, (1, 0, 0))
+            self.assertEqual(hd.reconfirm_peer(odd, {4}), 0)
+            self.assertEqual(calls, [])
+            self.assertEqual(hd.reconfirm_peer(_peer(), {4, 9}), 4)
+            self.assertEqual(sorted({c[1] for c in calls}), [4, 9])
+
+    def test_load_dnssd_is_none_off_macos(self) -> None:
+        with mock.patch.object(hd, "_dnssd_load_tried", False), mock.patch.object(hd, "_dnssd_reconfirm_fn", None), \
+                mock.patch.object(hd.sys, "platform", "linux"):
+            self.assertIsNone(hd._load_dnssd())
+
+
+if __name__ == "__main__":
+    unittest.main()

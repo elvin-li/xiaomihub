@@ -74,6 +74,19 @@ _FAILOVER_GRACE_S = 12.0
 # disk while the first browse/resolve round has not found a primary yet.
 _STARTUP_HOLD_S = 30.0
 _TCP_PROBE_TIMEOUT_S = 1.5
+# A failed TCP check of a primary only asks mDNSResponder to reconfirm its
+# records (DNSServiceReconfirmRecord); asked again at most this often while
+# the check keeps failing (the API asks callers to use it conservatively).
+_RECONFIRM_REPEAT_S = 300.0
+# After a `dns-sd -B` restart, an instance it has not listed again within
+# this long is treated as removed (the old browse may have missed its Rmv).
+_RELIST_S = 5.0
+_SERVICE_FQDN = "_miot-central._tcp.local."
+_DNS_TYPE_A = 1
+_DNS_TYPE_PTR = 12
+_DNS_CLASS_IN = 1
+_SAFE_INST_RE = re.compile(r"[A-Za-z0-9_-]{1,63}")
+_SAFE_HOST_RE = re.compile(r"[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})*\.?")
 _OTA_POLL_S = 2.0
 _OTA_FAIL_BACKOFF_S = 15.0
 _MAX_LINE_BYTES = 4096
@@ -323,16 +336,20 @@ def _pick_peer_ip(
         return ""
     claimed = claimed_ips or set()
 
-    # For Primary hubs (role_byte == 0x14), filter strictly to TCP-reachable candidates on :18883
-    # so stale mDNSResponder entries for unplugged routers are rejected immediately.
-    if role_byte == 0x14:
+    # For a Primary hub (role_byte == 0x14) with several A records (Xiaomi
+    # routers share `XiaoQiang.local.`, and macOS may still cache the address
+    # of an unplugged one), the :18883 probe helps choose: reachable first.
+    # It never rejects the hub. A failed connect from this process does not
+    # show the hub has left (macOS can block just this process, P4-perf row
+    # 2); mDNS presence decides that, and a stale entry is flushed by the
+    # reconfirm the liveness check asks for.
+    if role_byte == 0x14 and len(unique) > 1:
         reachable = [ip for ip in unique if probe_fn(ip, port)]
-        if not reachable:
-            return ""
-        if prod_did and did == prod_did and prod_host in reachable:
-            return prod_host
-        unclaimed = [ip for ip in reachable if ip not in claimed]
-        return unclaimed[0] if unclaimed else reachable[0]
+        if reachable:
+            if prod_did and did == prod_did and prod_host in reachable:
+                return prod_host
+            unclaimed = [ip for ip in reachable if ip not in claimed]
+            return unclaimed[0] if unclaimed else reachable[0]
 
     # Backup hubs (role_byte == 0x04) do not listen on :18883; prefer matching prod_host or unclaimed IP.
     if prod_did and did == prod_did and prod_host in unique:
@@ -410,6 +427,92 @@ def resolve_peer(
         priority=priority,
         profile_b64=prof_b64,
     )
+
+
+_dnssd_reconfirm_fn = None
+_dnssd_load_tried = False
+
+
+def _load_dnssd():
+    """`DNSServiceReconfirmRecord` from libSystem (macOS dns_sd API), or None."""
+    global _dnssd_reconfirm_fn, _dnssd_load_tried
+    if _dnssd_load_tried:
+        return _dnssd_reconfirm_fn
+    _dnssd_load_tried = True
+    if sys.platform != "darwin":
+        return None
+    try:
+        import ctypes
+
+        fn = ctypes.CDLL("/usr/lib/libSystem.B.dylib").DNSServiceReconfirmRecord
+        fn.argtypes = [
+            ctypes.c_uint32,  # flags (not used)
+            ctypes.c_uint32,  # interfaceIndex (must be given, no wildcard)
+            ctypes.c_char_p,  # fullname
+            ctypes.c_uint16,  # rrtype
+            ctypes.c_uint16,  # rrclass
+            ctypes.c_uint16,  # rdlen
+            ctypes.c_char_p,  # rdata
+        ]
+        fn.restype = ctypes.c_int32
+    except (ImportError, OSError, AttributeError):
+        return None
+    _dnssd_reconfirm_fn = fn
+    return fn
+
+
+def _dns_wire_name(name: str) -> bytes | None:
+    """Uncompressed DNS wire form of an ASCII name, or None."""
+    out = bytearray()
+    for label in name.rstrip(".").split("."):
+        try:
+            raw = label.encode("ascii")
+        except UnicodeEncodeError:
+            return None
+        if not 1 <= len(raw) <= 63:
+            return None
+        out.append(len(raw))
+        out.extend(raw)
+    out.append(0)
+    return bytes(out) if len(out) <= 255 else None
+
+
+def reconfirm_peer(peer: PeerHub, ifaces) -> int:
+    """Ask mDNSResponder to reconfirm `peer`'s PTR and A records (RFC 6762 10.4).
+
+    A host that no longer answers is flushed from every cache on the link, and
+    `dns-sd -B` reports `Rmv`; a host that still answers keeps its records.
+    Returns how many records were accepted for reconfirmation, -1 without the
+    dns_sd API.
+    """
+    fn = _load_dnssd()
+    if fn is None:
+        return -1
+    ptr_rdata = None
+    if _SAFE_INST_RE.fullmatch(peer.instance):
+        ptr_rdata = _dns_wire_name(f"{peer.instance}.{_SERVICE_FQDN}")
+    a_rdata = None
+    host = peer.host if _SAFE_HOST_RE.fullmatch(peer.host or "") else ""
+    if host:
+        try:
+            a_rdata = socket.inet_aton(str(ipaddress.IPv4Address(peer.ip)))
+        except (ValueError, OSError):
+            a_rdata = None
+    asked = 0
+    for ifi in sorted(i for i in ifaces if isinstance(i, int) and 0 < i < 2**32):
+        records = []
+        if ptr_rdata is not None:
+            records.append((_SERVICE_FQDN.encode("ascii"), _DNS_TYPE_PTR, ptr_rdata))
+        if a_rdata is not None:
+            records.append((host.encode("ascii"), _DNS_TYPE_A, a_rdata))
+        for fullname, rrtype, rdata in records:
+            try:
+                rc = fn(0, ifi, fullname, rrtype, _DNS_CLASS_IN, len(rdata), rdata)
+            except Exception:  # noqa: BLE001 - ctypes.ArgumentError and friends
+                continue
+            if rc == 0:
+                asked += 1
+    return asked
 
 
 def _read_small_nofollow(path: Path, cap: int = 4096) -> bytes:
@@ -576,6 +679,13 @@ def _mdns_negotiator_loop(
     peers: dict[str, PeerHub] = {}
     fail_counts: dict[str, int] = {}
     dormant_insts: dict[str, float] = {}  # inst -> last_revive_attempt
+    # Interfaces on which `dns-sd -B` currently lists each instance: a peer
+    # stays while mDNS lists it anywhere, and goes on the Rmv of the last one.
+    browse_ifs: dict[str, set[int]] = {}
+    reconfirm_at: dict[str, float] = {}  # inst -> last reconfirm request
+    relist_pending: set[str] = set()
+    relist_until: float | None = None
+    browse_started = False
     last_winner_key: tuple | None = None
     last_seen_ts = 0.0
     last_liveness_ts = 0.0
@@ -676,7 +786,6 @@ def _mdns_negotiator_loop(
             return
         last_liveness_ts = now
         changed = False
-        evicted_any = False
         for inst, peer in list(peers.items()):
             if peer.role_byte != 0x14:
                 # If a known backup hub opens :18883, it just promoted to Primary:
@@ -695,12 +804,20 @@ def _mdns_negotiator_loop(
                 continue
             if tcp_reachable(peer.ip, peer.port):
                 fail_counts.pop(inst, None)
+                reconfirm_at.pop(inst, None)
                 continue
             fails = fail_counts.get(inst, 0) + 1
             fail_counts[inst] = fails
             if fails < _LIVENESS_FAIL_LIMIT:
                 continue
-            # Re-verify via dns-sd before evicting in case peer changed IP or stepped down
+            last_rc = reconfirm_at.get(inst)
+            if last_rc is not None and (now - last_rc) < _RECONFIRM_REPEAT_S:
+                continue
+            reconfirm_at[inst] = now
+            # A failed connect from this process is not a departure: the peer
+            # stays while mDNS lists it. Re-resolve in case it moved or
+            # stepped down, and ask mDNSResponder to reconfirm its records: a
+            # host that is really gone is flushed and `dns-sd -B` sends Rmv.
             refreshed = resolve_peer(
                 inst,
                 self_ip,
@@ -708,22 +825,28 @@ def _mdns_negotiator_loop(
                 prod_host=prod_host,
                 claimed_ips=_claimed_ips(inst),
             )
-            if refreshed is not None and (refreshed.role_byte != 0x14 or tcp_reachable(refreshed.ip, refreshed.port)):
-                fail_counts.pop(inst, None)
-                if refreshed != peer:
-                    peers[inst] = refreshed
-                    changed = True
-            else:
-                log(f"evicted unreachable primary inst={inst} ip={peer.ip}:{peer.port} did={peer.did}")
-                peers.pop(inst, None)
-                fail_counts.pop(inst, None)
-                dormant_insts[inst] = now
+            if refreshed is not None and refreshed != peer:
+                peers[inst] = refreshed
                 changed = True
-                evicted_any = True
+                if refreshed.role_byte != 0x14 or refreshed.ip != peer.ip:
+                    fail_counts.pop(inst, None)
+                    reconfirm_at.pop(inst, None)
+                    continue
+            asked = reconfirm_peer(peer, browse_ifs.get(inst, ()))
+            if asked < 0:
+                log(
+                    f"primary inst={inst} ip={peer.ip}:{peer.port} failed {fails} TCP checks; "
+                    f"no dns_sd API to reconfirm it, it stays while mDNS lists it"
+                )
+            else:
+                log(
+                    f"primary inst={inst} ip={peer.ip}:{peer.port} failed {fails} TCP checks; "
+                    f"asked mDNSResponder to reconfirm {asked} record(s), it stays while mDNS lists it"
+                )
 
-        # After evicting a dead primary, immediately refresh remaining backups so any newly
-        # promoted primary's fresh 0x14 TXT profile propagates without waiting for dns-sd -B.
-        if evicted_any or not any(p.role_byte == 0x14 for p in peers.values()):
+        # With no primary left, refresh the backups at once so a newly promoted
+        # one's fresh 0x14 TXT profile propagates without waiting for dns-sd -B.
+        if not any(p.role_byte == 0x14 for p in peers.values()):
             if _refresh_backups():
                 changed = True
 
@@ -783,6 +906,13 @@ def _mdns_negotiator_loop(
         # decides when an empty set may replace it.
         log("backup auto-negotiator started (event-driven dns-sd -B + dynamic failover advertisement)")
         while not stop.is_set():
+            browse_ifs.clear()
+            if browse_started:
+                # A new browse lists every present instance again. One that
+                # vanished while the old browse was down never gets its Rmv.
+                relist_pending = set(peers) | set(dormant_insts)
+                relist_until = time.monotonic() + _RELIST_S if relist_pending else None
+            browse_started = True
             # macOS /usr/bin/dns-sd block-buffers stdout on pipes; give it a PTY
             # so Add/Rmv events flush line-by-line immediately (<5ms latency).
             master_fd, slave_fd = pty.openpty()
@@ -805,6 +935,19 @@ def _mdns_negotiator_loop(
                     _probe_liveness(now)
                     if grace.startup_hold_expired(now):
                         _apply_peer_changes(now)
+                    if relist_until is not None and now >= relist_until:
+                        relist_until = None
+                        gone = False
+                        for inst in sorted(relist_pending):
+                            dormant_insts.pop(inst, None)
+                            fail_counts.pop(inst, None)
+                            reconfirm_at.pop(inst, None)
+                            if peers.pop(inst, None) is not None:
+                                gone = True
+                                log(f"peer inst={inst} not listed again after a dns-sd -B restart; treated as Rmv")
+                        relist_pending = set()
+                        if gone:
+                            _apply_peer_changes(now)
                     if grace.empty_since is not None and (now - grace.empty_since) >= grace.grace_s:
                         _apply_peer_changes(now)
                     if prod_host and any(p.ip == prod_host for p in peers.values()) and (now - last_seen_ts >= _SEEN_REFRESH_S):
@@ -842,12 +985,16 @@ def _mdns_negotiator_loop(
                             continue
                         action = parts[1]
                         inst = parts[-1]
+                        ifi = int(parts[3]) if parts[3].isdigit() else None
                         own_reg_inst = active_central_reg[0] if active_central_reg is not None else ""
                         if not inst or inst == own_inst or (own_reg_inst and inst == own_reg_inst):
                             continue
 
                         changed = False
                         if action == "Add":
+                            relist_pending.discard(inst)
+                            if ifi is not None:
+                                browse_ifs.setdefault(inst, set()).add(ifi)
                             peer = resolve_peer(
                                 inst,
                                 self_ip,
@@ -858,18 +1005,24 @@ def _mdns_negotiator_loop(
                             if peer is not None:
                                 dormant_insts.pop(inst, None)
                                 fail_counts.pop(inst, None)
+                                reconfirm_at.pop(inst, None)
                                 if peers.get(inst) != peer:
                                     peers[inst] = peer
                                     changed = True
-                            else:
-                                # Stale macOS cache entry (e.g. unplugged router); track for later revival
+                            elif inst not in peers:
+                                # Listed but not resolvable yet; track for later revival.
+                                # A known peer keeps its last resolved record: mDNS still lists it.
                                 dormant_insts[inst] = time.monotonic()
-                                if inst in peers:
-                                    del peers[inst]
-                                    changed = True
                         elif action == "Rmv":
+                            listed_on = browse_ifs.get(inst)
+                            if listed_on is not None and ifi is not None:
+                                listed_on.discard(ifi)
+                                if listed_on:
+                                    continue  # still listed on another interface
+                            browse_ifs.pop(inst, None)
                             dormant_insts.pop(inst, None)
                             fail_counts.pop(inst, None)
+                            reconfirm_at.pop(inst, None)
                             removed_peer = peers.pop(inst, None)
                             if removed_peer is not None:
                                 changed = True
