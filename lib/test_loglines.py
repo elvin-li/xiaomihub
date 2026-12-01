@@ -1,0 +1,467 @@
+"""lib/loglines.py: the classifier, the Tee and the ring socket.
+
+The classifier table is built from the live census (supervisor log ~79% mesh
+keepalive / ack, hostd log ~62% forwarded MiBeacon frames, ~22% Mesh 2.0
+connecting, ~8% ignored production heartbeats) plus the log lines the code can
+emit that name neither list; each of those has a decision here.
+"""
+import io
+import os
+import shutil
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+import loglines
+from loglines import LineRing, LogServer, Tee, is_important
+
+ROUTINE = [
+    # supervisor census
+    "[ble-gw] keepalive ack count=12 intvl=60 demoted=0\n",
+    "[ble-gw] keepalive ack count=12 intvl=60 demoted=3\n",
+    "[ble-gw] mesh keepalive ack count=4\n",
+    "[ble-gw] keepalive(first,uptype=1) count=3\n",
+    "[ble-gw] keepalive(first,uptype=1) pdid=1371 rssi=-70\n",
+    "[ble-gw] keepalive(uptype=2) count=5\n",
+    "[ble-gw] mesh keepalive(uptype=2) count=5\n",
+    "[ble-gw] offline count=2\n",
+    "[ble-gw] ble_event pdid=2 eids=[4106] cnt=1 rssi=-60\n",
+    "[ble-gw] Mesh GATT Proxy connected (rssi=-60, mtu=69, filter=blacklist)\n",
+    "[ble-gw] Mesh GATT Proxy disconnected\n",
+    "[ble-gw] connected miio_client 127.0.0.1:54322 (ble=True mesh=True prov=True)\n",
+    "[ble-gw] mesh properties_changed pdid=3 count=1\n",
+    "[ble-gw] replied bt_gateway_status -> enable\n",
+    "[ble-gw] cloud _sync.bt_gateway_changed accepted (role=2)\n",
+    "[miot] Primary bt_service accepted BLE keepalive (count=3 demoted=2)\n",
+    # hostd census
+    "[ble-scan] forwarded 1 MiBeacon frames -> 127.0.0.1:15433\n",
+    "[ble-scan] forwarded 4500 MiBeacon frames -> 127.0.0.1:15433\n",
+    "[ble-scan] Mesh 2.0 connecting verified 0x1828 GATT Proxy (rssi=-61, candidates=2)\n",
+    "[ble-scan] Mesh 2.0 bridge connected -> 127.0.0.1:15434\n",
+    "[ble-scan] Mesh 2.0 GATT Proxy session ended: link lost\n",
+    "[mdns] ignoring production heartbeat from this box (192.168.1.206)\n",
+    "[mdns] ignoring production heartbeat from 192.168.1.50: only production.host (192.168.1.202) may write it\n",
+    "[mdns] production heartbeat from 192.168.1.202\n",
+    "[miio_lan] hello from 192.168.1.50\n",
+    "[miio_lan] udp 0.0.0.0:54321 ready (aes=True)\n",
+    "[mdns] answered query from 192.168.1.50\n",
+    "[luci] unhandled GET /favicon.ico\n",
+    "[apple-hostd] udp 192.168.1.206:54321 <-> 127.0.0.1:15432\n",
+    "[apple-hostd] tcp[geek-ui] 192.168.1.206:18086 <-> 127.0.0.1:18086\n",
+    # a counter named like a marker, at zero
+    "[x] sync done failed=0 errors=0 timeouts=none\n",
+    "",
+    "\n",
+]
+
+IMPORTANT = [
+    # role and election
+    "[miot] active gw_role -> primary\n",
+    "[miot] HyperConnect role=1 (primary)\n",
+    "[miot] HyperConnect role=primary\n",
+    "[apple-hostd] negotiated primary=192.168.1.202:18883 inst=hub did=100000001 priority=1.2.3 role=primary\n",
+    "[supervisor] mesh RE plane started (tbus 0.0.0.0:784 + mqtt_whc)\n",
+    "[apple-hostd] all LAN central hubs departed; awaiting local failover promotion\n",
+    "[apple-hostd] all LAN central hubs temporarily absent; holding failover for 12s grace window\n",
+    "[apple-hostd] evicted unreachable primary inst=hub ip=192.168.1.202:18883 did=100000001\n",
+    "[apple-hostd] revived peer inst=hub ip=192.168.1.202:18883 did=100000001 role=primary\n",
+    "[apple-hostd] advertised _miot-central._tcp inst=hub -> 192.168.1.206:18883 (failover/election)\n",
+    "[mdns] _miot-central withheld: allow_primary closed\n",
+    "[mips] promote to primary\n",
+    "[mips] demoted to secondary\n",
+    "[mips] masterhub changed\n",
+    "[mips] topology updated\n",
+    "[central_secondary] connected primary=192.168.1.202:18883 did=100000001 tls=1 sub=1 rc=0\n",
+    "[central_secondary] primary moved 192.168.1.202:18883 -> 192.168.1.50:18883; reconnecting\n",
+    # lifecycle
+    "[supervisor] ot plane started (mock_ot)\n",
+    "[supervisor] stopped\n",
+    "[apple-hostd] stopped\n",
+    "[pack] ot exited 1\n",
+    "[pack] restarting exited service mosquitto (level=1, next retry gate 5s)\n",
+    "[ota] giving up on pkg after 3 failed attempts; moved to /x\n",
+    "[ota] refused or missing OTA package: x\n",
+    "[ota] OTA rootfs updated successfully\n",
+    "[spec] on-demand OTA starting id=3\n",
+    "[apple-hostd] watching /work/data/local/ota-apply.request\n",
+    "[run] starting miio_lan + mdns_advertise + mesh_icons\n",
+    "[run] received shutdown signal; stopping\n",
+    "[run] second signal 15; exiting immediately\n",
+    "[bridge] a bridge worker exited; stopping\n",
+    "[helper] refusing production DID 100000001; idle (no cloud bind)\n",
+    "[x] request rejected: bad token\n",
+    # problems
+    "Traceback (most recent call last):\n",
+    "ValueError: boom\n",
+    "[supervisor] ot failed: OSError: [Errno 98] Address already in use\n",
+    "[x] bind 0.0.0.0:54321 failed: Address already in use; retrying\n",
+    "[x] exception in handler\n",
+    "[x] login refused (bad password hash); throttled 30s\n",
+    "[x] access denied for foo\n",
+    "[x] connect timed out\n",
+    "[x] MIPS broker keepalive timeout; reconnecting\n",
+    "[ble-gw] keepalive error code=-1 msg=nope\n",
+    "[ble-gw] mesh keepalive error code=-2 msg=nope\n",
+    "[x] cannot write /work/data/x: disk full\n",
+    "[x] certs missing in /work; waiting\n",
+    "[x] sync done failed=2\n",
+]
+
+
+class ClassifierTests(unittest.TestCase):
+    def test_routine_table(self):
+        for line in ROUTINE:
+            with self.subTest(line=line):
+                self.assertFalse(is_important(line))
+
+    def test_important_table(self):
+        for line in IMPORTANT:
+            with self.subTest(line=line):
+                self.assertTrue(is_important(line))
+
+    def test_demoted_field_is_not_the_demot_marker(self):
+        # `demoted=N` in a keepalive ack is a count of filtered devices, not a
+        # role change: with N == 0 and with N > 0, mesh or not, any prefix.
+        for n in ("0", "1", "17"):
+            for head in ("keepalive ack count=3 intvl=60",
+                         "mesh keepalive ack count=3 intvl=60",
+                         "Primary bt_service accepted BLE keepalive (count=3"):
+                with self.subTest(n=n, head=head):
+                    self.assertFalse(is_important("[ble-gw] %s demoted=%s)\n" % (head, n)))
+        # The word itself still is the marker.
+        self.assertTrue(is_important("[mips] gateway demoted to secondary\n"))
+        # A problem word next to an ack is still reported.
+        self.assertTrue(is_important("[ble-gw] keepalive ack count=3 demoted=0 error: x\n"))
+
+    def test_ota_is_a_word_not_a_substring(self):
+        self.assertTrue(is_important("[x] OTA package unpacked\n"))
+        self.assertFalse(is_important("[x] rotate quota note\n"))
+
+    def test_python39_syntax(self):
+        # The Mac's /usr/bin/python3 is 3.9: no match statements, no `X | Y`
+        # outside annotations (which `from __future__ import annotations` defers).
+        import ast
+        path = os.path.join(os.path.dirname(os.path.abspath(loglines.__file__)), "loglines.py")
+        with open(path) as fh:
+            ast.parse(fh.read(), feature_version=(3, 9))
+
+
+class _Disk:
+    def __init__(self, tc):
+        self.dir = tempfile.mkdtemp()
+        tc.addCleanup(shutil.rmtree, self.dir, True)
+        self.path = os.path.join(self.dir, "x.log")
+
+    def read(self, suffix=""):
+        try:
+            with open(self.path + suffix) as fh:
+                return fh.read()
+        except FileNotFoundError:
+            return ""
+
+
+class TeeTests(unittest.TestCase):
+    def setUp(self):
+        self.disk = _Disk(self)
+        self.orig = io.StringIO()
+        self.now = [100.0]
+        self.tee = Tee(self.orig, self.disk.path, clock=lambda: self.now[0])
+        self.addCleanup(self.tee.close_disk)
+
+    def test_every_line_to_original_and_ring_important_to_disk(self):
+        for line in ROUTINE[:10] + IMPORTANT[:5]:
+            self.tee.write(line)
+        want = [ln for ln in ROUTINE[:10] + IMPORTANT[:5] if ln]
+        self.assertEqual(self.orig.getvalue(), "".join(ROUTINE[:10] + IMPORTANT[:5]))
+        self.assertEqual(self.tee.ring.snapshot(), want)
+        self.assertEqual(self.disk.read(), "".join(IMPORTANT[:5]))
+
+    def test_routine_traffic_writes_zero_bytes_to_disk(self):
+        for i in range(5000):
+            self.tee.write("[ble-gw] keepalive ack count=%d intvl=60 demoted=%d\n" % (i, i % 3))
+            self.tee.write("[ble-scan] forwarded %d MiBeacon frames -> 127.0.0.1:15433\n" % i)
+        self.assertEqual(self.tee.disk_bytes, 0)
+        self.assertFalse(os.path.exists(self.disk.path))
+
+    def test_partial_writes_assemble_into_lines(self):
+        self.tee.write("[x] pro")
+        self.tee.write("cess failed")
+        self.assertEqual(self.disk.read(), "")
+        self.tee.write("\n[y] ok\n")
+        self.assertEqual(self.disk.read(), "[x] process failed\n")
+        self.assertEqual(self.tee.ring.snapshot(), ["[x] process failed\n", "[y] ok\n"])
+
+    def test_print_style_two_writes(self):
+        print("[x] boom failed", file=self.tee)
+        self.assertEqual(self.disk.read(), "[x] boom failed\n")
+
+    def test_ring_keeps_4000_lines(self):
+        for i in range(4100):
+            self.tee.write("[x] line %d\n" % i)
+        snap = self.tee.ring.snapshot()
+        self.assertEqual(len(snap), 4000)
+        self.assertEqual(snap[0], "[x] line 100\n")
+        self.assertEqual(snap[-1], "[x] line 4099\n")
+
+    def test_rate_limit_and_summary(self):
+        for i in range(100):
+            self.tee.write("[x] error number %d\n" % i)
+        got = self.disk.read().splitlines()
+        self.assertEqual(len(got), 60)
+        self.assertEqual(got[-1], "[x] error number 59")
+        # The ring has all of them.
+        self.assertEqual(len(self.tee.ring.snapshot()), 100)
+        # Next minute: one summary line for the 40 that were not written, then
+        # the new line.
+        self.now[0] += 61
+        self.tee.write("[x] error again\n")
+        got = self.disk.read().splitlines()
+        self.assertEqual(len(got), 62)
+        self.assertIn("40 important lines not written", got[60])
+        self.assertEqual(got[61], "[x] error again")
+
+    def test_summary_written_at_close(self):
+        for i in range(70):
+            self.tee.write("[x] error %d\n" % i)
+        self.tee.close_disk()
+        self.assertIn("10 important lines not written", self.disk.read().splitlines()[-1])
+
+    def test_cap_rotates_to_one_dot_one(self):
+        d = _Disk(self)
+        now = [0.0]
+        tee = Tee(io.StringIO(), d.path, per_minute=10 ** 6, cap=2000, clock=lambda: now[0])
+        self.addCleanup(tee.close_disk)
+        for i in range(100):
+            tee.write("[x] error %03d %s\n" % (i, "p" * 40))
+            now[0] += 61  # one size check per minute
+        total = len(d.read()) + len(d.read(".1"))
+        self.assertGreater(len(d.read(".1")), 0)
+        self.assertLess(len(d.read()), 2000 + 100)
+        self.assertLess(total, 100 * 58)
+        self.assertFalse(os.path.exists(d.path + ".2"))
+        self.assertTrue(d.read().endswith("error 099 " + "p" * 40 + "\n"))
+
+    def test_size_is_checked_once_per_minute(self):
+        d = _Disk(self)
+        now = [0.0]
+        tee = Tee(io.StringIO(), d.path, per_minute=10 ** 6, cap=100, clock=lambda: now[0])
+        self.addCleanup(tee.close_disk)
+        for i in range(50):
+            tee.write("[x] error %03d %s\n" % (i, "p" * 40))
+        self.assertFalse(os.path.exists(d.path + ".1"))  # same minute: no stat, no rotation
+        now[0] += 61
+        tee.write("[x] error next\n")
+        self.assertTrue(os.path.exists(d.path + ".1"))
+
+    def test_failing_disk_write_never_breaks_logging(self):
+        bad = os.path.join(self.disk.dir, "missing-dir", "x.log")
+        tee = Tee(self.orig, bad, clock=lambda: self.now[0])
+        self.addCleanup(tee.close_disk)
+        n = tee.write("[x] error one\n")
+        tee.write("[x] error two\n")
+        self.assertEqual(n, len("[x] error one\n"))
+        self.assertEqual(len(tee.ring.snapshot()), 2)
+        self.assertIn("error two", self.orig.getvalue())
+        # The disk comes back: the next important line lands.
+        os.mkdir(os.path.dirname(bad))
+        tee.write("[x] error three\n")
+        with open(bad) as fh:
+            self.assertEqual(fh.read(), "[x] error three\n")
+
+    def test_original_stream_failure_is_raised_after_the_ring_has_it(self):
+        class Broken:
+            def write(self, _t):
+                raise BrokenPipeError()
+
+            def flush(self):
+                raise BrokenPipeError()
+
+        tee = Tee(Broken(), self.disk.path)
+        self.addCleanup(tee.close_disk)
+        with self.assertRaises(BrokenPipeError):
+            tee.write("[x] error x\n")
+        self.assertEqual(self.disk.read(), "[x] error x\n")
+
+    def test_stream_protocol_delegates(self):
+        r, w = os.pipe()
+        self.addCleanup(os.close, r)
+        f = os.fdopen(w, "w")
+        self.addCleanup(f.close)
+        tee = Tee(f, None)
+        self.assertEqual(tee.fileno(), w)
+        self.assertTrue(tee.writable())
+        self.assertFalse(tee.isatty())
+
+    def test_threads_never_interleave_inside_a_line(self):
+        def spam(tag):
+            for i in range(300):
+                self.tee.write("[%s] error %d\n" % (tag, i))
+
+        ts = [threading.Thread(target=spam, args=(t,)) for t in "abcd"]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        for ln in self.tee.ring.snapshot():
+            self.assertRegex(ln, r"^\[[abcd]\] error \d+\n$")
+        self.assertEqual(len(self.tee.ring.snapshot()), 1200)
+
+
+class InstallTests(unittest.TestCase):
+    def test_install_replaces_and_restores_both_streams(self):
+        d = _Disk(self)
+        old_out, old_err = sys.stdout, sys.stderr
+        sys.stdout, sys.stderr = io.StringIO(), io.StringIO()
+        fake_out, fake_err = sys.stdout, sys.stderr
+        try:
+            ring, server, uninstall = loglines.install(d.path)
+            self.assertIsNone(server)
+            print("[a] hello")
+            print("[b] error here", file=sys.stderr)
+            self.assertIsInstance(sys.stderr, Tee)
+            uninstall()
+            self.assertIs(sys.stdout, fake_out)
+            self.assertIs(sys.stderr, fake_err)
+        finally:
+            sys.stdout, sys.stderr = old_out, old_err
+        self.assertEqual(ring.snapshot(), ["[a] hello\n", "[b] error here\n"])
+        self.assertEqual(d.read(), "[b] error here\n")
+        self.assertEqual(fake_out.getvalue(), "[a] hello\n")
+
+
+def _ask(path, cmd, timeout=5.0):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.connect(path)
+    try:
+        s.sendall(cmd)
+    except (BrokenPipeError, ConnectionResetError):
+        pass  # a refused client: the server has already closed
+    return s
+
+
+def _read_all(s):
+    out = b""
+    while True:
+        try:
+            chunk = s.recv(65536)
+        except ConnectionResetError:
+            chunk = b""
+        if not chunk:
+            return out.decode()
+        out += chunk
+
+
+class LogServerTests(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.path = os.path.join(self.d, "l.sock")
+        self.ring = LineRing()
+        for i in range(5):
+            self.ring.add("[x] old %d\n" % i)
+        self.srv = LogServer(self.ring, self.path)
+        self.assertTrue(self.srv.start())
+        self.addCleanup(self.srv.close)
+
+    def test_socket_mode_is_0600(self):
+        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
+
+    def test_dump_sends_buffer_then_eof(self):
+        s = _ask(self.path, b"dump\n")
+        self.addCleanup(s.close)
+        self.assertEqual(_read_all(s), "".join("[x] old %d\n" % i for i in range(5)))
+
+    def test_follow_sends_buffer_then_new_lines(self):
+        s = _ask(self.path, b"follow\n")
+        self.addCleanup(s.close)
+        want = "".join("[x] old %d\n" % i for i in range(5)) + "[x] new 1\n[x] new 2\n"
+        got = b""
+        deadline = time.monotonic() + 5
+        self.ring.add("[x] new 1\n")
+        self.ring.add("[x] new 2\n")
+        while len(got) < len(want) and time.monotonic() < deadline:
+            got += s.recv(4096)
+        self.assertEqual(got.decode(), want)
+
+    def test_unknown_command_gets_eof(self):
+        s = _ask(self.path, b"nope\n")
+        self.addCleanup(s.close)
+        self.assertEqual(_read_all(s), "")
+
+    def test_fifth_client_is_refused(self):
+        held = []
+        for _ in range(4):
+            s = _ask(self.path, b"follow\n")
+            self.addCleanup(s.close)
+            held.append(s)
+            s.recv(4096)  # the buffered lines: the client is being served
+        fifth = _ask(self.path, b"dump\n")
+        self.addCleanup(fifth.close)
+        self.assertEqual(_read_all(fifth), "")
+        # A slot frees up: the next client is served.
+        held[0].close()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            s = _ask(self.path, b"dump\n")
+            self.addCleanup(s.close)
+            got = _read_all(s)
+            if got:
+                self.assertIn("old 0", got)
+                return
+            time.sleep(0.05)
+        self.fail("no slot freed after a client left")
+
+    def test_a_client_that_does_not_read_never_blocks_logging(self):
+        fat = "[x] " + "p" * 3000 + "\n"
+        for _ in range(3995):
+            self.ring.add(fat)
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(s.close)
+        s.connect(self.path)
+        s.sendall(b"follow\n")  # and never reads
+        t0 = time.monotonic()
+        tee = Tee(io.StringIO(), None, self.ring)
+        for _ in range(3000):
+            tee.write(fat)
+        self.assertLess(time.monotonic() - t0, 3.0)
+        # The server drops that client by itself.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            with self.srv._lock:
+                if self.srv._active == 0:
+                    break
+            time.sleep(0.05)
+        with self.srv._lock:
+            self.assertEqual(self.srv._active, 0)
+
+    def test_stale_socket_is_unlinked_at_start_and_removed_at_close(self):
+        self.srv.close()
+        self.assertFalse(os.path.exists(self.path))
+        open_stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        open_stale.bind(self.path)
+        open_stale.close()  # leaves the socket file behind
+        self.assertTrue(os.path.exists(self.path))
+        srv = LogServer(self.ring, self.path)
+        self.assertTrue(srv.start())
+        s = _ask(self.path, b"dump\n")
+        self.addCleanup(s.close)
+        self.assertIn("old 0", _read_all(s))
+        srv.close()
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_a_regular_file_at_the_path_is_not_removed(self):
+        self.srv.close()
+        with open(self.path, "w") as fh:
+            fh.write("keep")
+        srv = LogServer(self.ring, self.path)
+        self.assertFalse(srv.start())
+        with open(self.path) as fh:
+            self.assertEqual(fh.read(), "keep")
+
+
+if __name__ == "__main__":
+    unittest.main()

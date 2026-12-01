@@ -1,0 +1,504 @@
+"""Routine log lines stay in RAM; important lines are also appended to disk.
+
+Two processes log to stderr all day on a disk the owner wants left alone: the
+Apple-container supervisor (PID 1, ~79% mesh keepalive / ack lines) and the Mac
+host daemon (~62% "forwarded N MiBeacon frames", ~22% "Mesh 2.0 connecting
+verified", ~8% "ignoring production heartbeat"). None of those lines explains an
+incident. The lines that do -- a role change or election, a start, stop or
+restart, a traceback or any error -- are rare, so they alone go to disk.
+
+is_important(line)  the classifier.
+Tee                 replaces sys.stdout / sys.stderr: every complete line goes to
+                    the original stream and to a RAM ring; an important line is
+                    also appended (O_APPEND, one write per line, no fsync) to a
+                    disk file, at most 60 a minute, the file capped at ~1 MiB
+                    plus one `.1`.
+LogServer           the ring on a UNIX socket (`dump`, `follow`), for a process
+                    whose stderr is not itself a RAM file.
+
+Stdlib only; runs on the Mac's /usr/bin/python3 (3.9).
+"""
+from __future__ import annotations
+
+import collections
+import os
+import re
+import select
+import socket
+import stat
+import threading
+import time
+
+RING_LINES = 4000
+DISK_LINES_PER_MIN = 60
+DISK_CAP_BYTES = 1024 * 1024
+DISK_CHECK_S = 60.0
+MAX_CLIENTS = 4
+_MAX_LINE = 4096
+_CLIENT_SEND_TIMEOUT_S = 0.5
+
+# Role and election, lifecycle, problems (lower case; the line is lowered).
+_MARKERS = (
+    # role and election
+    "gw_role ->", "role=1", "role=primary", "hyperconnect", "negotiated primary",
+    "departed", "temporarily absent", "failover", "promot", "demot",
+    "_miot-central", "evicted", "revived peer", "masterhub", "topology",
+    # lifecycle
+    "started", "stopped", "exited", "restarting", "giving up", "rejected",
+    "starting", "stopping", "exiting", "shutting down", "shutdown", "interrupted",
+    "connected primary=", "primary moved",
+    # problems
+    "traceback", "error", "failed", "exception", "refus", "denied",
+    "timed out", "timeout", "cannot ", "missing", "unavailable",
+)
+_MARKER_RE = re.compile("|".join(re.escape(m) for m in _MARKERS))
+_OTA_RE = re.compile(r"\bota\b")
+
+# `key=value` fields that carry a marker word as their NAME. `demoted=N` is the
+# BLE keepalive ack's count of filtered devices ("keepalive ack count=3 intvl=60
+# demoted=2"), 79% of the supervisor log; it is not a role change, so the field
+# is removed before matching whatever N is. The others are removed only at 0 /
+# none / false ("failed=0" says nothing happened; "failed=2" is kept).
+_DEMOTED_RE = re.compile(r"\bdemoted=\S*")
+_COUNTER_RE = re.compile(
+    r"\b(?:promoted|failed|errors?|timeouts?|refused|denied|rejected|"
+    r"evicted|departed|exceptions?|failovers?)=(?:0|none|false)\b",
+)
+
+# Routine by shape, whatever words they carry: a keepalive ack or a keepalive
+# tick is the supervisor's heartbeat with the cloud, not an event. An ack that
+# reports an error is not matched here ("keepalive error code=..." is not an ack).
+_ROUTINE_RE = re.compile(
+    r"^\s*(?:\[[^\]]*\]\s*)?(?:mesh )?keepalive(?: ack|\((?:first,)?uptype=\d\))(?![a-z0-9_])",
+    re.IGNORECASE,
+)
+
+
+def is_important(line: str) -> bool:
+    """True for a line that must outlive a restart (see the module docstring)."""
+    if not line:
+        return False
+    text = _COUNTER_RE.sub(" ", _DEMOTED_RE.sub(" ", line.lower()))
+    if _ROUTINE_RE.match(text):
+        # An ack line may still carry a real problem word outside the counters.
+        rest = _ROUTINE_RE.sub(" ", text, count=1)
+        return _MARKER_RE.search(rest) is not None
+    return _MARKER_RE.search(text) is not None or _OTA_RE.search(text) is not None
+
+
+class _DiskLog:
+    """The important lines' file: rate limit, summary line, ~1 MiB + `.1` cap."""
+
+    def __init__(self, path: str, per_minute: int = DISK_LINES_PER_MIN,
+                 cap: int = DISK_CAP_BYTES, check_s: float = DISK_CHECK_S,
+                 clock=time.monotonic) -> None:
+        self.path = path
+        self.per_minute = per_minute
+        self.cap = cap
+        self.check_s = check_s
+        self._clock = clock
+        self._fd = -1
+        self._win = None
+        self._written = 0
+        self._dropped = 0
+        self._next_check = 0.0
+        self.bytes_written = 0
+
+    def _open(self) -> int:
+        if self._fd < 0:
+            self._fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        return self._fd
+
+    def _append(self, data: bytes) -> None:
+        os.write(self._open(), data)
+        self.bytes_written += len(data)
+
+    def _rotate_if_needed(self, now: float) -> None:
+        if now < self._next_check:
+            return
+        self._next_check = now + self.check_s
+        try:
+            size = os.fstat(self._open()).st_size
+        except OSError:
+            return
+        if size <= self.cap:
+            return
+        try:
+            os.replace(self.path, self.path + ".1")
+        except OSError:
+            return
+        old, self._fd = self._fd, -1
+        try:
+            os.close(old)
+        except OSError:
+            pass
+
+    def write(self, line: str) -> None:
+        """Append one line; never raises."""
+        try:
+            now = self._clock()
+            if self._win is None or now - self._win >= 60.0:
+                self._summary()
+                self._win, self._written, self._dropped = now, 0, 0
+            if self._written >= self.per_minute:
+                self._dropped += 1
+                return
+            self._rotate_if_needed(now)
+            self._written += 1
+            self._append(line.encode("utf-8", "backslashreplace"))
+        except (OSError, ValueError):
+            # Disk full, read-only, directory gone: logging goes on in RAM.
+            self._fd = self._close_fd()
+
+    def _close_fd(self) -> int:
+        if self._fd >= 0:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+        return -1
+
+    def _summary(self) -> None:
+        if self._dropped:
+            self._append(
+                ("[loglines] %d important lines not written to disk in the last minute "
+                 "(rate limit %d/min); they are in the RAM log\n"
+                 % (self._dropped, self.per_minute)).encode("ascii")
+            )
+            self._dropped = 0
+
+    def flush_summary(self) -> None:
+        """Write the pending 'not written' summary (shutdown)."""
+        try:
+            self._summary()
+        except (OSError, ValueError):
+            self._dropped = 0
+
+    def close(self) -> None:
+        self.flush_summary()
+        self._fd = self._close_fd()
+
+
+class Tee:
+    """A text stream that fans each complete line out. Replaces sys.stdout/stderr."""
+
+    def __init__(self, original, disk_path=None, ring=None, *, per_minute: int = DISK_LINES_PER_MIN,
+                 cap: int = DISK_CAP_BYTES, clock=time.monotonic) -> None:
+        self._orig = original
+        self.ring = ring if ring is not None else LineRing()
+        self._disk = (
+            _DiskLog(disk_path, per_minute=per_minute, cap=cap, clock=clock) if disk_path else None
+        )
+        self._lock = threading.Lock()
+        self._partial = ""
+        self.errors = getattr(original, "errors", "strict")
+
+    # -- stream protocol -------------------------------------------------
+    def write(self, text) -> int:
+        if not isinstance(text, str):
+            text = str(text)
+        n = len(text)
+        orig_exc = None
+        if self._orig is not None:
+            try:
+                self._orig.write(text)
+            except (OSError, ValueError) as exc:
+                orig_exc = exc
+        with self._lock:
+            self._partial += text
+            if "\n" in self._partial:
+                *lines, self._partial = self._partial.split("\n")
+                for ln in lines:
+                    self._line(ln + "\n")
+            elif len(self._partial) > _MAX_LINE * 4:
+                self._line(self._partial + "\n")
+                self._partial = ""
+        if orig_exc is not None:
+            raise orig_exc
+        return n
+
+    def _line(self, line: str) -> None:
+        self.ring.add(line)
+        if self._disk is not None and is_important(line):
+            self._disk.write(line)
+
+    def flush(self) -> None:
+        if self._orig is not None:
+            self._orig.flush()
+
+    def fileno(self) -> int:
+        if self._orig is None:
+            raise ValueError("no underlying stream")
+        return self._orig.fileno()
+
+    def isatty(self) -> bool:
+        try:
+            return bool(self._orig.isatty())
+        except (AttributeError, ValueError):
+            return False
+
+    def writable(self) -> bool:
+        return True
+
+    @property
+    def encoding(self):
+        return getattr(self._orig, "encoding", "utf-8")
+
+    @property
+    def buffer(self):
+        return getattr(self._orig, "buffer")
+
+    def __getattr__(self, name):
+        # Only reached for names the Tee does not define.
+        orig = self.__dict__.get("_orig")
+        if orig is None:
+            raise AttributeError(name)
+        return getattr(orig, name)
+
+    def close_disk(self) -> None:
+        with self._lock:
+            if self._partial:
+                self._line(self._partial + "\n")
+                self._partial = ""
+            if self._disk is not None:
+                self._disk.close()
+
+    @property
+    def disk_bytes(self) -> int:
+        return self._disk.bytes_written if self._disk is not None else 0
+
+
+class LineRing:
+    """The last RING_LINES lines, with subscribers for `follow`."""
+
+    def __init__(self, maxlen: int = RING_LINES) -> None:
+        self._lines = collections.deque(maxlen=maxlen)
+        self._lock = threading.Lock()
+        self._subs = []
+
+    def add(self, line: str) -> None:
+        with self._lock:
+            self._lines.append(line)
+            subs = list(self._subs)
+        for sub in subs:
+            sub.offer(line)
+
+    def snapshot(self) -> list:
+        with self._lock:
+            return list(self._lines)
+
+    def subscribe(self, sub) -> list:
+        """Register `sub` and return the buffered lines, atomically."""
+        with self._lock:
+            self._subs.append(sub)
+            return list(self._lines)
+
+    def unsubscribe(self, sub) -> None:
+        with self._lock:
+            if sub in self._subs:
+                self._subs.remove(sub)
+
+
+class _Client:
+    """One socket client; a bounded queue so a slow reader costs logging nothing."""
+
+    def __init__(self, conn: socket.socket, ring: LineRing) -> None:
+        self.conn = conn
+        self.ring = ring
+        self._q = collections.deque(maxlen=RING_LINES)
+        self._cv = threading.Condition()
+        self._dead = False
+
+    def offer(self, line: str) -> None:
+        with self._cv:
+            if self._dead:
+                return
+            self._q.append(line)
+            self._cv.notify()
+
+    def kill(self) -> None:
+        with self._cv:
+            self._dead = True
+            self._cv.notify_all()
+
+    def _peer_gone(self) -> bool:
+        """True once the client closed its end (it never sends after its command)."""
+        try:
+            r, _, _ = select.select([self.conn], [], [], 0)
+            return bool(r) and not self.conn.recv(64)
+        except (OSError, ValueError):
+            return True
+
+    def run(self) -> None:
+        try:
+            self.conn.settimeout(2.0)
+            try:
+                cmd = self.conn.recv(64).split(b"\n", 1)[0].strip()
+            except (OSError, ValueError):
+                return
+            if cmd not in (b"dump", b"follow"):
+                return
+            follow = cmd == b"follow"
+            if follow:
+                backlog = self.ring.subscribe(self)
+            else:
+                backlog = self.ring.snapshot()
+            try:
+                self.conn.settimeout(_CLIENT_SEND_TIMEOUT_S)
+                for ln in backlog:
+                    self.conn.sendall(ln.encode("utf-8", "backslashreplace"))
+                while follow:
+                    with self._cv:
+                        if not self._q and not self._dead:
+                            self._cv.wait(1.0)
+                        if self._dead:
+                            return
+                        if not self._q:
+                            if self._peer_gone():
+                                return
+                            continue
+                        batch = list(self._q)
+                        self._q.clear()
+                    for ln in batch:
+                        self.conn.sendall(ln.encode("utf-8", "backslashreplace"))
+            except (OSError, ValueError):
+                return  # a client that does not read is dropped
+        finally:
+            self.ring.unsubscribe(self)
+            try:
+                self.conn.close()
+            except OSError:
+                pass
+
+
+class LogServer:
+    """The ring on a UNIX socket (mode 0600). `dump\\n`, `follow\\n`; 4 clients."""
+
+    def __init__(self, ring: LineRing, path: str, max_clients: int = MAX_CLIENTS) -> None:
+        self.ring = ring
+        self.path = path
+        self.max_clients = max_clients
+        self._srv = None
+        self._stop = threading.Event()
+        self._thread = None
+        self._active = 0
+        self._lock = threading.Lock()
+        self._clients = []
+
+    def start(self) -> bool:
+        try:
+            try:
+                st = os.lstat(self.path)
+                if stat.S_ISSOCK(st.st_mode):
+                    os.unlink(self.path)  # a stale one
+            except FileNotFoundError:
+                pass
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            old = os.umask(0o177)
+            try:
+                srv.bind(self.path)
+            finally:
+                os.umask(old)
+            os.chmod(self.path, 0o600)
+            srv.listen(8)
+            srv.settimeout(0.5)
+        except OSError:
+            try:
+                srv.close()
+            except (OSError, UnboundLocalError):
+                pass
+            return False
+        self._srv = srv
+        self._thread = threading.Thread(target=self._accept_loop, name="loglines-sock", daemon=True)
+        self._thread.start()
+        return True
+
+    def _accept_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            with self._lock:
+                if self._active >= self.max_clients:
+                    refuse = True
+                else:
+                    refuse = False
+                    self._active += 1
+            if refuse:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                continue
+            cl = _Client(conn, self.ring)
+            with self._lock:
+                self._clients.append(cl)
+            threading.Thread(target=self._serve, args=(cl,), name="loglines-client", daemon=True).start()
+
+    def _serve(self, cl: _Client) -> None:
+        try:
+            cl.run()
+        finally:
+            with self._lock:
+                self._active -= 1
+                if cl in self._clients:
+                    self._clients.remove(cl)
+
+    def close(self) -> None:
+        self._stop.set()
+        with self._lock:
+            clients = list(self._clients)
+        for cl in clients:
+            cl.kill()
+            try:
+                cl.conn.close()
+            except OSError:
+                pass
+        if self._srv is not None:
+            try:
+                self._srv.close()
+            except OSError:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        try:
+            os.unlink(self.path)
+        except OSError:
+            pass
+
+
+def install(disk_path, socket_path=None):
+    """Replace sys.stdout and sys.stderr with Tees sharing one ring and one disk log.
+
+    Returns (ring, server_or_None, uninstall). Never raises.
+    """
+    import sys
+
+    ring = LineRing()
+    out, err = sys.stdout, sys.stderr
+    # One disk log object for both streams (one rate limit, one cap).
+    t_err = Tee(err, disk_path, ring)
+    t_out = Tee(out, None, ring)
+    if t_err._disk is not None:
+        t_out._disk = t_err._disk
+        t_out._lock = t_err._lock
+    sys.stdout, sys.stderr = t_out, t_err
+    server = None
+    if socket_path:
+        server = LogServer(ring, socket_path)
+        if not server.start():
+            server = None
+
+    def uninstall() -> None:
+        if server is not None:
+            server.close()
+        t_err.close_disk()
+        if sys.stderr is t_err:
+            sys.stderr = err
+        if sys.stdout is t_out:
+            sys.stdout = out
+
+    return ring, server, uninstall
