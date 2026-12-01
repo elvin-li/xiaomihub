@@ -50,9 +50,18 @@ _MARKERS = (
     # problems
     "traceback", "error", "failed", "exception", "refus", "denied",
     "timed out", "timeout", "cannot ", "missing", "unavailable",
+    # per-event or per-start lines an operator needs after an incident
+    "bt_gateway_changed", "bt_gateway_enable", "bt_gateway_disable", "registered",
+    "identity", "not a usable", "wipe", "not advertising", "client disabled",
+    # election lane (opt2/p2-elect-b): who is followed, who is dropped, who listens
+    "not followed (other family)", "family mid taken", "treated as rmv",
+    "tcp[central-tls] listening", "tcp[central-tls] closed", "listens only while",
+    "predates this hostd", "succeeds again",
+    "left by a previous bridge", "asked mdnsresponder to reconfirm",
+    "reconfirm",
 )
 _MARKER_RE = re.compile("|".join(re.escape(m) for m in _MARKERS))
-_OTA_RE = re.compile(r"\bota\b")
+_OTA_RE = re.compile(r"\b(?:ota|exit)\b")
 
 # `key=value` fields that carry a marker word as their NAME. `demoted=N` is the
 # BLE keepalive ack's count of filtered devices ("keepalive ack count=3 intvl=60

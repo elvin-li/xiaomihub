@@ -34,7 +34,6 @@ ROUTINE = [
     "[ble-gw] connected miio_client 127.0.0.1:54322 (ble=True mesh=True prov=True)\n",
     "[ble-gw] mesh properties_changed pdid=3 count=1\n",
     "[ble-gw] replied bt_gateway_status -> enable\n",
-    "[ble-gw] cloud _sync.bt_gateway_changed accepted (role=2)\n",
     "[miot] Primary bt_service accepted BLE keepalive (count=3 demoted=2)\n",
     # hostd census
     "[ble-scan] forwarded 1 MiBeacon frames -> 127.0.0.1:15433\n",
@@ -107,6 +106,35 @@ IMPORTANT = [
     "[ble-gw] mesh keepalive error code=-2 msg=nope\n",
     "[x] cannot write /work/data/x: disk full\n",
     "[x] certs missing in /work; waiting\n",
+    # review R-ramlog Q2: per-event and per-start lines an operator needs
+    "[ble-gw] cloud _sync.bt_gateway_changed accepted (role=2)\n",
+    "[ble-gw] bt_gateway_enable -> enable\n",
+    "[ble-gw] bt_gateway_disable -> disable\n",
+    "[mips-bt] registered with Primary bt_service (role=2 gateway_flag=1)\n",
+    "[run] exit 3\n",
+    "[centralctl] ignoring miIO.reset; will not wipe /data\n",
+    "[cloud_ot] identity bound=True has_did=True has_token=True model=x\n",
+    "[miio_lan] IDENTITY_DIR is not a usable identity store root: /x; using /y\n",
+    "[apple-hostd] registered MiWiFi-RD08-0206.local. -> 192.168.1.206 (_miwifi._tcp)\n",
+    "[mdns] not advertising: production instance\n",
+    "[central_secondary] allow_primary or mosquitto_18883 is open; passive backup client disabled\n",
+    # election lane (opt2/p2-elect-b) and 4d01906 probe diagnostics
+    "[apple-hostd] not followed (other family): inst-a, inst-b\n",
+    "[apple-hostd] family mid taken from the production hub's TXT (it differs from production.mdns_profile_mid)\n",
+    "[apple-hostd] peer inst=hub not listed again after a dns-sd -B restart; treated as Rmv\n",
+    "[apple-hostd] tcp[central-tls] listening on 192.168.1.206:18883 -> local broker (gw_role primary)\n",
+    "[apple-hostd] tcp[central-tls] closed 192.168.1.206:18883 (gw_role secondary)\n",
+    "[apple-hostd] tcp[central-tls] 192.168.1.206:18883 listens only while gw_role is primary\n",
+    "[apple-hostd] central-register.json (0x14) predates this hostd and the local broker (127.0.0.1:18884) does not answer; not published until it does\n",
+    "[apple-hostd] TCP check of inst=hub 192.168.1.202:18883 succeeds again after 4 failure(s)\n",
+    "[apple-hostd] TCP check of inst=hub 192.168.1.202:18883 failed: ECONNREFUSED (nothing listens); 3 in a row\n",
+    "[apple-hostd] revive of inst=hub failed 5 times; last failed step: -G no usable IPv4\n",
+    "[apple-hostd] resolve of listed inst=hub failed: -L no SRV within 2s\n",
+    "[apple-hostd] peer inst=hub did not answer its reconfirmation in 5s; removed\n",
+    "[apple-hostd] removed central-register.json left by a previous bridge\n",
+    "[apple-hostd] primary inst=hub ip=192.168.1.202:18883 failed 3 TCP checks; asked mDNSResponder to reconfirm 2 record(s), it stays while mDNS lists it\n",
+    "[linux-mdns] primary inst=hub ip=192.168.1.202:18883 failed 3 TCP checks; reconfirming its records, it stays while it answers mDNS\n",
+    "[apple-hostd] primary inst=hub ip=192.168.1.202:18883 failed 3 TCP checks; no dns_sd API to reconfirm it, it stays while mDNS lists it\n",
     "[x] sync done failed=2\n",
 ]
 
@@ -139,6 +167,11 @@ class ClassifierTests(unittest.TestCase):
     def test_ota_is_a_word_not_a_substring(self):
         self.assertTrue(is_important("[x] OTA package unpacked\n"))
         self.assertFalse(is_important("[x] rotate quota note\n"))
+
+    def test_exit_is_a_word_not_a_substring(self):
+        self.assertTrue(is_important("[run] exit 1\n"))
+        self.assertTrue(is_important("[run] exit\n"))
+        self.assertFalse(is_important("[x] existing exitless doorexit2\n"))
 
     def test_python39_syntax(self):
         # The Mac's /usr/bin/python3 is 3.9: no match statements, no `X | Y`
