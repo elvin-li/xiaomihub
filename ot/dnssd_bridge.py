@@ -802,6 +802,15 @@ class DnssdBridgeServer:
     def serve(self, stop: threading.Event | None = None) -> int:
         if not hasattr(socket, "AF_UNIX"):
             return 0
+        # A new bridge owns no registration yet. A file left by a bridge that
+        # was killed (container SIGKILL, crash, VM pause) describes a
+        # central_service that is gone; hostd would publish it on the LAN.
+        try:
+            if self.reg_file.is_symlink() or self.reg_file.exists():
+                self.reg_file.unlink()
+                log("removed central-register.json left by a previous bridge")
+        except OSError:
+            pass
         self.uds_path.parent.mkdir(parents=True, exist_ok=True)
         if self.uds_path.is_symlink() or self.uds_path.exists():
             try:

@@ -396,7 +396,7 @@ class HandlerTests(_EnvPinned):
     def _start_stub(self):
         stub = ThreadingHTTPServer(("127.0.0.1", 0), _StubLuciHandler)
         stub.seen = []
-        worker = threading.Thread(target=stub.serve_forever, daemon=True)
+        worker = threading.Thread(target=stub.serve_forever, args=(0.01,), daemon=True)
         worker.start()
 
         def _stop():
@@ -643,7 +643,7 @@ class MainServeTests(_EnvPinned):
     def test_main_gate_open_serves_cap_icons_and_proxies_init_info(self):
         stub = ThreadingHTTPServer(("127.0.0.1", 0), _StubLuciHandler)
         stub.seen = []
-        worker = threading.Thread(target=stub.serve_forever, daemon=True)
+        worker = threading.Thread(target=stub.serve_forever, args=(0.01,), daemon=True)
         worker.start()
 
         def _stop():

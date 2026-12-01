@@ -102,7 +102,7 @@ class ListenerTests(unittest.TestCase):
         self.httpd = self.mod.make_server(0)
         self.addCleanup(self.httpd.server_close)
         thread = threading.Thread(
-            target=self.httpd.serve_forever, name="central-link-test", daemon=True
+            target=self.httpd.serve_forever, args=(0.01,), name="central-link-test", daemon=True
         )
         thread.start()
         self.addCleanup(self.httpd.shutdown)

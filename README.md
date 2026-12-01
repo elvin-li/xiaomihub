@@ -2,6 +2,9 @@
 
 小米中枢备网关、BLE/Mesh 2.0 网关与局域网工具链（纯原生侧车模式约 **27 MB 内存**；加载去壳优化的完整官方 `central_software_pack` 约 **95 MB PSS 内存**，支持官方主备实时同步与独立主中枢故障接管、BLE 广播与 Mesh 2.0 GATT Proxy、Home Assistant MQTT 自动发现、零 nginx 极客版 Web UI、LuCI/身份导入面板与原地验签 OTA）。
 
+主备选举用官方逻辑：加载官方 `central_software_pack` 时，由官方 `central_service`（和小米云）决定本机的角色。平时本机是备中枢；只有本机在局域网上看不到主中枢时（主中枢离线，或本机自己断网；看的是局域网 mDNS），官方选举才可能让本机接管；主中枢回来后，本机按官方逻辑交还，退回备中枢。
+The primary/backup election is the official one: with the official pack, this box is normally a backup hub, takes over only when it can no longer see the primary hub on the LAN (the primary is off, or this box lost its own network), and hands back when that hub returns.
+
 ## 快速部署
 
 ### 1. Home Assistant OS (HAOS) 加载项（推荐）
@@ -83,7 +86,8 @@ gateway, or Docker (external commands are faked where needed), and none
 imports or depends on the others:
 
 ```sh
-sh scripts/test.sh          # python unit suite (lib/ + mesh/, stdlib unittest)
+sh scripts/test.sh          # python unit suite (five roots, stdlib unittest)
+sh scripts/test.sh -j 1     # the same suite, one plain `unittest discover` per root
 bash scripts/test-shell.sh  # shell/CLI entrypoints (gates, refusals, exit codes)
 bash scripts/test-init.sh   # init/boot scripts (up/clean, gw_runlevel, S98/S99)
 ```
@@ -91,11 +95,28 @@ bash scripts/test-init.sh   # init/boot scripts (up/clean, gw_runlevel, S98/S99)
 What each suite covers:
 
 - **`scripts/test.sh` — python unit suite.** Runs stdlib `unittest`
-  discovery over `lib/test_*.py` and `mesh/test_*.py`: config parsing
+  discovery over `lib/`, `mesh/`, `lan/`, `ot/` and `scripts/` (`test_*.py` in
+  each): config parsing
   (`hubconf`), the `lanplane` gates, `identity_store`, miio
   frame/discover/probe/scan/info, mDNS advertisement, the LuCI shim (including
   its security tests), `mesh_role`/`mesh_view`, `device_list`, `mock_ot`, and
   the `meshctl` CLI with its CAB frame/socket backends.
+
+  **Parallel by module (`-j N`).** Each root runs one process per test
+  module, `N` at a time (`scripts/test-parallel.py`, stdlib only). The default
+  is half the cores, at least 1 and at most 6 (5 on a 10-core Mac, 1 on a
+  2-core CI runner); `-j N`, `-jN` and `--jobs N` override it, and `-j 1` runs
+  each root as the plain `unittest discover` this script used to run, which
+  is the escape hatch when a failure needs a serial reproduction. Half the
+  cores, not all of them, because many cases depend on 0.05–1.0 s windows that
+  an oversubscribed machine misses. Every root runs even when an earlier one
+  fails; the exit status is the first non-zero one. A module passes only with
+  exit status 0 and a `Ran N tests` line, so a module that exits quietly is a
+  failure, and a module that hangs is killed after 600 s with the processes
+  its tests started. Output is printed in module order whatever finished
+  first: one `ok` line per passing module and the full output of a failing
+  one under a `--- FAIL` header. The progress chatter passing modules used to
+  print is dropped; `scripts/test-parallel.py -v` keeps it.
 - **`scripts/test-shell.sh` — shell/CLI entrypoints.** Exercises the
   operator-facing scripts (`lan.sh`, `status.sh`, `luci-shim.sh`,
   `identity-panel.sh`, `ingest-identity.sh`, `activate-identity.sh`,

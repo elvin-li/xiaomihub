@@ -17,17 +17,23 @@ IMAGE="xiaomihub-apple:local"
 NAME="xiaomihub"
 HOSTD_PIDFILE="$ROOT/data/local/apple-hostd.pid"
 HOSTD_LOGFILE="$ROOT/data/log/apple-hostd.log"
+HOSTD_LOGSOCK="$ROOT/data/local/apple-hostd.log.sock"
+# Lines that must not be echoed by status/logs/hostd-log.
+LOG_SECRETS_RE='token|miot_key|bind_key|hmac_seed|partner_id|password|secret'
 
 usage() {
   cat <<'EOF'
-usage: scripts/apple-up.sh [up|down|status|logs|rebuild|shell|hostd]
+usage: scripts/apple-up.sh [up|down|status|logs|rebuild|shell|hostd|hostd-log]
   up       prepare state, build image if missing, start xiaomihub + hostd
   down     stop and delete the xiaomihub container + unified hostd
   status   show container state, negotiated primary, OT cloud, and version
-  logs     print container + unified hostd/supervisor logs
+  logs     print container logs, the important lines on disk, and the RAM logs
   rebuild  rebuild xiaomihub-apple:local image and restart container
   shell    open /bin/sh inside the running xiaomihub container
   hostd    restart only the unified hostd; the container keeps running
+  hostd-log [-f]  print hostd's RAM log (all lines since it started, last 4000);
+           -f keeps following it. data/log/apple-hostd.log holds only the
+           important lines (roles, elections, lifecycle, errors).
 EOF
 }
 
@@ -156,16 +162,20 @@ start_hostd() {
   [ "${XH_OTA_APPLY:-1}" = "0" ] && return 0
   stop_hostd
   mkdir -p "$ROOT/data/local" "$ROOT/data/log"
+  # hostd keeps its routine lines in RAM (see hostd-log) and writes its important
+  # lines to $HOSTD_LOGFILE itself. Its stderr is that file until the RAM log is
+  # up, so an import error or a crash before that still reaches disk; stdout is
+  # nowhere.
   _pid="$(
     PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$ROOT/lib:$ROOT/lan:$ROOT/ot:$ROOT" XIAOMIHUB_ROOT="$ROOT" \
       python3 -c '
-import os, subprocess, sys
-with open(sys.argv[1], "ab") as logf, open(os.devnull, "rb") as devnull:
+import subprocess, sys
+with open(sys.argv[1], "ab") as logf:
     p = subprocess.Popen(
         sys.argv[2:],
-        stdin=devnull,
-        stdout=logf,
-        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=logf,
         start_new_session=True,
         close_fds=True,
     )
@@ -173,7 +183,7 @@ print(p.pid)
 ' "$HOSTD_LOGFILE" python3 -OO -u "$ROOT/lan/apple_hostd.py"
   )"
   printf '%s\n' "$_pid" >"$HOSTD_PIDFILE"
-  echo "apple-hostd: started (pid $_pid, log $HOSTD_LOGFILE)"
+  echo "apple-hostd: started (pid $_pid, important lines in $HOSTD_LOGFILE, all lines: apple-up.sh hostd-log)"
 }
 
 do_down() {
@@ -259,6 +269,61 @@ do_up() {
   echo "  vendor OT:    XH_VENDOR_OT=${VENDOR_OT}"
 }
 
+# hostd_ram_log FOLLOW TAIL: hostd's RAM ring through its UNIX socket.
+# FOLLOW=1 keeps streaming; TAIL>0 keeps only the last TAIL lines of a dump.
+hostd_ram_log() {
+  python3 -c '
+import socket, sys
+path, follow, tail = sys.argv[1], sys.argv[2] == "1", int(sys.argv[3])
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    s.connect(path)
+    s.sendall(b"follow\n" if follow else b"dump\n")
+except OSError as exc:
+    sys.stderr.write("apple-hostd: no RAM log socket (%s); is hostd running?\n" % exc)
+    sys.exit(1)
+out = sys.stdout.buffer
+if follow:
+    try:
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            out.write(chunk)
+            out.flush()
+    except KeyboardInterrupt:
+        pass
+else:
+    data = b""
+    while True:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    lines = data.splitlines(True)
+    if tail > 0:
+        lines = lines[-tail:]
+    out.write(b"".join(lines))
+' "$HOSTD_LOGSOCK" "${1:-0}" "${2:-0}" | grep --line-buffered -ivE "$LOG_SECRETS_RE" || true
+}
+
+# container_ram_log N: the tail of the supervisor's tmpfs log inside the container.
+container_ram_log() {
+  container exec "$NAME" /bin/sh -c '
+    for f in /dev/shm/xiaomihub/apple-supervisor.log /run/xiaomihub-ram/apple-supervisor.log; do
+      [ -f "$f" ] && tail -n '"$1"' "$f"
+    done
+  ' 2>&1 | grep -ivE "$LOG_SECRETS_RE" || true
+}
+
+do_hostd_log() {
+  case "${1:-}" in
+    "") hostd_ram_log 0 0 ;;
+    -f) [ "$#" -eq 1 ] || { usage >&2; exit 2; }; hostd_ram_log 1 0 ;;
+    *) echo "apple-up: hostd-log takes no argument but -f" >&2; usage >&2; exit 2 ;;
+  esac
+}
+
 do_status() {
   need_container
   container list -a | awk 'NR==1 || $1=="xiaomihub"'
@@ -270,7 +335,12 @@ do_status() {
   fi
   [ -f "$ROOT/data/local/live-primary.json" ] && echo "negotiated primary: $(cat "$ROOT/data/local/live-primary.json")"
   [ -f "$ROOT/data/local/production-central.seen" ] && echo "production-central.seen: $(cat "$ROOT/data/local/production-central.seen")"
-  [ -f "$HOSTD_LOGFILE" ] && tail -n 6 "$HOSTD_LOGFILE"
+  if [ -f "$HOSTD_LOGFILE" ]; then
+    echo "--- apple-hostd.log, important lines on disk (tail 6) ---"
+    tail -n 6 "$HOSTD_LOGFILE" | grep -ivE "$LOG_SECRETS_RE" || true
+  fi
+  echo "--- apple-hostd RAM log (tail 6) ---"
+  hostd_ram_log 0 6
   echo "=== inside xiaomihub ==="
   container exec "$NAME" /bin/sh -c '
     free -m | awk "NR<=2"
@@ -278,11 +348,13 @@ do_status() {
     grep "^XIAOMI_VERSION=" /opt/miot_rootfs/etc/os-release 2>/dev/null || true
     cat /work/data/local/gw_role 2>/dev/null || true
     echo ""
-    echo "--- apple-supervisor.log (tail 10) ---"
+    echo "--- apple-supervisor.log, important lines on disk (tail 10) ---"
     tail -n 10 /work/data/log/apple-supervisor.log 2>/dev/null || true
     echo "--- miio_client.log (tail 6) ---"
     tail -n 6 /tmp/miio_ot/miio_client.log 2>/dev/null || true
   ' 2>&1 || true
+  echo "--- apple-supervisor RAM log (tail 10) ---"
+  container_ram_log 10
 }
 
 do_logs() {
@@ -292,9 +364,13 @@ do_logs() {
   for f in apple-hostd.log apple-supervisor.log apple-centralctl.log apple-miot_central.log; do
     if [ -f "$ROOT/data/log/$f" ]; then
       echo "=== data/log/$f (tail 25) ==="
-      tail -n 25 "$ROOT/data/log/$f" | grep -ivE 'token|miot_key|bind_key|hmac_seed|partner_id|password|secret' || true
+      tail -n 25 "$ROOT/data/log/$f" | grep -ivE "$LOG_SECRETS_RE" || true
     fi
   done
+  echo "=== apple-hostd RAM log (tail 25) ==="
+  hostd_ram_log 0 25
+  echo "=== apple-supervisor RAM log (tail 25) ==="
+  container_ram_log 25
 }
 
 if [ "$#" -eq 0 ]; then
@@ -311,5 +387,6 @@ case "$sub" in
   rebuild) need_container; build_image; do_up ;;
   shell) need_container; exec container exec -it "$NAME" /bin/sh ;;
   hostd) start_hostd ;;
+  hostd-log) shift; do_hostd_log "$@" ;;
   *) echo "apple-up: unknown subcommand '$sub'" >&2; usage >&2; exit 2 ;;
 esac

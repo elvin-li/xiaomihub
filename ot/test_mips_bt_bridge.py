@@ -354,6 +354,31 @@ class MipsBtBridgeTests(unittest.TestCase):
             hk.close()
 
 
+class RoleFollowsVendorTests(unittest.TestCase):
+    """P1d F6: the cloud hears role=1 only while the vendor itself says primary."""
+
+    def test_cloud_role_report_follows_the_vendor_role(self) -> None:
+        hk = _SocketPairBroker(bg.BleGatewayState(local_did="300000003"))
+        hk.complete_handshake()
+        try:
+            br = hk.bridge
+            out: list = []
+            br._apply_role(0, 10.0, 1700000010, cloud_out=out)
+            self.assertEqual(out, [], "unknown role: nothing reported")
+            br._apply_role(2, 11.0, 1700000011, cloud_out=out)
+            self.assertEqual([r["params"]["arguments"] for r in out], [{"role": 2}])
+            br._apply_role(1, 12.0, 1700000012, force_sync=True, cloud_out=out)
+            self.assertEqual(out[-1]["params"]["arguments"], {"role": 1})
+            br._apply_role(2, 13.0, 1700000013, force_sync=True, cloud_out=out)
+            self.assertEqual(out[-1]["params"]["arguments"], {"role": 2})
+            self.assertEqual([r["params"]["arguments"]["role"] for r in out], [2, 1, 2])
+            br._apply_role(7, 14.0, 1700000014, cloud_out=out)  # not a vendor role
+            self.assertEqual(len(out), 3)
+            self.assertEqual(br.role, 2)
+        finally:
+            hk.close()
+
+
 class MipsMalformedInputTests(unittest.TestCase):
     """P1b F7: one bad bus message must not raise out of on_readable and end the worker."""
 

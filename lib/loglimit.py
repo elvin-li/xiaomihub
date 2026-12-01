@@ -565,6 +565,7 @@ class LogFileCap:
         self.cap = cap
         self.fd = fd
         self.also_fds: tuple[int, ...] = (1,) if (also_fds is None and fd == 2) else tuple(also_fds or ())
+        self.alias_fds: tuple[int, ...] = ()  # descriptors that must always follow `fd` to the new file
 
     def _is_path(self) -> bool:
         try:
@@ -620,7 +621,9 @@ class LogFileCap:
             return False
         try:
             os.dup2(new_fd, self.fd)
-            for afd in follow:
+            for afd in dict.fromkeys((*follow, *self.alias_fds)):
+                if afd == self.fd:
+                    continue
                 try:
                     os.dup2(new_fd, afd)
                 except OSError:

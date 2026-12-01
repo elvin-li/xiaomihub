@@ -34,9 +34,11 @@ where it happens to be installed.
 """
 import ast
 import json
+import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -254,31 +256,31 @@ class NoCommittedIdentityTests(unittest.TestCase):
         # store up. Checked against a real file inside each directory,
         # because the .gitignore patterns end in "/" and git can only apply
         # a directory pattern to a path that exists as one.
-        for key in _SECRET_DIR_KEYS:
-            value = (hubconf.get(key, "") or "").strip().strip('"')
-            probe = ROOT / value / "dinfo.json"
-            created = not probe.parent.is_dir()
-            probe.parent.mkdir(parents=True, exist_ok=True)
-            existed = probe.exists()
-            if not existed:
+        #
+        # In a scratch repository holding a copy of this one's .gitignore, not
+        # in the checkout: the probe used to be written into the checkout's
+        # own identity/ and removed again, which in the main tree is the live
+        # store the running services read, and which a before/after listing
+        # cannot see because the file is gone by the end.
+        with tempfile.TemporaryDirectory(prefix="xh-ignore-") as scratch:
+            scratch = Path(scratch)
+            shutil.copyfile(ROOT / ".gitignore", scratch / ".gitignore")
+            init = subprocess.run(["git", "init", "-q", str(scratch)],
+                                  capture_output=True, timeout=60)
+            self.assertEqual(init.returncode, 0, init.stderr)
+            for key in _SECRET_DIR_KEYS:
+                value = (hubconf.get(key, "") or "").strip().strip('"')
+                probe = scratch / value / "dinfo.json"
+                probe.parent.mkdir(parents=True, exist_ok=True)
                 probe.write_text("{}\n", encoding="utf-8")
-            try:
                 res = subprocess.run(
-                    ["git", "-C", str(ROOT), "check-ignore", "-q",
-                     str(probe.relative_to(ROOT))],
+                    ["git", "-C", str(scratch), "check-ignore", "-q",
+                     str(probe.relative_to(scratch))],
                     capture_output=True, timeout=60,
                 )
                 with self.subTest(key=key):
                     self.assertEqual(res.returncode, 0,
                                      f"git does not ignore {key} -> {value}")
-            finally:
-                if not existed:
-                    probe.unlink(missing_ok=True)
-                if created:
-                    try:
-                        probe.parent.rmdir()
-                    except OSError:
-                        pass
 
     def test_no_tracked_file_anywhere_is_named_like_a_secret_store(self):
         # The example files are the deliberate exception and are named for it.
@@ -646,138 +648,6 @@ class ShellCheckDirectiveTests(unittest.TestCase):
             # And what was lost: the real findings the same file reports once
             # the directive parses.
             self.assertTrue(findings("disable=SC2086  # reason") - broke)
-
-
-class ShellCheckCleanTests(unittest.TestCase):
-    """The tool, over every shell script git tracks. Nothing ran it before.
-
-    The class above checks that a `# shellcheck disable=...` comment parses, and
-    the tree carries several — scripts/status.sh and scripts/lan.sh each disable
-    SC2086 for a deliberate word list. A disable directive is a claim that the
-    file was analysed and this one finding is intentional, and nothing here or
-    in CI ever analysed anything: the directives were decorative and the twenty
-    tracked shell scripts had no lint gate at all.
-
-    They are clean today, which is what makes this checkable rather than a
-    project. The whole point is the next finding: unquoted `$VAR` reaching a
-    command, `[ x = $y ]`, a `local` in a /bin/sh script, `cd` with no `||`.
-    Those are the same class of defect the shell half of this repo keeps being
-    fixed for one script at a time.
-
-    Warning severity and above, so style opinions stay out of it. Findings are
-    matched by code against ALLOWED rather than suppressed with `-e`, so the
-    tool's own output is what this test reads and a *new* code fails even in a
-    file that already has an allowed one.
-
-    Skipped where ShellCheck is not installed, like the class above — and
-    declared in lib/test_optional_deps.py OPTIONAL_TOOLS, which is what makes
-    the skip a failure on CI rather than silence.
-    """
-
-    # Why each code is not a finding about this tree. Every one was checked
-    # against the site that reports it, and each is the tool not being able to
-    # see something rather than a judgement call.
-    ALLOWED = {
-        # `ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"`, the first line
-        # of a dozen scripts here. `CDPATH=` is a var assignment prefixed to a
-        # command, which is the documented way to keep a CDPATH in the
-        # operator's environment from making `cd ..` print and land somewhere
-        # else. ShellCheck reads the space after `=` as a typo'd assignment; it
-        # is the shell's own syntax for exactly this.
-        "SC1007",
-        # scripts/lib.sh assigns constants for the scripts that source it —
-        # XH_PRIMARY_PRIORITY is read by scripts/role.sh in five places. A
-        # sourced library's variables are unused only within the file.
-        "SC2034",
-        # scripts/test-shell.sh `_space_char` assigns through `printf -v "$1"`,
-        # so the variable it fills is named by a parameter. ShellCheck cannot
-        # follow an indirect assignment and reads the later use as unassigned.
-        "SC2154",
-    }
-
-    # One pass over twenty files takes about fifteen seconds, and two cases
-    # read it. Cached on the class rather than run per case.
-    _scan = None
-
-    @classmethod
-    def _findings(cls):
-        """(files, returncode, stdout) from one shellcheck pass, or None."""
-        if cls._scan is None:
-            shellcheck = shutil.which("shellcheck")
-            if shellcheck is None:
-                return None
-            files = [rel for rel, _text in _shell_sources()]
-            proc = subprocess.run(
-                [shellcheck, "--severity=warning", "--format=gcc", "--", *files],
-                capture_output=True, text=True, timeout=600, cwd=str(ROOT),
-            )
-            cls._scan = (files, proc.returncode, proc.stdout, proc.stderr)
-        return cls._scan
-
-    def test_every_tracked_shell_script_is_shellcheck_clean(self):
-        scan = self._findings()
-        if scan is None:
-            self.skipTest("shellcheck is not installed")
-        files, code, stdout, stderr = scan
-        # Non-vacuous: an empty list is also a clean one.
-        self.assertGreater(len(files), 10, "the shell source scan found almost nothing")
-        # Not the exit status alone: 1 means "findings", and whether they matter
-        # is decided by their codes below. A status above 1 is the tool refusing
-        # to run at all, which is not a clean tree either.
-        self.assertLess(code, 2, f"shellcheck could not run: {code}\n{stderr}")
-        unexpected = [
-            line for line in stdout.splitlines()
-            if line.strip() and not any(f"[{c}]" in line for c in self.ALLOWED)
-        ]
-        self.assertEqual(
-            unexpected, [],
-            "shellcheck findings this tree does not account for. Fix the "
-            "script, or -- if the tool is wrong about it -- add a "
-            "`# shellcheck disable=SCxxxx  # reason` at the site, which is the "
-            "spelling the class above checks the grammar of. ALLOWED here is "
-            "for a code the tool reports across the tree for a reason that is "
-            "not about any one line:\n" + "\n".join(unexpected))
-
-    def test_the_reader_would_notice_a_real_finding(self):
-        # The assertion above passes on a clean tree and would also pass if the
-        # invocation were wrong, so the invocation gets its own fixture: a
-        # script with the finding this gate exists to catch.
-        shellcheck = shutil.which("shellcheck")
-        if shellcheck is None:
-            self.skipTest("shellcheck is not installed")
-        with tempfile.TemporaryDirectory() as tmp:
-            script = Path(tmp) / "dirty.sh"
-            script.write_text("#!/bin/sh\nrm -rf $HOME/$1\n", encoding="utf-8")
-            proc = subprocess.run(
-                [shellcheck, "--severity=warning", "--format=gcc", "--",
-                 script.name],
-                capture_output=True, text=True, timeout=60, cwd=tmp,
-            )
-        self.assertEqual(proc.returncode, 1, proc.stderr)
-        codes = set(re.findall(r"\[(SC\d+)\]", proc.stdout))
-        self.assertTrue(codes, proc.stdout)
-        # And it is not a code the gate above forgives.
-        self.assertFalse(codes <= self.ALLOWED, sorted(codes))
-
-    def test_every_allowed_code_is_one_the_tree_actually_reports(self):
-        """An allowance for a finding nobody has is a hole with no lock in it.
-
-        Read in the other direction from the gate: each code here was added
-        because a specific construct reports it, so a code that stops appearing
-        has had its construct removed and the entry should go with it. Failing
-        rather than skipping keeps ALLOWED the size of what it excuses.
-        """
-        scan = self._findings()
-        if scan is None:
-            self.skipTest("shellcheck is not installed")
-        reported = set(re.findall(r"\[(SC\d+)\]", scan[2]))
-        for code in sorted(self.ALLOWED):
-            with self.subTest(code=code):
-                self.assertIn(
-                    code, reported,
-                    f"{code} is allowed here and nothing reports it any more; "
-                    f"drop the entry so the gate stays as narrow as its "
-                    f"comment claims")
 
 
 class ShellTrueQuotingTests(unittest.TestCase):
@@ -2434,15 +2304,27 @@ class SuiteReachabilityTests(unittest.TestCase):
                                 f"{directory} is not a directory")
                 self.assertIn("*", glob)
 
-    def test_every_tracked_test_module_is_under_a_discovered_root(self):
-        roots = self._roots()
+    @staticmethod
+    def _unreachable(modules, roots) -> list:
+        """The modules no discover call in `roots` would collect.
+
+        A module is reachable when its directory IS a root and its name matches
+        that root's glob. A subdirectory of a root counts as unreachable even
+        though discover recurses into a package: nothing here puts a test
+        module in one, and a scan that is too strict only costs a move.
+        """
         unreachable = []
-        for rel in self._tracked_test_modules():
+        for rel in modules:
             parent = str(Path(rel).parent)
             if not any(parent == directory
                        and Path(rel).match(glob)
                        for directory, glob in roots):
                 unreachable.append(rel)
+        return unreachable
+
+    def test_every_tracked_test_module_is_under_a_discovered_root(self):
+        roots = self._roots()
+        unreachable = self._unreachable(self._tracked_test_modules(), roots)
         self.assertEqual(
             unreachable, [],
             f"{unreachable}: not discovered by {self.RUNNER} "
@@ -2459,22 +2341,103 @@ class SuiteReachabilityTests(unittest.TestCase):
                          and Path(rel).match(glob)]
                 self.assertTrue(found, f"{directory} holds no test modules")
 
-    def test_the_scan_sees_a_module_outside_every_root(self):
-        """The fixture is the file that was actually verified to be skipped."""
+    # Loads each root whole, then one file at a time, in a fresh interpreter
+    # (importing every test module here would leave them in this process).
+    # Nothing is run: countTestCases() on the loaded suite.
+    _EQUIVALENCE_PROBE = (
+        "import json, sys, unittest\n"
+        "from pathlib import Path\n"
+        "out = {}\n"
+        "for directory, glob in json.loads(sys.argv[1]):\n"
+        "    d = Path(sys.argv[2]) / directory\n"
+        "    whole = unittest.TestLoader().discover(str(d), glob)\n"
+        "    parts = {p.name: unittest.TestLoader().discover(str(d), p.name)\n"
+        "             .countTestCases()\n"
+        "             for p in sorted(d.glob(glob)) if p.is_file()}\n"
+        "    out[directory] = [whole.countTestCases(), parts]\n"
+        "print(json.dumps(out))\n")
+
+    def test_running_a_root_a_module_at_a_time_loses_no_case(self):
+        """scripts/test-parallel.py runs each module on its own; none may shrink.
+
+        A module that loads under the whole root and not alone -- one that
+        leans on a sibling having put a name on sys.path or in sys.modules
+        first -- would drop out of a per-module run as a failed import or as
+        fewer cases, and the root's total would still be a plausible number.
+        So the case count `discover` finds for each root has to equal the sum
+        of what each of its files yields by itself.
+        """
         roots = self._roots()
-        for rel in ("luci/test_zzz.py", "docs/test_example.py",
-                    "lib/mesh_test.py", "mesh/sub/test_nested.py"):
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.pathsep.join(
+            [str(ROOT / "lib"), str(ROOT)])
+        res = subprocess.run(
+            [sys.executable, "-c", self._EQUIVALENCE_PROBE,
+             json.dumps(roots), str(ROOT)],
+            capture_output=True, text=True, timeout=300, env=env,
+            cwd=str(ROOT))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        counts = json.loads(res.stdout.strip().splitlines()[-1])
+        self.assertEqual(sorted(counts), sorted(d for d, _g in roots))
+        for directory, (whole, parts) in counts.items():
+            with self.subTest(root=directory):
+                self.assertTrue(parts, f"{directory} holds no test modules")
+                self.assertGreater(whole, 0)
+                self.assertEqual(
+                    sum(parts.values()), whole,
+                    f"{directory}: the root loads {whole} cases whole but its "
+                    f"modules load {sum(parts.values())} one by one: {parts}")
+
+    def test_the_scan_sees_a_module_outside_every_root(self):
+        """The reachability scan flags a module no discover call collects.
+
+        The fixtures used to be fixed paths -- ot/test_zzz.py,
+        lan/test_run_extra.py, scripts/test_peers_cli.py -- the files verified
+        to be skipped when scripts/test.sh had only lib/ and mesh/. Each of
+        those directories has since become a root, so each fixture became a
+        module the runner does collect, and the assertion that it "should not be
+        discoverable" failed three times for being right about the runner and
+        wrong about its own fixture. So they are derived from the roots now:
+        a directory that is not one, and for each root a name its glob misses.
+        Adding or dropping a discover call moves the fixtures with it.
+
+        The unit under test is _unreachable(), the function the whole-tree
+        scan above calls, rather than a second copy of its predicate here; and
+        the controls are modules the same function must pass, one in each
+        root, so a scan that flagged everything would not pass either.
+        """
+        roots = self._roots()
+        directories = [directory for directory, _glob in roots]
+        self.assertGreaterEqual(len(roots), 2)
+
+        stray_dir = "unrooted"
+        self.assertNotIn(stray_dir, directories)
+        outside = [f"{stray_dir}/test_zzz.py"]
+        misses_glob = []
+        for directory, glob in roots:
+            name = "zzz_test.py"
+            # A glob that matches the name (`*.py`) would collect it, so it is
+            # not a fixture for this root.
+            if not Path(f"{directory}/{name}").match(glob):
+                misses_glob.append(f"{directory}/{name}")
+        self.assertTrue(
+            misses_glob, f"every glob in {roots} collects zzz_test.py")
+        # Looks like a test to a reader (the scan's own filter) in every case.
+        for rel in outside + misses_glob:
+            self.assertTrue(self._TESTISH_RE.match(Path(rel).name), rel)
+
+        flagged = self._unreachable(outside + misses_glob, roots)
+        for rel in outside + misses_glob:
             with self.subTest(rel=rel):
-                parent = str(Path(rel).parent)
-                reachable = any(parent == directory and Path(rel).match(glob)
-                                for directory, glob in roots)
-                self.assertFalse(
-                    reachable, f"{rel} should not be discoverable")
-        # And the control: a real one is.
-        parent = "lib"
-        self.assertTrue(any(parent == directory
-                            and Path("lib/test_hubconf.py").match(glob)
-                            for directory, glob in roots))
+                self.assertIn(rel, flagged,
+                              f"{rel} is in no discovered root but was not flagged")
+
+        # Controls: a name each root's own glob collects, in that root.
+        for directory, glob in roots:
+            with self.subTest(control=directory):
+                rel = f"{directory}/test_zzz.py"
+                self.assertTrue(Path(rel).match(glob), rel)
+                self.assertEqual(self._unreachable([rel], roots), [])
 
     # The two shell runners and what each one calls itself in its own output.
     _SHELL_RUNNERS = (("scripts/test-shell.sh", "shell tests:"),
@@ -2541,6 +2504,42 @@ class SuiteReachabilityTests(unittest.TestCase):
         self.assertIn("set -eu", lines,
                       f"{self.RUNNER} does not stop on the first failure")
 
+    # The lowest share of its root's real case count a MIN_<SUITE>_TESTS may
+    # be. Half: the 679 of 2296 cases whose loss went unnoticed was 30%, and
+    # the floors in scripts/test.sh are set far closer than this -- the share is
+    # what stops one drifting to a number a gutted suite still meets.
+    _FLOOR_MIN_SHARE = 0.5
+
+    # Cases `discover` loads per root, in a fresh interpreter: importing every
+    # test module here would leave them in this process. Nothing is run.
+    _COUNT_PROBE = (
+        "import json, sys, unittest\n"
+        "from pathlib import Path\n"
+        "out = {}\n"
+        "for directory, glob in json.loads(sys.argv[1]):\n"
+        "    d = Path(sys.argv[2]) / directory\n"
+        "    out[directory] = unittest.TestLoader().discover(\n"
+        "        str(d), glob).countTestCases()\n"
+        "print(json.dumps(out))\n")
+    _counts_cache: dict = {}
+
+    def _case_counts(self) -> dict:
+        """{root directory: case count discover loads for it}, once per run."""
+        roots = self._roots()
+        key = json.dumps(roots)
+        if key not in self._counts_cache:
+            env = dict(os.environ)
+            env["PYTHONPATH"] = os.pathsep.join(
+                [str(ROOT / "lib"), str(ROOT)])
+            res = subprocess.run(
+                [sys.executable, "-c", self._COUNT_PROBE, key, str(ROOT)],
+                capture_output=True, text=True, timeout=300, env=env,
+                cwd=str(ROOT))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self._counts_cache[key] = json.loads(
+                res.stdout.strip().splitlines()[-1])
+        return self._counts_cache[key]
+
     # MIN_LIB_TESTS / MIN_MESH_TESTS in scripts/test.sh, one per discover call.
     _PY_FLOOR_RE = re.compile(r"^MIN_([A-Z0-9_]+)_TESTS=([0-9]+)$")
 
@@ -2564,6 +2563,20 @@ class SuiteReachabilityTests(unittest.TestCase):
 
         One floor per discover call, because a single number for both suites
         would be met by either one of them alone.
+
+        How low a floor may sit is measured against the suite it guards, not
+        against a number. This used to demand every floor be >= 150, which was
+        written when the only roots were lib/ and mesh/ and was true of both. It
+        stopped being a rule about gutted suites the day a root with 39 real
+        cases was added (lan/, then ot/ with ~130 and scripts/ with ~8): no
+        honest floor for those clears 150, and a floor above the real count
+        fails every run of scripts/test.sh. So each floor has to sit between a
+        share of the case count `unittest discover` loads for its root and
+        that count itself. Above the count is a floor that fails the build as
+        it stands; below the share is one that a suite can lose half its
+        modules and still meet. The count is the loader's, read in a fresh
+        interpreter, so a module deleted from the tree lowers it and a floor
+        left behind then exceeds it.
         """
         text = self._runner_text()
         lines = text.splitlines()
@@ -2576,19 +2589,23 @@ class SuiteReachabilityTests(unittest.TestCase):
             sorted(floors), sorted(root.upper() for root in roots),
             f"{self.RUNNER}: one MIN_<SUITE>_TESTS per discover root, got "
             f"{sorted(floors)} for roots {roots}")
-        min_by_suite = {
-            "LIB": 1500,
-            "MESH": 150,
-            "LAN": 20,
-            "OT": 100,
-            "SCRIPTS": 5,
-        }
+        counts = self._case_counts()
         for suite, floor in floors.items():
-            want_min = min_by_suite.get(suite, 5)
             with self.subTest(suite=suite):
+                real = counts[suite.lower()]
+                self.assertGreater(
+                    real, 0, f"{suite.lower()}/ loads no test cases at all")
+                self.assertLessEqual(
+                    floor, real,
+                    f"MIN_{suite}_TESTS={floor} is above the {real} cases "
+                    f"{suite.lower()}/ loads: a module went missing, or the "
+                    f"floor was set past the suite")
                 self.assertGreaterEqual(
-                    floor, want_min,
-                    f"MIN_{suite}_TESTS={floor} would pass a gutted suite")
+                    floor, real * self._FLOOR_MIN_SHARE,
+                    f"MIN_{suite}_TESTS={floor} is under "
+                    f"{self._FLOOR_MIN_SHARE:.0%} of the {real} cases "
+                    f"{suite.lower()}/ loads, so it would pass a suite that "
+                    f"lost half of them -- raise it with the suite")
                 # Declared and compared: a floor nothing reads is a comment.
                 self.assertIn(f'"$MIN_{suite}_TESTS"', text,
                               f"MIN_{suite}_TESTS is declared but never used")

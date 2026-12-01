@@ -16,9 +16,9 @@ import argparse
 import ipaddress
 import json
 import os
+import selectors
 import signal
 import socket
-import sqlite3
 import stat
 import sys
 import threading
@@ -70,7 +70,11 @@ DEFAULT_BIND = "127.0.0.1"
 DEFAULT_PORT = 784
 DEFAULT_TIMEOUT = 30.0
 MAX_WORKERS = 8
+# Upper bound for one accept() on a listener select() has reported readable.
 ACCEPT_POLL_S = 0.5
+# Housekeeping recheck of the stop watcher thread; it only matters when
+# serve_forever() returns for another reason than the stop event.
+_WATCH_RECHECK_S = 30.0
 
 # Documented fallbacks for tests and a loopback listener with no identity.
 # Locally-administered; not a production MAC/DID.
@@ -231,6 +235,8 @@ def _synced_room_locale() -> str:
     if not db_path.is_file() or db_path.is_symlink():
         return ""
     uri = f"file:{urllib.parse.quote(str(db_path))}?mode=ro"
+    import sqlite3  # only this path needs it; ~0.4 MiB stays out of PID 1
+
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=0.5)
         try:
@@ -355,6 +361,8 @@ class NetapiServer:
             else (self.obj_id ^ 0xA5A5A5A5) or 1
         )
         self._stop = threading.Event()
+        self._wake_lock = threading.Lock()
+        self._wake_w = None
         self._owned = False
         if sock is not None:
             self._sock = sock
@@ -376,8 +384,20 @@ class NetapiServer:
                 raise
         self.bind_host, self.port = self._sock.getsockname()[:2]
 
+    def _poke(self) -> None:
+        """Wake serve_forever()'s select (no-op when it is not running)."""
+        with self._wake_lock:
+            w = self._wake_w
+            if w is None:
+                return
+            try:
+                w.send(b"\0")
+            except OSError:
+                pass
+
     def close(self) -> None:
         self._stop.set()
+        self._poke()
         sock = self._sock
         if sock is None:
             return
@@ -388,35 +408,82 @@ class NetapiServer:
         self._sock = None
 
     def serve_forever(self, stop: threading.Event | None = None) -> None:
+        own = self._stop
         if stop is None:
-            stop = self._stop
-        if self._sock is None:
+            stop = own
+        sock = self._sock
+        if sock is None:
             return
-        self._sock.settimeout(ACCEPT_POLL_S)
+        wake_r, wake_w = socket.socketpair()
+        done = threading.Event()
         workers: list[threading.Thread] = []
-        while not stop.is_set():
-            workers = [t for t in workers if t.is_alive()]
-            try:
-                conn, _addr = self._sock.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                if stop.is_set():
-                    break
-                continue
-            if len(workers) >= MAX_WORKERS:
-                try:
-                    conn.close()
-                except OSError:
-                    pass
-                continue
-            t = threading.Thread(
-                target=self._handle_safe,
-                args=(conn,),
-                daemon=True,
-            )
-            workers.append(t)
-            t.start()
+        try:
+            wake_r.setblocking(False)
+            wake_w.setblocking(False)
+            with self._wake_lock:
+                self._wake_w = wake_w
+            # close() from another thread may already have closed the
+            # listener; settimeout() then raises EBADF, which is a stop.
+            sock.settimeout(ACCEPT_POLL_S)
+            if stop is not own:
+                # An event set by someone else cannot poke the socketpair, so
+                # one parked thread does it. It costs no wake-ups while idle.
+                def _watch() -> None:
+                    while not done.is_set():
+                        if stop.wait(_WATCH_RECHECK_S):
+                            self._poke()
+                            return
+
+                threading.Thread(
+                    target=_watch, name="tbus-netapi-stop", daemon=True
+                ).start()
+            with selectors.DefaultSelector() as sel:
+                sel.register(sock, selectors.EVENT_READ)
+                sel.register(wake_r, selectors.EVENT_READ)
+                while not (stop.is_set() or own.is_set()):
+                    try:
+                        ready = sel.select()
+                    except OSError:
+                        break
+                    if not any(key.fileobj is sock for key, _ev in ready):
+                        try:
+                            wake_r.recv(64)
+                        except OSError:
+                            pass
+                        continue
+                    try:
+                        conn, _addr = sock.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        if stop.is_set() or own.is_set():
+                            break
+                        continue
+                    # Counted after accept, not before select(): select() can
+                    # sleep for hours, and workers that ended meanwhile must
+                    # not count against MAX_WORKERS.
+                    workers = [t for t in workers if t.is_alive()]
+                    if len(workers) >= MAX_WORKERS:
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+                        continue
+                    t = threading.Thread(
+                        target=self._handle_safe,
+                        args=(conn,),
+                        daemon=True,
+                    )
+                    workers.append(t)
+                    t.start()
+        except (OSError, ValueError):
+            pass  # the listener was closed under us: that is a stop
+        finally:
+            done.set()
+            with self._wake_lock:
+                self._wake_w = None
+            wake_r.close()
+            wake_w.close()
         for t in workers:
             t.join(0.1)
 

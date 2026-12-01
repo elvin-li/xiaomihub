@@ -22,7 +22,7 @@ configuration:
     description: "将此端口的连接转发至自动协商出的主中枢 :18883（默认 18883；端口冲突时填 0 关闭）。"
   enable_secondary:
     name: "启用备中枢被动接入"
-    description: "通过 mTLS 接入局域网主中枢，作为「备中枢」（绝不抢主）。"
+    description: "通过 mTLS 接入局域网主中枢，平时作为「备中枢」。主备由官方选举决定：只有本机在局域网上看不到主中枢时（主中枢离线，或本机自己断网）才可能接管，主中枢回来后交还。"
   enable_mdns_auto_negotiate:
     name: "启用 mDNS 主中枢自动协商"
     description: "监听 _miot-central._tcp.local. 并自动跟踪当前主中枢。"

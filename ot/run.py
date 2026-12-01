@@ -328,10 +328,19 @@ class _CloudOfflineWatchdog:
 
 
 def _watch_proc(proc, stop: threading.Event, name: str) -> None:
-    while not stop.wait(0.5):
-        if proc.poll() is not None:
-            log(f"{name} exited {proc.returncode}")
-            return
+    """Log when the child exits. Blocks in waitpid: no timer wake-ups.
+
+    A requested stop is not noticed here; both callers run _stop_proc() as
+    soon as they stop, which ends the child and so releases this wait.
+    """
+    if stop.is_set():
+        return
+    try:
+        proc.wait()
+    except (OSError, subprocess.SubprocessError):
+        return
+    if not stop.is_set():
+        log(f"{name} exited {proc.returncode}")
 
 
 def supervise_miio_client(
