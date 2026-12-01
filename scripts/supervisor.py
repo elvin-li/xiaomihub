@@ -38,6 +38,8 @@ _UDP_TARGET_PORT = 54321
 _UDP_IDLE_TTL_S = 30.0
 _UDP_MAX_PEERS = 64
 _MAX_SPLICE_CLIENTS = 24
+_LOG_CAP_BYTES = 1024 * 1024
+_LOG_CAP_CHECK_S = 60.0
 
 
 def _write_line(stream, text: str) -> None:
@@ -86,6 +88,9 @@ class UdpLanRelay:
         self._wake_r.setblocking(False)
         self._wake_w.setblocking(False)
         self._peers: dict[tuple[str, int], tuple[socket.socket, float]] = {}
+        self._state = threading.Lock()
+        self._serving = False
+        self._closing = False
 
     def _wait_sidecar_ip(self, stop: threading.Event, timeout_s: float = 15.0) -> bool:
         deadline = time.monotonic() + timeout_s
@@ -119,10 +124,19 @@ class UdpLanRelay:
             self._drop_peer(sel, p)
 
     def close(self) -> None:
+        """Ask `serve` to stop. The serving thread closes the sockets itself: closing
+        the wake pipe from here would hide the wake byte from its select()."""
+        with self._state:
+            self._closing = True
+            serving = self._serving
         try:
             self._wake_w.send(b"\x01")
         except OSError:
             pass
+        if not serving:
+            self._release()
+
+    def _release(self) -> None:
         _close_quiet(self._sock)
         self._sock = None
         for p in list(self._peers):
@@ -131,19 +145,25 @@ class UdpLanRelay:
         _close_quiet(self._wake_w)
 
     def serve(self, stop: threading.Event) -> None:
-        if not self._wait_sidecar_ip(stop):
-            if not stop.is_set():
-                log(f"udp relay: {self.sidecar_ip} not present on eth0; continuing without bind")
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind((self.listen_host, self.listen_port))
-        sock.setblocking(False)
-        self._sock = sock
-        bound_port = sock.getsockname()[1]
-        log(f"udp relay {self.listen_host}:{bound_port} -> {self.sidecar_ip}:{self.target_port}")
-        sel = selectors.DefaultSelector()
-        last_prune = time.monotonic()
+        with self._state:
+            if self._closing:
+                return
+            self._serving = True
+        sock = None
+        sel = None
         try:
+            if not self._wait_sidecar_ip(stop):
+                if not stop.is_set():
+                    log(f"udp relay: {self.sidecar_ip} not present on eth0; continuing without bind")
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((self.listen_host, self.listen_port))
+            sock.setblocking(False)
+            self._sock = sock
+            bound_port = sock.getsockname()[1]
+            log(f"udp relay {self.listen_host}:{bound_port} -> {self.sidecar_ip}:{self.target_port}")
+            sel = selectors.DefaultSelector()
+            last_prune = time.monotonic()
             sel.register(sock, selectors.EVENT_READ, data=None)
             sel.register(self._wake_r, selectors.EVENT_READ, data="wake")
             while not stop.is_set():
@@ -203,11 +223,16 @@ class UdpLanRelay:
                     self._prune(sel, now)
                     last_prune = now
         finally:
-            try:
-                sel.close()
-            except Exception:
-                pass
-            self.close()
+            if sel is not None:
+                try:
+                    sel.close()
+                except Exception:
+                    pass
+            _close_quiet(sock)
+            with self._state:
+                self._serving = False
+                self._closing = True
+            self._release()
 
 
 class CentralTcpSplice:
@@ -230,12 +255,26 @@ class CentralTcpSplice:
         self._wake_r, self._wake_w = socket.socketpair()
         self._wake_r.setblocking(False)
         self._wake_w.setblocking(False)
+        self._state = threading.Lock()
+        self._serving = False
+        self._closing = False
+        # Set once `listen_port` holds the bound port and the socket is listening.
+        self.listening = threading.Event()
 
     def close(self) -> None:
+        """Ask `serve` to stop. The serving thread closes the sockets itself: closing
+        the wake pipe from here would hide the wake byte from its select()."""
+        with self._state:
+            self._closing = True
+            serving = self._serving
         try:
             self._wake_w.send(b"\x01")
         except OSError:
             pass
+        if not serving:
+            self._release()
+
+    def _release(self) -> None:
         _close_quiet(self._sock)
         self._sock = None
         _close_quiet(self._wake_r)
@@ -279,16 +318,23 @@ class CentralTcpSplice:
                 self._active = max(0, self._active - 1)
 
     def serve(self, stop: threading.Event) -> None:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind((self.listen_host, self.listen_port))
-        srv.listen(min(32, max(4, self.max_clients)))
-        srv.setblocking(False)
-        self._sock = srv
-        self.listen_port = int(srv.getsockname()[1])
-        log(f"central splice listening {self.listen_host}:{self.listen_port} -> auto-negotiated primary (max={self.max_clients})")
-        sel = selectors.DefaultSelector()
+        with self._state:
+            if self._closing:
+                return
+            self._serving = True
+        srv = None
+        sel = None
         try:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind((self.listen_host, self.listen_port))
+            srv.listen(min(32, max(4, self.max_clients)))
+            srv.setblocking(False)
+            self.listen_port = int(srv.getsockname()[1])
+            self._sock = srv
+            self.listening.set()
+            log(f"central splice listening {self.listen_host}:{self.listen_port} -> auto-negotiated primary (max={self.max_clients})")
+            sel = selectors.DefaultSelector()
             sel.register(srv, selectors.EVENT_READ, data="accept")
             sel.register(self._wake_r, selectors.EVENT_READ, data="wake")
             while not stop.is_set():
@@ -317,11 +363,91 @@ class CentralTcpSplice:
                         _close_quiet(conn)
                         raise
         finally:
-            try:
-                sel.close()
-            except Exception:
-                pass
-            self.close()
+            if sel is not None:
+                try:
+                    sel.close()
+                except Exception:
+                    pass
+            _close_quiet(srv)
+            with self._state:
+                self._serving = False
+                self._closing = True
+            self._release()
+
+
+class StderrLogCap:
+    """Keep the file behind stderr (`exec ... >>file 2>&1`) from growing for ever.
+
+    At most `cap` bytes stay in `path` and the newest `cap` bytes before that in
+    `path.1`. Nothing is written per line: the size is read once per interval and
+    a rotation is one rename plus one dup2 (no line is lost, none is copied).
+    Only acts while `fd` really is `path`.
+    """
+
+    def __init__(self, path: str, cap: int = _LOG_CAP_BYTES, fd: int = 2) -> None:
+        self.path = path
+        self.cap = cap
+        self.fd = fd
+
+    def _is_path(self) -> bool:
+        try:
+            a, b = os.fstat(self.fd), os.stat(self.path)
+        except OSError:
+            return False
+        return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+    def trim_at_start(self) -> bool:
+        """An existing oversized file keeps only its newest `cap` bytes, in `path.1`."""
+        try:
+            size = os.stat(self.path).st_size
+        except OSError:
+            return False
+        if size <= self.cap or not self._is_path():
+            return False
+        tmp = f"{self.path}.1.tmp"
+        with open(self.path, "rb") as src:
+            src.seek(size - self.cap)
+            tail = src.read(self.cap)
+        nl = tail.find(b"\n")
+        if 0 <= nl < len(tail) - 1:
+            tail = tail[nl + 1 :]  # drop the line the cut went through
+        with open(tmp, "wb") as dst:
+            dst.write(tail)
+        os.replace(tmp, f"{self.path}.1")
+        os.truncate(self.path, 0)  # fd is O_APPEND: the next write lands at the new end
+        return True
+
+    def rotate_if_needed(self) -> bool:
+        try:
+            if os.fstat(self.fd).st_size <= self.cap or not self._is_path():
+                return False
+            os.replace(self.path, f"{self.path}.1")
+            new_fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        except OSError:
+            return False
+        try:
+            os.dup2(new_fd, self.fd)
+        finally:
+            os.close(new_fd)
+        return True
+
+    def serve(self, stop: threading.Event, interval: float = _LOG_CAP_CHECK_S) -> None:
+        while not stop.wait(interval):
+            self.rotate_if_needed()
+
+
+def log_cap_for_stderr(environ, fd: int = 2) -> "StderrLogCap | None":
+    """The cap for `$XIAOMIHUB_ROOT/data/log/apple-supervisor.log`, when stderr is that file.
+
+    apple-container-init.sh starts PID 1 as `>>data/log/apple-supervisor.log 2>&1`
+    with XIAOMIHUB_ROOT=/work. No other launch mode has stderr on that file, so
+    no other mode is touched (and no new environment name is read).
+    """
+    root = (environ.get("XIAOMIHUB_ROOT") or "").strip()
+    if not root:
+        return None
+    cap = StderrLogCap(os.path.join(root, "data", "log", "apple-supervisor.log"), fd=fd)
+    return cap if cap._is_path() else None
 
 
 def _run_worker(fn, name: str, stop: threading.Event, *, fatal: bool = False) -> None:
@@ -351,7 +477,6 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
     import central_pack_runtime  # noqa: E402
     import central_secondary  # noqa: E402
     import centralctl_peer  # noqa: E402
-    import dnssd_bridge  # noqa: E402
     import geek_ui  # noqa: E402
     import ha_mqtt  # noqa: E402
     import hubconf  # noqa: E402
@@ -376,7 +501,6 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
         luci_shim.close,
         geek_ui.close,
         ha_mqtt.close,
-        dnssd_bridge.close,
         central_link.close,
         centralctl_peer.close,
     ]
@@ -388,6 +512,17 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
     if not raw_geek:
         raw_geek = str(hubconf.get("local.geek_ui_port", "18086") or "18086").strip()
     geek_port = int(raw_geek) if raw_geek.isascii() and raw_geek.isdigit() and 0 <= int(raw_geek) <= 65535 else 18086
+
+    log_cap = log_cap_for_stderr(os.environ)
+    if log_cap is not None:
+        # Apple container: stderr is data/log/apple-supervisor.log on the host's disk.
+        try:
+            log_cap.trim_at_start()
+        except OSError as exc:
+            log(f"log cap: cannot trim {log_cap.path}: {exc}")
+        threads.append(
+            threading.Thread(target=log_cap.serve, args=(stop,), name="log-cap", daemon=True)
+        )
 
     try:
         # 1. OT plane (real aarch64 miio_client + helper + spec responder, or mock_ot)
@@ -511,6 +646,9 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
 
         pack_active = ot_run.vendor_ot_wanted() and central_pack_runtime.is_available()
         if pack_active:
+            import dnssd_bridge  # noqa: E402  (only a running pack needs it)
+
+            closers.append(dnssd_bridge.close)
             threads.append(
                 threading.Thread(
                     target=_run_worker,

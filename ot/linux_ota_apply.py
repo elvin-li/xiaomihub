@@ -13,6 +13,7 @@ Supervisor restarts into the updated `central_software_pack`.
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import struct
@@ -36,6 +37,11 @@ In-container Linux/HAOS OTA watcher for external/ota-apply.request."""
 _HELP_WORDS = ("-h", "--help", "help")
 _POLL_S = 2.0
 _FAIL_BACKOFF_S = 15.0
+_MAX_BACKOFF_S = 3600.0
+# Failed attempts at one request before it is moved to ota-apply.rejected.
+_MAX_ATTEMPTS = 5
+_REJECTED_NAME = "ota-apply.rejected"
+_MAX_MOUNTINFO = 1024 * 1024
 _MAX_SHEBANG_HEAD = 64
 _MAX_ELF_BYTES = 8 * 1024 * 1024
 
@@ -215,6 +221,20 @@ def _safe_extract_tar(tar_path: Path, dest_dir: Path) -> None:
                 link_target = member.linkname or ""
                 if "\x00" in link_target:
                     raise ValueError("NUL in symlink target")
+            elif member.islnk():
+                # A hard link is created on the host with os.link(dest/linkname):
+                # linkname is an archive path and must stay inside the rootfs.
+                link_name = member.linkname or ""
+                while link_name.startswith("./"):
+                    link_name = link_name[2:]
+                if not link_name or "\x00" in link_name or link_name.startswith("/"):
+                    raise ValueError(f"unsafe hard link target: {member.linkname!r}")
+                if any(p in ("", "..") for p in Path(link_name).parts):
+                    raise ValueError(f"hard link traversal in tar: {member.linkname!r}")
+                link_real = (root_real / link_name).resolve()
+                if link_real != root_real and root_real not in link_real.parents:
+                    raise ValueError(f"hard link escapes rootfs: {member.linkname!r}")
+                member.linkname = link_name
             member.name = name
             if hasattr(tarfile, "fully_trusted_filter"):
                 tf.extract(member, path=dest_dir, set_attrs=False, filter="fully_trusted")
@@ -260,6 +280,44 @@ def patch_rootfs_shebangs(rootfs: Path) -> int:
     return patched
 
 
+def _mount_points() -> set[str]:
+    """Mount points of this mount namespace (a bind of the same filesystem has the same st_dev)."""
+    out: set[str] = set()
+    raw = _read_file_capped(Path("/proc/self/mountinfo"), _MAX_MOUNTINFO)
+    for line in raw.decode("utf-8", "replace").splitlines():
+        fields = line.split(" ")
+        if len(fields) > 4:
+            mp = fields[4]
+            for esc, ch in (("\\040", " "), ("\\011", "\t"), ("\\012", "\n"), ("\\134", "\\")):
+                mp = mp.replace(esc, ch)
+            out.add(mp)
+    return out
+
+
+def _rmtree_confined(path: Path) -> None:
+    """`shutil.rmtree` that refuses a tree holding a mount point.
+
+    The live rootfs carries the entrypoint's bind mounts (`data` is a bind of
+    /data itself); once it is renamed to `.prev`, rmtree would walk through
+    them and delete the volume.
+    """
+    if path.is_symlink():
+        raise OSError(f"refusing to remove symlink {path}")
+    real = os.path.realpath(path)
+    for mp in _mount_points():
+        if mp == real or mp.startswith(real.rstrip(os.sep) + os.sep):
+            raise OSError(f"refusing to remove {path}: {mp} is a mount point")
+    top_dev = os.lstat(real).st_dev
+    for dirpath, dirnames, _files in os.walk(real, followlinks=False):
+        for name in dirnames:
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full):
+                continue
+            if os.path.ismount(full) or os.lstat(full).st_dev != top_dev:
+                raise OSError(f"refusing to remove {path}: {full} is a mount point")
+    shutil.rmtree(real)
+
+
 def apply_package_to_rootfs(pkg_path: Path, rootfs_dir: Path) -> Path:
     """Unpack OCI `.tar.xz` package and atomically swap into `rootfs_dir`."""
     rootfs_dir = rootfs_dir.resolve()
@@ -268,7 +326,7 @@ def apply_package_to_rootfs(pkg_path: Path, rootfs_dir: Path) -> Path:
     next_dir = parent / f"{rootfs_dir.name}.next"
     prev_dir = parent / f"{rootfs_dir.name}.prev"
     if next_dir.exists():
-        shutil.rmtree(next_dir)
+        _rmtree_confined(next_dir)
 
     with tempfile.TemporaryDirectory(prefix=".xh-ota-stage-", dir=str(parent)) as stage:
         flat_tar = Path(stage) / "rootfs.tar"
@@ -279,10 +337,20 @@ def apply_package_to_rootfs(pkg_path: Path, rootfs_dir: Path) -> Path:
     patch_rootfs_shebangs(next_dir)
 
     if prev_dir.exists():
-        shutil.rmtree(prev_dir)
-    if rootfs_dir.exists():
+        _rmtree_confined(prev_dir)
+    moved = rootfs_dir.exists()
+    if moved:
         os.replace(rootfs_dir, prev_dir)
-    os.replace(next_dir, rootfs_dir)
+    try:
+        os.replace(next_dir, rootfs_dir)
+    except OSError:
+        if moved:
+            # put the live tree back: it holds the entrypoint's mounts
+            try:
+                os.replace(prev_dir, rootfs_dir)
+            except OSError:
+                pass
+        raise
     return rootfs_dir
 
 
@@ -317,11 +385,14 @@ def process_once(
     data_root: Path,
     rootfs_dir: Path,
     external_dir: Path | None = None,
+    say=None,
 ) -> str:
     """Process one pending `ota-apply.request` if present.
 
-    Returns `'none'`, `'applied'`, or `'failed'`.
+    Returns `'none'`, `'applied'`, or `'failed'`. `say` takes the log lines
+    (default: log); watch_forever hands in a filter that drops repeats.
     """
+    say = log if say is None else say
     ext = external_dir if external_dir is not None else (data_root / "external")
     req_path = ext / "ota-apply.request"
     if not req_path.exists() and not req_path.is_symlink():
@@ -329,7 +400,7 @@ def process_once(
 
     req_obj = ota_apply.read_request(req_path)
     if req_obj is None:
-        log("invalid or unreadable ota-apply.request; removing")
+        say("invalid or unreadable ota-apply.request; removing")
         try:
             req_path.unlink()
         except OSError:
@@ -338,16 +409,16 @@ def process_once(
 
     pkg_field = req_obj.get("package")
     if not isinstance(pkg_field, str) or not pkg_field.strip():
-        log("ota-apply.request missing package string")
+        say("ota-apply.request missing package string")
         return "failed"
 
     pkg_host = _resolve_data_package(pkg_field, data_root)
     if pkg_host is None:
-        log(f"refused or missing OTA package: {pkg_field!r}")
+        say(f"refused or missing OTA package: {pkg_field!r}")
         return "failed"
 
     try:
-        log(f"applying {pkg_host.name} into {rootfs_dir}")
+        say(f"applying {pkg_host.name} into {rootfs_dir}")
         apply_package_to_rootfs(pkg_host, rootfs_dir)
         try:
             req_path.unlink()
@@ -356,8 +427,27 @@ def process_once(
         log("OTA rootfs updated successfully")
         return "applied"
     except Exception as exc:  # noqa: BLE001
-        log(f"OTA apply failed: {type(exc).__name__}: {exc}")
+        say(f"OTA apply failed: {type(exc).__name__}: {exc}")
         return "failed"
+
+
+def _payload_key(path: Path) -> str:
+    obj = ota_apply.read_request(path)
+    return json.dumps(obj, sort_keys=True, default=str) if obj is not None else ""
+
+
+def _reject(req: Path, key: str) -> bool:
+    """Move the request aside (only while it still holds `key`). True if it is gone."""
+    if _payload_key(req) != key:
+        return True  # replaced by a newer request, or already gone: leave it
+    target = req.with_name(_REJECTED_NAME)
+    try:
+        os.replace(req, target)
+    except OSError as exc:
+        log(f"cannot move {req.name} aside: {exc}")
+        return False
+    log(f"giving up on {req.name} after {_MAX_ATTEMPTS} failed attempts; moved to {target.name}")
+    return True
 
 
 def watch_forever(
@@ -370,17 +460,50 @@ def watch_forever(
     ext = external_dir if external_dir is not None else (data_root / "external")
     req = ext / "ota-apply.request"
     log(f"watching {req} -> {rootfs_dir}")
+    # Failures of the payload now in the file, and the lines already said about
+    # it; both start over when a different payload arrives.
+    failing = ""
+    fails = 0
+    said: set[str] = set()
+    given_up = ""  # a payload that could not be moved aside: never tried again
+
+    def say(msg: str) -> None:
+        if msg not in said:
+            said.add(msg)
+            log(msg)
+
     while not stop.is_set():
-        status = "none"
+        wait_s = _POLL_S
         if req.exists() or req.is_symlink():
-            status = process_once(data_root, rootfs_dir, ext)
+            key = _payload_key(req)
+            if key and key == given_up:
+                stop.wait(_POLL_S)
+                continue
+            if key != failing:
+                failing, fails = key, 0
+                said.clear()
+            status = process_once(data_root, rootfs_dir, ext, say=say)
             if status == "applied":
                 if callable(on_applied):
                     on_applied()
                 else:
                     stop.set()
                 return
-        stop.wait(_FAIL_BACKOFF_S if status == "failed" else _POLL_S)
+            if status == "failed" and not key:
+                failing, fails = "", 0
+                wait_s = _FAIL_BACKOFF_S  # unreadable request: process_once removed it
+            elif status == "failed":
+                fails += 1
+                if fails >= _MAX_ATTEMPTS:
+                    failing, fails = "", 0
+                    if not _reject(req, key):
+                        given_up = key
+                    wait_s = _POLL_S
+                else:
+                    wait_s = min(_FAIL_BACKOFF_S * 2 ** (fails - 1), _MAX_BACKOFF_S)
+        else:
+            failing, fails, given_up = "", 0, ""
+        stop.wait(wait_s)
 
 
 def main(argv: list[str] | None = None) -> int:

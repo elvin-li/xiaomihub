@@ -98,10 +98,9 @@ class AppleSupervisorTests(unittest.TestCase):
         st = threading.Thread(target=splice.serve, args=(stop,), daemon=True)
         st.start()
 
-        deadline = time.monotonic() + 3.0
-        while splice._sock is None and time.monotonic() < deadline:
-            time.sleep(0.02)
-        self.assertIsNotNone(splice._sock)
+        # listen_port is 0 until serve() has bound; wait for the Event, never poll _sock
+        self.assertTrue(splice.listening.wait(3.0), "splice never started listening")
+        self.assertNotEqual(splice.listen_port, 0)
 
         try:
             with socket.create_connection(("127.0.0.1", splice.listen_port), timeout=2.0) as c1:
