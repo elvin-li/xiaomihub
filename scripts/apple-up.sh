@@ -236,6 +236,7 @@ do_up() {
     --cpus 2 \
     --memory 384M \
     -p "127.0.0.1:${LUCI_PORT_OUT}:18088" \
+    -p "127.0.0.1:18089:18089" \
     -p "127.0.0.1:${GEEK_PORT_OUT}:18086" \
     -p "127.0.0.1:28873:18873" \
     -p "127.0.0.1:18884:18883"
@@ -263,6 +264,7 @@ do_up() {
   echo "  geek UI:      http://${LAN_IP}:${GEEK_PORT_OUT} (local http://127.0.0.1:${GEEK_PORT_OUT})"
   echo "  luci shim:    http://${LAN_IP}:${LUCI_PORT_OUT}/cgi-bin/luci/api/xqsystem/init_info"
   echo "  identity:     http://${LAN_IP}:${LUCI_PORT_OUT}/identity"
+  echo "  unihome link: tcp://127.0.0.1:18089 (loopback fast-link)"
   echo "  central TLS:  ${LAN_IP}:18883 -> ${LIVE_CENTRAL}:18883 (auto-negotiated)"
   echo "  miio UDP:     ${LAN_IP}:54321/udp (real miio_client)"
   echo "  backup hub:   auto-negotiated mTLS -> ${LIVE_CENTRAL}:18883 (secondary)"

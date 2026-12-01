@@ -1149,6 +1149,12 @@ class BleGatewayState:
                         f"mapped Mesh child pdid={dev.pdid} ele={dev.ele_num} "
                         f"type={dev.mesh_type} total_mesh={len(self.mesh.devices_by_did)}"
                     )
+                    unihome_link.server().publish_mesh_props(
+                        did=dev.did,
+                        pdid=dev.pdid,
+                        rssi=dev.last_rssi,
+                        props=[],
+                    )
                     if dev.last_keepalive <= 0.0 and wall_ts > 0:
                         dev.last_keepalive = now
                         rid = self.next_id()
@@ -1534,6 +1540,7 @@ class BleGatewayState:
                         offline_s=dev_off,
                     )
                     log(f"authorized BLE child pdid={pdid} spec={int(spec_sup)} rssi={seen_rssi} total_authed={len(self.authed)}")
+                    unihome_link.server().register_ble_device(did=did, pdid=pdid, rssi=seen_rssi)
                     if wall_ts > 0:
                         first_ka_items.append({"did": did, "rssi": seen_rssi, "ts": wall_ts})
                 self.denied.pop(mac, None)

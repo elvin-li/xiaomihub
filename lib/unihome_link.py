@@ -642,6 +642,25 @@ class UniHomeLinkServer:
         return dev, True
 
     # ---- Feed hooks (called by ot/ble_gateway.py alongside ha_mqtt) --------
+    def register_ble_device(self, *, did: str, pdid: int, rssi: int = -128) -> None:
+        if not did or _is_offline():
+            return
+        with self._lock:
+            if not self._cfg["enabled"]:
+                return
+            _dev, is_new = self._ensure_device_locked(
+                did=did,
+                model=f"miot.ble.{pdid}" if pdid else "miot.ble",
+                name=f"BLE {pdid}" if pdid else "BLE Device",
+                protocol="ble",
+                writable=False,
+                extra={"pdid": int(pdid), "rssi": int(rssi)},
+            )
+            if is_new:
+                self._broadcast_locked(DEVICES, [d.to_record() for d in self._devices.values()])
+        if is_new:
+            self._wake()
+
     def publish_mibeacon(
         self,
         *,
