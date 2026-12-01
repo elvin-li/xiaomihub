@@ -19,7 +19,6 @@ import os
 import selectors
 import signal
 import socket
-import sqlite3
 import stat
 import sys
 import threading
@@ -236,6 +235,8 @@ def _synced_room_locale() -> str:
     if not db_path.is_file() or db_path.is_symlink():
         return ""
     uri = f"file:{urllib.parse.quote(str(db_path))}?mode=ro"
+    import sqlite3  # only this path needs it; ~0.4 MiB stays out of PID 1
+
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=0.5)
         try:
