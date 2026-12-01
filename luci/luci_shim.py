@@ -2224,89 +2224,142 @@ IDENTITY_HTML = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>填写身份与蓝牙配置</title>
 <style>
-  :root { color-scheme: light dark; --accent: #1769e0; --focus: #d35400; }
-  body { font: 15px/1.45 -apple-system, BlinkMacSystemFont, sans-serif; margin: 28px auto; max-width: 42rem; padding: 0 16px 40px; }
-  h1 { font-size: 1.3rem; font-weight: 600; margin: 0 0 8px; }
-  h2 { font-size: 1.1rem; font-weight: 600; margin: 0 0 8px; }
-  p, label, legend, .hint { color: CanvasText; }
-  .hint { opacity: .74; font-size: 13px; margin: 0 0 14px; }
-  .warn { font-size: 13px; margin: 4px 0 8px; padding: 10px 12px; border-radius: 6px; border: 1px solid color-mix(in srgb, #b45309 45%, Canvas); background: color-mix(in srgb, #f59e0b 12%, Canvas); }
-  .card { margin-top: 24px; padding-top: 20px; border-top: 1px solid color-mix(in srgb, CanvasText 16%, Canvas); }
-  .auth-bar { margin: 0 0 18px; padding: 12px 14px; border-radius: 8px; border: 1px solid color-mix(in srgb, CanvasText 18%, Canvas); background: color-mix(in srgb, CanvasText 4%, Canvas); }
+  :root { color-scheme: light dark; --bg:#f3f5f9; --card:#fff; --text:#18202c; --muted:#556070; --line:#c9d1dc; --edge:#7a8595; --accent:#1457c8; --ink:#fff; --ok:#16692f; --ok-bg:#e7f6ec; --err:#b3261e; --err-bg:#fdecea; --warn:#6f3a00; --warn-bg:#fff3dc; --soft:#eef1f6; --track:#6f7a8b; --focus:#b54708; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0e1319; --card:#161c25; --text:#e8edf4; --muted:#9ba8ba; --line:#364152; --edge:#66758a; --accent:#7db0ff; --ink:#0a1626; --ok:#6fd696; --ok-bg:#12281b; --err:#ff9a8f; --err-bg:#321816; --warn:#f5cd84; --warn-bg:#2a2110; --soft:#1d2530; --track:#7d8a9d; --focus:#ffb454; }
+  }
+  * { box-sizing: border-box; }
+  body { font: 15px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; margin: 0; background: var(--bg); color: var(--text); -webkit-text-size-adjust: 100%; }
+  .wrap { max-width: 50rem; margin: 0 auto; padding: 0 16px 48px; }
+  .top { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 22px 0 6px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-size: 1.15rem; font-weight: 700; margin: 0; }
+  .brand small { display: block; font-size: 13px; font-weight: 400; color: var(--muted); }
+  .top nav { display: flex; gap: 6px; flex-wrap: wrap; margin-left: auto; }
+  .top nav a { color: var(--accent); font-size: 13px; text-decoration: none; padding: 5px 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--card); }
+  .top nav a:hover { border-color: var(--accent); }
+  svg { width: 20px; height: 20px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  .brand svg { width: 34px; height: 34px; padding: 6px; border-radius: 10px; background: var(--accent); color: var(--ink); }
+  h1, h2 { font-size: 1.15rem; font-weight: 650; margin: 0 0 4px; display: flex; align-items: center; gap: 8px; }
+  h1 svg, h2 svg { color: var(--accent); }
+  p, label, legend { color: var(--text); }
+  code { font-size: .92em; padding: 1px 5px; border-radius: 4px; background: var(--soft); overflow-wrap: anywhere; }
+  .hint { color: var(--muted); font-size: 13px; margin: 0 0 14px; }
+  .card { margin-top: 18px; padding: 20px; border-radius: 14px; border: 1px solid var(--line); background: var(--card); box-shadow: 0 1px 2px rgba(0,0,0,.04); }
+  .auth-bar { margin-top: 18px; padding: 16px 20px; border-radius: 14px; border: 2px solid var(--accent); background: var(--card); }
   .auth-bar[hidden] { display: none; }
-  form { display: grid; gap: 12px; }
-  fieldset { display: grid; gap: 10px; margin: 0; padding: 12px; border-radius: 8px; border: 1px solid color-mix(in srgb, CanvasText 16%, Canvas); }
-  legend { font-size: 13px; font-weight: 600; padding: 0 6px; }
-  .field { display: grid; gap: 4px; font-size: 13px; }
-  .field-hint { opacity: .68; font-size: 12px; }
-  label { display: grid; gap: 4px; font-size: 13px; }
-  input[type=text], input[type=password], input[type=number] {
-    font: inherit; font-size: max(1rem, 1em); padding: 8px 10px;
-    border: 1px solid color-mix(in srgb, CanvasText 24%, Canvas);
-    border-radius: 6px; background: Canvas; color: CanvasText; box-sizing: border-box;
-  }
-  input:focus-visible, button:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
-  input:user-invalid { border-color: #b42318; }
-  input[type="checkbox"][switch] { accent-color: var(--accent); margin: 0; cursor: pointer; }
-  input[type="checkbox"][switch]:focus-visible { outline: 3px solid var(--focus); outline-offset: 4px; }
-  .switch-row { display: flex; gap: 10px; align-items: center; }
-  .switch-row label { display: inline; font-size: 14px; font-weight: 500; cursor: pointer; }
-  .grid-2 { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); }
-  .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
-  button {
-    font: inherit; font-size: max(1rem, 1em); padding: 8px 14px; min-height: 40px;
-    border-radius: 6px; border: 1px solid color-mix(in srgb, CanvasText 25%, Canvas);
-    background: Canvas; color: CanvasText; cursor: pointer;
-  }
-  button.primary { background: color-mix(in srgb, CanvasText 88%, Canvas); color: Canvas; border-color: transparent; }
+  .warn { font-size: 13px; margin: 4px 0 12px; padding: 10px 12px; border-radius: 8px; color: var(--warn); border: 1px solid var(--warn); background: var(--warn-bg); }
+  form { display: grid; gap: 14px; }
+  fieldset { display: grid; gap: 12px; margin: 0; padding: 14px; min-width: 0; border-radius: 10px; border: 1px solid var(--line); background: var(--soft); }
+  legend { font-size: 13px; font-weight: 650; padding: 0 6px; }
+  .field { display: grid; gap: 4px; align-content: start; min-width: 0; font-size: 13px; }
+  .field-hint { color: var(--muted); font-size: 12px; }
+  label { font-size: 13px; font-weight: 500; }
+  input[type=text], input[type=password], input[type=number] { font: inherit; font-size: max(1rem, 1em); width: 100%; min-height: 42px; padding: 8px 10px; border: 1px solid var(--edge); border-radius: 8px; background: var(--card); color: var(--text); }
+  input::placeholder { color: var(--muted); opacity: 1; }
+  input:hover { border-color: var(--text); }
+  :is(input, button, a):focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+  input:user-invalid { border-color: var(--err); }
+  input[type=checkbox] { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); cursor: pointer; flex: none; }
+  input[switch] { appearance: none; -webkit-appearance: none; width: 42px; height: 24px; border-radius: 12px; background: var(--track); position: relative; transition: background .15s; }
+  input[switch]::before { content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: #fff; transition: transform .15s; }
+  input[switch]:checked { background: var(--accent); }
+  input[switch]:checked::before { transform: translateX(18px); background: var(--ink); }
+  .switch-row { display: flex; gap: 12px; align-items: center; }
+  .switch-row label, .check { font-size: 14px; font-weight: 500; cursor: pointer; display: flex; gap: 10px; align-items: center; }
+  .grid-2 { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); }
+  .g3 { grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .full { grid-column: 1 / -1; }
+  .grow { flex: 1 1 14rem; }
+  .end { align-self: end; }
+  button { font: inherit; font-size: max(1rem, 1em); font-weight: 500; padding: 8px 16px; min-height: 42px; border-radius: 8px; border: 1px solid var(--edge); background: var(--card); color: var(--text); cursor: pointer; }
+  button:hover { border-color: var(--text); }
+  button.primary { background: var(--accent); color: var(--ink); border-color: var(--accent); }
+  button.primary:hover { filter: brightness(1.08); }
+  button.danger { color: var(--err); border-color: var(--err); }
   button:disabled { opacity: .55; cursor: wait; }
-  #msg, #ble-msg, #ha-msg, #auth-msg { min-height: 1.4em; font-size: 13px; margin: 0; }
-  .ok { color: #1b7f3a; }
-  .err { color: #b42318; }
+  .status { margin: 0; padding: 8px 12px; border-radius: 8px; border-left: 4px solid var(--accent); background: var(--soft); color: var(--text); font-size: 13px; overflow-wrap: anywhere; }
+  .status:empty, .msg:empty { padding: 0; border: 0; min-height: 0; }
+  .msg { margin: 0; padding: 8px 12px; border-radius: 8px; font-size: 14px; overflow-wrap: anywhere; }
+  .msg.ok { color: var(--ok); background: var(--ok-bg); }
+  .msg.err { color: var(--err); background: var(--err-bg); }
+  .msg.ok::before { content: "\2713\00a0"; }
+  .msg.err::before { content: "\26A0\00a0"; }
+  @media (max-width: 520px) {
+    .wrap { padding: 0 12px 40px; }
+    .card, .auth-bar { padding: 16px 14px; }
+    .top nav { margin-left: 0; }
+    .row > button { flex: 1 1 auto; }
+  }
+  @media (pointer: coarse) { button, input[type=text], input[type=password], input[type=number] { min-height: 46px; } }
+  @media (prefers-reduced-motion: reduce) { input[switch], input[switch]::before { transition: none; } }
 </style>
 </head>
 <body>
+<div class="wrap">
+<header class="top">
+  <p class="brand"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="2.5"/><path d="M12 3v6.5M12 14.5V21M3.5 8l6.3 3.6M14.2 12.4l6.3 3.6M20.5 8l-6.3 3.6M9.8 12.4L3.5 16"/></svg><span>XiaomiHub 管理<small>身份 · Mesh · 蓝牙网关 · Home Assistant</small></span></p>
+  <nav aria-label="页面分区">
+    <a href="#sec-identity">身份</a>
+    <a href="#sec-mesh">Mesh</a>
+    <a href="#sec-ble">蓝牙网关</a>
+    <a href="#sec-mesh2">Mesh 2.0</a>
+    <a href="#sec-ha">HA MQTT</a>
+  </nav>
+</header>
+
 <section class="auth-bar" id="auth-box" hidden aria-labelledby="auth-heading">
-  <h2 id="auth-heading">管理密码解锁</h2>
+  <h2 id="auth-heading"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>管理密码解锁</h2>
   <p class="hint">通过局域网或容器端口映射保存配置时，需先用管理密码解锁当前标签页（默认见 hub.yaml <code>identity.default_admin_password</code>）。</p>
   <form id="auth-form" method="POST" aria-labelledby="auth-heading">
     <div class="row">
-      <label for="auth-pwd" style="flex:1 1 14rem;">管理密码
+      <div class="field grow">
+        <label for="auth-pwd">管理密码</label>
         <input id="auth-pwd" name="admin_password" type="password" autocomplete="current-password" required>
-      </label>
-      <button class="primary" type="submit" id="auth-btn" style="align-self:end;">解锁</button>
+      </div>
+      <button class="primary end" type="submit" id="auth-btn">解锁</button>
     </div>
-    <p id="auth-msg" role="status" aria-live="polite"></p>
+    <p id="auth-msg" class="msg" role="status" aria-live="polite"></p>
   </form>
 </section>
 
-<h1 id="identity-heading">填写身份</h1>
-<p class="hint">本机 miio_client 身份。只写本机 sidecar 的身份槽，给 ot_service 的 <code>request_dinfo</code> 用。请填写独立备用路由器的身份，切勿填写正在服役的主路由 DID / 密钥。密钥不会出现在页面回显里。</p>
-<form id="f" action="/api/save" method="POST" aria-labelledby="identity-heading">
-  <label>DID <input name="did" type="text" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="备用路由的 DID，不要填生产主路由 DID"></label>
-  <label>型号 <input name="model" type="text" value="xiaomi.router.rd08" autocorrect="off" autocapitalize="none" spellcheck="false"></label>
-  <label>厂商 <input name="vendor" type="text" value="xiaomi" autocorrect="off" autocapitalize="none" spellcheck="false"></label>
-  <label>WAN MAC <input name="mac" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="aa:bb:cc:dd:ee:ff"></label>
-  <label>来源主机 <input name="source_host" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="备用路由 IP（切勿填生产主路由 IP）"></label>
-  <label>miot_key（出厂，可留空保持原值）<input name="miot_key" type="password" autocomplete="new-password"></label>
-  <label>token（可留空保持原值）<input name="token" type="password" autocomplete="new-password"></label>
-  <label>管理密码（米家绑定要填这个；留空保持原值；默认见 hub.yaml <code>identity.default_admin_password</code>）<input name="luci_password" type="password" autocomplete="new-password"></label>
-  <div class="row">
-    <label class="row"><input name="bound" type="checkbox"> 已绑定米家</label>
-  </div>
-  <p class="hint" id="flags"></p>
-  <p class="hint" id="mesh-flags"></p>
-  <div class="row">
-    <button class="primary" type="submit" id="id-save">写入 identity/current</button>
-    <button type="button" id="reload">重新载入</button>
-    <button type="button" id="mesh-reset">重置 Mesh</button>
-    <button type="button" id="show-auth">管理解锁</button>
-  </div>
-  <p id="msg" role="status" aria-live="polite"></p>
-</form>
+<section class="card" id="sec-identity" aria-labelledby="identity-heading">
+  <h1 id="identity-heading"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="11" r="2"/><path d="M14 10h4M14 14h4M6.5 16c.6-1.3 4.4-1.3 5 0"/></svg>填写身份</h1>
+  <p class="hint">本机 miio_client 身份。只写本机 sidecar 的身份槽，给 ot_service 的 <code>request_dinfo</code> 用。请填写独立备用路由器的身份，切勿填写正在服役的主路由 DID / 密钥。密钥不会出现在页面回显里。</p>
+  <form id="f" action="/api/save" method="POST" aria-labelledby="identity-heading">
+    <div class="grid-2">
+      <div class="field"><label for="id-did">DID</label><input id="id-did" name="did" type="text" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="备用路由的 DID，不要填生产主路由 DID"></div>
+      <div class="field"><label for="id-mac">WAN MAC</label><input id="id-mac" name="mac" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="aa:bb:cc:dd:ee:ff"></div>
+      <div class="field"><label for="id-model">型号</label><input id="id-model" name="model" type="text" value="xiaomi.router.rd08" autocorrect="off" autocapitalize="none" spellcheck="false"></div>
+      <div class="field"><label for="id-vendor">厂商</label><input id="id-vendor" name="vendor" type="text" value="xiaomi" autocorrect="off" autocapitalize="none" spellcheck="false"></div>
+      <div class="field full"><label for="id-source-host">来源主机</label><input id="id-source-host" name="source_host" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="备用路由 IP（切勿填生产主路由 IP）"></div>
+    </div>
+    <fieldset>
+      <legend>密钥与口令</legend>
+      <div class="grid-2">
+        <div class="field"><label for="id-miot-key">miot_key（出厂，可留空保持原值）</label><input id="id-miot-key" name="miot_key" type="password" autocomplete="new-password"></div>
+        <div class="field"><label for="id-token">token（可留空保持原值）</label><input id="id-token" name="token" type="password" autocomplete="new-password"></div>
+        <div class="field full"><label for="id-luci-pwd">管理密码（米家绑定要填这个；留空保持原值；默认见 hub.yaml <code>identity.default_admin_password</code>）</label><input id="id-luci-pwd" name="luci_password" type="password" autocomplete="new-password"></div>
+      </div>
+    </fieldset>
+    <div class="row"><label class="check" for="id-bound"><input id="id-bound" name="bound" type="checkbox"> 已绑定米家</label></div>
+    <p class="status" id="flags"></p>
+    <fieldset id="sec-mesh">
+      <legend>Mesh 角色</legend>
+      <p class="status" id="mesh-flags"></p>
+      <div class="row"><button type="button" id="mesh-reset" class="danger">重置 Mesh</button></div>
+    </fieldset>
+    <div class="row">
+      <button class="primary" type="submit" id="id-save">写入 identity/current</button>
+      <button type="button" id="reload">重新载入</button>
+      <button type="button" id="show-auth">管理解锁</button>
+    </div>
+    <p id="msg" class="msg" role="status" aria-live="polite"></p>
+  </form>
+</section>
 
-<section class="card" aria-labelledby="ble-heading">
-  <h2 id="ble-heading">蓝牙网关与 BLE Mesh 1.0 / 2.0</h2>
+<section class="card" id="sec-ble" aria-labelledby="ble-heading">
+  <h2 id="ble-heading"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M7 7l10 10-5 4V3l5 4L7 17"/></svg>蓝牙网关与 BLE Mesh 1.0 / 2.0</h2>
   <p class="hint">配置实时生效，无需重启容器（仅写入 <code>data/local/ble-gateway.json</code>，不改写 <code>hub.yaml</code>）。普通蓝牙广播补盲默认开启，BLE Mesh 代理与代配网默认关闭。</p>
   <form id="ble-form" action="/api/ble-gateway" method="POST" aria-labelledby="ble-heading">
     <div class="switch-row">
@@ -2315,7 +2368,7 @@ IDENTITY_HTML = """<!DOCTYPE html>
     </div>
     <fieldset>
       <legend>普通蓝牙（MiBeacon）参数</legend>
-      <div class="grid-2">
+      <div class="grid-2 g3">
         <div class="field">
           <label for="ble-rssi">最小信号阈值 RSSI (dBm)</label>
           <input id="ble-rssi" name="rssi_min" type="number" inputmode="numeric" min="-120" max="-30" step="1" value="-95" aria-describedby="ble-rssi-hint" required>
@@ -2334,7 +2387,7 @@ IDENTITY_HTML = """<!DOCTYPE html>
       </div>
     </fieldset>
 
-    <div class="switch-row" style="margin-top:6px;">
+    <div id="sec-mesh2" class="switch-row">
       <input id="mesh-enabled" name="mesh_enabled" type="checkbox" switch>
       <label for="mesh-enabled">启用 BLE Mesh 1.0 / 2.0 代理通道（实验性 GATT Proxy 0x1828，默认关闭）</label>
     </div>
@@ -2358,25 +2411,25 @@ IDENTITY_HTML = """<!DOCTYPE html>
         <input id="mesh-filter" name="mesh_proxy_filter" type="text" maxlength="64" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="mesh-filter-hint" placeholder="留空自动选择信号最强的本家 0x1828 代理节点">
         <span id="mesh-filter-hint" class="field-hint">可填代理设备名称或本地标识子串（最多 64 字符），留空自动选择。</span>
       </div>
-      <div class="switch-row" style="margin-top:4px;">
+      <div class="switch-row">
         <input id="mesh-prov-enabled" name="mesh_prov_enabled" type="checkbox" switch>
         <label for="mesh-prov-enabled">允许网关代理新 Mesh 设备入网（实验性 0xFE95 GATT 安全配网，默认关闭）</label>
       </div>
       <p class="field-hint">需同时开启 BLE Mesh 代理通道。支持标准 GATT 安全认证（pb_type=2）的 Mesh 1.0/2.0 灯具与开关；macOS 不支持纯广播 PSK 配网（pb_type=1）。家里已有硬件中枢时建议保持关闭。</p>
     </fieldset>
 
-    <p class="hint" id="ble-status" role="status" aria-live="polite" style="margin:0;"></p>
-    <p class="hint" id="mesh-status" role="status" aria-live="polite" style="margin:0;"></p>
+    <p class="status" id="ble-status" role="status" aria-live="polite"></p>
+    <p class="status" id="mesh-status" role="status" aria-live="polite"></p>
     <div class="row">
       <button class="primary" type="submit" id="ble-save">保存蓝牙配置</button>
       <button type="button" id="ble-reload">刷新蓝牙状态</button>
     </div>
-    <p id="ble-msg" role="status" aria-live="polite"></p>
+    <p id="ble-msg" class="msg" role="status" aria-live="polite"></p>
   </form>
 </section>
 
-<section class="card" aria-labelledby="ha-heading">
-  <h2 id="ha-heading">Home Assistant 本地直连（MQTT 自动发现）</h2>
+<section class="card" id="sec-ha" aria-labelledby="ha-heading">
+  <h2 id="ha-heading"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 11l8-7 8 7v8a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1z"/></svg>Home Assistant 本地直连（MQTT 自动发现）</h2>
   <p class="hint">可选开启。将本机解密后的米家蓝牙传感器/无线开关事件在局域网内 &lt;5ms 直接推送到 Home Assistant（支持 MQTT Auto-Discovery 自动建实体与 BLE Mesh 2.0 本地反向控制），断外网同样可用。默认关闭（零线程、零连接）。</p>
   <form id="ha-form" action="/api/ha-bridge" method="POST" aria-labelledby="ha-heading">
     <div class="switch-row">
@@ -2396,8 +2449,6 @@ IDENTITY_HTML = """<!DOCTYPE html>
           <input id="ha-port" name="port" type="number" inputmode="numeric" min="1" max="65535" step="1" value="1883" aria-describedby="ha-port-hint" required>
           <span id="ha-port-hint" class="field-hint">默认 1883（TLS 常为 8883）。</span>
         </div>
-      </div>
-      <div class="grid-2">
         <div class="field">
           <label for="ha-user">用户名（可选）</label>
           <input id="ha-user" name="username" type="text" maxlength="128" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false">
@@ -2426,14 +2477,15 @@ IDENTITY_HTML = """<!DOCTYPE html>
         </div>
       </div>
     </fieldset>
-    <p class="hint" id="ha-status" role="status" aria-live="polite" style="margin:0;"></p>
+    <p class="status" id="ha-status" role="status" aria-live="polite"></p>
     <div class="row">
       <button class="primary" type="submit" id="ha-save">保存 HA 桥接配置</button>
       <button type="button" id="ha-reload">刷新 HA 状态</button>
     </div>
-    <p id="ha-msg" role="status" aria-live="polite"></p>
+    <p id="ha-msg" class="msg" role="status" aria-live="polite"></p>
   </form>
 </section>
+</div>
 
 <script>
 const $ = (n) => document.querySelector(n);

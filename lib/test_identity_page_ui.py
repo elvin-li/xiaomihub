@@ -37,10 +37,12 @@ OLD_IDS = frozenset({
 })
 
 # The identity form's inputs had no id (the script reads them by name), so a
-# <label for> needs one. These are the only ids a restyle may add.
+# <label for> needs one; the sec-* ids are the targets of the page's section
+# links. These are the only ids a restyle may add.
 ALLOWED_NEW_IDS = frozenset({
     "id-did", "id-model", "id-vendor", "id-mac", "id-source-host",
     "id-miot-key", "id-token", "id-luci-pwd", "id-bound",
+    "sec-identity", "sec-mesh", "sec-ble", "sec-mesh2", "sec-ha",
 })
 
 FORMS = {
