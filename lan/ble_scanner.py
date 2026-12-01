@@ -59,6 +59,9 @@ _MAX_DEDUP_ENTRIES = 512
 _RETRY_SLEEP_S = 10.0
 _CONFIG_POLL_S = 2.0
 _STATUS_FLUSH_S = 30.0
+# `frames_tx` grows with every forwarded frame, so a write for it alone is the
+# one that used to happen every 30 s forever; it is refreshed this often instead.
+_STATUS_FRAMES_S = 120.0
 _PROXY_STALE_S = 60.0
 _MAX_PROXIES = 32
 _MAX_FE95_DEVS = 64
@@ -225,6 +228,37 @@ def _trim_seen_devices(scanner: object) -> int:
     dropped = len(seen)
     seen.clear()
     return dropped
+
+
+class _StatusGate:
+    """Decide when `ble-scanner-status.json` is rewritten and which `frames_tx` it carries.
+
+    A write is due at once when `dirty` is set or `state` (error text, proxy link) differs
+    from the last write; otherwise every `flush_s`, as before (ble_config skips the disk
+    write when the bytes are unchanged, and a deleted file comes back). Only `frames_tx`
+    is held back: unless a write is forced by a state change it keeps the value written
+    last, and moves on at most every `frames_s`.
+    """
+
+    def __init__(self, flush_s: float = _STATUS_FLUSH_S, frames_s: float = _STATUS_FRAMES_S) -> None:
+        self._flush_s = flush_s
+        self._frames_s = frames_s
+        self._last_ts: float | None = None
+        self._state: object = None
+        self._frames = 0
+        self._frames_ts = 0.0
+
+    def due(self, now: float, forwarded: int, state: object, dirty: bool = False) -> int | None:
+        """Return the `frames_tx` to write now, or None when no write is due."""
+        changed = dirty or self._last_ts is None or state != self._state
+        if not changed and (now - self._last_ts) < self._flush_s:  # type: ignore[operator]
+            return None
+        if changed or (now - self._frames_ts) >= self._frames_s:
+            self._frames = forwarded
+            self._frames_ts = now
+        self._state = state
+        self._last_ts = now
+        return self._frames
 
 
 async def _get_or_wake(queue: "asyncio.Queue", wake: asyncio.Event):
@@ -687,7 +721,7 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
         async with scanner:
             log(f"CoreBluetooth/BlueZ passive scan active -> {target[0]}:{target[1]}")
             last_cfg_ts = time.monotonic()
-            last_status_ts = 0.0
+            gate = _StatusGate()
             while not stop.is_set():
                 await asyncio.sleep(1.0)
                 _trim_seen_devices(scanner)
@@ -711,17 +745,19 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                         cutoff = now - _FE95_DEV_STALE_S
                         for m in [k for k, v in fe95_devices.items() if v[1] < cutoff]:
                             fe95_devices.pop(m, None)
-                if status_dirty or (now - last_status_ts) >= _STATUS_FLUSH_S:
+                frames_tx = gate.due(
+                    now, forwarded, (str(mesh_state["error"] or ""), bool(mesh_state["connected"])), status_dirty
+                )
+                if frames_tx is not None:
                     ble_config.write_scanner_status(
                         scanning=True,
                         bleak_available=True,
-                        frames_tx=forwarded,
+                        frames_tx=frames_tx,
                         error=str(mesh_state["error"] or ""),
                         proxy_connected=bool(mesh_state["connected"]),
                         proxy_count=len(proxies),
                         proxy_rssi=int(mesh_state["proxy_rssi"] or 0),  # type: ignore[arg-type]
                     )
-                    last_status_ts = now
                     status_dirty = False
     finally:
         await _sync_mesh_tasks(False)
