@@ -135,6 +135,11 @@ IMPORTANT = [
     "[apple-hostd] primary inst=hub ip=192.168.1.202:18883 failed 3 TCP checks; asked mDNSResponder to reconfirm 2 record(s), it stays while mDNS lists it\n",
     "[linux-mdns] primary inst=hub ip=192.168.1.202:18883 failed 3 TCP checks; reconfirming its records, it stays while it answers mDNS\n",
     "[apple-hostd] primary inst=hub ip=192.168.1.202:18883 failed 3 TCP checks; no dns_sd API to reconfirm it, it stays while mDNS lists it\n",
+    # election fix round (opt2/p2-elect-b 80bafdb, 368e721)
+    "[apple-hostd] DNSServiceReconfirmRecord returned rc=-65540 for hub._miot-central._tcp.local. type 33 on interface 4; that record was not reconfirmed\n",
+    "[apple-hostd] primary inst=hub: no interface index known from dns-sd -B; nothing to reconfirm, re-resolving every 60s instead\n",
+    "[apple-hostd] primary inst=hub ip=192.168.1.202:18883: dns-sd -L found no SRV within 2s while its TCP check fails; treated as Rmv\n",
+    "[apple-hostd] no live primary: the family mid is the placeholder and production.did was not seen; set production.mdns_profile_mid and production.did in hub.local.yaml\n",
     "[x] sync done failed=2\n",
 ]
 
