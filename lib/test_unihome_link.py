@@ -1,0 +1,316 @@
+"""Offline unit tests for lib/unihome_link.py (native UniHome link v1 server)."""
+from __future__ import annotations
+
+import os
+import secrets
+import socket
+import stat
+import struct
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+_ROOT = Path(__file__).resolve().parents[1]
+for _p in (_ROOT / "lib", _ROOT):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+import unihome_link as ul  # noqa: E402
+
+
+def _recv_frame(sock: socket.socket, dec: ul.FrameDecoder, timeout: float = 2.0) -> tuple[int, int, object]:
+    sock.settimeout(timeout)
+    deadline = time.monotonic() + timeout
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("timed out waiting for frame")
+        sock.settimeout(rem)
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise ConnectionError("peer closed")
+        frames = dec.feed(chunk)
+        if frames:
+            if len(frames) > 1:
+                raise AssertionError(f"unexpected extra frames in single test read: {len(frames)}")
+            return frames[0]
+
+
+def _recv_frames(sock: socket.socket, dec: ul.FrameDecoder, count: int, timeout: float = 2.0) -> list[tuple[int, int, object]]:
+    out: list[tuple[int, int, object]] = []
+    deadline = time.monotonic() + timeout
+    while len(out) < count:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError(f"got {len(out)}/{count} frames")
+        sock.settimeout(rem)
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise ConnectionError("peer closed")
+        out.extend(dec.feed(chunk))
+    return out
+
+
+def _handshake(sock: socket.socket, *, key: bytes = b"") -> tuple[ul.FrameDecoder, bool]:
+    dec = ul.FrameDecoder()
+    cnonce = secrets.token_bytes(ul.NONCE_LEN)
+    sock.sendall(ul.encode_frame(ul.HELLO, 0, [ul.VERSION, "test-client", cnonce, 0]))
+    ftype, _seq, body = _recv_frame(sock, dec)
+    assert ftype == ul.WELCOME, f"expected WELCOME, got {ftype}: {body}"
+    ver, _sname, snonce, need_auth, sproof = body
+    assert ver == ul.VERSION
+    proof = None
+    if key:
+        assert sproof == ul.server_proof(key, cnonce, snonce)
+        proof = ul.client_proof(key, cnonce, snonce)
+    else:
+        assert not need_auth
+    sock.sendall(ul.encode_frame(ul.AUTH, 0, [proof]))
+    ftype, _seq, body = _recv_frame(sock, dec)
+    assert ftype == ul.READY, f"expected READY, got {ftype}: {body}"
+    return dec, bool(proof)
+
+
+class TestUnihomeLinkCodec(unittest.TestCase):
+    def test_value_roundtrip_and_limits(self) -> None:
+        sample = {
+            "none": None,
+            "bools": [True, False],
+            "ints": [0, 1, 63, 64, -1, -123456789, (1 << 62) - 1],
+            "float": 23.5,
+            "str": "客厅灯",
+            "bytes": b"\x00\x01\xff",
+        }
+        raw = ul.encode_value(sample)
+        self.assertEqual(ul.decode_value(raw), sample)
+        with self.assertRaises(ul.CodecError):
+            ul.decode_value(raw + b"\x00")
+        with self.assertRaises(ul.CodecError):
+            ul.decode_value(b"\x3f")  # unknown tag
+
+    def test_frame_decoder_streaming(self) -> None:
+        f1 = ul.encode_frame(ul.PING, 7)
+        f2 = ul.encode_frame(ul.PROPS, 0, [[0, 2, 1, True]])
+        dec = ul.FrameDecoder()
+        got: list[tuple[int, int, object]] = []
+        for b in f1 + f2:
+            got.extend(dec.feed(bytes([b])))
+        self.assertEqual(got, [(ul.PING, 7, None), (ul.PROPS, 0, [[0, 2, 1, True]])])
+
+
+class TestUnihomeLinkConfig(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="xh_link_cfg_")
+        self.cfg_file = Path(self._tmp.name) / "unihome-link.json"
+        self._env = mock.patch.dict(
+            os.environ,
+            {
+                "XH_UNIHOME_LINK_CONFIG_PATH": str(self.cfg_file),
+                "XH_OFFLINE": "1",
+            },
+        )
+        self._env.start()
+        ul.close()
+
+    def tearDown(self) -> None:
+        ul.close()
+        self._env.stop()
+        self._tmp.cleanup()
+
+    def test_config_0600_key_redaction_and_validation(self) -> None:
+        st = ul.save_config({"enabled": True, "host": "127.0.0.1", "tcp_port": 18089, "key": "secret-lan-key"})
+        self.assertTrue(st["has_key"])
+        self.assertNotIn("key", st)
+        self.assertFalse(st["status"]["running"])  # XH_OFFLINE=1 blocks start
+        mode = stat.S_IMODE(self.cfg_file.stat().st_mode)
+        self.assertEqual(mode, 0o600)
+
+        # Empty key keeps stored key; clear_key clears it
+        st2 = ul.save_config({"key": ""})
+        self.assertTrue(st2["has_key"])
+        st3 = ul.save_config({"clear_key": True})
+        self.assertFalse(st3["has_key"])
+
+        for bad in (
+            {"host": "-bad-host"},
+            {"tcp_port": 70000},
+            {"tcp_port": True},
+            {"socket_path": "relative/path.sock"},
+            {"enabled": "maybe"},
+        ):
+            with self.assertRaises(ValueError):
+                ul.save_config(bad)
+
+
+class TestUnihomeLinkServer(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="xh_link_srv_")
+        self._env = mock.patch.dict(os.environ, {"XH_OFFLINE": "", "XH_UNIHOME_LINK_OFFLINE": ""})
+        self._env.start()
+        self._logs = mock.patch.object(ul, "_link_log", lambda _m: None)
+        self._logs.start()
+
+    def tearDown(self) -> None:
+        self._logs.stop()
+        self._env.stop()
+        self._tmp.cleanup()
+
+    def test_disabled_spawns_zero_threads(self) -> None:
+        before = threading.active_count()
+        srv = ul.UniHomeLinkServer({"enabled": False, "host": "127.0.0.1", "tcp_port": 0, "socket_path": "", "key": "", "require_auth_on_unix": False, "server_name": "xh-test"})
+        self.assertFalse(srv.start())
+        self.assertEqual(srv.bound_tcp_port, 0)
+        self.assertEqual(threading.active_count(), before)
+
+    def test_plaintext_tcp_push_get_set_action(self) -> None:
+        cmds: list[dict] = []
+        srv = ul.UniHomeLinkServer({
+            "enabled": True,
+            "host": "127.0.0.1",
+            "tcp_port": 0,
+            "_allow_ephemeral_port": True,
+            "socket_path": "",
+            "key": "",
+            "require_auth_on_unix": False,
+            "server_name": "xh-test",
+        })
+        srv.set_mesh_command_handler(lambda rpc: (cmds.append(rpc), True)[1])
+        self.addCleanup(srv.stop)
+        self.assertTrue(srv.start())
+        port = srv.bound_tcp_port
+        self.assertGreater(port, 0)
+
+        # Seed one BLE sensor (read-only) and one Mesh light (writable)
+        srv.publish_mibeacon(did="ble.1001", pdid=1371, rssi=-58, objs=[(0x100D, struct.pack("<hH", 246, 512)), (0x1019, b"\x00")])
+        srv.publish_mesh_props(did="200000101", pdid=6657, rssi=-49, props=[{"siid": 2, "piid": 1, "value": False}])
+
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+            dec, authed = _handshake(s)
+            self.assertFalse(authed)
+
+            # PING / PONG
+            s.sendall(ul.encode_frame(ul.PING, 1))
+            self.assertEqual(_recv_frame(s, dec), (ul.PONG, 1, None))
+
+            # SUB snapshot
+            s.sendall(ul.encode_frame(ul.SUB, 2, None))
+            ftype, seq, snap = _recv_frame(s, dec)
+            self.assertEqual((ftype, seq), (ul.RESULT, 2))
+            self.assertTrue(snap["bridge_online"])
+            dids = {rec[1]: rec for rec in snap["devices"]}
+            self.assertIn("ble.1001", dids)
+            self.assertIn("200000101", dids)
+            ble_ref = dids["ble.1001"][0]
+            mesh_ref = dids["200000101"][0]
+
+            # GET decoded MiBeacon siid=90 props + Mesh prop + unknown
+            s.sendall(ul.encode_frame(ul.GET, 3, [
+                [ble_ref, 90, 1],   # temperature
+                [ble_ref, 90, 2],   # humidity
+                [ble_ref, 90, 5],   # opening -> True
+                [ble_ref, 90, 11],  # rssi
+                [mesh_ref, 2, 1],
+                ["no.such.did", 2, 1],
+            ]))
+            ftype, seq, res = _recv_frame(s, dec)
+            self.assertEqual((ftype, seq), (ul.RESULT, 3))
+            self.assertEqual(res, [
+                [24.6, 0],
+                [51.2, 0],
+                [True, 0],
+                [-58, 0],
+                [False, 0],
+                [None, ul.ERR_NOT_FOUND],
+            ])
+
+            # SET writable mesh device + read-only BLE device + unknown
+            s.sendall(ul.encode_frame(ul.SET, 4, [
+                [mesh_ref, 2, 1, True],
+                [ble_ref, 90, 1, 20.0],
+                ["missing", 2, 1, True],
+            ]))
+            got = _recv_frames(s, dec, 2)
+            by_type = {f[0]: f for f in got}
+            self.assertEqual(by_type[ul.RESULT], (ul.RESULT, 4, [0, ul.ERR_READONLY, ul.ERR_NOT_FOUND]))
+            self.assertEqual(by_type[ul.PROPS], (ul.PROPS, 0, [[mesh_ref, 2, 1, True]]))
+            self.assertEqual(len(cmds), 1)
+            self.assertEqual(cmds[0]["method"], "set_properties")
+            self.assertEqual(cmds[0]["params"][0]["did"], "200000101")
+
+            # ACTION on mesh device
+            s.sendall(ul.encode_frame(ul.ACTION, 5, [mesh_ref, 2, 1, [1]]))
+            ftype, seq, res = _recv_frame(s, dec)
+            self.assertEqual((ftype, seq, res), (ul.RESULT, 5, {"code": 0, "out": []}))
+            self.assertEqual(cmds[-1]["method"], "action")
+
+            # Live push of new mesh props + event
+            srv.publish_mesh_props(
+                did="200000101",
+                pdid=6657,
+                rssi=-47,
+                props=[{"siid": 2, "piid": 2, "value": 80}],
+                events=[{"siid": 3, "eiid": 1, "arguments": [{"piid": 1, "value": 1}]}],
+            )
+            pushed = _recv_frames(s, dec, 2)
+            self.assertEqual(pushed[0][0], ul.PROPS)
+            self.assertIn([mesh_ref, 2, 2, 80], pushed[0][2])
+            self.assertEqual(pushed[1], (ul.EVENT, 0, [mesh_ref, 3, 1, [{"piid": 1, "value": 1}]]))
+
+            # Unknown request type returns E_UNKNOWN_TYPE and keeps stream open
+            s.sendall(ul.encode_frame(0x70, 6, None))
+            ftype, seq, err = _recv_frame(s, dec)
+            self.assertEqual((ftype, seq, err[0]), (ul.ERROR, 6, ul.E_UNKNOWN_TYPE))
+            s.sendall(ul.encode_frame(ul.BYE, 0))
+
+    def test_hmac_auth_tcp_and_unix_socket(self) -> None:
+        sock_path = str(Path(self._tmp.name) / "sub" / "link.sock")
+        srv = ul.UniHomeLinkServer({
+            "enabled": True,
+            "host": "127.0.0.1",
+            "tcp_port": 0,
+            "_allow_ephemeral_port": True,
+            "socket_path": sock_path,
+            "key": "shared-secret-key",
+            "require_auth_on_unix": False,
+            "server_name": "xh-auth",
+        })
+        self.addCleanup(srv.stop)
+        self.assertTrue(srv.start())
+        port = srv.bound_tcp_port
+        self.assertEqual(srv.bound_unix_path, sock_path)
+        self.assertTrue(stat.S_ISSOCK(os.stat(sock_path).st_mode))
+
+        # TCP with valid key succeeds
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+            _dec, authed = _handshake(s, key=b"shared-secret-key")
+            self.assertTrue(authed)
+
+        # TCP with wrong key rejected with E_AUTH
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+            dec = ul.FrameDecoder()
+            cnonce = secrets.token_bytes(ul.NONCE_LEN)
+            s.sendall(ul.encode_frame(ul.HELLO, 0, [ul.VERSION, "bad", cnonce, 0]))
+            ftype, _seq, body = _recv_frame(s, dec)
+            self.assertEqual(ftype, ul.WELCOME)
+            self.assertTrue(body[3])  # auth_required on TCP
+            s.sendall(ul.encode_frame(ul.AUTH, 0, [b"\x00" * 32]))
+            ftype, _seq, err = _recv_frame(s, dec)
+            self.assertEqual((ftype, err[0]), (ul.ERROR, ul.E_AUTH))
+
+        # Unix socket allows keyless local peer when require_auth_on_unix=False
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as us:
+            us.settimeout(2.0)
+            us.connect(sock_path)
+            _dec, authed = _handshake(us, key=b"")
+            self.assertFalse(authed)
+
+        srv.stop()
+        self.assertFalse(os.path.exists(sock_path))
+
+
+if __name__ == "__main__":
+    unittest.main()

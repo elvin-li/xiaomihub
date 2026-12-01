@@ -68,6 +68,7 @@ import ble_mesh_provision as bmprov  # noqa: E402
 import ble_mesh_proxy as bmp  # noqa: E402
 import ha_mqtt  # noqa: E402
 import mips_bt_bridge  # noqa: E402
+import unihome_link  # noqa: E402
 from loglimit import RateLimitedLog, flush_all, write_line  # noqa: E402
 
 USAGE = """usage: ble_gateway.py   (takes no arguments)
@@ -1695,11 +1696,18 @@ class BleGatewayState:
             return out
 
         # Local <5ms direct push to Home Assistant (unthrottled by cloud prod rules / demote).
+        mibeacon_objs = [(o.eid, o.edata) for o in objs]
         ha_mqtt.bridge().publish_mibeacon(
             did=dev.did,
             pdid=dev.pdid,
             rssi=dev.last_rssi,
-            objs=[(o.eid, o.edata) for o in objs],
+            objs=mibeacon_objs,
+        )
+        unihome_link.server().publish_mibeacon(
+            did=dev.did,
+            pdid=dev.pdid,
+            rssi=dev.last_rssi,
+            objs=mibeacon_objs,
         )
 
         # Official miio_bt (0x42111c): while demoted by multi-gateway filter, suppress
@@ -1851,12 +1859,20 @@ class BleGatewayState:
                             )
                             _evt_log(f"mesh event_occured pdid={dev.pdid} siid={ev_out['siid']} eiid={ev_out['eiid']}")
                         if props or ev_out is not None:
+                            mesh_evts = [ev_out] if ev_out is not None else None
                             ha_mqtt.bridge().publish_mesh_props(
                                 did=dev.did,
                                 pdid=dev.pdid,
                                 rssi=dev.last_rssi,
                                 props=props,
-                                events=[ev_out] if ev_out is not None else None,
+                                events=mesh_evts,
+                            )
+                            unihome_link.server().publish_mesh_props(
+                                did=dev.did,
+                                pdid=dev.pdid,
+                                rssi=dev.last_rssi,
+                                props=props,
+                                events=mesh_evts,
                             )
         return replies
 
@@ -2166,6 +2182,8 @@ def serve_forever(
 
     ha_mqtt.bridge().set_mesh_command_handler(_enqueue_ha_mesh_cmd)
     ha_mqtt.bridge().reload_config()
+    unihome_link.server().set_mesh_command_handler(_enqueue_ha_mesh_cmd)
+    unihome_link.server().reload_config()
 
     def _sync_local_sockets() -> None:
         nonlocal udp_sock, mesh_srv, mesh_cli, mesh_buf, last_mesh_cfg_sent
@@ -2492,6 +2510,8 @@ def serve_forever(
     finally:
         mips_bridge.shutdown()
         ha_mqtt.bridge().set_mesh_command_handler(None)
+        unihome_link.server().set_mesh_command_handler(None)
+        unihome_link.close()
         _close_quiet(ha_wake_r)
         _close_quiet(ha_wake_w)
         _close_quiet(mesh_cli)

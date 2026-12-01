@@ -1,0 +1,1256 @@
+"""Zero-dependency native UniHome fast-link server (docs/link-protocol.md v1).
+
+Exposes local BLE / BLE Mesh state pushes and sub-millisecond control over one
+persistent plaintext binary-framed stream (Unix domain socket and/or TCP 18089)
+so UniHome talks directly to xiaomihub without an MQTT broker hop.
+
+Design & safety invariants:
+  - Zero third-party packages (pure Python 3 stdlib).
+  - Plaintext stream on LAN/loopback (optional HMAC-SHA256 challenge-response auth).
+  - Zero idle threads or listening sockets while `enabled: false` (default).
+  - Bounded `O_NOFOLLOW` config reads, atomic `0600` config writes, key never echoed.
+  - Respects `XH_OFFLINE` and `XH_UNIHOME_LINK_OFFLINE`.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import selectors
+import socket
+import stat
+import struct
+import sys
+import tempfile
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+_FILE_ROOT = Path(__file__).resolve().parents[1]
+_LIB = Path(__file__).resolve().parent
+for _p in (_FILE_ROOT, _LIB):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+import ha_mqtt  # noqa: E402
+from loglimit import RateLimitedLog, flush_all, write_line  # noqa: E402
+
+# ---- Protocol constants (docs/link-protocol.md v1) -------------------------
+VERSION = 1
+MAX_FRAME = 1 << 20
+MAX_ITEMS = 65536
+MAX_DEPTH = 16
+NONCE_LEN = 16
+_CTX_SERVER = b"xhl1-server"
+_CTX_CLIENT = b"xhl1-client"
+
+SENSOR_SIID = 90
+SENSOR_PIIDS: dict[str, int] = {
+    "temperature": 1,
+    "humidity": 2,
+    "battery": 3,
+    "illuminance": 4,
+    "opening": 5,
+    "occupancy": 6,
+    "no_motion_seconds": 7,
+    "moisture": 8,
+    "smoke": 9,
+    "action": 10,
+    "rssi": 11,
+}
+_BOOL_SENSOR_KEYS = frozenset({"opening", "occupancy", "moisture", "smoke"})
+
+T_NONE, T_FALSE, T_TRUE, T_INT, T_FLOAT, T_STR, T_BYTES, T_LIST, T_MAP = range(9)
+T_FIXINT = 0x40
+_FIXINT_MAX = 63
+
+HELLO, WELCOME, AUTH, READY, PING, PONG, BYE = 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x08
+SUB, PROPS, EVENT, AVAIL, DEVICES, BRIDGE = 0x10, 0x12, 0x13, 0x14, 0x15, 0x16
+GET, SET, ACTION = 0x20, 0x21, 0x22
+RESULT, ERROR = 0x7E, 0x7F
+
+E_PROTOCOL, E_AUTH, E_VERSION, E_UNKNOWN_TYPE, E_BAD_REQUEST, E_BUSY, E_INTERNAL = 1, 2, 3, 4, 5, 6, 7
+ERR_NOT_FOUND = -4004
+ERR_READONLY = -4003
+ERR_UNREADABLE = -4001
+
+_F64 = struct.Struct(">d")
+_EMPTY = object()
+
+DEFAULT_ENABLED = False
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_TCP_PORT = 18089
+DEFAULT_SOCKET_PATH = "/tmp/xiaomihub/link.sock"
+
+_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
+_FALSE_FLAGS = frozenset({"0", "false", "no", "off"})
+_OFFLINE_ENVS = ("XH_OFFLINE", "XH_UNIHOME_LINK_OFFLINE")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+_HOST_RE = re.compile(r"^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9._-]{1,253})$")
+_MAX_FILE_BYTES = 16 * 1024
+_MAX_CLIENTS = 16
+_MAX_DEVICES = 1024
+_MAX_WRITE_BUF = 2 << 20
+
+
+def log(msg: str) -> None:
+    write_line(sys.stderr, f"[unihome-link] {msg}\n")
+
+
+_link_log = RateLimitedLog(log, burst=12, window=60.0)
+
+
+def _is_offline() -> bool:
+    for name in _OFFLINE_ENVS:
+        if (os.environ.get(name) or "").strip().lower() in _TRUE_FLAGS:
+            return True
+    return False
+
+
+# ---- Wire codec (pure stdlib, byte-identical to unihome.transports.xiaomihub.link.codec)
+class CodecError(ValueError):
+    """Malformed or oversized link frame."""
+
+
+def enc_uvarint(n: int) -> bytes:
+    if n < 0:
+        raise CodecError("negative uvarint")
+    out = bytearray()
+    while n > 0x7F:
+        out.append((n & 0x7F) | 0x80)
+        n >>= 7
+    out.append(n)
+    return bytes(out)
+
+
+def dec_uvarint(buf: bytes | bytearray | memoryview, pos: int) -> tuple[int, int]:
+    n = shift = 0
+    while True:
+        if pos >= len(buf):
+            raise CodecError("truncated varint")
+        b = buf[pos]
+        pos += 1
+        n |= (b & 0x7F) << shift
+        if not b & 0x80:
+            return n, pos
+        shift += 7
+        if shift > 63:
+            raise CodecError("varint too long")
+
+
+def _zz(n: int) -> int:
+    return (n << 1) if n >= 0 else ((-n) << 1) - 1
+
+
+def _unzz(n: int) -> int:
+    return (n >> 1) if not n & 1 else -((n + 1) >> 1)
+
+
+def encode_value(v: Any) -> bytes:
+    out = bytearray()
+    _enc(v, out, 0)
+    return bytes(out)
+
+
+def _enc(v: Any, out: bytearray, depth: int) -> None:
+    if depth > MAX_DEPTH:
+        raise CodecError("value nested too deep")
+    if v is None:
+        out.append(T_NONE)
+    elif v is True:
+        out.append(T_TRUE)
+    elif v is False:
+        out.append(T_FALSE)
+    elif isinstance(v, int):
+        if 0 <= v <= _FIXINT_MAX:
+            out.append(T_FIXINT | v)
+        else:
+            if not -(1 << 63) <= v < (1 << 63):
+                raise CodecError("int out of 64-bit range")
+            out.append(T_INT)
+            out += enc_uvarint(_zz(v))
+    elif isinstance(v, float):
+        out.append(T_FLOAT)
+        out += _F64.pack(v)
+    elif isinstance(v, str):
+        raw = v.encode("utf-8")
+        out.append(T_STR)
+        out += enc_uvarint(len(raw))
+        out += raw
+    elif isinstance(v, (bytes, bytearray, memoryview)):
+        raw = bytes(v)
+        out.append(T_BYTES)
+        out += enc_uvarint(len(raw))
+        out += raw
+    elif isinstance(v, (list, tuple)):
+        if len(v) > MAX_ITEMS:
+            raise CodecError("list too long")
+        out.append(T_LIST)
+        out += enc_uvarint(len(v))
+        for x in v:
+            _enc(x, out, depth + 1)
+    elif isinstance(v, dict):
+        if len(v) > MAX_ITEMS:
+            raise CodecError("map too long")
+        out.append(T_MAP)
+        out += enc_uvarint(len(v))
+        for k, x in v.items():
+            if not isinstance(k, str):
+                raise CodecError("map keys must be str")
+            _enc(k, out, depth + 1)
+            _enc(x, out, depth + 1)
+    else:
+        raise CodecError(f"cannot encode {type(v).__name__}")
+
+
+def decode_value(buf: bytes | memoryview) -> Any:
+    v, pos = _dec(memoryview(buf), 0, 0)
+    if pos != len(buf):
+        raise CodecError("trailing bytes after value")
+    return v
+
+
+def _dec(buf: memoryview, pos: int, depth: int) -> tuple[Any, int]:
+    if depth > MAX_DEPTH:
+        raise CodecError("value nested too deep")
+    if pos >= len(buf):
+        raise CodecError("truncated value")
+    tag = buf[pos]
+    pos += 1
+    if tag & 0xC0 == T_FIXINT:
+        return tag & 0x3F, pos
+    if tag == T_NONE:
+        return None, pos
+    if tag == T_FALSE:
+        return False, pos
+    if tag == T_TRUE:
+        return True, pos
+    if tag == T_INT:
+        n, pos = dec_uvarint(buf, pos)
+        return _unzz(n), pos
+    if tag == T_FLOAT:
+        if pos + 8 > len(buf):
+            raise CodecError("truncated float")
+        return _F64.unpack_from(buf, pos)[0], pos + 8
+    if tag in (T_STR, T_BYTES):
+        n, pos = dec_uvarint(buf, pos)
+        if pos + n > len(buf):
+            raise CodecError("truncated string")
+        raw = bytes(buf[pos : pos + n])
+        if tag == T_BYTES:
+            return raw, pos + n
+        try:
+            return raw.decode("utf-8"), pos + n
+        except UnicodeDecodeError as exc:
+            raise CodecError("invalid utf-8") from exc
+    if tag == T_LIST:
+        n, pos = dec_uvarint(buf, pos)
+        if n > MAX_ITEMS or n > len(buf) - pos:
+            raise CodecError("list count too large")
+        items = []
+        for _ in range(n):
+            x, pos = _dec(buf, pos, depth + 1)
+            items.append(x)
+        return items, pos
+    if tag == T_MAP:
+        n, pos = dec_uvarint(buf, pos)
+        if n > MAX_ITEMS or 2 * n > len(buf) - pos:
+            raise CodecError("map count too large")
+        d: dict[str, Any] = {}
+        for _ in range(n):
+            k, pos = _dec(buf, pos, depth + 1)
+            if not isinstance(k, str):
+                raise CodecError("map key not str")
+            d[k], pos = _dec(buf, pos, depth + 1)
+        return d, pos
+    raise CodecError(f"unknown tag 0x{tag:02x}")
+
+
+def encode_frame(ftype: int, seq: int = 0, body: Any = _EMPTY) -> bytes:
+    if not 0 < ftype < 0x80:
+        raise CodecError("bad frame type")
+    inner = bytes([ftype]) + enc_uvarint(seq) + (b"" if body is _EMPTY else encode_value(body))
+    if len(inner) > MAX_FRAME:
+        raise CodecError("frame too large")
+    return enc_uvarint(len(inner)) + inner
+
+
+def decode_frame_inner(inner: bytes) -> tuple[int, int, Any]:
+    if not inner:
+        raise CodecError("empty frame")
+    ftype = inner[0]
+    seq, pos = dec_uvarint(inner, 1)
+    body = None if pos == len(inner) else decode_value(memoryview(inner)[pos:])
+    return ftype, seq, body
+
+
+class FrameDecoder:
+    def __init__(self, max_frame: int = MAX_FRAME) -> None:
+        self._buf = bytearray()
+        self._max = max_frame
+
+    def feed(self, data: bytes) -> list[tuple[int, int, Any]]:
+        self._buf += data
+        out: list[tuple[int, int, Any]] = []
+        while True:
+            try:
+                n, pos = dec_uvarint(self._buf, 0)
+            except CodecError:
+                if len(self._buf) > 10:
+                    raise
+                return out
+            if n == 0 or n > self._max:
+                raise CodecError("bad frame length")
+            if len(self._buf) - pos < n:
+                return out
+            inner = bytes(self._buf[pos : pos + n])
+            del self._buf[: pos + n]
+            out.append(decode_frame_inner(inner))
+
+
+def server_proof(key: bytes, cnonce: bytes, snonce: bytes) -> bytes:
+    return hmac.new(key, _CTX_SERVER + cnonce + snonce, hashlib.sha256).digest()
+
+
+def client_proof(key: bytes, cnonce: bytes, snonce: bytes) -> bytes:
+    return hmac.new(key, _CTX_CLIENT + snonce + cnonce, hashlib.sha256).digest()
+
+
+# ---- Config persistence ----------------------------------------------------
+def repo_root() -> Path:
+    raw = (os.environ.get("XIAOMIHUB_ROOT") or "").strip()
+    return Path(raw) if raw else _FILE_ROOT
+
+
+def config_path() -> Path:
+    override = (os.environ.get("XH_UNIHOME_LINK_CONFIG_PATH") or "").strip()
+    if override:
+        return Path(override)
+    data_dir = (os.environ.get("XH_DATA_DIR") or "").strip()
+    if data_dir:
+        return Path(data_dir) / "local" / "unihome-link.json"
+    return repo_root() / "data" / "local" / "unihome-link.json"
+
+
+def default_config() -> dict[str, Any]:
+    return {
+        "enabled": DEFAULT_ENABLED,
+        "host": DEFAULT_HOST,
+        "tcp_port": DEFAULT_TCP_PORT,
+        "socket_path": DEFAULT_SOCKET_PATH,
+        "key": "",
+        "require_auth_on_unix": False,
+        "server_name": "xiaomihub",
+    }
+
+
+def _parse_bool(val: object) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int) and val in (0, 1):
+        return bool(val)
+    if isinstance(val, str):
+        t = val.strip().lower()
+        if t in _TRUE_FLAGS:
+            return True
+        if t in _FALSE_FLAGS:
+            return False
+    return None
+
+
+def _clean_text(val: object, max_len: int) -> str:
+    if not isinstance(val, str):
+        return ""
+    return _CTRL_RE.sub("", val).strip()[:max_len]
+
+
+def _read_json_capped(path: Path) -> dict[str, Any] | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        raw = os.read(fd, _MAX_FILE_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    if not raw or len(raw) > _MAX_FILE_BYTES:
+        return None
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _atomic_write_0600(path: Path, payload: dict[str, Any]) -> None:
+    if path.is_symlink():
+        raise OSError(f"refusing to write symlink: {path.name}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = (json.dumps(payload, separators=(",", ":"), sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+    fd, tmp = tempfile.mkstemp(prefix="." + path.name + ".", dir=str(path.parent))
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+            view = memoryview(data)
+            while view:
+                n = os.write(fd, view)
+                if n <= 0:
+                    raise OSError("short write")
+                view = view[n:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def load_raw_config() -> dict[str, Any]:
+    out = default_config()
+    raw = _read_json_capped(config_path())
+    if raw:
+        en = _parse_bool(raw.get("enabled"))
+        if en is not None:
+            out["enabled"] = en
+        host = _clean_text(raw.get("host", DEFAULT_HOST), 253)
+        if not host or _HOST_RE.fullmatch(host):
+            out["host"] = host
+        port = raw.get("tcp_port")
+        if isinstance(port, int) and not isinstance(port, bool) and 0 <= port <= 65535:
+            out["tcp_port"] = port
+        sp = _clean_text(raw.get("socket_path", DEFAULT_SOCKET_PATH), 103)
+        if not sp or sp.startswith("/"):
+            out["socket_path"] = sp
+        if isinstance(raw.get("key"), str):
+            out["key"] = _CTRL_RE.sub("", raw["key"])[:256]
+        rau = _parse_bool(raw.get("require_auth_on_unix"))
+        if rau is not None:
+            out["require_auth_on_unix"] = rau
+        sn = _clean_text(raw.get("server_name", "xiaomihub"), 64)
+        if sn:
+            out["server_name"] = sn
+    env_en = _parse_bool(os.environ.get("XH_UNIHOME_LINK_ENABLE"))
+    if env_en is not None:
+        out["enabled"] = env_en
+    return out
+
+
+# ---- In-memory device table & link client state ----------------------------
+@dataclass
+class LinkDevice:
+    ref: int
+    did: str
+    model: str
+    name: str
+    protocol: str
+    online: bool = True
+    writable: bool = False
+    props: dict[tuple[int, int], Any] = field(default_factory=dict)
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def to_record(self) -> list[Any]:
+        meta = dict(self.extra)
+        meta["writable"] = self.writable
+        return [self.ref, self.did, self.model, self.name, self.protocol, self.online, meta]
+
+
+class _ClientConn:
+    def __init__(self, sock: socket.socket, *, unix: bool) -> None:
+        self.sock = sock
+        self.unix = unix
+        self.dec = FrameDecoder()
+        self.wbuf = bytearray()
+        self.state = "hello"      # "hello" -> "auth" -> "ready"
+        self.subscribed = False
+        self.cnonce = b""
+        self.snonce = b""
+        self.need_auth = False
+
+
+class UniHomeLinkServer:
+    """Non-blocking selector server speaking docs/link-protocol.md v1."""
+
+    def __init__(self, cfg: dict[str, Any] | None = None) -> None:
+        self._lock = threading.Lock()
+        self._cfg: dict[str, Any] = dict(cfg) if cfg is not None else load_raw_config()
+        self._devices: dict[str, LinkDevice] = {}
+        self._by_ref: dict[int, LinkDevice] = {}
+        self._next_ref = 0
+        self._bridge_online = True
+        self._mesh_cmd_handler: Callable[[dict[str, Any]], bool] | None = None
+        self._thread: threading.Thread | None = None
+        self._stop: threading.Event | None = None
+        self._wake_r: socket.socket | None = None
+        self._wake_w: socket.socket | None = None
+        self._outbox: list[bytes] = []
+        self._tcp_port_bound = 0
+        self._unix_path_bound = ""
+        self._clients_count = 0
+        self._rx_cmds = 0
+        self._tx_frames = 0
+        self._started_ev = threading.Event()
+        self._last_error = ""
+
+    @property
+    def bound_tcp_port(self) -> int:
+        with self._lock:
+            return self._tcp_port_bound
+
+    @property
+    def bound_unix_path(self) -> str:
+        with self._lock:
+            return self._unix_path_bound
+
+    def set_mesh_command_handler(self, handler: Callable[[dict[str, Any]], bool] | None) -> None:
+        with self._lock:
+            self._mesh_cmd_handler = handler
+
+    def start(self, *, wait_s: float = 2.0) -> bool:
+        with self._lock:
+            cfg = dict(self._cfg)
+            if not cfg["enabled"] or _is_offline():
+                return False
+            if self._thread is not None and self._thread.is_alive():
+                return True
+            stop = threading.Event()
+            wr, ww = socket.socketpair()
+            wr.setblocking(False)
+            ww.setblocking(False)
+            self._stop = stop
+            self._wake_r = wr
+            self._wake_w = ww
+            self._started_ev.clear()
+            t = threading.Thread(
+                target=self._serve_loop,
+                args=(cfg, stop, wr),
+                name="unihome-link-srv",
+                daemon=True,
+            )
+            self._thread = t
+            t.start()
+        if wait_s > 0:
+            self._started_ev.wait(timeout=wait_s)
+        return True
+
+    def stop(self) -> None:
+        with self._lock:
+            stop, self._stop = self._stop, None
+            t, self._thread = self._thread, None
+            wr, self._wake_r = self._wake_r, None
+            ww, self._wake_w = self._wake_w, None
+            self._outbox.clear()
+        if stop is not None:
+            stop.set()
+        if ww is not None:
+            try:
+                ww.send(b"\x01")
+            except OSError:
+                pass
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout=2.5)
+        for s in (wr, ww):
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+        with self._lock:
+            self._tcp_port_bound = 0
+            self._unix_path_bound = ""
+            self._clients_count = 0
+
+    def reload_config(self) -> dict[str, Any]:
+        cfg = load_raw_config()
+        with self._lock:
+            self._cfg = cfg
+        self.stop()
+        if cfg["enabled"] and not _is_offline():
+            self.start()
+        return self.public_state()
+
+    def _wake(self) -> None:
+        with self._lock:
+            ww = self._wake_w
+        if ww is not None:
+            try:
+                ww.send(b"\x01")
+            except OSError:
+                pass
+
+    def _broadcast_locked(self, ftype: int, body: Any) -> None:
+        if self._thread is None or not self._thread.is_alive():
+            return
+        frame = encode_frame(ftype, 0, body)
+        self._outbox.append(frame)
+        if len(self._outbox) > 512:
+            del self._outbox[: len(self._outbox) - 512]
+        self._tx_frames += 1
+
+    def _ensure_device_locked(
+        self,
+        *,
+        did: str,
+        model: str,
+        name: str,
+        protocol: str,
+        writable: bool,
+        extra: dict[str, Any] | None = None,
+    ) -> tuple[LinkDevice, bool]:
+        dev = self._devices.get(did)
+        if dev is not None:
+            if writable and not dev.writable:
+                dev.writable = True
+            if extra:
+                dev.extra.update(extra)
+            return dev, False
+        if len(self._devices) >= _MAX_DEVICES:
+            oldest = next(iter(self._devices))
+            old = self._devices.pop(oldest)
+            self._by_ref.pop(old.ref, None)
+        ref = self._next_ref
+        self._next_ref += 1
+        dev = LinkDevice(
+            ref=ref,
+            did=did,
+            model=model,
+            name=name,
+            protocol=protocol,
+            online=True,
+            writable=writable,
+            extra=dict(extra or {}),
+        )
+        self._devices[did] = dev
+        self._by_ref[ref] = dev
+        return dev, True
+
+    # ---- Feed hooks (called by ot/ble_gateway.py alongside ha_mqtt) --------
+    def publish_mibeacon(
+        self,
+        *,
+        did: str,
+        pdid: int,
+        rssi: int,
+        objs: list[tuple[int, bytes]],
+    ) -> None:
+        if not did or not objs or _is_offline():
+            return
+        with self._lock:
+            if not self._cfg["enabled"]:
+                return
+            dev, is_new = self._ensure_device_locked(
+                did=did,
+                model=f"miot.ble.{pdid}" if pdid else "miot.ble",
+                name=f"BLE {pdid}" if pdid else "BLE Device",
+                protocol="ble",
+                writable=False,
+                extra={"pdid": int(pdid), "rssi": int(rssi)},
+            )
+            dev.online = True
+            updates: list[list[Any]] = []
+            for eid, edata in objs:
+                decoded = ha_mqtt.decode_mibeacon_eid(int(eid), edata)
+                if decoded:
+                    for key, raw_val, _comp, _meta in decoded:
+                        piid = SENSOR_PIIDS.get(key)
+                        if piid is None:
+                            continue
+                        if key in _BOOL_SENSOR_KEYS and isinstance(raw_val, str):
+                            val: Any = raw_val.upper() == "ON"
+                        else:
+                            val = raw_val
+                        dev.props[(SENSOR_SIID, piid)] = val
+                        updates.append([dev.ref, SENSOR_SIID, piid, val])
+                else:
+                    val = edata.hex()
+                    dev.props[(0, int(eid))] = val
+                    updates.append([dev.ref, 0, int(eid), val])
+            if isinstance(rssi, int) and not isinstance(rssi, bool):
+                dev.props[(SENSOR_SIID, SENSOR_PIIDS["rssi"])] = rssi
+                updates.append([dev.ref, SENSOR_SIID, SENSOR_PIIDS["rssi"], rssi])
+            if is_new:
+                self._broadcast_locked(DEVICES, [d.to_record() for d in self._devices.values()])
+            if updates:
+                self._broadcast_locked(PROPS, updates)
+        self._wake()
+
+    def publish_mesh_props(
+        self,
+        *,
+        did: str,
+        pdid: int,
+        rssi: int,
+        props: list[dict[str, Any]],
+        events: list[dict[str, Any]] | None = None,
+    ) -> None:
+        if not did or _is_offline():
+            return
+        with self._lock:
+            if not self._cfg["enabled"]:
+                return
+            dev, is_new = self._ensure_device_locked(
+                did=did,
+                model=f"miot.mesh.{pdid}" if pdid else "miot.mesh",
+                name=f"Mesh {pdid}" if pdid else "Mesh Device",
+                protocol="mesh",
+                writable=True,
+                extra={"pdid": int(pdid), "rssi": int(rssi)},
+            )
+            dev.online = True
+            updates: list[list[Any]] = []
+            for p in props or ():
+                siid, piid = p.get("siid"), p.get("piid")
+                if (
+                    isinstance(siid, int)
+                    and not isinstance(siid, bool)
+                    and isinstance(piid, int)
+                    and not isinstance(piid, bool)
+                ):
+                    val = p.get("value")
+                    dev.props[(siid, piid)] = val
+                    updates.append([dev.ref, siid, piid, val])
+            if isinstance(rssi, int) and not isinstance(rssi, bool):
+                dev.props[(SENSOR_SIID, SENSOR_PIIDS["rssi"])] = rssi
+                updates.append([dev.ref, SENSOR_SIID, SENSOR_PIIDS["rssi"], rssi])
+            if is_new:
+                self._broadcast_locked(DEVICES, [d.to_record() for d in self._devices.values()])
+            if updates:
+                self._broadcast_locked(PROPS, updates)
+            for ev in events or ():
+                siid, eiid = ev.get("siid"), ev.get("eiid")
+                if (
+                    isinstance(siid, int)
+                    and not isinstance(siid, bool)
+                    and isinstance(eiid, int)
+                    and not isinstance(eiid, bool)
+                ):
+                    args = ev.get("arguments")
+                    self._broadcast_locked(EVENT, [dev.ref, siid, eiid, list(args) if isinstance(args, list) else []])
+        self._wake()
+
+    def set_bridge_online(self, online: bool) -> None:
+        with self._lock:
+            self._bridge_online = bool(online)
+            self._broadcast_locked(BRIDGE, [self._bridge_online])
+        self._wake()
+
+    # ---- Selector I/O server loop ------------------------------------------
+    def _open_listeners(self, cfg: dict[str, Any], sel: selectors.BaseSelector) -> list[socket.socket]:
+        listeners: list[socket.socket] = []
+        sp = str(cfg.get("socket_path") or "").strip()
+        if sp:
+            try:
+                p = Path(sp)
+                parent_existed = p.parent.exists()
+                p.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
+                if not parent_existed and str(p.parent) not in ("/tmp", "/private/tmp"):
+                    try:
+                        os.chmod(p.parent, 0o750)
+                    except OSError:
+                        pass
+                if p.exists() and stat.S_ISSOCK(p.stat().st_mode):
+                    p.unlink()
+                us = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                us.bind(sp)
+                os.chmod(sp, 0o660)
+                us.listen(8)
+                us.setblocking(False)
+                sel.register(us, selectors.EVENT_READ, data=("accept", True))
+                listeners.append(us)
+                with self._lock:
+                    self._unix_path_bound = sp
+            except OSError as exc:
+                _link_log(f"unix listener failed ({type(exc).__name__})")
+        port = int(cfg.get("tcp_port") or 0)
+        host = str(cfg.get("host") or "").strip()
+        if host and (port > 0 or cfg.get("_allow_ephemeral_port")):
+            try:
+                fam = socket.AF_INET6 if ":" in host else socket.AF_INET
+                ts = socket.socket(fam, socket.SOCK_STREAM)
+                ts.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                ts.bind((host.strip("[]"), port))
+                ts.listen(8)
+                ts.setblocking(False)
+                sel.register(ts, selectors.EVENT_READ, data=("accept", False))
+                listeners.append(ts)
+                with self._lock:
+                    self._tcp_port_bound = ts.getsockname()[1]
+            except OSError as exc:
+                _link_log(f"tcp listener failed ({type(exc).__name__})")
+        return listeners
+
+    def _serve_loop(self, cfg: dict[str, Any], stop: threading.Event, wake_r: socket.socket) -> None:
+        sel = selectors.DefaultSelector()
+        listeners: list[socket.socket] = []
+        clients: dict[socket.socket, _ClientConn] = {}
+        try:
+            sel.register(wake_r, selectors.EVENT_READ, data=("wake", False))
+            listeners = self._open_listeners(cfg, sel)
+            self._started_ev.set()
+            while not stop.is_set():
+                # Drain broadcast frames to subscribed clients
+                with self._lock:
+                    frames = self._outbox[:]
+                    self._outbox.clear()
+                if frames:
+                    joined = b"".join(frames)
+                    for cli in list(clients.values()):
+                        if cli.state == "ready" and cli.subscribed:
+                            self._queue_write(sel, cli, joined, clients)
+
+                events = sel.select(timeout=1.0)
+                for key, mask in events:
+                    kind, is_unix = key.data
+                    if kind == "wake":
+                        try:
+                            wake_r.recv(256)
+                        except OSError:
+                            pass
+                    elif kind == "accept":
+                        self._accept_one(key.fileobj, bool(is_unix), sel, clients)
+                    elif kind == "client":
+                        cli = clients.get(key.fileobj)
+                        if cli is None:
+                            continue
+                        if mask & selectors.EVENT_READ:
+                            self._on_client_read(sel, cli, cfg, clients)
+                        if cli.sock in clients and (mask & selectors.EVENT_WRITE):
+                            self._on_client_write(sel, cli, clients)
+        except Exception as exc:  # noqa: BLE001
+            with self._lock:
+                self._last_error = f"{type(exc).__name__}"
+            _link_log(f"server loop error ({type(exc).__name__})")
+        finally:
+            self._started_ev.set()
+            for s in list(clients):
+                self._drop_client(sel, s, clients)
+            for ls in listeners:
+                try:
+                    sel.unregister(ls)
+                except Exception:
+                    pass
+                try:
+                    ls.close()
+                except OSError:
+                    pass
+            sp = self._unix_path_bound
+            if sp:
+                try:
+                    if os.path.exists(sp) and stat.S_ISSOCK(os.stat(sp).st_mode):
+                        os.unlink(sp)
+                except OSError:
+                    pass
+            try:
+                sel.close()
+            except Exception:
+                pass
+            flush_all()
+
+    def _accept_one(
+        self,
+        srv: socket.socket,
+        is_unix: bool,
+        sel: selectors.BaseSelector,
+        clients: dict[socket.socket, _ClientConn],
+    ) -> None:
+        try:
+            cs, _ = srv.accept()
+        except OSError:
+            return
+        if len(clients) >= _MAX_CLIENTS:
+            cs.close()
+            return
+        cs.setblocking(False)
+        if not is_unix:
+            try:
+                cs.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+        cli = _ClientConn(cs, unix=is_unix)
+        clients[cs] = cli
+        sel.register(cs, selectors.EVENT_READ, data=("client", is_unix))
+        with self._lock:
+            self._clients_count = len(clients)
+
+    def _drop_client(
+        self,
+        sel: selectors.BaseSelector,
+        sock: socket.socket,
+        clients: dict[socket.socket, _ClientConn],
+    ) -> None:
+        clients.pop(sock, None)
+        try:
+            sel.unregister(sock)
+        except Exception:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+        with self._lock:
+            self._clients_count = len(clients)
+
+    def _queue_write(
+        self,
+        sel: selectors.BaseSelector,
+        cli: _ClientConn,
+        data: bytes,
+        clients: dict[socket.socket, _ClientConn],
+    ) -> None:
+        if len(cli.wbuf) + len(data) > _MAX_WRITE_BUF:
+            self._drop_client(sel, cli.sock, clients)
+            return
+        cli.wbuf.extend(data)
+        try:
+            sel.modify(cli.sock, selectors.EVENT_READ | selectors.EVENT_WRITE, data=("client", cli.unix))
+        except Exception:
+            self._drop_client(sel, cli.sock, clients)
+
+    def _on_client_write(
+        self,
+        sel: selectors.BaseSelector,
+        cli: _ClientConn,
+        clients: dict[socket.socket, _ClientConn],
+    ) -> None:
+        if not cli.wbuf:
+            try:
+                sel.modify(cli.sock, selectors.EVENT_READ, data=("client", cli.unix))
+            except Exception:
+                self._drop_client(sel, cli.sock, clients)
+            return
+        try:
+            n = cli.sock.send(cli.wbuf)
+        except BlockingIOError:
+            return
+        except OSError:
+            self._drop_client(sel, cli.sock, clients)
+            return
+        if n > 0:
+            del cli.wbuf[:n]
+        if not cli.wbuf:
+            try:
+                sel.modify(cli.sock, selectors.EVENT_READ, data=("client", cli.unix))
+            except Exception:
+                self._drop_client(sel, cli.sock, clients)
+
+    def _on_client_read(
+        self,
+        sel: selectors.BaseSelector,
+        cli: _ClientConn,
+        cfg: dict[str, Any],
+        clients: dict[socket.socket, _ClientConn],
+    ) -> None:
+        try:
+            chunk = cli.sock.recv(16384)
+        except BlockingIOError:
+            return
+        except OSError:
+            self._drop_client(sel, cli.sock, clients)
+            return
+        if not chunk:
+            self._drop_client(sel, cli.sock, clients)
+            return
+        try:
+            frames = cli.dec.feed(chunk)
+        except CodecError:
+            self._send_best_effort(cli, encode_frame(ERROR, 0, [E_PROTOCOL, "malformed frame"]))
+            self._drop_client(sel, cli.sock, clients)
+            return
+        for ftype, seq, body in frames:
+            if not self._handle_frame(sel, cli, cfg, ftype, seq, body, clients):
+                if cli.wbuf:
+                    self._send_best_effort(cli, bytes(cli.wbuf))
+                    cli.wbuf.clear()
+                self._drop_client(sel, cli.sock, clients)
+                return
+
+    @staticmethod
+    def _send_best_effort(cli: _ClientConn, data: bytes) -> None:
+        try:
+            cli.sock.send(data)
+        except OSError:
+            pass
+
+    def _handle_frame(
+        self,
+        sel: selectors.BaseSelector,
+        cli: _ClientConn,
+        cfg: dict[str, Any],
+        ftype: int,
+        seq: int,
+        body: Any,
+        clients: dict[socket.socket, _ClientConn],
+    ) -> bool:
+        key_bytes = str(cfg.get("key") or "").encode("utf-8")
+        if cli.state == "hello":
+            if ftype != HELLO or not isinstance(body, list) or len(body) < 3 or body[0] != VERSION:
+                self._queue_write(sel, cli, encode_frame(ERROR, 0, [E_VERSION, "need HELLO v1"]), clients)
+                return False
+            cnonce = body[2]
+            if not isinstance(cnonce, bytes) or len(cnonce) != NONCE_LEN:
+                self._queue_write(sel, cli, encode_frame(ERROR, 0, [E_PROTOCOL, "bad nonce"]), clients)
+                return False
+            cli.cnonce = cnonce
+            cli.snonce = secrets.token_bytes(NONCE_LEN)
+            cli.need_auth = bool(key_bytes) and (not cli.unix or bool(cfg.get("require_auth_on_unix")))
+            sproof = server_proof(key_bytes, cli.cnonce, cli.snonce) if key_bytes else None
+            cli.state = "auth"
+            self._queue_write(
+                sel,
+                cli,
+                encode_frame(WELCOME, 0, [VERSION, cfg["server_name"], cli.snonce, cli.need_auth, sproof]),
+                clients,
+            )
+            return True
+
+        if cli.state == "auth":
+            proof = body[0] if ftype == AUTH and isinstance(body, list) and body else None
+            ok = True
+            if cli.need_auth:
+                ok = isinstance(proof, bytes) and hmac.compare_digest(
+                    proof, client_proof(key_bytes, cli.cnonce, cli.snonce)
+                )
+            if ftype != AUTH or not ok:
+                self._queue_write(sel, cli, encode_frame(ERROR, 0, [E_AUTH, "auth failed"]), clients)
+                return False
+            cli.state = "ready"
+            self._queue_write(sel, cli, encode_frame(READY, 0, [0]), clients)
+            return True
+
+        if ftype == BYE:
+            return False
+        if ftype == PING:
+            self._queue_write(sel, cli, encode_frame(PONG, seq), clients)
+            return True
+        if ftype == PONG:
+            return True
+        if ftype == SUB:
+            cli.subscribed = True
+            with self._lock:
+                devs = [d.to_record() for d in self._devices.values()]
+                props = [
+                    [d.ref, s, p, v]
+                    for d in self._devices.values()
+                    for (s, p), v in d.props.items()
+                ]
+                snap = {"bridge_online": self._bridge_online, "devices": devs, "props": props}
+            self._queue_write(sel, cli, encode_frame(RESULT, seq, snap), clients)
+            return True
+        if ftype == GET and isinstance(body, list):
+            out = []
+            with self._lock:
+                for rec in body:
+                    d = self._resolve_dev_locked(rec[0]) if isinstance(rec, list) and len(rec) >= 3 else None
+                    if d is None:
+                        out.append([None, ERR_NOT_FOUND])
+                    elif (
+                        isinstance(rec[1], int)
+                        and not isinstance(rec[1], bool)
+                        and isinstance(rec[2], int)
+                        and not isinstance(rec[2], bool)
+                        and (rec[1], rec[2]) in d.props
+                    ):
+                        out.append([d.props[(rec[1], rec[2])], 0])
+                    else:
+                        out.append([None, ERR_UNREADABLE])
+            self._queue_write(sel, cli, encode_frame(RESULT, seq, out), clients)
+            return True
+        if ftype == SET and isinstance(body, list):
+            codes = self._handle_set(body)
+            self._queue_write(sel, cli, encode_frame(RESULT, seq, codes), clients)
+            return True
+        if ftype == ACTION and isinstance(body, list) and len(body) >= 4:
+            ok, reply = self._handle_action(body)
+            if ok:
+                self._queue_write(sel, cli, encode_frame(RESULT, seq, reply), clients)
+            else:
+                self._queue_write(sel, cli, encode_frame(ERROR, seq, [E_BAD_REQUEST, str(reply)]), clients)
+            return True
+        self._queue_write(sel, cli, encode_frame(ERROR, seq, [E_UNKNOWN_TYPE, f"type {ftype}"]), clients)
+        return True
+
+    def _resolve_dev_locked(self, ref: Any) -> LinkDevice | None:
+        if isinstance(ref, int) and not isinstance(ref, bool):
+            return self._by_ref.get(ref)
+        if isinstance(ref, str):
+            return self._devices.get(ref)
+        return None
+
+    def _handle_set(self, records: list[Any]) -> list[int]:
+        codes: list[int] = [ERR_NOT_FOUND] * len(records)
+        pending: list[tuple[int, str, int, int, int, Any]] = []
+        with self._lock:
+            handler = self._mesh_cmd_handler
+            for idx, rec in enumerate(records):
+                if not isinstance(rec, list) or len(rec) < 4:
+                    codes[idx] = ERR_NOT_FOUND
+                    continue
+                d = self._resolve_dev_locked(rec[0])
+                siid, piid, val = rec[1], rec[2], rec[3]
+                if d is None:
+                    codes[idx] = ERR_NOT_FOUND
+                elif not d.writable:
+                    codes[idx] = ERR_READONLY
+                elif (
+                    not isinstance(siid, int)
+                    or isinstance(siid, bool)
+                    or not isinstance(piid, int)
+                    or isinstance(piid, bool)
+                ):
+                    codes[idx] = ERR_UNREADABLE
+                elif handler is None:
+                    codes[idx] = -1
+                else:
+                    pending.append((idx, d.did, d.ref, siid, piid, val))
+        if not pending or handler is None:
+            return codes
+        updates: list[list[Any]] = []
+        for idx, did, ref, siid, piid, val in pending:
+            rpc = {
+                "id": int(time.monotonic() * 1000) % 900000 + 100000,
+                "method": "set_properties",
+                "params": [{"did": did, "siid": siid, "piid": piid, "value": val}],
+            }
+            if handler(rpc):
+                codes[idx] = 0
+                updates.append([ref, siid, piid, val])
+            else:
+                codes[idx] = -1
+        if updates:
+            with self._lock:
+                for ref, siid, piid, val in updates:
+                    d = self._by_ref.get(ref)
+                    if d is not None:
+                        d.props[(siid, piid)] = val
+                self._rx_cmds += len(updates)
+                self._broadcast_locked(PROPS, updates)
+            self._wake()
+        return codes
+
+    def _handle_action(self, body: list[Any]) -> tuple[bool, Any]:
+        with self._lock:
+            handler = self._mesh_cmd_handler
+            d = self._resolve_dev_locked(body[0])
+            if d is None:
+                return False, "unknown device"
+            if not d.writable:
+                return False, "device is read-only"
+            siid, aiid, args = body[1], body[2], body[3]
+            if (
+                not isinstance(siid, int)
+                or isinstance(siid, bool)
+                or not isinstance(aiid, int)
+                or isinstance(aiid, bool)
+                or not isinstance(args, list)
+            ):
+                return False, "invalid action params"
+            if handler is None:
+                return False, "mesh command handler inactive"
+            did = d.did
+        rpc = {
+            "id": int(time.monotonic() * 1000) % 900000 + 100000,
+            "method": "action",
+            "params": {"did": did, "siid": siid, "aiid": aiid, "in": args[:16]},
+        }
+        if not handler(rpc):
+            return False, "mesh command rejected"
+        with self._lock:
+            self._rx_cmds += 1
+        return True, {"code": 0, "out": []}
+
+    def public_state(self) -> dict[str, Any]:
+        with self._lock:
+            cfg = dict(self._cfg)
+            return {
+                "enabled": cfg["enabled"],
+                "host": cfg["host"],
+                "tcp_port": self._tcp_port_bound or cfg["tcp_port"],
+                "socket_path": self._unix_path_bound or cfg["socket_path"],
+                "has_key": bool(cfg["key"]),
+                "require_auth_on_unix": bool(cfg["require_auth_on_unix"]),
+                "status": {
+                    "running": bool(self._thread is not None and self._thread.is_alive()),
+                    "clients": self._clients_count,
+                    "devices": len(self._devices),
+                    "commands_rx": self._rx_cmds,
+                    "frames_tx": self._tx_frames,
+                    "error": self._last_error,
+                },
+            }
+
+
+_SRV_LOCK = threading.Lock()
+_GLOBAL_SERVER: UniHomeLinkServer | None = None
+
+
+def server() -> UniHomeLinkServer:
+    global _GLOBAL_SERVER
+    with _SRV_LOCK:
+        if _GLOBAL_SERVER is None:
+            _GLOBAL_SERVER = UniHomeLinkServer()
+        return _GLOBAL_SERVER
+
+
+def save_config(body: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(body, dict):
+        raise ValueError("invalid payload: expected JSON object")
+    cur = load_raw_config()
+    if "enabled" in body:
+        en = _parse_bool(body["enabled"])
+        if en is None:
+            raise ValueError("invalid enabled")
+        cur["enabled"] = en
+    if "host" in body:
+        h = _clean_text(body["host"], 253)
+        if h and (h.startswith("-") or not _HOST_RE.fullmatch(h)):
+            raise ValueError("invalid host")
+        cur["host"] = h
+    if "tcp_port" in body:
+        p = body["tcp_port"]
+        if isinstance(p, bool) or not isinstance(p, int) or not 0 <= p <= 65535:
+            raise ValueError("invalid tcp_port")
+        cur["tcp_port"] = p
+    if "socket_path" in body:
+        sp = _clean_text(body["socket_path"], 103)
+        if sp and not sp.startswith("/"):
+            raise ValueError("invalid socket_path")
+        cur["socket_path"] = sp
+    if body.get("clear_key"):
+        cur["key"] = ""
+    elif "key" in body and isinstance(body["key"], str) and body["key"]:
+        cur["key"] = _CTRL_RE.sub("", body["key"])[:256]
+    if "require_auth_on_unix" in body:
+        rau = _parse_bool(body["require_auth_on_unix"])
+        if rau is None:
+            raise ValueError("invalid require_auth_on_unix")
+        cur["require_auth_on_unix"] = rau
+    _atomic_write_0600(config_path(), cur)
+    return server().reload_config()
+
+
+def public_payload() -> dict[str, Any]:
+    return server().public_state()
+
+
+def close() -> None:
+    with _SRV_LOCK:
+        srv = _GLOBAL_SERVER
+    if srv is not None:
+        srv.stop()

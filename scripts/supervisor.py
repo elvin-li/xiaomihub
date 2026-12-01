@@ -549,6 +549,7 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
     import lanplane  # noqa: E402
     import luci_shim  # noqa: E402
     import ot.run as ot_run  # noqa: E402
+    import unihome_link  # noqa: E402
 
     linux_host_mode = (os.environ.get("XH_LINUX_HOST_MODE") or "").strip().lower() in _TRUE_FLAGS
 
@@ -567,6 +568,7 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
         luci_shim.close,
         geek_ui.close,
         ha_mqtt.close,
+        unihome_link.close,
         central_link.close,
         centralctl_peer.close,
     ]
