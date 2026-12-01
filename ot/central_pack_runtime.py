@@ -800,7 +800,10 @@ def _run_pack(evt: threading.Event, rootfs: Path, data_dir: Path, did: str, lan_
         "TZ": "Asia/Shanghai",
     }
     sup = RunlevelSupervisor(rootfs, data_dir, did, chroot_env)
-    gate = RestartBackoff()
+    # The broker, syslogd and property_service are what every vendor service
+    # needs, and restarting them has none of the side effects (rmtree, a new
+    # PSK, the upgrader) that the 300 s cap of the per-service gate is for.
+    gate = RestartBackoff(cap=30.0)
 
     try:
         mips_proc = _start_native_mips_broker(rootfs)
