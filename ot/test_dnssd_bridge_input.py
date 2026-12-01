@@ -153,11 +153,17 @@ class BadPortTests(unittest.TestCase):
         b = _Bridge(self)
         b.write("live-primary.json", json.dumps(primary_doc()))
         victim = b.client()
-        with mock.patch.object(b.srv, "_push_browse_deltas", side_effect=struct.error("boom")):
+        with mock.patch.object(b.srv, "_push_browse_deltas", side_effect=struct.error("boom")) as m:
             try:
                 _send_shared_req(victim, db.OP_BROWSE, b"BROWSE01", BROWSE_BODY)
             except (OSError, struct.error):
                 pass
+            # The ack goes out before _push_browse_deltas runs: wait until the
+            # bridge has dropped this client, so the mock is still in place
+            # when it is called.
+            victim.settimeout(3.0)
+            self.assertEqual(victim.recv(1), b"")
+        self.assertTrue(m.called)
         self.assertEqual(b.browse_names(b.client(), b"BROWSE02"), [INST])
         self.assertTrue(b.thread.is_alive(), f"bridge thread ended: {b.errors!r}")
 
