@@ -62,6 +62,8 @@ _STATUS_FLUSH_S = 30.0
 # `frames_tx` grows with every forwarded frame, so a write for it alone is the
 # one that used to happen every 30 s forever; it is refreshed this often instead.
 _STATUS_FRAMES_S = 120.0
+# "forwarded N MiBeacon frames": the first frame, then one line per this many seconds.
+_FORWARD_LOG_S = 600.0
 _PROXY_STALE_S = 60.0
 _MAX_PROXIES = 32
 _MAX_FE95_DEVS = 64
@@ -305,6 +307,7 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
     rx_queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=128)
     prov_cmd_queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=64)
     status_dirty = True
+    fwd_log_ts: float | None = None
     # One Event per open GATT session (Proxy tx loop, provisioning relay). Set whenever a flag the
     # session loops used to poll once a second changes (gateway link, prov flag, config), so they
     # can block on their queue instead of waking up to look.
@@ -315,7 +318,7 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
             ev.set()
 
     def on_adv(dev, adv) -> None:
-        nonlocal forwarded
+        nonlocal forwarded, fwd_log_ts
         sdata = getattr(adv, "service_data", None)
         if not sdata:
             return
@@ -345,7 +348,8 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                     try:
                         sock.sendto(dgram, target)
                         forwarded += 1
-                        if forwarded == 1 or forwarded % 100 == 0:
+                        if fwd_log_ts is None or (now - fwd_log_ts) >= _FORWARD_LOG_S:
+                            fwd_log_ts = now
                             _scan_log(f"forwarded {forwarded} MiBeacon frames -> {target[0]}:{target[1]}")
                     except OSError:
                         pass

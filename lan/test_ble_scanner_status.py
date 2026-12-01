@@ -49,8 +49,11 @@ def _frame(counter: int) -> bytes:
     return struct.pack("<HHB", 0x0010, 0x0001, counter & 0xFF) + bytes([counter >> 8, 2, 0, 0, 0, 0x7A])
 
 
-def run_scan(*, stop_at: float, hook=None) -> dict:
-    """One MiBeacon frame per fake second for `stop_at` fake seconds; returns write counts."""
+def run_scan(*, stop_at: float, hook=None, per_tick: int = 1, scan_log=None) -> dict:
+    """`per_tick` MiBeacon frames per fake second for `stop_at` fake seconds; returns write counts.
+
+    `scan_log` replaces the scanner's "forwarded N frames" logger (default: dropped).
+    """
     clock = [0.0]
     stop = threading.Event()
     out: dict = {"replaces": [], "sent": 0}
@@ -59,8 +62,9 @@ def run_scan(*, stop_at: float, hook=None) -> dict:
     async def fake_sleep(delay, result=None):
         clock[0] += float(delay)
         if "cb" in holder:
-            out["sent"] += 1
-            holder["cb"](_Dev("02:00:00:00:00:01"), _Adv({bs.FE95_SERVICE_UUID: _frame(out["sent"])}))
+            for _ in range(per_tick):
+                out["sent"] += 1
+                holder["cb"](_Dev("02:00:00:00:00:01"), _Adv({bs.FE95_SERVICE_UUID: _frame(out["sent"])}))
         if hook is not None:
             hook(clock[0], out)
         if clock[0] >= stop_at:
@@ -95,7 +99,7 @@ def run_scan(*, stop_at: float, hook=None) -> dict:
                 ble_config.save_config({"enabled": True, "mesh_enabled": False})
                 out["status_path"] = ble_config.scanner_status_path()
                 with mock.patch.object(bs.asyncio, "sleep", fake_sleep), mock.patch.object(bs, "time", fake_time), \
-                        mock.patch.object(bs, "log", lambda m: None), mock.patch.object(bs, "_scan_log", lambda m: None), \
+                        mock.patch.object(bs, "log", lambda m: None), mock.patch.object(bs, "_scan_log", scan_log or (lambda m: None)), \
                         mock.patch.object(ble_config.os, "replace", counting_replace):
                     asyncio.run(asyncio.wait_for(bs._scan_once(stop, rx.getsockname(), ("127.0.0.1", 9)), 120.0))
                 out["final"] = ble_config.read_status()
