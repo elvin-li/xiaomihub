@@ -374,5 +374,51 @@ class InflightBoundTests(unittest.TestCase):
         self.assertEqual(st._mesh_rules_inflight, set())
 
 
+class StatusWriteRateTests(unittest.TestCase):
+    """F3: counters alone do not rewrite ble-gateway-status.json on every pass."""
+
+    def _run(self, mutate) -> list[tuple]:
+        calls: list[tuple] = []
+        real = bg.BleGatewayState.handle_downlink
+
+        def counting(self, msg, now, wall_ts=0):
+            if msg.get("method") == "bump":
+                mutate(self)
+                return []
+            return real(self, msg, now, wall_ts=wall_ts)
+
+        def record(state, *, running, connected):
+            calls.append((running, connected, None if state is None else state.mesh.keys_ready))
+
+        lp = _Loop(self)
+        with mock.patch.object(bg.BleGatewayState, "handle_downlink", counting), mock.patch.object(bg, "_publish_status", record):
+            lp.start()
+            lp.lines(lambda g: g)
+            for i in range(40):
+                lp.send(json.dumps({"id": 1000 + i, "method": "bump"}).encode() + b"\n")
+                self.assertIsNotNone(lp.ask(2000 + i))
+            lp.ask(3000)
+        return [c for c in calls if c[1]]  # the connected=True writes
+
+    def test_counter_changes_ride_the_periodic_flush(self) -> None:
+        def bump(st):
+            st.events_sent += 1
+            st.keepalives_sent += 1
+            st.mesh.cmds_sent += 1
+            st.mesh.events_sent += 1
+            st.mesh.rx_pdus += 1
+            st.mesh.tx_pdus += 1
+
+        writes = self._run(bump)
+        self.assertLessEqual(len(writes), 2, writes)
+
+    def test_state_changes_are_written_at_once(self) -> None:
+        def flip(st):
+            st.mesh.keys_ready = not st.mesh.keys_ready
+
+        writes = self._run(flip)
+        self.assertGreaterEqual(len(writes), 40, len(writes))
+
+
 if __name__ == "__main__":
     unittest.main()

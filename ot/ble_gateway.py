@@ -2055,21 +2055,20 @@ def serve_forever(
             return False
 
     def _status_snap() -> tuple:
+        # State only. The event / keep-alive / PDU counters are in the status file
+        # too but not in this tuple: they change on nearly every pass of a busy
+        # loop and rewrote ble-gateway-status.json each time. They ride the
+        # _STATUS_FLUSH_S flush below (its only reader, luci_shim via
+        # ble_config.public_payload(), shows them and does not look at mtime).
         return (
             state.enabled,
             len(state.authed),
-            state.events_sent,
-            state.keepalives_sent,
             state.mesh_enabled,
             state.mesh_prov_enabled,
             state.mesh.keys_ready,
             state.mesh.proxy_connected,
             len(state.mesh.devices_by_did),
             len(state.mesh.unprov_devs),
-            state.mesh.cmds_sent,
-            state.mesh.events_sent,
-            state.mesh.rx_pdus,
-            state.mesh.tx_pdus,
             state.prov.provisioned_count,
             state.prov.active_stage,
         )
