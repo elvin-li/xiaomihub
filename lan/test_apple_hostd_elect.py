@@ -375,6 +375,90 @@ class SameFamilyPrimaryTests(unittest.TestCase):
         self.assertEqual(h.errors, [])
 
 
+class PrimaryBrokerListenerTests(unittest.TestCase):
+    """LAN :18883 as a factory hub has it: open as primary, refusing as backup (P1d F4)."""
+
+    def test_listens_only_while_gw_role_is_primary(self) -> None:
+        import apple_bridge  # noqa: E402
+
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        root = Path(td.name)
+        (root / "data" / "local").mkdir(parents=True)
+        role = root / "data" / "local" / "gw_role"
+        role.write_text("secondary\n", encoding="ascii")
+
+        upstream = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        upstream.bind(("127.0.0.1", 0))
+        upstream.listen(4)
+        self.addCleanup(upstream.close)
+        up_port = upstream.getsockname()[1]
+
+        def echo_once() -> None:
+            try:
+                conn, _ = upstream.accept()
+            except OSError:
+                return
+            with conn:
+                data = conn.recv(16)
+                conn.sendall(data)
+
+        echo = threading.Thread(target=echo_once, daemon=True)
+        echo.start()
+
+        with mock.patch.object(hd, "log", lambda _m: None):
+            lst = hd.PrimaryBrokerListener(
+                root, "127.0.0.1", 0, poll_s=0.05,
+                factory=lambda: apple_bridge.TcpBridge("127.0.0.1", 0, up_port),
+            )
+            stop = threading.Event()
+            th = threading.Thread(target=lst.serve, args=(stop,), daemon=True)
+            th.start()
+            self.addCleanup(th.join, 3.0)
+            self.addCleanup(stop.set)
+            time.sleep(0.3)
+            self.assertIsNone(lst.bridge, "a backup's :18883 does not listen")
+
+            role.write_text("primary\n", encoding="ascii")
+            self.assertTrue(_Harness.wait_for(lambda: lst.bridge is not None, 3.0))
+            port = lst.bridge.port
+            with socket.create_connection(("127.0.0.1", port), timeout=2.0) as cli:
+                cli.sendall(b"ping")
+                cli.settimeout(2.0)
+                self.assertEqual(cli.recv(16), b"ping")
+            echo.join(3.0)
+
+            role.write_text("secondary\n", encoding="ascii")
+            self.assertTrue(_Harness.wait_for(lambda: lst.bridge is None, 3.0))
+            with self.assertRaises(ConnectionRefusedError):
+                socket.create_connection(("127.0.0.1", port), timeout=2.0).close()
+
+            role.write_text("primary\n", encoding="ascii")
+            self.assertTrue(_Harness.wait_for(lambda: lst.bridge is not None, 3.0))
+            stop.set()
+            th.join(3.0)
+            self.assertFalse(th.is_alive())
+            self.assertIsNone(lst.bridge, "stopping closes the listener")
+
+    def test_a_failed_bind_is_retried_and_logged_once(self) -> None:
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        logs: list[str] = []
+        calls = {"n": 0}
+
+        def factory():
+            calls["n"] += 1
+            raise OSError(48, "Address already in use")
+
+        with mock.patch.object(hd, "log", logs.append):
+            lst = hd.PrimaryBrokerListener(Path(td.name), "127.0.0.1", 18883, factory=factory)
+            for _ in range(3):
+                lst.sync("primary")
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(len([m for m in logs if "cannot listen" in m]), 1, logs)
+        self.assertIsNone(lst.bridge)
+
+
 class ReconfirmApiTests(unittest.TestCase):
     def test_reconfirm_peer_without_the_api_reports_minus_one(self) -> None:
         with mock.patch.object(hd, "_load_dnssd", return_value=None):

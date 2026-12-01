@@ -111,6 +111,9 @@ BEACON_MAGIC = b"\x01\x00\x1d\x10\x17"
 _BEACON_SYNC_S = 1.5
 _PRIMARY_BEACON_S = 60.0
 
+_LOCAL_BROKER_PORT = 18884  # the container's :18883 (the vendor's primary broker), published on loopback
+_ROLE_POLL_S = 1.0
+
 _STOP = threading.Event()
 
 
@@ -1362,6 +1365,72 @@ class BeaconBridge:
             self.close()
 
 
+class PrimaryBrokerListener:
+    """LAN `:18883` that listens only while the vendor stack here is primary.
+
+    A factory primary's broker accepts on :18883; a factory backup's :18883
+    refuses connections (P1d section 5 E3: a hub that stepped down stopped
+    accepting :18883, and hostd's own probe uses "backup opens :18883" as the
+    sign of a promotion). The old router accepted every connection in every
+    role and closed it at once unless gw_role was primary. Now the listening
+    socket exists only while gw_role is primary, spliced to the local broker.
+    """
+
+    def __init__(self, root: Path, bind_ip: str, port: int, *, factory=None, poll_s: float = _ROLE_POLL_S) -> None:
+        self.root = root
+        self.bind_ip = bind_ip
+        self.port = port
+        self.poll_s = poll_s
+        self._factory = factory or (lambda: apple_bridge.TcpBridge(bind_ip, port, _LOCAL_BROKER_PORT))
+        self.bridge = None
+        self._bridge_stop: threading.Event | None = None
+        self._bridge_thread: threading.Thread | None = None
+        self._closed = threading.Event()
+        self._bind_failed_logged = False
+
+    def sync(self, role: str) -> None:
+        want = role == "primary" and not self._closed.is_set()
+        if want and self.bridge is None:
+            try:
+                bridge = self._factory()
+            except OSError as exc:
+                if not self._bind_failed_logged:
+                    self._bind_failed_logged = True
+                    log(f"tcp[central-tls] cannot listen on {self.bind_ip}:{self.port} ({exc}); retrying")
+                return
+            self._bind_failed_logged = False
+            ev = threading.Event()
+            th = threading.Thread(target=bridge.serve, args=(ev,), daemon=True, name="hostd-central-tls-l")
+            th.start()
+            self.bridge, self._bridge_stop, self._bridge_thread = bridge, ev, th
+            log(f"tcp[central-tls] listening on {self.bind_ip}:{bridge.port} -> local broker (gw_role primary)")
+        elif not want and self.bridge is not None:
+            bridge, ev, th = self.bridge, self._bridge_stop, self._bridge_thread
+            self.bridge = self._bridge_stop = self._bridge_thread = None
+            if ev is not None:
+                ev.set()
+            try:
+                bridge.close()
+            except Exception:  # noqa: BLE001
+                pass
+            if th is not None:
+                th.join(timeout=2.0)
+            log(f"tcp[central-tls] closed {self.bind_ip}:{self.port} (gw_role {role or 'unknown'})")
+
+    def serve(self, stop: threading.Event) -> None:
+        try:
+            while not stop.is_set() and not self._closed.is_set():
+                self.sync(_read_local_gw_role(self.root))
+                if stop.wait(self.poll_s):
+                    break
+        finally:
+            self._closed.set()
+            self.sync("")
+
+    def close(self) -> None:
+        self._closed.set()
+
+
 def _ota_watcher_loop(root: Path, stop: threading.Event) -> None:
     req = root / "external" / "ota-apply.request"
     log(f"watching {req}")
@@ -1452,22 +1521,12 @@ def main(argv: list[str] | None = None) -> int:
             threads.append(threading.Thread(target=tb.serve, args=(_STOP,), daemon=True, name=f"hostd-{label}"))
 
         if want_mqtt_tcp:
-            # Role-aware :18883 router: local Primary mosquitto (:18884) when primary;
-            # closed when secondary (matching hardware backup routers so clients use Primary).
-            def _resolve_central_tls() -> tuple[str, int]:
-                if _read_local_gw_role(root) == "primary":
-                    return (apple_bridge.LOOPBACK, 18884)
-                return ("", 0)
-
-            tb_mqtt = apple_bridge.TcpBridge(
-                bind_ip,
-                mqtt_port,
-                0,
-                target_resolver=_resolve_central_tls,
-            )
-            closables.append(tb_mqtt)
-            log(f"tcp[central-tls] {bind_ip}:{tb_mqtt.port} -> role-aware primary/failover broker")
-            threads.append(threading.Thread(target=tb_mqtt.serve, args=(_STOP,), daemon=True, name="hostd-central-tls"))
+            # :18883 as a factory hub has it: the broker while the vendor here
+            # is primary (local mosquitto via :18884), nothing listening otherwise.
+            mqtt_l = PrimaryBrokerListener(root, bind_ip, mqtt_port)
+            closables.append(mqtt_l)
+            log(f"tcp[central-tls] {bind_ip}:{mqtt_port} listens only while gw_role is primary")
+            threads.append(threading.Thread(target=mqtt_l.serve, args=(_STOP,), daemon=True, name="hostd-central-tls"))
 
         if want_sec:
             bb = BeaconBridge(root, bind_ip)
