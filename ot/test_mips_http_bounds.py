@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
+import socket
+import struct
 import sys
 import tempfile
 import threading
@@ -81,6 +84,136 @@ class BoundedHttpQueueTests(unittest.TestCase):
         self.assertEqual(self.svc._http_jobs, 0)
         self.assertEqual([p for _m, p in self.replies if b'"error"' in p], [])
         self.assertEqual(len(self.replies), cap)
+
+
+class _ScriptedBroker:
+    """One-connection MQTT peer: handshakes, hands the test its raw socket, collects publishes."""
+
+    def __init__(self) -> None:
+        self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(2)
+        self.srv.settimeout(5.0)
+        self.port = self.srv.getsockname()[1]
+        self.conn: socket.socket | None = None
+        self.connected = threading.Event()
+        self.topics: list[tuple[str, int]] = []  # (topic, msg_id) of publishes the service sent
+        self._buf = bytearray()
+        self.lock = threading.Lock()
+
+    def accept_and_handshake(self) -> None:
+        conn, _ = self.srv.accept()
+        conn.settimeout(5.0)
+        self.conn = conn
+        got_sub = False
+        while not got_sub:
+            for first, body in self._read_frames():
+                if (first & 0xF0) == 0x10:
+                    conn.sendall(b"\x20\x02\x00\x00")
+                elif (first & 0xF0) == 0x80:
+                    got_sub = True
+        self.connected.set()
+
+    def _read_frames(self):
+        assert self.conn is not None
+        chunk = self.conn.recv(65536)
+        if not chunk:
+            raise OSError("closed")
+        self._buf.extend(chunk)
+        while len(self._buf) >= 2:
+            dec = mhs._mqtt_decode_len(self._buf, 1)
+            if dec is None:
+                break
+            rem, hdr_end = dec
+            end = hdr_end + rem
+            if len(self._buf) < end:
+                break
+            first = self._buf[0]
+            body = bytes(self._buf[hdr_end:end])
+            del self._buf[:end]
+            if (first & 0xF0) == 0x30:
+                tlen = struct.unpack_from("!H", body, 0)[0]
+                m = mhs.unpack_mips_message(body[2 + tlen:])
+                self.topics.append((body[2:2 + tlen].decode(), m.msg_id if m else -1))
+            yield first, body
+
+    def pump_until(self, topic: str, msg_id: int) -> None:
+        assert self.conn is not None
+        self.conn.settimeout(2.0)
+        try:
+            while (topic, msg_id) not in self.topics:
+                list(self._read_frames())
+        except (TimeoutError, OSError):
+            pass
+
+    def close(self) -> None:
+        for s in (self.conn, self.srv):
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+
+def _ready_query(msg_id: int) -> bytes:
+    return mhs._mqtt_publish_pkt(
+        "local/http/getServiceReady",
+        mhs.pack_mips_message(msg_id, "{}", reply_topic="local/p/rpcReply"),
+    )
+
+
+class OversizePacketTests(unittest.TestCase):
+    def test_oversize_packet_is_skipped_not_parsed_as_new_frames(self) -> None:
+        limit = mhs._PACKET_LIMIT_BYTES
+        total = limit + 1024 * 1024  # remaining length of the oversize packet
+        broker = _ScriptedBroker()
+        self.addCleanup(broker.close)
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+        seen_oversize = threading.Event()
+        real_decode = mhs._mqtt_decode_len
+
+        def watching_decode(buf, start=1):  # noqa: ANN001
+            out = real_decode(buf, start)
+            if out is not None and out[0] > limit:
+                seen_oversize.set()
+            return out
+
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        base = Path(td.name)
+        svc = mhs.MipsHttpService(
+            unix_sock=base / "none.sock", tcp_endpoint=("127.0.0.1", broker.port),
+            rootfs=base / "rootfs", data_dir=base / "data",
+        )
+        patches = [
+            mock.patch.object(mhs, "log", lambda _m: None),
+            mock.patch.object(mhs, "_mqtt_decode_len", watching_decode),
+            mock.patch.dict(os.environ, {"XH_OFFLINE": "1"}),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        t = threading.Thread(target=svc.serve_forever, args=(stop,), daemon=True)
+        t.start()
+        broker.accept_and_handshake()
+        # Header of a publish whose remaining length exceeds the limit, then (only after the
+        # service has seen that header) its body: valid-looking frames asking for msg id 777.
+        header = b"\x30" + mhs._mqtt_encode_len(total)
+        broker.conn.sendall(header)
+        self.assertTrue(seen_oversize.wait(5.0))
+        frame = _ready_query(777)
+        body = (frame * (total // len(frame) + 1))[:total]
+        broker.conn.sendall(body)
+        broker.conn.sendall(_ready_query(888))
+        broker.pump_until("local/p/rpcReply", 888)
+        replies = [m for tp, m in broker.topics if tp == "local/p/rpcReply"]
+        self.assertLessEqual(len(replies), 1, "oversize packet body was parsed as frames")
+        self.assertEqual(replies, [888])
+        self.assertTrue(t.is_alive())
+        stop.set()
+        t.join(5.0)
+        self.assertFalse(t.is_alive())
 
 
 if __name__ == "__main__":

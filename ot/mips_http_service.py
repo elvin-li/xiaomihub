@@ -973,6 +973,7 @@ class MipsHttpService:
                     ).start()
 
                     buf = bytearray()
+                    skip = 0  # bytes of an oversize packet still to be discarded
                     last_ping = time.monotonic()
                     last_token_check = time.monotonic()
                     while not evt.is_set():
@@ -987,6 +988,10 @@ class MipsHttpService:
                                 break
                             if chunk == b"":
                                 break
+                            if chunk and skip:
+                                dropped = min(skip, len(chunk))
+                                skip -= dropped
+                                chunk = chunk[dropped:]
                             if chunk:
                                 buf.extend(chunk)
                                 if len(buf) > _PACKET_LIMIT_BYTES * 2:
@@ -998,8 +1003,12 @@ class MipsHttpService:
                                     rem_len, hdr_end = decoded
                                     pkt_end = hdr_end + rem_len
                                     if pkt_end > _PACKET_LIMIT_BYTES + 16:
-                                        buf.clear()
-                                        break
+                                        # Discard exactly this packet; what follows is a new frame.
+                                        dropped = min(pkt_end, len(buf))
+                                        del buf[:dropped]
+                                        skip = pkt_end - dropped
+                                        log_rate_limited("pkt-oversize", f"dropped oversize MQTT packet ({pkt_end} bytes)")
+                                        continue
                                     if len(buf) < pkt_end:
                                         break
                                     first_byte = buf[0]
