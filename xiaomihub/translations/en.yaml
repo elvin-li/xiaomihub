@@ -22,7 +22,7 @@ configuration:
     description: "Forwards connections on this port to the auto-negotiated primary hub :18883 (default 18883; 0 turns it off)."
   enable_secondary:
     name: "Enable Secondary Hub Mode"
-    description: "Connect over mTLS to the live primary hub as a backup hub. The official election decides the roles: it takes over only when the primary hub is really gone, and hands back when that hub returns."
+    description: "Connect over mTLS to the live primary hub as a backup hub. The official election decides the roles: it takes over only when it can no longer see the primary hub on the LAN (the primary is off, or this box lost its own network), and hands back when that hub returns."
   enable_mdns_auto_negotiate:
     name: "Enable mDNS Auto-Negotiation"
     description: "Listen for _miot-central._tcp.local. and track the current primary hub."

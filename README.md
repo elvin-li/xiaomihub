@@ -2,8 +2,8 @@
 
 小米中枢备网关、BLE/Mesh 2.0 网关与局域网工具链（纯原生侧车模式约 **27 MB 内存**；加载去壳优化的完整官方 `central_software_pack` 约 **95 MB PSS 内存**，支持官方主备实时同步与独立主中枢故障接管、BLE 广播与 Mesh 2.0 GATT Proxy、Home Assistant MQTT 自动发现、零 nginx 极客版 Web UI、LuCI/身份导入面板与原地验签 OTA）。
 
-主备选举用官方逻辑：加载官方 `central_software_pack` 时，由官方 `central_service`（和小米云）决定本机的角色。平时本机是备中枢；只有家里的主中枢真正离线（局域网 mDNS 里它消失了）时，官方选举才会让本机接管；主中枢回来后，本机按官方逻辑交还，退回备中枢。
-The primary/backup election is the official one: with the official pack, this box is normally a backup hub, takes over only when the primary hub is really gone from the LAN, and hands back when that hub returns.
+主备选举用官方逻辑：加载官方 `central_software_pack` 时，由官方 `central_service`（和小米云）决定本机的角色。平时本机是备中枢；只有本机在局域网上看不到主中枢时（主中枢离线，或本机自己断网；看的是局域网 mDNS），官方选举才可能让本机接管；主中枢回来后，本机按官方逻辑交还，退回备中枢。
+The primary/backup election is the official one: with the official pack, this box is normally a backup hub, takes over only when it can no longer see the primary hub on the LAN (the primary is off, or this box lost its own network), and hands back when that hub returns.
 
 ## 快速部署
 
