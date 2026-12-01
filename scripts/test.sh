@@ -114,8 +114,8 @@ MIN_MESH_TESTS=350
 # CI. SuiteReachabilityTests is what said so -- it reads these very lines, so
 # adding a root widens that scan and dropping one narrows it.
 MIN_LAN_TESTS=60
-MIN_OT_TESTS=120
-MIN_SCRIPTS_TESTS=10
+MIN_OT_TESTS=220
+MIN_SCRIPTS_TESTS=28
 
 # unittest writes its summary to stderr, so the run is captured whole and
 # printed back rather than streamed. Nothing is lost by that: -q is verbosity 0,
