@@ -525,5 +525,35 @@ class BackPressureTests(unittest.TestCase):
         br.close()
 
 
+class ReconnectLogTests(unittest.TestCase):
+    """F13: a miio_client that accepts and hangs up again does not fill the log."""
+
+    def test_flapping_miio_link_logs_once_and_reports_when_stable(self) -> None:
+        import io
+
+        err = io.StringIO()
+        lp = _Loop(self)
+        flaps = 6
+        with mock.patch.object(sys, "stderr", err), mock.patch.object(bg, "_RECONNECT_SLEEP_S", 0.02), \
+                mock.patch.object(bg, "_LINK_STABLE_S", 0.4), \
+                mock.patch.object(bg, "_conn_log", bg.RateLimitedLog(bg.log, burst=1, window=60.0), create=True):
+            lp.start()  # first connection
+            lp.conn.close()
+            for _ in range(flaps - 1):
+                c, _a = lp.srv.accept()
+                c.close()
+            lp.conn, _a = lp.srv.accept()  # the link that stays up
+            lp.conn.settimeout(0.2)
+            lp.lines(lambda g: g)
+            deadline = time.monotonic() + 5.0
+            while "link stable again" not in err.getvalue() and time.monotonic() < deadline:
+                time.sleep(0.05)
+        out = err.getvalue()
+        self.assertEqual(out.count("connected miio_client"), 1, out)
+        self.assertIn("link stable again after %d short-lived connection(s)" % flaps, out)
+        self.assertEqual(out.count("link stable again"), 1, out)
+        self.assertEqual(lp.crash, [])
+
+
 if __name__ == "__main__":
     unittest.main()

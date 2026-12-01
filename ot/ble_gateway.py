@@ -117,6 +117,11 @@ def log(msg: str) -> None:
 _evt_log = RateLimitedLog(log, burst=20, window=60.0)
 # Messages dropped because a handler could not digest them (see _guarded()).
 _drop_log = RateLimitedLog(log, burst=3, window=60.0)
+# "connected miio_client" once a minute however fast miio_client flaps; the
+# window's count of suppressed lines is logged when it closes. A link that then
+# holds for _LINK_STABLE_S gets one line of its own (see serve_forever()).
+_conn_log = RateLimitedLog(log, burst=1, window=60.0)
+_LINK_STABLE_S = 10.0
 
 
 def close() -> None:
@@ -2073,6 +2078,7 @@ def serve_forever(
             state.prov.active_stage,
         )
 
+    short_links = 0
     try:
         while not stop.is_set():
             cfg = ble_config.load_config()
@@ -2083,15 +2089,17 @@ def serve_forever(
             _publish_status(state, running=bool(state.enabled or state.mesh_enabled), connected=False)
 
             tcp_sock = None
+            link_started: float | None = None
             try:
                 tcp_sock = socket.create_connection((miio_host, miio_port), timeout=5.0)
                 tcp_sock.setblocking(False)
-                log(
+                _conn_log(
                     f"connected miio_client {miio_host}:{miio_port} "
                     f"(ble={int(state.enabled)} mesh={int(state.mesh_enabled)} prov={int(state.mesh_prov_enabled)})"
                 )
                 mips_bt_bridge.send_all_nb(tcp_sock, _encode(state.build_props_rpc()))
                 connected_at = time.monotonic()
+                link_started = connected_at
                 state.props_acked = False
                 state.ctl_info_acked = False
                 state.bt_role_acked = 0
@@ -2118,6 +2126,9 @@ def serve_forever(
                         break
                     now = time.monotonic()
                     wall_ts = int(time.time())
+                    if short_links and (now - connected_at) >= _LINK_STABLE_S:
+                        log(f"miio_client link stable again after {short_links} short-lived connection(s)")
+                        short_links = 0
                     out_msgs: list[dict] = []
                     if ha_wake_r in ready:
                         try:
@@ -2301,6 +2312,8 @@ def serve_forever(
                 pass
             finally:
                 _close_quiet(tcp_sock)
+            if link_started is not None and (time.monotonic() - link_started) < _LINK_STABLE_S:
+                short_links += 1
             _publish_status(state, running=bool(state.enabled or state.mesh_enabled), connected=False)
             stop.wait(_RECONNECT_SLEEP_S)
     finally:

@@ -70,6 +70,14 @@ def log(msg: str) -> None:
 
 
 _scan_log = RateLimitedLog(log, burst=10, window=60.0)
+# One reachable-but-failing Mesh proxy or provisioning target is retried every
+# reconnect_s (5 s minimum) and used to log two lines per retry. These four
+# allow one line per minute each; the window's count of suppressed lines is
+# logged when it closes. A success after failures gets one line of its own.
+_proxy_try_log = RateLimitedLog(log, burst=1, window=60.0)
+_proxy_end_log = RateLimitedLog(log, burst=1, window=60.0)
+_prov_try_log = RateLimitedLog(log, burst=1, window=60.0)
+_prov_end_log = RateLimitedLog(log, burst=1, window=60.0)
 
 
 def _offline_env() -> str | None:
@@ -381,6 +389,14 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                     except Exception:  # noqa: BLE001
                         pass
 
+    failed_sessions = {"proxy": 0, "prov": 0}
+
+    def _note_recovered(kind: str, what: str) -> None:
+        n = failed_sessions[kind]
+        if n:
+            failed_sessions[kind] = 0
+            log(f"{what} connected again after {n} failed attempt(s)")
+
     async def _gatt_proxy_task() -> None:
         """Connect to one verified `0x1828` GATT Proxy node ONLY while `mesh_enabled=True`."""
         while not stop.is_set() and (cfg["enabled"] or cfg["mesh_enabled"]):
@@ -426,12 +442,13 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                     pass
 
             try:
-                log(f"Mesh 2.0 connecting verified 0x1828 GATT Proxy (rssi={prssi}, candidates={len(proxies)})")
+                _proxy_try_log(f"Mesh 2.0 connecting verified 0x1828 GATT Proxy (rssi={prssi}, candidates={len(proxies)})")
                 async with BleakClient(dev, disconnected_callback=_on_disc, timeout=12.0) as client:
                     mtu = int(getattr(client, "mtu_size", 23) or 23)
                     await client.start_notify(GATT_PROXY_DATA_OUT_UUID, _on_notify)
                     mesh_state["connected"] = True
                     mesh_state["proxy_rssi"] = prssi
+                    _note_recovered("proxy", "Mesh 2.0 GATT Proxy")
                     mesh_state["error"] = ""
                     try:
                         rx_queue.put_nowait(
@@ -460,7 +477,8 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                             await client.write_gatt_char(GATT_PROXY_DATA_IN_UUID, c, response=False)
             except Exception as exc:  # noqa: BLE001
                 mesh_state["error"] = f"{type(exc).__name__}: {exc}"[:160]
-                log(f"Mesh 2.0 GATT Proxy session ended: {mesh_state['error']}")
+                _proxy_end_log(f"Mesh 2.0 GATT Proxy session ended: {mesh_state['error']}")
+                failed_sessions["proxy"] += 1
             finally:
                 mesh_state["connected"] = False
                 try:
@@ -527,7 +545,7 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                 return _cb
 
             try:
-                log("Mesh provision connecting 0xFE95 GATT target")
+                _prov_try_log("Mesh provision connecting 0xFE95 GATT target")
                 async with BleakClient(dev, disconnected_callback=_on_prov_disc, timeout=12.0) as client:
                     mtu = int(getattr(client, "mtu_size", 23) or 23)
                     ver_str = ""
@@ -538,6 +556,7 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                         pass
                     await client.start_notify(PROV_CHAR_CONTROL_UUID, _make_notify_cb("control"))
                     await client.start_notify(PROV_CHAR_SECURE_AUTH_UUID, _make_notify_cb("secure_auth"))
+                    _note_recovered("prov", "Mesh provision GATT target")
                     try:
                         rx_queue.put_nowait(
                             {"op": "prov_connected", "ok": True, "mtu": mtu, "version": ver_str, "error": ""}
@@ -573,7 +592,8 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                                     )
             except Exception as exc:  # noqa: BLE001
                 err_txt = f"{type(exc).__name__}: {exc}"[:160]
-                log(f"Mesh provision GATT session ended: {err_txt}")
+                _prov_end_log(f"Mesh provision GATT session ended: {err_txt}")
+                failed_sessions["prov"] += 1
                 try:
                     rx_queue.put_nowait({"op": "prov_disconnected", "reason": err_txt})
                 except asyncio.QueueFull:
