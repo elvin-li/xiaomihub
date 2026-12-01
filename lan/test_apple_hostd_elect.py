@@ -731,6 +731,25 @@ class OfflineTripwireTests(unittest.TestCase):
             self.assertIs(hd._load_dnssd(), sentinel)
 
 
+class PlaceholderMidTests(unittest.TestCase):
+    def test_placeholder_mid_and_unseen_production_is_logged_once(self) -> None:
+        self.assertEqual(MID, hd.mdns_advertise.DEFAULT_PROFILE_MID)
+        other = b"\x10\x20\x30\x40\x50\x60\x70\x80"
+
+        def resolve(inst):
+            return _peer(inst=inst, ip="192.0.2.4" + inst[-1], did=100000009, mid=other)
+
+        h = _Harness(self, resolve=resolve, tcp_ok=lambda ip: True)
+        h.emit(_line("Add", "xiaomi-gateway-hub1-0007") + _line("Add", "xiaomi-gateway-hub1-0008"))
+        self.assertTrue(h.wait_for(lambda: len(h.resolved) >= 2, 5.0), h.logs)
+        self.assertTrue(h.wait_for(lambda: any("the family mid is the placeholder" in m for m in h.logs), 3.0), h.logs)
+        time.sleep(0.5)
+        h.finish()
+        self.assertEqual(len([m for m in h.logs if "the family mid is the placeholder" in m]), 1, h.logs)
+        self.assertIsNone(h.primary())
+        self.assertEqual(h.errors, [])
+
+
 class ReconfirmApiTests(unittest.TestCase):
     def test_reconfirm_peer_without_the_api_reports_minus_one(self) -> None:
         with mock.patch.object(hd, "_load_dnssd", return_value=None):

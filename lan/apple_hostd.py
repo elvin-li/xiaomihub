@@ -802,6 +802,7 @@ def _mdns_negotiator_loop(
     last_winner_key: tuple | None = None
     family_mid = own_mid
     last_unfollowed: tuple[str, ...] = ()
+    placeholder_logged = False
     last_seen_ts = 0.0
     last_liveness_ts = 0.0
     grace = _FailoverGrace(_FAILOVER_GRACE_S, startup_s=_STARTUP_HOLD_S)
@@ -885,7 +886,7 @@ def _mdns_negotiator_loop(
         return refreshed_any
 
     def _apply_peer_changes(now: float | None = None) -> None:
-        nonlocal last_winner_key, last_seen_ts, family_mid, last_unfollowed
+        nonlocal last_winner_key, last_seen_ts, family_mid, last_unfollowed, placeholder_logged
         ts = time.monotonic() if now is None else now
         if not peers and last_winner_key is not None:
             _revive_dormant(ts, force=True)
@@ -902,6 +903,17 @@ def _mdns_negotiator_loop(
         if unfollowed and unfollowed != last_unfollowed:
             log(f"not followed (other family): {', '.join(unfollowed)}")
         last_unfollowed = unfollowed
+        if (winner is None and unfollowed and not placeholder_logged
+                and family_mid == mdns_advertise.DEFAULT_PROFILE_MID
+                and not any(prod_did and p.did == prod_did for p in peers.values())):
+            # Every 0x14 is "other family" only because the mid is the public
+            # placeholder and the production hub (whose mid would be learned)
+            # was not seen: no live primary is written until one of them changes.
+            placeholder_logged = True
+            log(
+                "no live primary: the family mid is the placeholder and production.did was not seen; "
+                "set production.mdns_profile_mid and production.did in hub.local.yaml"
+            )
         if winner is not None:
             grace.reset()
             grace.note_winner()
