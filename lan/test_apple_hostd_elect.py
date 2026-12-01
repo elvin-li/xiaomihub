@@ -62,7 +62,7 @@ exec sleep 60
 """
 
 
-def _line(action: str, inst: str, ifi: int = 4, flags: int = 2) -> str:
+def _line(action: str, inst: str, ifi="4", flags: int = 2) -> str:
     return f"12:00:00.000  {action}        {flags}  {ifi} local.   _miot-central._tcp.   {inst}\n"
 
 
@@ -600,6 +600,135 @@ class PrimaryBrokerListenerTests(unittest.TestCase):
         self.assertEqual(calls["n"], 3)
         self.assertEqual(len([m for m in logs if "cannot listen" in m]), 1, logs)
         self.assertIsNone(lst.bridge)
+
+
+NO_SRV = "dns-sd -L found no SRV within 2s"
+
+
+class ReconfirmBackstopTests(unittest.TestCase):
+    """R-elect-b fix A: when a reconfirm does not take, -L finding no SRV is the Rmv."""
+
+    def _gone_after_first(self):
+        calls = {"n": 0}
+
+        def resolve(inst):
+            calls["n"] += 1
+            if calls["n"] <= 2:  # the Add, then the first re-resolve while failing
+                hd._RESOLVE_FAIL.pop(inst, None)
+                return _peer()
+            hd._RESOLVE_FAIL[inst] = NO_SRV  # its records left the cache
+            return None
+
+        return resolve
+
+    def _start(self, resolve, reconfirm_rc: int = -65540, ifi="4"):
+        patches = [
+            mock.patch.object(hd, "_RERESOLVE_FAILING_S", 0.5, create=True),
+            mock.patch.object(hd, "_RECONFIRM_RC_LOGGED", set(), create=True),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        h = _Harness(self, resolve=resolve, tcp_ok=lambda ip: False)
+        h._reconfirm_rc = reconfirm_rc
+        h.emit(_line("Add", PRIMARY_INST, ifi=ifi))
+        return h
+
+    def _patch_rc(self, rc: int) -> None:
+        def fake(flags, ifi, fullname, rrtype, rrclass, rdlen, rdata):
+            return rc
+
+        p = mock.patch.object(hd, "_load_dnssd", return_value=fake)
+        # applied after the harness patched _load_dnssd: last patch wins
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_reconfirm_error_and_no_srv_removes_the_hub_after_the_grace(self) -> None:
+        h = self._start(self._gone_after_first())
+        self._patch_rc(-65540)
+        self.assertTrue(h.wait_for(lambda: h.primary() == PRIMARY_INST, 5.0), h.logs)
+        self.assertTrue(h.wait_for(lambda: h.peers() == [], GRACE_S + 6.0), h.logs)
+        self.assertTrue(any("treated as Rmv" in m and "no SRV" in m for m in h.logs), h.logs)
+        self.assertTrue(any("temporarily absent" in m for m in h.logs), "the 12 s grace applies")
+        self.assertEqual(len([m for m in h.logs if "rc=-65540" in m]), 1, h.logs)
+        h.finish()
+        self.assertEqual(h.errors, [])
+
+    def test_no_interface_known_and_no_srv_removes_the_hub(self) -> None:
+        h = self._start(self._gone_after_first(), ifi="x")
+        self.assertTrue(h.wait_for(lambda: h.primary() == PRIMARY_INST, 5.0), h.logs)
+        self.assertTrue(h.wait_for(lambda: h.peers() == [], GRACE_S + 6.0), h.logs)
+        self.assertEqual(h.reconfirms, [], "no interface: nothing can be reconfirmed")
+        self.assertEqual(len([m for m in h.logs if "no interface index known" in m]), 1, h.logs)
+        h.finish()
+        self.assertEqual(h.errors, [])
+
+    def test_reconfirm_error_but_srv_still_answers_keeps_the_hub(self) -> None:
+        # Today's 16:17 case with a reconfirm that fails: mDNS still has it.
+        h = self._start(lambda inst: _peer())
+        self._patch_rc(-65540)
+        self.assertTrue(h.wait_for(lambda: h.primary() == PRIMARY_INST, 5.0), h.logs)
+        self.assertTrue(h.wait_for(lambda: len(h.resolved) >= 4, 6.0), (h.resolved, h.logs))
+        time.sleep(GRACE_S + 0.5)
+        self.assertEqual(h.peers(), [PRIMARY_INST], h.logs)
+        self.assertEqual(h.primary(), PRIMARY_INST)
+        self.assertFalse([m for m in h.logs if "Rmv" in m or "departed" in m or "absent" in m], h.logs)
+        h.finish()
+        self.assertEqual(h.errors, [])
+
+
+class FlappingPathTests(unittest.TestCase):
+    """R-elect-b fix B: one TCP success does not reset the 300 s reconfirm floor or the log limit."""
+
+    def test_fail_fail_ok_cycles_reconfirm_once_and_log_once(self) -> None:
+        seq = {"n": 0}
+
+        def tcp_ok(ip: str) -> bool:
+            seq["n"] += 1
+            ok = seq["n"] % 3 == 0
+            if ok:
+                hd._PROBE_ERRORS.pop((ip, 18883), None)
+            else:
+                hd._PROBE_ERRORS[(ip, 18883)] = "timeout"
+            return ok
+
+        h = _Harness(self, resolve=lambda inst: _peer(), tcp_ok=tcp_ok)
+        h.emit(_line("Add", PRIMARY_INST))
+        self.assertTrue(h.wait_for(lambda: h.primary() == PRIMARY_INST, 5.0), h.logs)
+        # The loop runs one liveness pass per wake-up; browse output that is not
+        # an event wakes it, so the 0.2 s poll really runs every 0.2 s.
+        done = threading.Event()
+
+        def wake() -> None:
+            while not done.is_set():
+                h.emit("noise\n")
+                done.wait(0.05)
+
+        waker = threading.Thread(target=wake, daemon=True)
+        waker.start()
+        self.assertTrue(h.wait_for(lambda: seq["n"] >= 30, 20.0), seq)  # 10 fail/fail/ok cycles
+        done.set()
+        waker.join(2.0)
+        h.finish()
+        ptr = [r for r in h.reconfirms if r[3] == hd._DNS_TYPE_PTR]
+        self.assertEqual(len(ptr), 1, (len(ptr), h.logs[-6:]))
+        self.assertEqual(len([m for m in h.logs if "failed: timeout" in m]), 1, h.logs)
+        self.assertEqual(len([m for m in h.logs if "succeeds again" in m]), 1, h.logs)
+        self.assertEqual(h.peers(), [PRIMARY_INST])
+        self.assertEqual(h.errors, [])
+
+
+class OfflineTripwireTests(unittest.TestCase):
+    def test_load_dnssd_is_none_under_xh_offline(self) -> None:
+        sentinel = object()
+        with mock.patch.dict(os.environ, {"XH_OFFLINE": "1"}), \
+                mock.patch.object(hd, "_dnssd_load_tried", True), \
+                mock.patch.object(hd, "_dnssd_reconfirm_fn", sentinel):
+            self.assertIsNone(hd._load_dnssd())
+        with mock.patch.dict(os.environ, {"XH_OFFLINE": ""}), \
+                mock.patch.object(hd, "_dnssd_load_tried", True), \
+                mock.patch.object(hd, "_dnssd_reconfirm_fn", sentinel):
+            self.assertIs(hd._load_dnssd(), sentinel)
 
 
 class ReconfirmApiTests(unittest.TestCase):

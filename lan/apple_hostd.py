@@ -82,6 +82,12 @@ _TCP_PROBE_TIMEOUT_S = 1.5
 # records (DNSServiceReconfirmRecord); asked again at most this often while
 # the check keeps failing (the API asks callers to use it conservatively).
 _RECONFIRM_REPEAT_S = 300.0
+# Backstop when a reconfirm does not take (an error code, no interface known,
+# no matching cache record): while a primary keeps failing its TCP check it is
+# re-resolved at most this often, and `dns-sd -L` finding no SRV for it (the
+# cached record expired and nobody answered the query) counts as its Rmv.
+_RERESOLVE_FAILING_S = 60.0
+_NO_SRV_PREFIX = "dns-sd -L found no SRV"
 # After a `dns-sd -B` restart, an instance it has not listed again within
 # this long is treated as removed (the old browse may have missed its Rmv).
 _RELIST_S = 5.0
@@ -513,6 +519,9 @@ _dnssd_load_tried = False
 def _load_dnssd():
     """`DNSServiceReconfirmRecord` from libSystem (macOS dns_sd API), or None."""
     global _dnssd_reconfirm_fn, _dnssd_load_tried
+    if _offline_env():
+        # Tripwire: an offline run never reaches the real mDNSResponder.
+        return None
     if _dnssd_load_tried:
         return _dnssd_reconfirm_fn
     _dnssd_load_tried = True
@@ -554,6 +563,9 @@ def _dns_wire_name(name: str) -> bytes | None:
     return bytes(out) if len(out) <= 255 else None
 
 
+_RECONFIRM_RC_LOGGED: set[int] = set()
+
+
 def reconfirm_peer(peer: PeerHub, ifaces) -> int:
     """Ask mDNSResponder to reconfirm `peer`'s PTR and A records (RFC 6762 10.4).
 
@@ -589,6 +601,12 @@ def reconfirm_peer(peer: PeerHub, ifaces) -> int:
                 continue
             if rc == 0:
                 asked += 1
+            elif rc not in _RECONFIRM_RC_LOGGED and len(_RECONFIRM_RC_LOGGED) < 32:
+                _RECONFIRM_RC_LOGGED.add(rc)
+                log(
+                    f"DNSServiceReconfirmRecord returned rc={rc} for {fullname.decode('ascii', 'replace')} "
+                    f"type {rrtype} on interface {ifi}; that record was not reconfirmed"
+                )
     return asked
 
 
@@ -767,9 +785,17 @@ def _mdns_negotiator_loop(
     # Interfaces on which `dns-sd -B` currently lists each instance: a peer
     # stays while mDNS lists it anywhere, and goes on the Rmv of the last one.
     browse_ifs: dict[str, set[int]] = {}
+    # Per primary: when it was last reconfirmed / re-resolved while failing.
+    # A single successful TCP check does not clear these (a flapping path
+    # would otherwise be reconfirmed every two failed checks); a new record
+    # from Add, an IP change or the peer's removal does.
     reconfirm_at: dict[str, float] = {}  # inst -> last reconfirm request
+    resolve_at: dict[str, float] = {}  # inst -> last re-resolve while failing
+    noif_logged: set[str] = set()
     relist_pending: set[str] = set()
     probe_log: dict[str, tuple[str, float]] = {}  # inst -> (last logged reason, when)
+    fail_logged: set[str] = set()  # a failure line was logged and no recovery line since
+    recover_log: dict[str, float] = {}  # inst -> when the last recovery line was logged
     revive_fails: dict[str, int] = {}
     relist_until: float | None = None
     browse_started = False
@@ -822,7 +848,10 @@ def _mdns_negotiator_loop(
 
     def _note_probe(inst: str, peer: PeerHub, ok: bool, fails: int, now: float) -> None:
         if ok:
-            if probe_log.pop(inst, None) is not None:
+            last = recover_log.get(inst)
+            if inst in fail_logged and (last is None or (now - last) >= _PROBE_LOG_REPEAT_S):
+                fail_logged.discard(inst)
+                recover_log[inst] = now
                 log(f"TCP check of inst={inst} {peer.ip}:{peer.port} succeeds again after {fails} failure(s)")
             return
         reason = last_probe_error(peer.ip, peer.port) or "unknown"
@@ -830,6 +859,7 @@ def _mdns_negotiator_loop(
         if prev is not None and prev[0] == reason and (now - prev[1]) < _PROBE_LOG_REPEAT_S:
             return
         probe_log[inst] = (reason, now)
+        fail_logged.add(inst)
         meaning = _PROBE_MEANING.get(reason)
         log(
             f"TCP check of inst={inst} {peer.ip}:{peer.port} failed: {reason}"
@@ -905,6 +935,12 @@ def _mdns_negotiator_loop(
             last_winner_key = None
             _clear_negotiated(root)
 
+    def _forget_failing(inst: str) -> None:
+        fail_counts.pop(inst, None)
+        reconfirm_at.pop(inst, None)
+        resolve_at.pop(inst, None)
+        noif_logged.discard(inst)
+
     def _probe_liveness(now: float) -> None:
         nonlocal last_liveness_ts
         if (now - last_liveness_ts) < _LIVENESS_POLL_S:
@@ -928,8 +964,10 @@ def _mdns_negotiator_loop(
                         changed = True
                 continue
             if tcp_reachable(peer.ip, peer.port):
+                # Success resets the failure count only; the reconfirm and
+                # re-resolve times stay, so a flapping path is not reconfirmed
+                # on every second check.
                 _note_probe(inst, peer, True, fail_counts.pop(inst, 0), now)
-                reconfirm_at.pop(inst, None)
                 continue
             fails = fail_counts.get(inst, 0) + 1
             fail_counts[inst] = fails
@@ -937,9 +975,12 @@ def _mdns_negotiator_loop(
             if fails < _LIVENESS_FAIL_LIMIT:
                 continue
             last_rc = reconfirm_at.get(inst)
-            if last_rc is not None and (now - last_rc) < _RECONFIRM_REPEAT_S:
+            due_reconfirm = last_rc is None or (now - last_rc) >= _RECONFIRM_REPEAT_S
+            last_res = resolve_at.get(inst)
+            due_resolve = last_res is None or (now - last_res) >= _RERESOLVE_FAILING_S
+            if not (due_reconfirm or due_resolve):
                 continue
-            reconfirm_at[inst] = now
+            resolve_at[inst] = now
             # A failed connect from this process is not a departure: the peer
             # stays while mDNS lists it. Re-resolve in case it moved or
             # stepped down, and ask mDNSResponder to reconfirm its records: a
@@ -951,14 +992,37 @@ def _mdns_negotiator_loop(
                 prod_host=prod_host,
                 claimed_ips=_claimed_ips(inst),
             )
+            if refreshed is None and last_resolve_failure(inst).startswith(_NO_SRV_PREFIX):
+                # mDNS evidence: its SRV left every cache and nobody answered
+                # the query. Same as an Rmv (the 12 s grace applies); a revive
+                # brings it back if it answers again.
+                log(
+                    f"primary inst={inst} ip={peer.ip}:{peer.port}: {last_resolve_failure(inst)} "
+                    f"while its TCP check fails; treated as Rmv"
+                )
+                peers.pop(inst, None)
+                browse_ifs.pop(inst, None)
+                _forget_failing(inst)
+                dormant_insts[inst] = now
+                changed = True
+                continue
             if refreshed is not None and refreshed != peer:
                 peers[inst] = refreshed
                 changed = True
                 if refreshed.role_byte != 0x14 or refreshed.ip != peer.ip:
-                    fail_counts.pop(inst, None)
-                    reconfirm_at.pop(inst, None)
+                    _forget_failing(inst)
                     continue
-            asked = reconfirm_peer(peer, browse_ifs.get(inst, ()))
+            if not due_reconfirm:
+                continue
+            reconfirm_at[inst] = now
+            ifaces = browse_ifs.get(inst, ())
+            if not ifaces and inst not in noif_logged:
+                noif_logged.add(inst)
+                log(
+                    f"primary inst={inst}: no interface index known from dns-sd -B; "
+                    f"nothing to reconfirm, re-resolving every {_RERESOLVE_FAILING_S:g}s instead"
+                )
+            asked = reconfirm_peer(peer, ifaces)
             if asked < 0:
                 log(
                     f"primary inst={inst} ip={peer.ip}:{peer.port} failed {fails} TCP checks; "
@@ -1087,8 +1151,7 @@ def _mdns_negotiator_loop(
                         gone = False
                         for inst in sorted(relist_pending):
                             dormant_insts.pop(inst, None)
-                            fail_counts.pop(inst, None)
-                            reconfirm_at.pop(inst, None)
+                            _forget_failing(inst)
                             if peers.pop(inst, None) is not None:
                                 gone = True
                                 log(f"peer inst={inst} not listed again after a dns-sd -B restart; treated as Rmv")
@@ -1151,10 +1214,9 @@ def _mdns_negotiator_loop(
                             )
                             if peer is not None:
                                 dormant_insts.pop(inst, None)
-                                fail_counts.pop(inst, None)
-                                reconfirm_at.pop(inst, None)
                                 probe_log.pop("resolve:" + inst, None)
                                 if peers.get(inst) != peer:
+                                    _forget_failing(inst)
                                     peers[inst] = peer
                                     changed = True
                             else:
@@ -1177,8 +1239,7 @@ def _mdns_negotiator_loop(
                                     continue  # still listed on another interface
                             browse_ifs.pop(inst, None)
                             dormant_insts.pop(inst, None)
-                            fail_counts.pop(inst, None)
-                            reconfirm_at.pop(inst, None)
+                            _forget_failing(inst)
                             removed_peer = peers.pop(inst, None)
                             if removed_peer is not None:
                                 changed = True
