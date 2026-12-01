@@ -66,6 +66,10 @@ _DEFAULT_TTL_S = 120.0
 _QUERY_INTERVAL_S = 30.0
 _SEEN_REFRESH_S = 20.0
 _ANSWER_MIN_GAP_S = 1.0
+# RFC 6762 10.4: a failed connection to a service is a reason to query its
+# records again, and to flush them only if nobody answers in ten seconds.
+_RECONFIRM_WAIT_S = 10.0
+_RECONFIRM_REQUERY_S = 3.0
 
 
 def log(msg: str) -> None:
@@ -270,6 +274,7 @@ class NegotiatorState:
         self._ips: dict[str, tuple[str, float]] = {}  # host_lower -> (ip, exp)
         self._inst_ip: dict[str, tuple[str, float]] = {}  # inst -> (sender_ip, exp)
         self._seen_inst: dict[str, float] = {}  # inst -> exp
+        self._heard: dict[str, float] = {}  # inst -> when a record for it last arrived
 
     def ingest_records(
         self,
@@ -300,6 +305,7 @@ class NegotiatorState:
                         if ttl == 0:
                             self._drop_instance(inst)
                         else:
+                            self._note_heard(inst, now)
                             if len(self._seen_inst) < _MAX_PEERS or inst in self._seen_inst:
                                 self._seen_inst[inst] = exp
                             if valid_src and (len(self._inst_ip) < _MAX_PEERS or inst in self._inst_ip):
@@ -314,6 +320,7 @@ class NegotiatorState:
                     if ttl == 0:
                         self._drop_instance(inst)
                     else:
+                        self._note_heard(inst, now)
                         port = struct.unpack("!H", rdata[:2])[0]
                         host = rdata[2:].decode("utf-8", "replace").rstrip(".")
                         hkey = host.lower()
@@ -330,6 +337,7 @@ class NegotiatorState:
                     if ttl == 0:
                         self._txt.pop(inst, None)
                     else:
+                        self._note_heard(inst, now)
                         prof = parse_txt_profile(rdata)
                         if prof and (len(self._txt) < _MAX_PEERS or inst in self._txt):
                             self._txt[inst] = (prof, exp)
@@ -350,7 +358,17 @@ class NegotiatorState:
         self.prune(now)
         return followups
 
+    def _note_heard(self, inst: str, now: float) -> None:
+        if len(self._heard) < _MAX_PEERS or inst in self._heard:
+            self._heard[inst] = now
+
+    def heard_since(self, inst: str, since: float) -> bool:
+        """True when a record for `inst` arrived at or after `since`."""
+        when = self._heard.get(inst)
+        return when is not None and when >= since
+
     def _drop_instance(self, inst: str) -> None:
+        self._heard.pop(inst, None)
         self._seen_inst.pop(inst, None)
         self._srv.pop(inst, None)
         self._txt.pop(inst, None)
@@ -361,6 +379,8 @@ class NegotiatorState:
             expired = [k for k, v in table.items() if (v if isinstance(v, float) else v[-1]) <= now]
             for k in expired:
                 table.pop(k, None)
+        for k in [k for k in self._heard if k not in self._seen_inst and k not in self._srv]:
+            self._heard.pop(k, None)
 
     def peers(self) -> dict[str, apple_hostd.PeerHub]:
         out: dict[str, apple_hostd.PeerHub] = {}
@@ -388,6 +408,76 @@ class NegotiatorState:
 
     def select_primary(self) -> apple_hostd.PeerHub | None:
         return apple_hostd.select_primary(self.peers(), self.own_mid, self.own_inst, self.self_ip)
+
+
+class LivenessTracker:
+    """Failed TCP checks of a primary start a reconfirmation; they never evict.
+
+    A factory hub learns that a peer left from mDNS (goodbye, TTL expiry, or
+    a failed reconfirmation, RFC 6762 10.4-10.5), not from one process's
+    connect. After `_LIVENESS_FAIL_LIMIT` failures the peer's SRV and the
+    service PTR are queried again (twice, 3 s apart); the peer is dropped
+    only if no record for it arrives within `_RECONFIRM_WAIT_S`. A peer that
+    answers stays, however its TCP check fares; it is reconfirmed again at
+    most every `apple_hostd._RECONFIRM_REPEAT_S` while the check keeps failing.
+    """
+
+    def __init__(self) -> None:
+        self.fail_counts: dict[str, int] = {}
+        self.pending: dict[str, float] = {}  # inst -> reconfirmation start
+        self.requeried: set[str] = set()
+        self.last_start: dict[str, float] = {}
+
+    @staticmethod
+    def _query(inst: str, send_query) -> None:
+        send_query(f"{inst}.{CENTRAL_SERVICE}", TYPE_SRV)
+        send_query(CENTRAL_SERVICE, TYPE_PTR)
+
+    def check(self, state: "NegotiatorState", now: float, probe, send_query) -> None:
+        live = state.peers()
+        for inst in [k for k in self.fail_counts if k not in live]:
+            self.fail_counts.pop(inst, None)
+        for inst, peer in live.items():
+            if peer.role_byte != 0x14:
+                continue
+            if probe(peer.ip, peer.port):
+                self.fail_counts.pop(inst, None)
+                self.last_start.pop(inst, None)
+                continue
+            fails = self.fail_counts.get(inst, 0) + 1
+            self.fail_counts[inst] = fails
+            if fails < apple_hostd._LIVENESS_FAIL_LIMIT or inst in self.pending:
+                continue
+            last = self.last_start.get(inst)
+            if last is not None and (now - last) < apple_hostd._RECONFIRM_REPEAT_S:
+                continue
+            self.pending[inst] = now
+            self.last_start[inst] = now
+            self._query(inst, send_query)
+            log(
+                f"primary inst={inst} ip={peer.ip}:{peer.port} failed {fails} TCP checks; "
+                f"reconfirming its records, it stays while it answers mDNS"
+            )
+
+    def expire(self, state: "NegotiatorState", now: float, send_query) -> bool:
+        """Finish due reconfirmations; True when a peer was dropped."""
+        dropped = False
+        for inst, since in list(self.pending.items()):
+            if state.heard_since(inst, since):
+                self.pending.pop(inst, None)
+                self.requeried.discard(inst)
+                continue
+            if (now - since) >= _RECONFIRM_WAIT_S:
+                self.pending.pop(inst, None)
+                self.requeried.discard(inst)
+                self.fail_counts.pop(inst, None)
+                state._drop_instance(inst)
+                log(f"peer inst={inst} did not answer its reconfirmation in {_RECONFIRM_WAIT_S:g}s; removed")
+                dropped = True
+            elif (now - since) >= _RECONFIRM_REQUERY_S and inst not in self.requeried:
+                self.requeried.add(inst)
+                self._query(inst, send_query)
+        return dropped
 
 
 def _open_mdns_socket(bind_ip: str) -> socket.socket:
@@ -470,8 +560,15 @@ def serve_forever(stop: threading.Event | None = None) -> int:
 
     last_written: tuple[str, int, int, str] | None = None
     last_peers_sig: tuple | None = None
-    fail_counts: dict[str, int] = {}
+    liveness = LivenessTracker()
     last_liveness = 0.0
+
+    def _send_query(qname: str, qtype: int) -> None:
+        try:
+            sock.sendto(build_query(qname, qtype), (MDNS_GROUP, MDNS_PORT))
+        except OSError:
+            pass
+
     active_reg: tuple[str, int, str] | None = None
     last_reg_sig: tuple[int, int] | None = None
     reg_file = root / "data" / "local" / "central-register.json"
@@ -615,20 +712,9 @@ def serve_forever(stop: threading.Event | None = None) -> int:
 
             if want_sec and (now - last_liveness) >= apple_hostd._LIVENESS_POLL_S:
                 last_liveness = now
-                evicted = False
-                for inst, peer in list(state.peers().items()):
-                    if peer.role_byte != 0x14:
-                        continue
-                    if apple_hostd.tcp_reachable(peer.ip, peer.port):
-                        fail_counts.pop(inst, None)
-                    else:
-                        fails = fail_counts.get(inst, 0) + 1
-                        fail_counts[inst] = fails
-                        if fails >= apple_hostd._LIVENESS_FAIL_LIMIT:
-                            log(f"evicted unreachable primary inst={inst} ip={peer.ip}:{peer.port} did={peer.did}")
-                            state._drop_instance(inst)
-                            fail_counts.pop(inst, None)
-                            evicted = True
+                liveness.check(state, now, apple_hostd.tcp_reachable, _send_query)
+            if want_sec and liveness.pending:
+                evicted = liveness.expire(state, now, _send_query)
                 if evicted:
                     cur_peers = state.peers()
                     last_peers_sig = tuple(
