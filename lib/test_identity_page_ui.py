@@ -1,0 +1,464 @@
+"""Contract test for the operator page IDENTITY_HTML in luci/luci_shim.py.
+
+The page is restyled from time to time; what it does must not change. The
+sets below were extracted once from the page as shipped in eeb06c1 and are
+frozen here as literals, because CI has no access to old commits. A restyle
+may move markup around freely, but this module fails when it drops an id, a
+form control, a form method or action, a URL the script calls, a response
+field the script reads, or when it pulls anything from outside the box.
+
+The page is read from the source with ast, not by importing luci_shim, so
+the module has no side effects and touches no identity store, no socket and
+no file.
+"""
+import ast
+import hashlib
+import html.parser
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SHIM = ROOT / "luci" / "luci_shim.py"
+
+PAGE_LIMIT = 40 * 1024
+
+OLD_IDS = frozenset({
+    "auth-box", "auth-btn", "auth-form", "auth-heading", "auth-msg", "auth-pwd",
+    "ble-enabled", "ble-form", "ble-heading", "ble-ka", "ble-ka-hint", "ble-msg",
+    "ble-off", "ble-off-hint", "ble-reload", "ble-rssi", "ble-rssi-hint",
+    "ble-save", "ble-status", "f", "flags", "ha-disc", "ha-enabled", "ha-form",
+    "ha-heading", "ha-host", "ha-host-hint", "ha-msg", "ha-pass", "ha-pass-hint",
+    "ha-port", "ha-port-hint", "ha-reload", "ha-save", "ha-status", "ha-tls",
+    "ha-topic", "ha-user", "id-save", "identity-heading", "mesh-enabled",
+    "mesh-filter", "mesh-filter-hint", "mesh-flags", "mesh-prov-enabled",
+    "mesh-reconn", "mesh-reconn-hint", "mesh-reset", "mesh-rssi",
+    "mesh-rssi-hint", "mesh-status", "msg", "reload", "show-auth",
+})
+
+# The identity form's inputs had no id (the script reads them by name), so a
+# <label for> needs one; the sec-* ids are the targets of the page's section
+# links. These are the only ids a restyle may add.
+ALLOWED_NEW_IDS = frozenset({
+    "id-did", "id-model", "id-vendor", "id-mac", "id-source-host",
+    "id-miot-key", "id-token", "id-luci-pwd", "id-bound",
+    "sec-identity", "sec-mesh", "sec-ble", "sec-mesh2", "sec-ha",
+    "id-miot-key-hint", "id-token-hint", "id-luci-pwd-hint",
+})
+
+FORMS = {
+    "auth-form": ("POST", None),
+    "f": ("POST", "/api/save"),
+    "ble-form": ("POST", "/api/ble-gateway"),
+    "ha-form": ("POST", "/api/ha-bridge"),
+}
+
+# (form id, control name) -> every attribute that changes what is submitted,
+# how it is validated or how a password manager treats it.
+CONTROLS = {
+    ("auth-form", "admin_password"): {"type": "password", "required": "", "autocomplete": "current-password"},
+    ("f", "did"): {"type": "text", "autocomplete": "off", "autocorrect": "off", "autocapitalize": "none", "spellcheck": "false"},
+    ("f", "model"): {"type": "text", "autocorrect": "off", "autocapitalize": "none", "spellcheck": "false", "value": "xiaomi.router.rd08"},
+    ("f", "vendor"): {"type": "text", "autocorrect": "off", "autocapitalize": "none", "spellcheck": "false", "value": "xiaomi"},
+    ("f", "mac"): {"type": "text", "autocorrect": "off", "autocapitalize": "none", "spellcheck": "false"},
+    ("f", "source_host"): {"type": "text", "autocorrect": "off", "autocapitalize": "none", "spellcheck": "false"},
+    ("f", "miot_key"): {"type": "password", "autocomplete": "new-password"},
+    ("f", "token"): {"type": "password", "autocomplete": "new-password"},
+    ("f", "luci_password"): {"type": "password", "autocomplete": "new-password"},
+    ("f", "bound"): {"type": "checkbox"},
+    ("ble-form", "enabled"): {"type": "checkbox", "checked": "", "switch": ""},
+    ("ble-form", "rssi_min"): {"type": "number", "required": "", "inputmode": "numeric", "min": "-120", "max": "-30", "step": "1", "value": "-95"},
+    ("ble-form", "keepalive_s"): {"type": "number", "required": "", "inputmode": "numeric", "min": "30", "max": "600", "step": "1", "value": "60"},
+    ("ble-form", "offline_s"): {"type": "number", "required": "", "inputmode": "numeric", "min": "300", "max": "7200", "step": "1", "value": "7200"},
+    ("ble-form", "mesh_enabled"): {"type": "checkbox", "switch": ""},
+    ("ble-form", "mesh_proxy_rssi_min"): {"type": "number", "required": "", "inputmode": "numeric", "min": "-110", "max": "-30", "step": "1", "value": "-85"},
+    ("ble-form", "mesh_reconnect_s"): {"type": "number", "required": "", "inputmode": "numeric", "min": "10", "max": "300", "step": "1", "value": "30"},
+    ("ble-form", "mesh_proxy_filter"): {"type": "text", "autocomplete": "off", "autocorrect": "off", "autocapitalize": "none", "spellcheck": "false", "maxlength": "64"},
+    ("ble-form", "mesh_prov_enabled"): {"type": "checkbox", "switch": ""},
+    ("ha-form", "enabled"): {"type": "checkbox", "switch": ""},
+    ("ha-form", "host"): {"type": "text", "autocomplete": "off", "autocorrect": "off", "autocapitalize": "none", "spellcheck": "false", "maxlength": "253"},
+    ("ha-form", "port"): {"type": "number", "required": "", "inputmode": "numeric", "min": "1", "max": "65535", "step": "1", "value": "1883"},
+    ("ha-form", "username"): {"type": "text", "autocomplete": "username", "autocorrect": "off", "autocapitalize": "none", "spellcheck": "false", "maxlength": "128"},
+    ("ha-form", "password"): {"type": "password", "autocomplete": "new-password", "maxlength": "256"},
+    ("ha-form", "tls"): {"type": "checkbox", "switch": ""},
+    ("ha-form", "discovery_prefix"): {"type": "text", "required": "", "autocomplete": "off", "autocorrect": "off", "autocapitalize": "none", "spellcheck": "false", "maxlength": "64", "pattern": "[A-Za-z0-9_-]{1,64}", "value": "homeassistant"},
+    ("ha-form", "topic_prefix"): {"type": "text", "required": "", "autocomplete": "off", "autocorrect": "off", "autocapitalize": "none", "spellcheck": "false", "maxlength": "64", "pattern": "[A-Za-z0-9_-]{1,64}", "value": "xiaomihub"},
+}
+
+# button id -> (enclosing form id, type)
+BUTTONS = {
+    "auth-btn": ("auth-form", "submit"),
+    "id-save": ("f", "submit"),
+    "reload": ("f", "button"),
+    "mesh-reset": ("f", "button"),
+    "show-auth": ("f", "button"),
+    "ble-save": ("ble-form", "submit"),
+    "ble-reload": ("ble-form", "button"),
+    "ha-save": ("ha-form", "submit"),
+    "ha-reload": ("ha-form", "button"),
+}
+
+# Script: every element it looks up, every listener it adds, every request it
+# makes and every response field it reads.
+SELECTORS = frozenset({
+    "#auth-box", "#auth-btn", "#auth-form", "#auth-msg", "#auth-pwd",
+    "#ble-enabled", "#ble-form", "#ble-ka", "#ble-msg", "#ble-off",
+    "#ble-reload", "#ble-rssi", "#ble-save", "#ble-status", "#f", "#flags",
+    "#ha-disc", "#ha-enabled", "#ha-form", "#ha-host", "#ha-msg", "#ha-pass",
+    "#ha-port", "#ha-reload", "#ha-save", "#ha-status", "#ha-tls", "#ha-topic",
+    "#ha-user", "#id-save", "#mesh-enabled", "#mesh-filter", "#mesh-flags",
+    "#mesh-prov-enabled", "#mesh-reconn", "#mesh-reset", "#mesh-rssi",
+    "#mesh-status", "#msg", "#reload", "#show-auth",
+    "[name=bound]", "[name=luci_password]", "[name=miot_key]", "[name=token]",
+})
+NAME_LOOP = "['did','model','vendor','mac','source_host']"
+EVENTS = frozenset({
+    ("#auth-form", "submit"), ("#ble-form", "submit"), ("#ble-reload", "click"),
+    ("#f", "submit"), ("#ha-form", "submit"), ("#ha-host", "input"),
+    ("#ha-reload", "click"), ("#mesh-reset", "click"), ("#reload", "click"),
+    ("#show-auth", "click"),
+})
+FETCH_CALLS = (
+    "fetch('/api/state')",
+    "fetch('/api/ble-gateway')",
+    "fetch('/cgi-bin/luci/api/xqsystem/login', {",
+    "fetch(apiUrl('/api/mesh-reset'), { method: 'POST' })",
+    "fetch(apiUrl('/api/save'), {",
+    "fetch(apiUrl('/api/ble-gateway'), {",
+    "fetch('/api/ha-bridge')",
+    "fetch(apiUrl('/api/ha-bridge'), {",
+)
+RESPONSE_FIELDS = frozenset({
+    "authed_count", "bleak_available", "bound", "cap_detected", "code",
+    "commands_rx", "connected", "discovery_prefix", "enabled",
+    "entities_discovered", "error", "events_sent", "has_key",
+    "has_luci_password", "has_password", "has_token", "host", "join_gate",
+    "keepalive_s", "keepalives_sent", "mesh_cmds_sent", "mesh_dev_count",
+    "mesh_enabled", "mesh_error", "mesh_events_sent", "mesh_keys_ready",
+    "mesh_prov_count", "mesh_prov_enabled", "mesh_prov_error",
+    "mesh_prov_stage", "mesh_proxy_connected", "mesh_proxy_count",
+    "mesh_proxy_filter", "mesh_proxy_rssi", "mesh_proxy_rssi_min",
+    "mesh_reason", "mesh_reconnect_s", "mesh_role", "mesh_rx_pdus",
+    "mesh_tx_pdus", "mesh_unprov_count", "msg", "offline_s", "port",
+    "published", "rssi_min", "running", "scanner_active", "scanner_error",
+    "scanner_frames_tx", "status", "tls", "token", "topic_prefix", "username",
+})
+# The two POST payload objects the script builds, key by key, in order.
+PAYLOAD_KEYS = (
+    "enabled", "rssi_min", "keepalive_s", "offline_s", "mesh_enabled",
+    "mesh_prov_enabled", "mesh_proxy_rssi_min", "mesh_reconnect_s",
+    "mesh_proxy_filter",
+    "enabled", "host", "port", "username", "password", "tls",
+    "discovery_prefix", "topic_prefix",
+)
+# Status-code handling, in source order: 0 logs in, 401 asks for the admin
+# password, 403 and 503 are refusals the Mesh reset reports as failures.
+STATUS_TESTS = (
+    "r.ok", "j.code === 0", "j.code === 401", "r.ok", "j.code !== 403",
+    "j.code !== 503", "j.code === 401", "r.ok", "j.code === 401", "r.ok",
+    "j.code === 401", "r.ok",
+)
+# The login hash and the stok URL helper are security code: byte-frozen.
+FROZEN_FUNCTIONS = {
+    "sha256Hex": "a7b149b16b0da33483c489d151ed5e346b0c7b3bcb2f272f9fe8082e9025ae3b",
+    "apiUrl": "b220417c525ce1432d71927188b66a804d9882c7091fc60b4839613ec92ccac0",
+}
+# Text other modules (test_luci_shim*, scripts) look for in the served page.
+PAGE_MUST_CONTAIN = (
+    "填写身份", "重置 Mesh", "identity/current", "管理密码",
+    'name="did"', 'name="luci_password"', "ble-enabled", "mesh-enabled",
+    "/api/ble-gateway", "/api/ha-bridge", "/api/save", "/api/mesh-reset",
+)
+# "XiaomiHub" is the factory admin password: it must never be on the page.
+PAGE_MUST_NOT_CONTAIN = ("allow_production", "XiaomiHub", "100000001")
+
+
+def identity_html() -> str:
+    tree = ast.parse(SHIM.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "IDENTITY_HTML" for t in node.targets
+        ):
+            return ast.literal_eval(node.value)
+    raise AssertionError("IDENTITY_HTML not found in luci/luci_shim.py")
+
+
+class _Page(html.parser.HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.ids = []
+        self.forms = {}
+        self.controls = {}
+        self.buttons = {}
+        self.label_for = []
+        self.urls = []
+        self.tags = []
+        self.described = []
+        self.fields = []
+        self._form = None
+        self._in_script = False
+        self._in_style = False
+        self.script = ""
+        self.style = ""
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        self.tags.append(tag)
+        if "id" in a:
+            self.ids.append(a["id"])
+        if a.get("aria-describedby"):
+            self.described.extend(a["aria-describedby"].split())
+        for key in ("src", "href", "action", "poster", "data", "srcset", "content"):
+            if key in a and a[key] is not None and tag != "meta":
+                self.urls.append((tag, key, a[key]))
+        if tag == "script":
+            self._in_script = True
+        elif tag == "style":
+            self._in_style = True
+        elif tag == "form":
+            self._form = a.get("id")
+            self.forms[a.get("id")] = ((a.get("method") or "").upper(), a.get("action"))
+        elif tag == "label" and a.get("for"):
+            self.label_for.append(a["for"])
+        elif tag == "input":
+            self.fields.append((a.get("id"), a.get("type"), a.get("name")))
+            attrs_kept = {
+                k: (v if v is not None else "")
+                for k, v in a.items()
+                if k in {
+                    "type", "required", "autocomplete", "autocorrect",
+                    "autocapitalize", "spellcheck", "inputmode", "min", "max",
+                    "step", "maxlength", "pattern", "value", "checked", "switch",
+                }
+            }
+            self.controls[(self._form, a.get("name"))] = attrs_kept
+        elif tag == "button":
+            self.buttons[a.get("id")] = (self._form, a.get("type"))
+
+    def handle_endtag(self, tag):
+        if tag == "script":
+            self._in_script = False
+        elif tag == "style":
+            self._in_style = False
+        elif tag == "form":
+            self._form = None
+
+    def handle_data(self, data):
+        if self._in_script:
+            self.script += data
+        elif self._in_style:
+            self.style += data
+
+
+def parse(page: str) -> _Page:
+    p = _Page()
+    p.feed(page)
+    p.close()
+    return p
+
+
+class IdentityPageContractTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.page = identity_html()
+        cls.p = parse(cls.page)
+
+    # -- markup ---------------------------------------------------------
+    def test_ids_are_the_old_ids_plus_only_the_allowed_new_ones(self):
+        ids = self.p.ids
+        self.assertEqual(len(ids), len(set(ids)), "duplicate id")
+        self.assertEqual(OLD_IDS - set(ids), set(), "ids removed")
+        self.assertEqual(set(ids) - OLD_IDS - ALLOWED_NEW_IDS, set(), "ids added")
+
+    def test_forms_keep_method_and_action(self):
+        self.assertEqual(self.p.forms, FORMS)
+
+    def test_form_controls_keep_name_type_required_autocomplete_and_limits(self):
+        self.assertEqual(set(self.p.controls), set(CONTROLS))
+        for key, want in CONTROLS.items():
+            with self.subTest(control=key):
+                self.assertEqual(self.p.controls[key], want)
+
+    def test_buttons_keep_their_form_and_type(self):
+        self.assertEqual(self.p.buttons, BUTTONS)
+
+    def test_no_allow_production_control_and_no_real_identifier(self):
+        for text in PAGE_MUST_NOT_CONTAIN:
+            self.assertNotIn(text, self.page)
+
+    def test_text_other_tests_and_scripts_look_for_is_still_served(self):
+        for text in PAGE_MUST_CONTAIN:
+            self.assertIn(text, self.page)
+
+    def test_single_script_block_and_msg_target_for_identity_page_snippet(self):
+        # identity_page() appends one script that writes into #msg.
+        self.assertEqual(self.page.count("<script>"), 1)
+        self.assertEqual(self.page.count("</script>"), 1)
+        self.assertIn("msg", self.p.ids)
+        self.assertEqual(self.p.tags.count("html"), 1)
+        self.assertEqual(self.page.count("</body>"), 1)
+
+    # -- script ---------------------------------------------------------
+    def test_script_looks_up_only_elements_that_exist_and_the_same_ones(self):
+        js = self.p.script
+        found = set(re.findall(r"\$\('(#[\w-]+|\[name=\w+\])'\)", js))
+        self.assertEqual(found, SELECTORS)
+        for sel in found:
+            if sel.startswith("#"):
+                self.assertIn(sel[1:], self.p.ids, sel)
+        self.assertIn(NAME_LOOP, js)
+        names = {n for (form, n) in CONTROLS if form == "f"}
+        for name in ("did", "model", "vendor", "mac", "source_host",
+                     "bound", "miot_key", "token", "luci_password"):
+            self.assertIn(name, names)
+
+    def test_script_listeners_unchanged(self):
+        got = set(re.findall(r"\$\('([^']+)'\)\.addEventListener\('(\w+)'", self.p.script))
+        self.assertEqual(got, EVENTS)
+
+    def test_script_requests_unchanged(self):
+        js = self.p.script
+        calls = re.findall(r"fetch\([^\n]*", js)
+        self.assertEqual(len(calls), len(FETCH_CALLS))
+        for want, got in zip(FETCH_CALLS, calls):
+            self.assertIn(want, got)
+        self.assertEqual(js.count("method: 'POST'"), 5)
+        self.assertEqual(js.count("headers: {'Content-Type': 'application/json'}"), 4)
+        self.assertIn("JSON.stringify({ username: 'admin', nonce, password: hash })", js)
+        self.assertIn("JSON.stringify(body)", js)
+        self.assertIn("JSON.stringify(payload)", js)
+        self.assertIn("sessionStorage.getItem('xh_stok')", js)
+        self.assertIn("sessionStorage.setItem('xh_stok', stok)", js)
+
+    def test_script_reads_and_writes_the_same_fields(self):
+        js = self.p.script
+        self.assertEqual(set(re.findall(r"\b(?:s|b|st|h|j)\.(\w+)", js)), RESPONSE_FIELDS)
+        self.assertEqual(tuple(re.findall(r"^\s{4}(\w+): ", js, re.M)), PAYLOAD_KEYS)
+        self.assertEqual(
+            tuple(re.findall(r"j\.code === \d+|j\.code !== \d+|r\.ok", js)), STATUS_TESTS
+        )
+
+    def test_login_hash_and_stok_helper_are_byte_identical(self):
+        js = self.p.script
+        for name, digest in FROZEN_FUNCTIONS.items():
+            start = js.index("function " + name)
+            end = js.index("\n}\n", start) + 3
+            self.assertEqual(
+                hashlib.sha256(js[start:end].encode()).hexdigest(), digest, name
+            )
+
+    # -- nothing from outside -------------------------------------------
+    def test_nothing_is_loaded_from_outside(self):
+        for tag, key, val in self.p.urls:
+            if key == "action":
+                self.assertTrue(val.startswith("/") and not val.startswith("//"), val)
+            else:
+                self.assertFalse(re.match(r"(?i)\s*(?:[a-z][a-z0-9+.-]*:|//)", val), (tag, key, val))
+        for blob in (self.p.style, self.page):
+            self.assertNotRegex(blob, r"(?i)url\(\s*['\"]?\s*(?:[a-z][a-z0-9+.-]*:|//)")
+            self.assertNotRegex(blob, r"(?i)@import")
+        self.assertNotRegex(self.page, r"(?i)https?://")
+        self.assertNotRegex(self.page, r"(?i)\b(?:src|href)\s*=\s*[\"']?\s*(?:https?:)?//")
+        self.assertNotIn("<link", self.page)
+        self.assertNotIn("<iframe", self.page)
+        self.assertNotIn("<img", self.page)
+        self.assertNotRegex(self.p.script, r"(?i)\bimport\s*\(|importScripts|new\s+WebSocket|XMLHttpRequest")
+        # The only network calls in the script are the eight listed above.
+        self.assertEqual(self.p.script.count("fetch("), len(FETCH_CALLS))
+
+    def test_page_stays_under_the_size_limit(self):
+        self.assertLess(len(self.page.encode("utf-8")), PAGE_LIMIT)
+
+    def test_basic_document_shape(self):
+        self.assertTrue(self.page.lstrip().startswith("<!DOCTYPE html>"))
+        self.assertIn('<html lang="zh-CN">', self.page)
+        self.assertIn('<meta charset="utf-8">', self.page)
+        self.assertIn('name="viewport"', self.page)
+
+
+def _luminance(color: str) -> float:
+    r, g, b = (int(color.lstrip("#")[i:i + 2], 16) / 255 for i in (0, 2, 4))
+
+    def lin(c):
+        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+
+
+def _ratio(a: str, b: str) -> float:
+    hi, lo = sorted((_luminance(a), _luminance(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _expand(color: str) -> str:
+    return "#" + "".join(c * 2 for c in color[1:]) if len(color) == 4 else color
+
+
+class IdentityPagePolishTests(unittest.TestCase):
+    """What the restyle promises: labels, focus, dark mode, contrast."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.page = identity_html()
+        cls.p = parse(cls.page)
+
+    def test_every_control_has_a_label_for_it(self):
+        ids = set(self.p.ids)
+        self.assertEqual(len(self.p.label_for), len(set(self.p.label_for)))
+        for lid in self.p.label_for:
+            self.assertIn(lid, ids, lid)
+        for cid, ctype, name in self.p.fields:
+            with self.subTest(control=name):
+                self.assertIsNotNone(cid, "control without id")
+                self.assertIn(cid, self.p.label_for)
+
+    def test_described_by_points_at_real_hints(self):
+        for hid in self.p.described:
+            self.assertIn(hid, self.p.ids, hid)
+
+    def test_focus_ring_dark_mode_and_reduced_motion_are_styled(self):
+        css = self.p.style
+        self.assertIn(":focus-visible", css)
+        self.assertIn("prefers-color-scheme: dark", css)
+        self.assertIn("prefers-reduced-motion", css)
+        self.assertIn("color-scheme: light dark", css)
+        self.assertIn("@media (max-width:", css)
+        self.assertNotIn("outline: none", css)
+        self.assertNotIn("outline: 0", css)
+
+    def test_css_escapes_survive_the_python_string(self):
+        # IDENTITY_HTML is a plain (non-raw) string: "\\2713" written with one
+        # backslash turns into an octal escape and a stray digit.
+        css = self.p.style
+        self.assertIn("\\2713", css)
+        self.assertIn("\\26A0", css)
+        self.assertNotRegex(self.page, r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffd]")
+
+    def test_palette_meets_wcag_aa_in_light_and_dark(self):
+        css = self.p.style
+        blocks = re.findall(r":root \{([^}]*)\}", css)
+        self.assertEqual(len(blocks), 2, "one light and one dark :root block")
+        text_pairs = (
+            ("text", "card"), ("text", "bg"), ("text", "soft"),
+            ("muted", "card"), ("muted", "bg"), ("muted", "soft"),
+            ("ink", "accent"), ("accent", "card"), ("accent", "bg"),
+            ("ok", "ok-bg"), ("err", "err-bg"), ("err", "card"),
+            ("warn", "warn-bg"),
+        )
+        ui_pairs = (("edge", "card"), ("track", "card"), ("focus", "card"),
+                    ("focus", "bg"), ("accent", "card"))
+        for scheme, block in zip(("light", "dark"), blocks):
+            vars_ = {
+                k: _expand(v.strip())
+                for k, v in re.findall(r"--([a-z-]+):\s*(#[0-9a-fA-F]{3,6})", block)
+            }
+            for fg, bg in text_pairs:
+                with self.subTest(scheme=scheme, pair=(fg, bg)):
+                    self.assertGreaterEqual(_ratio(vars_[fg], vars_[bg]), 4.5)
+            for fg, bg in ui_pairs:
+                with self.subTest(scheme=scheme, pair=(fg, bg)):
+                    self.assertGreaterEqual(_ratio(vars_[fg], vars_[bg]), 3.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
