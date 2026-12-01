@@ -109,10 +109,11 @@ class RamLogTests(unittest.TestCase):
         self.assertEqual(got.decode(), want)
 
     def test_fifth_client_is_refused(self) -> None:
+        hd.log("something to read")
         for _ in range(4):
             s = _ask(self.sock, b"follow\n")
             self.addCleanup(s.close)
-        time.sleep(0.3)
+            self.assertIn(b"something to read", s.recv(4096))  # the server is serving this one
         fifth = _ask(self.sock, b"dump\n")
         self.addCleanup(fifth.close)
         self.assertEqual(_read_all(fifth), "")
