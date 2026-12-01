@@ -61,9 +61,11 @@ class DnssdBridgeTests(unittest.TestCase):
         self.assertEqual(db.main(["--bogus"]), 2)
 
     def test_full_shared_browse_resolve_addrinfo_register_and_cancel_lifecycle(self) -> None:
-        # Use short /tmp path so macOS AF_UNIX 104-byte sun_path limit is respected
-        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+        # TMPDIR-based dir (never /tmp); the socket path must fit the AF_UNIX sun_path limit (104 on macOS)
+        with tempfile.TemporaryDirectory(prefix="d") as td:
             base = Path(td)
+            if len(str(base / "mdnsd").encode()) > 100:
+                self.skipTest(f"TMPDIR too long for an AF_UNIX socket path: {base}")
             (base / "local").mkdir(parents=True)
             peers_file = base / "local" / "live-peers.json"
             peers_file.write_text(
@@ -92,9 +94,11 @@ class DnssdBridgeTests(unittest.TestCase):
             t = threading.Thread(target=srv.serve, args=(stop,), daemon=True)
             t.start()
             try:
-                deadline = time.monotonic() + 2.0
-                while not uds.exists() and time.monotonic() < deadline:
-                    time.sleep(0.02)
+                # `_srv` is assigned after bind() *and* listen(); the socket file alone appears at bind().
+                deadline = time.monotonic() + 5.0
+                while srv._srv is None and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                self.assertIsNotNone(srv._srv, "bridge did not start listening")
 
                 cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 cli.connect(str(uds))

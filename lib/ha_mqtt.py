@@ -757,7 +757,7 @@ class HaMqttBridge:
             return
         try:
             obj = json.loads(text)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):  # JSONDecodeError, and deeply nested input (RecursionError)
             return
         if isinstance(obj, dict):
             obj.setdefault("node_id", node_id)
@@ -856,7 +856,10 @@ class HaMqttBridge:
                                         if 2 + tlen <= len(pbody):
                                             in_topic = pbody[2 : 2 + tlen].decode("utf-8", "replace")
                                             in_data = pbody[2 + tlen :]
-                                            self._handle_incoming_publish(in_topic, in_data, cfg["topic_prefix"])
+                                            try:
+                                                self._handle_incoming_publish(in_topic, in_data, cfg["topic_prefix"])
+                                            except Exception as exc:  # one bad command must not end the bridge thread
+                                                _bridge_log(f"dropped one incoming MQTT command ({type(exc).__name__})")
 
                         now = time.monotonic()
                         if now - last_ping >= _PING_INTERVAL_S:

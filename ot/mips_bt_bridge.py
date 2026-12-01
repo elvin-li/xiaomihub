@@ -33,11 +33,14 @@ from __future__ import annotations
 
 import errno
 import json
+import math
 import os
 import re
+import select
 import socket
 import struct
 import sys
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -46,7 +49,7 @@ for _p in (ROOT / "lib", ROOT / "ot", ROOT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from loglimit import write_line  # noqa: E402
+from loglimit import RateLimitedLog, flush_all, write_line  # noqa: E402
 from mips_http_service import (  # noqa: E402
     MipsMessage,
     _mqtt_connect_pkt,
@@ -73,6 +76,11 @@ _MAX_RX_BYTES = 256 * 1024
 _MAX_INFLIGHT = 128
 _MAX_REMOTE_GWS = 32
 _MAX_REMOTE_DEVS = 512
+_MAX_SRC_GW_LEN = 64
+# A Secondary refreshes its list at the keep-alive interval we hand back (1200 s);
+# a map nobody has refreshed for six of those belongs to a gateway that is gone.
+_REMOTE_DEV_TTL_S = 7200
+_REMOTE_SWEEP_S = 60
 
 _MQTT_KEEPALIVE_S = 30
 _MQTT_PING_S = 15.0
@@ -140,9 +148,78 @@ _DELEGATE_GW_METHODS = frozenset(
 )
 
 
+# A peer that takes nothing for this long is treated as gone (the caller's
+# OSError path closes the connection) instead of being fed half a message.
+SEND_STALL_S = 2.0
+
+
+def send_all_nb(sock, data: bytes, stall_s: float = SEND_STALL_S) -> None:
+    """sendall() that is safe on a non-blocking socket.
+
+    CPython's sendall() on a non-blocking socket sends what fits and raises
+    BlockingIOError, leaving a prefix of the message on the wire (half a JSON
+    object on the miio stream, half an MQTT packet on the MIPS socket). This
+    keeps going until every byte is written, waiting for the socket to become
+    writable between attempts. If the whole message is not accepted within
+    `stall_s` seconds it raises TimeoutError (an OSError), which every caller
+    already treats as a dead connection. The deadline is for the whole
+    message, not per byte: a peer that reads a little now and then must not
+    hold the single gateway loop for longer than that. Blocking sockets and
+    test fakes go straight to sendall().
+    """
+    try:
+        nonblocking = sock.gettimeout() == 0.0
+    except AttributeError:
+        nonblocking = False
+    if not nonblocking:
+        sock.sendall(data)
+        return
+    view = memoryview(data)
+    deadline = time.monotonic() + stall_s
+    while len(view):
+        try:
+            sent = sock.send(view)
+        except (BlockingIOError, InterruptedError):
+            sent = 0
+        if sent:
+            view = view[sent:]
+            continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise TimeoutError("peer is not reading")
+        select.select([], [sock], [], remaining)
+
+
 def log(msg: str) -> None:
     clean = _CTRL_RE.sub(".", msg)
     write_line(sys.stderr, f"[mips-bt] {clean}\n")
+
+
+# One malformed message must cost that message, not the worker: whatever a
+# handler raises on input it cannot digest is dropped and counted here. Burst 3
+# per minute because every drop of the same kind reads the same.
+_drop_log = RateLimitedLog(log, burst=3, window=60.0)
+
+
+def _reject_constant(name: str):
+    raise ValueError(f"non-finite JSON constant {name}")
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    return value
+
+
+# json.loads accepts NaN / Infinity / -Infinity and turns 1e999 into inf, none of
+# which json.dumps(allow_nan=False) can send back out. Refusing them where the
+# text enters means no later relay or reply has to find them the hard way.
+FINITE_DECODER = json.JSONDecoder(parse_float=_finite_float, parse_constant=_reject_constant)
+# What FINITE_DECODER.decode() raises on text it refuses: a syntax error, a
+# non-finite number, an int over the interpreter's digit limit (all ValueError,
+# UnicodeDecodeError included) or nesting past the recursion limit.
+JSON_ERRORS = (ValueError, RecursionError)
 
 
 def _json_bytes(obj: object) -> bytes:
@@ -207,7 +284,8 @@ class MipsBtBridge:
         # Primary-mode tracking: local announced DIDs + Secondary hubs & their sub-devices
         self._announced_local_dids: set[str] = set()
         self._remote_gws: dict[str, dict] = {}  # gw_did -> gateway_info
-        self._remote_devs: dict[str, dict[str, tuple[int, int, int]]] = {}  # gw_did -> {did: (ctype, rssi, wall_ts)}
+        self._remote_devs: dict[str, dict[str, tuple[int, int, int]]] = {}  # gw_did -> {did: (ctype, rssi, monotonic s of last keep-alive)}
+        self._last_remote_sweep: int = 0
 
     @property
     def connected(self) -> bool:
@@ -242,11 +320,18 @@ class MipsBtBridge:
         self._master_inflight.clear()
         self.master_registered = False
 
+    def shutdown(self) -> None:
+        """close() for the end of the worker: also report what _drop_log suppressed."""
+        try:
+            self.close()
+        finally:
+            flush_all()
+
     def _send_raw(self, data: bytes) -> bool:
         if self._sock is None:
             return False
         try:
-            self._sock.sendall(data)
+            send_all_nb(self._sock, data)
             return True
         except OSError:
             self.close()
@@ -264,7 +349,11 @@ class MipsBtBridge:
         if not self._mqtt_ready:
             return 0
         mid = self._next_msg_id() if msg_id is None else msg_id
-        body = _json_bytes(payload) if isinstance(payload, dict) else payload
+        try:
+            body = _json_bytes(payload) if isinstance(payload, dict) else payload
+        except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+            _drop_log(f"dropped unencodable {topic} message ({type(exc).__name__})")
+            return 0
         wire = pack_mips_message(mid, body, reply_topic=reply_topic, version=version)
         if self._send_raw(_mqtt_publish_pkt(topic, wire)):
             return mid
@@ -528,11 +617,53 @@ class MipsBtBridge:
                             {"did": did, "method": method, "params": params},
                         )
 
+    def _remote_map(self, src_gw: str) -> dict[str, tuple[int, int, int]] | None:
+        """The device map of a remote gateway, created within the same cap as _remote_gws.
+
+        `src_gw` is the `version` string of whatever published on the bus, so an
+        unbounded set of names; gateway_info_report already holds that set to
+        _MAX_REMOTE_GWS and the keep-alive path has to as well. At the cap an
+        unregistered gateway's map is evicted first (oldest first); when every
+        slot is a registered gateway the newcomer is simply not tracked.
+        """
+        rmap = self._remote_devs.get(src_gw)
+        if rmap is not None:
+            return rmap
+        if len(src_gw) > _MAX_SRC_GW_LEN:
+            return None
+        if len(self._remote_devs) >= _MAX_REMOTE_GWS:
+            victim = next((k for k in self._remote_devs if k not in self._remote_gws), None)
+            if victim is None:
+                return None
+            del self._remote_devs[victim]
+        rmap = self._remote_devs[src_gw] = {}
+        return rmap
+
+    def _sweep_remote_devs(self, now_s: int) -> None:
+        """Forget remote sub-devices (and empty maps) not refreshed within _REMOTE_DEV_TTL_S."""
+        if (now_s - self._last_remote_sweep) < _REMOTE_SWEEP_S:
+            return
+        self._last_remote_sweep = now_s
+        cutoff = now_s - _REMOTE_DEV_TTL_S
+        gone: list[str] = []
+        for gw in list(self._remote_devs):
+            rmap = self._remote_devs[gw]
+            for did in [d for d, (_c, _r, ts) in rmap.items() if ts < cutoff]:
+                del rmap[did]
+                gone.append(did)
+            if not rmap:
+                del self._remote_devs[gw]
+        if self.role == 1:
+            for did in gone:
+                if did not in self._announced_local_dids and not self._is_did_on_any_remote(did):
+                    self._publish_mips("local/bt/devOffline", {"did": did})
+
     def _is_did_on_any_remote(self, did: str) -> bool:
         return any(did in devs for devs in self._remote_devs.values())
 
     def tick(self, now: float, wall_ts: int) -> list[dict]:
         """Maintain MIPS broker connection, keepalive PINGREQ, role discovery, and periodic re-report."""
+        self._sweep_remote_devs(int(now))
         if self._sock is None:
             self._try_connect(now)
             return []
@@ -658,10 +789,15 @@ class MipsBtBridge:
                 return
             pos += 2
         payload = body[pos:]
-        msg = unpack_mips_message(payload)
-        if msg is None:
-            return
-        self._dispatch_mips(topic, msg, now, wall_ts, cloud_out)
+        try:
+            msg = unpack_mips_message(payload)
+            if msg is None:
+                return
+            self._dispatch_mips(topic, msg, now, wall_ts, cloud_out)
+        except OSError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a bad message must not end the worker
+            _drop_log(f"dropped malformed MIPS message on {_CTRL_RE.sub('.', topic)[:64]} ({type(exc).__name__})")
 
     def _dispatch_mips(
         self,
@@ -705,8 +841,8 @@ class MipsBtBridge:
         if not payload:
             return {}
         try:
-            obj = json.loads(payload.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+            obj = FINITE_DECODER.decode(payload.decode("utf-8"))
+        except JSON_ERRORS:
             return None
         return obj if isinstance(obj, dict) else None
 
@@ -917,8 +1053,8 @@ class MipsBtBridge:
         if method in ("_sync.ble_keep_alive", "_sync.ble_mesh_keep_alive") and is_remote:
             ctype = 6 if method == "_sync.ble_keep_alive" else 16
             params = obj.get("params")
-            rmap = self._remote_devs.setdefault(src_gw, {})
-            if isinstance(params, list):
+            rmap = self._remote_map(src_gw)
+            if rmap is not None and isinstance(params, list):
                 for item in params[:32]:
                     if not isinstance(item, dict):
                         continue
@@ -928,7 +1064,7 @@ class MipsBtBridge:
                         continue
                     was_known = did in self._announced_local_dids or self._is_did_on_any_remote(did)
                     if len(rmap) < _MAX_REMOTE_DEVS or did in rmap:
-                        rmap[did] = (ctype, max(-127, min(0, rssi)), wall_ts)
+                        rmap[did] = (ctype, max(-127, min(0, rssi)), int(now))
                     if self.role == 1 and not was_known:
                         self._publish_mips("local/bt/devOnline", {"did": did})
             if msg.reply_topic:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import types
 import subprocess
 import sys
 import tempfile
@@ -139,6 +140,297 @@ class CentralPackRuntimeTests(unittest.TestCase):
                 self.assertFalse(cpr.is_available(rfs, rfs))
             with mock.patch.dict(os.environ, {"XH_OFFLINE": "1"}, clear=False):
                 self.assertFalse(cpr.is_available(rfs, rfs))
+
+
+class _Proc:
+    """Stands in for subprocess.Popen."""
+
+    def __init__(self, alive: bool = True) -> None:
+        self.alive = alive
+
+    def poll(self) -> int | None:
+        return None if self.alive else 1
+
+    def terminate(self) -> None:
+        self.alive = False
+
+    def kill(self) -> None:
+        self.alive = False
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 0
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class PackSurvivesFailuresTests(unittest.TestCase):
+    """C1: a failure inside the pack never stops it for good."""
+
+    def _sup(self, td: str) -> "cpr.RunlevelSupervisor":
+        base = Path(td)
+        return cpr.RunlevelSupervisor(base / "rfs", base / "data", "100000001", {"PATH": "/bin"})
+
+    def test_spawn_failure_is_contained_and_retried_by_reap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sup = self._sup(td)
+            calls: list[str] = []
+
+            def fake_spawn(name: str, _stop: threading.Event) -> object:
+                calls.append(name)
+                if name == "basegw_service" and calls.count(name) == 1:
+                    raise subprocess.TimeoutExpired("autolocal_upgrader.sh", 15.0)
+                return _Proc()
+
+            evt = threading.Event()
+            clock = _Clock()
+            with mock.patch.object(cpr.time, "monotonic", clock), mock.patch.object(
+                sup, "_spawn_service", side_effect=fake_spawn
+            ):
+                sup.apply_level("unbind", evt)  # old code: TimeoutExpired escapes here
+                self.assertEqual(set(sup.procs), {"ot_service", "centralctl_service"})
+                clock.now += 3.0
+                sup.reap_and_restart(evt)
+            self.assertIn("basegw_service", sup.procs)
+            self.assertEqual(calls.count("basegw_service"), 2)
+
+    def test_autolocal_upgrader_timeout_still_starts_service(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sup = self._sup(td)
+            popen = mock.Mock(return_value=_Proc())
+            with mock.patch.object(
+                cpr.subprocess, "run", side_effect=subprocess.TimeoutExpired("x", 15.0)
+            ), mock.patch.object(cpr.subprocess, "Popen", popen):
+                proc = sup._spawn_service("autolocal_service", threading.Event())
+            self.assertIsNotNone(proc)
+            self.assertTrue(popen.called)
+
+    def _run_serve(self, td: str, spawn, extra_patches=()):
+        """Run serve_forever on fakes in a thread; returns (stop, thread, data_dir, calls)."""
+        base = Path(td)
+        rfs, data = base / "rfs", base / "data"
+        (data / "local").mkdir(parents=True)
+        (rfs / "tmp").mkdir(parents=True)
+
+        def fake_broker(rootfs: Path) -> _Proc:
+            (rootfs / "tmp" / "mosquitto.sock").write_text("")
+            return _Proc()
+
+        class _Http:
+            def __init__(self, **_kw: object) -> None:
+                pass
+
+            def serve_forever(self, stop: threading.Event) -> None:
+                stop.wait(30)
+
+        patches = [
+            mock.patch.dict(os.environ, {"XH_MIOT_ROOTFS": str(rfs), "XH_DATA_DIR": str(data)}),
+            mock.patch.object(cpr, "is_available", return_value=True),
+            mock.patch.object(cpr.central_secondary, "resolve_did", return_value="100000001"),
+            mock.patch.object(cpr, "_start_native_mips_broker", side_effect=fake_broker),
+            mock.patch.object(cpr, "_start_native_syslogd", side_effect=lambda *a, **k: _Proc()),
+            mock.patch.object(cpr.subprocess, "Popen", side_effect=lambda *a, **k: _Proc()),
+            mock.patch.object(
+                cpr.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess([], 0, stdout=b"model\n"),
+            ),
+            mock.patch.object(cpr, "_mips_http_service", return_value=types.SimpleNamespace(MipsHttpService=_Http), create=True),
+            mock.patch.object(cpr.RunlevelSupervisor, "_spawn_service", spawn),
+            mock.patch.object(cpr, "_START_BACKOFF_FIRST_S", 0.01, create=True),
+            *extra_patches,
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        stop = threading.Event()
+        errors: list[BaseException] = []
+
+        def target() -> None:
+            try:
+                cpr.serve_forever(stop)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        th = threading.Thread(target=target, daemon=True)
+        th.start()
+        return stop, th, data, errors
+
+    def test_serve_forever_retries_a_failed_start(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            started = threading.Event()
+            prepare_calls: list[int] = []
+
+            def fake_prepare(*_a: object, **_k: object) -> None:
+                prepare_calls.append(1)
+                if len(prepare_calls) == 1:
+                    raise OSError(28, "No space left on device")
+
+            def spawn(self_: object, name: str, _stop: threading.Event) -> _Proc:
+                if name == "ot_service":
+                    started.set()
+                return _Proc()
+
+            stop, th, _data, errors = self._run_serve(
+                td, spawn, [mock.patch.object(cpr, "prepare_rootfs", side_effect=fake_prepare)]
+            )
+            try:
+                self.assertTrue(started.wait(10), "pack did not come back after a failed start")
+            finally:
+                stop.set()
+                th.join(10)
+            self.assertEqual(errors, [])
+            self.assertGreaterEqual(len(prepare_calls), 2)
+            self.assertFalse(th.is_alive())
+
+    def test_a_retried_start_prepares_the_rootfs_once(self) -> None:
+        # prepare_rootfs() ends by writing gw_role=secondary. Run inside the
+        # retried start, it rewrote gw_role on every attempt (1, 2, 4 .. 60 s,
+        # for ever while the start kept failing), over whatever another writer
+        # had put there in between.
+        with tempfile.TemporaryDirectory() as td:
+            started = threading.Event()
+            prepare_calls: list[int] = []
+            http_calls: list[int] = []
+
+            class _Http:
+                def __init__(self, **_kw: object) -> None:
+                    pass
+
+                def serve_forever(self, stop: threading.Event) -> None:
+                    stop.wait(30)
+
+            def flaky_http() -> object:
+                http_calls.append(1)
+                if len(http_calls) <= 2:
+                    raise RuntimeError("mips http service failed to load")
+                return types.SimpleNamespace(MipsHttpService=_Http)
+
+            def spawn(self_: object, name: str, _stop: threading.Event) -> _Proc:
+                if name == "ot_service":
+                    started.set()
+                return _Proc()
+
+            stop, th, _data, errors = self._run_serve(
+                td,
+                spawn,
+                [
+                    mock.patch.object(cpr, "prepare_rootfs", side_effect=lambda *a, **k: prepare_calls.append(1)),
+                    mock.patch.object(cpr, "_mips_http_service", side_effect=flaky_http, create=True),
+                ],
+            )
+            try:
+                self.assertTrue(started.wait(10), "pack did not come back after two failed starts")
+            finally:
+                stop.set()
+                th.join(10)
+            self.assertEqual(errors, [])
+            self.assertEqual(len(http_calls), 3)
+            self.assertEqual(prepare_calls, [1])
+            self.assertFalse(th.is_alive())
+
+    def test_serve_forever_survives_a_loop_exception(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bound = threading.Event()
+            spawned: list[str] = []
+            real_read = cpr._read_bytes_nofollow
+            seen_role_reads: list[int] = []
+
+            def spawn(self_: object, name: str, _stop: threading.Event) -> _Proc:
+                spawned.append(name)
+                if name == "othook_service":
+                    bound.set()
+                return _Proc()
+
+            def flaky_read(path: Path, limit: int = 65536) -> bytes:
+                if Path(path).name == "gw_role":
+                    seen_role_reads.append(1)
+                    if len(seen_role_reads) == 1:
+                        raise RuntimeError("boom")
+                return real_read(path, limit)
+
+            stop, th, data, errors = self._run_serve(
+                td,
+                spawn,
+                [
+                    mock.patch.object(cpr, "prepare_rootfs"),
+                    mock.patch.object(cpr, "_read_bytes_nofollow", side_effect=flaky_read),
+                ],
+            )
+            try:
+                pause = threading.Event()
+                for _ in range(500):
+                    if len(seen_role_reads) >= 3 or not th.is_alive():
+                        break
+                    pause.wait(0.02)
+                self.assertTrue(th.is_alive(), "pack thread died on a loop exception")
+                cpr._atomic_write_bytes(data / "local" / "gw_role", b"bind\n", 0o644)
+                self.assertTrue(bound.wait(10), "pack stopped reacting to gw_role")
+            finally:
+                stop.set()
+                th.join(10)
+            self.assertEqual(errors, [])
+
+
+class RestartBackoffTests(unittest.TestCase):
+    """C2: a service that keeps dying is restarted with backoff, not every 2 s."""
+
+    def test_restart_storm_is_bounded_over_ten_minutes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            sup = cpr.RunlevelSupervisor(base / "rfs", base / "data", "100000001", {"PATH": "/bin"})
+            spawns: list[tuple[str, float]] = []
+            clock = _Clock()
+
+            def fake_spawn(name: str, _stop: threading.Event) -> _Proc:
+                spawns.append((name, clock.now))
+                return _Proc(alive=False)  # exits at once, like a missing vendor binary
+
+            evt = threading.Event()
+            with mock.patch.object(cpr.time, "monotonic", clock), mock.patch.object(
+                cpr, "log"
+            ), mock.patch.object(sup, "_spawn_service", side_effect=fake_spawn):
+                t0 = clock.now
+                sup.apply_level("unbind", evt)
+                for _ in range(300):  # 10 simulated minutes, one reap per 2 s
+                    clock.now += 2.0
+                    sup.reap_and_restart(evt)
+            per = [t - t0 for n, t in spawns if n == "ot_service"]
+            self.assertLessEqual(len(per), 11, per)  # old code: 301
+            gaps = [b - a for a, b in zip(per, per[1:])]
+            self.assertEqual(gaps, [2.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0])
+            # the first restart comes 2 s after the start, as before the change
+            self.assertEqual(per[1] - per[0], 2.0)
+
+    def test_gap_doubles_to_the_cap_and_resets_after_healthy_run(self) -> None:
+        gate = cpr.RestartBackoff()
+        now = 0.0
+        gate.started("svc", now, 1.5)
+        gaps = []
+        for _ in range(12):
+            now += 400.0
+            self.assertTrue(gate.due("svc", now))
+            gaps.append(gate.restarted("svc", now))
+        self.assertEqual(gaps[:8], [2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0])
+        self.assertEqual(max(gaps), 300.0)
+        # healthy for 10 min: back to 2 s
+        gate.note_alive("svc", now + 601.0)
+        self.assertEqual(gate.restarted("svc", now + 602.0), 2.0)
+        # not healthy long enough: keeps doubling
+        self.assertEqual(gate.restarted("svc", now + 700.0), 4.0)
+        gate.forget("svc")
+        self.assertEqual(gate.restarted("svc", now + 800.0), 2.0)
+
+    def test_service_not_due_inside_gate(self) -> None:
+        gate = cpr.RestartBackoff()
+        gate.restarted("svc", 100.0)
+        self.assertFalse(gate.due("svc", 101.9))
+        self.assertTrue(gate.due("svc", 102.0))
 
 
 if __name__ == "__main__":

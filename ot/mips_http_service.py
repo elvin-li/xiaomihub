@@ -71,8 +71,10 @@ _BODY_LIMIT_BYTES = 2 * 1024 * 1024
 _CACHE_READ_LIMIT = 16 * 1024
 _MQTT_KEEPALIVE_S = 30
 _MQTT_PING_S = 15.0
+_TOKEN_CHECK_S = 30.0
 _DEFAULT_CONNECT_TIMEOUT_S = 20.0
 _DEFAULT_TOTAL_TIMEOUT_S = 60.0
+_MAX_HTTP_JOBS = 32  # queued + running `local/http/*` jobs; more get an immediate error reply
 
 _COUNTRY_BASE_URLS = {
     "p1": "https://pv-product.smarthome.iot.mi.com",
@@ -90,6 +92,20 @@ def log(msg: str) -> None:
     write_line(sys.stderr, f"[mips-http] {clean}\n")
 
 
+_LOG_RL_S = 30.0
+_log_rl_last: dict[str, float] = {}
+
+
+def log_rate_limited(key: str, msg: str, interval: float = _LOG_RL_S) -> None:
+    """`log` at most once per `interval` seconds per `key` (a peer can trigger these at will)."""
+    now = time.monotonic()
+    last = _log_rl_last.get(key)
+    if last is not None and now - last < interval:
+        return
+    _log_rl_last[key] = now
+    log(msg)
+
+
 def _epoch_sec() -> int:
     return int(datetime.datetime.now(datetime.timezone.utc).timestamp())
 
@@ -101,6 +117,24 @@ def _epoch_ms() -> int:
 def resolve_http_base_url(country: str | None) -> str:
     key = (country or "").strip().lower()
     return _COUNTRY_BASE_URLS.get(key, DEFAULT_BASE_URL)
+
+
+def _same_cloud_origin(full_url: str, base_url: str) -> bool:
+    """True when `full_url` really points at the host of `base_url` (https, no userinfo,
+    default port), judged with the same `urlsplit` parser the requester dials with."""
+    try:
+        want = urllib.parse.urlsplit(base_url)
+        got = urllib.parse.urlsplit(full_url)
+        if got.scheme.lower() != "https" or want.scheme.lower() != "https":
+            return False
+        if got.username is not None or got.password is not None or "@" in got.netloc:
+            return False
+        if got.port not in (None, 443):
+            return False
+        host = got.hostname
+        return bool(host) and host == want.hostname
+    except ValueError:
+        return False
 
 
 def _read_bytes_nofollow(path: Path, limit: int = _CACHE_READ_LIMIT) -> bytes:
@@ -410,6 +444,7 @@ class MipsHttpService:
         self._service_ready_announced = False
         self._token_refresh_lock = threading.Lock()
         self._token_ready_evt = threading.Event()
+        self._http_jobs = 0
         self._executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="xh-mips-http"
         )
@@ -752,6 +787,11 @@ class MipsHttpService:
             body_bytes = json.dumps(body_obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
         full_url = f"{base_url}{rel_url}"
+        if not _same_cloud_origin(full_url, base_url):
+            # `url` must not move the request (and its accessToken) to another host.
+            log_rate_limited("url-host", "refusing authenticated request: url leaves the cloud host")
+            self._reply_error(req_msg, ERR_RESOURCE, "curl result code error: ValueError")
+            return
         headers = [
             "Content-Type: application/json",
             f"accessToken: {token}",
@@ -818,15 +858,38 @@ class MipsHttpService:
             return
 
         if topic == "local/http/get":
-            self._executor.submit(self._handle_http_rpc, msg, is_generic=False, is_post=False, api_ver=1)
+            self._submit_http(msg, is_generic=False, is_post=False, api_ver=1)
         elif topic == "local/http/post":
-            self._executor.submit(self._handle_http_rpc, msg, is_generic=False, is_post=True, api_ver=1)
+            self._submit_http(msg, is_generic=False, is_post=True, api_ver=1)
         elif topic == "local/http/get2":
-            self._executor.submit(self._handle_http_rpc, msg, is_generic=False, is_post=False, api_ver=2)
+            self._submit_http(msg, is_generic=False, is_post=False, api_ver=2)
         elif topic == "local/http/post2":
-            self._executor.submit(self._handle_http_rpc, msg, is_generic=False, is_post=True, api_ver=2)
+            self._submit_http(msg, is_generic=False, is_post=True, api_ver=2)
         elif topic == "local/http/request":
-            self._executor.submit(self._handle_http_rpc, msg, is_generic=True, is_post=False, api_ver=1)
+            self._submit_http(msg, is_generic=True, is_post=False, api_ver=1)
+
+    def _submit_http(self, msg: MipsMessage, **kw: bool | int) -> None:
+        """Queue one `local/http/*` job; past `_MAX_HTTP_JOBS` answer at once like a timeout."""
+        with self._lock:
+            busy = self._http_jobs >= _MAX_HTTP_JOBS
+            if not busy:
+                self._http_jobs += 1
+        if busy:
+            log_rate_limited("http-busy", f"http job queue full ({_MAX_HTTP_JOBS}); replying with an error")
+            self._reply_error(msg, ERR_RESOURCE, "curl result code error: TimeoutError")
+            return
+
+        def _done(_fut: concurrent.futures.Future) -> None:
+            with self._lock:
+                self._http_jobs -= 1
+
+        try:
+            fut = self._executor.submit(self._handle_http_rpc, msg, **kw)
+        except RuntimeError:  # executor already shut down
+            with self._lock:
+                self._http_jobs -= 1
+            return
+        fut.add_done_callback(_done)
 
     def _open_broker_socket(self) -> socket.socket | None:
         if self.unix_sock.exists():
@@ -880,6 +943,19 @@ class MipsHttpService:
             "local/ot/rpcDown/local.country",
             "local/baseGw/restore",
         ]
+        # A stop request wakes the selector through this pair, so the loop can sleep until the
+        # next ping / token check instead of polling the stop event once a second.
+        wake_r, wake_w = socket.socketpair()
+        wake_r.setblocking(False)
+
+        def _wake_on_stop() -> None:
+            evt.wait()
+            try:
+                wake_w.send(b"x")
+            except OSError:
+                pass
+
+        threading.Thread(target=_wake_on_stop, name="xh-mips-http-stop", daemon=True).start()
         try:
             while not evt.is_set():
                 sock = self._open_broker_socket()
@@ -902,6 +978,7 @@ class MipsHttpService:
                     sock.sendall(_mqtt_subscribe_pkt(1, subscribe_topics))
                     sock.setblocking(False)
                     sel.register(sock, selectors.EVENT_READ)
+                    sel.register(wake_r, selectors.EVENT_READ)
 
                     threading.Thread(
                         target=self._bootstrap_after_connect,
@@ -911,12 +988,14 @@ class MipsHttpService:
                     ).start()
 
                     buf = bytearray()
+                    skip = 0  # bytes of an oversize packet still to be discarded
                     last_ping = time.monotonic()
                     last_token_check = time.monotonic()
                     while not evt.is_set():
-                        events = sel.select(timeout=1.0)
+                        next_due = min(last_ping + _MQTT_PING_S, last_token_check + _TOKEN_CHECK_S)
+                        events = sel.select(timeout=max(0.01, next_due - time.monotonic()))
                         now_mono = time.monotonic()
-                        if events:
+                        if any(key.fileobj is sock for key, _mask in events):
                             try:
                                 chunk = sock.recv(65536)
                             except BlockingIOError:
@@ -925,6 +1004,10 @@ class MipsHttpService:
                                 break
                             if chunk == b"":
                                 break
+                            if chunk and skip:
+                                dropped = min(skip, len(chunk))
+                                skip -= dropped
+                                chunk = chunk[dropped:]
                             if chunk:
                                 buf.extend(chunk)
                                 if len(buf) > _PACKET_LIMIT_BYTES * 2:
@@ -936,8 +1019,12 @@ class MipsHttpService:
                                     rem_len, hdr_end = decoded
                                     pkt_end = hdr_end + rem_len
                                     if pkt_end > _PACKET_LIMIT_BYTES + 16:
-                                        buf.clear()
-                                        break
+                                        # Discard exactly this packet; what follows is a new frame.
+                                        dropped = min(pkt_end, len(buf))
+                                        del buf[:dropped]
+                                        skip = pkt_end - dropped
+                                        log_rate_limited("pkt-oversize", f"dropped oversize MQTT packet ({pkt_end} bytes)")
+                                        continue
                                     if len(buf) < pkt_end:
                                         break
                                     first_byte = buf[0]
@@ -958,7 +1045,7 @@ class MipsHttpService:
                                 break
                             last_ping = now_mono
 
-                        if now_mono - last_token_check >= 30.0:
+                        if now_mono - last_token_check >= _TOKEN_CHECK_S:
                             last_token_check = now_mono
                             now_ep = _epoch_sec()
                             with self._lock:
@@ -986,6 +1073,11 @@ class MipsHttpService:
                     evt.wait(0.5)
         finally:
             self._executor.shutdown(wait=False, cancel_futures=True)
+            for _s in (wake_r, wake_w):
+                try:
+                    _s.close()
+                except OSError:
+                    pass
         return 0
 
 
