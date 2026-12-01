@@ -73,6 +73,7 @@ _MQTT_KEEPALIVE_S = 30
 _MQTT_PING_S = 15.0
 _DEFAULT_CONNECT_TIMEOUT_S = 20.0
 _DEFAULT_TOTAL_TIMEOUT_S = 60.0
+_MAX_HTTP_JOBS = 32  # queued + running `local/http/*` jobs; more get an immediate error reply
 
 _COUNTRY_BASE_URLS = {
     "p1": "https://pv-product.smarthome.iot.mi.com",
@@ -442,6 +443,7 @@ class MipsHttpService:
         self._service_ready_announced = False
         self._token_refresh_lock = threading.Lock()
         self._token_ready_evt = threading.Event()
+        self._http_jobs = 0
         self._executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="xh-mips-http"
         )
@@ -855,15 +857,38 @@ class MipsHttpService:
             return
 
         if topic == "local/http/get":
-            self._executor.submit(self._handle_http_rpc, msg, is_generic=False, is_post=False, api_ver=1)
+            self._submit_http(msg, is_generic=False, is_post=False, api_ver=1)
         elif topic == "local/http/post":
-            self._executor.submit(self._handle_http_rpc, msg, is_generic=False, is_post=True, api_ver=1)
+            self._submit_http(msg, is_generic=False, is_post=True, api_ver=1)
         elif topic == "local/http/get2":
-            self._executor.submit(self._handle_http_rpc, msg, is_generic=False, is_post=False, api_ver=2)
+            self._submit_http(msg, is_generic=False, is_post=False, api_ver=2)
         elif topic == "local/http/post2":
-            self._executor.submit(self._handle_http_rpc, msg, is_generic=False, is_post=True, api_ver=2)
+            self._submit_http(msg, is_generic=False, is_post=True, api_ver=2)
         elif topic == "local/http/request":
-            self._executor.submit(self._handle_http_rpc, msg, is_generic=True, is_post=False, api_ver=1)
+            self._submit_http(msg, is_generic=True, is_post=False, api_ver=1)
+
+    def _submit_http(self, msg: MipsMessage, **kw: bool | int) -> None:
+        """Queue one `local/http/*` job; past `_MAX_HTTP_JOBS` answer at once like a timeout."""
+        with self._lock:
+            busy = self._http_jobs >= _MAX_HTTP_JOBS
+            if not busy:
+                self._http_jobs += 1
+        if busy:
+            log_rate_limited("http-busy", f"http job queue full ({_MAX_HTTP_JOBS}); replying with an error")
+            self._reply_error(msg, ERR_RESOURCE, "curl result code error: TimeoutError")
+            return
+
+        def _done(_fut: concurrent.futures.Future) -> None:
+            with self._lock:
+                self._http_jobs -= 1
+
+        try:
+            fut = self._executor.submit(self._handle_http_rpc, msg, **kw)
+        except RuntimeError:  # executor already shut down
+            with self._lock:
+                self._http_jobs -= 1
+            return
+        fut.add_done_callback(_done)
 
     def _open_broker_socket(self) -> socket.socket | None:
         if self.unix_sock.exists():
