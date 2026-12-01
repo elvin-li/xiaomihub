@@ -2222,7 +2222,7 @@ IDENTITY_HTML = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>填写身份与蓝牙配置</title>
+<title>XiaomiHub 管理 · 身份与蓝牙配置</title>
 <style>
   :root { color-scheme: light dark; --bg:#f3f5f9; --card:#fff; --text:#18202c; --muted:#556070; --line:#c9d1dc; --edge:#7a8595; --accent:#1457c8; --ink:#fff; --ok:#16692f; --ok-bg:#e7f6ec; --err:#b3261e; --err-bg:#fdecea; --warn:#6f3a00; --warn-bg:#fff3dc; --soft:#eef1f6; --track:#6f7a8b; --focus:#b54708; }
   @media (prefers-color-scheme: dark) {
@@ -2279,12 +2279,14 @@ IDENTITY_HTML = """<!DOCTYPE html>
   button.danger { color: var(--err); border-color: var(--err); }
   button:disabled { opacity: .55; cursor: wait; }
   .status { margin: 0; padding: 8px 12px; border-radius: 8px; border-left: 4px solid var(--accent); background: var(--soft); color: var(--text); font-size: 13px; overflow-wrap: anywhere; }
-  .status:empty, .msg:empty { padding: 0; border: 0; min-height: 0; }
-  .msg { margin: 0; padding: 8px 12px; border-radius: 8px; font-size: 14px; overflow-wrap: anywhere; }
-  .msg.ok { color: var(--ok); background: var(--ok-bg); }
-  .msg.err { color: var(--err); background: var(--err-bg); }
-  .msg.ok::before { content: "\2713\00a0"; }
-  .msg.err::before { content: "\26A0\00a0"; }
+  .status:empty { padding: 0; border: 0; }
+  /* the script replaces className with "ok" or "err" (or ""), so never rely on a second class */
+  .msg, p.ok, p.err { margin: 0; padding: 8px 12px; border-radius: 8px; font-size: 14px; overflow-wrap: anywhere; }
+  .msg:empty, p.ok:empty, p.err:empty { padding: 0; }
+  p.ok { color: var(--ok); background: var(--ok-bg); }
+  p.err { color: var(--err); background: var(--err-bg); }
+  p.ok::before { content: "\\2713\\00a0"; }
+  p.err::before { content: "\\26A0\\00a0"; }
   @media (max-width: 520px) {
     .wrap { padding: 0 12px 40px; }
     .card, .auth-bar { padding: 16px 14px; }
@@ -2325,21 +2327,22 @@ IDENTITY_HTML = """<!DOCTYPE html>
 
 <section class="card" id="sec-identity" aria-labelledby="identity-heading">
   <h1 id="identity-heading"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="11" r="2"/><path d="M14 10h4M14 14h4M6.5 16c.6-1.3 4.4-1.3 5 0"/></svg>填写身份</h1>
-  <p class="hint">本机 miio_client 身份。只写本机 sidecar 的身份槽，给 ot_service 的 <code>request_dinfo</code> 用。请填写独立备用路由器的身份，切勿填写正在服役的主路由 DID / 密钥。密钥不会出现在页面回显里。</p>
+  <p class="hint">本机 miio_client 的身份，只写入本机 sidecar 的身份槽，供 ot_service 的 <code>request_dinfo</code> 读取。密钥不会在页面中回显。</p>
+  <p class="warn">请填写独立备用路由器的身份，切勿填写正在服役的主路由 DID / 密钥。</p>
   <form id="f" action="/api/save" method="POST" aria-labelledby="identity-heading">
     <div class="grid-2">
-      <div class="field"><label for="id-did">DID</label><input id="id-did" name="did" type="text" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="备用路由的 DID，不要填生产主路由 DID"></div>
+      <div class="field"><label for="id-did">DID</label><input id="id-did" name="did" type="text" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="备用路由的 DID（勿填生产主路由 DID）"></div>
       <div class="field"><label for="id-mac">WAN MAC</label><input id="id-mac" name="mac" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="aa:bb:cc:dd:ee:ff"></div>
       <div class="field"><label for="id-model">型号</label><input id="id-model" name="model" type="text" value="xiaomi.router.rd08" autocorrect="off" autocapitalize="none" spellcheck="false"></div>
       <div class="field"><label for="id-vendor">厂商</label><input id="id-vendor" name="vendor" type="text" value="xiaomi" autocorrect="off" autocapitalize="none" spellcheck="false"></div>
-      <div class="field full"><label for="id-source-host">来源主机</label><input id="id-source-host" name="source_host" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="备用路由 IP（切勿填生产主路由 IP）"></div>
+      <div class="field full"><label for="id-source-host">来源主机</label><input id="id-source-host" name="source_host" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="备用路由 IP（勿填生产主路由 IP）"></div>
     </div>
     <fieldset>
       <legend>密钥与口令</legend>
       <div class="grid-2">
-        <div class="field"><label for="id-miot-key">miot_key（出厂，可留空保持原值）</label><input id="id-miot-key" name="miot_key" type="password" autocomplete="new-password"></div>
-        <div class="field"><label for="id-token">token（可留空保持原值）</label><input id="id-token" name="token" type="password" autocomplete="new-password"></div>
-        <div class="field full"><label for="id-luci-pwd">管理密码（米家绑定要填这个；留空保持原值；默认见 hub.yaml <code>identity.default_admin_password</code>）</label><input id="id-luci-pwd" name="luci_password" type="password" autocomplete="new-password"></div>
+        <div class="field"><label for="id-miot-key">miot_key（出厂密钥）</label><input id="id-miot-key" name="miot_key" type="password" autocomplete="new-password" aria-describedby="id-miot-key-hint"><span id="id-miot-key-hint" class="field-hint">留空则保持原值。</span></div>
+        <div class="field"><label for="id-token">token</label><input id="id-token" name="token" type="password" autocomplete="new-password" aria-describedby="id-token-hint"><span id="id-token-hint" class="field-hint">留空则保持原值。</span></div>
+        <div class="field full"><label for="id-luci-pwd">管理密码</label><input id="id-luci-pwd" name="luci_password" type="password" autocomplete="new-password" aria-describedby="id-luci-pwd-hint"><span id="id-luci-pwd-hint" class="field-hint">米家绑定时填写此项；留空则保持原值；默认值见 hub.yaml 的 <code>identity.default_admin_password</code>。</span></div>
       </div>
     </fieldset>
     <div class="row"><label class="check" for="id-bound"><input id="id-bound" name="bound" type="checkbox"> 已绑定米家</label></div>
@@ -2360,7 +2363,7 @@ IDENTITY_HTML = """<!DOCTYPE html>
 
 <section class="card" id="sec-ble" aria-labelledby="ble-heading">
   <h2 id="ble-heading"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M7 7l10 10-5 4V3l5 4L7 17"/></svg>蓝牙网关与 BLE Mesh 1.0 / 2.0</h2>
-  <p class="hint">配置实时生效，无需重启容器（仅写入 <code>data/local/ble-gateway.json</code>，不改写 <code>hub.yaml</code>）。普通蓝牙广播补盲默认开启，BLE Mesh 代理与代配网默认关闭。</p>
+  <p class="hint">保存后实时生效，无需重启容器；只写入 <code>data/local/ble-gateway.json</code>，不改写 <code>hub.yaml</code>。普通蓝牙广播补盲默认开启，BLE Mesh 代理与代配网默认关闭。</p>
   <form id="ble-form" action="/api/ble-gateway" method="POST" aria-labelledby="ble-heading">
     <div class="switch-row">
       <input id="ble-enabled" name="enabled" type="checkbox" switch checked>
@@ -2382,7 +2385,7 @@ IDENTITY_HTML = """<!DOCTYPE html>
         <div class="field">
           <label for="ble-off">离线超时 (秒)</label>
           <input id="ble-off" name="offline_s" type="number" inputmode="numeric" min="300" max="7200" step="1" value="7200" aria-describedby="ble-off-hint" required>
-          <span id="ble-off-hint" class="field-hint">范围 300 ~ 7200，默认 1200</span>
+          <span id="ble-off-hint" class="field-hint">范围 300 ~ 7200，默认 7200</span>
         </div>
       </div>
     </fieldset>
@@ -2442,7 +2445,7 @@ IDENTITY_HTML = """<!DOCTYPE html>
         <div class="field">
           <label for="ha-host">Broker 地址</label>
           <input id="ha-host" name="host" type="text" maxlength="253" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="ha-host-hint" placeholder="例如 192.168.1.10 或 core-mosquitto">
-          <span id="ha-host-hint" class="field-hint">填写 Home Assistant Mosquitto IP 或主机名。</span>
+          <span id="ha-host-hint" class="field-hint">Home Assistant 中 Mosquitto 的 IP 或主机名。</span>
         </div>
         <div class="field">
           <label for="ha-port">端口</label>

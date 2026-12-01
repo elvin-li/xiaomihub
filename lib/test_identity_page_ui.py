@@ -43,6 +43,7 @@ ALLOWED_NEW_IDS = frozenset({
     "id-did", "id-model", "id-vendor", "id-mac", "id-source-host",
     "id-miot-key", "id-token", "id-luci-pwd", "id-bound",
     "sec-identity", "sec-mesh", "sec-ble", "sec-mesh2", "sec-ha",
+    "id-miot-key-hint", "id-token-hint", "id-luci-pwd-hint",
 })
 
 FORMS = {
@@ -191,6 +192,8 @@ class _Page(html.parser.HTMLParser):
         self.label_for = []
         self.urls = []
         self.tags = []
+        self.described = []
+        self.fields = []
         self._form = None
         self._in_script = False
         self._in_style = False
@@ -202,6 +205,8 @@ class _Page(html.parser.HTMLParser):
         self.tags.append(tag)
         if "id" in a:
             self.ids.append(a["id"])
+        if a.get("aria-describedby"):
+            self.described.extend(a["aria-describedby"].split())
         for key in ("src", "href", "action", "poster", "data", "srcset", "content"):
             if key in a and a[key] is not None and tag != "meta":
                 self.urls.append((tag, key, a[key]))
@@ -215,6 +220,7 @@ class _Page(html.parser.HTMLParser):
         elif tag == "label" and a.get("for"):
             self.label_for.append(a["for"])
         elif tag == "input":
+            self.fields.append((a.get("id"), a.get("type"), a.get("name")))
             attrs_kept = {
                 k: (v if v is not None else "")
                 for k, v in a.items()
@@ -367,6 +373,90 @@ class IdentityPageContractTests(unittest.TestCase):
         self.assertIn('<html lang="zh-CN">', self.page)
         self.assertIn('<meta charset="utf-8">', self.page)
         self.assertIn('name="viewport"', self.page)
+
+
+def _luminance(color: str) -> float:
+    r, g, b = (int(color.lstrip("#")[i:i + 2], 16) / 255 for i in (0, 2, 4))
+
+    def lin(c):
+        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+
+
+def _ratio(a: str, b: str) -> float:
+    hi, lo = sorted((_luminance(a), _luminance(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _expand(color: str) -> str:
+    return "#" + "".join(c * 2 for c in color[1:]) if len(color) == 4 else color
+
+
+class IdentityPagePolishTests(unittest.TestCase):
+    """What the restyle promises: labels, focus, dark mode, contrast."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.page = identity_html()
+        cls.p = parse(cls.page)
+
+    def test_every_control_has_a_label_for_it(self):
+        ids = set(self.p.ids)
+        self.assertEqual(len(self.p.label_for), len(set(self.p.label_for)))
+        for lid in self.p.label_for:
+            self.assertIn(lid, ids, lid)
+        for cid, ctype, name in self.p.fields:
+            with self.subTest(control=name):
+                self.assertIsNotNone(cid, "control without id")
+                self.assertIn(cid, self.p.label_for)
+
+    def test_described_by_points_at_real_hints(self):
+        for hid in self.p.described:
+            self.assertIn(hid, self.p.ids, hid)
+
+    def test_focus_ring_dark_mode_and_reduced_motion_are_styled(self):
+        css = self.p.style
+        self.assertIn(":focus-visible", css)
+        self.assertIn("prefers-color-scheme: dark", css)
+        self.assertIn("prefers-reduced-motion", css)
+        self.assertIn("color-scheme: light dark", css)
+        self.assertIn("@media (max-width:", css)
+        self.assertNotIn("outline: none", css)
+        self.assertNotIn("outline: 0", css)
+
+    def test_css_escapes_survive_the_python_string(self):
+        # IDENTITY_HTML is a plain (non-raw) string: "\\2713" written with one
+        # backslash turns into an octal escape and a stray digit.
+        css = self.p.style
+        self.assertIn("\\2713", css)
+        self.assertIn("\\26A0", css)
+        self.assertNotRegex(self.page, r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffd]")
+
+    def test_palette_meets_wcag_aa_in_light_and_dark(self):
+        css = self.p.style
+        blocks = re.findall(r":root \{([^}]*)\}", css)
+        self.assertEqual(len(blocks), 2, "one light and one dark :root block")
+        text_pairs = (
+            ("text", "card"), ("text", "bg"), ("text", "soft"),
+            ("muted", "card"), ("muted", "bg"), ("muted", "soft"),
+            ("ink", "accent"), ("accent", "card"), ("accent", "bg"),
+            ("ok", "ok-bg"), ("err", "err-bg"), ("err", "card"),
+            ("warn", "warn-bg"),
+        )
+        ui_pairs = (("edge", "card"), ("track", "card"), ("focus", "card"),
+                    ("focus", "bg"), ("accent", "card"))
+        for scheme, block in zip(("light", "dark"), blocks):
+            vars_ = {
+                k: _expand(v.strip())
+                for k, v in re.findall(r"--([a-z-]+):\s*(#[0-9a-fA-F]{3,6})", block)
+            }
+            for fg, bg in text_pairs:
+                with self.subTest(scheme=scheme, pair=(fg, bg)):
+                    self.assertGreaterEqual(_ratio(vars_[fg], vars_[bg]), 4.5)
+            for fg, bg in ui_pairs:
+                with self.subTest(scheme=scheme, pair=(fg, bg)):
+                    self.assertGreaterEqual(_ratio(vars_[fg], vars_[bg]), 3.0)
 
 
 if __name__ == "__main__":
