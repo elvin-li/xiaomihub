@@ -26,6 +26,7 @@ import os
 import re
 import selectors
 import socket
+import stat
 import struct
 import sys
 import tempfile
@@ -167,6 +168,17 @@ def _atomic_write_json(path: Path, obj: dict) -> None:
         raise
 
 
+_PEERS_CAP = 32768
+
+
+def _is_nonempty_regular_file(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_size > 0
+
+
 def _valid_port(port: object) -> bool:
     return isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535
 
@@ -183,12 +195,20 @@ def load_live_peers_checked(data_dir: Path) -> tuple[dict[str, dict], str | None
     """
     bad: str | None = None
     peers: dict[str, dict] = {}
-    raw = _read_bytes_nofollow(data_dir / "local" / "live-peers.json", 32768)
+    peers_path = data_dir / "local" / "live-peers.json"
+    raw = _read_bytes_nofollow(peers_path, _PEERS_CAP + 1)
+    if len(raw) > _PEERS_CAP:
+        # A cut-off document would parse as garbage and read as "no peers".
+        raw = b""
+        bad = f"live-peers.json is larger than {_PEERS_CAP} bytes"
+    elif not raw and _is_nonempty_regular_file(peers_path):
+        bad = "live-peers.json exists but could not be read"
     if raw:
         try:
             doc = json.loads(raw.decode("utf-8"))
         except Exception:
             doc = None
+            bad = "live-peers.json is not valid JSON"
         if isinstance(doc, dict) and isinstance(doc.get("peers"), list):
             for item in doc["peers"]:
                 if not isinstance(item, dict):
@@ -422,6 +442,7 @@ class DnssdBridgeServer:
             peers, bad = {}, f"peers input failed to load ({type(exc).__name__})"
         if bad is not None and self._peers_good:
             log_rate_limited("peers-bad", f"{bad}; keeping the last good peers")
+            self._peers_sig = sig  # same bytes next poll: do not re-read and re-log
             return False
         if bad is not None:
             log_rate_limited("peers-bad", bad)

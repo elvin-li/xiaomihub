@@ -1,7 +1,8 @@
-"""C11: a bad live-primary.json port must not end the bridge."""
+"""C11/C14: bad or unreadable peer inputs must not kill the bridge or read as "no peers"."""
 from __future__ import annotations
 
 import json
+import os
 import socket
 import struct
 import sys
@@ -159,6 +160,79 @@ class BadPortTests(unittest.TestCase):
                 pass
         self.assertEqual(b.browse_names(b.client(), b"BROWSE02"), [INST])
         self.assertTrue(b.thread.is_alive(), f"bridge thread ended: {b.errors!r}")
+
+
+def peers_doc(*names: str, pad: int = 0) -> str:
+    peers = [{"instance": n, "host": f"{n}.local.", "ip": "192.0.2.51", "port": 18883,
+              "profile": "FAAAAAAL68IDAQIDBAUGBwjRAAAQAAI="} for n in names]
+    doc = {"peers": peers}
+    if pad:
+        doc["pad"] = "x" * pad
+    return json.dumps(doc)
+
+
+class BadPeersFileTests(unittest.TestCase):
+    """C14: a peers file that cannot be read whole must not read as "no peers"."""
+
+    def setUp(self) -> None:
+        mock.patch.object(db, "log", lambda _m: None).start()
+        self.addCleanup(mock.patch.stopall)
+        getattr(db, "_log_rl_last", {}).clear()
+
+    def test_oversize_file_keeps_the_last_good_list(self) -> None:
+        b = _Bridge(self)
+        b.write("live-peers.json", peers_doc(INST))
+        self.assertEqual(b.browse_names(b.client()), [INST])
+        big = peers_doc(INST, pad=40000)
+        self.assertGreater(len(big), 32768)
+        b.write("live-peers.json", big)
+        self.assertEqual(b.browse_names(b.client()), [INST])
+        self.assertTrue(b.thread.is_alive())
+
+    def test_oversize_file_is_reported_by_the_loader(self) -> None:
+        b = _Bridge(self)
+        b.write("live-peers.json", peers_doc(INST, pad=40000))
+        peers, bad = db.load_live_peers_checked(b.base)
+        self.assertEqual(peers, {})
+        self.assertIn("larger", bad)
+
+    def test_unreadable_file_keeps_the_last_good_list(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root reads a 0000 file")
+        b = _Bridge(self)
+        b.write("live-peers.json", peers_doc(INST))
+        self.assertEqual(b.browse_names(b.client()), [INST])
+        path = b.base / "local" / "live-peers.json"
+        os.chmod(path, 0)
+        self.addCleanup(os.chmod, path, 0o600)
+        self.assertIsNotNone(db.load_live_peers_checked(b.base)[1])
+        self.assertEqual(b.browse_names(b.client()), [INST])
+
+    def test_garbage_file_keeps_the_last_good_list(self) -> None:
+        b = _Bridge(self)
+        b.write("live-peers.json", peers_doc(INST))
+        self.assertEqual(b.browse_names(b.client()), [INST])
+        b.write("live-peers.json", b'{"peers": [{"instance": "x')
+        self.assertEqual(b.browse_names(b.client()), [INST])
+
+    def test_truly_empty_list_in_a_good_file_still_reads_as_empty(self) -> None:
+        b = _Bridge(self)
+        b.write("live-peers.json", peers_doc(INST))
+        self.assertEqual(b.browse_names(b.client()), [INST])
+        b.write("live-peers.json", peers_doc())
+        self.assertEqual(db.load_live_peers_checked(b.base), ({}, None))
+        self.assertEqual(b.browse_names(b.client()), [])
+
+    def test_missing_file_still_reads_as_no_peers(self) -> None:
+        b = _Bridge(self)
+        self.assertEqual(db.load_live_peers_checked(b.base), ({}, None))
+        self.assertEqual(b.browse_names(b.client()), [])
+
+    def test_first_read_of_a_bad_file_is_empty_not_a_crash(self) -> None:
+        b = _Bridge(self)
+        b.write("live-peers.json", peers_doc(INST, pad=40000))
+        self.assertEqual(b.browse_names(b.client()), [])
+        self.assertTrue(b.thread.is_alive())
 
 
 if __name__ == "__main__":
