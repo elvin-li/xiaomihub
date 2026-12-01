@@ -76,6 +76,10 @@ SECONDARY_HELP_HTML = (
 MAX_CONNECTIONS = 16
 UPSTREAM_TIMEOUT_S = 8.0
 HOLD_TIMEOUT_S = 86400.0
+# A /centrallinkws/ WebSocket that moves no byte for this long is closed, and one peer may hold
+# only a few: 16 idle sockets from one LAN host used to lock the whole UI for HOLD_TIMEOUT_S.
+WS_IDLE_TIMEOUT_S = 3600.0
+MAX_WS_PER_PEER = 8
 _MAX_ASSET_BYTES = 2 * 1024 * 1024
 _MAX_CACHE_BYTES = 4 * 1024 * 1024
 _MAX_CACHE_ITEMS = 48
@@ -305,7 +309,9 @@ def _connect_central_link_unix() -> socket.socket | None:
     return None
 
 
-def _splice_sockets(a: socket.socket, b: socket.socket, timeout_s: float = HOLD_TIMEOUT_S) -> None:
+def _splice_sockets(
+    a: socket.socket, b: socket.socket, timeout_s: float = HOLD_TIMEOUT_S, idle_s: float | None = None
+) -> None:
     sel = selectors.DefaultSelector()
     try:
         a.setblocking(False)
@@ -313,13 +319,18 @@ def _splice_sockets(a: socket.socket, b: socket.socket, timeout_s: float = HOLD_
         sel.register(a, selectors.EVENT_READ, data=b)
         sel.register(b, selectors.EVENT_READ, data=a)
         deadline = time.monotonic() + timeout_s
+        last_io = time.monotonic()
         while True:
-            rem = deadline - time.monotonic()
+            now = time.monotonic()
+            rem = deadline - now
+            if idle_s is not None:
+                rem = min(rem, last_io + idle_s - now)
             if rem <= 0:
                 break
             events = sel.select(timeout=min(30.0, rem))
             if not events:
                 continue
+            last_io = time.monotonic()
             for key, _ in events:
                 src = key.fileobj  # type: ignore[assignment]
                 dst = key.data
@@ -429,7 +440,12 @@ class GeekHandler(BaseHTTPRequestHandler):
             raw_req = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1", "ignore")
             us.sendall(raw_req)
             self.close_connection = True
-            _splice_sockets(self.connection, us, timeout_s=HOLD_TIMEOUT_S if is_ws else 15.0)
+            _splice_sockets(
+                self.connection,
+                us,
+                timeout_s=HOLD_TIMEOUT_S if is_ws else 15.0,
+                idle_s=WS_IDLE_TIMEOUT_S if is_ws else None,
+            )
         except OSError:
             self.close_connection = True
         finally:
@@ -439,6 +455,22 @@ class GeekHandler(BaseHTTPRequestHandler):
                 pass
 
     def _handle_central_link(self, *, head_only: bool) -> None:
+        if head_only or not central_link._is_websocket_upgrade(self.headers):
+            self._handle_central_link_held(head_only=head_only)
+            return
+        server = self.server
+        peer = str(self.client_address[0])
+        counted = isinstance(server, GeekServer)
+        if counted and not server.ws_acquire(peer):
+            self._send_bytes(503, "text/plain; charset=utf-8", b"Too many WebSocket connections\n")
+            return
+        try:
+            self._handle_central_link_held(head_only=head_only)
+        finally:
+            if counted:
+                server.ws_release(peer)
+
+    def _handle_central_link_held(self, *, head_only: bool) -> None:
         us = _connect_central_link_unix()
         if us is not None:
             self._proxy_central_link_unix(us, head_only=head_only)
@@ -460,7 +492,7 @@ class GeekHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             sock = self.connection
             try:
-                sock.settimeout(HOLD_TIMEOUT_S)
+                sock.settimeout(WS_IDLE_TIMEOUT_S)
                 while True:
                     chunk = sock.recv(4096)
                     if not chunk:
@@ -530,7 +562,25 @@ class GeekServer(ThreadingHTTPServer):
     def __init__(self, *args, **kwargs):
         self._live_lock = threading.Lock()
         self._live = 0
+        self._ws_by_peer: dict[str, int] = {}
         super().__init__(*args, **kwargs)
+
+    def ws_acquire(self, peer: str) -> bool:
+        """Count one held WebSocket for `peer`; False once the peer is at MAX_WS_PER_PEER."""
+        with self._live_lock:
+            n = self._ws_by_peer.get(peer, 0)
+            if n >= MAX_WS_PER_PEER:
+                return False
+            self._ws_by_peer[peer] = n + 1
+            return True
+
+    def ws_release(self, peer: str) -> None:
+        with self._live_lock:
+            n = self._ws_by_peer.get(peer, 0) - 1
+            if n > 0:
+                self._ws_by_peer[peer] = n
+            else:
+                self._ws_by_peer.pop(peer, None)
 
     def process_request(self, request, client_address):
         with self._live_lock:
