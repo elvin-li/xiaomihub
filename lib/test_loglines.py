@@ -343,6 +343,123 @@ class TeeTests(unittest.TestCase):
         self.assertEqual(len(self.tee.ring.snapshot()), 1200)
 
 
+class TracebackTests(unittest.TestCase):
+    """An uncaught exception reaches disk whole: every frame and the final error line."""
+
+    @staticmethod
+    def _deep(depth):
+        """A function whose call chain has `depth` distinct frames, then raises."""
+        ns = {}
+        for i in range(depth):
+            body = "    return f%d()\n" % (i + 1) if i + 1 < depth else "    raise KeyError('peer_table')\n"
+            exec("def f%d():\n%s" % (i, body), ns)
+        return ns["f0"]
+
+    def _install(self):
+        d = _Disk(self)
+        old = (sys.stdout, sys.stderr, sys.excepthook, threading.excepthook)
+        sys.stdout, sys.stderr = io.StringIO(), io.StringIO()
+        ring, _srv, uninstall = loglines.install(d.path)
+
+        def restore():
+            uninstall()
+            sys.stdout, sys.stderr, sys.excepthook, threading.excepthook = old
+
+        self.addCleanup(restore)
+        return d, ring
+
+    def _run_thread(self, fn):
+        t = threading.Thread(target=fn, name="hostd-udp")
+        t.start()
+        t.join()
+
+    def _check_whole(self, d, depth):
+        text = d.read()
+        self.assertIn("Exception in thread hostd-udp:", text)
+        for i in range(depth):
+            self.assertIn(", in f%d\n" % i, text)
+        self.assertTrue(text.rstrip().endswith("KeyError: 'peer_table'"), text[-200:])
+
+    def test_a_thread_traceback_of_80_frames_is_whole_on_disk(self):
+        d, ring = self._install()
+        self._run_thread(self._deep(80))
+        self._check_whole(d, 80)
+        self.assertEqual(sum(1 for ln in ring.snapshot() if ", in f" in ln), 80)
+
+    def test_the_traceback_lands_when_the_per_minute_limit_is_used_up(self):
+        d, _ring = self._install()
+        for i in range(120):
+            print("[x] error filler %d" % i, file=sys.stderr)
+        self.assertEqual(len(d.read().splitlines()), 60 + 0)  # limit reached
+        self._run_thread(self._deep(80))
+        self._check_whole(d, 80)
+
+    def test_a_block_counts_once_against_the_limit(self):
+        d, _ring = self._install()
+        self._run_thread(self._deep(80))
+        for i in range(59):
+            print("[x] error filler %d" % i, file=sys.stderr)
+        self.assertNotIn("not written", d.read())  # 1 block + 59 lines = 60
+
+    def test_a_longer_traceback_keeps_its_first_100_and_last_99_lines(self):
+        d, ring = self._install()
+        self._run_thread(self._deep(250))
+        lines = d.read().splitlines()
+        self.assertEqual(len(lines), 200)
+        self.assertIn("lines omitted", lines[100])
+        self.assertEqual(lines[-1], "KeyError: 'peer_table'")
+        self.assertEqual(lines[0], "Exception in thread hostd-udp:")
+        self.assertGreater(len(ring.snapshot()), 250)  # the ring has every line
+
+    def test_the_main_thread_hook_writes_the_whole_traceback_too(self):
+        d, _ring = self._install()
+        try:
+            self._deep(40)()
+        except KeyError:
+            sys.excepthook(*sys.exc_info())
+        self._check_whole_main(d, 40)
+
+    def _check_whole_main(self, d, depth):
+        text = d.read()
+        for i in range(depth):
+            self.assertIn(", in f%d\n" % i, text)
+        self.assertTrue(text.rstrip().endswith("KeyError: 'peer_table'"))
+
+    def test_system_exit_in_a_thread_is_not_a_report(self):
+        d, _ring = self._install()
+        self._run_thread(lambda: sys.exit(0))
+        self.assertEqual(d.read(), "")
+
+    def test_uninstall_restores_the_hooks(self):
+        old = (sys.stdout, sys.stderr, sys.excepthook, threading.excepthook)
+        sys.stdout, sys.stderr = io.StringIO(), io.StringIO()
+        try:
+            _r, _s, uninstall = loglines.install(None)
+            self.assertIsNot(sys.excepthook, old[2])
+            uninstall()
+            self.assertIs(sys.excepthook, old[2])
+            self.assertIs(threading.excepthook, old[3])
+        finally:
+            sys.stdout, sys.stderr = old[0], old[1]
+
+
+class SocketFailureTests(unittest.TestCase):
+    def test_a_socket_that_cannot_start_leaves_one_line_on_disk(self):
+        d = _Disk(self)
+        old = (sys.stdout, sys.stderr, sys.excepthook, threading.excepthook)
+        sys.stdout, sys.stderr = io.StringIO(), io.StringIO()
+        try:
+            too_long = os.path.join(d.dir, "s" * 120 + ".sock")
+            _r, server, uninstall = loglines.install(d.path, too_long)
+            self.assertIsNone(server)
+            uninstall()
+        finally:
+            sys.stdout, sys.stderr, sys.excepthook, threading.excepthook = old
+        lines = d.read().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("log socket failed to start", lines[0])
+
+
 class HourOfTrafficTests(unittest.TestCase):
     """Bytes appended to data/log per simulated hour: before (every line) and after."""
 

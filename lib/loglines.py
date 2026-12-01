@@ -28,13 +28,16 @@ import socket
 import stat
 import threading
 import time
+import traceback
 
 RING_LINES = 4000
 DISK_LINES_PER_MIN = 60
+BLOCKS_PER_MIN = 10
 DISK_CAP_BYTES = 1024 * 1024
 DISK_CHECK_S = 60.0
 MAX_CLIENTS = 4
 _MAX_LINE = 4096
+MAX_BLOCK_LINES = 200  # a traceback keeps its first 100 and last 99 lines (+1 note)
 _CLIENT_SEND_TIMEOUT_S = 0.5
 
 # Role and election, lifecycle, problems (lower case; the line is lowered).
@@ -110,6 +113,7 @@ class _DiskLog:
         self._win = None
         self._written = 0
         self._dropped = 0
+        self._blocks = 0
         self._next_check = 0.0
         self.bytes_written = 0
 
@@ -142,14 +146,24 @@ class _DiskLog:
         except OSError:
             pass
 
-    def write(self, line: str) -> None:
-        """Append one line; never raises."""
+    def write(self, line: str, block: bool = False) -> None:
+        """Append one line (or one multi-line block); never raises.
+
+        A block counts once against the per-minute limit and is still written
+        when the limit is used up (a traceback is what an operator needs most),
+        but at most BLOCKS_PER_MIN of them a minute.
+        """
         try:
             now = self._clock()
             if self._win is None or now - self._win >= 60.0:
                 self._summary()
-                self._win, self._written, self._dropped = now, 0, 0
-            if self._written >= self.per_minute:
+                self._win, self._written, self._dropped, self._blocks = now, 0, 0, 0
+            if block:
+                if self._blocks >= BLOCKS_PER_MIN:
+                    self._dropped += 1
+                    return
+                self._blocks += 1
+            elif self._written >= self.per_minute:
                 self._dropped += 1
                 return
             self._rotate_if_needed(now)
@@ -230,6 +244,36 @@ class Tee:
         self.ring.add(line)
         if self._disk is not None and is_important(line):
             self._disk.write(line)
+
+    def write_block(self, text: str, important: bool = True) -> None:
+        """A multi-line report (a traceback) as one unit. Never raises.
+
+        The original stream gets all of it, the ring every line, and the disk
+        one append that counts once against the per-minute limit. Longer than
+        MAX_BLOCK_LINES lines, the disk copy keeps the first 100 and the last 99
+        (the exception line is last) with one note between them.
+        """
+        lines = text.splitlines(True)
+        if not lines:
+            return
+        if not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        if self._orig is not None:
+            try:
+                self._orig.write("".join(lines))
+            except (OSError, ValueError):
+                pass
+        with self._lock:
+            for ln in lines:
+                self.ring.add(ln)
+            if important and self._disk is not None:
+                kept = lines
+                if len(lines) > MAX_BLOCK_LINES:
+                    half = MAX_BLOCK_LINES // 2
+                    kept = (lines[:half]
+                            + ["[loglines] ... %d lines omitted ...\n" % (len(lines) - (MAX_BLOCK_LINES - 1))]
+                            + lines[-(MAX_BLOCK_LINES - half - 1):])
+                self._disk.write("".join(kept), block=True)
 
     def flush(self) -> None:
         if self._orig is not None:
@@ -393,6 +437,7 @@ class LogServer:
         self._active = 0
         self._lock = threading.Lock()
         self._clients = []
+        self.error = None
 
     def start(self) -> bool:
         try:
@@ -411,7 +456,8 @@ class LogServer:
             os.chmod(self.path, 0o600)
             srv.listen(8)
             srv.settimeout(0.5)
-        except OSError:
+        except OSError as exc:
+            self.error = exc
             try:
                 srv.close()
             except (OSError, UnboundLocalError):
@@ -495,15 +541,42 @@ def install(disk_path, socket_path=None):
         t_out._disk = t_err._disk
         t_out._lock = t_err._lock
     sys.stdout, sys.stderr = t_out, t_err
+    old_hooks = (sys.excepthook, threading.excepthook)
+
+    def _excepthook(exc_type, exc, tb):
+        try:
+            t_err.write_block("".join(traceback.format_exception(exc_type, exc, tb)))
+        except Exception:  # noqa: BLE001 - a hook must not raise
+            old_hooks[0](exc_type, exc, tb)
+
+    def _thread_hook(args):
+        if args.exc_type is SystemExit:
+            return
+        try:
+            name = args.thread.name if args.thread is not None else "<unknown>"
+            t_err.write_block(
+                "Exception in thread %s:\n" % name
+                + "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))
+            )
+        except Exception:  # noqa: BLE001
+            old_hooks[1](args)
+
+    sys.excepthook, threading.excepthook = _excepthook, _thread_hook
     server = None
     if socket_path:
         server = LogServer(ring, socket_path)
         if not server.start():
+            err_msg = server.error
             server = None
+            t_err.write("[loglines] log socket failed to start: %s (%s)\n" % (socket_path, err_msg))
 
     def uninstall() -> None:
         if server is not None:
             server.close()
+        if sys.excepthook is _excepthook:
+            sys.excepthook = old_hooks[0]
+        if threading.excepthook is _thread_hook:
+            threading.excepthook = old_hooks[1]
         t_err.close_disk()
         if sys.stderr is t_err:
             sys.stderr = err
