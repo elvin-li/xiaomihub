@@ -460,6 +460,104 @@ class SocketFailureTests(unittest.TestCase):
         self.assertIn("log socket failed to start", lines[0])
 
 
+class RepeatAndSizeTests(unittest.TestCase):
+    """An identical important line is counted, not written; lines are bounded."""
+
+    def setUp(self):
+        self.disk = _Disk(self)
+        self.now = [1000.0]
+        self.tee = Tee(io.StringIO(), self.disk.path, per_minute=10 ** 6, clock=lambda: self.now[0])
+        self.addCleanup(self.tee.close_disk)
+
+    def test_a_line_repeating_every_5_seconds_for_a_day_is_a_few_hundred_bytes_a_hour(self):
+        line = "[central_secondary] central_service certs missing in /work/x; waiting\n"
+        for _ in range(86400 // 5):
+            self.tee.write(line)
+            self.now[0] += 5
+        self.tee.close_disk()
+        lines = self.disk.read().splitlines()
+        self.assertLess(len(lines), 2 * (86400 // 600) + 4)   # one per 10 min + its count
+        self.assertEqual(lines[0], line.strip())
+        self.assertIn("previous line repeated 119 more times", lines[1])
+        self.assertLess(len(self.disk.read()), 20000)         # 17280 lines * 70 B = 1.2 MB before
+        self.assertEqual(len(self.tee.ring.snapshot()), 4000)  # RAM still has the newest
+
+    def test_the_count_goes_out_with_the_next_different_line(self):
+        for _ in range(4):
+            self.tee.write("[x] error one\n")
+            self.now[0] += 5
+        self.tee.write("[x] error two\n")
+        lines = self.disk.read().splitlines()
+        self.assertEqual(lines[0], "[x] error one")
+        self.assertIn("previous line repeated 3 more times", lines[1])
+        self.assertEqual(lines[2], "[x] error two")
+
+    def test_the_count_spans_the_repeats_not_the_quiet_time_after_them(self):
+        for _ in range(4):                       # t = 0, 5, 10, 15
+            self.tee.write("[x] error one\n")
+            self.now[0] += 5
+        self.now[0] += 3 * 3600                  # the next different line comes hours later
+        self.tee.write("[x] error two\n")
+        self.assertIn("repeated 3 more times over 15 s", self.disk.read().splitlines()[1])
+
+    def test_the_same_line_after_a_quiet_minute_is_written_again(self):
+        self.tee.write("[x] error one\n")
+        self.now[0] += 61
+        self.tee.write("[x] error one\n")
+        self.assertEqual(self.disk.read(), "[x] error one\n[x] error one\n")
+
+    def test_suppressed_lines_do_not_use_up_the_per_minute_limit(self):
+        d = _Disk(self)
+        tee = Tee(io.StringIO(), d.path, per_minute=5, clock=lambda: self.now[0])
+        self.addCleanup(tee.close_disk)
+        for _ in range(100):
+            tee.write("[x] error same\n")
+        tee.write("[x] error other\n")
+        self.assertNotIn("not written", d.read())
+        self.assertIn("error other", d.read())
+
+    def test_an_identical_traceback_block_is_counted_too(self):
+        for _ in range(3):
+            self.tee.write_block("Traceback (most recent call last):\nKeyError: 'x'\n")
+        text = self.disk.read()
+        self.assertEqual(text.count("KeyError"), 1)
+
+    def test_a_long_line_is_clipped_in_the_ring_and_on_disk_not_on_the_stream(self):
+        orig = io.StringIO()
+        tee = Tee(orig, self.disk.path, clock=lambda: self.now[0])
+        self.addCleanup(tee.close_disk)
+        tee.write("[x] error " + "p" * 20000 + "\n")
+        self.assertEqual(len(orig.getvalue()), len("[x] error ") + 20000 + 1)
+        ring = tee.ring.snapshot()[0]
+        self.assertLess(len(ring), 4200)
+        self.assertTrue(ring.endswith("chars]\n"))
+        self.assertLess(len(self.disk.read()), 4200)
+
+    def test_a_non_text_write_raises_type_error_like_a_text_stream(self):
+        with self.assertRaises(TypeError):
+            self.tee.write(b"bytes")
+        with self.assertRaises(TypeError):
+            self.tee.write(None)
+
+
+class SocketOwnershipTests(unittest.TestCase):
+    def test_close_does_not_remove_a_socket_a_newer_process_bound_at_the_same_path(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "l.sock")
+        old = LogServer(LineRing(), path)
+        self.assertTrue(old.start())
+        os.unlink(path)                      # the new process unlinks the stale one ...
+        new = LogServer(LineRing(), path)
+        self.assertTrue(new.start())         # ... and binds its own
+        self.addCleanup(new.close)
+        old.close()                          # the old process exits late
+        self.assertTrue(os.path.exists(path))
+        s = _ask(path, b"dump\n")
+        self.addCleanup(s.close)
+        self.assertEqual(_read_all(s), "")
+
+
 class HourOfTrafficTests(unittest.TestCase):
     """Bytes appended to data/log per simulated hour: before (every line) and after."""
 

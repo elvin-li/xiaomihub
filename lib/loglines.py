@@ -33,6 +33,8 @@ import traceback
 RING_LINES = 4000
 DISK_LINES_PER_MIN = 60
 BLOCKS_PER_MIN = 10
+REPEAT_WINDOW_S = 60.0   # an identical line this soon after the previous one is counted, not written
+REPEAT_FLUSH_S = 600.0   # ... and a pending count goes out at the latest after this
 DISK_CAP_BYTES = 1024 * 1024
 DISK_CHECK_S = 60.0
 MAX_CLIENTS = 4
@@ -98,6 +100,13 @@ def is_important(line: str) -> bool:
     return _MARKER_RE.search(text) is not None or _OTA_RE.search(text) is not None
 
 
+def _clip(line: str) -> str:
+    """Keep at most _MAX_LINE characters of a line in the ring and on disk."""
+    if len(line) <= _MAX_LINE:
+        return line
+    return line[:_MAX_LINE] + "...[+%d chars]\n" % (len(line) - _MAX_LINE)
+
+
 class _DiskLog:
     """The important lines' file: rate limit, summary line, ~1 MiB + `.1` cap."""
 
@@ -114,6 +123,10 @@ class _DiskLog:
         self._written = 0
         self._dropped = 0
         self._blocks = 0
+        self._last = None
+        self._last_seen = 0.0
+        self._run_start = 0.0
+        self._repeats = 0
         self._next_check = 0.0
         self.bytes_written = 0
 
@@ -158,6 +171,15 @@ class _DiskLog:
             if self._win is None or now - self._win >= 60.0:
                 self._summary()
                 self._win, self._written, self._dropped, self._blocks = now, 0, 0, 0
+            if line == self._last and now - self._last_seen < REPEAT_WINDOW_S \
+                    and now - self._run_start < REPEAT_FLUSH_S:
+                # "certs missing; waiting" every 5 s would push the incident lines
+                # out of the 1 MiB file within a day: count it instead.
+                self._repeats += 1
+                self._last_seen = now
+                return
+            self._flush_repeats(now)
+            self._last, self._last_seen, self._run_start = line, now, now
             if block:
                 if self._blocks >= BLOCKS_PER_MIN:
                     self._dropped += 1
@@ -172,6 +194,16 @@ class _DiskLog:
         except (OSError, ValueError):
             # Disk full, read-only, directory gone: logging goes on in RAM.
             self._fd = self._close_fd()
+
+    def _flush_repeats(self, now: float) -> None:
+        # The span is first to last repeat, not up to `now`: the next different
+        # line can come hours after the repeats stopped.
+        if self._repeats:
+            self._append(
+                ("[loglines] previous line repeated %d more times over %d s\n"
+                 % (self._repeats, max(1, int(self._last_seen - self._run_start)))).encode("ascii")
+            )
+            self._repeats = 0
 
     def _close_fd(self) -> int:
         if self._fd >= 0:
@@ -191,11 +223,12 @@ class _DiskLog:
             self._dropped = 0
 
     def flush_summary(self) -> None:
-        """Write the pending 'not written' summary (shutdown)."""
+        """Write the pending repeat count and 'not written' summary (shutdown)."""
         try:
+            self._flush_repeats(self._clock())
             self._summary()
         except (OSError, ValueError):
-            self._dropped = 0
+            self._dropped = self._repeats = 0
 
     def close(self) -> None:
         self.flush_summary()
@@ -219,7 +252,7 @@ class Tee:
     # -- stream protocol -------------------------------------------------
     def write(self, text) -> int:
         if not isinstance(text, str):
-            text = str(text)
+            raise TypeError("write() argument must be str, not %s" % type(text).__name__)
         n = len(text)
         orig_exc = None
         if self._orig is not None:
@@ -241,6 +274,7 @@ class Tee:
         return n
 
     def _line(self, line: str) -> None:
+        line = _clip(line)
         self.ring.add(line)
         if self._disk is not None and is_important(line):
             self._disk.write(line)
@@ -264,6 +298,7 @@ class Tee:
             except (OSError, ValueError):
                 pass
         with self._lock:
+            lines = [_clip(ln) for ln in lines]
             for ln in lines:
                 self.ring.add(ln)
             if important and self._disk is not None:
@@ -438,6 +473,7 @@ class LogServer:
         self._lock = threading.Lock()
         self._clients = []
         self.error = None
+        self._ino = None
 
     def start(self) -> bool:
         try:
@@ -454,6 +490,7 @@ class LogServer:
             finally:
                 os.umask(old)
             os.chmod(self.path, 0o600)
+            self._ino = os.lstat(self.path).st_ino
             srv.listen(8)
             srv.settimeout(0.5)
         except OSError as exc:
@@ -519,8 +556,10 @@ class LogServer:
                 pass
         if self._thread is not None:
             self._thread.join(timeout=2.0)
+        # Only our own socket: a newer process may have bound the same path.
         try:
-            os.unlink(self.path)
+            if self._ino is not None and os.lstat(self.path).st_ino == self._ino:
+                os.unlink(self.path)
         except OSError:
             pass
 
