@@ -70,6 +70,9 @@ _LIVENESS_POLL_S = 8.0
 _LIVENESS_FAIL_LIMIT = 2
 _REVIVE_POLL_S = 20.0
 _FAILOVER_GRACE_S = 12.0
+# After a (re)start, how long an empty or primary-less peer set is kept off
+# disk while the first browse/resolve round has not found a primary yet.
+_STARTUP_HOLD_S = 30.0
 _TCP_PROBE_TIMEOUT_S = 1.5
 _OTA_POLL_S = 2.0
 _OTA_FAIL_BACKOFF_S = 15.0
@@ -469,11 +472,39 @@ def read_central_register(root: Path) -> tuple[str, int, str] | None:
 
 
 class _FailoverGrace:
-    """Hold off flushing an empty peer set during brief primary-hub handovers."""
+    """Hold off flushing an empty peer set during brief primary-hub handovers.
 
-    def __init__(self, grace_s: float = _FAILOVER_GRACE_S) -> None:
+    With `startup_s`, also hold it after a (re)start until the first primary is
+    negotiated or `startup_s` runs out: a hostd that has not browsed yet knows
+    nothing, and the live-peers.json it would overwrite still names the hubs the
+    container is following. Writing its empty set there told the container that
+    every hub had left, which is the signal its election acts on.
+    """
+
+    def __init__(
+        self,
+        grace_s: float = _FAILOVER_GRACE_S,
+        startup_s: float = 0.0,
+        now: float | None = None,
+    ) -> None:
         self.grace_s = grace_s
         self.empty_since: float | None = None
+        start = time.monotonic() if now is None else now
+        self.startup_until: float | None = start + startup_s if startup_s > 0 else None
+
+    def note_winner(self) -> None:
+        """A primary was negotiated: the startup hold is over for good."""
+        self.startup_until = None
+
+    def in_startup_hold(self, now: float) -> bool:
+        return self.startup_until is not None and now < self.startup_until
+
+    def startup_hold_expired(self, now: float) -> bool:
+        """True once, at the first call after the hold ran out without a winner."""
+        if self.startup_until is not None and now >= self.startup_until:
+            self.startup_until = None
+            return True
+        return False
 
     def should_flush_empty(self, now: float, *, had_winner: bool) -> bool:
         if not had_winner:
@@ -548,7 +579,7 @@ def _mdns_negotiator_loop(
     last_winner_key: tuple | None = None
     last_seen_ts = 0.0
     last_liveness_ts = 0.0
-    grace = _FailoverGrace(_FAILOVER_GRACE_S)
+    grace = _FailoverGrace(_FAILOVER_GRACE_S, startup_s=_STARTUP_HOLD_S)
     reg_file = root / "data" / "local" / "central-register.json"
     raw_prod_did = str(hubconf.get("production.did", "") or "").strip()
     prod_did = int(raw_prod_did) if raw_prod_did.isdigit() else 0
@@ -604,6 +635,7 @@ def _mdns_negotiator_loop(
         winner = select_primary(peers, own_mid, own_inst, self_ip)
         if winner is not None:
             grace.reset()
+            grace.note_winner()
             write_live_peers(root, peers)
             wkey = (winner.ip, winner.port, winner.did, winner.priority, winner.role_byte)
             if wkey != last_winner_key:
@@ -617,6 +649,9 @@ def _mdns_negotiator_loop(
                     f"priority={winner.priority_str} role={winner.role_name}"
                 )
         else:
+            if grace.in_startup_hold(ts):
+                # Not browsed long enough to know: keep the file as it is.
+                return
             was_holding = grace.empty_since is not None
             if not grace.should_flush_empty(ts, had_winner=last_winner_key is not None):
                 if not was_holding:
@@ -739,7 +774,9 @@ def _mdns_negotiator_loop(
             stop.wait()
             return
 
-        write_live_peers(root, peers)
+        # No write here: `peers` is empty until the first browse round, and the
+        # file on disk is what the container follows. The startup hold above
+        # decides when an empty set may replace it.
         log("backup auto-negotiator started (event-driven dns-sd -B + dynamic failover advertisement)")
         while not stop.is_set():
             # macOS /usr/bin/dns-sd block-buffers stdout on pipes; give it a PTY
@@ -762,6 +799,8 @@ def _mdns_negotiator_loop(
                     now = time.monotonic()
                     _sync_central_pub()
                     _probe_liveness(now)
+                    if grace.startup_hold_expired(now):
+                        _apply_peer_changes(now)
                     if grace.empty_since is not None and (now - grace.empty_since) >= grace.grace_s:
                         _apply_peer_changes(now)
                     if prod_host and any(p.ip == prod_host for p in peers.values()) and (now - last_seen_ts >= _SEEN_REFRESH_S):
