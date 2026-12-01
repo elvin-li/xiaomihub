@@ -90,6 +90,20 @@ def log(msg: str) -> None:
     write_line(sys.stderr, f"[mips-http] {clean}\n")
 
 
+_LOG_RL_S = 30.0
+_log_rl_last: dict[str, float] = {}
+
+
+def log_rate_limited(key: str, msg: str, interval: float = _LOG_RL_S) -> None:
+    """`log` at most once per `interval` seconds per `key` (a peer can trigger these at will)."""
+    now = time.monotonic()
+    last = _log_rl_last.get(key)
+    if last is not None and now - last < interval:
+        return
+    _log_rl_last[key] = now
+    log(msg)
+
+
 def _epoch_sec() -> int:
     return int(datetime.datetime.now(datetime.timezone.utc).timestamp())
 
@@ -101,6 +115,24 @@ def _epoch_ms() -> int:
 def resolve_http_base_url(country: str | None) -> str:
     key = (country or "").strip().lower()
     return _COUNTRY_BASE_URLS.get(key, DEFAULT_BASE_URL)
+
+
+def _same_cloud_origin(full_url: str, base_url: str) -> bool:
+    """True when `full_url` really points at the host of `base_url` (https, no userinfo,
+    default port), judged with the same `urlsplit` parser the requester dials with."""
+    try:
+        want = urllib.parse.urlsplit(base_url)
+        got = urllib.parse.urlsplit(full_url)
+        if got.scheme.lower() != "https" or want.scheme.lower() != "https":
+            return False
+        if got.username is not None or got.password is not None or "@" in got.netloc:
+            return False
+        if got.port not in (None, 443):
+            return False
+        host = got.hostname
+        return bool(host) and host == want.hostname
+    except ValueError:
+        return False
 
 
 def _read_bytes_nofollow(path: Path, limit: int = _CACHE_READ_LIMIT) -> bytes:
@@ -752,6 +784,11 @@ class MipsHttpService:
             body_bytes = json.dumps(body_obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
         full_url = f"{base_url}{rel_url}"
+        if not _same_cloud_origin(full_url, base_url):
+            # `url` must not move the request (and its accessToken) to another host.
+            log_rate_limited("url-host", "refusing authenticated request: url leaves the cloud host")
+            self._reply_error(req_msg, ERR_RESOURCE, "curl result code error: ValueError")
+            return
         headers = [
             "Content-Type: application/json",
             f"accessToken: {token}",
