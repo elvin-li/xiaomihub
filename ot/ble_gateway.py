@@ -124,6 +124,88 @@ _conn_log = RateLimitedLog(log, burst=1, window=60.0)
 _LINK_STABLE_S = 10.0
 
 
+class _PeriodicLog(RateLimitedLog):
+    """One line per kind of routine event, then one summary every `interval` s.
+
+    The first event after start (or after `rearm()`, which a failure calls)
+    is logged as it is. After that the events are only counted; the next event
+    that arrives once `interval` has passed emits one line with the totals
+    since the last line. An event the caller marks `urgent`, or whose `key`
+    differs from the previous one, is logged at once. There is no timer
+    thread: like RateLimitedLog the window closes on the next call, and
+    flush() (registered with flush_all()) reports what is still pending.
+    """
+
+    def __init__(self, emit, label: str, *, interval: float = 600.0, time_fn=time.monotonic):
+        super().__init__(emit, window=interval, burst=1, time_fn=time_fn)
+        self._label = label
+        self._interval = float(interval)
+        self._last: float | None = None
+        self._key = None
+        self._n = 0
+        self._items = 0
+
+    def event(self, msg: str, items: int = 1, *, key=None, urgent: bool = False) -> None:
+        now = self._time()
+        out: list[str] = []
+        with self._lock:
+            changed = self._last is not None and key != self._key
+            if self._last is None or urgent or changed:
+                if self._n:
+                    out.append(self._summary_locked(now))
+                out.append(msg)
+                self._last = now
+                self._key = key
+            else:
+                self._n += 1
+                self._items += items
+                if now - self._last >= self._interval:
+                    out.append(self._summary_locked(now))
+                    self._last = now
+        for line in out:
+            self._emit(line)
+
+    def _summary_locked(self, now: float) -> str:
+        span = 0.0 if self._last is None else now - self._last
+        line = f"{self._label}: {self._n} more in the last {span:.0f}s (count total={self._items})"
+        self._n = 0
+        self._items = 0
+        return line
+
+    def rearm(self) -> None:
+        """A failure happened: the next event is logged in full."""
+        with self._lock:
+            pending = self._summary_locked(self._time()) if self._n else ""
+            self._last = None
+            self._key = None
+        if pending:
+            self._emit(pending)
+
+    def flush(self) -> None:
+        with self._lock:
+            pending = self._summary_locked(self._time()) if self._n else ""
+        if pending:
+            self._emit(pending.replace(" more in the last ", " more in the final ", 1))
+
+    def reset(self) -> None:
+        with self._lock:
+            self._last = None
+            self._key = None
+            self._n = 0
+            self._items = 0
+
+
+# Routine keepalives and their acks: first one, then a summary every 10 minutes.
+# A failure (keepalive error), a changed interval or a non-zero `demoted` is
+# still logged at once.
+_KA_LOG_S = 600.0
+_ka_ack_log = _PeriodicLog(log, "keepalive ack", interval=_KA_LOG_S)
+_mesh_ka_ack_log = _PeriodicLog(log, "mesh keepalive ack", interval=_KA_LOG_S)
+_ka_sent_log = _PeriodicLog(log, "keepalive(uptype=2)", interval=_KA_LOG_S)
+_mesh_ka_sent_log = _PeriodicLog(log, "mesh keepalive(uptype=2)", interval=_KA_LOG_S)
+_ka_logs = (_ka_ack_log, _mesh_ka_ack_log, _ka_sent_log, _mesh_ka_sent_log)
+
+
 def close() -> None:
     _SHUTDOWN.set()
 
@@ -976,8 +1058,15 @@ class BleGatewayState:
                         self._cloud_keepalive_s = float(intvl)
                     flt = result.get("filter")
                     flt_n = self.apply_ble_filter(flt, now) if isinstance(flt, list) else 0
-                    _evt_log(f"keepalive ack count={meta} intvl={intvl} demoted={flt_n}")
+                    _ka_ack_log.event(
+                        f"keepalive ack count={meta} intvl={intvl} demoted={flt_n}",
+                        meta if isinstance(meta, int) else 1,
+                        key=intvl,
+                        urgent=bool(flt_n),
+                    )
                 elif isinstance(msg.get("error"), dict):
+                    for ka_log in _ka_logs:
+                        ka_log.rearm()
                     err = msg["error"]
                     log(f"keepalive error code={err.get('code')} msg={err.get('message')}")
             elif kind == "mesh_ctl_info" and isinstance(result, dict):
@@ -1044,8 +1133,12 @@ class BleGatewayState:
                     m_intvl = result.get("intvl")
                     if isinstance(m_intvl, (int, float)) and not isinstance(m_intvl, bool) and 60 <= m_intvl <= 86400:
                         self._cloud_mesh_keepalive_s = float(m_intvl)
-                    _evt_log(f"mesh keepalive ack count={meta}")
+                    _mesh_ka_ack_log.event(
+                        f"mesh keepalive ack count={meta}", meta if isinstance(meta, int) else 1
+                    )
                 elif isinstance(msg.get("error"), dict):
+                    for ka_log in _ka_logs:
+                        ka_log.rearm()
                     err = msg["error"]
                     log(f"mesh keepalive error code={err.get('code')} msg={err.get('message')}")
             elif kind == "prov_dev_auth" and self.mesh_enabled and self.mesh_prov_enabled:
@@ -1790,7 +1883,7 @@ class BleGatewayState:
                                 "params": chunk,
                             }
                         )
-                    _evt_log(f"mesh keepalive(uptype=2) count={len(m_ka)}")
+                    _mesh_ka_sent_log.event(f"mesh keepalive(uptype=2) count={len(m_ka)}", len(m_ka))
                 if m_off:
                     out.append(
                         {"id": self.next_id(), "method": "_sync.ble_mesh_offline", "params": {"list": m_off}}
@@ -1845,7 +1938,7 @@ class BleGatewayState:
                 self.keepalives_sent += len(chunk)
                 self._inflight[rid] = ("keep_alive", len(chunk))
                 out.append({"id": rid, "method": "_sync.ble_keep_alive", "uptype": 2, "params": chunk})
-            _evt_log(f"keepalive(uptype=2) count={len(ka_items)}")
+            _ka_sent_log.event(f"keepalive(uptype=2) count={len(ka_items)}", len(ka_items))
         if off_items:
             out.append({"id": self.next_id(), "method": "_sync.ble_dev_offline", "params": {"list": off_items}})
             log(f"offline count={len(off_items)}")
