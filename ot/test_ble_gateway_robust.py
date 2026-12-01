@@ -396,7 +396,12 @@ class StatusWriteRateTests(unittest.TestCase):
             calls.append((running, connected, None if state is None else state.mesh.keys_ready))
 
         lp = _Loop(self)
-        with mock.patch.object(bg.BleGatewayState, "handle_downlink", counting), mock.patch.object(bg, "_publish_status", record):
+        # The 30 s flush is pinned out of reach: on a loaded host 80 real round
+        # trips can take longer than 30 s, and the flush would then count as a
+        # counter-triggered write.
+        with mock.patch.object(bg.BleGatewayState, "handle_downlink", counting), mock.patch.object(
+            bg, "_publish_status", record
+        ), mock.patch.object(bg, "_STATUS_FLUSH_S", 3600.0):
             lp.start()
             lp.lines(lambda g: g)
             for i in range(40):
