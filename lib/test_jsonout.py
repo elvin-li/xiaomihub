@@ -32,6 +32,11 @@ ASCII_ENV = {
 
 def ascii_locale_env(**extra) -> dict:
     env = dict(os.environ)
+    # PYTHONIOENCODING outranks the locale for stdin/stdout/stderr, so a caller
+    # that exports it (many shells and IDE terminals export utf-8 here) turned
+    # every case below into a utf-8 run: the plain print the fix replaced then
+    # succeeded, and the cases that expect the C locale proved nothing.
+    env.pop("PYTHONIOENCODING", None)
     env.update(ASCII_ENV)
     env.setdefault("PYTHONPATH", str(REPO / "lib"))
     env.update(extra)

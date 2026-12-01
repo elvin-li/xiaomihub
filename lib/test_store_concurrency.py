@@ -27,6 +27,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -303,18 +304,44 @@ print("reads=%d" % reads)
 
 
 class StoreConcurrencyTests(unittest.TestCase):
-    """One temporary tree per case, driven by real child processes."""
+    """One temporary tree per case, driven by real child processes.
 
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
-        (self.root / "data" / "local").mkdir(parents=True)
-        (self.root / "identity" / "current").mkdir(parents=True)
+    The cases share nothing -- a tree each, children of their own -- and each
+    one is OVERLAP seconds of children racing, so run one after another the
+    suite was seven overlaps end to end for what is one. setUpClass starts
+    every case's children together and each case then reads its own result;
+    every case still gets its own tree, its own full OVERLAP of racing
+    children, and the same assertions about what they printed.
+    """
 
-    def _spawn(self, kind: str) -> subprocess.Popen:
+    # Case method name -> the children it races. A case asks for its own list
+    # in _run() and is told if it differs from the one that was started.
+    _CASES = {
+        "test_mesh_role_is_never_read_half_written": [
+            "role_writer", "role_writer", "role_writer",
+            "role_reader", "role_reader"],
+        "test_device_list_is_never_read_half_written": [
+            "devices_writer", "devices_writer",
+            "devices_reader", "devices_reader"],
+        "test_reset_racing_save_loses_neither": [
+            "role_writer", "role_writer", "role_resetter", "role_reader"],
+        "test_the_identity_store_serialises_across_processes": [
+            "ident_writer", "ident_writer", "ident_writer",
+            "ident_reader", "ident_reader"],
+        "test_a_reader_that_skips_the_lock_still_sees_whole_documents": [
+            "ident_writer", "ident_writer",
+            "ident_raw_reader", "ident_raw_reader"],
+        "test_a_token_rotation_race_leaves_the_uci_file_whole_and_private": [
+            "token_writer", "token_writer", "token_writer",
+            "uci_raw_reader", "secrets_raw_reader"],
+        "test_the_identity_dir_is_private_after_a_public_write_race": [
+            "ident_writer", "ident_writer", "ident_reader"],
+    }
+
+    @staticmethod
+    def _spawn(root: Path, kind: str) -> subprocess.Popen:
         script = _PRELUDE.format(
-            lib=str(REPO / "lib"), root=str(self.root), overlap=OVERLAP
+            lib=str(REPO / "lib"), root=str(root), overlap=OVERLAP
         ) + _WORKERS[kind]
         env = dict(os.environ)
         env["PYTHONPATH"] = os.pathsep.join([str(REPO / "lib"), str(REPO)])
@@ -326,30 +353,64 @@ class StoreConcurrencyTests(unittest.TestCase):
         proc._kind = kind
         return proc
 
-    def _run(self, kinds):
-        """Start every child, let them overlap, and return their summary lines.
+    @classmethod
+    def setUpClass(cls):
+        """Start every case's children, let them overlap, keep what they said.
 
-        Started together and read together: reading one child's stdout to
-        completion before starting the next would remove the overlap this whole
-        file is about, and a pipe that fills would deadlock the child.
+        Started together and read together, case by case: reading one child's
+        stdout to completion before starting the next would remove the overlap
+        this whole file is about, and a pipe that fills would deadlock the
+        child. A case's problems (a child that never finished, one that exited
+        non-zero) are kept and raised in that case, not here.
         """
-        procs = [self._spawn(kind) for kind in kinds]
-        self.addCleanup(self._reap, procs)
-        deadline = OVERLAP + 60
-        lines = []
-        for proc in procs:
-            try:
-                out, err = proc.communicate(timeout=deadline)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                out, err = proc.communicate()
-                self.fail(f"{proc._kind} never finished: {err.decode()[-800:]}")
-            text = out.decode("utf-8", "replace").strip()
-            self.assertEqual(
-                proc.returncode, 0,
-                f"{proc._kind} failed: {text}\n{err.decode('utf-8', 'replace')[-800:]}",
-            )
-            lines.append((proc._kind, text))
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls._roots, cls._runs = {}, {}
+        started = {}
+        try:
+            for name, kinds in cls._CASES.items():
+                root = Path(tmp.name) / name
+                (root / "data" / "local").mkdir(parents=True)
+                (root / "identity" / "current").mkdir(parents=True)
+                cls._roots[name] = root
+                started[name] = [cls._spawn(root, kind) for kind in kinds]
+            deadline = time.monotonic() + OVERLAP + 60
+            for name, procs in started.items():
+                lines, problem = [], None
+                for proc in procs:
+                    try:
+                        out, err = proc.communicate(
+                            timeout=max(1.0, deadline - time.monotonic()))
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        out, err = proc.communicate()
+                        problem = problem or (
+                            f"{proc._kind} never finished: "
+                            f"{err.decode(errors='replace')[-800:]}")
+                        continue
+                    text = out.decode("utf-8", "replace").strip()
+                    if proc.returncode != 0 and problem is None:
+                        problem = (
+                            f"{proc._kind} failed: {text}\n"
+                            f"{err.decode('utf-8', 'replace')[-800:]}")
+                    lines.append((proc._kind, text))
+                cls._runs[name] = (lines, problem)
+        finally:
+            for procs in started.values():
+                cls._reap(procs)
+
+    def setUp(self):
+        self.root = self._roots[self._testMethodName]
+
+    def _run(self, kinds):
+        """The summary lines of this case's children, as started in setUpClass."""
+        want = self._CASES[self._testMethodName]
+        self.assertEqual(
+            list(kinds), want,
+            "this case asks for different children than setUpClass started")
+        lines, problem = self._runs[self._testMethodName]
+        if problem is not None:
+            self.fail(problem)
         return lines
 
     @staticmethod

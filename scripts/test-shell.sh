@@ -2029,17 +2029,28 @@ else
   # The password is only ever in the environment (/proc/<pid>/environ, 0400),
   # never on a command line (/proc/<pid>/cmdline, 0444). Asserted by watching
   # the process table while the command runs.
-  PSOUT="$(mktemp)"
-  ( for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-      ps -eo args 2>/dev/null | grep -F 'pw-should-never-appear-in-argv' \
-        | grep -v grep >>"$PSOUT" || true
-      sleep 0.05
-    done ) &
-  WATCHER=$!
-  run "$sb/scripts/luci-shim.sh" login
-  wait "$WATCHER" 2>/dev/null || true
-  assert_eq "luci login keeps the password out of every process command line" "" "$(cat "$PSOUT")"
-  rm -f "$PSOUT"
+  #
+  # The watcher below finds nothing in two different situations: no process has
+  # the password in its argv, and `ps` cannot list processes at all (it is denied
+  # in some sandboxes and CI runners: `ps` exits 1 with nothing on stdout, and
+  # the 2>/dev/null hides why). Only the first is a pass. So the case first
+  # proves the same `ps` can see this very shell, by pid, and is skipped, in this
+  # suite's skip spelling, when it cannot.
+  if ps -eo pid=,args= 2>/dev/null | awk -v me="$$" '$1 == me { found = 1 } END { exit !found }'; then
+    PSOUT="$(mktemp)"
+    ( for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        ps -eo args 2>/dev/null | grep -F 'pw-should-never-appear-in-argv' \
+          | grep -v grep >>"$PSOUT" || true
+        sleep 0.05
+      done ) &
+    WATCHER=$!
+    run "$sb/scripts/luci-shim.sh" login
+    wait "$WATCHER" 2>/dev/null || true
+    assert_eq "luci login keeps the password out of every process command line" "" "$(cat "$PSOUT")"
+    rm -f "$PSOUT"
+  else
+    pass "luci login keeps the password out of every process command line (skipped: ps cannot list this shell's own process, so an empty watcher proves nothing)"
+  fi
 
   # An inherited http_proxy must not capture the password hash or the stok.
   # 10.255.255.1 is unroutable here, so if the proxy were honoured the command
@@ -3167,10 +3178,10 @@ run env PATH="$FAKE_ROUTER:$PATH" SSHPASS=dummy sh -c '
   # Re-run only the summary block the script ends with, against a directory
   # whose dinfo.json is missing.
   sed -n "/^python3 - \"\$DEST\" <<.PY./,/^PY$/p" scripts/ingest-identity.sh \
-    | sed "1s#.*#python3 - \"$1/identity/incoming\" <<PYEOF#; \$s/^PY$/PYEOF/" >/tmp/xh_sum.$$.sh
-  sh /tmp/xh_sum.$$.sh
+    | sed "1s#.*#python3 - \"$1/identity/incoming\" <<PYEOF#; \$s/^PY$/PYEOF/" >"$1/xh_sum.sh"
+  sh "$1/xh_sum.sh"
   rc=$?
-  rm -f /tmp/xh_sum.$$.sh
+  rm -f "$1/xh_sum.sh"
   exit $rc
 ' _ "$sb"
 assert_eq "the ingest summary survives an unreadable dinfo.json" 0 "$ST"

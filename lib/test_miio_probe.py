@@ -14,6 +14,13 @@ from miio_frame import FF16, HELLO, MAGIC
 
 REPO = Path(__file__).resolve().parents[1]
 
+# Declared for scripts/test-parallel.py, which never runs two modules that name
+# the same resource at once. ProbeSinkStatusTests runs the real probe against
+# 127.0.0.1:54321 and expects exit 1 because nothing answers there; while
+# lib/test_loglimit.py has lan/run.py's responder up on that port, something
+# does, and the case read 0.
+XH_TEST_EXCLUSIVE = ("udp:54321",)
+
 
 class _Stdout(io.StringIO):
     """A stdout stand-in the probe's stdout lines actually land in.

@@ -214,7 +214,8 @@ class PythonEntrypointHelpTests(unittest.TestCase):
                 with self.subTest(entrypoint=rel, flag=flag):
                     res = subprocess.run(
                         [sys.executable, rel, flag], capture_output=True,
-                        text=True, timeout=60, cwd=str(ROOT), env=self.ENV,
+                        text=True, timeout=15, cwd=str(ROOT), env=self.ENV,
+                        stdin=subprocess.DEVNULL,
                     )
                     self.assertEqual(
                         res.returncode, 0,
