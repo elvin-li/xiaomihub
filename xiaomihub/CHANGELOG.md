@@ -2,10 +2,18 @@
 
 Newest first. Entries come from the repository history (`git log`); the add-on version is the `version` in `config.yaml`.
 
-## Unreleased (after 0.3.1, up to 2026-12-01)
+## 0.3.2 - 2026-12-01
 
 ### Fixed
 
+- Central pack: an exception no longer stops the whole pack. A failed start is retried with backoff and prepares the rootfs once; vendor services that keep dying restart with backoff (2 s doubling to 300 s; broker, syslogd and property_service up to 30 s).
+- BLE gateway and MIPS bridge: malformed input (deeply nested JSON, NaN/Infinity/1e999, a bad upRule) drops that one message instead of ending the worker. The remote device table is bounded and aged on the monotonic clock; sends on non-blocking sockets write whole messages, at most 2 s per message; a UTF-8 character split across reads stays whole; the stream resynchronises after a malformed object; past 128 in-flight requests only the oldest are evicted.
+- MIPS http: the cloud accessToken is sent only to the expected Xiaomi host; the local/http job queue is bounded; an oversize MQTT packet is skipped instead of being parsed as frames.
+- dnssd bridge: a bad port in `live-primary.json`, or an oversize or unreadable `live-peers.json`, no longer ends the bridge or reads as "no hubs"; no blocking I/O in its event loop.
+- Home Assistant MQTT bridge: a bad incoming command no longer ends the bridge thread.
+- Linux OTA: a failing request is set aside after five tries; `.prev` is never removed through a mount; hard links stay inside the rootfs.
+- macOS `apple_hostd`: a restarted hostd keeps `live-peers.json` until it has found a primary, so a restart no longer tells the container that every hub left.
+- Tests no longer write the checkout's `data/local`.
 - Election: prevent a split brain when the primary role switches over, and detach `apple-hostd` (macOS host helper) cleanly.
 - Failover: evict unreachable mDNS primaries and tell apart peers that share the `XiaoQiang.local` name.
 - macOS `apple_hostd`: refresh the backup TXT profile immediately after a primary promotion.
@@ -17,6 +25,12 @@ Newest first. Entries come from the repository history (`git log`); the add-on v
 ### Changed
 
 - Sanitized real device IDs, hashes and personal LAN details from docs and tests (the repository is public).
+- `apple-supervisor.log` is capped at about 1 MiB plus one `.1` copy.
+- BLE gateway status file: traffic counters are written with the 30 s flush, state changes at once.
+- Geek UI: an idle WebSocket closes after 1 h; at most 8 per peer.
+- `/identity` panel restyled (cards, section links, light and dark mode, phone layout); same fields and requests.
+- Add-on store icon and logo; DOCS.md and option translations rewritten.
+- New `scripts/apple-up.sh hostd` restarts only the macOS host helper and leaves the container running.
 
 ## 0.3.1 - 2026-11-30
 
