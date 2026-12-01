@@ -25,6 +25,7 @@ for _p in (ROOT / "lib", ROOT / "ot", ROOT):
 
 import ble_config  # noqa: E402
 import ble_gateway as bg  # noqa: E402
+import mips_bt_bridge  # noqa: E402
 
 KEY = "00112233445566778899aabbccddeeff"
 _REAL_SOCKET = socket.socket
@@ -418,6 +419,110 @@ class StatusWriteRateTests(unittest.TestCase):
 
         writes = self._run(flip)
         self.assertGreaterEqual(len(writes), 40, len(writes))
+
+
+class BackPressureTests(unittest.TestCase):
+    """F9: a peer that is slow to read gets every message whole, never half of one."""
+
+    @staticmethod
+    def _small_pair():
+        a, b = socket.socketpair()
+        for sock, opt in ((a, socket.SO_SNDBUF), (b, socket.SO_RCVBUF)):
+            sock.setsockopt(socket.SOL_SOCKET, opt, 2048)
+        a.setblocking(False)
+        return a, b
+
+    def test_send_all_nb_waits_for_a_slow_reader(self) -> None:
+        a, b = self._small_pair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        payload = b"".join(json.dumps({"id": i, "pad": "x" * 100}).encode() + b"\n" for i in range(2000))
+        got = bytearray()
+
+        def reader() -> None:
+            time.sleep(0.3)  # the sender fills both buffers first
+            b.settimeout(5.0)
+            while len(got) < len(payload):
+                chunk = b.recv(65536)
+                if not chunk:
+                    return
+                got.extend(chunk)
+
+        t = threading.Thread(target=reader)
+        t.start()
+        mips_bt_bridge.send_all_nb(a, payload, stall_s=5.0)
+        t.join(10.0)
+        self.assertEqual(bytes(got), payload)
+
+    def test_send_all_nb_gives_up_on_a_peer_that_never_reads(self) -> None:
+        a, b = self._small_pair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        t0 = time.monotonic()
+        with self.assertRaises(OSError):
+            mips_bt_bridge.send_all_nb(a, b"y" * 4_000_000, stall_s=0.3)
+        self.assertLess(time.monotonic() - t0, 3.0)
+
+    def test_send_all_nb_passes_blocking_sockets_and_fakes_to_sendall(self) -> None:
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        mips_bt_bridge.send_all_nb(a, b"abc")
+        self.assertEqual(b.recv(10), b"abc")
+        fake = mock.Mock(spec=["sendall"])
+        mips_bt_bridge.send_all_nb(fake, b"abc")
+        fake.sendall.assert_called_once_with(b"abc")
+
+    def test_miio_replies_survive_a_stalled_reader(self) -> None:
+        real_cc = socket.create_connection
+
+        def small_sndbuf(*args, **kw):
+            s = real_cc(*args, **kw)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            return s
+
+        lp = _Loop(self)
+        lp.srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        with mock.patch.object(bg.socket, "create_connection", small_sndbuf):
+            lp.start()
+            lp.lines(lambda g: g)
+            n = 400
+            lp.conn.settimeout(5.0)
+            lp.conn.sendall(b"".join(json.dumps({"id": 5000 + i, "method": "miIO.bt_gateway_version"}).encode() + b"\n" for i in range(n)))
+            time.sleep(1.0)  # the gateway's replies pile up against a reader that is not reading
+            lp.conn.settimeout(0.2)
+            got = lp.lines(lambda g: len({m["id"] for m in g if m.get("id", 0) >= 5000 and "method" not in m}) >= n, timeout=15.0)
+        ids = [m["id"] for m in got if m.get("id", 0) >= 5000 and "method" not in m]
+        self.assertEqual(sorted(set(ids)), list(range(5000, 5000 + n)))
+        self.assertTrue(lp.thread.is_alive())
+        self.assertEqual(lp.crash, [])
+
+    def test_mips_bridge_send_keeps_the_session_under_back_pressure(self) -> None:
+        a, b = self._small_pair()
+        self.addCleanup(b.close)
+        st = bg.BleGatewayState(local_did="100000001")
+        br = mips_bt_bridge.MipsBtBridge(st, unix_sock=Path("/nonexistent/mosquitto.sock"))
+        br._sock = a
+        br._mqtt_ready = True
+        data = os.urandom(300_000)
+        got = bytearray()
+
+        def reader() -> None:
+            time.sleep(0.3)
+            b.settimeout(5.0)
+            while len(got) < len(data):
+                chunk = b.recv(65536)
+                if not chunk:
+                    return
+                got.extend(chunk)
+
+        t = threading.Thread(target=reader)
+        t.start()
+        self.assertTrue(br._send_raw(data))
+        t.join(10.0)
+        self.assertEqual(bytes(got), data)
+        self.assertTrue(br.connected)
+        br.close()
 
 
 if __name__ == "__main__":

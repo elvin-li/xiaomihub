@@ -2028,7 +2028,7 @@ def serve_forever(
         else:
             if mesh_cli is not None:
                 try:
-                    mesh_cli.sendall(_encode({"op": "mesh_cfg", "enabled": False}))
+                    mips_bt_bridge.send_all_nb(mesh_cli, _encode({"op": "mesh_cfg", "enabled": False}))
                 except OSError:
                     pass
                 _close_quiet(mesh_cli)
@@ -2045,7 +2045,7 @@ def serve_forever(
         if mesh_cli is None:
             return False
         try:
-            mesh_cli.sendall(_encode(payload))
+            mips_bt_bridge.send_all_nb(mesh_cli, _encode(payload))
             return True
         except OSError:
             _close_quiet(mesh_cli)
@@ -2090,7 +2090,7 @@ def serve_forever(
                     f"connected miio_client {miio_host}:{miio_port} "
                     f"(ble={int(state.enabled)} mesh={int(state.mesh_enabled)} prov={int(state.mesh_prov_enabled)})"
                 )
-                tcp_sock.sendall(_encode(state.build_props_rpc()))
+                mips_bt_bridge.send_all_nb(tcp_sock, _encode(state.build_props_rpc()))
                 connected_at = time.monotonic()
                 state.props_acked = False
                 state.ctl_info_acked = False
@@ -2290,7 +2290,7 @@ def serve_forever(
                         for item in out_msgs:
                             wire = _guarded("miio reply", _encode, item)
                             if wire is not None:
-                                tcp_sock.sendall(wire)
+                                mips_bt_bridge.send_all_nb(tcp_sock, wire)
 
                     snap = _status_snap()
                     if snap != last_snap or (now - last_status_flush) >= _STATUS_FLUSH_S:

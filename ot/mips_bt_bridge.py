@@ -36,9 +36,11 @@ import json
 import math
 import os
 import re
+import select
 import socket
 import struct
 import sys
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -144,6 +146,46 @@ _DELEGATE_GW_METHODS = frozenset(
         "action",
     }
 )
+
+
+# A peer that takes nothing for this long is treated as gone (the caller's
+# OSError path closes the connection) instead of being fed half a message.
+SEND_STALL_S = 2.0
+
+
+def send_all_nb(sock, data: bytes, stall_s: float = SEND_STALL_S) -> None:
+    """sendall() that is safe on a non-blocking socket.
+
+    CPython's sendall() on a non-blocking socket sends what fits and raises
+    BlockingIOError, leaving a prefix of the message on the wire (half a JSON
+    object on the miio stream, half an MQTT packet on the MIPS socket). This
+    keeps going until every byte is written, waiting for the socket to become
+    writable between attempts. If no byte is accepted for `stall_s` seconds it
+    raises TimeoutError (an OSError), which every caller already treats as a
+    dead connection. Blocking sockets and test fakes go straight to sendall().
+    """
+    try:
+        nonblocking = sock.gettimeout() == 0.0
+    except AttributeError:
+        nonblocking = False
+    if not nonblocking:
+        sock.sendall(data)
+        return
+    view = memoryview(data)
+    deadline = time.monotonic() + stall_s
+    while len(view):
+        try:
+            sent = sock.send(view)
+        except (BlockingIOError, InterruptedError):
+            sent = 0
+        if sent:
+            view = view[sent:]
+            deadline = time.monotonic() + stall_s
+            continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise TimeoutError("peer is not reading")
+        select.select([], [sock], [], remaining)
 
 
 def log(msg: str) -> None:
@@ -280,7 +322,7 @@ class MipsBtBridge:
         if self._sock is None:
             return False
         try:
-            self._sock.sendall(data)
+            send_all_nb(self._sock, data)
             return True
         except OSError:
             self.close()
