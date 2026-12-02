@@ -3,7 +3,8 @@ FROM ${BUILD_FROM}
 
 LABEL org.opencontainers.image.title="XiaomiHub" \
       org.opencontainers.image.description="Xiaomi Central Hub backup & failover gateway (~27 MB pure-native / ~95 MB full de-shelled central_software_pack, BLE/Mesh 2.0 & HA MQTT) for ARM/x86 Linux Docker and Home Assistant OS" \
-      org.opencontainers.image.source="https://github.com/elvin-li/xiaomihub"
+      org.opencontainers.image.source="https://github.com/elvin-li/xiaomihub" \
+      org.opencontainers.image.licenses="LicenseRef-XiaomiHub-NonCommercial-NoDerivatives"
 
 ENV PYTHONDONTWRITEBYTECODE=1
 
@@ -28,8 +29,8 @@ RUN apk add --no-cache \
 
 WORKDIR /app
 
-# Copy clean open-source runtime code only (no secrets, no vendor firmware blobs).
-COPY hub.yaml platform.conf /app/
+# Copy source-available runtime code only (no secrets, no vendor firmware blobs).
+COPY LICENSE hub.yaml platform.conf /app/
 COPY lib/ /app/lib/
 COPY lan/ /app/lan/
 COPY luci/ /app/luci/

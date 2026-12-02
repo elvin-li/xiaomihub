@@ -1,5 +1,7 @@
 # XiaomiHub — 小米中枢备网关与容灾网关（HAOS Add-on / ARM Docker / macOS）
 
+> **许可声明 / License**：本项目为 **源码公开・仅限个人非商用原样自用**（Source-Available, Personal Non-Commercial, No-Derivatives），非开源软件。未经 `elvin-li` 书面许可，禁止复制代码、修改衍生、再分发及任何商业用途。详见 [LICENSE](LICENSE)。
+
 小米中枢备网关、BLE/Mesh 2.0 网关与局域网工具链（纯原生侧车模式约 **27 MB 内存**；加载去壳优化的完整官方 `central_software_pack` 约 **95 MB PSS 内存**，支持官方主备实时同步与独立主中枢故障接管、BLE 广播与 Mesh 2.0 GATT Proxy、Home Assistant MQTT 自动发现、零 nginx 极客版 Web UI、LuCI/身份导入面板与原地验签 OTA）。
 
 主备选举用官方逻辑：加载官方 `central_software_pack` 时，由官方 `central_service`（和小米云）决定本机的角色。平时本机是备中枢；只有本机在局域网上看不到主中枢时（主中枢离线，或本机自己断网；看的是局域网 mDNS），官方选举才可能让本机接管；主中枢回来后，本机按官方逻辑交还，退回备中枢。
@@ -1411,3 +1413,9 @@ and that the store still refuses the root they were handed.
   (`192.168.1.202`) beyond explicit read-only commands (`xh detect`,
   `xh peers`).
 - No mesh join unless `lan_plane.cab_meshd_join` is flipped by hand.
+
+## License / 许可协议
+
+Copyright (c) 2026 elvin-li. All rights reserved.
+
+本项目为 **源码公开・仅限个人非商用原样自用**（Source-Available, Personal Non-Commercial, No-Derivatives），**并非开源软件**。未经著作权人书面许可，禁止复制代码、修改衍生、再分发、发布第三方镜像/加载项仓库或用于任何商业用途（含硬件预装与收费代装）。完整条款见 [LICENSE](LICENSE)。

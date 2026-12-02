@@ -87,10 +87,11 @@ XiaomiHub 是运行在 Home Assistant OS 上的小米中枢**备网关**：被�
 | 云 OT 没有连上 | 确认 `/share/xiaomihub/miio_client` 存在、架构匹配，且 `enable_cloud_ot` 已开启。 |
 | 蓝牙网关没有数据 | `enable_ble_gateway` 默认关闭，且需要同时启用云 OT 与可用的宿主机蓝牙。 |
 
-## 链接
+## 链接与许可协议
 
 - 仓库与完整说明：<https://github.com/elvin-li/xiaomihub>
 - 更新记录：见本加载项的 Changelog 页。
+- 许可协议：Copyright (c) 2026 elvin-li. 本项目为**源码公开・仅限个人非商用原样自用**（非开源软件），未经书面授权禁止复制代码、修改衍生、再分发及任何商业用途（含预装硬件与收费代装），完整条款见仓库根目录 `LICENSE`。
 
 ## English summary
 
