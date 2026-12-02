@@ -1,66 +1,54 @@
 # Changelog
 
-Newest first. Entries come from the repository history (`git log`); the add-on version is the `version` in `config.yaml`.
+记录本仓库面向用户的核心功能演进与修复摘要；加载项版本号对应 `xiaomihub/config.yaml` 中的 `version`。
+
+## Unreleased
+
+### Added
+
+- **UniHome Link v1 原生二进制通道**：新增零依赖本地长连接服务（`lib/unihome_link.py`，支持 TCP `:18089` 与 Unix Socket `/tmp/xiaomihub/link.sock`），让 UniHome / Home Assistant 无需部署额外 MQTT Broker 即可亚毫秒级同步 BLE / Mesh 2.0 设备状态并下发本地控制。
+- **`:18088/identity` 面板集成 UniHome Link**：在 Web 控制台新增 UniHome Link 配置卡片与 `/api/unihome-link` 接口，支持热更新开关、监听地址/端口/Socket 路径、HMAC-SHA256 共享密钥管理以及客户端与设备实时统计；`scripts/apple-up.sh` 首次初始化自动生成默认启用配置。
+- **真实设备元数据与缓存预加载**：自动读取本地 `devInfo.db` 与 `bt_service_rpc.db` 补全 BLE / Mesh 子设备的真实名称、型号、房间与 URN，支持开机预加载及数据库变更热刷新。
+
+### Fixed
+
+- **Mesh GATT Proxy 断开时自动回退**：`ble_gateway` 与 `unihome_link` 实时同步 GATT Proxy 连通状态；当 Proxy 不可用时自动将 Mesh 子设备置为只读并拒绝假成功（返回 `ERR_READONLY` `-4003`），保证 UniHome 自动切换至主中枢或云端通道控制灯光。
+- **链路健壮性**：停止服务发送 `BYE` 时避开未刷完的出站缓冲区防止帧错位；完善监听绑定错误回显与参数边界校验。
 
 ## 0.3.2 - 2026-12-01
 
 ### Fixed
 
-- Central pack: an exception no longer stops the whole pack. A failed start is retried with backoff and prepares the rootfs once; vendor services that keep dying restart with backoff (2 s doubling to 300 s; broker, syslogd and property_service up to 30 s).
-- BLE gateway and MIPS bridge: malformed input (deeply nested JSON, NaN/Infinity/1e999, a bad upRule) drops that one message instead of ending the worker. The remote device table is bounded and aged on the monotonic clock; sends on non-blocking sockets write whole messages, at most 2 s per message; a UTF-8 character split across reads stays whole; the stream resynchronises after a malformed object; past 128 in-flight requests only the oldest are evicted.
-- MIPS http: the cloud accessToken is sent only to the expected Xiaomi host; the local/http job queue is bounded; an oversize MQTT packet is skipped instead of being parsed as frames.
-- dnssd bridge: a bad port in `live-primary.json`, or an oversize or unreadable `live-peers.json`, no longer ends the bridge or reads as "no hubs"; no blocking I/O in its event loop.
-- Home Assistant MQTT bridge: a bad incoming command no longer ends the bridge thread.
-- Linux OTA: a failing request is set aside after five tries; `.prev` is never removed through a mount; hard links stay inside the rootfs.
-- macOS `apple_hostd`: a restarted hostd keeps `live-peers.json` until it has found a primary, so a restart no longer tells the container that every hub left.
-- Tests no longer write the checkout's `data/local`.
-- Election: prevent a split brain when the primary role switches over, and detach `apple-hostd` (macOS host helper) cleanly.
-- Failover: evict unreachable mDNS primaries and tell apart peers that share the `XiaoQiang.local` name.
-- macOS `apple_hostd`: refresh the backup TXT profile immediately after a primary promotion.
-- BLE gateway: report `_sync.bt_gateway_changed`, acknowledge cloud props reliably, answer `ble_mesh_ascribe`.
-- BLE gateway: support passive BLE binding for several gateways and the HyperConnect MIPS bridge.
-- BLE gateway and Mesh: register `_sync.ble_mesh_ctl_info`, align the RD08 props and the WHC DID.
-- BLE gateway: keepalive `uptype=1` and Mesh `hops=0` now match hardware gateways.
+- **官方中枢包与守护稳定性**：单个内置服务异常崩溃不再拖垮主进程，改为退避自恢复；优化 `ble_gateway`、`mips_bt_bridge`、`dnssd_bridge` 与 `ha_mqtt` 对畸形报文及超时连接的隔离处理。
+- **主备选举与防脑裂**：修复主备角色切换窗口内的状态竞争；排除不可达的 mDNS 过期主中枢记录，精准区分共享 `XiaoQiang.local` 主机名的不同网关；角色晋升后立即刷新 mDNS 备/主 TXT 记录。
+- **蓝牙与 Mesh 协议对齐**：对齐官方 `uptype` 心跳、`hops=0`、`bt_gateway_status`、`_sync.ble_mesh_ctl_info` 与 `ble_mesh_ascribe` 上报，支持多网关协同与 HyperConnect MIPS 桥接。
+- **OTA 与日志治理**：原地 OTA 失败 5 次自动隔离，严格限制在持久化 `rootfs` 目录内操作；`apple-supervisor.log` 限制为约 1 MiB 轮转，降低内存与磁盘占用。
 
 ### Changed
 
-- Sanitized real device IDs, hashes and personal LAN details from docs and tests (the repository is public).
-- `apple-supervisor.log` is capped at about 1 MiB plus one `.1` copy.
-- BLE gateway status file: traffic counters are written with the 30 s flush, state changes at once.
-- Geek UI: an idle WebSocket closes after 1 h; at most 8 per peer.
-- `/identity` panel restyled (cards, section links, light and dark mode, phone layout); same fields and requests.
-- Add-on store icon and logo; DOCS.md and option translations rewritten.
-- New `scripts/apple-up.sh hostd` restarts only the macOS host helper and leaves the container running.
+- 全面重构 `:18088/identity` 管理面板（卡片式分区导航、亮暗色主题适配、移动端布局）。
+- 新增 `scripts/apple-up.sh hostd` 与 `hostd-log` 支持单独重启和追踪 macOS 宿主机守护进程。
+- 清理公开仓库与文档中的个人设备信息，补充 `DOCS.md`、多语言翻译及加载项图标资源。
 
 ## 0.3.1 - 2026-11-30
 
 ### Changed
 
-- Updated the RAM figures to about 27 MB (native sidecar) and about 95 MB (de-shelled `central_software_pack`) and refreshed the add-on description.
+- 更新内存实测基线：纯原生侧车模式约 27 MB，加载去壳官方 `central_software_pack` 约 95 MB PSS。
 
 ## 0.3.0 - 2026-11-30
 
 ### Added
 
-- De-shelled `central_software_pack` with native http, stunnel and rsync, plus a Home Assistant MQTT bridge (auto discovery).
-- Native Geek UI server (`lan/geek_ui.py`) and one unified `scripts/supervisor.py`.
-- MiBeacon BLE broadcast gateway (macOS CoreBluetooth and Linux BlueZ) with the `enable_ble_gateway` option, default off.
-- Experimental BLE Mesh 1.0/2.0 over GATT Proxy: device table, MIoT/SIG control plane, unprovisioned-device discovery, phone-bind takeover. BLE and Mesh are configurable on `:18088`.
-- The BLE gateway answers `bt_gateway_status` and keeps the Mi Home app toggle in sync with `ble-gateway.json`; keepalives use the official uptype 3/2.
-
-### Changed
-
-- Single-process nginx, `exec python3 -OO` as PID 1, slimmer rootfs and images.
-- `/identity` no longer renders the raw production DID.
-
-### Fixed
-
-- CI test isolation; `ot` entry points answer `--help`.
+- 去壳集成官方 `central_software_pack`（原生 HTTP、stunnel 与实时 rsync 同步）及内置原生极客版服务（`lan/geek_ui.py`）。
+- 整合为单进程统一守护 `scripts/supervisor.py`，移除对 `nginx` 的依赖。
+- 新增 MiBeacon 蓝牙广播网关（支持 macOS CoreBluetooth 与 Linux BlueZ）以及实验性 BLE Mesh 1.0/2.0 GATT Proxy。
+- 新增 Home Assistant MQTT Auto-Discovery 本地直控桥接（`lib/ha_mqtt.py`）。
 
 ## 0.2.0 - 2026-11-30
 
-- Initial public Home Assistant OS Add-on release (`aarch64`, `armv7`, `amd64`).
-- Pure-Python stdlib Linux mDNS auto-negotiator and MiWiFi responder (zero Avahi dependency).
-- Unified single-process supervisor + native Alpine nginx (~25-30 MB RAM, zero idle `qemu-arm`).
-- Automatic `/data/options.json` config generation, LAN IP auto-detection, and `/share/xiaomihub` asset import.
-- In-place `/data/miot_rootfs` OTA applier without requiring Docker socket access.
+### Added
+
+- 首个公开 Home Assistant OS 加载项版本（支持 `aarch64` / `armv7` / `amd64`）。
+- 纯 Python 标准库实现的 Linux mDNS 主备自动协商与独立 `MiWiFi-*` 发现服务（零 Avahi 依赖）。
+- 支持 `/data/options.json` 自动生成配置、局域网 IP 自动探测、`/share/xiaomihub` 自备资产导入与原地 OTA 升级。

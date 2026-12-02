@@ -1,98 +1,105 @@
 # XiaomiHub 小米中枢备网关
 
-XiaomiHub 是运行在 Home Assistant OS 上的小米中枢**备网关**：被动接入局域网里现有的主中枢，并提供 BLE / Mesh 2.0 网关与 Home Assistant MQTT 自动发现。
-纯原生侧车模式约 **27 MB** 内存；加载你自备的完整官方 `central_software_pack` 后约 **95 MB**（PSS），并支持主备实时同步（`fileSync` + `hotDataSync`）与独立主中枢故障接管。
+XiaomiHub 是运行在 Home Assistant OS 上的小米中枢**备网关、容灾网关与本地蓝牙/Mesh 2.0 接入网关**。平时被动接入局域网内现有的主中枢，同时提供 MiBeacon 蓝牙广播解密、BLE Mesh 2.0 GATT Proxy 本地直控、**UniHome Link (`link-tcp`)** 原生二进制直连以及 Home Assistant MQTT 自动发现。
 
-## 要求
+单进程 Python 3 运行时：纯原生侧车模式约 **27 MB** 内存；放入自备完整官方 `central_software_pack` 后约 **95 MB PSS**，并支持主备实时同步（`fileSync` + `hotDataSync`）与主中枢离线自动接管。
 
-- Home Assistant OS，架构 `aarch64`、`armv7` 或 `amd64`。
-- 加载项使用宿主机网络（`host_network`），需要与家里的小米中枢处于同一局域网。
-- 一台**备用**小米路由器的身份信息（DID、token、miot_key 等）。**不要**使用正在服役的主路由身份。
-- 可选：自行从你合法拥有的路由器提取的 `miio_client` 与 `armv7_image.tar`（见下文）。公开镜像不含任何小米私有二进制或固件。
+## 运行要求
 
-## 安装
+- Home Assistant OS，支持架构 `aarch64`、`armv7` 或 `amd64`。
+- 加载项使用宿主机网络（`host_network: true`），需与局域网主中枢处于同一二层网络。
+- 一台**备用**小米路由器的身份信息（DID、token、`miot_key` 等）。**切勿**导入正在服役的主路由身份。
+- 可选：自行从合法拥有的路由器提取的 `miio_client` 与 `armv7_image.tar`（公开镜像不含任何小米私有二进制或固件）。
 
-1. 进入 **设置 → 加载项 → 加载项商店 → 右上角菜单 → 仓库**，添加：
-   `https://github.com/elvin-li/xiaomihub`
-2. 刷新后安装 **XiaomiHub (小米中枢备网关)**。
-3. 默认配置即可运行；需要改端口或开关时，在「配置」页调整（见下表），然后启动。
+## 安装与首次使用
 
-## 首次使用
-
-1. 先在「配置」页把正在服役的主路由 DID 填进 `production_did`，身份面板会拒绝导入它，避免误导入后云端把主路由挤下线。
-2. 启动后在日志里找到 `identity & LuCI panel ready on http://<IP>:<端口>/identity`。
-3. 浏览器打开 `http://<HAOS-IP>:18088/identity`，导入**备用**路由器的身份信息。面板写入加载项的 `identity/current`；token 与密钥留空表示保持原值。
-4. 打开 `http://<HAOS-IP>:18086` 查看极客版页面。
+1. 进入 Home Assistant **设置 → 加载项 → 加载项商店 → 右上角菜单 → 仓库**，添加：
+   ```text
+   https://github.com/elvin-li/xiaomihub
+   ```
+2. 刷新商店并安装 **XiaomiHub (小米中枢备网关)**。
+3. （推荐）在加载项「配置」页将正在服役的主路由 DID 填入 `production_did`，身份面板会自动拒绝导入该 DID，防止云端互挤掉线。
+4. 启动加载项后，浏览器打开 `http://<HAOS-IP>:18088/identity` 导入备用路由器身份并按需开启各本地模块；极客版页面位于 `http://<HAOS-IP>:18086`。
 
 ## 网页与端口
 
-加载项直接使用宿主机端口：
+加载项直接使用宿主机网络与端口：
 
-| 端口 | 用途 |
+| 端口 / 路径 | 用途 |
 | --- | --- |
-| `18086`/TCP | 极客版 Web UI（加载项的 Web UI 入口指向此处） |
-| `18088`/TCP | LuCI 兼容接口与身份面板 `/identity` |
-| `18883`/TCP | 到主中枢 `:18883` 的 TLS 透传 |
-| `54321`/UDP | miIO 局域网发现 |
-| `5353`/UDP | mDNS 组播（监听主中枢广播，应答自己的 MiWiFi 主机名） |
+| `18086/tcp` | 内置原生极客版 Web UI 与 `/centrallinkws/` 服务（加载项侧边栏 Web UI 指向此处） |
+| `18088/tcp` | LuCI 兼容接口与一体化控制台 `/identity` |
+| `18089/tcp` & `/tmp/xiaomihub/link.sock` | **UniHome Link v1** 本地二进制直连通道（免 MQTT Broker，在 `:18088/identity` 开启与配置） |
+| `18883/tcp` | 备中枢模式下自动透传至主中枢 `:18883`；升主接管时对外提供中枢 MQTT 服务 |
+| `54321/udp` | miIO 局域网发现与本地握手 |
+| `5353/udp` | mDNS 主中枢发现与独立 `MiWiFi-*` 主机名应答 |
 
-## 配置选项
+## `:18088/identity` 管理面板说明
 
-选项名与默认值与 `config.yaml` 一致。无效的端口、IP、主机名、DID 会回落到默认值。
+控制台提供 6 个核心模块，配置均支持**保存后热重载即时生效（无需重启加载项）**：
 
-| 选项 | 默认 | 说明 |
+1. **身份**：导入或更新备用路由器身份信息，密钥以 `0600` 权限落盘且绝不回显。
+2. **Mesh**：展示当前协商角色与 Mesh 状态，支持一键重置。
+3. **蓝牙网关**：开启/关闭 `0xFE95` MiBeacon 被动扫描并设置 RSSI、保活与离线阈值。
+4. **Mesh 2.0**：开启/关闭 BLE Mesh 1.0/2.0 GATT Proxy（`0x1828`），配置信号阈值、过滤规则与重连间隔。
+5. **UniHome Link（`link-tcp` / Unix Socket）**：开启后 UniHome / Home Assistant 可通过 `127.0.0.1:18089` 或 `/tmp/xiaomihub/link.sock` 亚毫秒级接收 BLE/Mesh 状态与下发控制（自动融合 `devInfo.db` / `bt_service_rpc.db` 设备名与房间信息；当 GATT Proxy 断开时自动置只读并返回 `ERR_READONLY`，让 UniHome 无缝回退主中枢/云端）。
+6. **HA MQTT**：可选开启标准 Home Assistant MQTT Auto-Discovery 与本地 Mesh 控制桥接。
+
+> 注意：非回环或跨网段访问面板保存修改时，需先输入管理密码解锁（默认见基础配置 `XiaoQiang` / `XiaomiHub`）。
+
+## 加载项配置选项（`options.json`）
+
+选项名与默认值与 `config.yaml` 一致；无效的端口、IP、主机名或 DID 会自动回落到安全默认值：
+
+| 选项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `lan_ip` | `""` | 留空则自动探测本机 IPv4；多网卡时可手动指定。填入无效地址按留空处理。 |
-| `production_host` | `"192.168.1.1"` | 回退地址：mDNS 尚未发现主中枢或接入 WHC Mesh 时使用；留空或无效时用 192.168.1.1。 |
-| `production_did` | `""` | 可选，4–16 位数字。填写正在服役的主路由 DID，身份面板将拒绝导入该 DID。 |
-| `miwifi_hostname` | `"MiWiFi-RD08-0000"` | mDNS 使用的独立主机名：字母、数字、连字符，最长 63 位，不得以 XiaoQiang 开头，否则用默认值。 |
-| `geek_ui_port` | `18086` | 极客版页面端口（默认 18086，填 0 关闭内置极客版服务）。 |
-| `luci_port` | `18088` | 身份面板地址为 http://<HAOS-IP>:<端口>/identity（默认 18088，范围 1–65535）。 |
-| `mqtt_lan_port` | `18883` | 将此端口的连接转发至自动协商出的主中枢 :18883（默认 18883；端口冲突时填 0 关闭）。 |
-| `enable_secondary` | `true` | 通过 mTLS 接入局域网主中枢，平时作为「备中枢」。主备由官方选举决定：只有本机在局域网上看不到主中枢时（主中枢离线，或本机自己断网）才可能接管，主中枢回来后交还。 |
-| `enable_mdns_auto_negotiate` | `true` | 监听 _miot-central._tcp.local. 并自动跟踪当前主中枢。 |
-| `enable_miwifi_mdns` | `true` | 仅广播独立的 MiWiFi 主机名，不广播竞争性的 _miot-central._tcp 服务。 |
-| `enable_miio_udp` | `true` | 响应局域网内 UDP 54321 的 miIO 发现请求，使 App 能发现本节点。 |
-| `enable_mqtt_splice` | `true` | 按 mqtt_lan_port 转发至主中枢；关闭后等同于 mqtt_lan_port 填 0。 |
-| `enable_mesh_re` | `false` | 加入会改动现网 WHC Mesh；仅在已导入独立备用机身份且熟悉 WHC Mesh 时开启。 |
-| `enable_cloud_ot` | `false` | 需把与架构匹配的 miio_client 放到 /share/xiaomihub/miio_client。 |
-| `enable_ble_gateway` | `false` | 被动扫描 0xFE95 MiBeacon 广播，解密后经云端 OT 上报（需同时启用小米云 OT）。 |
+| `lan_ip` | `""` | 留空自动探测本机 IPv4；多网卡环境可手动指定 |
+| `production_host` | `"192.168.1.1"` | 回退地址：mDNS 未发现主中枢或接入 WHC Mesh 时使用 |
+| `production_did` | `""` | 可选（4–16 位数字）。填写现网主路由 DID 作为防误导入保护 |
+| `miwifi_hostname` | `"MiWiFi-RD08-0000"` | mDNS 独立主机名（不可使用 `XiaoQiang` 开头） |
+| `geek_ui_port` | `18086` | 极客版 Web UI 端口（填 `0` 关闭内置极客版服务） |
+| `luci_port` | `18088` | LuCI 与 `/identity` 管理面板端口（1–65535） |
+| `mqtt_lan_port` | `18883` | 到主中枢 `:18883` 的 MQTT TLS 透传端口（填 `0` 关闭） |
+| `enable_secondary` | `true` | 启用 mTLS 备中枢接入（由官方选举决定主备切换与回退） |
+| `enable_mdns_auto_negotiate` | `true` | 监听 `_miot-central._tcp.local.` 自动跟踪局域网主中枢 |
+| `enable_miwifi_mdns` | `true` | 广播独立的 MiWiFi 主机名，不主动竞争 `_miot-central._tcp` |
+| `enable_miio_udp` | `true` | 响应局域网 `54321/udp` miIO 发现请求 |
+| `enable_mqtt_splice` | `true` | 按 `mqtt_lan_port` 透传至主中枢 |
+| `enable_mesh_re` | `false` | 启用 WHC Mesh 节点接入（会改动现网 WHC 拓扑，默认关闭） |
+| `enable_cloud_ot` | `false` | 启用小米云 OT（需在 `/share/xiaomihub/` 自备同架构 `miio_client`） |
+| `enable_ble_gateway` | `false` | 启用蓝牙广播网关基础支持（需宿主机蓝牙可用并配合面板开关） |
 
-保存选项后重启加载项才生效。启动时 `options.json` 会重新生成 `/data/hub.yaml`，手工改动会被覆盖。
+> 修改上述加载项配置页选项后需重启加载项，启动时会重新生成 `/data/hub.yaml`；而 `:18088/identity` 面板内的身份、蓝牙、Mesh 2.0、UniHome Link 与 HA MQTT 参数均持久化保存在独立配置中且支持热生效。
 
-## 可选：自备文件
+## 可选：自备文件（`/share/xiaomihub/`）
 
-出于版权与隐私，公开镜像**不包含**任何小米私有文件。需要时把文件放进 HAOS 的共享目录 `/share/xiaomihub/`：
+出于版权与隐私保护，公开镜像**不包含**任何小米私有二进制或固件文件。如需启用完整官方能力，请将以下文件放入 HAOS 共享目录 `/share/xiaomihub/`：
 
-- `miio_client`：与你 CPU 架构匹配的 `miio_client`，同时开启 `enable_cloud_ot`。首次启动时复制到 `/data/tools/miio/`；目标已存在则不会覆盖。
-- `armv7_image.tar`：中枢软件包 rootfs 归档。首次启动时复制并解包到持久化的 `/data/miot_rootfs`，之后收到官方 OTA 时在 `/data` 内原地验签解包并重启生效。
+- `miio_client`：与宿主机 CPU 架构匹配的 `miio_client`，并开启 `enable_cloud_ot`。首次启动自动复制到 `/data/tools/miio/`（已存在时不覆盖）。
+- `armv7_image.tar`：官方中枢软件包 rootfs 归档。首次启动自动解包至 `/data/miot_rootfs`，后续官方 OTA 会在 `/data` 内原地验签应用。
 
 ## 安全说明
 
-- 主备切换用官方逻辑：加载了官方中枢软件包时，由官方 `central_service`（和小米云）决定本机是备中枢还是主中枢。平时它是备中枢；只有本机在局域网上看不到主中枢时（主中枢离线，或本机自己断网；看的是局域网 mDNS），官方选举才可能让本机接管；主中枢回来后，本机按官方逻辑交还，退回备中枢。
-- 本机做备中枢时只监听 mDNS `_miot-central._tcp.local.`，不广播中枢服务记录；只有官方软件选本机为主中枢时，才按官方注册的内容广播，退回备中枢时撤回。
-- `allow_primary`、`allow_production_identity`、`mosquitto_18883` 由配置生成器固定写为 `false`，也没有对应的加载项选项；它们只作用于旧的 compose 部署，不改变上面的官方选举。
-- 身份面板拒绝导入生产 DID 与生产主机地址。切勿导入正在服役的主路由身份：云端出现重复 DID 会让真正的主路由掉线。
-- `enable_mesh_re` 会改动现网 WHC Mesh，默认关闭；`enable_cloud_ot`、`enable_ble_gateway` 默认也是关闭。
-- 密钥类内容（`beaconkey`、token 等）不写入日志。
+- **官方选举裁决**：加载官方中枢包时完全遵循官方 `central_service` 主备仲裁逻辑——主中枢在线时本机仅为备中枢且不竞争 `_miot-central._tcp.local.` 广播；仅主中枢不可达时接管，回归后交还。
+- **强制隔离门控**：`allow_primary`、`allow_production_identity`、`mosquitto_18883` 由配置生成器强制写死为 `false`，杜绝新装节点劫持现网主中枢。
+- **防冲突与脱敏**：身份面板严格拦截现网生产 DID 与生产主路由 IP；`token`、`miot_key`、`beaconkey` 等密钥以 `0600` 权限存储且绝不写入日志或回显到网页。
 
 ## 常见问题
 
-| 现象 | 处理 |
+| 现象 | 排查方向 |
 | --- | --- |
-| `/identity` 打不开 | 确认加载项已启动，端口与 `luci_port` 一致；日志里会打印实际地址。 |
-| 日志里的 IP 不对（多网卡） | 在 `lan_ip` 手填局域网 IPv4。自动探测失败时会回落到 `127.0.0.1`。 |
-| 端口被占用 | 修改对应端口；`geek_ui_port` 与 `mqtt_lan_port` 填 `0` 即关闭该服务。 |
-| 改了选项没有变化 | 重启加载项；启动时才会重新生成 `/data/hub.yaml`。 |
-| 云 OT 没有连上 | 确认 `/share/xiaomihub/miio_client` 存在、架构匹配，且 `enable_cloud_ot` 已开启。 |
-| 蓝牙网关没有数据 | `enable_ble_gateway` 默认关闭，且需要同时启用云 OT 与可用的宿主机蓝牙。 |
+| `/identity` 打不开 | 检查加载项是否运行中，端口是否与 `luci_port` 一致 |
+| 多网卡日志 IP 错误 | 在配置页 `lan_ip` 手动填写正确的局域网 IPv4 |
+| 端口冲突 | 修改 `geek_ui_port` / `mqtt_lan_port`（填 `0` 可关闭对应服务） |
+| 云端 OT 未连接 | 确认 `/share/xiaomihub/miio_client` 架构正确且 `enable_cloud_ot` 已开启 |
+| UniHome 连不上 `18089` | 在 `:18088/identity` 的「UniHome Link」卡片中确认服务已启用且监听地址正确 |
 
 ## 链接与许可协议
 
-- 仓库与完整说明：<https://github.com/elvin-li/xiaomihub>
-- 更新记录：见本加载项的 Changelog 页。
-- 许可协议：Copyright (c) 2026 elvin-li. 本项目为**源码公开・仅限个人非商用原样自用**（非开源软件），未经书面授权禁止复制代码、修改衍生、再分发及任何商业用途（含预装硬件与收费代装），完整条款见仓库根目录 `LICENSE`。
+- 仓库主页：<https://github.com/elvin-li/xiaomihub>
+- 更新记录：见加载项 **Changelog** 标签页或 [CHANGELOG.md](CHANGELOG.md)。
+- 许可协议：Copyright (c) 2026 elvin-li. 本项目为**源码公开・仅限个人非商用原样自用**（非开源软件），未经书面许可禁止复制代码、修改衍生、再分发及任何商业用途，完整条款见仓库根目录 `LICENSE`。
 
-## English summary
+## English Summary
 
-XiaomiHub is a **standby** Xiaomi central-hub gateway for Home Assistant OS. It joins your live primary hub passively, offers BLE / Mesh 2.0 and Home Assistant MQTT discovery. Install it from `https://github.com/elvin-li/xiaomihub`, open `http://<HAOS-IP>:18088/identity` and import the identity of a **spare** router, never the live one. The table above lists every option and its default. With your own `central_software_pack` it also supports primary/backup sync and failover, and the official election decides the roles: normally it is a backup hub; it takes over only when it can no longer see the primary hub on the LAN (the primary is off, or this box lost its own network), and hands back when that hub returns.
+XiaomiHub runs as a unified standby Xiaomi Central Hub & failover add-on on Home Assistant OS (`aarch64`, `armv7`, `amd64`). Open `http://<HAOS-IP>:18088/identity` to import a **spare** router identity (never your live primary router) and configure the BLE gateway, Mesh 2.0 GATT Proxy, UniHome Link (`:18089` / `/tmp/xiaomihub/link.sock`), and optional HA MQTT Discovery with live reload. Place your own `miio_client` / `armv7_image.tar` under `/share/xiaomihub/` if needed for Cloud OT and official pack failover.

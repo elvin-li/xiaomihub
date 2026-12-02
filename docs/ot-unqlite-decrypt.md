@@ -1,124 +1,51 @@
-# Decrypt miio UnQLite `ot_config_*` (not a flash-image unpacker)
+# 离线解密 miio UnQLite `ot_config_*` 数据库
 
-This repo does **not** crack vendor firmware `.bin` images. The only
-documented decrypt path is the offline user-KDF used on Xiaomi miio
-`config.db` UnQLite blobs: the `ot_config_*` records that
-`scripts/ingest-identity.sh` can copy off a box you already operate.
+本工具（[`scripts/decrypt-unqlite-ot.py`](../scripts/decrypt-unqlite-ot.py)）用于**离线解析**从你合法拥有的路由器本地提取出来的小米 miio `config.db`（UnQLite `ot_config_*` 记录）。
 
-Implementation: [`scripts/decrypt-unqlite-ot.py`](../scripts/decrypt-unqlite-ot.py).
-It never opens a production path by itself (the database operand is required)
-and never prints tokens / bind keys / UIDs in the clear (report + stdout
-redact those fields).
+> **能力边界**：本工具**不是**小米/OpenWrt 固件 `.bin` 镜像解包器，**不是** `cab_meshd` 握手解码器，也**无法爆破或找回未知密钥**——没有对应 DID 的 `device_key`（`miot_key`）时，密文不会被破解。
 
-## KDF
+## 密钥派生与加密算法
 
-Given the per-device `device_key` (the `miot_key` / HMAC key for that DID):
+对于已知设备密钥 `device_key`（即对应 DID 的 `miot_key`）：
 
-```
-aes_key = MD5(device_key)           # 16 bytes
-aes_iv  = MD5(aes_key || device_key)
-plaintext = AES-128-CBC-decrypt(aes_key, aes_iv, ciphertext)
-          then PKCS#7 unpad
+```text
+aes_key   = MD5(device_key)              # 16 bytes
+aes_iv    = MD5(aes_key || device_key)   # 16 bytes
+plaintext = AES-128-CBC-decrypt(aes_key, aes_iv, ciphertext) + PKCS#7 unpad
 ```
 
-Same derivation as the module docstring on `decrypt-unqlite-ot.py`.
-Decryption itself needs `pycryptodome` (`pip install pycryptodome`). Input
-validation, UnQLite magic checks, and the redacted report writer run without
-it.
+解密步骤依赖 `pycryptodome`（`pip install pycryptodome`）；若未安装，参数校验、UnQLite 文件头检查以及明文字段提取仍可正常运行。
 
-## UnQLite framing (observed)
+## UnQLite 存储格式与已知字段
 
-Values are not a standalone AES blob. After the ASCII key name
-(`ot_config_mac`, `ot_config_token`, …) the file usually holds:
+在 `config.db` 中，`ot_config_*` 记录并非裸 AES 密文，常见排列为：
 
-```
-<keyname><value><crc32-ish 4 bytes><uint32 BE next_key_len>…
+```text
+<keyname><value><4字节校验><uint32 BE next_key_len>...
 ```
 
-The extractor scans for the known names, then looks for a plausible
-`next_key_len` (another `ot_config_*` length, or 8–40) so it can slice the
-value. Short printable runs are treated as already-plaintext. Ciphertext is
-trimmed by a 0–15 byte prefix so the remainder is a multiple of 16, then
-tried with each candidate key.
+工具会扫描以下已知键名并剥离前缀对齐 16 字节块后尝试候选密钥解密（短明文片段直接按明文读取）：
 
-Known keys:
+- `ot_config_did`、`ot_config_mac`、`ot_config_model`、`ot_config_vendor`、`ot_config_country`
+- `ot_config_miio_client_ver`、`ot_config_app_auto_ota_ability`、`ot_config_offline_info`
+- `ot_config_token`、`ot_config_bind_key`、`ot_config_uid`
 
-`ot_config_miio_client_ver`, `ot_config_mac`, `ot_config_vendor`,
-`ot_config_model`, `ot_config_token`, `ot_config_app_auto_ota_ability`,
-`ot_config_offline_info`, `ot_config_uid`, `ot_config_country`,
-`ot_config_bind_key`, `ot_config_did`.
-
-## How to run
+## 使用示例
 
 ```sh
-# 1. Capture a real miio ot config.db (UnQLite magic "unqlite…") via
-#    scripts/ingest-identity.sh. Do not point this at DID 100000001 /
-#    192.168.1.202 unless you have deliberately opened that identity gate.
-#
-# 2. Supply the matching device_key. Either a JSON list of
-#    {src, field, value} records (ascii / hex / base64 spellings are all
-#    tried) or raw bytes:
-
+# 1. 从合法的自用备用设备采集 config.db（切勿对现网主路由 DID 100000001 / 192.168.1.202 操作）
+# 2. 提供包含候选密钥的 JSON 文件（[{src, field, value}]）或单密钥文件：
 python3 scripts/decrypt-unqlite-ot.py path/to/config.db \
   --keys-json /tmp/xh_cfg_decrypt/all_cands.json \
   --extra-key-file /path/to/miot_key \
   --out /tmp/xh_cfg_decrypt/decrypt_report.json
 ```
 
-Exit 0 still writes a report when no key matches (`decrypt_ok` is false).
-`decrypt_ok` is true only when the best candidate scores ≥ 5 (a plausible
-mac / vendor / model decrypt is worth 5; token-ish fields 2; other fields 1).
+不提供候选密钥时也可直接运行，仅提取并以明文方式展示未加密字段（此时报告中 `decrypt_ok` 为 `false`，`attempts_count` 为 `0`）；当最佳候选密钥命中规则评分达到 `>= 5`（如正确解出合法 `mac` / `model` / `vendor`）时，`decrypt_ok` 为 `true`。
 
-Step 2 is optional, and step 1 on its own is a real answer: fields a device
-stored in clear are read without any key at all. So a run with no candidates —
-no `--keys-json`, no `--extra-key-file`, or a `--keys-json` that is not there —
-still reports every field it could read, under `best` with the label
-`(no candidate key: plaintext fields only)`. That pass attempts nothing, so
-`attempts_count` stays `0`, `score` stays `0` and `decrypt_ok` stays false: it
-tells you what is readable, not that a key worked.
+## 安全与脱敏规则
 
-`note` says which of those happened, in one sentence — no records found, no
-candidates supplied, no `pycryptodome` so nothing was attempted, none of the
-*n* candidates matched, or one of them did. It is the only field in the report
-written for a person rather than a parser, so read it against `decrypt_ok`
-rather than instead of it.
-
-The report is created `0600` with `O_NOFOLLOW` on the file and its immediate
-parent, so a planted symlink at the default `/tmp/xh_cfg_decrypt/…` path is
-refused. Token / key / uid / bind fields are redacted, but not identically in
-the two sinks, because the two sinks are not equally protected:
-
-- **the JSON report** keeps a three-character prefix
-  (`PRESENT len=16 prefix=abc…`). That prefix is the reason the file is worth
-  creating `0600` behind an `O_NOFOLLOW` on both the file and its parent.
-- **stdout** gets the field name and the length only
-  (`PRESENT len=16 (prefix in the report only)`). stdout has none of those
-  guards and many more readers — terminal scrollback, a CI job's captured log,
-  `tee`, `script` — and three characters is a third of a 16-character device
-  token. The length plus the fact that `plausible()` accepted the plaintext is
-  what tells you the candidate key worked; neither is a piece of the secret.
-
-Fields that are not secrets (`mac`, `model`, `vendor`, `did`) print in full in
-both, unchanged.
-
-Progress lines on stdout are not the tool's output — the report is. So a closed
-stdout (`… | head -1`) drops the remaining lines and still finishes writing the
-report, rather than ending the run in a `BrokenPipeError` before it. The same
-holds for the notes on stderr (`2>&1 | head -1`, `2>&1 | grep -q …`, a
-supervisor that merges both streams and stops reading), and the exit status
-stays the one the tool chose — `0` when the report was written, `1` for a
-refusal, `2` for usage — rather than the `120` a failed flush at interpreter
-shutdown would otherwise substitute.
-
-Guards that fail fast (no traceback): empty / missing / non-file DB, size
-over 64 MiB, magic that is not `unqlite`, blank CLI paths, oversized
-`--keys-json` / `--extra-key-file`, `--out` that is a directory or a
-symlink.
-
-## What this is not
-
-- Not a dump of a whole OpenWrt / Xiaomi flash image.
-- Not a cab / TLV / handshake decoder.
-- Not a way to recover a key you do not already have. Without the
-  `device_key` for that DID the ciphertext stays ciphertext; the tool only
-  scores candidates you pass in.
+- **无默认现网路径**：数据库路径为必填位置参数，工具不会自行读取任何固定目录或现网设备。
+- **防软链与权限隔离**：输出报告默认以 `0600` 权限创建，并对输出文件及其父目录强制启用 `O_NOFOLLOW`，拒绝写入符号链接或目录。
+- **分级脱敏**：`token`、`bind_key`、`uid` 等敏感字段在标准输出（stdout）仅打印字段长度（`PRESENT len=16`），在 `0600` 报告文件中最多保留 3 字符前缀用于核对；非敏感字段（`mac`、`model`、`vendor`、`did`）完整输出。
+- **输入边界校验**：对空文件、缺失/非普通文件、超过 64 MiB 的文件、非 `unqlite` 魔数文件以及超限候选密钥文件立即拒绝并给出清晰退出码（`0` 写入报告、`1` 拒绝执行、`2` 参数错误）。
