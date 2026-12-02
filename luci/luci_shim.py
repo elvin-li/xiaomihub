@@ -212,6 +212,7 @@ from mesh_view import (  # noqa: E402
 import ble_config  # noqa: E402
 import ha_mqtt  # noqa: E402
 import mesh_role  # noqa: E402
+import unihome_link  # noqa: E402
 
 def _identity_root(default: Path) -> Path:
     """$IDENTITY_DIR, or `default` when the store refuses to open it.
@@ -2217,6 +2218,23 @@ def save_ha_bridge(body: dict) -> dict:
     return ha_mqtt.save_config(body)
 
 
+def unihome_link_state() -> dict:
+    """Public UniHome fast-link (link-tcp / Unix socket) config & sanitized status."""
+    try:
+        return unihome_link.public_payload()
+    except Exception:  # noqa: BLE001
+        cfg = unihome_link.default_config()
+        cfg.pop("key", None)
+        cfg["has_key"] = False
+        cfg["status"] = {}
+        return cfg
+
+
+def save_unihome_link(body: dict) -> dict:
+    """Validate and persist UniHome fast-link config (0600, never echoes key)."""
+    return unihome_link.save_config(body)
+
+
 IDENTITY_HTML = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -2306,6 +2324,7 @@ IDENTITY_HTML = """<!DOCTYPE html>
     <a href="#sec-mesh">Mesh</a>
     <a href="#sec-ble">蓝牙网关</a>
     <a href="#sec-mesh2">Mesh 2.0</a>
+    <a href="#sec-link">UniHome Link</a>
     <a href="#sec-ha">HA MQTT</a>
   </nav>
 </header>
@@ -2428,6 +2447,56 @@ IDENTITY_HTML = """<!DOCTYPE html>
       <button type="button" id="ble-reload">刷新蓝牙状态</button>
     </div>
     <p id="ble-msg" class="msg" role="status" aria-live="polite"></p>
+  </form>
+</section>
+
+<section class="card" id="sec-link" aria-labelledby="link-heading">
+  <h2 id="link-heading"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>UniHome Link 本地直连（link-tcp / Unix Socket）</h2>
+  <p class="hint">原生二进制长连接通道（v1），供 UniHome / Home Assistant 无需安装额外中间件、不经过 MQTT Broker 亚毫秒级直连同步 BLE / BLE Mesh 2.0 设备与反向控制。</p>
+  <form id="link-form" action="/api/unihome-link" method="POST" aria-labelledby="link-heading">
+    <div class="switch-row">
+      <input id="link-enabled" name="enabled" type="checkbox" switch>
+      <label for="link-enabled">启用 UniHome Link 服务（TCP 18089 / Unix Socket）</label>
+    </div>
+    <fieldset>
+      <legend>监听与传输参数</legend>
+      <div class="grid-2">
+        <div class="field">
+          <label for="link-host">TCP 监听地址</label>
+          <input id="link-host" name="host" type="text" maxlength="253" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="link-host-hint" placeholder="0.0.0.0 或 127.0.0.1">
+          <span id="link-host-hint" class="field-hint">容器端口映射推荐 <code>0.0.0.0</code>；宿主机直跑可用 <code>127.0.0.1</code>。</span>
+        </div>
+        <div class="field">
+          <label for="link-port">TCP 端口</label>
+          <input id="link-port" name="tcp_port" type="number" inputmode="numeric" min="0" max="65535" step="1" value="18089" aria-describedby="link-port-hint" required>
+          <span id="link-port-hint" class="field-hint">默认 <code>18089</code>，填 <code>0</code> 关闭 TCP 监听。</span>
+        </div>
+        <div class="field">
+          <label for="link-sock">Unix Socket 路径（可选）</label>
+          <input id="link-sock" name="socket_path" type="text" maxlength="103" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="link-sock-hint" placeholder="/tmp/xiaomihub/link.sock">
+          <span id="link-sock-hint" class="field-hint">同机零开销通道；留空则关闭 Unix Socket。</span>
+        </div>
+        <div class="field">
+          <label for="link-key">共享密钥（可选，留空保持原值）</label>
+          <input id="link-key" name="key" type="password" maxlength="256" autocomplete="new-password" aria-describedby="link-key-hint">
+          <span id="link-key-hint" class="field-hint">HMAC-SHA256 双向认证密钥，以 0600 权限本地保存。</span>
+        </div>
+      </div>
+      <div class="switch-row">
+        <input id="link-unix-auth" name="require_auth_on_unix" type="checkbox" switch>
+        <label for="link-unix-auth">Unix Socket 同样要求共享密钥认证</label>
+      </div>
+      <div class="switch-row">
+        <input id="link-clear-key" name="clear_key" type="checkbox">
+        <label for="link-clear-key">保存时清除已保存的共享密钥（恢复无密钥模式）</label>
+      </div>
+    </fieldset>
+    <p class="status" id="link-status" role="status" aria-live="polite"></p>
+    <div class="row">
+      <button class="primary" type="submit" id="link-save">保存 Link 配置</button>
+      <button type="button" id="link-reload">刷新 Link 状态</button>
+    </div>
+    <p id="link-msg" class="msg" role="status" aria-live="polite"></p>
   </form>
 </section>
 
@@ -2871,8 +2940,99 @@ $('#ha-form').addEventListener('submit', async (ev) => {
   }
 });
 
+function renderLinkStatus(l) {
+  const st = l.status || {};
+  let line = '状态: ' + (l.enabled ? (st.running ? '运行中' : '已启用（待启动）') : '已关闭') +
+    ' · 已连客户端: ' + (st.clients ?? 0) +
+    ' · 已注册设备: ' + (st.devices ?? 0) +
+    ' · 接收控制: ' + (st.commands_rx ?? 0) +
+    ' · 发送帧: ' + (st.frames_tx ?? 0) +
+    ' · 密钥: ' + (l.has_key ? '已存' : '无');
+  if (st.error) line += ' · 提示: ' + st.error;
+  $('#link-status').textContent = line;
+}
+
+async function loadLink() {
+  const l = await (await fetch('/api/unihome-link')).json();
+  $('#link-enabled').checked = !!l.enabled;
+  $('#link-host').value = l.host || '';
+  $('#link-port').value = l.tcp_port ?? 18089;
+  $('#link-sock').value = l.socket_path || '';
+  $('#link-key').value = '';
+  $('#link-clear-key').checked = false;
+  $('#link-unix-auth').checked = !!l.require_auth_on_unix;
+  syncSwitchAria();
+  renderLinkStatus(l);
+}
+
+$('#link-host').addEventListener('input', () => $('#link-host').setCustomValidity(''));
+$('#link-key').addEventListener('input', () => {
+  if ($('#link-key').value) $('#link-clear-key').checked = false;
+});
+$('#link-clear-key').addEventListener('change', () => {
+  if ($('#link-clear-key').checked) $('#link-key').value = '';
+});
+$('#link-reload').addEventListener('click', () => loadLink().catch(() => {}));
+
+$('#link-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const hostInput = $('#link-host');
+  hostInput.setCustomValidity('');
+  const rawPort = $('#link-port').value.trim();
+  const tcpPort = rawPort === '' ? 0 : Number(rawPort);
+  if ($('#link-enabled').checked && !((hostInput.value.trim() && tcpPort > 0) || $('#link-sock').value.trim())) {
+    hostInput.setCustomValidity('启用前请配置有效的 TCP 地址+端口，或 Unix Socket 路径。');
+  }
+  const form = ev.target;
+  if (!form.reportValidity()) return;
+  const btn = $('#link-save');
+  const payload = {
+    enabled: $('#link-enabled').checked,
+    host: hostInput.value.trim(),
+    tcp_port: tcpPort,
+    socket_path: $('#link-sock').value.trim(),
+    key: $('#link-key').value,
+    clear_key: $('#link-clear-key').checked,
+    require_auth_on_unix: $('#link-unix-auth').checked,
+  };
+  btn.disabled = true;
+  $('#link-msg').className = '';
+  $('#link-msg').textContent = '保存 Link 配置中…';
+  try {
+    const r = await fetch(apiUrl('/api/unihome-link'), {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    const j = await r.json();
+    if (j.code === 401) {
+      $('#link-msg').className = 'err';
+      $('#link-msg').textContent = '需要管理密码解锁后才能保存 Link 配置。';
+      promptAuth('请先输入管理密码解锁，再点击「保存 Link 配置」。');
+      return;
+    }
+    const ok = r.ok && !j.error;
+    $('#link-msg').className = ok ? 'ok' : 'err';
+    $('#link-msg').textContent = ok
+      ? '已保存并即时生效（无需重启容器）。'
+      : (j.error || j.msg || '保存失败');
+    if (ok) {
+      $('#link-key').value = '';
+      $('#link-clear-key').checked = false;
+      renderLinkStatus(j);
+      setTimeout(() => loadLink().catch(() => {}), 1500);
+    }
+  } catch (e) {
+    $('#link-msg').className = 'err';
+    $('#link-msg').textContent = String(e);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 load();
 loadBle().then(syncSwitchAria).catch(() => {});
+loadLink().catch(() => {});
 loadHa().catch(() => {});
 </script>
 </body>
@@ -3398,6 +3558,23 @@ class Handler(BaseHTTPRequestHandler):
         log("HA MQTT bridge config written via luci shim")
         self._json(state)
 
+    def _unihome_link_save(self, tok: str, body: dict) -> None:
+        if self._deny_identity_write(tok):
+            return
+        try:
+            state = save_unihome_link(body)
+        except ValueError as exc:
+            msg = str(exc)
+            self._json({"code": 400, "error": msg, "msg": msg}, code=400)
+            return
+        except OSError as exc:
+            msg = f"unihome link config could not be saved: {exc}"
+            access_log(msg)
+            self._json({"code": 503, "error": msg, "msg": msg}, code=503)
+            return
+        log("UniHome link config written via luci shim")
+        self._json(state)
+
     def _ha_mesh_cmd(self, tok: str, body: dict) -> None:
         if self._deny_identity_write(tok):
             return
@@ -3604,6 +3781,9 @@ class Handler(BaseHTTPRequestHandler):
         if api == "api/ha-bridge" and not via_luci:
             self._json(ha_bridge_state())
             return
+        if api == "api/unihome-link" and not via_luci:
+            self._json(unihome_link_state())
+            return
         if not stok_valid(tok):
             self._unauthorized()
             return
@@ -3677,6 +3857,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if api == "api/ha-bridge" and not via_luci:
             self._ha_bridge_save(tok, body)
+            return
+        if api == "api/unihome-link" and not via_luci:
+            self._unihome_link_save(tok, body)
             return
         if api == "api/ha-mesh-cmd" and not via_luci:
             self._ha_mesh_cmd(tok, body)

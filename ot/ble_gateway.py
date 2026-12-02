@@ -623,6 +623,7 @@ class BleGatewayState:
         self.keepalives_sent: int = 0
         self.last_event_ts: int = 0
         self._preload_cache: bool = False
+        self._bt_rpc_db_sig: tuple[int, int] | None = None
         self.pending_proxy_tx: list[bytes] = []
         self.pending_scanner_ops: list[dict] = []
 
@@ -643,6 +644,7 @@ class BleGatewayState:
         self._mesh_rules_inflight.clear()
         self._pending_mesh_rpcs.clear()
         self._pending_get_props.clear()
+        self._bt_rpc_db_sig = None
         self._last_mesh_ctl_req = -999.0
 
     def apply_config(self, cfg: dict) -> tuple[bool, bool]:
@@ -679,10 +681,46 @@ class BleGatewayState:
                 self.pending_scanner_ops.clear()
         return self.enabled != prev_ble, (self.mesh_enabled != prev_mesh or self.mesh_prov_enabled != prev_prov)
 
+    def _sync_mesh_unihome_link(self) -> None:
+        """Pre-register / sync all unicast-mapped Mesh devices into UniHome link."""
+        m = self.mesh
+        if not self.mesh_enabled or not m.devices_by_did:
+            return
+        try:
+            unihome_link.server().register_mesh_devices(
+                [(did, int(getattr(dev, "pdid", 0) or 0)) for did, dev in m.devices_by_did.items()]
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _refresh_mesh_cache_if_updated(self, now: float) -> None:
+        """Reload newly cached Mesh devices from bt_service_rpc.db when file stat changes."""
+        if not self.mesh_enabled or not self._preload_cache:
+            return
+        path = ha_mqtt.bt_service_rpc_db_path()
+        if path is None:
+            return
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return
+        sig = (int(st.st_mtime_ns), int(st.st_size))
+        if sig == self._bt_rpc_db_sig:
+            return
+        self._bt_rpc_db_sig = sig
+        self.preload_mesh_cache(now, db_path=path)
+
     def preload_mesh_cache(self, now: float, *, db_path: Path | None = None) -> int:
         """Seed all cached BLE Mesh nodes & format rules from bt_service_rpc.db."""
         if not self.mesh_enabled:
             return 0
+        eff_path = db_path if db_path is not None else ha_mqtt.bt_service_rpc_db_path()
+        if eff_path is not None:
+            try:
+                st = os.lstat(eff_path)
+                self._bt_rpc_db_sig = (int(st.st_mtime_ns), int(st.st_size))
+            except OSError:
+                pass
         mesh_devs, fmt_rules = ha_mqtt.load_bt_mesh_cache(db_path)
         for rule in fmt_rules:
             pdid = rule.get("pdid")
@@ -690,7 +728,7 @@ class BleGatewayState:
             if isinstance(pdid, int) and not isinstance(pdid, bool) and total > 0 and loaded >= total:
                 self._mesh_rules_fetched.add(pdid)
         added = 0
-        srv = unihome_link.server()
+        new_devs: list[bmp.MeshDevice] = []
         for doc in mesh_devs:
             did = str(doc.get("did") or "").strip()
             if not did or did in self.mesh.devices_by_did:
@@ -698,13 +736,21 @@ class BleGatewayState:
             dev = self.mesh.register_device(doc, now=now, rssi=-75)
             if dev is None:
                 continue
-            srv.publish_mesh_props(
-                did=dev.did,
-                pdid=dev.pdid,
-                rssi=dev.last_rssi,
-                props=[],
-            )
+            new_devs.append(dev)
             added += 1
+        self._sync_mesh_unihome_link()
+        if new_devs:
+            try:
+                srv = unihome_link.server()
+                for dev in new_devs:
+                    srv.publish_mesh_props(
+                        did=dev.did,
+                        pdid=dev.pdid,
+                        rssi=dev.last_rssi,
+                        props=[],
+                    )
+            except Exception:  # noqa: BLE001
+                pass
         if added > 0:
             log(f"preloaded {added} cached BLE Mesh node(s) from bt_service_rpc.db")
         return added
@@ -1164,6 +1210,7 @@ class BleGatewayState:
                         log("Mesh 1.0/2.0 keys loaded in RAM (NetworkID verified; GATT Proxy ready)")
                         if self._preload_cache:
                             self.preload_mesh_cache(now)
+                        self._sync_mesh_unihome_link()
                         out.append(self.build_props_rpc())
                     else:
                         log(f"Mesh ctl_info load failed: {self.mesh.last_error}")
@@ -1182,12 +1229,15 @@ class BleGatewayState:
                         f"mapped Mesh child pdid={dev.pdid} ele={dev.ele_num} "
                         f"type={dev.mesh_type} total_mesh={len(self.mesh.devices_by_did)}"
                     )
-                    unihome_link.server().publish_mesh_props(
-                        did=dev.did,
-                        pdid=dev.pdid,
-                        rssi=dev.last_rssi,
-                        props=[],
-                    )
+                    try:
+                        unihome_link.server().register_mesh_device(
+                            did=dev.did,
+                            pdid=dev.pdid,
+                            rssi=dev.last_rssi,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self._sync_mesh_unihome_link()
                     if dev.last_keepalive <= 0.0 and wall_ts > 0:
                         dev.last_keepalive = now
                         rid = self.next_id()
@@ -1796,10 +1846,12 @@ class BleGatewayState:
             return
         items = self.prov.completed_devices[:]
         self.prov.completed_devices.clear()
+        added_any = False
         for info in items:
             dev = self.mesh.register_device(info, now=now, rssi=-65)
             if dev is None:
                 continue
+            added_any = True
             self._mesh_denied.pop(f"did:{dev.did}", None)
             if dev.mac:
                 self._mesh_denied.pop(f"mac:{dev.mac}", None)
@@ -1818,6 +1870,8 @@ class BleGatewayState:
                 )
             if dev.pdid not in self._mesh_rules_fetched and dev.pdid not in self._mesh_rules_inflight:
                 self._request_mesh_format_rules(dev.pdid, 0, out)
+        if added_any:
+            self._sync_mesh_unihome_link()
 
     def handle_scanner_proxy_msg(self, msg: dict, now: float = 0.0, wall_ts: int = 0) -> list[dict]:
         """Handle one JSON message from `lan/ble_scanner.py` over `:15434`."""
@@ -2227,6 +2281,7 @@ def serve_forever(
     unihome_link.server().reload_config()
     if state.mesh_enabled:
         state.preload_mesh_cache(started_mono)
+        state._sync_mesh_unihome_link()
 
     def _sync_local_sockets() -> None:
         nonlocal udp_sock, mesh_srv, mesh_cli, mesh_buf, last_mesh_cfg_sent
@@ -2386,6 +2441,10 @@ def serve_forever(
                         if state.local_did and not mips_bridge.local_did:
                             mips_bridge.local_did = state.local_did
                         _sync_local_sockets()
+                        if mesh_chg and state.mesh_enabled and state._preload_cache:
+                            state.preload_mesh_cache(now)
+                        if state.mesh_enabled and state.mesh.devices_by_did:
+                            state._sync_mesh_unihome_link()
                         if ble_chg or mesh_chg:
                             state.props_acked = False
                             last_props_sent = now
@@ -2539,6 +2598,9 @@ def serve_forever(
 
                     snap = _status_snap()
                     if snap != last_snap or (now - last_status_flush) >= _STATUS_FLUSH_S:
+                        if (now - last_status_flush) >= _STATUS_FLUSH_S:
+                            _guarded("mesh cache refresh", state._refresh_mesh_cache_if_updated, now)
+                            snap = _status_snap()
                         _publish_status(state, running=bool(state.enabled or state.mesh_enabled), connected=True)
                         last_snap = snap
                         last_status_flush = now

@@ -27,6 +27,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -798,6 +799,93 @@ class UniHomeLinkServer:
         if wake:
             self._wake()
 
+    def register_mesh_device(self, *, did: str, pdid: int = 0, rssi: int = -128) -> None:
+        did_s = did.strip() if isinstance(did, str) else (str(did) if isinstance(did, int) and not isinstance(did, bool) else "")
+        if not did_s or _is_offline():
+            return
+        pdid_i = int(pdid) if isinstance(pdid, int) and not isinstance(pdid, bool) and pdid > 0 else 0
+        rssi_i = int(rssi) if isinstance(rssi, int) and not isinstance(rssi, bool) else -128
+        extra: dict[str, Any] = {"rssi": rssi_i}
+        if pdid_i:
+            extra["pdid"] = pdid_i
+        wake = False
+        with self._lock:
+            if not self._cfg["enabled"]:
+                return
+            dev, is_new = self._ensure_device_locked(
+                did=did_s,
+                model=f"miot.mesh.{pdid_i}" if pdid_i else "miot.mesh",
+                name=f"Mesh {pdid_i}" if pdid_i else "Mesh Device",
+                protocol="mesh",
+                writable=True,
+                extra=extra,
+            )
+            was_offline = not dev.online
+            dev.online = True
+            if is_new:
+                self._broadcast_locked(DEVICES, [d.to_record() for d in self._devices.values()])
+                wake = True
+            elif was_offline:
+                self._broadcast_locked(AVAIL, [[dev.ref, True]])
+                wake = True
+        if wake:
+            self._wake()
+
+    def register_mesh_devices(self, entries: Iterable[tuple[str, int]]) -> int:
+        if _is_offline():
+            return 0
+        count = 0
+        wake = False
+        with self._lock:
+            if not self._cfg["enabled"]:
+                return 0
+            devices_changed = False
+            avail_updates: list[list[Any]] = []
+            seen_avail: set[int] = set()
+            for item in entries:
+                if not isinstance(item, (tuple, list)) or len(item) < 2:
+                    continue
+                raw_did, raw_pdid = item[0], item[1]
+                if isinstance(raw_did, str):
+                    did_s = raw_did.strip()
+                elif isinstance(raw_did, int) and not isinstance(raw_did, bool):
+                    did_s = str(raw_did)
+                else:
+                    continue
+                if not did_s:
+                    continue
+                if did_s not in self._devices and len(self._devices) >= _MAX_DEVICES:
+                    break
+                pdid_i = int(raw_pdid) if isinstance(raw_pdid, int) and not isinstance(raw_pdid, bool) and raw_pdid > 0 else 0
+                extra: dict[str, Any] = {"pdid": pdid_i} if pdid_i else {}
+                dev, is_new = self._ensure_device_locked(
+                    did=did_s,
+                    model=f"miot.mesh.{pdid_i}" if pdid_i else "miot.mesh",
+                    name=f"Mesh {pdid_i}" if pdid_i else "Mesh Device",
+                    protocol="mesh",
+                    writable=True,
+                    extra=extra or None,
+                )
+                was_offline = not dev.online
+                dev.online = True
+                if is_new:
+                    devices_changed = True
+                    count += 1
+                elif was_offline:
+                    if dev.ref not in seen_avail:
+                        seen_avail.add(dev.ref)
+                        avail_updates.append([dev.ref, True])
+                    count += 1
+            if devices_changed:
+                self._broadcast_locked(DEVICES, [d.to_record() for d in self._devices.values()])
+                wake = True
+            if avail_updates:
+                self._broadcast_locked(AVAIL, avail_updates)
+                wake = True
+        if wake:
+            self._wake()
+        return count
+
     def publish_mibeacon(
         self,
         *,
@@ -861,6 +949,7 @@ class UniHomeLinkServer:
     ) -> None:
         if not did or _is_offline():
             return
+        wake = False
         with self._lock:
             if not self._cfg["enabled"]:
                 return
@@ -886,15 +975,18 @@ class UniHomeLinkServer:
                     val = p.get("value")
                     dev.props[(siid, piid)] = val
                     updates.append([dev.ref, siid, piid, val])
-            if isinstance(rssi, int) and not isinstance(rssi, bool):
+            if (props or events) and isinstance(rssi, int) and not isinstance(rssi, bool):
                 dev.props[(SENSOR_SIID, SENSOR_PIIDS["rssi"])] = rssi
                 updates.append([dev.ref, SENSOR_SIID, SENSOR_PIIDS["rssi"], rssi])
             if is_new:
                 self._broadcast_locked(DEVICES, [d.to_record() for d in self._devices.values()])
+                wake = True
             elif was_offline:
                 self._broadcast_locked(AVAIL, [[dev.ref, True]])
+                wake = True
             if updates:
                 self._broadcast_locked(PROPS, updates)
+                wake = True
             for ev in events or ():
                 siid, eiid = ev.get("siid"), ev.get("eiid")
                 if (
@@ -905,7 +997,9 @@ class UniHomeLinkServer:
                 ):
                     args = ev.get("arguments")
                     self._broadcast_locked(EVENT, [dev.ref, siid, eiid, list(args) if isinstance(args, list) else []])
-        self._wake()
+                    wake = True
+        if wake:
+            self._wake()
 
     def set_bridge_online(self, online: bool) -> None:
         with self._lock:
@@ -939,7 +1033,10 @@ class UniHomeLinkServer:
                 with self._lock:
                     self._unix_path_bound = sp
             except OSError as exc:
-                _link_log(f"unix listener failed ({type(exc).__name__})")
+                err = f"unix listener failed ({type(exc).__name__})"
+                with self._lock:
+                    self._last_error = err
+                _link_log(err)
         port = int(cfg.get("tcp_port") or 0)
         host = str(cfg.get("host") or "").strip()
         if host and (port > 0 or cfg.get("_allow_ephemeral_port")):
@@ -955,13 +1052,22 @@ class UniHomeLinkServer:
                 with self._lock:
                     self._tcp_port_bound = ts.getsockname()[1]
             except OSError as exc:
-                _link_log(f"tcp listener failed ({type(exc).__name__})")
+                err = f"tcp listener failed ({type(exc).__name__})"
+                with self._lock:
+                    self._last_error = err
+                _link_log(err)
+        if not listeners:
+            with self._lock:
+                if not self._last_error:
+                    self._last_error = "no listener configured"
         return listeners
 
     def _serve_loop(self, cfg: dict[str, Any], stop: threading.Event, wake_r: socket.socket) -> None:
         sel = selectors.DefaultSelector()
         listeners: list[socket.socket] = []
         clients: dict[socket.socket, _ClientConn] = {}
+        with self._lock:
+            self._last_error = ""
         try:
             sel.register(wake_r, selectors.EVENT_READ, data=("wake", False))
             with self._lock:
@@ -1005,7 +1111,10 @@ class UniHomeLinkServer:
             _link_log(f"server loop error ({type(exc).__name__})")
         finally:
             self._started_ev.set()
-            for s in list(clients):
+            bye = encode_frame(BYE, 0)
+            for s, cli in list(clients.items()):
+                if cli.state == "ready" and not cli.wbuf:
+                    self._send_best_effort(cli, bye)
                 self._drop_client(sel, s, clients)
             for ls in listeners:
                 try:
@@ -1047,6 +1156,10 @@ class UniHomeLinkServer:
         if not is_unix:
             try:
                 cs.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            try:
+                cs.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             except OSError:
                 pass
         cli = _ClientConn(cs, unix=is_unix)
@@ -1384,6 +1497,8 @@ def save_config(body: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("invalid enabled")
         cur["enabled"] = en
     if "host" in body:
+        if body["host"] is not None and not isinstance(body["host"], str):
+            raise ValueError("invalid host")
         h = _clean_text(body["host"], 253)
         if h and (h.startswith("-") or not _HOST_RE.fullmatch(h)):
             raise ValueError("invalid host")
@@ -1394,19 +1509,31 @@ def save_config(body: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("invalid tcp_port")
         cur["tcp_port"] = p
     if "socket_path" in body:
+        if body["socket_path"] is not None and not isinstance(body["socket_path"], str):
+            raise ValueError("invalid socket_path")
         sp = _clean_text(body["socket_path"], 103)
         if sp and not sp.startswith("/"):
             raise ValueError("invalid socket_path")
         cur["socket_path"] = sp
-    if body.get("clear_key"):
+    clear_key = False
+    if "clear_key" in body:
+        ck = _parse_bool(body["clear_key"])
+        if ck is None:
+            raise ValueError("invalid clear_key")
+        clear_key = ck
+    if clear_key:
         cur["key"] = ""
     elif "key" in body and isinstance(body["key"], str) and body["key"]:
-        cur["key"] = _CTRL_RE.sub("", body["key"])[:256]
+        cleaned_key = _CTRL_RE.sub("", body["key"])[:256]
+        if cleaned_key:
+            cur["key"] = cleaned_key
     if "require_auth_on_unix" in body:
         rau = _parse_bool(body["require_auth_on_unix"])
         if rau is None:
             raise ValueError("invalid require_auth_on_unix")
         cur["require_auth_on_unix"] = rau
+    if cur["enabled"] and not ((cur["host"] and cur["tcp_port"] > 0) or cur["socket_path"]):
+        raise ValueError("enabled link requires TCP host+port or socket_path")
     _atomic_write_0600(config_path(), cur)
     return server().reload_config()
 

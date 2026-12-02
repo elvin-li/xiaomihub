@@ -21,7 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SHIM = ROOT / "luci" / "luci_shim.py"
 
-PAGE_LIMIT = 40 * 1024
+PAGE_LIMIT = 48 * 1024
 
 OLD_IDS = frozenset({
     "auth-box", "auth-btn", "auth-form", "auth-heading", "auth-msg", "auth-pwd",
@@ -42,14 +42,19 @@ OLD_IDS = frozenset({
 ALLOWED_NEW_IDS = frozenset({
     "id-did", "id-model", "id-vendor", "id-mac", "id-source-host",
     "id-miot-key", "id-token", "id-luci-pwd", "id-bound",
-    "sec-identity", "sec-mesh", "sec-ble", "sec-mesh2", "sec-ha",
+    "sec-identity", "sec-mesh", "sec-ble", "sec-mesh2", "sec-link", "sec-ha",
     "id-miot-key-hint", "id-token-hint", "id-luci-pwd-hint",
+    "link-clear-key", "link-enabled", "link-form", "link-heading", "link-host",
+    "link-host-hint", "link-key", "link-key-hint", "link-msg", "link-port",
+    "link-port-hint", "link-reload", "link-save", "link-sock", "link-sock-hint",
+    "link-status", "link-unix-auth",
 })
 
 FORMS = {
     "auth-form": ("POST", None),
     "f": ("POST", "/api/save"),
     "ble-form": ("POST", "/api/ble-gateway"),
+    "link-form": ("POST", "/api/unihome-link"),
     "ha-form": ("POST", "/api/ha-bridge"),
 }
 
@@ -83,6 +88,13 @@ CONTROLS = {
     ("ha-form", "tls"): {"type": "checkbox", "switch": ""},
     ("ha-form", "discovery_prefix"): {"type": "text", "required": "", "autocomplete": "off", "autocorrect": "off", "autocapitalize": "none", "spellcheck": "false", "maxlength": "64", "pattern": "[A-Za-z0-9_-]{1,64}", "value": "homeassistant"},
     ("ha-form", "topic_prefix"): {"type": "text", "required": "", "autocomplete": "off", "autocorrect": "off", "autocapitalize": "none", "spellcheck": "false", "maxlength": "64", "pattern": "[A-Za-z0-9_-]{1,64}", "value": "xiaomihub"},
+    ("link-form", "enabled"): {"type": "checkbox", "switch": ""},
+    ("link-form", "host"): {"type": "text", "autocomplete": "off", "autocorrect": "off", "autocapitalize": "none", "spellcheck": "false", "maxlength": "253"},
+    ("link-form", "tcp_port"): {"type": "number", "required": "", "inputmode": "numeric", "min": "0", "max": "65535", "step": "1", "value": "18089"},
+    ("link-form", "socket_path"): {"type": "text", "autocomplete": "off", "autocorrect": "off", "autocapitalize": "none", "spellcheck": "false", "maxlength": "103"},
+    ("link-form", "key"): {"type": "password", "autocomplete": "new-password", "maxlength": "256"},
+    ("link-form", "require_auth_on_unix"): {"type": "checkbox", "switch": ""},
+    ("link-form", "clear_key"): {"type": "checkbox"},
 }
 
 # button id -> (enclosing form id, type)
@@ -94,6 +106,8 @@ BUTTONS = {
     "show-auth": ("f", "button"),
     "ble-save": ("ble-form", "submit"),
     "ble-reload": ("ble-form", "button"),
+    "link-save": ("link-form", "submit"),
+    "link-reload": ("link-form", "button"),
     "ha-save": ("ha-form", "submit"),
     "ha-reload": ("ha-form", "button"),
 }
@@ -106,7 +120,10 @@ SELECTORS = frozenset({
     "#ble-reload", "#ble-rssi", "#ble-save", "#ble-status", "#f", "#flags",
     "#ha-disc", "#ha-enabled", "#ha-form", "#ha-host", "#ha-msg", "#ha-pass",
     "#ha-port", "#ha-reload", "#ha-save", "#ha-status", "#ha-tls", "#ha-topic",
-    "#ha-user", "#id-save", "#mesh-enabled", "#mesh-filter", "#mesh-flags",
+    "#ha-user", "#id-save", "#link-clear-key", "#link-enabled", "#link-form",
+    "#link-host", "#link-key", "#link-msg", "#link-port", "#link-reload",
+    "#link-save", "#link-sock", "#link-status", "#link-unix-auth",
+    "#mesh-enabled", "#mesh-filter", "#mesh-flags",
     "#mesh-prov-enabled", "#mesh-reconn", "#mesh-reset", "#mesh-rssi",
     "#mesh-status", "#msg", "#reload", "#show-auth",
     "[name=bound]", "[name=luci_password]", "[name=miot_key]", "[name=token]",
@@ -115,7 +132,9 @@ NAME_LOOP = "['did','model','vendor','mac','source_host']"
 EVENTS = frozenset({
     ("#auth-form", "submit"), ("#ble-form", "submit"), ("#ble-reload", "click"),
     ("#f", "submit"), ("#ha-form", "submit"), ("#ha-host", "input"),
-    ("#ha-reload", "click"), ("#mesh-reset", "click"), ("#reload", "click"),
+    ("#ha-reload", "click"), ("#link-clear-key", "change"),
+    ("#link-form", "submit"), ("#link-host", "input"), ("#link-key", "input"),
+    ("#link-reload", "click"), ("#mesh-reset", "click"), ("#reload", "click"),
     ("#show-auth", "click"),
 })
 FETCH_CALLS = (
@@ -127,36 +146,41 @@ FETCH_CALLS = (
     "fetch(apiUrl('/api/ble-gateway'), {",
     "fetch('/api/ha-bridge')",
     "fetch(apiUrl('/api/ha-bridge'), {",
+    "fetch('/api/unihome-link')",
+    "fetch(apiUrl('/api/unihome-link'), {",
 )
 RESPONSE_FIELDS = frozenset({
-    "authed_count", "bleak_available", "bound", "cap_detected", "code",
-    "commands_rx", "connected", "discovery_prefix", "enabled",
-    "entities_discovered", "error", "events_sent", "has_key",
-    "has_luci_password", "has_password", "has_token", "host", "join_gate",
-    "keepalive_s", "keepalives_sent", "mesh_cmds_sent", "mesh_dev_count",
-    "mesh_enabled", "mesh_error", "mesh_events_sent", "mesh_keys_ready",
-    "mesh_prov_count", "mesh_prov_enabled", "mesh_prov_error",
-    "mesh_prov_stage", "mesh_proxy_connected", "mesh_proxy_count",
-    "mesh_proxy_filter", "mesh_proxy_rssi", "mesh_proxy_rssi_min",
-    "mesh_reason", "mesh_reconnect_s", "mesh_role", "mesh_rx_pdus",
-    "mesh_tx_pdus", "mesh_unprov_count", "msg", "offline_s", "port",
-    "published", "rssi_min", "running", "scanner_active", "scanner_error",
-    "scanner_frames_tx", "status", "tls", "token", "topic_prefix", "username",
+    "authed_count", "bleak_available", "bound", "cap_detected", "clients",
+    "code", "commands_rx", "connected", "devices", "discovery_prefix",
+    "enabled", "entities_discovered", "error", "events_sent", "frames_tx",
+    "has_key", "has_luci_password", "has_password", "has_token", "host",
+    "join_gate", "keepalive_s", "keepalives_sent", "mesh_cmds_sent",
+    "mesh_dev_count", "mesh_enabled", "mesh_error", "mesh_events_sent",
+    "mesh_keys_ready", "mesh_prov_count", "mesh_prov_enabled",
+    "mesh_prov_error", "mesh_prov_stage", "mesh_proxy_connected",
+    "mesh_proxy_count", "mesh_proxy_filter", "mesh_proxy_rssi",
+    "mesh_proxy_rssi_min", "mesh_reason", "mesh_reconnect_s", "mesh_role",
+    "mesh_rx_pdus", "mesh_tx_pdus", "mesh_unprov_count", "msg", "offline_s",
+    "port", "published", "require_auth_on_unix", "rssi_min", "running",
+    "scanner_active", "scanner_error", "scanner_frames_tx", "socket_path",
+    "status", "tcp_port", "tls", "token", "topic_prefix", "username",
 })
-# The two POST payload objects the script builds, key by key, in order.
+# The three POST payload objects the script builds, key by key, in order.
 PAYLOAD_KEYS = (
     "enabled", "rssi_min", "keepalive_s", "offline_s", "mesh_enabled",
     "mesh_prov_enabled", "mesh_proxy_rssi_min", "mesh_reconnect_s",
     "mesh_proxy_filter",
     "enabled", "host", "port", "username", "password", "tls",
     "discovery_prefix", "topic_prefix",
+    "enabled", "host", "tcp_port", "socket_path", "key", "clear_key",
+    "require_auth_on_unix",
 )
 # Status-code handling, in source order: 0 logs in, 401 asks for the admin
 # password, 403 and 503 are refusals the Mesh reset reports as failures.
 STATUS_TESTS = (
     "r.ok", "j.code === 0", "j.code === 401", "r.ok", "j.code !== 403",
     "j.code !== 503", "j.code === 401", "r.ok", "j.code === 401", "r.ok",
-    "j.code === 401", "r.ok",
+    "j.code === 401", "r.ok", "j.code === 401", "r.ok",
 )
 # The login hash and the stok URL helper are security code: byte-frozen.
 FROZEN_FUNCTIONS = {
@@ -167,7 +191,7 @@ FROZEN_FUNCTIONS = {
 PAGE_MUST_CONTAIN = (
     "填写身份", "重置 Mesh", "identity/current", "管理密码",
     'name="did"', 'name="luci_password"', "ble-enabled", "mesh-enabled",
-    "/api/ble-gateway", "/api/ha-bridge", "/api/save", "/api/mesh-reset",
+    "/api/ble-gateway", "/api/ha-bridge", "/api/unihome-link", "/api/save", "/api/mesh-reset",
 )
 # "XiaomiHub" is the factory admin password: it must never be on the page.
 PAGE_MUST_NOT_CONTAIN = ("allow_production", "XiaomiHub", "100000001")
@@ -322,8 +346,8 @@ class IdentityPageContractTests(unittest.TestCase):
         self.assertEqual(len(calls), len(FETCH_CALLS))
         for want, got in zip(FETCH_CALLS, calls):
             self.assertIn(want, got)
-        self.assertEqual(js.count("method: 'POST'"), 5)
-        self.assertEqual(js.count("headers: {'Content-Type': 'application/json'}"), 4)
+        self.assertEqual(js.count("method: 'POST'"), 6)
+        self.assertEqual(js.count("headers: {'Content-Type': 'application/json'}"), 5)
         self.assertIn("JSON.stringify({ username: 'admin', nonce, password: hash })", js)
         self.assertIn("JSON.stringify(body)", js)
         self.assertIn("JSON.stringify(payload)", js)
@@ -332,7 +356,7 @@ class IdentityPageContractTests(unittest.TestCase):
 
     def test_script_reads_and_writes_the_same_fields(self):
         js = self.p.script
-        self.assertEqual(set(re.findall(r"\b(?:s|b|st|h|j)\.(\w+)", js)), RESPONSE_FIELDS)
+        self.assertEqual(set(re.findall(r"\b(?:s|b|st|h|l|j)\.(\w+)", js)), RESPONSE_FIELDS)
         self.assertEqual(tuple(re.findall(r"^\s{4}(\w+): ", js, re.M)), PAYLOAD_KEYS)
         self.assertEqual(
             tuple(re.findall(r"j\.code === \d+|j\.code !== \d+|r\.ok", js)), STATUS_TESTS

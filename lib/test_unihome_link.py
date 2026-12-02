@@ -1,6 +1,7 @@
 """Offline unit tests for lib/unihome_link.py (native UniHome link v1 server)."""
 from __future__ import annotations
 
+import json
 import os
 import secrets
 import socket
@@ -138,13 +139,26 @@ class TestUnihomeLinkConfig(unittest.TestCase):
 
         for bad in (
             {"host": "-bad-host"},
+            {"host": 123},
             {"tcp_port": 70000},
             {"tcp_port": True},
             {"socket_path": "relative/path.sock"},
+            {"socket_path": 123},
             {"enabled": "maybe"},
+            {"clear_key": "maybe"},
+            {"enabled": True, "host": "", "tcp_port": 0, "socket_path": ""},
         ):
             with self.assertRaises(ValueError):
                 ul.save_config(bad)
+
+    def test_clear_key_false_and_ctrl_only_key_preserve_secret(self) -> None:
+        ul.save_config({"enabled": False, "key": "keep-me-123"})
+        st1 = ul.save_config({"clear_key": "false"})
+        self.assertTrue(st1["has_key"])
+        st2 = ul.save_config({"key": "\r\n\t"})
+        self.assertTrue(st2["has_key"])
+        raw = json.loads(self.cfg_file.read_text(encoding="utf-8"))
+        self.assertEqual(raw["key"], "keep-me-123")
 
 
 class TestUnihomeLinkServer(unittest.TestCase):
@@ -422,6 +436,182 @@ class TestUnihomeLinkServer(unittest.TestCase):
             self.assertEqual(mesh_dids["200000202"][2:6], ["linju.switch.sw0a01", "餐厅灯带", "mesh", True])
             self.assertEqual(mesh_dids["200000202"][6]["room"], "餐厅")
             self.assertIn("linju-sw0a01", mesh_dids["200000202"][6]["urn"])
+
+    def test_stop_sends_bye_to_ready_clients(self) -> None:
+        srv = ul.UniHomeLinkServer({
+            "enabled": True,
+            "host": "127.0.0.1",
+            "tcp_port": 0,
+            "_allow_ephemeral_port": True,
+            "socket_path": "",
+            "key": "",
+            "require_auth_on_unix": False,
+            "server_name": "xh-bye",
+        })
+        self.addCleanup(srv.stop)
+        self.assertTrue(srv.start())
+        port = srv.bound_tcp_port
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+            dec, _ = _handshake(s)
+            srv.stop()
+            ftype, seq, _body = _recv_frame(s, dec)
+            self.assertEqual((ftype, seq), (ul.BYE, 0))
+
+    def test_register_mesh_device_and_batch_register_mesh_devices(self) -> None:
+        db_path = Path(self._tmp.name) / "devInfo_mesh.db"
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(
+                "CREATE TABLE device_v4("
+                "did TEXT NOT NULL PRIMARY KEY, dev_name TEXT, room_name TEXT, "
+                "model TEXT, pdid TEXT, urn TEXT, connect_type TEXT, online TEXT)"
+            )
+            rows = [
+                (
+                    '"blt.3.bleonly"',
+                    '"门窗传感器"',
+                    '"玄关"',
+                    '"isa.magnet.dw2hl"',
+                    '"2443"',
+                    '"urn:miot-spec-v2:device:magnet-sensor:0000A016:isa-dw2hl:1"',
+                    "6",
+                    "true",
+                ),
+                (
+                    '"200001001"',
+                    '"主卧筒灯"',
+                    '"主卧"',
+                    '"yeelink.light.ml2"',
+                    '"3169"',
+                    '"urn:miot-spec-v2:device:light:0000A001:yeelink-ml2:1"',
+                    "16",
+                    "false",
+                ),
+                (
+                    '"200001002"',
+                    '"书房开关"',
+                    '"书房"',
+                    '"linju.switch.sw0a01"',
+                    '"12261"',
+                    '"urn:miot-spec-v2:device:switch:0000A003:linju-sw0a01:1"',
+                    "16",
+                    "true",
+                ),
+            ]
+            conn.executemany("INSERT INTO device_v4 VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
+            conn.commit()
+        finally:
+            conn.close()
+
+        cmds: list[dict] = []
+        srv = ul.UniHomeLinkServer({
+            "enabled": True,
+            "host": "127.0.0.1",
+            "tcp_port": 0,
+            "_allow_ephemeral_port": True,
+            "socket_path": "",
+            "key": "",
+            "require_auth_on_unix": False,
+            "server_name": "xh-mesh-batch",
+            "devinfo_db": str(db_path),
+        })
+        srv.set_mesh_command_handler(lambda rpc: (cmds.append(rpc), True)[1])
+        self.addCleanup(srv.stop)
+        self.assertTrue(srv.start())
+        port = srv.bound_tcp_port
+
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+            dec, _ = _handshake(s)
+            s.sendall(ul.encode_frame(ul.SUB, 1, None))
+            ftype, seq, snap = _recv_frame(s, dec)
+            self.assertEqual((ftype, seq), (ul.RESULT, 1))
+            # Only connect_type == 6 is pre-seeded by _sync_devinfo_locked
+            self.assertEqual({rec[1] for rec in snap["devices"]}, {"blt.3.bleonly"})
+
+            # 1) Single register_mesh_device enriches from devInfo.db (ignoring devInfo offline=false)
+            srv.register_mesh_device(did="200001001", pdid=3169, rssi=-62)
+            ftype, seq, devs_body = _recv_frame(s, dec)
+            self.assertEqual((ftype, seq), (ul.DEVICES, 0))
+            by_did = {rec[1]: rec for rec in devs_body}
+            self.assertIn("200001001", by_did)
+            rec1 = by_did["200001001"]
+            self.assertEqual(rec1[2:6], ["yeelink.light.ml2", "主卧筒灯", "mesh", True])
+            self.assertTrue(rec1[6]["writable"])
+            self.assertEqual(rec1[6]["room"], "主卧")
+            self.assertIn("yeelink-ml2", rec1[6]["urn"])
+
+            # Immediate SET command routes to _mesh_cmd_handler before any publish_mesh_props
+            mesh1_ref = rec1[0]
+            s.sendall(ul.encode_frame(ul.SET, 2, [[mesh1_ref, 2, 1, True]]))
+            got_set1 = _recv_frames(s, dec, 2)
+            by_t1 = {f[0]: f for f in got_set1}
+            self.assertEqual(by_t1[ul.RESULT], (ul.RESULT, 2, [0]))
+            self.assertEqual(by_t1[ul.PROPS], (ul.PROPS, 0, [[mesh1_ref, 2, 1, True]]))
+            self.assertEqual(len(cmds), 1)
+            self.assertEqual(cmds[0]["method"], "set_properties")
+            self.assertEqual(cmds[0]["params"], [{"did": "200001001", "siid": 2, "piid": 1, "value": True}])
+
+            # 2) Batch register_mesh_devices: 34 total Mesh devices (1 already registered + 33 new + empties)
+            tx_before = srv.public_state()["status"]["frames_tx"]
+            batch = [("", 999), ("   ", 0), ("200001001", 3169), ("200001002", 12261)] + [
+                (f"200001{idx:03d}", 6657 if idx % 2 else 0) for idx in range(3, 35)
+            ]
+            registered_n = srv.register_mesh_devices(batch)
+            self.assertEqual(registered_n, 33)
+            tx_after = srv.public_state()["status"]["frames_tx"]
+            # Exactly ONE broadcast frame (DEVICES) emitted for the entire 33-new-device batch!
+            self.assertEqual(tx_after - tx_before, 1)
+
+            ftype, seq, batch_devs = _recv_frame(s, dec)
+            self.assertEqual((ftype, seq), (ul.DEVICES, 0))
+            all_by_did = {rec[1]: rec for rec in batch_devs}
+            self.assertEqual(len(all_by_did), 35)  # 1 BLE + 34 Mesh
+
+            rec2 = all_by_did["200001002"]
+            self.assertEqual(rec2[2:6], ["linju.switch.sw0a01", "书房开关", "mesh", True])
+            self.assertTrue(rec2[6]["writable"])
+            self.assertEqual(rec2[6]["room"], "书房")
+            self.assertIn("linju-sw0a01", rec2[6]["urn"])
+
+            # Uncataloged Mesh entries get clean placeholders and writable=True
+            self.assertEqual(all_by_did["200001003"][2:6], ["miot.mesh.6657", "Mesh 6657", "mesh", True])
+            self.assertTrue(all_by_did["200001003"][6]["writable"])
+            self.assertEqual(all_by_did["200001004"][2:6], ["miot.mesh", "Mesh Device", "mesh", True])
+            self.assertTrue(all_by_did["200001004"][6]["writable"])
+
+            # Idempotent re-run emits ZERO frames and returns 0
+            self.assertEqual(srv.register_mesh_devices(batch), 0)
+            self.assertEqual(srv.public_state()["status"]["frames_tx"], tx_after)
+
+            # Immediate SET on batch-registered Mesh devices routes straight to _mesh_cmd_handler
+            mesh2_ref = rec2[0]
+            s.sendall(ul.encode_frame(ul.SET, 3, [[mesh2_ref, 2, 1, False], ["200001034", 2, 1, True]]))
+            got_set2 = _recv_frames(s, dec, 2)
+            by_t2 = {f[0]: f for f in got_set2}
+            self.assertEqual(by_t2[ul.RESULT], (ul.RESULT, 3, [0, 0]))
+            self.assertEqual(len(cmds), 3)
+            self.assertEqual(cmds[1]["params"], [{"did": "200001002", "siid": 2, "piid": 1, "value": False}])
+            self.assertEqual(cmds[2]["params"], [{"did": "200001034", "siid": 2, "piid": 1, "value": True}])
+
+            # Flipping two offline Mesh devices online in one batch emits a SINGLE AVAIL frame
+            with srv._lock:
+                srv._devices["200001002"].online = False
+                srv._devices["200001003"].online = False
+            tx_pre_avail = srv.public_state()["status"]["frames_tx"]
+            self.assertEqual(
+                srv.register_mesh_devices([("200001002", 12261), ("200001003", 6657)]),
+                2,
+            )
+            self.assertEqual(srv.public_state()["status"]["frames_tx"] - tx_pre_avail, 1)
+            ftype, seq, avail_body = _recv_frame(s, dec)
+            self.assertEqual(
+                (ftype, seq, avail_body),
+                (ul.AVAIL, 0, [[mesh2_ref, True], [all_by_did["200001003"][0], True]]),
+            )
+
+        # Offline env blocks registration cleanly
+        with mock.patch.dict(os.environ, {"XH_OFFLINE": "1"}):
+            self.assertEqual(srv.register_mesh_devices([("200009999", 3169)]), 0)
 
 
 if __name__ == "__main__":

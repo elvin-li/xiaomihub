@@ -98,6 +98,10 @@ PY
 
   XH_CENTRAL_CERT_DIR="$ROOT/data/local/central_service" \
     "$ROOT/scripts/ensure-central-certs.sh"
+
+  if [ ! -e data/local/unihome-link.json ] && [ ! -h data/local/unihome-link.json ]; then
+    (umask 077 && printf '{"enabled":true,"host":"0.0.0.0","key":"","require_auth_on_unix":false,"server_name":"xiaomihub","socket_path":"/tmp/xiaomihub/link.sock","tcp_port":18089}\n' > data/local/unihome-link.json)
+  fi
 }
 
 build_image() {

@@ -7,6 +7,7 @@ import os
 import signal
 import socket
 import socketserver
+import stat
 import subprocess
 import sys
 import tempfile
@@ -4223,6 +4224,232 @@ class ReplyEncodingTests(unittest.TestCase):
         body = resp.read()
         self.assertEqual(resp.status, 500)
         self.assertEqual(json.loads(body).get("code"), 500)
+
+
+class UnihomeLinkRouteTests(unittest.TestCase):
+    def setUp(self):
+        import unihome_link
+
+        self._ul = unihome_link
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        ident = Path(self.tmp.name) / "identity"
+        ident.mkdir()
+        (ident / "dinfo.json").write_text(
+            json.dumps({
+                "did": "1990000423",
+                "model": "xiaomi.router.rd08",
+                "mac": "02:00:00:00:04:23",
+                "bound": False,
+            }),
+            encoding="utf-8",
+        )
+        (ident / "secrets.json").write_text("{}\n", encoding="utf-8")
+        self.cfg_path = Path(self.tmp.name) / "unihome-link.json"
+
+        self.addCleanup(_restore_env, "IDENTITY_DIR", os.environ.get("IDENTITY_DIR"))
+        self.addCleanup(
+            _restore_env,
+            "XH_UNIHOME_LINK_CONFIG_PATH",
+            os.environ.get("XH_UNIHOME_LINK_CONFIG_PATH"),
+        )
+        self.addCleanup(
+            _restore_env,
+            "XH_UNIHOME_LINK_OFFLINE",
+            os.environ.get("XH_UNIHOME_LINK_OFFLINE"),
+        )
+        os.environ["XH_UNIHOME_LINK_CONFIG_PATH"] = str(self.cfg_path)
+        os.environ["XH_UNIHOME_LINK_OFFLINE"] = "1"
+
+        def _reset_singleton():
+            self._ul.close()
+            self._ul._GLOBAL_SERVER = None
+
+        _reset_singleton()
+        self.addCleanup(_reset_singleton)
+
+        self.mod = _load_shim(ident)
+        self.httpd = self.mod.BoundedHTTPServer(("127.0.0.1", 0), self.mod.Handler)
+        Thread(
+            target=self.httpd.serve_forever,
+            kwargs={"poll_interval": 0.02},
+            daemon=True,
+        ).start()
+        self.addCleanup(self.httpd.server_close)
+        self.addCleanup(self.httpd.shutdown)
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        body: dict | None = None,
+        headers: dict | None = None,
+    ) -> tuple[int, dict]:
+        conn = HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=3)
+        try:
+            hdrs = dict(headers or {})
+            raw = None
+            if body is not None:
+                raw = json.dumps(body).encode("utf-8")
+                hdrs.setdefault("Content-Type", "application/json")
+            conn.request(method, path, body=raw, headers=hdrs)
+            resp = conn.getresponse()
+            data = json.loads(resp.read().decode("utf-8"))
+            return resp.status, data
+        finally:
+            conn.close()
+
+    def test_get_defaults_and_post_persists_isolated_config(self):
+        status, body = self._request("GET", "/api/unihome-link")
+        self.assertEqual(status, 200)
+        self.assertFalse(body["enabled"])
+        self.assertEqual(body["host"], "127.0.0.1")
+        self.assertEqual(body["tcp_port"], 18089)
+        self.assertEqual(body["socket_path"], "/tmp/xiaomihub/link.sock")
+        self.assertFalse(body["has_key"])
+        self.assertFalse(body["require_auth_on_unix"])
+        self.assertNotIn("key", body)
+        self.assertIsInstance(body["status"], dict)
+        self.assertFalse(body["status"]["running"])
+
+        status, updated = self._request(
+            "POST",
+            "/api/unihome-link",
+            {
+                "enabled": True,
+                "host": "0.0.0.0",
+                "tcp_port": 18099,
+                "socket_path": "/tmp/xh-test.sock",
+                "require_auth_on_unix": True,
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(updated["enabled"])
+        self.assertEqual(updated["host"], "0.0.0.0")
+        self.assertEqual(updated["tcp_port"], 18099)
+        self.assertEqual(updated["socket_path"], "/tmp/xh-test.sock")
+        self.assertTrue(updated["require_auth_on_unix"])
+        self.assertFalse(updated["status"]["running"])
+        self.assertTrue(self.cfg_path.exists())
+        self.assertEqual(stat.S_IMODE(self.cfg_path.stat().st_mode), 0o600)
+
+        status, fetched = self._request("GET", "/api/unihome-link")
+        self.assertEqual(status, 200)
+        self.assertEqual(fetched["host"], "0.0.0.0")
+        self.assertEqual(fetched["tcp_port"], 18099)
+        self.assertEqual(fetched["socket_path"], "/tmp/xh-test.sock")
+        self.assertTrue(fetched["require_auth_on_unix"])
+
+    def test_key_redaction_empty_preserves_and_clear_key_removes(self):
+        secret = "unihome-link-secret-not-for-api"
+        status, body = self._request("POST", "/api/unihome-link", {"key": secret})
+        self.assertEqual(status, 200)
+        self.assertTrue(body["has_key"])
+        self.assertNotIn("key", body)
+        self.assertNotIn(secret, json.dumps(body))
+
+        status, fetched = self._request("GET", "/api/unihome-link")
+        self.assertEqual(status, 200)
+        self.assertTrue(fetched["has_key"])
+        self.assertNotIn("key", fetched)
+        self.assertNotIn(secret, json.dumps(fetched))
+        self.assertEqual(stat.S_IMODE(self.cfg_path.stat().st_mode), 0o600)
+        self.assertEqual(json.loads(self.cfg_path.read_text(encoding="utf-8"))["key"], secret)
+
+        status, kept = self._request("POST", "/api/unihome-link", {"key": ""})
+        self.assertEqual(status, 200)
+        self.assertTrue(kept["has_key"])
+
+        status, cleared = self._request("POST", "/api/unihome-link", {"clear_key": True})
+        self.assertEqual(status, 200)
+        self.assertFalse(cleared["has_key"])
+        self.assertNotIn("key", cleared)
+        self.assertEqual(json.loads(self.cfg_path.read_text(encoding="utf-8"))["key"], "")
+
+    def test_invalid_payload_returns_400_without_writing_config(self):
+        invalid_cases = (
+            {"tcp_port": 70000},
+            {"tcp_port": True},
+            {"host": "-bad-host"},
+            {"socket_path": "relative/link.sock"},
+            {"enabled": "maybe"},
+            {"require_auth_on_unix": "nope"},
+            {"clear_key": "nope"},
+            {"enabled": True, "host": "", "tcp_port": 0, "socket_path": ""},
+        )
+        for bad in invalid_cases:
+            with self.subTest(bad=bad):
+                status, body = self._request("POST", "/api/unihome-link", bad)
+                self.assertEqual(status, 400)
+                self.assertEqual(body["code"], 400)
+                self.assertTrue(body["error"])
+                self.assertEqual(body["error"], body["msg"])
+                self.assertFalse(self.cfg_path.exists())
+
+    def test_auth_guard_csrf_non_loopback_luci_prefix_and_stok(self):
+        status, body = self._request(
+            "POST",
+            "/api/unihome-link",
+            {"enabled": True},
+            headers={"Origin": "http://evil.example"},
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(body["code"], 403)
+        self.assertIn("cross-origin", body["error"])
+        self.assertFalse(self.cfg_path.exists())
+
+        with patch.object(self.mod.Handler, "_is_loopback", return_value=False):
+            _status, body = self._request("POST", "/api/unihome-link", {"enabled": True})
+            self.assertEqual(body["code"], 401)
+            self.assertFalse(self.cfg_path.exists())
+
+        _status, get_luci = self._request("GET", "/cgi-bin/luci/api/unihome-link")
+        self.assertEqual(get_luci["code"], 401)
+        _status, post_luci = self._request("POST", "/cgi-bin/luci/api/unihome-link", {"enabled": True})
+        self.assertEqual(post_luci["code"], 401)
+
+        tok = self.mod.new_stok()
+        with patch.object(self.mod.Handler, "_is_loopback", return_value=False):
+            status, body = self._request(
+                "POST",
+                f"/;stok={tok}/api/unihome-link",
+                {"enabled": True},
+                headers={"Origin": "http://192.0.2.10:18088"},
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(body["enabled"])
+
+    def test_identity_page_includes_sec_link_panel(self):
+        secret = "unihome-link-html-secret"
+        status, _ = self._request("POST", "/api/unihome-link", {"key": secret})
+        self.assertEqual(status, 200)
+
+        conn = HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=3)
+        try:
+            conn.request("GET", "/identity")
+            resp = conn.getresponse()
+            html = resp.read().decode("utf-8")
+            self.assertEqual(resp.status, 200)
+            self.assertIn("text/html", resp.getheader("Content-Type", ""))
+        finally:
+            conn.close()
+
+        for marker in (
+            'id="sec-link"',
+            'href="#sec-link"',
+            'id="link-form"',
+            'action="/api/unihome-link"',
+            'id="link-enabled"',
+            'id="link-host"',
+            'id="link-port"',
+            'id="link-sock"',
+            'id="link-key"',
+            'id="link-clear-key"',
+            'id="link-unix-auth"',
+            "/api/unihome-link",
+        ):
+            self.assertIn(marker, html)
+        self.assertNotIn(secret, html)
 
 
 if __name__ == "__main__":
