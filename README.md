@@ -1411,3 +1411,8 @@ and that the store still refuses the root they were handed.
   (`192.168.1.202`) beyond explicit read-only commands (`xh detect`,
   `xh peers`).
 - No mesh join unless `lan_plane.cab_meshd_join` is flipped by hand.
+
+## License
+
+All Rights Reserved — Personal Non-Commercial Use Only. Unauthorized copying,
+modification, redistribution, or commercial use is prohibited. See [LICENSE](LICENSE).
