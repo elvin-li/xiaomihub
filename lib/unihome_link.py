@@ -502,6 +502,7 @@ class UniHomeLinkServer:
         self._by_ref: dict[int, LinkDevice] = {}
         self._next_ref = 0
         self._bridge_online = True
+        self._mesh_writable = True
         self._mesh_cmd_handler: Callable[[dict[str, Any]], bool] | None = None
         self._thread: threading.Thread | None = None
         self._stop: threading.Event | None = None
@@ -529,6 +530,24 @@ class UniHomeLinkServer:
     def set_mesh_command_handler(self, handler: Callable[[dict[str, Any]], bool] | None) -> None:
         with self._lock:
             self._mesh_cmd_handler = handler
+
+    def set_mesh_writable(self, writable: bool) -> None:
+        want = bool(writable)
+        wake = False
+        with self._lock:
+            if want == self._mesh_writable:
+                return
+            self._mesh_writable = want
+            changed = False
+            for d in self._devices.values():
+                if d.protocol == "mesh" and d.writable != want:
+                    d.writable = want
+                    changed = True
+            if changed and self._cfg["enabled"]:
+                self._broadcast_locked(DEVICES, [d.to_record() for d in self._devices.values()])
+                wake = True
+        if wake:
+            self._wake()
 
     def start(self, *, wait_s: float = 2.0) -> bool:
         with self._lock:
@@ -817,9 +836,11 @@ class UniHomeLinkServer:
                 model=f"miot.mesh.{pdid_i}" if pdid_i else "miot.mesh",
                 name=f"Mesh {pdid_i}" if pdid_i else "Mesh Device",
                 protocol="mesh",
-                writable=True,
+                writable=self._mesh_writable,
                 extra=extra,
             )
+            if dev.writable != self._mesh_writable:
+                dev.writable = self._mesh_writable
             was_offline = not dev.online
             dev.online = True
             if is_new:
@@ -863,9 +884,12 @@ class UniHomeLinkServer:
                     model=f"miot.mesh.{pdid_i}" if pdid_i else "miot.mesh",
                     name=f"Mesh {pdid_i}" if pdid_i else "Mesh Device",
                     protocol="mesh",
-                    writable=True,
+                    writable=self._mesh_writable,
                     extra=extra or None,
                 )
+                if dev.writable != self._mesh_writable:
+                    dev.writable = self._mesh_writable
+                    devices_changed = True
                 was_offline = not dev.online
                 dev.online = True
                 if is_new:
@@ -958,9 +982,11 @@ class UniHomeLinkServer:
                 model=f"miot.mesh.{pdid}" if pdid else "miot.mesh",
                 name=f"Mesh {pdid}" if pdid else "Mesh Device",
                 protocol="mesh",
-                writable=True,
+                writable=self._mesh_writable,
                 extra={"pdid": int(pdid), "rssi": int(rssi)},
             )
+            if dev.writable != self._mesh_writable:
+                dev.writable = self._mesh_writable
             was_offline = not dev.online
             dev.online = True
             updates: list[list[Any]] = []
@@ -1385,7 +1411,7 @@ class UniHomeLinkServer:
                 siid, piid, val = rec[1], rec[2], rec[3]
                 if d is None:
                     codes[idx] = ERR_NOT_FOUND
-                elif not d.writable:
+                elif not d.writable or (d.protocol == "mesh" and not self._mesh_writable):
                     codes[idx] = ERR_READONLY
                 elif (
                     not isinstance(siid, int)
@@ -1429,7 +1455,7 @@ class UniHomeLinkServer:
             d = self._resolve_dev_locked(body[0])
             if d is None:
                 return False, "unknown device"
-            if not d.writable:
+            if not d.writable or (d.protocol == "mesh" and not self._mesh_writable):
                 return False, "device is read-only"
             siid, aiid, args = body[1], body[2], body[3]
             if (

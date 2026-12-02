@@ -284,6 +284,50 @@ class TestUnihomeLinkServer(unittest.TestCase):
             self.assertEqual((ftype, seq, err[0]), (ul.ERROR, 6, ul.E_UNKNOWN_TYPE))
             s.sendall(ul.encode_frame(ul.BYE, 0))
 
+    def test_mesh_writable_toggle_updates_devices_and_rejects_writes(self) -> None:
+        cmds: list[dict] = []
+        srv = ul.UniHomeLinkServer({
+            "enabled": True,
+            "host": "127.0.0.1",
+            "tcp_port": 0,
+            "_allow_ephemeral_port": True,
+            "socket_path": "",
+            "key": "",
+            "require_auth_on_unix": False,
+            "server_name": "xh-test",
+        })
+        srv.set_mesh_command_handler(lambda rpc: (cmds.append(rpc), True)[1])
+        self.addCleanup(srv.stop)
+        self.assertTrue(srv.start())
+        srv.register_mesh_devices([("200000101", 6657)])
+
+        with socket.create_connection(("127.0.0.1", srv.bound_tcp_port), timeout=2.0) as s:
+            dec, _ = _handshake(s)
+            s.sendall(ul.encode_frame(ul.SUB, 1, None))
+            _, _, snap = _recv_frame(s, dec)
+            ref = snap["devices"][0][0]
+            self.assertTrue(snap["devices"][0][6]["writable"])
+
+            srv.set_mesh_writable(False)
+            ftype, _, devs = _recv_frame(s, dec)
+            self.assertEqual(ftype, ul.DEVICES)
+            self.assertFalse(devs[0][6]["writable"])
+
+            s.sendall(ul.encode_frame(ul.SET, 2, [[ref, 2, 1, True]]))
+            self.assertEqual(_recv_frame(s, dec), (ul.RESULT, 2, [ul.ERR_READONLY]))
+            self.assertEqual(cmds, [])
+
+            srv.set_mesh_writable(True)
+            ftype, _, devs2 = _recv_frame(s, dec)
+            self.assertEqual(ftype, ul.DEVICES)
+            self.assertTrue(devs2[0][6]["writable"])
+
+            s.sendall(ul.encode_frame(ul.SET, 3, [[ref, 2, 1, True]]))
+            got = _recv_frames(s, dec, 2)
+            self.assertEqual({f[0]: f for f in got}[ul.RESULT], (ul.RESULT, 3, [0]))
+            self.assertEqual(len(cmds), 1)
+            s.sendall(ul.encode_frame(ul.BYE, 0))
+
     def test_hmac_auth_tcp_and_unix_socket(self) -> None:
         sock_path = str(Path(self._tmp.name) / "sub" / "link.sock")
         srv = ul.UniHomeLinkServer({

@@ -2265,7 +2265,7 @@ def serve_forever(
     ha_wake_w.setblocking(False)
 
     def _enqueue_ha_mesh_cmd(rpc: dict) -> bool:
-        if not (state.mesh_enabled and state.mesh.keys_ready):
+        if not (state.mesh_enabled and state.mesh.keys_ready and state.mesh.proxy_connected and mesh_cli is not None):
             return False
         with ha_cmd_lock:
             ha_cmd_q.append(rpc)
@@ -2275,13 +2275,19 @@ def serve_forever(
             pass
         return True
 
+    def _sync_mesh_writable() -> None:
+        can_tx = bool(state.mesh_enabled and state.mesh.keys_ready and state.mesh.proxy_connected and mesh_cli is not None)
+        unihome_link.server().set_mesh_writable(can_tx)
+
     ha_mqtt.bridge().set_mesh_command_handler(_enqueue_ha_mesh_cmd)
     ha_mqtt.bridge().reload_config()
     unihome_link.server().set_mesh_command_handler(_enqueue_ha_mesh_cmd)
     unihome_link.server().reload_config()
+    _sync_mesh_writable()
     if state.mesh_enabled:
         state.preload_mesh_cache(started_mono)
         state._sync_mesh_unihome_link()
+        _sync_mesh_writable()
 
     def _sync_local_sockets() -> None:
         nonlocal udp_sock, mesh_srv, mesh_cli, mesh_buf, last_mesh_cfg_sent
@@ -2445,6 +2451,7 @@ def serve_forever(
                             state.preload_mesh_cache(now)
                         if state.mesh_enabled and state.mesh.devices_by_did:
                             state._sync_mesh_unihome_link()
+                        _sync_mesh_writable()
                         if ble_chg or mesh_chg:
                             state.props_acked = False
                             last_props_sent = now
@@ -2574,6 +2581,7 @@ def serve_forever(
                     out_msgs.extend(_guarded("MIPS tick", mips_bridge.tick, now, wall_ts) or ())
 
                     # Push updated Mesh NetworkID / config + pending proxy TX + provisioning GATT ops
+                    _sync_mesh_writable()
                     if mesh_cli is not None:
                         mcfg = state.build_mesh_cfg_msg()
                         if mcfg != last_mesh_cfg_sent and _send_mesh_cli(mcfg):
