@@ -549,6 +549,25 @@ class UniHomeLinkServer:
         if wake:
             self._wake()
 
+    def clear_mesh_devices(self) -> int:
+        wake = False
+        removed = 0
+        with self._lock:
+            mesh_dids = [did for did, d in self._devices.items() if d.protocol == "mesh"]
+            if not mesh_dids:
+                return 0
+            for did in mesh_dids:
+                old = self._devices.pop(did, None)
+                if old is not None:
+                    self._by_ref.pop(old.ref, None)
+                    removed += 1
+            if removed and self._cfg["enabled"]:
+                self._broadcast_locked(DEVICES, [d.to_record() for d in self._devices.values()])
+                wake = True
+        if wake:
+            self._wake()
+        return removed
+
     def start(self, *, wait_s: float = 2.0) -> bool:
         with self._lock:
             cfg = dict(self._cfg)

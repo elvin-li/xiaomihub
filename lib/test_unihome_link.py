@@ -326,6 +326,14 @@ class TestUnihomeLinkServer(unittest.TestCase):
             got = _recv_frames(s, dec, 2)
             self.assertEqual({f[0]: f for f in got}[ul.RESULT], (ul.RESULT, 3, [0]))
             self.assertEqual(len(cmds), 1)
+
+            srv.register_ble_device(did="ble.keep", pdid=1371, rssi=-55)
+            ftype, _, kept = _recv_frame(s, dec)
+            self.assertEqual(ftype, ul.DEVICES)
+            self.assertEqual(srv.clear_mesh_devices(), 1)
+            ftype2, _, devs3 = _recv_frame(s, dec)
+            self.assertEqual(ftype2, ul.DEVICES)
+            self.assertEqual([d[1] for d in devs3], ["ble.keep"])
             s.sendall(ul.encode_frame(ul.BYE, 0))
 
     def test_hmac_auth_tcp_and_unix_socket(self) -> None:

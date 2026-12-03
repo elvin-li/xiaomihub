@@ -2265,7 +2265,13 @@ def serve_forever(
     ha_wake_w.setblocking(False)
 
     def _enqueue_ha_mesh_cmd(rpc: dict) -> bool:
-        if not (state.mesh_enabled and state.mesh.keys_ready and state.mesh.proxy_connected and mesh_cli is not None):
+        if not (
+            state.mesh_enabled
+            and state.mesh.keys_ready
+            and state.mesh.proxy_connected
+            and mesh_cli is not None
+            and getattr(mips_bridge, "role", 0) != 2
+        ):
             return False
         with ha_cmd_lock:
             ha_cmd_q.append(rpc)
@@ -2276,7 +2282,17 @@ def serve_forever(
         return True
 
     def _sync_mesh_writable() -> None:
-        can_tx = bool(state.mesh_enabled and state.mesh.keys_ready and state.mesh.proxy_connected and mesh_cli is not None)
+        if not state.mesh_enabled:
+            unihome_link.server().set_mesh_writable(False)
+            unihome_link.server().clear_mesh_devices()
+            return
+        can_tx = bool(
+            state.mesh_enabled
+            and state.mesh.keys_ready
+            and state.mesh.proxy_connected
+            and mesh_cli is not None
+            and getattr(mips_bridge, "role", 0) != 2
+        )
         unihome_link.server().set_mesh_writable(can_tx)
 
     ha_mqtt.bridge().set_mesh_command_handler(_enqueue_ha_mesh_cmd)
