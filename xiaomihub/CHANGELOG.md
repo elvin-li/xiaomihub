@@ -2,18 +2,25 @@
 
 记录本仓库面向用户的核心功能演进与修复摘要；加载项版本号对应 `xiaomihub/config.yaml` 中的 `version`。
 
-## Unreleased
+## 0.3.3 - 2026-12-06
 
 ### Added
 
 - **UniHome Link v1 原生二进制通道**：新增零依赖本地长连接服务（`lib/unihome_link.py`，支持 TCP `:18089` 与 Unix Socket `/tmp/xiaomihub/link.sock`），让 UniHome / Home Assistant 无需部署额外 MQTT Broker 即可亚毫秒级同步 BLE / Mesh 2.0 设备状态并下发本地控制。
 - **`:18088/identity` 面板集成 UniHome Link**：在 Web 控制台新增 UniHome Link 配置卡片与 `/api/unihome-link` 接口，支持热更新开关、监听地址/端口/Socket 路径、HMAC-SHA256 共享密钥管理以及客户端与设备实时统计；`scripts/apple-up.sh` 首次初始化自动生成默认启用配置。
 - **真实设备元数据与缓存预加载**：自动读取本地 `devInfo.db` 与 `bt_service_rpc.db` 补全 BLE / Mesh 子设备的真实名称、型号、房间与 URN，支持开机预加载及数据库变更热刷新。
+- **HAOS 一键添加加载项按钮**：在 `README.md` 与 `xiaomihub/DOCS.md` 中加入官方 My Home Assistant 加载项仓库一键添加徽章。
+
+### Changed & Optimized
+
+- **公共协议与网络子包抽离**：将新增通用能力重组为清晰 Python 子包 `lib/wire/`（`mdns`、`mips`、`mqtt`）与 `lib/net/`（`http_deadline`、`tcp_splice`、`wake_loop`），配套 `lib/safeio.py`、`ot/ota_common.py` 与 Shell 公共辅助减少重复逻辑；完成全仓注释现时态精简重写。
+- **热路径与镜像体积优化**：优化 `ble_gateway`、`unihome_link`、`ha_mqtt`、`mips_http_service`、`mips_bt_bridge` 的内存分配与缓冲区处理，并为 Web UI / 控制台 / 图标服务加入按需 gzip 压缩与 ETag/304 缓存；精简 Alpine 容器构建层与 `.dockerignore`。
+- **Home Assistant `2026.12.0` 对齐**：使用 HA `2026.12.0` Core MQTT Discovery Schema 完成 `lib/ha_mqtt.py` 全量校验。
 
 ### Fixed
 
 - **Mesh GATT Proxy 断开与备网关状态自动回退**：`ble_gateway` 与 `unihome_link` 实时同步 GATT Proxy 连通状态及主/备蓝牙网关角色；当 Proxy 不可用或处于备蓝牙网关模式（`mips_bridge.role == 2`）时自动将 Mesh 子设备置为只读并拒绝假成功（返回 `ERR_READONLY` `-4003`），保证 UniHome 自动切换至主中枢或云端通道控制灯光；关闭 Mesh（`mesh_enabled: false`）时从 UniHome Link 自动移除 Mesh 设备并保留 BLE 设备。
-- **链路与运行时健壮性**：停止服务发送 `BYE` 时避开未刷完的出站缓冲区防止帧错位；完善监听绑定错误回显、协议边界校验、空闲唤醒消除与脚本/配置安全校验。
+- **链路与运行时健壮性**：停止服务发送 `BYE` 时避开未刷完的出站缓冲区防止帧错位；完善监听绑定错误回显、协议边界校验、空闲唤醒消除、`safeio` 标准真值集合与 `lib/wire/mdns.py` 边界登记。
 
 ## 0.3.2 - 2026-12-01
 
