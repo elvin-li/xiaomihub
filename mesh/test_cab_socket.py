@@ -1135,8 +1135,8 @@ class HandshakeCeilingTests(unittest.TestCase):
                 raw = MagicMock()
                 seen = {}
 
-                def wrap(sock, **_kwargs):
-                    seen["timeout"] = sock.settimeout.call_args[0][0]
+                def wrap(sock, out=seen, **_kwargs):
+                    out["timeout"] = sock.settimeout.call_args[0][0]
                     ss = MagicMock()
                     ss.cipher.return_value = ("TLS_MOCK", "TLSv1.2", 128)
                     ss.version.return_value = "TLSv1.2"

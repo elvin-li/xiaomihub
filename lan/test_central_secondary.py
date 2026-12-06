@@ -158,6 +158,68 @@ class CentralSecondaryTests(unittest.TestCase):
         self.assertEqual(seen[2], b"\x40\x00\x07")
         self.assertEqual(seen[3], b"\xc0")
 
+    def test_read_mqtt_packet_buffered_coalesces_two_packets(self):
+        class _FakeSock:
+            def __init__(self, payload: bytes) -> None:
+                self._chunks = [payload]
+
+            def recv(self, _n: int) -> bytes:
+                return self._chunks.pop(0) if self._chunks else b""
+
+            def gettimeout(self):
+                return 1.0
+
+            def settimeout(self, _t) -> None:
+                return None
+
+        rbuf = bytearray()
+        sock = _FakeSock(b"\x20\x02\x00\x00\x90\x03\x00\x01\x01")
+        self.assertEqual(cs.read_mqtt_packet(sock, buf=rbuf), (0x20, b"\x00\x00"))
+        self.assertEqual(cs.read_mqtt_packet(sock, buf=rbuf), (0x90, b"\x00\x01\x01"))
+
+    def test_serve_forever_reconnects_immediately_when_primary_moved(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cdir = root / "data" / "local" / "central_service"
+            cdir.mkdir(parents=True)
+            for name in ("ca.crt", "device.crt", "device.key"):
+                (cdir / name).write_text("dummy\n", encoding="utf-8")
+
+            stop = threading.Event()
+            wait_args: list[float] = []
+            orig_wait = stop.wait
+
+            def _rec_wait(timeout=None):
+                if timeout is not None:
+                    wait_args.append(float(timeout))
+                return orig_wait(0.0)
+
+            stop.wait = _rec_wait  # type: ignore[method-assign]
+            calls = {"n": 0}
+
+            def _fake_run_session(*_a, **_kw):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return True
+                orig_wait(0.0)
+                # Trigger loop exit on second session without hitting backoff
+                stop.set()
+                return False
+
+            with (
+                mock.patch.dict(os.environ, {"XH_CENTRAL_CERT_DIR": str(cdir), "XH_OFFLINE": ""}, clear=False),
+                mock.patch.object(cs.lanplane, "open_gate", return_value=False),
+                mock.patch.object(cs.lanplane, "flag", return_value=False),
+                mock.patch.object(cs, "resolve_did", return_value="200000002"),
+                mock.patch.object(cs, "resolve_primary_endpoint", return_value=("192.0.2.10", 18883)),
+                mock.patch.object(cs, "make_ssl_context", return_value=object()),
+                mock.patch.object(cs, "_own_cert_uid", return_value=""),
+                mock.patch.object(cs, "run_session", side_effect=_fake_run_session),
+            ):
+                cs.serve_forever(stop, root=root)
+            self.assertEqual(calls["n"], 2)
+            self.assertEqual(wait_args, [])
+
 
 if __name__ == "__main__":
     unittest.main()

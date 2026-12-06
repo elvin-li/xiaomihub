@@ -23,9 +23,10 @@ LOG_SECRETS_RE='token|miot_key|bind_key|hmac_seed|partner_id|password|secret'
 
 usage() {
   cat <<'EOF'
-usage: scripts/apple-up.sh [up|down|status|logs|rebuild|shell|hostd|hostd-log]
+usage: scripts/apple-up.sh [up|down|restart|status|logs|rebuild|shell|hostd|hostd-log]
   up       prepare state, build image if missing, start xiaomihub + hostd
   down     stop and delete the xiaomihub container + unified hostd
+  restart  restart only the xiaomihub container while keeping apple-hostd running
   status   show container state, negotiated primary, OT cloud, and version
   logs     print container logs, the important lines on disk, and the RAM logs
   rebuild  rebuild xiaomihub-apple:local image and restart container
@@ -60,39 +61,7 @@ prepare_state() {
   xh_sync_hub_fallback
   chmod 777 external
   [ -f inventory.json ] || touch inventory.json
-
-  POLICY_TMP="data/local/.role-policy.tmp.$$"
-  trap 'rm -f "$POLICY_TMP"' EXIT
-  python3 - >"$POLICY_TMP" <<'PY'
-import re, sys
-sys.path.insert(0, "lib")
-import hubconf, lanplane
-
-def clean(v):
-    return re.sub(r"[^A-Za-z0-9._:-]", "", str(v))
-
-def is_did(v):
-    return bool(v) and v.isascii() and v.isdigit()
-
-def target(dotted, fallback, numeric=False):
-    v = clean(hubconf.get(dotted, fallback))
-    if numeric and not is_did(v):
-        v = ""
-    return v if v else clean(fallback)
-
-print(f"PROD_DID={target('production.did', '100000001', numeric=True)}")
-print(f"PROD_HOST={target('production.host', '192.168.1.202')}")
-for gate, name in (
-    ("allow_secondary", "ALLOW_SECONDARY"),
-    ("allow_primary", "ALLOW_PRIMARY"),
-    ("mosquitto_18883", "MQTT_LAN"),
-    ("ble_mesh", "BLE_MESH"),
-):
-    print(f"{name}={1 if lanplane.open_gate(gate) else 0}")
-PY
-  mv "$POLICY_TMP" data/local/role-policy
-  trap - EXIT
-
+  xh_write_role_policy "$ROOT/data/local/role-policy"
   [ -h data/local/central-sidecar ] && rm -f data/local/central-sidecar
   [ -f data/local/central-sidecar ] || : > data/local/central-sidecar
 
@@ -110,56 +79,40 @@ build_image() {
     exit 1
   fi
   STAGE="$(mktemp -d)"
-  trap 'rm -rf "$STAGE"' EXIT
+  trap 'rm -rf "$STAGE"' HUP INT TERM EXIT
   mkdir -p "$STAGE/image" "$STAGE/scripts" "$STAGE/ot" "$STAGE/lib"
   cp "$ROOT/Containerfile.apple" "$STAGE/Containerfile"
   cp "$ROOT/image/armv7_image.tar" "$STAGE/image/armv7_image.tar"
   cp "$ROOT/scripts/apple-container-init.sh" "$STAGE/scripts/apple-container-init.sh"
-  cp "$ROOT/ot/linux_ota_apply.py" "$STAGE/ot/linux_ota_apply.py"
-  cp "$ROOT/ot/apple_ota_apply.py" "$STAGE/ot/apple_ota_apply.py"
-  cp "$ROOT/ot/ota_apply.py" "$STAGE/ot/ota_apply.py"
-  cp "$ROOT/lib/loglimit.py" "$STAGE/lib/loglimit.py"
+  for _f in "$ROOT"/ot/*.py; do
+    [ -f "$_f" ] || continue
+    case "${_f##*/}" in test_*) ;; *) cp "$_f" "$STAGE/ot/" ;; esac
+  done
+  for _f in "$ROOT"/lib/*.py; do
+    [ -f "$_f" ] || continue
+    case "${_f##*/}" in test_*) ;; *) cp "$_f" "$STAGE/lib/" ;; esac
+  done
   echo "apple-up: building $IMAGE (linux/arm64 + qemu-arm + miot_central rootfs)..."
   container build --arch arm64 -t "$IMAGE" -f "$STAGE/Containerfile" "$STAGE"
   rm -rf "$STAGE"
-  trap - EXIT
+  trap - HUP INT TERM EXIT
 }
 
 stop_pidfile() {
-  _pf="$1"
-  if [ -h "$_pf" ]; then
-    rm -f "$_pf"
-    return 0
-  fi
-  if [ -f "$_pf" ]; then
-    IFS= read -r _bp 2>/dev/null <"$_pf" || _bp=""
-    case "$_bp" in
-      '' | 0* | *[!$XH_DIGITS]*) _bp="" ;;
-    esac
-    if [ -n "$_bp" ] && [ "${#_bp}" -le 20 ] && kill -0 "$_bp" 2>/dev/null; then
-      kill "$_bp" 2>/dev/null || true
-      i=0
-      while [ "$i" -lt 20 ] && kill -0 "$_bp" 2>/dev/null; do
-        i=$((i + 1))
-        sleep 0.1
-      done
-      kill -9 "$_bp" 2>/dev/null || true
-    fi
-    rm -f "$_pf"
-  fi
+  xh_stop_pidfile "$1" "${2:-}" 1
 }
 
 stop_hostd() {
   # Keep hostd alive during an OTA-triggered rebuild (XH_OTA_APPLY=0) so the
   # parent watcher is not killed mid-rebuild and mDNS/UDP stay uninterrupted.
   [ "${XH_OTA_APPLY:-1}" = "0" ] && return 0
-  stop_pidfile "$HOSTD_PIDFILE"
+  stop_pidfile "$HOSTD_PIDFILE" "apple_hostd"
   # Reap legacy per-daemon pidfiles if migrating from older split daemons.
   for _legacy in apple-bridge.pid apple-mdns.pid apple-ota-apply.pid; do
-    stop_pidfile "$ROOT/data/local/$_legacy"
+    stop_pidfile "$ROOT/data/local/$_legacy" "apple"
   done
-  pkill -f "dns-sd -P MiWiFi-RD08-0206 _miwifi._tcp" 2>/dev/null || true
-  pkill -f "dns-sd -P xiaomi-gateway-hub1-0002 _miot-central._tcp" 2>/dev/null || true
+  pkill -f "dns-sd -P .* _miwifi\._tcp" 2>/dev/null || true
+  pkill -f "dns-sd -P .* _miot-central\._tcp" 2>/dev/null || true
 }
 
 start_hostd() {
@@ -204,10 +157,22 @@ do_up() {
   fi
   do_down
 
-  LUCI_PORT_OUT="$(xh_port "$(xh_py local.luci_port 18088 2>/dev/null || echo 18088)" 18088 || echo 18088)"
-  GEEK_PORT_OUT="$(xh_port "$(xh_py local.geek_ui_port 18086 2>/dev/null || echo 18086)" 18086 || echo 18086)"
-  LAN_IP="$(xh_py local.host 192.168.1.206 2>/dev/null || echo 192.168.1.206)"
-  PROD_HOST="$(xh_py production.host 192.168.1.202 2>/dev/null || echo 192.168.1.202)"
+  _cfg_vals="$(python3 -c '
+import sys; sys.path.insert(0, sys.argv[1])
+import hubconf
+print(hubconf.get("local.luci_port", "18088") or "18088")
+print(hubconf.get("local.geek_ui_port", "18086") or "18086")
+print(hubconf.get("local.host", "192.168.1.206") or "192.168.1.206")
+print(hubconf.get("production.host", "192.168.1.202") or "192.168.1.202")
+' "$ROOT/lib" 2>/dev/null || printf '18088\n18086\n192.168.1.206\n192.168.1.202\n')"
+  _old_ifs="$IFS"; IFS='
+'
+  set -- $_cfg_vals
+  IFS="$_old_ifs"
+  LUCI_PORT_OUT="$(xh_port "${1:-18088}" 18088 || echo 18088)"
+  GEEK_PORT_OUT="$(xh_port "${2:-18086}" 18086 || echo 18086)"
+  LAN_IP="${3:-192.168.1.206}"
+  PROD_HOST="${4:-192.168.1.202}"
 
   VENDOR_OT="${XH_VENDOR_OT:-}"
   if [ -z "$VENDOR_OT" ]; then
@@ -316,10 +281,8 @@ else:
 # container_ram_log N: the tail of the supervisor's tmpfs log inside the container.
 container_ram_log() {
   container exec "$NAME" /bin/sh -c '
-    for f in /dev/shm/xiaomihub/apple-supervisor.log /run/xiaomihub-ram/apple-supervisor.log; do
-      [ -f "$f" ] && tail -n '"$1"' "$f"
-    done
-  ' 2>&1 | grep -ivE "$LOG_SECRETS_RE" || true
+    cat /dev/shm/xiaomihub/apple-supervisor.log /run/xiaomihub-ram/apple-supervisor.log 2>/dev/null || true
+  ' 2>&1 | tail -n "$1" | grep -ivE "$LOG_SECRETS_RE" || true
 }
 
 do_hostd_log() {
@@ -334,8 +297,15 @@ do_status() {
   need_container
   container list -a | awk 'NR==1 || $1=="xiaomihub"'
   echo "=== apple-hostd (mDNS negotiator + UDP bridge + OTA applier) ==="
-  if [ -f "$HOSTD_PIDFILE" ] && kill -0 "$(cat "$HOSTD_PIDFILE" 2>/dev/null)" 2>/dev/null; then
-    echo "apple-hostd: running (pid $(cat "$HOSTD_PIDFILE"))"
+  _hp=""
+  if [ ! -h "$HOSTD_PIDFILE" ] && [ -f "$HOSTD_PIDFILE" ]; then
+    IFS= read -r _hp 2>/dev/null <"$HOSTD_PIDFILE" || _hp=""
+    case "$_hp" in
+      '' | 0* | *[!$XH_DIGITS]*) _hp="" ;;
+    esac
+  fi
+  if [ -n "$_hp" ] && [ "${#_hp}" -le 20 ] && kill -0 "$_hp" 2>/dev/null; then
+    echo "apple-hostd: running (pid $_hp)"
   else
     echo "apple-hostd: stopped"
   fi
@@ -358,7 +328,7 @@ do_status() {
     tail -n 10 /work/data/log/apple-supervisor.log 2>/dev/null || true
     echo "--- miio_client.log (tail 6) ---"
     tail -n 6 /tmp/miio_ot/miio_client.log 2>/dev/null || true
-  ' 2>&1 || true
+  ' 2>&1 | grep -ivE "$LOG_SECRETS_RE" || true
   echo "--- apple-supervisor RAM log (tail 10) ---"
   container_ram_log 10
 }
@@ -366,7 +336,7 @@ do_status() {
 do_logs() {
   need_container
   echo "=== container logs ==="
-  container logs "$NAME" 2>&1 | tail -n 30 || true
+  container logs "$NAME" 2>&1 | tail -n 30 | grep -ivE "$LOG_SECRETS_RE" || true
   for f in apple-hostd.log apple-supervisor.log apple-centralctl.log apple-miot_central.log; do
     if [ -f "$ROOT/data/log/$f" ]; then
       echo "=== data/log/$f (tail 25) ==="
@@ -388,6 +358,7 @@ case "$sub" in
   -h|--help|help) usage; exit 0 ;;
   up) do_up ;;
   down) need_container; do_down ;;
+  restart) XH_OTA_APPLY=0 do_up ;;
   status) do_status ;;
   logs) do_logs ;;
   rebuild) need_container; build_image; do_up ;;

@@ -10,9 +10,7 @@ if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))
 
 from supervisor import (  # noqa: E402,F401
-    CentralTcpSplice,
     UdpLanRelay,
-    log,
     main as _supervisor_main,
 )
 

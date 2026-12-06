@@ -16,8 +16,8 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -31,10 +31,18 @@ for _p in (ROOT / "ot", ROOT / "lib", ROOT):
         sys.path.insert(0, str(_p))
 
 import ota_apply  # noqa: E402
+import ota_common  # noqa: E402
+import safeio  # noqa: E402
+from loglimit import write_line as _write_line  # noqa: E402
 
-_POLL_S = 1.0
+_POLL_S = 15.0
 _FAIL_BACKOFF_S = 15.0
+_MAX_ATTEMPTS = 5
+_REJECTED_NAME = "ota-apply.rejected"
 _MAX_META_BYTES = 1024 * 1024
+_MAX_LAYERS = 32
+_MAX_LAYER_BYTES = 512 * 1024 * 1024
+_MAX_TAR_MEMBERS = 50_000
 _COPY_CHUNK = 64 * 1024
 _HELP_WORDS = ("-h", "--help", "help")
 USAGE = """usage: apple_ota_apply.py   (takes no arguments)
@@ -43,45 +51,16 @@ Mac-side Apple container OTA watcher for external/ota-apply.request."""
 _STOP = threading.Event()
 
 
-def _write_line(stream, text: str) -> None:
-    if stream is None:
-        return
-    try:
-        stream.write(text)
-        stream.flush()
-    except (OSError, ValueError):
-        pass
-
-
 def log(msg: str) -> None:
     _write_line(sys.stderr, f"[apple-ota] {msg}\n")
 
 
 def _safe_member_path(name: str) -> str:
-    text = (name or "").strip()
-    while text.startswith("./"):
-        text = text[2:]
-    if not text or "\x00" in text or text.startswith("/"):
-        raise ValueError(f"invalid archive member path: {name!r}")
-    parts = Path(text).parts
-    if any(p in ("", "..") for p in parts):
-        raise ValueError(f"archive member escapes root: {name!r}")
-    return text
+    return ota_common.safe_member_path(name)
 
 
 def _read_member_capped(tf: tarfile.TarFile, member_name: str, max_bytes: int = _MAX_META_BYTES) -> bytes:
-    clean = _safe_member_path(member_name)
-    member = None
-    for cand in (member_name, clean, "./" + clean):
-        try:
-            member = tf.getmember(cand)
-            break
-        except KeyError:
-            continue
-    if member is None:
-        raise ValueError(f"archive missing {member_name}")
-    if not member.isfile():
-        raise ValueError(f"archive entry {member_name} is not a regular file")
+    member = _find_member(tf, member_name, kind="archive entry")
     if member.size > max_bytes:
         raise ValueError(f"archive entry {member_name} exceeds {max_bytes} bytes")
     fp = tf.extractfile(member)
@@ -96,43 +75,64 @@ def _read_member_capped(tf: tarfile.TarFile, member_name: str, max_bytes: int = 
     return data
 
 
-def _find_member(tf: tarfile.TarFile, name: str) -> tarfile.TarInfo:
+def _find_member(tf: tarfile.TarFile, name: str, *, kind: str = "layer") -> tarfile.TarInfo:
     clean = _safe_member_path(name)
     for cand in (name, clean, "./" + clean):
         try:
             info = tf.getmember(cand)
             if not info.isfile():
-                raise ValueError(f"layer {name} is not a regular file")
+                raise ValueError(f"{kind} {name} is not a regular file")
             return info
         except KeyError:
             continue
-    raise ValueError(f"archive missing layer {name}")
+    raise ValueError(f"archive missing {kind} {name}" if kind != "archive entry" else f"archive missing {name}")
 
 
-def _copy_layer_to_file(tf: tarfile.TarFile, info: tarfile.TarInfo, dest_path: Path) -> None:
+def _open_tar_nofollow(path: Path):
+    return ota_common.open_regular_nofollow(path)
+
+
+def _copy_layer_to_file(tf: tarfile.TarFile, info: tarfile.TarInfo, dest_path: Path, max_bytes: int = _MAX_LAYER_BYTES) -> int:
+    if info.size < 0 or info.size > max_bytes:
+        raise ValueError(f"layer {info.name} exceeds {max_bytes} bytes")
     src = tf.extractfile(info)
     if src is None:
         raise ValueError(f"cannot open layer {info.name}")
+    written = 0
     try:
         with open(dest_path, "wb") as dst:
             while True:
                 chunk = src.read(_COPY_CHUNK)
                 if not chunk:
                     break
+                written += len(chunk)
+                if written > max_bytes:
+                    raise ValueError(f"layer {info.name} exceeds {max_bytes} bytes")
                 dst.write(chunk)
             dst.flush()
             os.fsync(dst.fileno())
     finally:
         src.close()
+    return written
 
 
 def _merge_layers(layer_paths: list[Path], out_tar: Path) -> None:
     """Merge multiple OCI layer tarballs in order into one flat rootfs tar."""
+    member_count = 0
+    total_bytes = 0
     with tarfile.open(out_tar, "w") as out:
         for lp in layer_paths:
-            with tarfile.open(lp, "r:*") as ltf:
-                for member in ltf.getmembers():
+            with _open_tar_nofollow(lp) as lfp, tarfile.open(fileobj=lfp, mode="r:*") as ltf:
+                for member in ltf:
+                    member_count += 1
+                    if member_count > _MAX_TAR_MEMBERS:
+                        raise ValueError(f"merged layers exceed {_MAX_TAR_MEMBERS} members")
+                    if member.size < 0:
+                        raise ValueError(f"invalid member size in layer: {member.name!r}")
                     if member.isfile():
+                        total_bytes += int(member.size)
+                        if total_bytes > _MAX_LAYER_BYTES:
+                            raise ValueError(f"merged layers exceed {_MAX_LAYER_BYTES} bytes")
                         fp = ltf.extractfile(member)
                         try:
                             out.addfile(member, fp)
@@ -143,13 +143,19 @@ def _merge_layers(layer_paths: list[Path], out_tar: Path) -> None:
                         out.addfile(member)
 
 
+def _atomic_backup_copy(src: Path, dst: Path) -> None:
+    if src.is_symlink() or dst.is_symlink():
+        return
+    safeio.atomic_copy_file(src, dst, mode=0o600, follow_symlinks=False)
+
+
 def extract_rootfs_tar(package: Path, dest_tar: Path) -> tuple[str, str]:
     """Extract OCI tar/tar.xz rootfs layer(s) into `dest_tar` atomically.
 
     Returns `(repo_tag, arch)`.
     """
     dest_tar.parent.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(package, "r:*") as tf:
+    with _open_tar_nofollow(package) as pfp, tarfile.open(fileobj=pfp, mode="r:*") as tf:
         manifest_raw = _read_member_capped(tf, "manifest.json")
         manifest = json.loads(manifest_raw.decode("utf-8"))
         if not isinstance(manifest, list) or not manifest or not isinstance(manifest[0], dict):
@@ -167,6 +173,10 @@ def extract_rootfs_tar(package: Path, dest_tar: Path) -> tuple[str, str]:
         layers = entry.get("Layers")
         if not isinstance(layers, list) or not layers or not all(isinstance(x, str) for x in layers):
             raise ValueError("manifest.json has no Layers")
+        if len(layers) > _MAX_LAYERS:
+            raise ValueError(f"manifest.json exceeds {_MAX_LAYERS} layers")
+        if len(set(layers)) != len(layers):
+            raise ValueError("manifest.json contains duplicate Layers")
 
         fd, tmp_name = tempfile.mkstemp(prefix=".armv7_image.", suffix=".tar", dir=str(dest_tar.parent))
         os.close(fd)
@@ -174,21 +184,23 @@ def extract_rootfs_tar(package: Path, dest_tar: Path) -> tuple[str, str]:
         try:
             if len(layers) == 1:
                 layer_info = _find_member(tf, layers[0])
-                _copy_layer_to_file(tf, layer_info, tmp_path)
+                _copy_layer_to_file(tf, layer_info, tmp_path, _MAX_LAYER_BYTES)
             else:
                 with tempfile.TemporaryDirectory(prefix="xh-ota-layers-") as ldir:
                     extracted: list[Path] = []
+                    rem_bytes = _MAX_LAYER_BYTES
                     for idx, lname in enumerate(layers):
                         linfo = _find_member(tf, lname)
                         lp = Path(ldir) / f"layer_{idx}.tar"
-                        _copy_layer_to_file(tf, linfo, lp)
+                        used = _copy_layer_to_file(tf, linfo, lp, rem_bytes)
+                        rem_bytes -= used
                         extracted.append(lp)
                     _merge_layers(extracted, tmp_path)
 
             if dest_tar.is_file() and not dest_tar.is_symlink():
                 backup = dest_tar.with_suffix(".tar.prev")
                 try:
-                    shutil.copy2(dest_tar, backup)
+                    _atomic_backup_copy(dest_tar, backup)
                 except OSError:
                     pass
             os.replace(tmp_path, dest_tar)
@@ -246,7 +258,7 @@ def process_once(root: Path | None = None, *, run=subprocess.run) -> str:
     except OSError as exc:
         log(f"cannot stat {req}: {exc}")
         return "failed"
-    if not os.path.isfile(req) or req.is_symlink():
+    if not stat.S_ISREG(st.st_mode):
         log(f"refusing non-regular request {req}")
         try:
             req.unlink()
@@ -264,12 +276,30 @@ def process_once(root: Path | None = None, *, run=subprocess.run) -> str:
             pass
         return "invalid"
     if apply_package(pkg, base, run=run):
-        try:
-            req.unlink()
-        except OSError:
-            pass
+        if isinstance(req_obj, dict):
+            ota_apply.consume_request(req, req_obj)
+        else:
+            try:
+                req.unlink()
+            except OSError:
+                pass
         return "applied"
     return "failed"
+
+
+def _payload_key(path: Path) -> str:
+    return ota_common.payload_key(ota_apply.read_request(path))
+
+
+def _reject_request(req: Path, key: str) -> bool:
+    return ota_common.reject_request_file(
+        req,
+        key,
+        ota_apply.read_request,
+        rejected_name=_REJECTED_NAME,
+        max_attempts=_MAX_ATTEMPTS,
+        log_fn=log,
+    )
 
 
 def _handle_signal(_signum, _frame) -> None:
@@ -293,9 +323,26 @@ def main(argv: list[str] | None = None) -> int:
         pass
 
     root = ota_apply.repo_root()
-    log(f"watching {ota_apply.request_path(root)}")
+    req = ota_apply.request_path(root)
+    log(f"watching {req}")
+    tracker = ota_common.RequestRetryTracker(_MAX_ATTEMPTS)
     while not _STOP.is_set():
+        payload = ota_apply.read_request(req) if (req.exists() or req.is_symlink()) else None
+        skip, key = tracker.should_skip(payload)
+        if skip:
+            _STOP.wait(_POLL_S)
+            continue
         status = process_once(root)
+        if status == "failed" and key:
+            tracker.note_failure(
+                req,
+                key,
+                ota_apply.read_request,
+                rejected_name=_REJECTED_NAME,
+                log_fn=log,
+            )
+        else:
+            tracker.note_success()
         _STOP.wait(_FAIL_BACKOFF_S if status == "failed" else _POLL_S)
     log("stopped")
     return 0

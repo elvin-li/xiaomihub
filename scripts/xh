@@ -50,12 +50,10 @@ MiWiFi-{HW}-srv presence (git already has miwifi_discovery true):
 EOF
 }
 
-# Help for the python-backed commands is answered in plain shell. Forwarding
-# -h to python would need python3 on PATH, and `xh devices help` used to reach
-# lib/device_list.py and probe production.host. Help must never dispatch or
-# leave the host. `devices` keeps its usage and front-line argument check in
-# lan.sh (same command as `xh lan devices`); device_list.py still refuses
-# unknown flags if invoked directly.
+# Help for python-backed commands is answered directly in shell so `-h`/help
+# work without python3 on PATH and never dispatch network calls (such as
+# device_list.py probing production.host). `devices` keeps its front-line check
+# in lan.sh; device_list.py also validates argv if invoked directly.
 usage_detect() {
   cat <<'EOF'
 usage: xh detect [--backend xiaomi_cab|openwrt_11s]

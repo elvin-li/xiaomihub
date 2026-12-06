@@ -747,7 +747,7 @@ class StartOrderTests(Fixture):
         weights = [runner._declarations(p)[1] for p in paths]
         order = runner._start_order(paths, weights)
         by_name = {Path(paths[i]).name: n for n, i in enumerate(order)}
-        declared = [Path(p).name for p, w in zip(paths, weights) if w is not None]
+        declared = [Path(p).name for p, w in zip(paths, weights, strict=True) if w is not None]
         self.assertIn("test_shellcheck_clean.py", declared)
         self.assertLess(by_name["test_shellcheck_clean.py"], len(declared))
         for name in declared:
@@ -953,7 +953,7 @@ class RunnerTests(Fixture):
         wants = ((1, None), (2, None), (3, None), (4, 2), (10, 5),
                  (12, 6), (64, 6))
         got = self._jobs_given_to_the_runner(*[(c, ()) for c, _ in wants])
-        for (cpus, want), seen in zip(wants, got):
+        for (cpus, want), seen in zip(wants, got, strict=True):
             with self.subTest(cpus=cpus):
                 self.assertEqual(seen, want)
 
@@ -961,7 +961,7 @@ class RunnerTests(Fixture):
         spellings = (("-j", "3"), ("-j3",), ("--jobs", "3"), ("--jobs=3",))
         *given, plain = self._jobs_given_to_the_runner(
             *[(64, args) for args in spellings], (64, ("-j", "1")))
-        for args, seen in zip(spellings, given):
+        for args, seen in zip(spellings, given, strict=True):
             with self.subTest(args=args):
                 self.assertEqual(seen, 3)
         self.assertIsNone(plain)
@@ -1188,7 +1188,7 @@ class LiveStoreGuardTests(Fixture):
 
         results = self.together(
             *[lambda n=n, a=a: run(n, a) for n, a in enumerate(jobs)])
-        for args, res in zip(jobs, results):
+        for args, res in zip(jobs, results, strict=True):
             with self.subTest(args=args):
                 self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
                 self.assertIn("created  data/local/x", res.stdout)

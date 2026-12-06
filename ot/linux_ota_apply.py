@@ -13,10 +13,9 @@ Supervisor restarts into the updated `central_software_pack`.
 """
 from __future__ import annotations
 
-import json
 import os
 import shutil
-import struct
+import stat
 import sys
 import tarfile
 import tempfile
@@ -30,12 +29,14 @@ for _p in (ROOT / "ot", ROOT / "lib", ROOT):
 
 import apple_ota_apply  # noqa: E402
 import ota_apply  # noqa: E402
+import ota_common  # noqa: E402
+import safeio  # noqa: E402
 from loglimit import write_line  # noqa: E402
 
 USAGE = """usage: linux_ota_apply.py   (takes no arguments)
 In-container Linux/HAOS OTA watcher for external/ota-apply.request."""
 _HELP_WORDS = ("-h", "--help", "help")
-_POLL_S = 2.0
+_POLL_S = 15.0
 _FAIL_BACKOFF_S = 15.0
 _MAX_BACKOFF_S = 3600.0
 # Failed attempts at one request before it is moved to ota-apply.rejected.
@@ -43,69 +44,29 @@ _MAX_ATTEMPTS = 5
 _REJECTED_NAME = "ota-apply.rejected"
 _MAX_MOUNTINFO = 1024 * 1024
 _MAX_SHEBANG_HEAD = 64
-_MAX_ELF_BYTES = 8 * 1024 * 1024
+_MAX_TAR_MEMBERS = 50_000
+_MAX_TAR_BYTES = 512 * 1024 * 1024
 
 
-def _read_file_capped(path: Path, max_bytes: int = _MAX_ELF_BYTES) -> bytes:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+def _confined_path(root: Path, *parts: str) -> Path | None:
+    """Return `root.joinpath(*parts)` iff no component is a symlink and resolved target stays under `root`."""
     try:
-        fd = os.open(path, flags)
+        root_real = root.resolve()
+        cur = root
+        for part in parts:
+            if not part or part in (".", "..") or "/" in part or "\x00" in part:
+                return None
+            cur = cur / part
+            if cur.is_symlink():
+                return None
+        resolved = cur.resolve()
+        if resolved != root_real and root_real not in resolved.parents:
+            return None
+        return cur
     except OSError:
-        return b""
-    chunks: list[bytes] = []
-    total = 0
-    try:
-        while total < max_bytes:
-            chunk = os.read(fd, min(65536, max_bytes - total))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-    except OSError:
-        return b""
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-    return b"".join(chunks)
-
-
-def _elf32_needed(path: Path) -> list[str]:
-    """Return DT_NEEDED shared-library names from a 32-bit little-endian ELF."""
-    data = _read_file_capped(path)
-    if len(data) < 52 or data[:4] != b"\x7fELF" or data[4] != 1:
-        return []
-    e_shoff = struct.unpack_from("<I", data, 32)[0]
-    e_shentsize, e_shnum = struct.unpack_from("<HH", data, 46)
-    if e_shentsize < 40 or e_shoff + e_shentsize * e_shnum > len(data):
-        return []
-    dyn_off = dyn_size = dyn_link = 0
-    secs: list[tuple[int, int, int, int]] = []
-    for i in range(e_shnum):
-        off = e_shoff + i * e_shentsize
-        sh_type, _, _, sh_offset, sh_size, sh_link = struct.unpack_from("<IIIIII", data, off + 4)
-        secs.append((sh_type, sh_offset, sh_size, sh_link))
-        if sh_type == 6:  # SHT_DYNAMIC
-            dyn_off, dyn_size, dyn_link = sh_offset, sh_size, sh_link
-    if not dyn_off or dyn_link >= len(secs):
-        return []
-    _, str_off, str_size, _ = secs[dyn_link]
-    if str_off + str_size > len(data) or dyn_off + dyn_size > len(data):
-        return []
-    strtab = data[str_off : str_off + str_size]
-    out: list[str] = []
-    for pos in range(dyn_off, dyn_off + dyn_size, 8):
-        if pos + 8 > len(data):
-            break
-        tag, val = struct.unpack_from("<II", data, pos)
-        if tag == 0:
-            break
-        if tag == 1:  # DT_NEEDED
-            end = strtab.find(b"\x00", val)
-            if end > val:
-                out.append(strtab[val:end].decode("ascii", "ignore"))
-    return out
+        return None
+def _read_file_capped(path: Path, max_bytes: int = 8 * 1024 * 1024) -> bytes:
+    return safeio.read_bytes_capped(path, max_bytes, truncate=True) or b""
 
 
 def prune_miot_rootfs(rootfs: Path) -> int:
@@ -119,9 +80,9 @@ def prune_miot_rootfs(rootfs: Path) -> int:
     `monitor_service`, `nginx`) and dead compiler/debug libraries (`libgfortran`,
     `libstdc++`, `libpcap`, `libnl-*`, `libpcre2-*`).
     """
-    miio_ota = rootfs / "usr" / "bin" / "miio_ota"
-    busybox = rootfs / "usr" / "bin" / "busybox"
-    if not (miio_ota.is_file() and busybox.is_file()):
+    miio_ota = _confined_path(rootfs, "usr", "bin", "miio_ota")
+    busybox = _confined_path(rootfs, "usr", "bin", "busybox")
+    if miio_ota is None or busybox is None or not (miio_ota.is_file() and busybox.is_file()):
         return 0
 
     removed = 0
@@ -152,7 +113,11 @@ def prune_miot_rootfs(rootfs: Path) -> int:
         "usr/share/zoneinfo/posix",
         "usr/share/zoneinfo/right",
     ):
-        p = rootfs / rel
+        parts = Path(rel).parts
+        parent_confined = _confined_path(rootfs, *parts[:-1]) if len(parts) > 1 else rootfs
+        if parent_confined is None:
+            continue
+        p = parent_confined / parts[-1]
         if p.exists() or p.is_symlink():
             try:
                 if p.is_dir() and not p.is_symlink():
@@ -163,8 +128,8 @@ def prune_miot_rootfs(rootfs: Path) -> int:
             except OSError:
                 pass
 
-    lib_dir = rootfs / "usr" / "lib"
-    if lib_dir.is_dir() and not lib_dir.is_symlink():
+    lib_dir = _confined_path(rootfs, "usr", "lib")
+    if lib_dir is not None and lib_dir.is_dir() and not lib_dir.is_symlink():
         dead_prefixes = (
             "libgfortran.so",
             "libgomp.so",
@@ -195,18 +160,24 @@ def _safe_extract_tar(tar_path: Path, dest_dir: Path) -> None:
     """Safely extract a flattened rootfs tar into `dest_dir`, blocking traversal."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     root_real = dest_dir.resolve()
-    with tarfile.open(tar_path, "r:*") as tf:
-        for member in tf.getmembers():
-            name = member.name or ""
-            while name.startswith("./"):
-                name = name[2:]
-            if not name or name == ".":
+    member_count = 0
+    total_bytes = 0
+    with ota_common.open_regular_nofollow(tar_path) as fp, tarfile.open(fileobj=fp, mode="r:*") as tf:
+        for member in tf:
+            member_count += 1
+            if member_count > _MAX_TAR_MEMBERS:
+                raise ValueError(f"tar exceeds {_MAX_TAR_MEMBERS} members")
+            if member.size < 0:
+                raise ValueError(f"invalid negative size in tar: {member.name!r}")
+            if member.isfile():
+                total_bytes += int(member.size)
+                if total_bytes > _MAX_TAR_BYTES:
+                    raise ValueError(f"tar exceeds {_MAX_TAR_BYTES} bytes")
+            raw_name = (member.name or "").strip()
+            if not raw_name.lstrip("./"):
                 continue
-            if "\x00" in name or name.startswith("/"):
-                raise ValueError(f"unsafe tar path: {member.name!r}")
+            name = ota_common.safe_member_path(raw_name)
             parts = Path(name).parts
-            if any(p in ("", "..") for p in parts):
-                raise ValueError(f"path traversal in tar: {member.name!r}")
             cur = dest_dir
             for part in parts[:-1]:
                 cur = cur / part
@@ -222,15 +193,7 @@ def _safe_extract_tar(tar_path: Path, dest_dir: Path) -> None:
                 if "\x00" in link_target:
                     raise ValueError("NUL in symlink target")
             elif member.islnk():
-                # A hard link is created on the host with os.link(dest/linkname):
-                # linkname is an archive path and must stay inside the rootfs.
-                link_name = member.linkname or ""
-                while link_name.startswith("./"):
-                    link_name = link_name[2:]
-                if not link_name or "\x00" in link_name or link_name.startswith("/"):
-                    raise ValueError(f"unsafe hard link target: {member.linkname!r}")
-                if any(p in ("", "..") for p in Path(link_name).parts):
-                    raise ValueError(f"hard link traversal in tar: {member.linkname!r}")
+                link_name = ota_common.safe_member_path(member.linkname or "")
                 link_real = (root_real / link_name).resolve()
                 if link_real != root_real and root_real not in link_real.parents:
                     raise ValueError(f"hard link escapes rootfs: {member.linkname!r}")
@@ -249,8 +212,8 @@ def _safe_extract_tar(tar_path: Path, dest_dir: Path) -> None:
 
 def patch_rootfs_shebangs(rootfs: Path) -> int:
     """Prepend `#!/bin/sh` to executable `usr/bin/*.sh` scripts missing a shebang."""
-    bin_dir = rootfs / "usr" / "bin"
-    if not bin_dir.is_dir():
+    bin_dir = _confined_path(rootfs, "usr", "bin")
+    if bin_dir is None or not bin_dir.is_dir():
         return 0
     patched = 0
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
@@ -258,23 +221,38 @@ def patch_rootfs_shebangs(rootfs: Path) -> int:
         if not script.is_file() or script.is_symlink():
             continue
         try:
-            st = script.stat()
-            if not (st.st_mode & 0o111) or st.st_size > 256 * 1024:
-                continue
             fd = os.open(script, flags)
             try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or not (st.st_mode & 0o111) or st.st_size > 256 * 1024:
+                    continue
                 head = os.read(fd, _MAX_SHEBANG_HEAD)
                 if head.startswith(b"#!"):
                     continue
                 rest = os.read(fd, 256 * 1024)
             finally:
                 os.close(fd)
-            tmp = script.with_name(f".{script.name}.shebang.tmp")
-            with open(tmp, "wb") as fp:
-                fp.write(b"#!/bin/sh\n" + head + rest)
-            os.chmod(tmp, st.st_mode & 0o777)
-            os.replace(tmp, script)
-            patched += 1
+            tfd, tmp = tempfile.mkstemp(prefix=f".{script.name}.", suffix=".tmp", dir=str(bin_dir))
+            try:
+                os.fchmod(tfd, st.st_mode & 0o777)
+                with os.fdopen(tfd, "wb") as fp:
+                    tfd = -1
+                    fp.write(b"#!/bin/sh\n" + head + rest)
+                    fp.flush()
+                    os.fsync(fp.fileno())
+                os.replace(tmp, script)
+                patched += 1
+            except BaseException:
+                if tfd >= 0:
+                    try:
+                        os.close(tfd)
+                    except OSError:
+                        pass
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
         except OSError:
             continue
     return patched
@@ -371,9 +349,7 @@ def _resolve_data_package(pkg_field: str, data_root: Path) -> Path | None:
         st = cand.lstat()
     except OSError:
         return None
-    import stat as _stat
-
-    if not _stat.S_ISREG(st.st_mode):
+    if not stat.S_ISREG(st.st_mode):
         return None
     resolved = cand.resolve()
     if resolved != base and base not in resolved.parents:
@@ -420,10 +396,7 @@ def process_once(
     try:
         say(f"applying {pkg_host.name} into {rootfs_dir}")
         apply_package_to_rootfs(pkg_host, rootfs_dir)
-        try:
-            req_path.unlink()
-        except OSError:
-            pass
+        ota_apply.consume_request(req_path, req_obj)
         log("OTA rootfs updated successfully")
         return "applied"
     except Exception as exc:  # noqa: BLE001
@@ -432,22 +405,19 @@ def process_once(
 
 
 def _payload_key(path: Path) -> str:
-    obj = ota_apply.read_request(path)
-    return json.dumps(obj, sort_keys=True, default=str) if obj is not None else ""
+    return ota_common.payload_key(ota_apply.read_request(path))
 
 
 def _reject(req: Path, key: str) -> bool:
     """Move the request aside (only while it still holds `key`). True if it is gone."""
-    if _payload_key(req) != key:
-        return True  # replaced by a newer request, or already gone: leave it
-    target = req.with_name(_REJECTED_NAME)
-    try:
-        os.replace(req, target)
-    except OSError as exc:
-        log(f"cannot move {req.name} aside: {exc}")
-        return False
-    log(f"giving up on {req.name} after {_MAX_ATTEMPTS} failed attempts; moved to {target.name}")
-    return True
+    return ota_common.reject_request_file(
+        req,
+        key,
+        ota_apply.read_request,
+        rejected_name=_REJECTED_NAME,
+        max_attempts=_MAX_ATTEMPTS,
+        log_fn=log,
+    )
 
 
 def watch_forever(

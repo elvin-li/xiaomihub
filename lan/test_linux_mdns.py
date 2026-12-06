@@ -249,7 +249,7 @@ class LivenessReconfirmTests(unittest.TestCase):
         state = self._state(100.0)
         with unittest.mock.patch.object(linux_mdns, "log", lambda _m: None):
             ts = 100.0
-            for cycle in range(10):
+            for _cycle in range(10):
                 for ok in (False, False, True):
                     self._announce(state, ts)  # it answers mDNS throughout
                     tracker.check(state, ts, lambda ip, port, ok=ok: ok, lambda q, t: sent.append(t))
@@ -267,6 +267,45 @@ class LivenessReconfirmTests(unittest.TestCase):
             tracker.check(state, ts, lambda ip, port: True, lambda q, t: sent.append(t))
         self.assertEqual(sent, [])
         self.assertEqual(tracker.fail_counts, {})
+
+
+class MdnsWireAndFamilyMidTests(unittest.TestCase):
+    def test_encode_name_clamps_multibyte_utf8_safely(self) -> None:
+        from wire import mdns as mdns_wire
+
+        long_lbl = "测" * 30  # 90 UTF-8 bytes
+        wire = mdns_wire.encode_name(f"{long_lbl}.local")
+        llen = wire[0]
+        self.assertLessEqual(llen, 63)
+        # Strict UTF-8 decode must succeed without splitting a 3-byte codepoint.
+        self.assertEqual(wire[1 : 1 + llen].decode("utf-8", "strict"), "测" * (llen // 3))
+
+    def test_learn_family_mid_adopts_prod_primary_mid_for_negotiation(self) -> None:
+        prod_mid = bytes.fromhex("a1a2a3a4a5a6a7a8")
+        own_mid = bytes.fromhex("b1b2b3b4b5b6b7b8")
+        state = linux_mdns.NegotiatorState(
+            own_mid=own_mid,
+            own_inst="xiaomi-gateway-hub1-0002",
+            self_ip="192.0.2.50",
+        )
+        _, recs = linux_mdns.parse_packet(
+            _make_central_announcement(
+                "xiaomi-gateway-hub1-0001",
+                "h-prod.local",
+                18883,
+                "192.0.2.10",
+                _make_profile(0x14, 100000001, prod_mid.hex(), (209, 0, 0)),
+            )
+        )
+        state.ingest_records(recs, now=10.0)
+        learned = linux_mdns.apple_hostd.learn_family_mid(state.peers(), own_mid, 100000001)
+        self.assertEqual(learned, prod_mid)
+        primary = linux_mdns.apple_hostd.select_primary(
+            state.peers(), learned, "xiaomi-gateway-hub1-0002", "192.0.2.50"
+        )
+        self.assertIsNotNone(primary)
+        assert primary is not None
+        self.assertEqual(primary.did, 100000001)
 
 
 if __name__ == "__main__":

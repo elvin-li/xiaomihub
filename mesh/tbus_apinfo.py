@@ -41,17 +41,10 @@ from mesh.backends.tbus_ubus import (  # noqa: E402
     read_message,
 )
 from mesh.backends.xiaomi_cab import (  # noqa: E402
-    JOIN_GATE,
     offline_mode,
-    offline_reason,
-    safe_host,
-    safe_port,
     safe_timeout,
-    shown_host,
-    shown_port,
 )
-from hubconf import get as _hub_get  # noqa: E402
-from identity_store import is_production_did  # noqa: E402
+from loglimit import RateLimitedLog, flush_all, write_line  # noqa: E402
 import lanplane  # noqa: E402
 
 from mesh.mqtt_whc import (  # noqa: E402
@@ -59,14 +52,15 @@ from mesh.mqtt_whc import (  # noqa: E402
     HARDWARE,
     VERSION,
     _ROUTER_NAME_PLAIN,
-    _dinfo_dict,
     load_optional_bound,
+    load_optional_did,
     load_optional_sn,
+    report_did,
+    validate_connect_target,
 )
 from mesh.tbus_netapi import (  # noqa: E402
     DEFAULT_PORT,
     NetapiIdentity,
-    is_loopback_bind,
     load_identity,
 )
 
@@ -93,8 +87,10 @@ HOSTNAME = "MiWiFi-RD08-0206"
 
 
 def log(msg: str) -> None:
-    sys.stderr.write(f"[tbus-apinfo] {msg}\n")
-    sys.stderr.flush()
+    write_line(sys.stderr, f"[tbus-apinfo] {msg}\n")
+
+
+_err_log = RateLimitedLog(log, burst=5, window=60.0)
 
 
 def apinfo_timeout(value: object = None) -> float:
@@ -122,39 +118,6 @@ def apinfo_period(value: object = None) -> float:
 
 def hw_mac(identity: NetapiIdentity) -> str:
     return (identity.wanmac or "").upper()
-
-
-_DID_MAX_DIGITS = 20
-
-
-def report_did(value: object = None) -> str:
-    """Spare decimal DID digits, or "". Never the production DID. Never logs."""
-    if isinstance(value, bool) or value is None:
-        return ""
-    if isinstance(value, int):
-        text = str(value)
-    elif isinstance(value, str):
-        text = value.strip()
-    else:
-        return ""
-    if not text or not text.isascii() or not text.isdigit():
-        return ""
-    if len(text) > _DID_MAX_DIGITS:
-        return ""
-    if is_production_did(text):
-        return ""
-    n = int(text)
-    if n <= 0:
-        return ""
-    canonical = str(n)
-    if is_production_did(canonical):
-        return ""
-    return canonical
-
-
-def load_optional_did(path: Path | None = None) -> str:
-    """Spare decimal DID from dinfo.json, or "". Never logs the value."""
-    return report_did(_dinfo_dict(path).get("did"))
 
 
 def description_json(
@@ -226,37 +189,17 @@ def connect_target(host: object = None, port: object = None) -> tuple[str, int]:
     Default production.host:784. Non-loopback is refused unless the
     cab_meshd_join gate is open and the offline floor is off.
     """
-    if host is None:
-        raw_host = _hub_get("production.host", DEFAULT_HOST)
-        if raw_host is None or str(raw_host).strip() == "":
-            raw_host = DEFAULT_HOST
-    else:
-        raw_host = host
-    parsed_host = safe_host(raw_host)
-    if not parsed_host:
-        raise RuntimeError(
-            f"tbus apinfo: {shown_host(raw_host)} is not a bare hostname or IP"
-        )
-
-    if port is None:
-        parsed_port = TBUS_PORT
-    else:
-        parsed_port = safe_port(port)
-        if not parsed_port:
-            raise RuntimeError(
-                f"tbus apinfo: {shown_port(port)} is not a TCP port in 1-65535"
-            )
-
-    if not is_loopback_bind(parsed_host):
-        if offline_mode():
-            why = offline_reason() or "offline mode is pinned"
-            raise RuntimeError(f"tbus apinfo: {why}; refusing non-loopback CAP:784")
-        if not lanplane.open_gate(JOIN_GATE):
-            why = lanplane.why_closed(JOIN_GATE) or (
-                f"lan_plane.{JOIN_GATE} is false in hub.yaml"
-            )
-            raise RuntimeError(f"tbus apinfo: {why}; refusing non-loopback CAP:784")
-    return parsed_host, parsed_port
+    return validate_connect_target(
+        host,
+        port,
+        default_host=DEFAULT_HOST,
+        default_port=TBUS_PORT,
+        prefix="tbus apinfo",
+        non_loopback_label="CAP:784",
+        offline_fn=offline_mode,
+        gate_open_fn=lanplane.open_gate,
+        gate_why_fn=lanplane.why_closed,
+    )
 
 
 def open_connection(
@@ -287,8 +230,10 @@ def send_once(
     sn: str = "",
     bound: bool = False,
     did: object = "",
+    frame: bytes | None = None,
 ) -> None:
     """Wait for the server HELLO, then send one trafficd INVOKE."""
+    payload = frame if frame is not None else encode_trafficd_invoke(identity, sn=sn, bound=bound, did=did)
     conn, owned = open_connection(host=host, port=port, timeout=timeout, sock=sock)
     try:
         hello = read_message(conn)
@@ -296,7 +241,7 @@ def send_once(
             raise RuntimeError("tbus apinfo: no HELLO")
         if hello.type != MSG_HELLO:
             raise RuntimeError("tbus apinfo: expected HELLO")
-        conn.sendall(encode_trafficd_invoke(identity, sn=sn, bound=bound, did=did))
+        conn.sendall(payload)
     finally:
         if owned:
             try:
@@ -327,29 +272,39 @@ def run_loop(
     if did is None:
         did = load_optional_did()
     interval = apinfo_period(period)
+    frame = encode_trafficd_invoke(identity, sn=sn, bound=bound, did=did)
     injected = sock
-    while not stop.is_set():
-        try:
-            send_once(
-                identity,
-                sock=injected,
-                host=host,
-                port=port,
-                timeout=timeout,
-                sn=sn,
-                bound=bound,
-                did=did,
-            )
-        except Exception as exc:
-            log(f"{type(exc).__name__}: {exc}")
-            if once:
-                raise
-        injected = None
-        if once or stop.is_set():
-            return 0
-        if stop.wait(interval):
-            return 0
-    return 0
+    failures = 0
+    try:
+        while not stop.is_set():
+            wait_s = interval
+            try:
+                send_once(
+                    identity,
+                    sock=injected,
+                    host=host,
+                    port=port,
+                    timeout=timeout,
+                    sn=sn,
+                    bound=bound,
+                    did=did,
+                    frame=frame,
+                )
+                failures = 0
+            except Exception as exc:
+                failures += 1
+                _err_log(f"{type(exc).__name__}: {exc}")
+                if once:
+                    raise
+                wait_s = min(30.0, interval * (2 ** min(failures, 4)))
+            injected = None
+            if once or stop.is_set():
+                return 0
+            if stop.wait(wait_s):
+                return 0
+        return 0
+    finally:
+        flush_all()
 
 
 def serve_in_thread(stop: threading.Event) -> None:

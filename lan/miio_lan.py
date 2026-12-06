@@ -22,14 +22,9 @@ instead of killing the responder thread. The identity directory is mounted
 read-only in this unit, and the store takes an flock inside it, so a read can
 fail long after startup.
 
-The identity read is cached against the store files' stat() — see
-`identity()`. Answering one hello used to cost three separate store cycles
-(hello_checksum reads dinfo and secrets, build reads dinfo again for the did),
-each taking the cross-process flock and reading both JSON files, so an
-unauthenticated UDP packet from the LAN bought the sender several filesystem
-round-trips plus contention with whichever process was writing identity. It
-was also incoherent: the did and the token in a single reply came from two
-different instants, so a concurrent write could split them across one frame.
+The identity read is cached against the store files' stat() — see `identity()`.
+Caching both dinfo and secrets together avoids redundant cross-process flocks per
+UDP hello and keeps the replied did and token coherent across concurrent writes.
 
 Every line the receive loop writes is triggered by an unauthenticated
 datagram, so those lines go through `packet_log` (rate limited, with a count
@@ -90,13 +85,8 @@ def emit(write, stream=None):
 
 
 def log(msg: str) -> None:
-    # Through emit(), for both of the things this write can do to the process
-    # it does not own: a daemon thread inside it when the interpreter finalises
-    # is a SIGABRT rather than an exit status (lan/run.py runs this worker's
-    # main() as one), and a sink whose reader has gone away is a
-    # BrokenPipeError out of a log line, which used to end the worker -- and
-    # with it, through _supervise(), the whole LAN plane. sys.stderr is passed
-    # so a failed write can take it out of the interpreter's final flush.
+    # Route through emit() so closed stderr pipes or interpreter-finalisation
+    # daemon-thread flushes do not abort the worker or fail _supervise().
     # See loglimit.emit().
     def _write() -> None:
         sys.stderr.write(f"[miio-lan] {msg}\n")
@@ -106,8 +96,8 @@ def log(msg: str) -> None:
 
 
 ROOT = Path(_env_dir("XIAOMIHUB_ROOT") or Path(__file__).resolve().parents[1])
-# XIAOMIHUB_LIB wins when it is set, but ROOT/lib stays on the path behind it:
-# a stale or misspelled value used to be a bare ImportError at startup.
+# XIAOMIHUB_LIB wins when set, keeping ROOT/lib behind it as a fallback against
+# stale or misspelled env values.
 for _lib in (ROOT / "lib", _env_dir("XIAOMIHUB_LIB")):
     if _lib and str(_lib) not in sys.path:
         sys.path.insert(0, str(_lib))
@@ -298,9 +288,8 @@ def _poke(host: str, port: int) -> None:
 def bind_state() -> str:
     """What `xh lan status` / the supervisor can read about UDP 54321.
 
-    A failed bind used to park in `_CLOSED.wait(1.0)` with no other signal,
-    so the worker looked healthy while 54321 was not bound. Empty means
-    this process has not tried yet.
+    Updates immediately on bind failures rather than sleeping silently in
+    `_CLOSED.wait(1.0)`. Empty means this process has not attempted a bind yet.
     """
     with _BIND_STATE_LOCK:
         return _BIND_STATE
@@ -313,16 +302,23 @@ def _bind_state_path() -> Path:
     return ROOT / "data" / "local" / "miio-lan.bind"
 
 
+_BIND_STATE_WRITTEN: tuple[Path, str] | None = None
+
+
 def _set_bind_state(value: str) -> None:
-    global _BIND_STATE
+    global _BIND_STATE, _BIND_STATE_WRITTEN
+    path = _bind_state_path()
     with _BIND_STATE_LOCK:
         _BIND_STATE = value
-    path = _bind_state_path()
+        if _BIND_STATE_WRITTEN == (path, value) and path.exists():
+            return
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(value + "\n", encoding="ascii")
         os.replace(tmp, path)
+        with _BIND_STATE_LOCK:
+            _BIND_STATE_WRITTEN = (path, value)
     except OSError:
         try:
             tmp.unlink()
@@ -522,8 +518,7 @@ def identity() -> tuple[dict, dict]:
     (hello_checksum returns FF16 and serve() drops an encrypted frame with "no
     token"). The did is still answered, because that half is a whole read.
 
-    Copies are returned: callers historically got fresh dicts, and one that
-    mutated the cached one would poison every later reply.
+    Copies are returned so callers get isolated dicts and cannot mutate the cache.
 
     What is cached is the identity as stored; _withhold_production() runs on
     the way out. The gate it consults lives in hub.yaml, not in the store, so
@@ -670,10 +665,21 @@ def build(
     return head + checksum + payload
 
 
+_CIPHER_CACHE: dict[bytes, object] = {}
+
+
 def crypto(tok: bytes):
-    key = hashlib.md5(tok).digest()
-    iv = hashlib.md5(key + tok).digest()
-    return Cipher(algorithms.AES(key), modes.CBC(iv))
+    tok_b = bytes(tok)
+    cached = _CIPHER_CACHE.get(tok_b)
+    if cached is not None:
+        return cached
+    key = hashlib.md5(tok_b).digest()
+    iv = hashlib.md5(key + tok_b).digest()
+    cipher = Cipher(algorithms.AES(key), modes.CBC(iv))
+    if len(_CIPHER_CACHE) >= 8:
+        _CIPHER_CACHE.clear()
+    _CIPHER_CACHE[tok_b] = cipher
+    return cipher
 
 
 def decrypt(tok: bytes, blob: bytes) -> bytes:

@@ -22,12 +22,81 @@ import tempfile
 import threading
 from pathlib import Path
 
+_ROOT = Path(__file__).resolve().parents[1]
+for _p in (_ROOT / "ot", _ROOT / "lib", _ROOT):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+try:
+    from loglimit import write_line as _write_line  # noqa: E402
+except ImportError:
+    def _write_line(stream, text: str) -> None:
+        if stream is None:
+            return
+        try:
+            stream.write(text)
+            stream.flush()
+        except (OSError, ValueError):
+            pass
+
+try:
+    from ota_common import RequestRetryTracker as _RequestRetryTracker  # noqa: E402
+except ImportError:
+    class _RequestRetryTracker:  # standalone minimal sandbox fallback
+        def __init__(self, max_attempts: int = 5) -> None:
+            self.max_attempts = max_attempts
+            self.failing = ""
+            self.fails = 0
+            self.given_up = ""
+
+        def should_skip(self, payload: object | None) -> tuple[bool, str]:
+            if payload is None:
+                self.failing = ""
+                self.fails = 0
+                return True, ""
+            key = json.dumps(payload, sort_keys=True, default=str)
+            if key and key == self.given_up:
+                return True, key
+            if key != self.failing:
+                self.failing = key
+                self.fails = 0
+            return False, key
+
+        def note_success(self) -> None:
+            self.failing = ""
+            self.fails = 0
+            self.given_up = ""
+
+        def note_failure(
+            self, path: Path, key: str, read_fn, *, rejected_name: str, log_fn
+        ) -> None:
+            self.fails += 1
+            if self.fails < self.max_attempts:
+                return
+            cur = read_fn(path)
+            cur_key = json.dumps(cur, sort_keys=True, default=str) if cur is not None else ""
+            if cur_key == key:
+                try:
+                    os.replace(path, path.with_name(rejected_name))
+                    log_fn(
+                        f"giving up on {path.name} after {self.max_attempts} "
+                        f"failed attempts; moved to {rejected_name}"
+                    )
+                except OSError as exc:
+                    log_fn(f"cannot move {path.name} aside: {exc}")
+            self.given_up = key
+            self.fails = 0
+
+import safeio  # noqa: E402
+
 _REQUEST_NAME = "ota-apply.request"
 _PLATFORM_REL = Path("data") / "local" / "compose.platform.yml"
 _LOCAL_TAG = "miot_central:local"
 _MAX_REQUEST = 64 * 1024
-_POLL = 1.0
+_POLL = 15.0
 _FAIL_BACKOFF = 15.0
+_MAX_ATTEMPTS = 5
+_REJECTED_NAME = "ota-apply.rejected"
 _DATA_PREFIX = "/data/"
 _ARM64 = frozenset({"arm64", "aarch64"})
 _PLATFORM_BODY = (
@@ -49,16 +118,6 @@ USAGE = """usage: ota_apply.py   (takes no arguments)
 Mac-side watcher for external/ota-apply.request: docker load + retag + compose recreate."""
 
 
-def _write_line(stream, text: str) -> None:
-    if stream is None:
-        return
-    try:
-        stream.write(text)
-        stream.flush()
-    except (OSError, ValueError):
-        pass
-
-
 def log(msg: str) -> None:
     _write_line(sys.stderr, f"[ota-apply] {msg}\n")
 
@@ -74,33 +133,7 @@ def _write_all(fd: int, data: bytes) -> None:
 
 def _read_capped_bytes(path: Path, max_bytes: int) -> bytes | None:
     """Read a regular non-symlink file up to `max_bytes`. None if invalid/too large."""
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-    )
-    fd = os.open(path, flags)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return None
-        chunks: list[bytes] = []
-        total = 0
-        limit = max_bytes + 1
-        while total < limit:
-            chunk = os.read(fd, min(65536, limit - total))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-        raw = b"".join(chunks)
-        if len(raw) > max_bytes:
-            return None
-        return raw
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+    return safeio.read_bytes_capped(path, max_bytes, follow_symlinks=False, nonblock=True)
 
 
 def repo_root() -> Path:
@@ -373,9 +406,11 @@ def watch(
     root = root if root is not None else repo_root()
     halt = stop if stop is not None else _STOP
     path = request_path(root)
+    tracker = _RequestRetryTracker(_MAX_ATTEMPTS)
     while not halt.is_set():
         payload = read_request(path)
-        if payload is None:
+        skip, key = tracker.should_skip(payload)
+        if skip:
             halt.wait(poll)
             continue
         ok = False
@@ -385,8 +420,16 @@ def watch(
             log(f"apply failed: {type(exc).__name__}: {exc}")
         if ok:
             consume_request(path, payload)
+            tracker.note_success()
             halt.wait(poll)
             continue
+        tracker.note_failure(
+            path,
+            key,
+            read_request,
+            rejected_name=_REJECTED_NAME,
+            log_fn=log,
+        )
         halt.wait(_FAIL_BACKOFF)
 
 

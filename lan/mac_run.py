@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One Mac-side process for the host workers that used to be six pidfiles.
+"""Single Mac-side process supervising all host workers under one pidfile.
 
 Compose's lan/run.py is PID 1 in the VM. This is the same shape on the Mac:
 a parent that owns children, reconciles them against hub.yaml lan_plane
@@ -56,8 +56,8 @@ PID_ENV = "XH_MAC_PIDFILE"
 MODE_ALL = "all"
 MODE_OBSERVE = "observe"
 MODES = frozenset({MODE_ALL, MODE_OBSERVE})
-# Names mesh-up.sh used to write. Reaped on `all` so an upgrade does not
-# leave a stray python holding :5353 / :54321 / :18883 beside this process.
+# Legacy per-worker pidfiles reaped on `all` so upgrades cannot leave stray
+# python processes holding :5353 / :54321 / :18883 beside this supervisor.
 LEGACY_PIDFILES = (
     "mesh-up.pid",
     "central-pass.pid",
@@ -106,8 +106,7 @@ def pidfile_path(root: Path | None = None) -> Path:
 class ChildSpec:
     """One Mac-side worker. `gate` must be open; `skip_if` must be closed.
 
-    extra_env is applied only when the key is unset, matching the
-    `if [ -z "${VAR:-}" ]` exports mesh-up.sh used to do per worker.
+    extra_env is applied only when a variable is unset in the environment.
     """
 
     name: str
@@ -142,11 +141,8 @@ CHILDREN: tuple[ChildSpec, ...] = (
         module="lan.mdns_advertise",
         modes=frozenset({MODE_ALL}),
         gate="mdns_miot_central",
-        # No MDNS_PROFILE_ROLE: mesh-up.sh used to export `primary` here.
-        # profile_prefix() now lets that env only demote, so the export was
-        # inert — but it would come back to life the moment allow_primary
-        # opens, and the shape this box is accepted as is 备 (prefix 04,
-        # SRV -> the live 中枢). Leave the role to hub.yaml.
+        # Omit MDNS_PROFILE_ROLE so hub.yaml controls the advertised role
+        # (the advertised node is secondary prefix 04 -> live central).
         extra_env=(
             ("MDNS_REFLECT_TO", REFLECT_TO),
             ("MDNS_REFLECT_PORT", REFLECT_PORT),
@@ -565,7 +561,7 @@ def run(mode: str, *, stop: threading.Event | None = None) -> int:
 _HELP_WORDS = ("-h", "--help", "help")
 
 USAGE = """usage: python3 -m lan.mac_run all|observe|status
-  One Mac-side supervisor for the host workers that used to be six pidfiles:
+  Single Mac-side supervisor for all host workers under one pidfile:
   it owns the children, reconciles them against the hub.yaml lan_plane gates,
   restarts one that exits with backoff, and forwards SIGTERM/SIGINT. One
   pidfile (data/local/xh-mac.pid), one log (data/log/xh-mac.log, via the

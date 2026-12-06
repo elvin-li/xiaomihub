@@ -62,12 +62,8 @@ argless() {  # $1 = subcommand name, rest = the args it was handed
   exit 2
 }
 
-# The count again, for the subcommand slot itself. `${1:-start}` reads a blank
-# word as no word at all, so `scripts/luci-shim.sh ""` ran `docker compose up
-# -d sidecar` — the same work `start ""` is refused for one line below, out of
-# the same argv, in the same script. `xh luci ""` did it too: the dispatcher
-# spelled the forward `"${1:-start}"`, so the blank word was rewritten into
-# `start` before this script could see it at all.
+# Check argument count rather than `${1:-start}` so an explicit empty string
+# `scripts/luci-shim.sh ""` is refused while zero arguments still defaults to start.
 #
 # An absent subcommand keeps meaning start, which is what the usage and the
 # README document. scripts/role.sh reads its slot this way for the same reason.
@@ -159,11 +155,8 @@ case "$sub" in
     # 0400 and readable only by the owner. Same reason scripts/lib.sh passes
     # paths and identity values by environment rather than interpolating them.
     #
-    # Resolving it is the *server's* job to define, so the raw value and the
-    # path go through, and password() below reads them the way
-    # luci/luci_shim.py password() does. This script used to read both itself
-    # and read them differently, so the same correct password was hashed to
-    # two different digests and the shim answered "Invalid login":
+    # Passes raw env/path through so `password()` below uses the exact same
+    # stripping/fallback rules as `luci/luci_shim.py password()`.
     #
     #   * `LUCI_PASSWORD=$'secret '` — the shim strips, `$PW` did not;
     #   * `LUCI_PASSWORD='   '` — `:-` only falls back when the value is
@@ -212,8 +205,7 @@ def password():
 
 pw = password()
 if not pw:
-    # Before the network, and the same exit code as the shell guard that
-    # used to stand here.
+    # Fail fast before dialing with the standard usage exit code 2.
     sys.stderr.write("no password yet: start the shim once\n")
     raise SystemExit(2)
 

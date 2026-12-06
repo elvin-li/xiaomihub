@@ -99,10 +99,22 @@ if bundle_ok "$DIR"; then
   exit 0
 fi
 
-STAGE="$DIR/.cert-bootstrap.$$"
-rm -rf "$STAGE"
-mkdir "$STAGE" || {
-  echo "ensure-central-certs: cannot create $STAGE; dest left unchanged" >&2
+if command -v mktemp >/dev/null 2>&1; then
+  STAGE="$(mktemp -d "$DIR/.cert-bootstrap.XXXXXX")" || {
+    echo "ensure-central-certs: cannot create staging dir; dest left unchanged" >&2
+    exit 1
+  }
+else
+  STAGE="$DIR/.cert-bootstrap.$$"
+  rm -rf "$STAGE"
+  mkdir "$STAGE" || {
+    echo "ensure-central-certs: cannot create $STAGE; dest left unchanged" >&2
+    exit 1
+  }
+fi
+chmod 0700 "$STAGE" || {
+  rm -rf "$STAGE"
+  echo "ensure-central-certs: cannot secure $STAGE; dest left unchanged" >&2
   exit 1
 }
 # Same trap split as scripts/up.sh / ingest-identity.sh: EXIT does not run

@@ -33,6 +33,7 @@ for _lib in (_ROOT / "lib", (os.environ.get("XIAOMIHUB_LIB") or "").strip()):
     if _lib and str(_lib) not in sys.path:
         sys.path.insert(0, str(_lib))
 from loglimit import write_line  # noqa: E402
+from net import wake_loop  # noqa: E402
 
 LISTEN_HOST = "127.0.0.1"
 DEFAULT_PORT = 18765
@@ -168,7 +169,7 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
 
-class Server(ThreadingHTTPServer):
+class Server(wake_loop.WakeableHTTPServerMixin, ThreadingHTTPServer):
     """ThreadingHTTPServer bound to IPv4 loopback, with a live-connection cap."""
 
     address_family = socket.AF_INET
@@ -180,7 +181,13 @@ class Server(ThreadingHTTPServer):
     def __init__(self, *args, **kwargs):
         self._live_lock = threading.Lock()
         self._live = 0
-        super().__init__(*args, **kwargs)
+        self._conns: set[socket.socket] = set()
+        self._init_wake()
+        try:
+            super().__init__(*args, **kwargs)
+        except BaseException:
+            self._close_wake()
+            raise
 
     def process_request(self, request, client_address):
         with self._live_lock:
@@ -201,11 +208,28 @@ class Server(ThreadingHTTPServer):
             raise
 
     def process_request_thread(self, request, client_address):
+        with self._live_lock:
+            self._conns.add(request)
         try:
             super().process_request_thread(request, client_address)
         finally:
             with self._live_lock:
+                self._conns.discard(request)
                 self._live = max(0, self._live - 1)
+
+    def shutdown(self) -> None:
+        super().shutdown()
+        with self._live_lock:
+            conns = list(self._conns)
+        for sock in conns:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
 
 
 # Shutdown plumbing for ot/run.py: close() flips _CLOSED and shuts down the
@@ -250,9 +274,7 @@ def close() -> None:
         httpd, _ACTIVE_HTTP = _ACTIVE_HTTP, None
     if httpd is None:
         return
-    threading.Thread(
-        target=httpd.shutdown, name="central-link-stop", daemon=True
-    ).start()
+    httpd.shutdown()
 
 
 def make_server(port: int | None = None) -> Server:

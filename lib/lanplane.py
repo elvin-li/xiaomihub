@@ -9,9 +9,12 @@ gate keeps its process on loopback.
 """
 from __future__ import annotations
 
+import os
 import re
 
-from hubconf import get, load
+from hubconf import _sections as _hubconf_sections, get, load
+
+_HUBCONF_LOAD = load
 
 TRUE = {"1", "true", "yes", "on"}
 FALSE = {"0", "false", "no", "off"}
@@ -57,6 +60,27 @@ _GATE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,%d}$"
                            % (MAX_GATE_NAME - 1))
 
 
+def _section() -> dict:
+    try:
+        if load is _HUBCONF_LOAD:
+            sec = _hubconf_sections().get("lan_plane", {})
+        else:
+            sec = load().get("lan_plane", {})
+        return sec if isinstance(sec, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _flag_in(section: dict, name: str, default: bool = False) -> bool:
+    raw = section.get(name, "")
+    if not isinstance(raw, str):
+        raw = str(raw)
+    clean = raw.strip().lower()
+    if not clean:
+        return default
+    return clean in TRUE
+
+
 def flag(name: str, default: bool = False) -> bool:
     raw = get(f"lan_plane.{name}", "").strip().lower()
     if not raw:
@@ -80,7 +104,8 @@ def lan_wanted(armed: bool) -> bool:
 
 def open_gate(name: str) -> bool:
     """A feature is live only when the master gate and its own key are on."""
-    return enabled() and flag(name)
+    sec = _section()
+    return _flag_in(sec, "enabled") and _flag_in(sec, name)
 
 
 def bind_addr(name: str, key: str = "miio_bind") -> str:
@@ -185,18 +210,107 @@ def gate_names() -> tuple[str, ...]:
     listing it added a row nothing reads.
     """
     try:
-        section = load().get("lan_plane", {})
-        extra = sorted(
-            name for name, value in section.items()
-            if name not in _SETTINGS and name not in GATES
-            and isinstance(name, str) and _GATE_NAME_RE.fullmatch(name)
-            and isinstance(value, str) and value.strip().lower() in _BOOL
-        )
+        return _gate_names_from(_section())
     except Exception:  # noqa: BLE001 - an audit must still list what it knows
         return GATES
+
+
+def _gate_names_from(section: dict) -> tuple[str, ...]:
+    extra = sorted(
+        name for name, value in section.items()
+        if name not in _SETTINGS and name not in GATES
+        and isinstance(name, str) and _GATE_NAME_RE.fullmatch(name)
+        and isinstance(value, str) and value.strip().lower() in _BOOL
+    )
     return GATES + tuple(extra)
 
 
 def state() -> dict:
-    return {"enabled": enabled(),
-            **{n: open_gate(n) for n in gate_names()}}
+    sec = _section()
+    en = _flag_in(sec, "enabled")
+    try:
+        names = _gate_names_from(sec)
+    except Exception:  # noqa: BLE001
+        names = GATES
+    return {"enabled": en,
+            **{n: (en and _flag_in(sec, n)) for n in names}}
+
+
+def shown_text(value: object, max_len: int = 64) -> str:
+    """Format a bounded single-line printable label for log/error strings."""
+    text = "" if value is None else str(value)
+    if not text.isascii():
+        clipped = text[:max_len]
+        return ascii(clipped) + ("..." if len(text) > max_len else "")
+    if len(text) > max_len:
+        return text[:max_len] + "..."
+    return text
+
+
+def ipv4(value: object) -> str:
+    """Return canonical dotted-quad IPv4 string, or ``""`` if invalid."""
+    if not isinstance(value, str):
+        return ""
+    parts = value.strip().split(".")
+    if len(parts) != 4:
+        return ""
+    octets: list[int] = []
+    for part in parts:
+        if not (1 <= len(part) <= 3) or not part.isascii() or not part.isdigit():
+            return ""
+        num = int(part)
+        if num > 255:
+            return ""
+        octets.append(num)
+    return ".".join(str(num) for num in octets)
+
+
+def unicast_ipv4(value: object, *, exclude: frozenset[str] = frozenset()) -> str:
+    """Return canonical bindable/dialable unicast IPv4, or ``""``."""
+    ip = ipv4(value)
+    if not ip or ip in exclude:
+        return ""
+    first = int(ip.split(".", 1)[0])
+    if first == 0 or first >= 224:
+        return ""
+    return ip
+
+
+def is_loopback(host: str) -> bool:
+    ip = ipv4(host)
+    return bool(ip) and ip.startswith("127.")
+
+
+def parse_port(
+    value: object,
+    *,
+    allow_ephemeral: bool = False,
+    max_digits: int = 5,
+) -> int | None:
+    """Parse an integer/ASCII TCP or UDP port number inside ``1..65535``."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        num = value
+    else:
+        text = str(value if value is not None else "").strip()
+        if not text or not (text.isascii() and text.isdigit()) or len(text) > max_digits:
+            return None
+        num = int(text)
+    if num == 0 and allow_ephemeral:
+        return 0
+    if 1 <= num <= 65535:
+        return num
+    return None
+
+
+def offline_reason(env_vars: tuple[str, ...]) -> str:
+    """Return an offline-mode explanation when any env var in ``env_vars`` is enabled."""
+    pinned = [
+        name
+        for name in env_vars
+        if os.environ.get(name, "").strip().lower() in TRUE
+    ]
+    if not pinned:
+        return ""
+    return f"offline mode is pinned ({' / '.join(pinned)})"

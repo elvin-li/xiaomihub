@@ -40,7 +40,7 @@ class GeekUiTests(unittest.TestCase):
                 "/mijia-tob/prod/ai-config/ai-config-v5/assets/app.123.js?v=1",
             ),
         )
-        for bad in ("/<script>", "/foo%3cbar", "/../etc/passwd", "/a\r\nb", ""):
+        for bad in ("/<script>", "/foo%3cbar", "/../etc/passwd", "/%2e%2e/etc/passwd", "/a\r\nb", ""):
             with self.subTest(bad=bad):
                 self.assertIsNone(gu.sanitize_upstream_path(bad))
 

@@ -38,28 +38,18 @@ import secrets
 import struct
 from dataclasses import dataclass, field
 
-MI_SERVICE_UUID = "0000fe95-0000-1000-8000-00805f9b34fb"
-CHAR_VERSION_UUID = "00000004-0000-1000-8000-00805f9b34fb"
-CHAR_CONTROL_UUID = "00000010-0000-1000-8000-00805f9b34fb"
-CHAR_SECURE_AUTH_UUID = "00000016-0000-1000-8000-00805f9b34fb"
-CHAR_SYS_INFO_UUID = "0000001c-0000-1000-8000-00805f9b34fb"
-
 # Control Point (0x0010) 4-byte little-endian opcodes (verified from miio_bt)
 CTRL_START_REG = 0x00000040
 CTRL_PROV_SUCCESS = 0x00000041
 CTRL_PROV_FAILED = 0x00000042
 CTRL_START_BIND = 0x00000043
-CTRL_MTU_PROBE = 0x000000A4
 
 # Xiaomi Reliable Data Transfer (RDT) control types (sn == 0x0000)
 RDT_CMD = 0x00
 RDT_ACK = 0x01
-RDT_MNG = 0x02
 
 RDT_ACK_READY = 0x00
 RDT_ACK_SUCCESS = 0x01
-RDT_ACK_BUSY = 0x02
-RDT_ACK_TIMEOUT = 0x03
 RDT_ACK_CANCEL = 0x04
 RDT_ACK_LOST = 0x05
 
@@ -624,11 +614,19 @@ class MeshProvisionManager:
             sess.step_at = now
             if sess.stage == "send_cloud_cert":
                 sess.stage = "send_cloud_pub"
-                for p in sess.rdt.start_send(RDT_TYPE_PUBKEY, sess.cloud_pub):
+                pkts = sess.rdt.start_send(RDT_TYPE_PUBKEY, sess.cloud_pub)
+                if not pkts:
+                    ops_end, rpcs_end = self._finish_active(ok=False, reason="cloud_pub too large for RDT", next_id_fn=next_id_fn)
+                    return scanner_ops + ops_end, cloud_rpcs + rpcs_end
+                for p in pkts:
                     scanner_ops.append({"op": "prov_write", "char": "secure_auth", "data": p.hex()})
             elif sess.stage == "send_cloud_pub":
                 sess.stage = "send_cloud_sign"
-                for p in sess.rdt.start_send(RDT_TYPE_SIGN, sess.cloud_sign):
+                pkts = sess.rdt.start_send(RDT_TYPE_SIGN, sess.cloud_sign)
+                if not pkts:
+                    ops_end, rpcs_end = self._finish_active(ok=False, reason="cloud_sign too large for RDT", next_id_fn=next_id_fn)
+                    return scanner_ops + ops_end, cloud_rpcs + rpcs_end
+                for p in pkts:
                     scanner_ops.append({"op": "prov_write", "char": "secure_auth", "data": p.hex()})
             elif sess.stage == "send_cloud_sign":
                 sess.stage = "wait_dev_sign"
@@ -641,12 +639,15 @@ class MeshProvisionManager:
         self,
         result: dict | None,
         *,
+        expected_mac: str = "",
         now: float,
         next_id_fn,
     ) -> tuple[list[dict], list[dict]]:
         """Handle Xiaomi Cloud `_sync.ble_mesh_device_auth` reply."""
         sess = self._active
         if sess is None or sess.stage != "wait_cloud_auth":
+            return [], []
+        if expected_mac and expected_mac.strip().upper() != sess.target.mac:
             return [], []
         if not isinstance(result, dict):
             return self._finish_active(ok=False, reason="cloud device_auth rejected", next_id_fn=next_id_fn)
@@ -678,6 +679,7 @@ class MeshProvisionManager:
         self,
         result: dict | None,
         *,
+        expected_mac: str = "",
         net_key: bytes,
         default_net_key_index: int,
         iv_index: int,
@@ -689,6 +691,8 @@ class MeshProvisionManager:
         """Handle Xiaomi Cloud `_sync.ble_mesh_device_bind` reply and transmit encrypted TLV."""
         sess = self._active
         if sess is None or sess.stage != "wait_cloud_bind":
+            return [], []
+        if expected_mac and expected_mac.strip().upper() != sess.target.mac:
             return [], []
         if not isinstance(result, dict):
             return self._finish_active(ok=False, reason="cloud device_bind rejected", next_id_fn=next_id_fn)
@@ -765,9 +769,12 @@ class MeshProvisionManager:
         sess.stage = "send_prov_data"
         sess.step_at = now
 
+        prov_pkts = sess.rdt.start_send(RDT_TYPE_PROV_DATA, cipher)
+        if not prov_pkts:
+            return self._finish_active(ok=False, reason="provision_data too large for RDT", next_id_fn=next_id_fn)
         ops: list[dict] = [
             {"op": "prov_write", "char": "control", "data": struct.pack("<I", CTRL_START_BIND).hex()}
         ]
-        for p in sess.rdt.start_send(RDT_TYPE_PROV_DATA, cipher):
+        for p in prov_pkts:
             ops.append({"op": "prov_write", "char": "secure_auth", "data": p.hex()})
         return ops, []

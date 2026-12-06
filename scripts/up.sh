@@ -142,118 +142,7 @@ if [ -d inventory.json ]; then
 fi
 [ -f inventory.json ] || touch inventory.json
 
-# role-policy for the container init (gw_runlevel parses it line-by-line, it is
-# never sourced). One python pass snapshots all gates consistently; values are
-# stripped to a safe charset so nothing can smuggle extra lines or shell text,
-# and the file lands atomically so a mid-write `gw_runlevel -s auto` tick never
-# reads a half policy.
-POLICY_TMP="data/local/.role-policy.tmp.$$"
-# One handler per signal that also *exits*, beside the EXIT trap and not folded
-# into it, the way scripts/ingest-identity.sh handles its own staging
-# directory. Both halves of that spelling are load-bearing here:
-#
-#   * an EXIT trap does not run when the shell is killed by a signal. bash runs
-#     it; dash does not, and `#!/bin/sh` is dash on every Linux box this repo is
-#     tested and deployed on. So a ^C anywhere between the redirect below and
-#     the `mv` left data/local/.role-policy.tmp.NNNN behind — in the directory
-#     that is bind-mounted into miot_central as /data/local, beside the
-#     role-policy the container init parses — once per interrupted run, with
-#     $$ making a fresh name every time so they accumulate rather than being
-#     overwritten;
-#   * a trap that only cleans up does not end the script: the handler runs and
-#     execution resumes at the next command. Spelled `trap 'rm -f
-#     "$POLICY_TMP"' EXIT HUP INT TERM` this would delete the temporary file and
-#     then walk on to `mv` it onto data/local/role-policy, which is the shape
-#     ingest-identity.sh was fixed for. Hence the explicit exit.
-#
-# 128 + the signal number, which is the status a shell reports for a process
-# the signal killed, so `xh clean` — which runs this script and preserves its
-# status — still reports an interrupt as one.
-#
-# Nothing here needs the ingest script's `trap ''` critical section: the
-# promote is the single `mv` below, which is one rename(2). A signal before it
-# leaves data/local/role-policy exactly as the previous run wrote it and starts
-# nothing; after it, the file is complete and `rm -f` is a no-op.
-#
-# ^C is the ordinary way to stop `xh up`: the `docker import` of the vendor
-# rootfs and the `docker compose up -d` around this both take a while, and this
-# is the script an operator re-runs after every hub.yaml edit.
-trap 'rm -f "$POLICY_TMP"; exit 129' HUP
-trap 'rm -f "$POLICY_TMP"; exit 130' INT
-trap 'rm -f "$POLICY_TMP"; exit 131' QUIT
-trap 'rm -f "$POLICY_TMP"; exit 143' TERM
-trap 'rm -f "$POLICY_TMP"' EXIT
-python3 - >"$POLICY_TMP" <<'PY'
-import re
-import sys
-sys.path.insert(0, "lib")
-import hubconf
-import lanplane
-
-def clean(value):
-    return re.sub(r"[^A-Za-z0-9._:-]", "", str(value))
-
-
-def refuse_target(dotted, fallback, numeric=False):
-    """The production DID/host for role-policy, never an empty string.
-
-    hubconf.get() returns the caller default only when the *key is absent*.
-    `production.did:` written with no value, or written entirely in
-    characters clean() strips, therefore produced `PROD_DID=` — and on the
-    router gw_runlevel read that as "no production DID to refuse" and let
-    identity_ready() succeed under the production identity. The gates in this
-    file default to off, so garbage degrades safely; this key is the opposite
-    kind and had to be given the opposite treatment.
-
-    `numeric` extends that to the value being unusable rather than absent,
-    which for this key is the same thing one step further on. PROD_DID is only
-    ever the right-hand side of gw_runlevel's fold-then-compare, so
-    `production.did: bogus` reached the router as a DID that matches nothing —
-    and matching nothing *is* "there is no production DID to refuse", so
-    100000001 in dinfo.json read as an ordinary identity and the secondary
-    services came up under it. gw_runlevel refuses an unusable PROD_DID on its
-    own now, because role-policy can be older than this script or edited by
-    hand; keeping the writer from emitting one is the other half.
-
-    A number, not merely digits: gw_runlevel's norm_did folds a leading zero,
-    a "+" and the "_" separator, and clean() lets all three through.
-
-    lib/identity_store._hub_get does the same fallback for the python-side
-    guard and says the same thing about why. Keeping the two in step matters:
-    they are supposed to be one decision.
-    """
-    value = clean(hubconf.get(dotted, fallback))
-    if numeric and not is_did(value):
-        value = ""
-    return value if value else clean(fallback)
-
-
-def is_did(value):
-    """True when gw_runlevel's norm_did would fold `value` to a number.
-
-    That sed strips ascii whitespace, "_" and "+" and then leading zeros, and
-    identity_ready() refuses whatever is left unless it is a run of ascii
-    decimal digits. clean() above has already removed the three foldable
-    characters and everything non-ascii, so what remains to check is the run of
-    digits itself. isascii() stays paired with isdigit() the way every port and
-    DID reader in this repo pairs them: isdigit() is true both for characters
-    int() folds silently ("\uff18\uff10" -> 80) and for characters it refuses
-    outright.
-    """
-    return bool(value) and value.isascii() and value.isdigit()
-
-
-print(f"PROD_DID={refuse_target('production.did', '100000001', numeric=True)}")
-print(f"PROD_HOST={refuse_target('production.host', '192.168.1.202')}")
-for gate, name in (
-    ("allow_secondary", "ALLOW_SECONDARY"),
-    ("allow_primary", "ALLOW_PRIMARY"),
-    ("mosquitto_18883", "MQTT_LAN"),
-    ("ble_mesh", "BLE_MESH"),
-):
-    print(f"{name}={1 if lanplane.open_gate(gate) else 0}")
-PY
-mv "$POLICY_TMP" data/local/role-policy
+xh_write_role_policy "$ROOT/data/local/role-policy"
 # Sidecar plane marker (scripts/gw_runlevel.local). Without it auto at a fresh
 # heartbeat goes to bind, where central_service runs a vendor election inside the
 # VM that cannot see 192.168.1.202 and would elect this box primary. A symlink
@@ -329,96 +218,55 @@ fi
 # Mac-side docker load + compose recreate. The ot_host peer writes
 # external/ota-apply.request; this process is the only thing on Darwin that
 # can talk to the daemon. XH_OTA_APPLY=0 skips it (offline tests).
-OTA_PIDFILE="$ROOT/data/local/ota-apply.pid"
-OTA_LOGFILE="$ROOT/data/log/ota-apply.log"
-if [ "${XH_OTA_APPLY:-}" = 0 ]; then
-  :
-else
-  _ota_pid=""
-  if [ -h "$OTA_PIDFILE" ]; then
-    rm -f "$OTA_PIDFILE"
-  elif [ -f "$OTA_PIDFILE" ]; then
-    IFS= read -r _ota_pid 2>/dev/null <"$OTA_PIDFILE" || :
-    case "$_ota_pid" in
-      '' | 0* | *[!$XH_DIGITS]*) _ota_pid="" ;;
-    esac
-    if [ "${#_ota_pid}" -gt 20 ]; then
-      _ota_pid=""
-    fi
+start_bg_py() {  # $1=label $2=script $3=pidfile $4=logfile $5=set_pypath
+  xh_read_pidfile "$3"
+  if [ -n "$xh_pid" ] && kill -0 "$xh_pid" 2>/dev/null; then
+    echo "$1: already running (pid $xh_pid)"
+    echo "log: $4"
+    return 0
   fi
-  if [ -n "$_ota_pid" ] && kill -0 "$_ota_pid" 2>/dev/null; then
-    echo "ota apply: already running (pid $_ota_pid)"
-    echo "log: $OTA_LOGFILE"
-  else
-    rm -f "$OTA_PIDFILE"
-    mkdir -p "$ROOT/data/local" "$ROOT/data/log"
-    if command -v nohup >/dev/null 2>&1; then
-      nohup python3 -u "$ROOT/ot/ota_apply.py" >>"$OTA_LOGFILE" 2>&1 </dev/null &
-    else
-      python3 -u "$ROOT/ot/ota_apply.py" >>"$OTA_LOGFILE" 2>&1 </dev/null &
-    fi
-    printf '%s\n' "$!" >"$OTA_PIDFILE"
-    echo "ota apply: pid $!  $OTA_LOGFILE"
-  fi
-fi
-
-# Mac-side TCP splice: bind 192.168.139.3:{18883,873} → 192.168.1.202.
-# Same XH_OTA_APPLY=0 gate as ota-apply so the test-init sandbox does not
-# leak a listener. Never auto-clears the blocked-primary fuse.
-SPLICE_PIDFILE="$ROOT/data/local/prod-splice.pid"
-SPLICE_LOGFILE="$ROOT/data/log/prod-splice.log"
-SPLICE_PY="$ROOT/lan/prod_splice.py"
-if [ "${XH_OTA_APPLY:-}" = 0 ]; then
-  :
-elif [ ! -f "$SPLICE_PY" ]; then
-  echo "prod splice: skipped ($SPLICE_PY missing)"
-else
-  _sp_pid=""
-  if [ -h "$SPLICE_PIDFILE" ]; then
-    rm -f "$SPLICE_PIDFILE"
-  elif [ -f "$SPLICE_PIDFILE" ]; then
-    IFS= read -r _sp_pid 2>/dev/null <"$SPLICE_PIDFILE" || :
-    case "$_sp_pid" in
-      '' | 0* | *[!$XH_DIGITS]*) _sp_pid="" ;;
-    esac
-    if [ "${#_sp_pid}" -gt 20 ]; then
-      _sp_pid=""
-    fi
-  fi
-  if [ -n "$_sp_pid" ] && kill -0 "$_sp_pid" 2>/dev/null; then
-    echo "prod splice: already running (pid $_sp_pid)"
-    echo "log: $SPLICE_LOGFILE"
-  else
-    rm -f "$SPLICE_PIDFILE"
-    mkdir -p "$ROOT/data/local" "$ROOT/data/log"
+  rm -f "$3"
+  mkdir -p "$ROOT/data/local" "$ROOT/data/log"
+  if [ "${5:-0}" = 1 ]; then
     export PYTHONPATH="$ROOT/lib:$ROOT${PYTHONPATH:+:$PYTHONPATH}"
     export XIAOMIHUB_ROOT="$ROOT"
-    if command -v nohup >/dev/null 2>&1; then
-      nohup python3 -u "$SPLICE_PY" >>"$SPLICE_LOGFILE" 2>&1 </dev/null &
-    else
-      python3 -u "$SPLICE_PY" >>"$SPLICE_LOGFILE" 2>&1 </dev/null &
-    fi
-    printf '%s\n' "$!" >"$SPLICE_PIDFILE"
-    echo "prod splice: pid $!  $SPLICE_LOGFILE"
   fi
-fi
+  if command -v nohup >/dev/null 2>&1; then
+    nohup python3 -u "$2" >>"$4" 2>&1 </dev/null &
+  else
+    python3 -u "$2" >>"$4" 2>&1 </dev/null &
+  fi
+  printf '%s\n' "$!" >"$3"
+  echo "$1: pid $!  $4"
+}
 
-# OrbStack host-net is the Linux VM, not macOS en7. The sidecar observer
-# child cannot receive LAN mDNS multicast; this Mac-side process is what
-# reflects 202 into the vendor netns. Same XH_OTA_APPLY=0 gate as ota-apply
-# so the test-init sandbox does not leak a listener.
-if [ "${XH_OTA_APPLY:-}" = 0 ]; then
-  :
-else
+if [ "${XH_OTA_APPLY:-}" != 0 ]; then
+  start_bg_py "ota apply" "$ROOT/ot/ota_apply.py" \
+    "$ROOT/data/local/ota-apply.pid" "$ROOT/data/log/ota-apply.log" 0
+  SPLICE_PY="$ROOT/lan/prod_splice.py"
+  if [ ! -f "$SPLICE_PY" ]; then
+    echo "prod splice: skipped ($SPLICE_PY missing)"
+  else
+    start_bg_py "prod splice" "$SPLICE_PY" \
+      "$ROOT/data/local/prod-splice.pid" "$ROOT/data/log/prod-splice.log" 1
+  fi
   "$ROOT/scripts/mesh-up.sh" observe || true
 fi
 
-LUCI_PORT_OUT="$(xh_py local.luci_port 18088 2>/dev/null || echo 18088)"
-LUCI_PORT_OUT="$(xh_port "$LUCI_PORT_OUT" 18088 || true)"
-GEEK_PORT_OUT="$(xh_py local.geek_ui_port 18086 2>/dev/null || echo 18086)"
-GEEK_PORT_OUT="$(xh_port "$GEEK_PORT_OUT" 18086 || true)"
-PROD_GEEK_OUT="$(xh_py production.geek_ui_port 8086 2>/dev/null || echo 8086)"
-PROD_GEEK_OUT="$(xh_port "$PROD_GEEK_OUT" 8086 || true)"
+_ports="$(python3 -c '
+import sys; sys.path.insert(0, sys.argv[1])
+import hubconf
+print(hubconf.get("local.luci_port", "18088") or "18088")
+print(hubconf.get("local.geek_ui_port", "18086") or "18086")
+print(hubconf.get("production.geek_ui_port", "8086") or "8086")
+' "$ROOT/lib" 2>/dev/null || printf '18088\n18086\n8086\n')"
+_nl='
+'
+_p1="${_ports%%"$_nl"*}"; _rest="${_ports#*"$_nl"}"
+_p2="${_rest%%"$_nl"*}"; _p3="${_rest#*"$_nl"}"
+LUCI_PORT_OUT="$(xh_port "${_p1:-18088}" 18088 || true)"
+GEEK_PORT_OUT="$(xh_port "${_p2:-18086}" 18086 || true)"
+PROD_GEEK_OUT="$(xh_port "${_p3:-8086}" 8086 || true)"
 OT_PORT_OUT="$(xh_ot_ports 2>/dev/null || printf '%s' "$XH_DEFAULT_OT_PORTS")"
 OT_PORT_OUT="${OT_PORT_OUT%% *}"
 echo "local geek UI:  http://127.0.0.1:$GEEK_PORT_OUT  (login will fail; bind lives on production :$PROD_GEEK_OUT)"

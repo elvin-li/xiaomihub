@@ -26,11 +26,8 @@ bad_usage() {  # <message>
 # Arg parsing (including help) is plain shell so -h/--help works even on a
 # box missing the python3 checked below.
 #
-# Each flag checks that its value is there before consuming it. `shift 2` on a
-# trailing "--bind-key" is an error in every shell, so under `set -e` the
-# script used to abort with exit 1 and no message at all — indistinguishable
-# from a failed bind. The same shape as `xh devices`: a missing value is a
-# usage error (exit 2) that says which flag is missing.
+# Validate option values before shifting so missing flag arguments produce
+# an explicit exit-2 usage error instead of an opaque shell shift failure.
 while [ $# -gt 0 ]; do
   case "$1" in
     --uid|--bind-key)

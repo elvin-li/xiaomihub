@@ -15,7 +15,7 @@ Never publishes _miot-central.
 from __future__ import annotations
 
 import os
-import select
+import selectors
 import signal
 import socket
 import sys
@@ -37,6 +37,8 @@ from central_host import (  # noqa: E402
     resolve as resolve_central,
 )
 from loglimit import write_line  # noqa: E402
+import lanplane  # noqa: E402
+from net import tcp_splice, wake_loop  # noqa: E402
 
 MQTT_PORT = 18883
 RSYNC_PORT = 873
@@ -68,52 +70,19 @@ def log(msg: str) -> None:
 
 
 def _shown(value: object) -> str:
-    text = "" if value is None else str(value)
-    if not text.isascii():
-        clipped = text[:MAX_SHOWN]
-        return ascii(clipped) + ("..." if len(text) > MAX_SHOWN else "")
-    if len(text) > MAX_SHOWN:
-        return text[:MAX_SHOWN] + "..."
-    return text
+    return lanplane.shown_text(value, MAX_SHOWN)
 
 
 def _ipv4(value: object) -> str:
-    if not isinstance(value, str):
-        return ""
-    parts = value.strip().split(".")
-    if len(parts) != 4:
-        return ""
-    octets: list[int] = []
-    for part in parts:
-        if not (1 <= len(part) <= 3) or not part.isascii() or not part.isdigit():
-            return ""
-        num = int(part)
-        if num > 255:
-            return ""
-        octets.append(num)
-    return ".".join(str(num) for num in octets)
+    return lanplane.ipv4(value)
 
 
 def is_loopback(host: str) -> bool:
-    ip = _ipv4(host)
-    return bool(ip) and ip.startswith("127.")
+    return lanplane.is_loopback(host)
 
 
 def _port(value: object, *, allow_ephemeral: bool = False) -> int | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        num = value
-    else:
-        text = str(value if value is not None else "").strip()
-        if not text or not (text.isascii() and text.isdigit()) or len(text) > MAX_PORT_DIGITS:
-            return None
-        num = int(text)
-    if num == 0 and allow_ephemeral:
-        return 0
-    if 1 <= num <= 65535:
-        return num
-    return None
+    return lanplane.parse_port(value, allow_ephemeral=allow_ephemeral, max_digits=MAX_PORT_DIGITS)
 
 
 def listen_host(override: object = None) -> str:
@@ -187,62 +156,24 @@ def listen_ports(override: object = None) -> tuple[int, ...]:
 
 
 def _close_sock(sock: socket.socket | None) -> None:
-    if sock is None:
-        return
-    try:
-        sock.shutdown(socket.SHUT_RDWR)
-    except OSError:
-        pass
-    try:
-        sock.close()
-    except OSError:
-        pass
-
-
-def _copy(src: socket.socket, dst: socket.socket, stop: threading.Event) -> None:
-    try:
-        while not stop.is_set():
-            try:
-                data = src.recv(COPY_BUF)
-            except OSError:
-                break
-            if not data:
-                break
-            view = memoryview(data)
-            while view and not stop.is_set():
-                try:
-                    sent = dst.send(view)
-                except OSError:
-                    return
-                if sent == 0:
-                    return
-                view = view[sent:]
-    except OSError:
-        pass
-    finally:
-        try:
-            dst.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
+    tcp_splice.close_sock(sock)
 
 
 def splice(
     left: socket.socket, right: socket.socket, stop: threading.Event | None = None
 ) -> None:
     """Bidirectional byte copy. Closes both sockets. Never logs payloads."""
-    if stop is None:
-        stop = threading.Event()
-    peer = threading.Thread(
-        target=_copy, args=(right, left, stop), name="prod-splice-up", daemon=True
+    tcp_splice.splice(
+        left,
+        right,
+        stop,
+        thread_name="prod-splice-up",
+        keepalive=True,
+        nodelay=True,
+        abort_on_eof=True,
+        join_timeout=2.0,
+        buf_size=max(COPY_BUF, 65536),
     )
-    peer.start()
-    try:
-        _copy(left, right, stop)
-    finally:
-        stop.set()
-        peer.join(timeout=2.0)
-        _close_sock(left)
-        _close_sock(right)
 
 
 class ProdSplice:
@@ -283,7 +214,7 @@ class ProdSplice:
         listeners: list[socket.socket] = []
         bound: list[int] = []
         try:
-            for port, _dport in zip(wanted, dest_ports):
+            for port, _dport in zip(wanted, dest_ports, strict=True):
                 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 try:
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -303,20 +234,26 @@ class ProdSplice:
             raise
         self._listen = listeners
         self.ports = tuple(bound)
-        self._dial_for = {sock: dport for sock, dport in zip(listeners, dest_ports)}
+        self._dial_for = dict(zip(listeners, dest_ports, strict=True))
+        self._serving = False
+        try:
+            self._wake = wake_loop.WakePipe()
+        except Exception:
+            for sock in listeners:
+                _close_sock(sock)
+            raise
 
     def close(self) -> None:
         self._stop.set()
+        self._wake.poke()
         for sock in self._listen:
             _close_sock(sock)
+        if not self._serving:
+            self._wake.close()
 
     def _handle(self, client: socket.socket, dial_port: int) -> None:
         upstream = None
         try:
-            try:
-                client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except OSError:
-                pass
             try:
                 upstream = socket.create_connection(
                     (self.dial_host, dial_port), timeout=self.dial_timeout
@@ -325,10 +262,6 @@ class ProdSplice:
             except OSError:
                 _close_sock(client)
                 return
-            try:
-                upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except OSError:
-                pass
             splice(client, upstream, threading.Event())
             client = None
             upstream = None
@@ -341,15 +274,27 @@ class ProdSplice:
     def serve_forever(self, stop: threading.Event | None = None) -> None:
         if stop is None:
             stop = self._stop
+        sel = selectors.DefaultSelector()
+        wake_r = self._wake.r
+        timeout = None if stop is self._stop else ACCEPT_POLL_S
+        self._serving = True
         try:
+            for listener in self._listen:
+                sel.register(listener, selectors.EVENT_READ, data=listener)
+            if wake_r is not None:
+                sel.register(wake_r, selectors.EVENT_READ, data="wake")
             while not stop.is_set() and not self._stop.is_set():
                 try:
-                    readable, _, _ = select.select(self._listen, [], [], ACCEPT_POLL_S)
+                    events = sel.select(timeout=timeout)
                 except (OSError, ValueError):
                     break
-                if not readable:
+                if not events:
                     continue
-                for listener in readable:
+                for key, _mask in events:
+                    if key.data == "wake":
+                        self._wake.drain()
+                        continue
+                    listener = key.data
                     try:
                         conn, _addr = listener.accept()
                     except OSError:
@@ -378,6 +323,11 @@ class ProdSplice:
                         _close_sock(conn)
                         raise
         finally:
+            try:
+                sel.close()
+            except Exception:
+                pass
+            self._serving = False
             self.close()
 
 
@@ -438,9 +388,13 @@ def main(argv: list[str] | None = None) -> int:
             host = DEFAULT_LISTEN_HOST
         log(f"bind {host} failed: {type(exc).__name__}: {exc}")
         return 1
-    for port, dial_port in zip(server.ports, (server._dial_for[s] for s in server._listen)):
+    for port, dial_port in zip(server.ports, (server._dial_for[s] for s in server._listen), strict=True):
         log(f"listen {server.bind_host}:{port} -> {server.dial_host}:{dial_port}")
-    stop = threading.Event()
+    try:
+        threading.stack_size(256 * 1024)
+    except (ValueError, RuntimeError):
+        pass
+    stop = server._stop
 
     def _handler(signum, _frame) -> None:
         if stop.is_set():

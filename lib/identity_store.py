@@ -67,6 +67,11 @@ import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
 
+try:
+    import safeio
+except ImportError:
+    from lib import safeio  # type: ignore[no-redef]
+
 PUBLIC = ("did", "model", "vendor", "mac", "source_host", "displayName", "routername")
 SECRET_KEYS = ("miot_key", "token", "bind_key", "partner_id", "country")
 
@@ -611,19 +616,10 @@ def read_json(path: Path) -> dict:
         `--user` that does not match the host owner looks like;
       * ENAMETOOLONG, for a path out of $IDENTITY_DIR, which is hand-edited.
 
-    Neither is a file this reader can use, so both are {} — but the check sat
-    ahead of the try, so both were a PermissionError/OSError raised *through* a
-    function whose docstring is "or {} for anything unusable". luci/luci_shim.py
-    profile() is the reachable caller, on `api/xqsystem/init_info`: that route
-    needs no stok and the App polls it, so an identity/current with the wrong
-    mode answered every poll by dropping the connection with no reply, and the
-    traceback went to handle_error() rather than through the bounded access log.
-    That is exactly the failure profile() already documents for the *write* half
-    of the same directory ("A read-only or full identity/current used to raise
-    from here, out of init_info, topo_graph and misystem/status"); the read half
-    had the same hole one line earlier. With this, an unreadable profile reads
-    as absent, profile() mints one, and the refused write takes the path that
-    was built for it.
+    Neither is readable, so both return `{}` instead of leaking PermissionError
+    or OSError out of profile()/init_info; an unreadable profile reads as
+    absent so profile() can mint one and write failures follow the standard
+    error path.
 
     ValueError and UnicodeError alongside OSError, because a NUL byte and a
     lone surrogate in the path are the two non-OSError spellings of the same
@@ -633,13 +629,31 @@ def read_json(path: Path) -> dict:
     could raise on a path.
     """
     path = Path(path)
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     try:
-        if not path.is_file():
-            return {}
-        with open(path, "rb") as fh:
-            raw = fh.read(MAX_STORE_BYTES + 1)
-    except (OSError, ValueError, UnicodeError):
+        fd = os.open(path, flags)
+    except (OSError, ValueError):
         return {}
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return {}
+        chunks: list[bytes] = []
+        total = 0
+        limit = MAX_STORE_BYTES + 1
+        while total < limit:
+            chunk = os.read(fd, min(16384, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    except (OSError, ValueError):
+        return {}
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    raw = b"".join(chunks)
     if len(raw) > MAX_STORE_BYTES:
         return {}
     try:
@@ -693,16 +707,20 @@ def _load_store_json(path: Path):
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return _CORRUPT
-        raw = b""
-        while len(raw) <= MAX_STORE_BYTES:
-            chunk = os.read(fd, 65536)
+        chunks: list[bytes] = []
+        total = 0
+        limit = MAX_STORE_BYTES + 1
+        while total < limit:
+            chunk = os.read(fd, min(65536, limit - total))
             if not chunk:
                 break
-            raw += chunk
+            chunks.append(chunk)
+            total += len(chunk)
     except OSError:
         return None
     finally:
         os.close(fd)
+    raw = b"".join(chunks)
     if len(raw) > MAX_STORE_BYTES:
         return _CORRUPT
     try:
@@ -751,35 +769,13 @@ def _read_store(path: Path) -> dict:
 
 
 def _sweep_stale_tmp(parent: Path, name: str, max_age: float = _STALE_TMP_AGE) -> None:
-    """Remove leftover mkstemp files from writers that died mid-write."""
-    prefix = f".{name}."
-    now = time.time()
-    try:
-        entries = list(parent.iterdir())
-    except OSError:
-        return
-    for entry in entries:
-        if not entry.name.startswith(prefix):
-            continue
-        try:
-            if entry.is_file() and now - entry.stat().st_mtime > max_age:
-                entry.unlink()
-        except OSError:
-            pass
+    """Remove leftover mkstemp files older than ``max_age`` seconds."""
+    safeio.sweep_stale_tmp(parent, f".{name}.", max_age_s=max_age)
 
 
 def _fsync_dir(path: Path) -> None:
-    """Persist a rename so the new name cannot survive without its data."""
-    try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    except OSError:
-        return
-    try:
-        os.fsync(fd)
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
+    """Fsync parent directory after an atomic rename, ignoring unsupported filesystems."""
+    safeio.fsync_dir(path)
 
 
 def write_private(path: Path, text: str) -> None:
@@ -798,11 +794,17 @@ def write_private(path: Path, text: str) -> None:
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_name, path)
     except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp_name)
         except OSError:
@@ -812,31 +814,8 @@ def write_private(path: Path, text: str) -> None:
 
 
 def _dump_json(data: dict) -> str:
-    """`data` as a JSON document that is always encodable as utf-8.
-
-    utf-8 has no encoding for a lone surrogate, and JSON has: the escape
-    `"\\ud800"` in a hand-edited dinfo.json is read back by json.loads as a
-    one-character str holding U+D800, and re-dumping it with
-    ensure_ascii=False put that character straight into the text handed to
-    write_private() — where `open(..., encoding="utf-8")` raised
-    UnicodeEncodeError. set_bound() then could not mark a router bound at all,
-    because it rewrites the dinfo it just read.
-
-    ensure_ascii=True is the fallback rather than a replace-errors handler
-    because this file has to survive a round trip: it escapes the surrogate as
-    `\\ud800`, which is pure ASCII, and json.loads reads it back as exactly the
-    character it came from. A `surrogatepass` write would have put invalid
-    utf-8 in the file and _load_store_json's strict decode would then have
-    quarantined the store as corrupt, losing the stored token. Only the
-    fallback path escapes non-ASCII, so an ordinary store keeps its readable
-    Chinese values.
-    """
-    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        return json.dumps(data, indent=2, ensure_ascii=True) + "\n"
-    return text
+    """Serialize ``data`` as UTF-8 JSON with ASCII fallback for lone surrogates."""
+    return safeio.dump_json_utf8(data, indent=2)
 
 
 def write_json(path: Path, data: dict) -> None:
@@ -854,11 +833,21 @@ def _quarantine_corrupt(path: Path) -> None:
         os.replace(path, corrupt)
     except OSError:
         return
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        if not corrupt.is_symlink():
-            os.chmod(corrupt, 0o600)
+        fd = os.open(corrupt, flags)
+    except OSError:
+        return
+    try:
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            os.fchmod(fd, 0o600)
     except OSError:
         pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def _read_for_update(path: Path) -> dict:
@@ -889,18 +878,7 @@ _BOUND_TRUE = frozenset({"1", "true", "yes", "on"})
 
 
 def _as_bound(value) -> bool:
-    """JSON/form `bound` as a real bool.
-
-    `bool("false")` is True in Python, and that is what save_public used to
-    write: a body of `{"bound": "false"}` (or a form `bound=false`) stored
-    bound=true and emitted `option bound '1'`. The luci panel's /api/save
-    and /identity writers coerce through _flag first; POST miio_ot did not,
-    and any in-process caller of save_public skipped that too. dinfo() and
-    _write_uci used to bool() the value already on disk, so a leftover
-    `"bound": "false"` still emitted `option bound '1'` on the next token
-    rewrite. Only the spellings the panel checkbox already means as true
-    count, on the way in and on the way out.
-    """
+    """Normalize JSON/form `bound` using the explicit truthy flag set."""
     if isinstance(value, bool):
         return value
     if isinstance(value, int) and not isinstance(value, bool):

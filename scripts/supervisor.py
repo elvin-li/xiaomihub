@@ -15,6 +15,7 @@ pure-native / ~95 MB PSS with full de-shelled central_software_pack, zero nginx)
 from __future__ import annotations
 
 import atexit
+import errno
 import gc
 import os
 import selectors
@@ -29,6 +30,9 @@ ROOT = Path(__file__).resolve().parents[1]
 for _p in (ROOT / "lib", ROOT / "ot", ROOT / "lan", ROOT / "luci", ROOT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
+
+from loglimit import LogFileCap as StderrLogCap, write_line as _write_line  # noqa: E402
+from net import tcp_splice  # noqa: E402
 
 USAGE = """usage: supervisor.py   (takes no arguments)
 Unified single-process supervisor for XiaomiHub."""
@@ -50,27 +54,8 @@ _RAM_LOG_PATHS = (
 )
 
 
-def _write_line(stream, text: str) -> None:
-    if stream is None:
-        return
-    try:
-        stream.write(text)
-        stream.flush()
-    except (OSError, ValueError):
-        pass
-
-
 def log(msg: str) -> None:
     _write_line(sys.stderr, f"[supervisor] {msg}\n")
-
-
-def _close_quiet(sock: socket.socket | None) -> None:
-    if sock is None:
-        return
-    try:
-        sock.close()
-    except OSError:
-        pass
 
 
 class UdpLanRelay:
@@ -124,7 +109,7 @@ class UdpLanRelay:
                     sel.unregister(entry[0])
                 except Exception:
                     pass
-            _close_quiet(entry[0])
+            tcp_splice.close_sock(entry[0])
 
     def _prune(self, sel: selectors.BaseSelector, now: float) -> None:
         stale = [p for p, (_, ts) in self._peers.items() if now - ts >= _UDP_IDLE_TTL_S]
@@ -145,12 +130,12 @@ class UdpLanRelay:
             self._release()
 
     def _release(self) -> None:
-        _close_quiet(self._sock)
+        tcp_splice.close_sock(self._sock)
         self._sock = None
         for p in list(self._peers):
             self._drop_peer(None, p)
-        _close_quiet(self._wake_r)
-        _close_quiet(self._wake_w)
+        tcp_splice.close_sock(self._wake_r)
+        tcp_splice.close_sock(self._wake_w)
 
     def serve(self, stop: threading.Event) -> None:
         with self._state:
@@ -174,6 +159,8 @@ class UdpLanRelay:
             last_prune = time.monotonic()
             sel.register(sock, selectors.EVENT_READ, data=None)
             sel.register(self._wake_r, selectors.EVENT_READ, data="wake")
+            rx_buf = bytearray(65536)
+            rx_view = memoryview(rx_buf)
             while not stop.is_set():
                 wait_s = 15.0 if self._peers else None
                 try:
@@ -185,48 +172,56 @@ class UdpLanRelay:
                     if key.data == "wake":
                         return
                     if key.data is None:
-                        try:
-                            data, peer = sock.recvfrom(65535)
-                        except OSError:
-                            continue
-                        entry = self._peers.get(peer)
-                        if entry is None:
-                            if len(self._peers) >= _UDP_MAX_PEERS:
-                                oldest = min(self._peers, key=lambda k: self._peers[k][1])
-                                self._drop_peer(sel, oldest)
-                            us = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                        for _ in range(32):
                             try:
-                                us.bind((self.sidecar_ip, 0))
+                                n, peer = sock.recvfrom_into(rx_view)
+                                payload = rx_view[:n]
+                            except BlockingIOError:
+                                break
+                            except OSError:
+                                break
+                            entry = self._peers.get(peer)
+                            if entry is None:
+                                if len(self._peers) >= _UDP_MAX_PEERS:
+                                    oldest = min(self._peers, key=lambda k: self._peers[k][1])
+                                    self._drop_peer(sel, oldest)
+                                us = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                                try:
+                                    us.bind((self.sidecar_ip, 0))
+                                except OSError:
+                                    pass
+                                us.setblocking(False)
+                                try:
+                                    sel.register(us, selectors.EVENT_READ, data=peer)
+                                except Exception:
+                                    tcp_splice.close_sock(us)
+                                    continue
+                                self._peers[peer] = (us, now)
+                            else:
+                                us = entry[0]
+                                self._peers[peer] = (us, now)
+                            try:
+                                us.sendto(payload, (self.sidecar_ip, self.target_port))
                             except OSError:
                                 pass
-                            us.setblocking(False)
-                            try:
-                                sel.register(us, selectors.EVENT_READ, data=peer)
-                            except Exception:
-                                _close_quiet(us)
-                                continue
-                            self._peers[peer] = (us, now)
-                        else:
-                            us = entry[0]
-                            self._peers[peer] = (us, now)
-                        try:
-                            us.sendto(data, (self.sidecar_ip, self.target_port))
-                        except OSError:
-                            pass
                     else:
                         owner = key.data
                         us = key.fileobj  # type: ignore[assignment]
-                        try:
-                            data, _ = us.recvfrom(65535)
-                        except OSError:
-                            self._drop_peer(sel, owner)
-                            continue
-                        if owner in self._peers:
-                            self._peers[owner] = (us, now)
+                        for _ in range(32):
                             try:
-                                sock.sendto(data, owner)
+                                n, _ = us.recvfrom_into(rx_view)
+                                payload = rx_view[:n]
+                            except BlockingIOError:
+                                break
                             except OSError:
-                                pass
+                                self._drop_peer(sel, owner)
+                                break
+                            if owner in self._peers:
+                                self._peers[owner] = (us, now)
+                                try:
+                                    sock.sendto(payload, owner)
+                                except OSError:
+                                    pass
                 if self._peers and (now - last_prune >= 15.0):
                     self._prune(sel, now)
                     last_prune = now
@@ -236,7 +231,7 @@ class UdpLanRelay:
                     sel.close()
                 except Exception:
                     pass
-            _close_quiet(sock)
+            tcp_splice.close_sock(sock)
             with self._state:
                 self._serving = False
                 self._closing = True
@@ -259,6 +254,7 @@ class CentralTcpSplice:
         self.max_clients = max_clients
         self._active = 0
         self._lock = threading.Lock()
+        self._conns: set[socket.socket] = set()
         self._sock: socket.socket | None = None
         self._wake_r, self._wake_w = socket.socketpair()
         self._wake_r.setblocking(False)
@@ -283,26 +279,15 @@ class CentralTcpSplice:
             self._release()
 
     def _release(self) -> None:
-        _close_quiet(self._sock)
+        tcp_splice.close_sock(self._sock)
         self._sock = None
-        _close_quiet(self._wake_r)
-        _close_quiet(self._wake_w)
-
-    @staticmethod
-    def _pipe(src: socket.socket, dst: socket.socket) -> None:
-        try:
-            while True:
-                chunk = src.recv(16384)
-                if not chunk:
-                    break
-                dst.sendall(chunk)
-        except OSError:
-            pass
-        finally:
-            try:
-                dst.shutdown(socket.SHUT_WR)
-            except OSError:
-                pass
+        tcp_splice.close_sock(self._wake_r)
+        tcp_splice.close_sock(self._wake_w)
+        with self._lock:
+            conns = list(self._conns)
+            self._conns.clear()
+        for c in conns:
+            tcp_splice.close_sock(c)
 
     def _handle(self, client: socket.socket) -> None:
         upstream = None
@@ -313,15 +298,33 @@ class CentralTcpSplice:
             upstream = socket.create_connection((host, port), timeout=5.0)
             client.settimeout(None)
             upstream.settimeout(None)
-            t = threading.Thread(target=self._pipe, args=(upstream, client), daemon=True)
-            t.start()
-            self._pipe(client, upstream)
-            t.join(timeout=5.0)
+            with self._state:
+                closing = self._closing
+            if closing:
+                return
+            with self._lock:
+                self._conns.add(client)
+                self._conns.add(upstream)
+            tcp_splice.splice(
+                client,
+                upstream,
+                thread_name="central-splice-up",
+                keepalive=True,
+                nodelay=True,
+                abort_on_eof=True,
+                join_timeout=2.0,
+                buf_size=65536,
+                close_sockets=False,
+            )
         except OSError:
             pass
         finally:
-            _close_quiet(client)
-            _close_quiet(upstream)
+            with self._lock:
+                self._conns.discard(client)
+                if upstream is not None:
+                    self._conns.discard(upstream)
+            tcp_splice.close_sock(client)
+            tcp_splice.close_sock(upstream)
             with self._lock:
                 self._active = max(0, self._active - 1)
 
@@ -355,12 +358,19 @@ class CentralTcpSplice:
                         return
                     try:
                         conn, _ = srv.accept()
-                    except OSError:
+                    except BlockingIOError:
+                        continue
+                    except OSError as exc:
+                        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.ECONNABORTED, errno.EINTR):
+                            continue
+                        if exc.errno in (errno.EMFILE, errno.ENFILE):
+                            stop.wait(0.05)
+                            continue
                         return
                     conn.setblocking(True)
                     with self._lock:
                         if self._active >= self.max_clients:
-                            _close_quiet(conn)
+                            tcp_splice.close_sock(conn)
                             continue
                         self._active += 1
                     try:
@@ -368,7 +378,7 @@ class CentralTcpSplice:
                     except BaseException:
                         with self._lock:
                             self._active = max(0, self._active - 1)
-                        _close_quiet(conn)
+                        tcp_splice.close_sock(conn)
                         raise
         finally:
             if sel is not None:
@@ -376,14 +386,11 @@ class CentralTcpSplice:
                     sel.close()
                 except Exception:
                     pass
-            _close_quiet(srv)
+            tcp_splice.close_sock(srv)
             with self._state:
                 self._serving = False
                 self._closing = True
             self._release()
-
-
-from loglimit import LogFileCap as StderrLogCap  # noqa: E402
 
 
 class _OrphanZombieReaper:
@@ -489,7 +496,7 @@ def install_ram_log(environ, fd: int = 1, paths=_RAM_LOG_PATHS):
 
         root_dir = (environ.get("XIAOMIHUB_ROOT") or "").strip()
         disk_log = os.path.join(root_dir, "data", "log", "apple-supervisor.log") if root_dir else None
-        _ring, _server, uninstall = loglines.install(disk_log)
+        _ring, _server, uninstall = loglines.install(disk_log, ring_maxlen=0)
     except Exception as exc:  # noqa: BLE001 - logging must never stop PID 1
         _write_line(sys.stderr, f"[supervisor] ram log not installed: {type(exc).__name__}: {exc}\n")
         return cap, None
@@ -504,12 +511,29 @@ def install_ram_log(environ, fd: int = 1, paths=_RAM_LOG_PATHS):
     return cap, uninstall
 
 
-def _run_worker(fn, name: str, stop: threading.Event, *, fatal: bool = False) -> None:
+def _run_worker(
+    fn,
+    name: str,
+    stop: threading.Event,
+    *,
+    fatal: bool = False,
+    failed: threading.Event | None = None,
+) -> None:
     try:
         fn()
+    except SystemExit as exc:
+        if exc.code in (0, None):
+            return
+        log(f"{name} exited with code {exc.code}")
+        if fatal:
+            if failed is not None:
+                failed.set()
+            stop.set()
     except Exception as exc:  # noqa: BLE001
         log(f"{name} failed: {type(exc).__name__}: {exc}")
         if fatal:
+            if failed is not None:
+                failed.set()
             stop.set()
 
 
@@ -538,11 +562,12 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
     os.environ.setdefault("LUCI_BIND", "0.0.0.0")
     os.environ.setdefault("XH_TBUS_BIND", "0.0.0.0")
     os.environ.setdefault("XH_TBUS_PORT", "784")
+    try:
+        threading.stack_size(256 * 1024)
+    except (ValueError, RuntimeError):
+        pass
 
-    import central_link  # noqa: E402
     import central_pack_runtime  # noqa: E402
-    import central_secondary  # noqa: E402
-    import centralctl_peer  # noqa: E402
     import geek_ui  # noqa: E402
     import ha_mqtt  # noqa: E402
     import hubconf  # noqa: E402
@@ -554,6 +579,7 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
     linux_host_mode = (os.environ.get("XH_LINUX_HOST_MODE") or "").strip().lower() in _TRUE_FLAGS
 
     stop = threading.Event()
+    failed = threading.Event()
 
     def _on_sig(_signum, _frame) -> None:
         stop.set()
@@ -569,8 +595,6 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
         geek_ui.close,
         ha_mqtt.close,
         unihome_link.close,
-        central_link.close,
-        centralctl_peer.close,
     ]
     threads: list[threading.Thread] = []
     miio_proc_box: list = [None]
@@ -632,7 +656,7 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
                 threading.Thread(
                     target=_run_worker,
                     args=(helper_client.main, "helper_client", stop),
-                    kwargs={"fatal": True},
+                    kwargs={"fatal": True, "failed": failed},
                     name="helper_client",
                     daemon=True,
                 )
@@ -658,7 +682,7 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
                 threading.Thread(
                     target=_run_worker,
                     args=(mock_ot.main, "mock_ot", stop),
-                    kwargs={"fatal": True},
+                    kwargs={"fatal": True, "failed": failed},
                     name="mock_ot",
                     daemon=True,
                 )
@@ -667,6 +691,9 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
 
         # Only start standalone :18765 central_link when native Geek UI (:18086) is disabled.
         if geek_port <= 0:
+            import central_link  # noqa: E402
+
+            closers.append(central_link.close)
             threads.append(
                 threading.Thread(
                     target=_run_worker,
@@ -676,6 +703,9 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
                 )
             )
         if (os.environ.get("XH_NATIVE_OTA_HANDLER") or "").strip().lower() not in _TRUE_FLAGS:
+            import centralctl_peer  # noqa: E402
+
+            closers.append(centralctl_peer.close)
             threads.append(
                 threading.Thread(
                     target=_run_worker,
@@ -690,7 +720,7 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
             threading.Thread(
                 target=_run_worker,
                 args=(lambda: luci_shim.main([]), "luci_shim", stop),
-                kwargs={"fatal": True},
+                kwargs={"fatal": True, "failed": failed},
                 name="luci_shim",
                 daemon=True,
             )
@@ -756,6 +786,8 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
             )
             log("central_pack_runtime started (official fileSync + hotDataSync + Primary failover)")
         elif lanplane.open_gate("allow_secondary") and not lanplane.open_gate("allow_primary") and not lanplane.flag("mosquitto_18883"):
+            import central_secondary  # noqa: E402
+
             threads.append(
                 threading.Thread(
                     target=_run_worker,
@@ -771,6 +803,8 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
         raw_mqtt_port = str(hubconf.get("local.mqtt_lan_port", "18883") or "18883").strip()
         mqtt_port = int(raw_mqtt_port) if raw_mqtt_port.isascii() and raw_mqtt_port.isdigit() else 18883
         if want_splice and not lanplane.flag("mosquitto_18883") and 1 <= mqtt_port <= 65535:
+            import central_secondary  # noqa: E402
+
             splice = CentralTcpSplice(central_secondary.resolve_primary_endpoint, listen_port=mqtt_port)
             closers.append(splice.close)
             threads.append(
@@ -881,6 +915,8 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
         for t in threads:
             t.start()
         gc.collect()
+        if hasattr(gc, "freeze"):
+            gc.freeze()
 
         # Block with zero polling wakeups until SIGTERM/SIGINT or fatal worker exit.
         stop.wait()
@@ -896,14 +932,15 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
                 pass
         if mesh_server is not None:
             try:
-                mesh_server.server_close()
+                mesh_server.close()
             except Exception:
                 pass
         for t in threads:
             if t.ident is not None:  # a start-up failure leaves some never started
                 t.join(timeout=2.0)
+        ot_run._stop_proc(miio_proc_box[0])
         log("stopped")
-    return 0
+    return 1 if failed.is_set() else 0
 
 
 if __name__ == "__main__":

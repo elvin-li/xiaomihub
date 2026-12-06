@@ -13,10 +13,9 @@ XiaomiHub 是运行在 Home Assistant OS 上的小米中枢**备网关、容灾�
 
 ## 安装与首次使用
 
-1. 进入 Home Assistant **设置 → 加载项 → 加载项商店 → 右上角菜单 → 仓库**，添加：
-   ```text
-   https://github.com/elvin-li/xiaomihub
-   ```
+1. 点击下方按钮一键添加加载项仓库（或手动进入 Home Assistant **设置 → 加载项 → 加载项商店 → 右上角菜单 → 仓库**，添加 `https://github.com/elvin-li/xiaomihub`）：
+
+   [![Open your Home Assistant instance and show the add add-on repository dialog with a specific repository URL pre-filled.](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Felvin-li%2Fxiaomihub)
 2. 刷新商店并安装 **XiaomiHub (小米中枢备网关)**。
 3. （推荐）在加载项「配置」页将正在服役的主路由 DID 填入 `production_did`，身份面板会自动拒绝导入该 DID，防止云端互挤掉线。
 4. 启动加载项后，浏览器打开 `http://<HAOS-IP>:18088/identity` 导入备用路由器身份并按需开启各本地模块；极客版页面位于 `http://<HAOS-IP>:18086`。
@@ -42,10 +41,10 @@ XiaomiHub 是运行在 Home Assistant OS 上的小米中枢**备网关、容灾�
 2. **Mesh**：展示当前协商角色与 Mesh 状态，支持一键重置。
 3. **蓝牙网关**：开启/关闭 `0xFE95` MiBeacon 被动扫描并设置 RSSI、保活与离线阈值。
 4. **Mesh 2.0**：开启/关闭 BLE Mesh 1.0/2.0 GATT Proxy（`0x1828`），配置信号阈值、过滤规则与重连间隔。
-5. **UniHome Link（`link-tcp` / Unix Socket）**：开启后 UniHome / Home Assistant 可通过 `127.0.0.1:18089` 或 `/tmp/xiaomihub/link.sock` 亚毫秒级接收 BLE/Mesh 状态与下发控制（自动融合 `devInfo.db` / `bt_service_rpc.db` 设备名与房间信息；当 GATT Proxy 断开时自动置只读并返回 `ERR_READONLY`，让 UniHome 无缝回退主中枢/云端）。
+5. **UniHome Link（`link-tcp` / Unix Socket）**：开启后 UniHome / Home Assistant 可通过 `127.0.0.1:18089` 或 `/tmp/xiaomihub/link.sock` 亚毫秒级接收 BLE/Mesh 状态与下发控制（自动融合 `devInfo.db` / `bt_service_rpc.db` 设备名与房间信息；当 GATT Proxy 断开或处于备蓝牙网关 `mips_bridge.role == 2` 时自动置只读并返回 `ERR_READONLY`，让 UniHome 无缝回退主中枢/云端；关闭 Mesh 时自动移除 Mesh 设备并保留 BLE 设备）。
 6. **HA MQTT**：可选开启标准 Home Assistant MQTT Auto-Discovery 与本地 Mesh 控制桥接。
 
-> 注意：非回环或跨网段访问面板保存修改时，需先输入管理密码解锁（默认见基础配置 `XiaoQiang` / `XiaomiHub`）。
+> 注意：非回环或跨网段访问面板保存修改时，需先输入管理密码解锁（见 `hub.yaml` 的 `identity.default_admin_password`，默认 `XiaomiHub`）。
 
 ## 加载项配置选项（`options.json`）
 

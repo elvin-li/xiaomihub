@@ -21,7 +21,7 @@ Not a docker child: OrbStack VM TCP to 192.168.1.202 times out.
 from __future__ import annotations
 
 import os
-import select
+import selectors
 import signal
 import socket
 import sys
@@ -45,6 +45,7 @@ from central_host import (  # noqa: E402
 )
 from loglimit import write_line  # noqa: E402
 import lanplane  # noqa: E402
+from net import tcp_splice, wake_loop  # noqa: E402
 
 MQTT_PORT = 18883
 DEFAULT_LISTEN_HOST = "192.168.1.206"
@@ -74,36 +75,13 @@ def log(msg: str) -> None:
     write_line(sys.stderr, f"[central-pass] {msg}\n")
 
 
-def _env_flag(name: str) -> bool:
-    return os.environ.get(name, "").strip().lower() in _TRUE_FLAGS
-
-
 def _shown(value: object) -> str:
-    text = "" if value is None else str(value)
-    if not text.isascii():
-        clipped = text[:MAX_SHOWN]
-        return ascii(clipped) + ("..." if len(text) > MAX_SHOWN else "")
-    if len(text) > MAX_SHOWN:
-        return text[:MAX_SHOWN] + "..."
-    return text
+    return lanplane.shown_text(value, MAX_SHOWN)
 
 
 def _ipv4(value: object) -> str:
     """Canonical dotted-quad, or ""."""
-    if not isinstance(value, str):
-        return ""
-    parts = value.strip().split(".")
-    if len(parts) != 4:
-        return ""
-    octets: list[int] = []
-    for part in parts:
-        if not (1 <= len(part) <= 3) or not part.isascii() or not part.isdigit():
-            return ""
-        num = int(part)
-        if num > 255:
-            return ""
-        octets.append(num)
-    return ".".join(str(num) for num in octets)
+    return lanplane.ipv4(value)
 
 
 def unicast_ipv4(value: object) -> str:
@@ -112,42 +90,19 @@ def unicast_ipv4(value: object) -> str:
     Rejects 0.0.0.0/8 (wildcard/unspecified), multicast and up, and the
     OrbStack vnet addresses. Loopback is allowed (tests).
     """
-    ip = _ipv4(value)
-    if not ip or ip in ORBSTACK_IPS:
-        return ""
-    first = int(ip.split(".", 1)[0])
-    if first == 0 or first >= 224:
-        return ""
-    return ip
+    return lanplane.unicast_ipv4(value, exclude=ORBSTACK_IPS)
 
 
 def is_loopback(host: str) -> bool:
-    ip = _ipv4(host)
-    return bool(ip) and ip.startswith("127.")
+    return lanplane.is_loopback(host)
 
 
 def _port(value: object, *, allow_ephemeral: bool = False) -> int | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        num = value
-    else:
-        text = str(value if value is not None else "").strip()
-        if not text or not (text.isascii() and text.isdigit()) or len(text) > MAX_PORT_DIGITS:
-            return None
-        num = int(text)
-    if num == 0 and allow_ephemeral:
-        return 0
-    if 1 <= num <= 65535:
-        return num
-    return None
+    return lanplane.parse_port(value, allow_ephemeral=allow_ephemeral, max_digits=MAX_PORT_DIGITS)
 
 
 def offline_reason() -> str:
-    pinned = [name for name in OFFLINE_ENV_VARS if _env_flag(name)]
-    if not pinned:
-        return ""
-    return f"offline mode is pinned ({' / '.join(pinned)})"
+    return lanplane.offline_reason(OFFLINE_ENV_VARS)
 
 
 def refuse_reason() -> str:
@@ -215,63 +170,24 @@ def dial_host(override: object = None) -> str:
 
 
 def _close_sock(sock: socket.socket | None) -> None:
-    if sock is None:
-        return
-    try:
-        sock.shutdown(socket.SHUT_RDWR)
-    except OSError:
-        pass
-    try:
-        sock.close()
-    except OSError:
-        pass
-
-
-def _copy(src: socket.socket, dst: socket.socket, stop: threading.Event) -> None:
-    """Copy until EOF or error. Never logs the bytes."""
-    try:
-        while not stop.is_set():
-            try:
-                data = src.recv(COPY_BUF)
-            except OSError:
-                break
-            if not data:
-                break
-            view = memoryview(data)
-            while view and not stop.is_set():
-                try:
-                    sent = dst.send(view)
-                except OSError:
-                    return
-                if sent == 0:
-                    return
-                view = view[sent:]
-    except OSError:
-        pass
-    finally:
-        try:
-            dst.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
+    tcp_splice.close_sock(sock)
 
 
 def splice(
     left: socket.socket, right: socket.socket, stop: threading.Event | None = None
 ) -> None:
     """Bidirectional byte copy. Closes both sockets. Never logs payloads."""
-    if stop is None:
-        stop = threading.Event()
-    peer = threading.Thread(
-        target=_copy, args=(right, left, stop), name="central-pass-up", daemon=True
+    tcp_splice.splice(
+        left,
+        right,
+        stop,
+        thread_name="central-pass-up",
+        keepalive=True,
+        nodelay=True,
+        abort_on_eof=True,
+        join_timeout=2.0,
+        buf_size=max(COPY_BUF, 65536),
     )
-    peer.start()
-    try:
-        _copy(left, right, stop)
-    finally:
-        stop.set()
-        peer.join(timeout=2.0)
-        _close_sock(left)
-        _close_sock(right)
 
 
 class CentralPass:
@@ -320,18 +236,23 @@ class CentralPass:
             raise
         self._listen = sock
         self.port = int(sock.getsockname()[1])
+        self._serving = False
+        try:
+            self._wake = wake_loop.WakePipe()
+        except Exception:
+            _close_sock(sock)
+            raise
 
     def close(self) -> None:
         self._stop.set()
+        self._wake.poke()
         _close_sock(self._listen)
+        if not self._serving:
+            self._wake.close()
 
     def _handle(self, client: socket.socket) -> None:
         upstream = None
         try:
-            try:
-                client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except OSError:
-                pass
             try:
                 upstream = socket.create_connection(
                     (self.dial_host, self.dial_port), timeout=self.dial_timeout
@@ -340,14 +261,7 @@ class CentralPass:
             except OSError:
                 _close_sock(client)
                 return
-            try:
-                upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except OSError:
-                pass
-            # Per-connection Event: splice() sets it when one side EOFs so
-            # the peer copy thread stops. Must not be self._stop — that
-            # ended serve_forever after the first TLS session (exit 0,
-            # 206:18883 ConnectionRefused until mesh up ran again).
+            # Per-connection Event stops only this splice pair on peer EOF.
             splice(client, upstream, threading.Event())
             client = None
             upstream = None
@@ -360,20 +274,33 @@ class CentralPass:
     def serve_forever(self, stop: threading.Event | None = None) -> None:
         if stop is None:
             stop = self._stop
+        sel = selectors.DefaultSelector()
+        wake_r = self._wake.r
+        timeout = None if stop is self._stop else ACCEPT_POLL_S
+        self._serving = True
         try:
+            sel.register(self._listen, selectors.EVENT_READ, data="accept")
+            if wake_r is not None:
+                sel.register(wake_r, selectors.EVENT_READ, data="wake")
             while not stop.is_set() and not self._stop.is_set():
                 try:
-                    readable, _, _ = select.select(
-                        [self._listen], [], [], ACCEPT_POLL_S
-                    )
+                    events = sel.select(timeout=timeout)
                 except (OSError, ValueError):
                     break
-                if not readable:
+                if not events:
+                    continue
+                if any(key.data == "wake" for key, _ in events):
+                    self._wake.drain()
+                    if stop.is_set() or self._stop.is_set():
+                        break
+                if not any(key.data == "accept" for key, _ in events):
                     continue
                 try:
                     conn, _addr = self._listen.accept()
                 except OSError:
-                    break
+                    if stop.is_set() or self._stop.is_set():
+                        break
+                    continue
                 with self._lock:
                     busy = self._active >= MAX_WORKERS
                     if not busy:
@@ -394,6 +321,11 @@ class CentralPass:
                     _close_sock(conn)
                     raise
         finally:
+            try:
+                sel.close()
+            except Exception:
+                pass
+            self._serving = False
             self.close()
 
 
@@ -432,7 +364,11 @@ def main(argv: list[str] | None = None) -> int:
         log(f"bind {bind}:{MQTT_PORT} failed: {type(exc).__name__}: {exc}")
         return 1
     log(f"listen {server.bind_host}:{server.port} -> {server.dial_host}:{server.dial_port}")
-    stop = threading.Event()
+    try:
+        threading.stack_size(256 * 1024)
+    except (ValueError, RuntimeError):
+        pass
+    stop = server._stop
 
     def _handler(signum, _frame) -> None:
         if stop.is_set():

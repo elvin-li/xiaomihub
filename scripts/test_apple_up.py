@@ -12,7 +12,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
@@ -68,6 +67,26 @@ class AppleUpUsageTests(unittest.TestCase):
             with self.subTest(sub=sub):
                 self.assertIn(sub, first)
                 self.assertRegex(usage, rf"(?m)^  {re.escape(sub)}\s+\S")
+
+    def test_build_image_stages_all_non_test_ot_and_lib_modules(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "ot").mkdir()
+            (root / "lib").mkdir()
+            for sub in ("ot", "lib"):
+                for p in (ROOT / sub).glob("*.py"):
+                    if not p.name.startswith("test_"):
+                        shutil.copy(p, root / sub / p.name)
+            env = {"PYTHONPATH": f"{root / 'ot'}:{root / 'lib'}"}
+            proc = subprocess.run(
+                [sys.executable, "-s", "-c", "import linux_ota_apply, apple_ota_apply, ota_apply"],
+                cwd=td,
+                env=env,
+                capture_output=True,
+                timeout=20,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
 
     def test_an_unknown_subcommand_is_exit_two_with_usage_on_stderr(self) -> None:
         proc = _run("no-such-subcommand")
@@ -181,7 +200,7 @@ class RamLogWiringTests(unittest.TestCase):
 
     def test_secrets_filter_is_applied_to_every_log_read(self) -> None:
         self.assertIn("token|miot_key|bind_key|hmac_seed|partner_id|password|secret", self.text)
-        self.assertEqual(self.text.count('grep -ivE "$LOG_SECRETS_RE"'), 3)
+        self.assertEqual(self.text.count('grep -ivE "$LOG_SECRETS_RE"'), 5)
         self.assertEqual(self.text.count('grep --line-buffered -ivE "$LOG_SECRETS_RE"'), 1)
         self.assertNotIn("grep -ivE 'token", self.text)
 

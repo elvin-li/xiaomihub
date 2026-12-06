@@ -9,7 +9,7 @@ UnQLite value framing (observed):
   <keyname><value><crc32-ish 4 bytes><uint32 BE next_key_len>...
 """
 from __future__ import annotations
-import argparse, base64, errno, hashlib, json, os, re, stat, struct, sys
+import argparse, base64, errno, functools, hashlib, json, os, re, stat, struct, sys
 from pathlib import Path
 
 
@@ -212,14 +212,10 @@ def _load_aes():
     """Import AES lazily so input validation / error paths work without the
     optional pycryptodome dependency. Only decryption itself needs it.
 
-    Raised, not exited. This used to be a SystemExit from four frames inside
-    try_key()'s per-value loop, which is a BaseException and so went straight
-    past that loop's `except Exception` and out of main() — after the records
-    had been extracted and before write_report() was reached. So a missing
-    optional dependency cost the report, which is this tool's actual output:
-    the same failure shape as the closed stdout that _say() exists to absorb,
-    for the same reason (the thing that ended the run was not the thing the run
-    was for).
+    Raised rather than exited with SystemExit because `try_key()` catches
+    `Exception` per-value and missing an optional dependency must still let
+    `main()` reach `write_report()` (same principle as `_say()` absorbing closed
+    stdout pipes).
 
     And it cost it in the case that needs the dependency least. try_key() reads
     a value it recognises as plaintext without any cipher at all, so a config.db
@@ -229,8 +225,8 @@ def _load_aes():
     """
     try:
         from Crypto.Cipher import AES
-    except ImportError:
-        raise AesUnavailable(AES_MISSING_NOTE)
+    except ImportError as exc:
+        raise AesUnavailable(AES_MISSING_NOTE) from exc
     return AES
 
 
@@ -255,6 +251,12 @@ KNOWN = [
     "ot_config_bind_key",
     "ot_config_did",
 ]
+_KNOWN_LENS = frozenset(len(x) for x in KNOWN)
+_KNOWN_ENCODED = tuple((name, name.encode()) for name in KNOWN)
+_BE_U32 = struct.Struct(">I")
+_MAC_BYTES_RE = re.compile(rb"(?i)([0-9a-f]{2}[:\-]){5}[0-9a-f]{2}")
+_HEX_MAC_BYTES = frozenset(b"0123456789abcdefABCDEF:-")
+_HEX_RE = re.compile(r"[0-9a-fA-F]+")
 SECRETISH = re.compile(r"token|key|psk|secret|bind|uid", re.I)
 
 # Every character that ends a line for python, not only the C0 block. Same set,
@@ -305,6 +307,7 @@ def _oneline(text: object) -> str:
     return out
 
 
+@functools.lru_cache(maxsize=16)
 def derive(device_key: bytes) -> tuple[bytes, bytes]:
     aes_key = hashlib.md5(device_key).digest()
     return aes_key, hashlib.md5(aes_key + device_key).digest()
@@ -357,41 +360,31 @@ the cut is now far outside the range real values occupy.
 
 def extract_records(db: bytes) -> dict[str, bytes]:
     out: dict[str, bytes] = {}
-    for name in KNOWN:
-        kb = name.encode()
+    view = memoryview(db)
+    n_db = len(db)
+    for name, kb in _KNOWN_ENCODED:
         i = db.find(kb)
         if i < 0:
             continue
         j = i + len(kb)
-        # find next_key_len marker: 000000XX matching a known key length
+        # Find next_key_len marker (000000XX) matching a known key length.
         found = None
-        for off in range(j, min(j + _VALUE_WINDOW, len(db) - 4)):
-            (nlen,) = struct.unpack(">I", db[off : off + 4])
-            if nlen in {len(x) for x in KNOWN} or 8 <= nlen <= 40:
-                # sometimes extra zeros between crc and next key
-                # value ends 4 bytes before this length field (crc)
+        for off in range(j, min(j + _VALUE_WINDOW, n_db - 4)):
+            (nlen,) = _BE_U32.unpack_from(view, off)
+            if nlen in _KNOWN_LENS or 8 <= nlen <= 40:
                 val_end = off - 4
                 if val_end > j:
-                    # verify next bytes look like ot_config or zeros then ot_config
-                    tail = db[off + 4 : off + 4 + 64]
-                    if b"ot_config_" in tail or nlen in {len(x) for x in KNOWN}:
+                    if nlen in _KNOWN_LENS or b"ot_config_" in db[off + 4 : off + 68]:
                         found = (j, val_end)
                         break
         if not found:
             # No next-key marker inside the window, so fall back to the printable
             # run that starts at the value.
             #
-            # This is a heuristic and stays one: it reads the value's own bytes
-            # rather than the framing that delimits it, so it can carry a byte
-            # or two of the following crc when those happen to be printable.
-            # It used to stop after 32 bytes and stop silently, so a longer
-            # value was reported as its own first 32 characters with nothing
-            # saying it had been cut. _VALUE_WINDOW covers both bounds now, and
-            # the run's terminator does most of the work: the value is followed
-            # by a 4-byte crc and then the big-endian next-key length, whose top
-            # three bytes are zero for every length UnQLite can hold here, so
-            # the scan stops within a few bytes of the value's end regardless of
-            # the cap.
+            # Heuristic reading the value's bytes up to _VALUE_WINDOW (which also
+            # reports truncation on longer values). In practice the trailing
+            # 4-byte crc and big-endian next-key length terminate printable runs
+            # within a few bytes of the value's end.
             #
             # The run has to *start* at the value, which is what this loop said
             # and did not do: a leading non-printable byte left `run` empty, and
@@ -497,11 +490,11 @@ def plausible(name: str, pt: bytes) -> bool:
     if not pt:
         return False
     if name.endswith("_mac"):
-        return bool(re.search(rb"(?i)([0-9a-f]{2}[:\-]){5}[0-9a-f]{2}", pt)) or (
-            len(pt) in (12, 17) and all(c in b"0123456789abcdefABCDEF:-" for c in pt)
+        return bool(_MAC_BYTES_RE.search(pt)) or (
+            len(pt) in (12, 17) and all(c in _HEX_MAC_BYTES for c in pt)
         )
     if name.endswith("_vendor"):
-        return b"xiaomi" in pt.lower() or b"Xiaomi" in pt
+        return b"xiaomi" in pt.lower()
     if name.endswith("_model"):
         return b"router" in pt.lower() or b"xiaomi." in pt.lower()
     if name.endswith("_token") or "key" in name:
@@ -557,7 +550,7 @@ def try_key(label: str, device_key: bytes, records: dict[str, bytes],
         # ciphertext must be multiple of 16; try trim prefix 0..15
         hit = None
         if cipher:
-            for pref in range(0, 16):
+            for pref in range(16):
                 ct = val[pref:]
                 ct = ct[: len(ct) - (len(ct) % 16)]
                 if len(ct) < 16:
@@ -625,26 +618,9 @@ function exists to fix.
 
 def report_note(records: dict, keys: list, have_aes: bool,
                 best: dict | None) -> str:
-    """What this run actually found, in the one report field written for a human.
-
-    It used to be one hard-coded sentence, written into every report whatever
-    happened: "Needs matching device_key (miot_key/HMAC key for that DID).
-    Gifted DID <a real 10-digit DID> key was not found on disk." Two things
-    wrong with it, and the first is why this is a function.
-
-    It contradicted the report it was in. A run where a candidate key worked
-    got `decrypt_ok: true` and, four lines down, a note saying the key was not
-    found. A run against a config.db whose fields are stored in clear, which
-    needs no key at all, got the same sentence. A run that supplied no
-    candidates got it too, as did one where pycryptodome was missing so nothing
-    was attempted — four different outcomes, one answer. And `note` is the
-    field most likely to be believed over the machine-readable ones beside it,
-    because it is the one in prose.
-
-    It also named a real device's DID — in the tree, and in every report this
-    tool wrote — for a device with no connection to the database being read.
-    Whatever DID is relevant is in the records that were just extracted.
-    """
+    """Generate the human-readable note matching the actual report findings
+    (whether a key succeeded, the config.db is plaintext, or AES is missing),
+    keeping the summary consistent with `decrypt_ok` and `aes_available`."""
     if not records:
         return ("no ot_config_* records found; is this really a miio ot "
                 "config.db?")
@@ -699,14 +675,14 @@ def _read_capped(path: Path, cap: int, what: str) -> bytes | None:
             return None
         size = path.stat().st_size
     except OSError as exc:
-        raise SystemExit(f"error: cannot stat {what} {path}: {exc}")
+        raise SystemExit(f"error: cannot stat {what} {path}: {exc}") from exc
     if size > cap:
         raise SystemExit(f"error: refusing oversized {what} ({size} bytes > {cap}): {path}")
     try:
         with open(path, "rb") as handle:
             raw = handle.read(cap + 1)
     except OSError as exc:
-        raise SystemExit(f"error: cannot read {what} {path}: {exc}")
+        raise SystemExit(f"error: cannot read {what} {path}: {exc}") from exc
     if len(raw) > cap:
         raise SystemExit(
             f"error: refusing oversized {what} (over {cap} bytes on read, "
@@ -738,7 +714,7 @@ def _key_candidates(entry) -> list[tuple[str, bytes]]:
     tag = f"{entry.get('src')}:{entry.get('field')}"
     out = [(f"{tag}:ascii", raw)]
     if isinstance(value, str):
-        if re.fullmatch(r"[0-9a-fA-F]+", value) and len(value) % 2 == 0:
+        if _HEX_RE.fullmatch(value) and len(value) % 2 == 0:
             out.append((f"{tag}:hex", bytes.fromhex(value)))
         try:
             decoded = base64.b64decode(value + "===")
@@ -756,7 +732,7 @@ def load_keys(path: Path, extras: list[str]) -> list[tuple[str, bytes]]:
         try:
             records = json.loads(raw.decode("utf-8", errors="replace"))
         except (ValueError, RecursionError) as exc:
-            raise SystemExit(f"error: --keys-json is not valid JSON ({exc}): {path}")
+            raise SystemExit(f"error: --keys-json is not valid JSON ({exc}): {path}") from exc
         if not isinstance(records, list):
             raise SystemExit(
                 f"error: --keys-json must be a JSON list of "
@@ -827,13 +803,13 @@ def read_db(path_str: str) -> bytes:
     try:
         st = path.stat()
     except (FileNotFoundError, NotADirectoryError):
-        raise SystemExit(f"error: no such file: {path}")
+        raise SystemExit(f"error: no such file: {path}") from None
     except (OSError, ValueError) as exc:
         # ValueError with OSError for the reason identity_store.read_json()
         # catches both: a NUL byte or a lone surrogate in the path is the
         # non-OSError spelling of "this is not a file", and it must not be a
         # traceback either.
-        raise SystemExit(f"error: cannot stat {path}: {exc}")
+        raise SystemExit(f"error: cannot stat {path}: {exc}") from exc
     if not stat.S_ISREG(st.st_mode):
         raise SystemExit(f"error: not a regular file: {path}")
     size = st.st_size
@@ -843,7 +819,7 @@ def read_db(path_str: str) -> bytes:
         with open(path, "rb") as handle:
             db = handle.read(MAX_DB_BYTES + 1)
     except OSError as exc:
-        raise SystemExit(f"error: cannot read {path}: {exc}")
+        raise SystemExit(f"error: cannot read {path}: {exc}") from exc
     if not db:
         raise SystemExit(f"error: empty file: {path}")
     if len(db) > MAX_DB_BYTES:
@@ -882,7 +858,7 @@ def _open_report(out_path: Path) -> int:
     try:
         parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        raise SystemExit(f"error: cannot write report to {out_path}: {exc}")
+        raise SystemExit(f"error: cannot write report to {out_path}: {exc}") from exc
     file_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
     if os.open not in os.supports_dir_fd:
         # No openat: the lstat is a check-then-open window rather than one
@@ -904,8 +880,8 @@ def _open_report(out_path: Path) -> int:
         if exc.errno in (errno.ELOOP, errno.ENOTDIR) and parent.is_symlink():
             raise SystemExit(
                 f"error: --out's directory is a symlink, refusing to write through it: {parent}"
-            )
-        raise SystemExit(f"error: cannot write report to {out_path}: {exc}")
+            ) from exc
+        raise SystemExit(f"error: cannot write report to {out_path}: {exc}") from exc
     try:
         return _open_nofollow(out_path.name, out_path, file_flags, dir_fd=dir_fd)
     finally:
@@ -924,8 +900,8 @@ def _open_nofollow(target, out_path: Path, flags: int, dir_fd: int | None = None
             # for a path with exactly one is a confusing way to hear it.
             raise SystemExit(
                 f"error: --out is a symlink, refusing to write through it: {out_path}"
-            )
-        raise SystemExit(f"error: cannot write report to {out_path}: {exc}")
+            ) from exc
+        raise SystemExit(f"error: cannot write report to {out_path}: {exc}") from exc
 
 
 def write_report(report: dict, out_path: Path) -> None:
@@ -1055,15 +1031,9 @@ def main() -> None:
     # not worth losing the report over, since try_key() reads a plaintext field
     # without a cipher and those are the fields a plaintext config.db has.
     #
-    # Asked unconditionally, because the answer is written into the report as
-    # `aes_available` and that field is a statement about this box. It used to be
-    # `aes_available() if keys else True`, so a run with no candidate keys
-    # reported `aes_available: true` on a machine where `import Crypto` fails —
-    # which is every machine this repo's own container runs on. The reasoning
-    # behind the short-circuit was sound for the *note* ("nothing was going to
-    # be decrypted anyway, so there is nothing to warn about") and wrong for the
-    # field, because a reader cannot tell "we did not need to ask" from "we
-    # asked and the answer was yes". Beside a `decrypt_ok: false`, `true` says
+    # Probed unconditionally so `aes_available` always reflects host Crypto
+    # availability honestly, even when no candidate keys are supplied beside
+    # `decrypt_ok: false`.
     # the cipher was there and the fields must simply be plaintext or the key
     # wrong; the truth was that nothing on the box could have decrypted
     # anything. That is the same confusion report_note() exists to fix — four

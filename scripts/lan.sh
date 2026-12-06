@@ -66,10 +66,9 @@ bad_usage() {  # $1 = "xh lan stop"-style prefix, $2 = reason, $3 = usage fn
   exit 2
 }
 
-# Subcommands that take no arguments must not run on the strength of a word
-# nobody parsed: `xh lan stop --help` used to tear the LAN plane down and
-# `xh lan status extra` used to run the whole status. Help answers first (still
-# plain shell), anything else is a usage error before any docker or python call.
+# Argumentless subcommands validate $# == 0 after help handling so extra/unparsed
+# words (`xh lan stop --help`, `xh lan status extra`) fail cleanly instead of
+# running mutations or queries before any docker or python invocation.
 #
 # The count, not `${1:-}`. A blank word is a word, and that expansion cannot
 # tell one from an absent argument — so `xh lan stop ""` was still the LAN plane
@@ -208,14 +207,10 @@ case "$sub" in
     gates
     echo
     echo "MiWiFi-{HW}-srv: set lan_plane.enabled + lan_plane.miwifi_discovery, then xh lan start;"
-    # The label the advertiser would publish, not the literal MiWiFi-RD08-srv
-    # this line used to print: lan/mdns_advertise.py miwifi_hostname() takes
-    # $MIWIFI_HOSTNAME, then hub.yaml lan_plane.miwifi_hostname, then the
-    # hardware token of the identity model — so the dns-sd command handed to
-    # the operator here named a record this box does not answer for as soon as
-    # either of those moved. Same disagreement, and the same fix, as the
-    # _miot-central instance in scripts/status.sh. `if`, so a tree that cannot
-    # answer says so rather than aborting the rest of the status under set -e.
+    # Resolve via lan/mdns_advertise.py miwifi_hostname() ($MIWIFI_HOSTNAME ->
+    # hub.yaml lan_plane.miwifi_hostname -> identity model token) so this matches
+    # the live advertiser rather than printing a hardcoded model name. `if` keeps
+    # incomplete checkouts non-fatal under set -e (same pattern as scripts/status.sh).
     if MIWIFI_NAME="$(xh_local_miwifi_hostname)"; then
       echo "  verify: dns-sd -G v4 ${MIWIFI_NAME}.local  (expect local.host)"
     else
@@ -278,10 +273,8 @@ case "$sub" in
     argless start "$@"
     # Hard gate: never arm LAN sockets while the master gate is off.
     # This is the only place the LAN plane is armed; keep it behind hub.yaml.
-    # The status, not just "non-zero": the two reasons the gate can say no are
-    # different sentences, and this branch used to print the hub.yaml one for
-    # both. See xh_lan_gate_reason in lib.sh. Refusal is unchanged either way —
-    # anything but 0 stays exit 3.
+    # Distinguish gate exit status via xh_lan_gate_reason (hub.yaml closed vs
+    # unreadable/missing python); all non-zero exits stay exit 3.
     _gate=0
     xh_lan_enabled || _gate=$?
     if [ "$_gate" != 0 ]; then
@@ -364,9 +357,8 @@ case "$sub" in
     # Send a miio hello to a target (default loopback) and dump the reply.
     # Loopback is always allowed; a LAN target requires the master gate.
     case "${1:-}" in -h|--help|help) usage; exit 0 ;; esac
-    # An option here used to become the probe target: `xh lan probe --help`
-    # was refused as if "--help" were a LAN host, and with the gate open it
-    # reached miio_probe.py and tried to resolve it.
+    # Reject unknown options after help so flags like `-x` are usage errors (exit 2)
+    # rather than passed as a target IP/host to miio_probe.py.
     case "${1:-}" in
       -*) bad_usage "xh lan probe" "unknown option '$1' (expected an ip)" ;;
     esac

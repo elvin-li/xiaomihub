@@ -222,7 +222,7 @@ def _snapshot(root):
     out of the tree. An absent directory simply has no entries.
     """
     seen = {}
-    todo = [name for name in LIVE_DIRS]
+    todo = list(LIVE_DIRS)
     while todo:
         rel = todo.pop()
         try:
@@ -230,7 +230,7 @@ def _snapshot(root):
         except FileNotFoundError:
             continue
         except OSError as exc:
-            raise SnapshotError("cannot stat %s: %s" % (rel, exc))
+            raise SnapshotError("cannot stat %s: %s" % (rel, exc)) from exc
         if len(seen) >= _SNAPSHOT_CAP:
             raise SnapshotError("more than %d entries under %s; too large to "
                                 "guard" % (_SNAPSHOT_CAP, ", ".join(LIVE_DIRS)))
@@ -240,7 +240,7 @@ def _snapshot(root):
                 with os.scandir(os.path.join(root, rel)) as it:
                     todo.extend(os.path.join(rel, e.name) for e in it)
             except OSError as exc:
-                raise SnapshotError("cannot list %s: %s" % (rel, exc))
+                raise SnapshotError("cannot list %s: %s" % (rel, exc)) from exc
         else:
             seen[rel] = ("f", st.st_ino, st.st_size, st.st_mtime_ns)
     return seen

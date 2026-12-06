@@ -21,13 +21,22 @@ from __future__ import annotations
 
 import json
 import os
+import selectors
 import signal
 import socket
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+for _p in (ROOT / "lib", ROOT / "ot", ROOT):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+from loglimit import RateLimitedLog, flush_all, write_line  # noqa: E402
+import safeio  # noqa: E402
+from net import tcp_splice, wake_loop  # noqa: E402
 
 _DEFAULT_SOCK = "/work/external/centralCtl.sock"
 _REQUEST_NAME = "ota-apply.request"
@@ -52,17 +61,14 @@ Writes external/ota-apply.request on update notifications; ignores destructive c
 
 
 def _write_line(stream, text: str) -> None:
-    if stream is None:
-        return
-    try:
-        stream.write(text)
-        stream.flush()
-    except (OSError, ValueError):
-        pass
+    write_line(stream, text)
 
 
 def log(msg: str) -> None:
-    _write_line(sys.stderr, f"[centralctl] {msg}\n")
+    write_line(sys.stderr, f"[centralctl] {msg}\n")
+
+
+_ignore_log = RateLimitedLog(log, burst=5, window=60.0)
 
 
 def sock_path() -> str:
@@ -90,37 +96,18 @@ def _safe(value, limit: int = 96) -> str:
 def write_request(package: str, dest: Path | None = None) -> Path:
     """Atomically write `{package, ts}`. No other keys."""
     dest = dest if dest is not None else request_path()
-    dest.parent.mkdir(parents=True, exist_ok=True)
     body = json.dumps(
         {"package": package, "ts": int(time.time())},
         separators=(",", ":"),
         allow_nan=False,
         ensure_ascii=True,
     )
-    fd, tmp = tempfile.mkstemp(
-        prefix=".ota-apply.", suffix=".tmp", dir=str(dest.parent)
+    safeio.atomic_write_bytes(
+        dest,
+        body.encode("utf-8"),
+        tmp_prefix=".ota-apply.",
+        tmp_suffix=".tmp",
     )
-    try:
-        view = memoryview(body.encode("utf-8"))
-        while view:
-            written = os.write(fd, view)
-            if written <= 0:
-                raise OSError("short write")
-            view = view[written:]
-        os.fsync(fd)
-        os.close(fd)
-        fd = -1
-        os.replace(tmp, dest)
-    except BaseException:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
     return dest
 
 
@@ -149,12 +136,12 @@ def handle_message(msg: dict) -> str:
         log(f"update request {dest.name} package={_safe(package)}")
         return "update"
     if method in ("restore", "reconfig"):
-        log(f"ignoring {method}; will not wipe /data")
+        _ignore_log(f"ignoring {method}; will not wipe /data")
         return "ignore"
     if method in ("set_ui", "setUIState"):
-        log(f"ignoring {method} (no xqled)")
+        _ignore_log(f"ignoring {method} (no xqled)")
         return "ignore"
-    log(f"ignoring method {_safe(method)}")
+    _ignore_log(f"ignoring method {_safe(method)}")
     return "ignore"
 
 
@@ -213,43 +200,80 @@ def _decode_frame(raw: bytes) -> dict | None:
     return msg if isinstance(msg, dict) else None
 
 
-def _session(sock: socket.socket, stop: threading.Event) -> None:
+def _usable_fileno(sock: object) -> bool:
+    return tcp_splice.usable_fileno(sock)
+
+
+def _session(
+    sock: socket.socket,
+    stop: threading.Event,
+    *,
+    wake: wake_loop.WakePipe | None = None,
+) -> None:
     """Read NUL-terminated JSON until the peer drops or stop is set."""
-    sock.settimeout(_IO_TIMEOUT)
+    wr = wake.r if wake is not None else None
+    use_sel = wr is not None and _usable_fileno(sock)
+    sel = None
+    if use_sel:
+        sock.settimeout(None)
+        sel = selectors.DefaultSelector()
+        sel.register(sock, selectors.EVENT_READ)
+        sel.register(wr, selectors.EVENT_READ)
+    else:
+        sock.settimeout(_IO_TIMEOUT)
     buf = b""
     discarding = False
-    while not stop.is_set():
-        try:
-            chunk = sock.recv(4096)
-        except TimeoutError:
-            continue
-        except OSError:
-            return
-        if not chunk:
-            return
-        if discarding:
-            idx = chunk.find(b"\x00")
-            if idx < 0:
+    try:
+        while not stop.is_set():
+            if sel is not None:
+                events = sel.select(timeout=None)
+                sock_ready = False
+                for key, _mask in events:
+                    if key.fileobj is wr:
+                        wake.drain()
+                    else:
+                        sock_ready = True
+                if stop.is_set():
+                    return
+                if not sock_ready:
+                    continue
+            try:
+                chunk = sock.recv(4096)
+            except TimeoutError:
                 continue
-            discarding = False
-            buf = chunk[idx + 1 :]
-        else:
-            buf += chunk
-        while True:
-            idx = buf.find(b"\x00")
-            if idx < 0:
-                break
-            raw, buf = buf[:idx], buf[idx + 1 :]
-            msg = _decode_frame(raw)
-            if msg is not None:
-                try:
-                    handle_message(msg)
-                except Exception as exc:  # noqa: BLE001 - stay on the socket
-                    log(f"handle failed: {type(exc).__name__}: {exc}")
-        if len(buf) > _MAX_BUF:
-            log(f"frame over {_MAX_BUF} bytes; dropping buffer")
-            buf = b""
-            discarding = True
+            except OSError:
+                return
+            if not chunk:
+                return
+            if discarding:
+                idx = chunk.find(b"\x00")
+                if idx < 0:
+                    continue
+                discarding = False
+                buf = chunk[idx + 1 :]
+            else:
+                buf += chunk
+            while True:
+                idx = buf.find(b"\x00")
+                if idx < 0:
+                    break
+                raw, buf = buf[:idx], buf[idx + 1 :]
+                msg = _decode_frame(raw)
+                if msg is not None:
+                    try:
+                        handle_message(msg)
+                    except Exception as exc:  # noqa: BLE001 - stay on the socket
+                        log(f"handle failed: {type(exc).__name__}: {exc}")
+            if len(buf) > _MAX_BUF:
+                log(f"frame over {_MAX_BUF} bytes; dropping buffer")
+                buf = b""
+                discarding = True
+    finally:
+        if sel is not None:
+            try:
+                sel.close()
+            except Exception:
+                pass
 
 
 def serve_forever(
@@ -261,35 +285,50 @@ def serve_forever(
     path = path or sock_path()
     stop = shutdown if shutdown is not None else _SHUTDOWN
     waiting = False
-    while not stop.is_set():
-        try:
-            sock = _connect(path)
-        except OSError:
-            if not waiting:
-                log(f"waiting for {path}")
-                waiting = True
-            stop.wait(reconnect)
-            continue
-        waiting = False
-        log(f"connected {path}")
-        _register(sock)
-        try:
-            _session(sock, stop)
-        finally:
-            held = _take()
-            if held is not None:
-                try:
-                    held.close()
-                except OSError:
-                    pass
-            elif sock is not None:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
-        if not stop.is_set():
-            log("peer dropped; reconnecting")
-            stop.wait(reconnect)
+    max_backoff = max(reconnect, 30.0)
+    delay = reconnect
+    wake = wake_loop.WakePipe()
+
+    def _wake_on_stop() -> None:
+        stop.wait()
+        wake.poke()
+
+    threading.Thread(target=_wake_on_stop, name="centralctl-stop-wake", daemon=True).start()
+    try:
+        while not stop.is_set():
+            try:
+                sock = _connect(path)
+            except OSError:
+                if not waiting:
+                    log(f"waiting for {path}")
+                    waiting = True
+                stop.wait(delay)
+                delay = min(max_backoff, max(delay * 2.0, reconnect))
+                continue
+            waiting = False
+            delay = reconnect
+            log(f"connected {path}")
+            _register(sock)
+            try:
+                _session(sock, stop, wake=wake)
+            finally:
+                held = _take()
+                if held is not None:
+                    try:
+                        held.close()
+                    except OSError:
+                        pass
+                elif sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+            if not stop.is_set():
+                log("peer dropped; reconnecting")
+                stop.wait(reconnect)
+    finally:
+        wake.close()
+        flush_all()
 
 
 def main(argv: list[str] | None = None) -> int:

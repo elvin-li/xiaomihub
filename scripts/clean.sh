@@ -35,48 +35,21 @@ fi
 
 # Mac-side supervisor (xh-mac) plus leftover ota-apply / per-worker pidfiles.
 # Reap even when docker is missing: they are host python, not containers.
-stop_host_pidfile() {
-  _pf="$1"
-  if [ -h "$_pf" ]; then
-    rm -f "$_pf"
-    return 0
-  fi
-  [ -f "$_pf" ] || return 0
-  _pid=""
-  IFS= read -r _pid 2>/dev/null <"$_pf" || :
-  case "$_pid" in
-    '' | 0* | *[!$XH_DIGITS]*) _pid="" ;;
-  esac
-  if [ "${#_pid}" -gt 20 ]; then
-    _pid=""
-  fi
-  if [ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null; then
-    kill -TERM "$_pid" 2>/dev/null || true
-  fi
-  rm -f "$_pf"
+reap_host_pids() {
+  for _pf in \
+    xh-mac.pid \
+    ota-apply.pid \
+    prod-splice.pid \
+    mesh-up.pid \
+    central-pass.pid \
+    mdns-advertise.pid \
+    mdns-observer.pid \
+    miio-pass.pid
+  do
+    xh_stop_pidfile "$ROOT/data/local/$_pf"
+  done
 }
-stop_ota_apply() {
-  stop_host_pidfile "$ROOT/data/local/ota-apply.pid"
-}
-stop_prod_splice() {
-  stop_host_pidfile "$ROOT/data/local/prod-splice.pid"
-}
-stop_xh_mac() {
-  stop_host_pidfile "$ROOT/data/local/xh-mac.pid"
-}
-stop_legacy_mac() {
-  stop_host_pidfile "$ROOT/data/local/mesh-up.pid"
-  stop_host_pidfile "$ROOT/data/local/central-pass.pid"
-  stop_host_pidfile "$ROOT/data/local/mdns-advertise.pid"
-  stop_host_pidfile "$ROOT/data/local/mdns-observer.pid"
-  stop_host_pidfile "$ROOT/data/local/miio-pass.pid"
-}
-# Supervisor first so it SIGTERMs children; then leftover pidfiles from the
-# pre-supervisor daemons and from up.sh (ota-apply, prod-splice).
-stop_xh_mac
-stop_ota_apply
-stop_prod_splice
-stop_legacy_mac
+reap_host_pids
 
 # Without docker (or with the daemon down) no containers can be running, so
 # there is nothing to clean. Say so and exit 0 instead of letting set -e trip
@@ -111,16 +84,11 @@ UP_RC=0
 # Do not start a fresh apply watcher just to reap it below. Leftover
 # pidfiles from a previous `xh up` were already SIGTERM'd above.
 XH_OTA_APPLY=0 "$ROOT/scripts/up.sh" || UP_RC=$?
-stop_xh_mac
-stop_ota_apply
-stop_prod_splice
-stop_legacy_mac
+reap_host_pids
 xh_stop_lan
-# Pre-rename leftovers: restart: unless-stopped, so they come back unless
-# docker rm. up.sh also reaps these; listed here too because a failed up.sh
-# used to skip that line (and used to skip xh_vendor entirely: it is still
-# in the compose file, so --remove-orphans will not take it). ot_host is a
-# current service, not a leftover.
+# Pre-rename leftovers use restart: unless-stopped, so reap them explicitly
+# even when xh_vendor stays in compose or up.sh fails. ot_host is active and
+# stays outside this list.
 docker rm -f xiaomihub_lan xiaomihub_identity_panel xiaomihub_miio_lan \
   xiaomihub_mdns xiaomihub_central_link xh_mdnsd xh_mdns_observer \
   xh_miio_bt xiaomihub_luci_shim xh_vendor >/dev/null 2>&1 || true

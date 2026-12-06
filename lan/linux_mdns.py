@@ -22,9 +22,8 @@ subprocesses, and <1 MB RAM.
 from __future__ import annotations
 
 import ipaddress
-import json
 import os
-import select
+import selectors
 import socket
 import struct
 import sys
@@ -41,6 +40,8 @@ import apple_hostd  # noqa: E402
 import hubconf  # noqa: E402
 import lanplane  # noqa: E402
 import mdns_advertise  # noqa: E402
+from net import wake_loop  # noqa: E402
+from wire import mdns as mdns_wire  # noqa: E402
 from loglimit import write_line  # noqa: E402
 
 USAGE = """usage: linux_mdns.py   (takes no arguments)
@@ -63,7 +64,6 @@ CLASS_FLUSH = 0x8001
 
 _MAX_JUMPS = 16
 _MAX_PEERS = 64
-_DEFAULT_TTL_S = 120.0
 _QUERY_INTERVAL_S = 30.0
 _SEEN_REFRESH_S = 20.0
 _ANSWER_MIN_GAP_S = 1.0
@@ -93,55 +93,13 @@ def _repo_root() -> Path:
 
 
 def encode_name(name: str) -> bytes:
-    """Encode a dotted DNS name into length-prefixed wire labels."""
-    clean = name.strip(".")
-    if not clean:
-        return b"\x00"
-    out = bytearray()
-    for label in clean.split("."):
-        raw = label.encode("utf-8")[:63]
-        out.append(len(raw))
-        out.extend(raw)
-    out.append(0)
-    return bytes(out)
+    """Encode a dotted DNS name into UTF-8-safe length-prefixed wire labels."""
+    return mdns_wire.encode_name(name)
 
 
 def decode_name(buf: bytes, offset: int) -> tuple[str, int]:
     """Decode a DNS name with RFC 1035 compression pointer & loop guards."""
-    labels: list[str] = []
-    pos = offset
-    end_pos = -1
-    jumps = 0
-    buf_len = len(buf)
-    while pos < buf_len:
-        length = buf[pos]
-        if length == 0:
-            if end_pos < 0:
-                end_pos = pos + 1
-            break
-        if (length & 0xC0) == 0xC0:
-            if pos + 1 >= buf_len:
-                raise ValueError("truncated pointer")
-            ptr = ((length & 0x3F) << 8) | buf[pos + 1]
-            if ptr >= buf_len:
-                raise ValueError("pointer out of bounds")
-            if end_pos < 0:
-                end_pos = pos + 2
-            jumps += 1
-            if jumps > _MAX_JUMPS:
-                raise ValueError("pointer loop")
-            pos = ptr
-            continue
-        if (length & 0xC0) != 0:
-            raise ValueError("unsupported label type")
-        pos += 1
-        if pos + length > buf_len:
-            raise ValueError("truncated label")
-        labels.append(buf[pos : pos + length].decode("utf-8", "replace"))
-        pos += length
-    if end_pos < 0:
-        raise ValueError("unterminated name")
-    return ".".join(labels), end_pos
+    return mdns_wire.decode_name(buf, offset, max_jumps=_MAX_JUMPS, strict=True)
 
 
 def build_query(name: str, qtype: int) -> bytes:
@@ -236,7 +194,10 @@ def parse_packet(buf: bytes) -> tuple[list[tuple[str, int]], list[tuple[str, int
             if rtype == TYPE_PTR:
                 target, _ = decode_name(buf, pos)
                 rdata = target.encode("utf-8")
-            elif rtype == TYPE_SRV and rdlen >= 6:
+            elif rtype == TYPE_SRV:
+                if rdlen < 6:
+                    pos += rdlen
+                    continue
                 _prio, _weight, port = struct.unpack("!HHH", buf[pos : pos + 6])
                 target, _ = decode_name(buf, pos + 6)
                 rdata = struct.pack("!H", port) + target.encode("utf-8")
@@ -351,9 +312,11 @@ class NegotiatorState:
                     try:
                         ip = socket.inet_ntoa(rdata)
                         addr = ipaddress.IPv4Address(ip)
-                        if not (addr.is_loopback or addr.is_unspecified or addr.is_multicast):
-                            if len(self._ips) < _MAX_PEERS or lname in self._ips:
-                                self._ips[lname] = (ip, exp)
+                        if (
+                            not (addr.is_loopback or addr.is_unspecified or addr.is_multicast)
+                            and (len(self._ips) < _MAX_PEERS or lname in self._ips)
+                        ):
+                            self._ips[lname] = (ip, exp)
                     except (OSError, ValueError):
                         pass
         self.prune(now)
@@ -428,6 +391,7 @@ class LivenessTracker:
         self.pending: dict[str, float] = {}  # inst -> reconfirmation start
         self.requeried: set[str] = set()
         self.last_start: dict[str, float] = {}
+        self.probe_next_at: dict[str, float] = {}
 
     @staticmethod
     def _query(inst: str, send_query) -> None:
@@ -440,16 +404,26 @@ class LivenessTracker:
             self.fail_counts.pop(inst, None)
         for inst in [k for k in self.last_start if k not in live]:
             self.last_start.pop(inst, None)
+        for inst in [k for k in self.probe_next_at if k not in live]:
+            self.probe_next_at.pop(inst, None)
         for inst, peer in live.items():
             if peer.role_byte != 0x14:
+                continue
+            if now < self.probe_next_at.get(inst, 0.0):
                 continue
             if probe(peer.ip, peer.port):
                 # Only the failure count: one success must not reset the
                 # repeat floor, or a flapping path is reconfirmed every cycle.
                 self.fail_counts.pop(inst, None)
+                self.probe_next_at.pop(inst, None)
                 continue
             fails = self.fail_counts.get(inst, 0) + 1
             self.fail_counts[inst] = fails
+            if apple_hostd.last_probe_error(peer.ip, peer.port) == "EHOSTUNREACH" and fails >= apple_hostd._LIVENESS_FAIL_LIMIT:
+                self.probe_next_at[inst] = now + min(
+                    apple_hostd._LIVENESS_POLL_S * 10.0,
+                    apple_hostd._LIVENESS_POLL_S * (2 ** min(4, fails - apple_hostd._LIVENESS_FAIL_LIMIT + 1)),
+                )
             if fails < apple_hostd._LIVENESS_FAIL_LIMIT or inst in self.pending:
                 continue
             last = self.last_start.get(inst)
@@ -517,12 +491,7 @@ def _open_mdns_socket(bind_ip: str) -> socket.socket:
 
 
 def _write_negotiated(root: Path, primary: apple_hostd.PeerHub) -> None:
-    local_dir = root / "data" / "local"
-    apple_hostd._atomic_write_text(
-        local_dir / "live-primary.json",
-        json.dumps(primary.to_json_dict(), separators=(",", ":"), sort_keys=True) + "\n",
-    )
-    apple_hostd._atomic_write_text(local_dir / "live-primary.ip", primary.ip + "\n")
+    apple_hostd._write_negotiated(root, primary, "")
     try:
         mdns_advertise._write_production_seen(primary.ip)
     except Exception:  # noqa: BLE001
@@ -542,6 +511,12 @@ def serve_forever(stop: threading.Event | None = None) -> int:
 
     root = _repo_root()
     bind_ip = str(hubconf.get("local.host", "") or os.environ.get("SIDECAR_LAN_IP") or "").strip()
+    if bind_ip:
+        try:
+            ipaddress.IPv4Address(bind_ip)
+        except ValueError:
+            log(f"invalid local.host IPv4 {bind_ip!r}; idling")
+            return 1
     miwifi_host = str(hubconf.get("lan_plane.miwifi_hostname", "MiWiFi-RD08-0000") or "MiWiFi-RD08-0000").strip()
     if miwifi_host.lower().startswith("xiaoqiang"):
         miwifi_host = "MiWiFi-RD08-0000"
@@ -549,6 +524,7 @@ def serve_forever(stop: threading.Event | None = None) -> int:
     want_sec = lanplane.open_gate("allow_secondary")
     own_inst = mdns_advertise.instance_name()
     own_mid = mdns_advertise.profile_mid()
+    prod_did = str(hubconf.get("production.did", "") or "").strip()
 
     state = NegotiatorState(own_mid=own_mid, own_inst=own_inst, self_ip=bind_ip)
     try:
@@ -566,6 +542,38 @@ def serve_forever(stop: threading.Event | None = None) -> int:
     last_peers_sig: tuple | None = None
     liveness = LivenessTracker()
     last_liveness = 0.0
+    probe_lock = threading.Lock()
+    probe_inflight: set[tuple[str, int]] = set()
+    probe_results: dict[tuple[str, int], tuple[bool, float]] = {}
+
+    def _async_probe(ip: str, port: int) -> bool:
+        key = (ip, port)
+        now_p = time.monotonic()
+        with probe_lock:
+            cached = probe_results.get(key)
+            if cached is not None and (now_p - cached[1]) <= apple_hostd._LIVENESS_POLL_S * 2.0:
+                probe_results.pop(key, None)
+                return cached[0]
+            if key in probe_inflight or len(probe_inflight) >= 4:
+                return True
+            probe_inflight.add(key)
+
+        def _worker() -> None:
+            ok = False
+            try:
+                ok = apple_hostd.tcp_reachable(ip, port)
+            finally:
+                with probe_lock:
+                    probe_inflight.discard(key)
+                    probe_results[key] = (ok, time.monotonic())
+                wake.poke()
+
+        threading.Thread(target=_worker, name="linux-mdns-probe", daemon=True).start()
+        return True
+    grace = apple_hostd._FailoverGrace(
+        grace_s=apple_hostd._FAILOVER_GRACE_S,
+        startup_s=apple_hostd._STARTUP_HOLD_S,
+    )
 
     def _send_query(qname: str, qtype: int) -> None:
         try:
@@ -573,20 +581,47 @@ def serve_forever(stop: threading.Event | None = None) -> int:
         except OSError:
             pass
 
+    def _reconcile_primary(cur_peers: dict, now_ts: float, *, log_change: bool) -> None:
+        nonlocal own_mid, last_written
+        own_mid = apple_hostd.learn_family_mid(cur_peers, own_mid, prod_did)
+        primary = apple_hostd.select_primary(cur_peers, own_mid, own_inst, bind_ip)
+        if primary is not None:
+            grace.note_primary(now_ts)
+            key = (primary.ip, primary.port, primary.did, primary.priority_str)
+            if key != last_written:
+                _write_negotiated(root, primary)
+                last_written = key
+                if log_change:
+                    log(
+                        f"negotiated primary={primary.ip}:{primary.port} "
+                        f"inst={primary.instance} did={primary.did} "
+                        f"priority={primary.priority_str} role={primary.role_name}"
+                    )
+        elif last_written is not None and grace.should_clear(now_ts):
+            last_written = None
+            apple_hostd._clear_negotiated(root)
+
     active_reg: tuple[str, int, str] | None = None
     last_reg_sig: tuple[int, int] | None = None
     reg_file = root / "data" / "local" / "central-register.json"
-    last_seen_refresh = 0.0
-    last_answer = 0.0
+    last_answer_by_kind: dict[str, float] = {}
     next_query = 0.0
     burst_delays = [0.0, 2.0, 6.0]
     burst_idx = 0
     miwifi_fqdn = f"{miwifi_host}.local".lower()
     start_ts = time.monotonic()
+    wake = wake_loop.WakePipe()
+    sel = selectors.DefaultSelector()
+    sel.register(sock, selectors.EVENT_READ, data="mdns")
+    sel.register(wake.r, selectors.EVENT_READ, data="wake")
+    if stop is not None:
+        def _wake_on_stop() -> None:
+            evt.wait()
+            wake.poke()
+
+        threading.Thread(target=_wake_on_stop, name="linux-mdns-stop", daemon=True).start()
 
     try:
-        if want_sec:
-            apple_hostd.write_live_peers(root, {})
         if want_miwifi and bind_ip:
             try:
                 sock.sendto(build_miwifi_response(miwifi_host, bind_ip), (MDNS_GROUP, MDNS_PORT))
@@ -641,11 +676,24 @@ def serve_forever(stop: threading.Event | None = None) -> int:
                         pass
                     next_query = now + _QUERY_INTERVAL_S
 
+            wait_s = 5.0
+            if want_sec:
+                if burst_idx < len(burst_delays):
+                    wait_s = min(wait_s, max(0.05, start_ts + burst_delays[burst_idx] - now))
+                else:
+                    wait_s = min(wait_s, max(0.05, next_query - now))
+                wait_s = min(wait_s, max(0.05, last_liveness + apple_hostd._LIVENESS_POLL_S - now))
+                if liveness.pending:
+                    wait_s = min(wait_s, 0.5)
+
             try:
-                ready, _, _ = select.select([sock], [], [], 0.5)
+                events = sel.select(timeout=wait_s)
             except (OSError, ValueError):
                 break
-            if ready:
+            if any(k.data == "wake" for k, _ in events):
+                wake.drain()
+                continue
+            if any(k.data == "mdns" for k, _ in events):
                 try:
                     data, src_addr = sock.recvfrom(4096)
                     pkt_src_ip = src_addr[0] if src_addr else ""
@@ -658,6 +706,8 @@ def serve_forever(stop: threading.Event | None = None) -> int:
                         followups = state.ingest_records(records, now, src_ip=pkt_src_ip)
                         if active_reg is not None:
                             state._drop_instance(active_reg[0])
+                            own_fqdn = f"{active_reg[0]}.{CENTRAL_SERVICE}".lower()
+                            followups = [(qn, qt) for qn, qt in followups if qn.lower() != own_fqdn]
                         for qname, qtype in followups[:8]:
                             try:
                                 sock.sendto(build_query(qname, qtype), (MDNS_GROUP, MDNS_PORT))
@@ -668,24 +718,10 @@ def serve_forever(stop: threading.Event | None = None) -> int:
                         if cur_sig != last_peers_sig:
                             last_peers_sig = cur_sig
                             apple_hostd.write_live_peers(root, cur_peers)
-                        primary = apple_hostd.select_primary(cur_peers, own_mid, own_inst, bind_ip)
-                        if primary is not None:
-                            key = (primary.ip, primary.port, primary.did, primary.priority_str)
-                            if key != last_written:
-                                _write_negotiated(root, primary)
-                                last_written = key
-                                last_seen_refresh = now
-                                log(
-                                    f"negotiated primary={primary.ip}:{primary.port} "
-                                    f"inst={primary.instance} did={primary.did} "
-                                    f"priority={primary.priority_str} role={primary.role_name}"
-                                )
-                        elif last_written is not None:
-                            last_written = None
-                            apple_hostd._clear_negotiated(root)
-                    if bind_ip and questions and (now - last_answer) >= _ANSWER_MIN_GAP_S:
+                        _reconcile_primary(cur_peers, now, log_change=True)
+                    if bind_ip and questions:
                         for qname, qtype in questions:
-                            if active_reg is not None:
+                            if active_reg is not None and (now - last_answer_by_kind.get("central", 0.0)) >= _ANSWER_MIN_GAP_S:
                                 r_inst_fqdn = f"{active_reg[0]}.{CENTRAL_SERVICE}".lower()
                                 if (qname == CENTRAL_SERVICE and qtype in (TYPE_PTR, 255)) or (
                                     qname == r_inst_fqdn and qtype in (TYPE_SRV, TYPE_TXT, 255)
@@ -695,28 +731,38 @@ def serve_forever(stop: threading.Event | None = None) -> int:
                                             build_central_response(active_reg[0], miwifi_host, bind_ip, active_reg[1], active_reg[2]),
                                             (MDNS_GROUP, MDNS_PORT),
                                         )
-                                        last_answer = now
+                                        last_answer_by_kind["central"] = now
                                     except OSError:
                                         pass
                                     break
-                            if want_miwifi and qname == miwifi_fqdn and qtype in (TYPE_A, 255):
+                            if want_miwifi and qname == miwifi_fqdn and qtype in (TYPE_A, 255) and (now - last_answer_by_kind.get("a", 0.0)) >= _ANSWER_MIN_GAP_S:
                                 try:
                                     sock.sendto(build_a_response(miwifi_host, bind_ip), (MDNS_GROUP, MDNS_PORT))
-                                    last_answer = now
+                                    last_answer_by_kind["a"] = now
                                 except OSError:
                                     pass
                                 break
-                            if want_miwifi and qname == MIWIFI_SERVICE and qtype in (TYPE_PTR, 255):
+                            if want_miwifi and qname == MIWIFI_SERVICE and qtype in (TYPE_PTR, 255) and (now - last_answer_by_kind.get("miwifi", 0.0)) >= _ANSWER_MIN_GAP_S:
                                 try:
                                     sock.sendto(build_miwifi_response(miwifi_host, bind_ip), (MDNS_GROUP, MDNS_PORT))
-                                    last_answer = now
+                                    last_answer_by_kind["miwifi"] = now
                                 except OSError:
                                     pass
                                 break
 
             if want_sec and (now - last_liveness) >= apple_hostd._LIVENESS_POLL_S:
                 last_liveness = now
-                liveness.check(state, now, apple_hostd.tcp_reachable, _send_query)
+                state.prune(now)
+                cur_peers = state.peers()
+                cur_sig = tuple(
+                    (k, cur_peers[k].ip, cur_peers[k].port, cur_peers[k].role_byte, cur_peers[k].priority)
+                    for k in sorted(cur_peers)
+                )
+                if cur_sig != last_peers_sig:
+                    last_peers_sig = cur_sig
+                    apple_hostd.write_live_peers(root, cur_peers)
+                    _reconcile_primary(cur_peers, now, log_change=False)
+                liveness.check(state, now, _async_probe, _send_query)
             if want_sec and liveness.pending:
                 evicted = liveness.expire(state, now, _send_query)
                 if evicted:
@@ -726,29 +772,21 @@ def serve_forever(stop: threading.Event | None = None) -> int:
                         for k in sorted(cur_peers)
                     )
                     apple_hostd.write_live_peers(root, cur_peers)
-                    primary = apple_hostd.select_primary(cur_peers, own_mid, own_inst, bind_ip)
-                    if primary is not None:
-                        key = (primary.ip, primary.port, primary.did, primary.priority_str)
-                        if key != last_written:
-                            _write_negotiated(root, primary)
-                            last_written = key
-                            last_seen_refresh = now
-                            log(
-                                f"negotiated primary={primary.ip}:{primary.port} "
-                                f"inst={primary.instance} did={primary.did} "
-                                f"priority={primary.priority_str} role={primary.role_name}"
-                            )
-                    elif last_written is not None:
-                        last_written = None
-                        apple_hostd._clear_negotiated(root)
-
-            if want_sec and last_written is not None and (now - last_seen_refresh) >= _SEEN_REFRESH_S:
-                try:
-                    mdns_advertise._write_production_seen(last_written[0])
-                except Exception:  # noqa: BLE001
-                    pass
-                last_seen_refresh = now
+                    _reconcile_primary(cur_peers, now, log_change=True)
     finally:
+        try:
+            sel.close()
+        except Exception:
+            pass
+        wake.close()
+        if active_reg is not None and bind_ip:
+            try:
+                sock.sendto(
+                    build_central_response(active_reg[0], miwifi_host, bind_ip, active_reg[1], active_reg[2], ttl=0),
+                    (MDNS_GROUP, MDNS_PORT),
+                )
+            except OSError:
+                pass
         try:
             sock.close()
         except OSError:

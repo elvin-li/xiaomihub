@@ -12,8 +12,8 @@ directly behave the same way.
 
 The host is validated before it reaches getaddrinfo(), through
 `miio_discover.safe_target` — the grammar that lives beside the sendto() it
-protects. A non-ASCII label raises UnicodeError there rather than an OSError,
-which used to end the probe in a traceback instead of a message.
+protects. Non-ASCII labels raise UnicodeError there and are reported cleanly
+with an error message rather than a traceback.
 
 TIMEOUT is the whole probe, lookup included: `resolve()` runs it before the
 socket is armed and `read_reply()` gets what is left. sendto() would have done
@@ -67,20 +67,8 @@ USAGE = "usage: miio_probe.py [host [port]]   (defaults: 127.0.0.1 54321)"
 def _say(text: str) -> None:
     """One line of the probe's result on stdout. The verdict is not the write's.
 
-    Every line here was a bare print(), and this was the last CLI in lan/ with
-    no guard on either sink. Behind a closed pipe that cost the whole exit
-    table: stdout to a pipe is block-buffered, so one short line never reaches
-    the fd and CPython's flush at shutdown is the first thing to fail --
-    "Exception ignored in: <_io.TextIOWrapper name='<stdout>'>" and exit 120.
-    Measured on the tree before this, with `2>&1 | head -0`:
-
-        miio_probe.py --help        ->  120, documented 0
-        miio_probe.py 127.0.0.1     ->  120, documented 1 (no responder here)
-        miio_probe.py a b c         ->  120, documented 2
-
-    120 is in none of the four codes at the top of this file, and it replaces
-    the status rather than adding to it. scripts/lan.sh calls this module
-    directly, so its own status was the one being replaced.
+    All writes go through jsonout helpers so broken stdout/stderr pipes never
+    trigger CPython shutdown exit 120 instead of the documented exit status.
 
     The return value is deliberately dropped. jsonout.write() answers 1 for a
     document it could not write, and 1 here is *"no reply"* -- a claim about the
@@ -219,9 +207,8 @@ def resolve(host: str, port: int) -> tuple:
     message naming the lookup, not with a hello sent past the deadline.
 
     AF_INET, because that is the socket the datagram leaves from. An IPv6
-    literal — safe_target() accepts one, bare or bracketed — is a gaierror
-    here rather than the "address family not supported" OSError it used to
-    be at the sendto, and either way it is one message and exit 1.
+    literal — safe_target() accepts one, bare or bracketed — fails with gaierror
+    here at resolve time, reported as one concise message and exit 1.
     """
     infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_DGRAM)
     if not infos:  # pragma: no cover - getaddrinfo raises instead
@@ -236,13 +223,9 @@ def read_reply(sock, timeout: float, now=time.monotonic):
     (None, peer, raw) when something did but no miio frame was among it —
     which is what keeps the "not a miio frame" diagnostic below.
 
-    One recvfrom() used to be the whole answer, so the first datagram to
-    land on this ephemeral port decided the exit code whether or not it had
-    anything to do with the hello. That is not hypothetical on the target
-    this tool documents: SO_BROADCAST is set and safe_target() accepts a
-    broadcast address, so a probe of the segment is answered by everything
-    on it, and one non-miio speaker replying first reported the device as
-    absent.
+    Drains datagrams until a valid miio reply arrives or the monotonic deadline
+    expires, so stray non-miio traffic on broadcast probes does not trigger a
+    false absent result on the first packet.
 
     `timeout` is one monotonic deadline for the whole read rather than a
     per-recvfrom budget, so the wait is bounded at the documented 2s no

@@ -17,7 +17,6 @@ for _p in (ROOT / "lib", ROOT / "ot", ROOT):
         sys.path.insert(0, str(_p))
 
 import dnssd_bridge as db  # noqa: E402
-from test_dnssd_bridge import _send_shared_req  # noqa: E402
 from test_dnssd_bridge_input import BROWSE_BODY, INST, _Bridge, primary_doc  # noqa: E402
 
 

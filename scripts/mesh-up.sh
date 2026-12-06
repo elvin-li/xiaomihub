@@ -12,9 +12,8 @@ cd "$ROOT"
 
 PIDFILE="$ROOT/data/local/xh-mac.pid"
 LOGFILE="$ROOT/data/log/xh-mac.log"
-# Pre-supervisor pidfiles. stop reaps them so an upgrade does not leave a
-# stray python holding :5353 / :54321 / :18883. ota-apply is not a mac_run
-# child (out of scope) but stop still reaps it the way it used to.
+# Legacy per-worker pidfiles reaped on stop so upgrades leave nothing holding
+# :5353 / :54321 / :18883; ota-apply is outside mac_run and reaped alongside.
 MESH_UP_PIDFILE="$ROOT/data/local/mesh-up.pid"
 PASS_PIDFILE="$ROOT/data/local/central-pass.pid"
 MDNS_PIDFILE="$ROOT/data/local/mdns-advertise.pid"
@@ -61,21 +60,8 @@ argless() {
 # not a pid we wrote — drop it rather than follow it (same reading as
 # S99local-overrides stop_watch).
 read_pid() {  # $1 = pidfile
-  _pf="${1:?}"
-  if [ -h "$_pf" ]; then
-    rm -f "$_pf"
-    return 0
-  fi
-  [ -f "$_pf" ] || return 0
-  _pid=""
-  IFS= read -r _pid 2>/dev/null <"$_pf" || :
-  case "$_pid" in
-    '' | 0* | *[!$XH_DIGITS]*) _pid="" ;;
-  esac
-  if [ "${#_pid}" -gt 20 ]; then
-    _pid=""
-  fi
-  printf '%s\n' "$_pid"
+  xh_read_pidfile "$1"
+  printf '%s\n' "$xh_pid"
 }
 
 pid_live() {  # $1 = pid
@@ -84,29 +70,29 @@ pid_live() {  # $1 = pid
 }
 
 stop_pidfile() {  # $1 = pidfile
-  _pid="$(read_pid "$1")"
-  if [ -n "$_pid" ] && pid_live "$_pid"; then
-    kill -TERM "$_pid" 2>/dev/null || true
-  fi
-  rm -f "$1"
+  xh_stop_pidfile "$1"
 }
 
 reap_legacy() {
-  stop_pidfile "$MESH_UP_PIDFILE"
-  stop_pidfile "$PASS_PIDFILE"
-  stop_pidfile "$MIIO_PIDFILE"
-  stop_pidfile "$MDNS_PIDFILE"
-  stop_pidfile "$OBSERVER_PIDFILE"
-  stop_pidfile "$OTA_PIDFILE"
-  stop_pidfile "$SPLICE_PIDFILE"
+  for _pf in \
+    "$MESH_UP_PIDFILE" \
+    "$PASS_PIDFILE" \
+    "$MIIO_PIDFILE" \
+    "$MDNS_PIDFILE" \
+    "$OBSERVER_PIDFILE" \
+    "$OTA_PIDFILE" \
+    "$SPLICE_PIDFILE"
+  do
+    xh_stop_pidfile "$_pf"
+  done
 }
 
 start_supervisor() {  # $1 = all|observe
   _mode="$1"
   mkdir -p "$ROOT/data/local" "$ROOT/data/log"
-  old="$(read_pid "$PIDFILE")"
-  if [ -n "$old" ] && pid_live "$old"; then
-    echo "xh-mac: already running (pid $old); stop first to switch modes" >&2
+  xh_read_pidfile "$PIDFILE"
+  if [ -n "$xh_pid" ] && pid_live "$xh_pid"; then
+    echo "xh-mac: already running (pid $xh_pid); stop first to switch modes" >&2
     echo "log: $LOGFILE" >&2
     return 1
   fi

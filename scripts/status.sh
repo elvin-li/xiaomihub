@@ -151,8 +151,8 @@ elif ! docker compose -f "$ROOT/docker-compose.yml" ps 2>/dev/null; then
   echo "docker: unreachable (daemon not running?) — local plane container state unknown"
 fi
 echo "== Mac supervisor =="
-# One pidfile for the host workers that used to be six. Best-effort: a
-# missing lan/mac_run.py must not abort role / identity / mesh detect.
+# Single pidfile for the Mac host supervisor. Best-effort so missing
+# lan/mac_run.py does not abort role / identity / mesh detect.
 (
   cd "$ROOT" && PYTHONPATH="$ROOT/lib:$ROOT${PYTHONPATH:+:$PYTHONPATH}" \
     XIAOMIHUB_ROOT="$ROOT" python3 -m lan.mac_run status
@@ -178,18 +178,9 @@ LOCAL_HOST_RAW="$(xh_py local.host)"
 MAC_HOST_RAW="$(xh_py local.mac_host)"
 LOCAL_HOST="$(xh_ipv4 "$LOCAL_HOST_RAW" '' || true)"
 MAC_HOST="$(xh_ipv4 "$MAC_HOST_RAW" '' || true)"
-# Through xh_iface_holding, and not a bare `ifconfig` piped into awk. Sharing
-# the grammar closed half of this disagreement; the other half was that only
-# lan-ip.sh could read the NIC at all. That command takes ifconfig *or*
-# iproute2 and preflights both (127, "nothing was changed"), while this line
-# knew one of the two — so on a box with `ip` and no net-tools, which is every
-# current Linux distribution, `ifconfig` was not found, awk got no input and
-# exited 1, and the `else` below announced
-#
-#   advertise 192.168.1.204 not on this Mac (alias not required for .206 primary)
-#
-# about a NIC nothing had looked at, in the same words a genuinely absent alias
-# gets. `xh ip status` on that same box printed `alias=up` for the alias it had
+# Probe NIC via xh_iface_holding (supporting both BSD ifconfig and Linux
+# iproute2) so Linux hosts without net-tools do not misreport an active alias
+# as absent.
 # added itself. "Not read" is a third answer and is now said as one, the way
 # every other paragraph in this file says it (gates unknown, identity
 # unreadable, role unknown) rather than resolving to either verdict.
@@ -222,11 +213,8 @@ echo "identity http://127.0.0.1:${LUCI_URL_PORT}/identity"
 # Ports come in as argv (never interpolated into the python source); a value
 # from a malformed hub.yaml is reported and skipped rather than executed.
 #
-# `|| echo` because this whole section is best-effort: under `set -eu` a
-# traceback here used to end the status run, so a single bad port in hub.yaml
-# cost you role, identity, the production probe and mesh detect — every
-# section below. Nothing in here should raise any more, but the guard is what
-# makes that a bug rather than an outage.
+# `|| echo` keeps this probe best-effort under `set -eu` so a bad port in
+# hub.yaml never aborts the role, identity, production probe, or mesh sections.
 python3 - "$LOCAL_GEEK" "$LUCI" "$MIPS" "$MQTT" <<'PY' || echo "port probe failed; continuing"
 import socket, sys
 
@@ -283,15 +271,8 @@ for raw in sys.argv[1:]:
 PY
 echo "== OT inside miot_central netns =="
 if [ "$DOCKER_STATE" = ok ]; then
-  # Every port ot/mock_ot.py binds, not the one this line used to have compiled
-  # into it as `:D432`. Three separate things were wrong with that:
-  #
-  #   * D432 is 54322 written in hex, so hub.yaml's local.ot_ports could not
-  #     move it. That was harmless only while docker-compose.yml pinned
-  #     MOCK_OT_PORTS to the same two numbers; it no longer does, so this
-  #     section reported on a port nothing binds. mock_ot's own docstring names
-  #     this file and scripts/up.sh as the two that "tell an operator ot_host is
-  #     on 127.0.0.1:54322";
+  # Queries every port ot/mock_ot.py binds dynamically (respecting hub.yaml
+  # local.ot_ports) rather than assuming hardcoded D432 / 54322.
   #   * only the first of the two documented ports was ever looked at, so
   #     54323 — which the App reaches through the shim's miio_ot report, and
   #     which mock_ot refuses to start without — had no line here at all;
@@ -373,15 +354,10 @@ if [ -f "$ROOT/identity/current/dinfo.json" ]; then
   XH_DINFO_PATH="$ROOT/identity/current/dinfo.json" python3 - <<'PY' || echo "identity unreadable; continuing"
 import json, os, sys
 
-# Two failures used to end the status run here, under `set -eu`, with the
-# production probe / mesh detect / mDNS sections never printed:
-#
-#   * a dinfo.json that is not valid JSON — a hand edit, a half-copied slot,
-#     a file from an older layout. "The identity is broken" is the single
-#     most useful thing this command can tell you, so it must not be the
-#     thing that stops it from telling you anything.
-#   * a non-ascii `model` (the router supplies it verbatim) printed through
-#     sys.stdout, whose codec is the locale's: UnicodeEncodeError under
+# Degrades gracefully on unreadable/corrupt dinfo.json or non-ASCII `model`
+# values instead of aborting later production probe / mesh / mDNS sections:
+#   * invalid JSON reports unreadable identity instead of halting status;
+#   * non-ascii `model` avoids UnicodeEncodeError under ASCII/C locales.
 #     LC_ALL=C. The bytes are written to the buffer instead, the way
 #     lib/jsonout.py and scripts/lib.sh do it, so the output is utf-8
 #     whatever LANG says.
@@ -437,13 +413,9 @@ echo "== production geek (untouched) =="
 # not, so `XH_OFFLINE=1 xh status` still reached 192.168.1.202 — the one thing
 # the switch exists to prevent. Read-only either way, but on CI or a machine
 # sharing a segment with the live hub, "offline" has to mean offline.
-# One spelling of the target for every branch below, built from the sanitized
-# host and the sanitized port. `production.geek_ui_port: "80@evil.example"`
-# used to reach curl as http://192.168.1.202:80@evil.example/ and
-# `production.host: "192.168.1.202@evil.example"` as
-# http://192.168.1.202@evil.example:8086/ — both a request to evil.example,
-# reported as production.host's status code, out of the one section of this
-# command that is allowed to leave the box.
+# Construct URL from sanitized host and port so `@` userinfo injection in
+# hub.yaml (`80@evil.example` / `192.168.1.202@evil.example`) cannot redirect curl
+# off-host.
 #
 # A refused host leaves no target to name, so the branches below print the key
 # rather than echoing a value this command has decided it will not dial (and

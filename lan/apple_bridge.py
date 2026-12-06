@@ -15,8 +15,8 @@ Never logs payloads or secrets.
 """
 from __future__ import annotations
 
+import errno
 import os
-import select
 import selectors
 import signal
 import socket
@@ -36,10 +36,11 @@ for _p in (ROOT / "lib", ROOT / "lan", ROOT):
     if s not in sys.path:
         sys.path.insert(0, s)
 
-from hubconf import get  # noqa: E402
-from identity_store import is_production_host  # noqa: E402
-from loglimit import RateLimitedLog, flush_all, write_line  # noqa: E402
-import lanplane  # noqa: E402
+from hubconf import get
+from identity_store import is_production_host
+from loglimit import RateLimitedLog, flush_all, write_line
+import lanplane
+from net import tcp_splice, wake_loop  # noqa: E402
 
 LOOPBACK = "127.0.0.1"
 DEFAULT_LAN_IP = "192.168.1.206"
@@ -94,43 +95,7 @@ def resolve_bind_ip(override: object = None) -> str:
 
 
 def _close_sock(sock: socket.socket | None) -> None:
-    if sock is None:
-        return
-    try:
-        sock.shutdown(socket.SHUT_RDWR)
-    except OSError:
-        pass
-    try:
-        sock.close()
-    except OSError:
-        pass
-
-
-def _copy_tcp(src: socket.socket, dst: socket.socket, stop: threading.Event) -> None:
-    try:
-        while not stop.is_set():
-            try:
-                data = src.recv(COPY_BUF)
-            except OSError:
-                break
-            if not data:
-                break
-            view = memoryview(data)
-            while view and not stop.is_set():
-                try:
-                    sent = dst.send(view)
-                except OSError:
-                    return
-                if sent == 0:
-                    return
-                view = view[sent:]
-    except OSError:
-        pass
-    finally:
-        try:
-            dst.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
+    tcp_splice.close_sock(sock)
 
 
 class TcpBridge:
@@ -142,9 +107,11 @@ class TcpBridge:
         self._target_resolver = target_resolver
         self._active = 0
         self._lock = threading.Lock()
-        self._wake_r, self._wake_w = socket.socketpair()
-        self._wake_r.setblocking(False)
-        self._wake_w.setblocking(False)
+        self._state = threading.Lock()
+        self._serving = False
+        self._closing = False
+        self._conns: set[socket.socket] = set()
+        self._wake = wake_loop.WakePipe()
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -153,19 +120,31 @@ class TcpBridge:
             self._sock.setblocking(False)
         except OSError:
             _close_sock(self._sock)
-            _close_sock(self._wake_r)
-            _close_sock(self._wake_w)
+            self._wake.close()
             raise
         self.port = int(self._sock.getsockname()[1])
 
-    def close(self) -> None:
-        try:
-            self._wake_w.send(b"\x01")
-        except OSError:
-            pass
+    def _release(self) -> None:
+        with self._lock:
+            conns = list(self._conns)
+            self._conns.clear()
+        for conn in conns:
+            _close_sock(conn)
         _close_sock(self._sock)
-        _close_sock(self._wake_r)
-        _close_sock(self._wake_w)
+        self._wake.close()
+
+    def close(self) -> None:
+        with self._state:
+            self._closing = True
+            serving = self._serving
+        self._wake.poke()
+        with self._lock:
+            conns = list(self._conns)
+            self._conns.clear()
+        for conn in conns:
+            _close_sock(conn)
+        if not serving:
+            self._release()
 
     def _resolve_upstream(self) -> tuple[str, int] | None:
         if self._target_resolver is None:
@@ -184,10 +163,7 @@ class TcpBridge:
     def _handle(self, client: socket.socket, stop: threading.Event) -> None:
         upstream = None
         try:
-            try:
-                client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except OSError:
-                pass
+            tcp_splice.tune_socket(client, keepalive=True, nodelay=True)
             target = self._resolve_upstream()
             if target is None:
                 return
@@ -197,34 +173,57 @@ class TcpBridge:
                     (dst_host, dst_port), timeout=DIAL_TIMEOUT_S
                 )
                 upstream.settimeout(None)
-                upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                tcp_splice.tune_socket(upstream, keepalive=True, nodelay=True)
             except OSError as exc:
                 _err_log(f"tcp dial {dst_host}:{dst_port} failed: {type(exc).__name__}")
                 return
-            peer = threading.Thread(
-                target=_copy_tcp,
-                args=(upstream, client, stop),
-                daemon=True,
-                name="apple-bridge-tcp-up",
+            with self._state:
+                closing = self._closing
+            if closing:
+                return
+            with self._lock:
+                self._conns.add(client)
+                self._conns.add(upstream)
+            conn_stop = threading.Event()
+            if stop.is_set():
+                conn_stop.set()
+            tcp_splice.splice(
+                client,
+                upstream,
+                conn_stop,
+                thread_name="apple-bridge-tcp-up",
+                keepalive=False,
+                nodelay=False,
+                abort_on_eof=False,
+                join_timeout=30.0,
+                half_close_timeout=15.0,
+                buf_size=COPY_BUF if dst_port == 28873 else 16384,
+                close_sockets=False,
             )
-            peer.start()
-            try:
-                _copy_tcp(client, upstream, stop)
-            finally:
-                # Wait for return half-close before tearing down sockets.
-                peer.join(timeout=5.0)
         finally:
+            with self._lock:
+                self._conns.discard(client)
+                if upstream is not None:
+                    self._conns.discard(upstream)
             _close_sock(client)
             _close_sock(upstream)
             with self._lock:
                 self._active = max(0, self._active - 1)
 
     def serve(self, stop: threading.Event) -> None:
+        with self._state:
+            if self._closing:
+                return
+            self._serving = True
         sel = selectors.DefaultSelector()
         try:
             sel.register(self._sock, selectors.EVENT_READ, data="accept")
-            sel.register(self._wake_r, selectors.EVENT_READ, data="wake")
+            if self._wake.r is not None:
+                sel.register(self._wake.r, selectors.EVENT_READ, data="wake")
             while not stop.is_set():
+                with self._state:
+                    if self._closing:
+                        break
                 try:
                     events = sel.select(timeout=None)
                 except (OSError, ValueError):
@@ -234,11 +233,20 @@ class TcpBridge:
                         return
                     try:
                         conn, _ = self._sock.accept()
-                    except OSError:
+                    except BlockingIOError:
+                        continue
+                    except OSError as exc:
+                        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.ECONNABORTED, errno.EINTR):
+                            continue
+                        if exc.errno in (errno.EMFILE, errno.ENFILE):
+                            stop.wait(0.05)
+                            continue
                         return
                     conn.setblocking(True)
+                    with self._state:
+                        closing = self._closing
                     with self._lock:
-                        if self._active >= MAX_TCP_WORKERS:
+                        if closing or self._active >= MAX_TCP_WORKERS:
                             _close_sock(conn)
                             continue
                         self._active += 1
@@ -255,11 +263,14 @@ class TcpBridge:
                         _close_sock(conn)
                         raise
         finally:
+            with self._state:
+                self._serving = False
+                self._closing = True
             try:
                 sel.close()
             except Exception:
                 pass
-            self.close()
+            self._release()
 
 
 class UdpBridge:
@@ -268,9 +279,10 @@ class UdpBridge:
     def __init__(self, bind_ip: str, listen_port: int, target_port: int) -> None:
         self.bind_ip = bind_ip
         self.target_port = target_port
-        self._wake_r, self._wake_w = socket.socketpair()
-        self._wake_r.setblocking(False)
-        self._wake_w.setblocking(False)
+        self._state = threading.Lock()
+        self._serving = False
+        self._closing = False
+        self._wake = wake_loop.WakePipe()
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -278,13 +290,13 @@ class UdpBridge:
             self._sock.setblocking(False)
         except OSError:
             self._sock.close()
-            _close_sock(self._wake_r)
-            _close_sock(self._wake_w)
+            self._wake.close()
             raise
         self.port = int(self._sock.getsockname()[1])
         self._sel = selectors.DefaultSelector()
         self._sel.register(self._sock, selectors.EVENT_READ, data=None)
-        self._sel.register(self._wake_r, selectors.EVENT_READ, data="wake")
+        if self._wake.r is not None:
+            self._sel.register(self._wake.r, selectors.EVENT_READ, data="wake")
         self._clients: dict[tuple[str, int], tuple[socket.socket, float]] = {}
 
     def _drop_client(self, peer: tuple[str, int]) -> None:
@@ -326,21 +338,15 @@ class UdpBridge:
         self._clients[peer] = (usock, now)
         return usock
 
-    def close(self) -> None:
-        try:
-            self._wake_w.send(b"\x01")
-        except OSError:
-            pass
+    def _release(self) -> None:
         for peer in list(self._clients):
             self._drop_client(peer)
-        try:
-            self._sel.unregister(self._sock)
-        except Exception:
-            pass
-        try:
-            self._sel.unregister(self._wake_r)
-        except Exception:
-            pass
+        for reg in (self._sock, self._wake.r):
+            if reg is not None:
+                try:
+                    self._sel.unregister(reg)
+                except Exception:
+                    pass
         try:
             self._sel.close()
         except Exception:
@@ -349,13 +355,27 @@ class UdpBridge:
             self._sock.close()
         except OSError:
             pass
-        _close_sock(self._wake_r)
-        _close_sock(self._wake_w)
+        self._wake.close()
+
+    def close(self) -> None:
+        with self._state:
+            self._closing = True
+            serving = self._serving
+        self._wake.poke()
+        if not serving:
+            self._release()
 
     def serve(self, stop: threading.Event) -> None:
+        with self._state:
+            if self._closing:
+                return
+            self._serving = True
         last_prune = time.monotonic()
         try:
             while not stop.is_set():
+                with self._state:
+                    if self._closing:
+                        break
                 wait_s = 30.0 if self._clients else None
                 try:
                     events = self._sel.select(timeout=wait_s)
@@ -366,35 +386,44 @@ class UdpBridge:
                     if key.data == "wake":
                         return
                     if key.data is None:
-                        try:
-                            data, peer = self._sock.recvfrom(COPY_BUF)
-                        except OSError:
-                            continue
-                        usock = self._get_upstream(peer, now)
-                        if usock is None:
-                            continue
-                        try:
-                            usock.sendto(data, (LOOPBACK, self.target_port))
-                        except OSError as exc:
-                            _err_log(f"udp send to {LOOPBACK}:{self.target_port} failed: {type(exc).__name__}")
+                        for _ in range(32):
+                            try:
+                                data, peer = self._sock.recvfrom(COPY_BUF)
+                            except BlockingIOError:
+                                break
+                            except OSError:
+                                break
+                            usock = self._get_upstream(peer, now)
+                            if usock is None:
+                                continue
+                            try:
+                                usock.sendto(data, (LOOPBACK, self.target_port))
+                            except OSError as exc:
+                                _err_log(f"udp send to {LOOPBACK}:{self.target_port} failed: {type(exc).__name__}")
                     else:
                         peer = key.data
-                        try:
-                            data, _ = key.fileobj.recvfrom(COPY_BUF)
-                        except OSError:
-                            self._drop_client(peer)
-                            continue
-                        if peer in self._clients:
-                            self._clients[peer] = (self._clients[peer][0], now)
-                        try:
-                            self._sock.sendto(data, peer)
-                        except OSError as exc:
-                            _err_log(f"udp reply failed: {type(exc).__name__}")
+                        for _ in range(32):
+                            try:
+                                data, _ = key.fileobj.recvfrom(COPY_BUF)
+                            except BlockingIOError:
+                                break
+                            except OSError:
+                                self._drop_client(peer)
+                                break
+                            if peer in self._clients:
+                                self._clients[peer] = (self._clients[peer][0], now)
+                            try:
+                                self._sock.sendto(data, peer)
+                            except OSError as exc:
+                                _err_log(f"udp reply failed: {type(exc).__name__}")
                 if now - last_prune >= 30.0:
                     self._prune(now)
                     last_prune = now
         finally:
-            self.close()
+            with self._state:
+                self._serving = False
+                self._closing = True
+            self._release()
 
 
 _TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
@@ -442,17 +471,27 @@ def main(argv: list[str] | None = None) -> int:
         except (ValueError, OSError):
             pass
 
+    failed = threading.Event()
+
+    def _run_bridge(obj) -> None:
+        try:
+            obj.serve(stop)
+        finally:
+            if not stop.is_set():
+                failed.set()
+                stop.set()
+
     workers: list[tuple[object, threading.Thread]] = []
     try:
         if want_udp:
             ub = UdpBridge(bind_ip, MIIO_PORT, udp_target)
             log(f"udp {bind_ip}:{ub.port} <-> {LOOPBACK}:{udp_target}")
-            t = threading.Thread(target=ub.serve, args=(stop,), daemon=True, name="apple-bridge-udp")
+            t = threading.Thread(target=_run_bridge, args=(ub,), daemon=True, name="apple-bridge-udp")
             workers.append((ub, t))
         if want_tcp:
             tb = TcpBridge(bind_ip, MQTT_PORT, tcp_target)
             log(f"tcp {bind_ip}:{tb.port} <-> {LOOPBACK}:{tcp_target}")
-            t = threading.Thread(target=tb.serve, args=(stop,), daemon=True, name="apple-bridge-tcp")
+            t = threading.Thread(target=_run_bridge, args=(tb,), daemon=True, name="apple-bridge-tcp")
             workers.append((tb, t))
     except OSError as exc:
         log(f"bind failed: {type(exc).__name__}: {exc}")
@@ -463,11 +502,10 @@ def main(argv: list[str] | None = None) -> int:
     for _, t in workers:
         t.start()
     try:
-        while not stop.wait(0.5):
-            if any(not t.is_alive() for _, t in workers):
-                log("a bridge worker exited; stopping")
-                stop.set()
-                return 1
+        stop.wait()
+        if failed.is_set():
+            log("a bridge worker exited; stopping")
+            return 1
     except KeyboardInterrupt:
         stop.set()
     finally:

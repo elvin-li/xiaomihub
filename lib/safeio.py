@@ -1,0 +1,374 @@
+"""Shared bounded file reads, atomic writes, and bool parsing.
+
+Stdlib-only and safe to import early from any container or host module.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import stat
+import tempfile
+import time
+
+_TRUE_FLAGS = frozenset({"1", "true", "yes", "on", "enable", "enabled"})
+_FALSE_FLAGS = frozenset({"0", "false", "no", "off", "disable", "disabled"})
+STALE_TMP_AGE_S = 3600.0
+
+
+def local_config_path(env_override: str, filename: str, default_root: Path) -> Path:
+    """Resolve config path from override env, ``XH_DATA_DIR``, or ``default_root/data/local``."""
+    override = (os.environ.get(env_override) or "").strip()
+    if override:
+        return Path(override)
+    data_dir = (os.environ.get("XH_DATA_DIR") or "").strip()
+    if data_dir:
+        return Path(data_dir) / "local" / filename
+    root_raw = (os.environ.get("XIAOMIHUB_ROOT") or "").strip()
+    root = Path(root_raw) if root_raw else default_root
+    return root / "data" / "local" / filename
+
+
+def read_bytes_capped(
+    path: os.PathLike | str | bytes,
+    max_bytes: int,
+    *,
+    follow_symlinks: bool = False,
+    nonblock: bool = True,
+    truncate: bool = False,
+) -> bytes | None:
+    """Read up to ``max_bytes`` from a regular file without blocking on FIFOs."""
+    if isinstance(path, int):
+        return None
+    flags = os.O_RDONLY
+    if not follow_symlinks:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    if nonblock:
+        flags |= getattr(os, "O_NONBLOCK", 0)
+    try:
+        target = os.fspath(path)
+        fd = os.open(target, flags)
+    except (OSError, TypeError, ValueError, UnicodeError):
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if not truncate and st.st_size > max_bytes:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        limit = max_bytes if truncate else max_bytes + 1
+        while total < limit:
+            chunk = os.read(fd, min(65536, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    raw = b"".join(chunks)
+    if not truncate and len(raw) > max_bytes:
+        return None
+    return raw
+
+
+def read_json_capped(
+    path: Path,
+    max_bytes: int = 65536,
+    *,
+    expect_dict: bool = True,
+    follow_symlinks: bool = False,
+    nonblock: bool = True,
+) -> dict | object | None:
+    """Read and parse a bounded JSON file; return ``None`` on error."""
+    raw = read_bytes_capped(
+        path,
+        max_bytes,
+        follow_symlinks=follow_symlinks,
+        nonblock=nonblock,
+    )
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    if expect_dict and not isinstance(obj, dict):
+        return None
+    return obj
+
+
+def fsync_dir(path: Path) -> None:
+    """Fsync parent directory after an atomic rename, ignoring unsupported filesystems."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def sweep_stale_tmp(
+    parent: Path,
+    prefix: str,
+    *,
+    suffix: str = "",
+    max_age_s: float = STALE_TMP_AGE_S,
+) -> None:
+    """Remove leftover temporary files older than ``max_age_s``."""
+    now = time.time()
+    try:
+        entries = list(parent.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        name = entry.name
+        if not name.startswith(prefix) or (suffix and not name.endswith(suffix)):
+            continue
+        try:
+            if entry.is_file() and now - entry.stat().st_mtime > max_age_s:
+                entry.unlink()
+        except OSError:
+            pass
+
+
+def dump_json_utf8(
+    payload: object,
+    *,
+    indent: int | None = 2,
+    sort_keys: bool = False,
+    separators: tuple[str, str] | None = None,
+    default=None,
+    allow_nan: bool = True,
+) -> str:
+    """Serialize JSON keeping UTF-8 text when possible and falling back to ASCII on lone surrogates."""
+    text = (
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            indent=indent,
+            sort_keys=sort_keys,
+            separators=separators,
+            default=default,
+            allow_nan=allow_nan,
+        )
+        + "\n"
+    )
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return (
+            json.dumps(
+                payload,
+                ensure_ascii=True,
+                indent=indent,
+                sort_keys=sort_keys,
+                separators=separators,
+                default=default,
+                allow_nan=allow_nan,
+            )
+            + "\n"
+        )
+    return text
+
+
+def atomic_write_bytes(
+    path: Path,
+    data: bytes,
+    *,
+    mode: int | None = None,
+    sync: bool = True,
+    fsync_parent: bool = False,
+    refuse_symlink: bool = True,
+    tmp_prefix: str | None = None,
+    tmp_suffix: str = "",
+) -> None:
+    """Atomically write ``data`` to ``path`` via sibling temp file + ``os.replace``."""
+    if refuse_symlink and path.is_symlink():
+        raise OSError(f"refusing to write symlink: {path.name}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    prefix = tmp_prefix if tmp_prefix is not None else ("." + path.name + ".")
+    fd, tmp = tempfile.mkstemp(prefix=prefix, suffix=tmp_suffix, dir=str(path.parent))
+    try:
+        if mode is not None:
+            os.fchmod(fd, mode)
+        view = memoryview(data)
+        while view:
+            n = os.write(fd, view)
+            if n <= 0:
+                raise OSError("short write")
+            view = view[n:]
+        if sync:
+            os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp, path)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    if fsync_parent:
+        fsync_dir(path.parent)
+
+
+def atomic_write_text(
+    path: Path,
+    text: str,
+    *,
+    mode: int | None = None,
+    sync: bool = True,
+    fsync_parent: bool = False,
+    refuse_symlink: bool = True,
+    tmp_prefix: str | None = None,
+    tmp_suffix: str = "",
+) -> None:
+    """Atomically write UTF-8 text to ``path``."""
+    atomic_write_bytes(
+        path,
+        text.encode("utf-8"),
+        mode=mode,
+        sync=sync,
+        fsync_parent=fsync_parent,
+        refuse_symlink=refuse_symlink,
+        tmp_prefix=tmp_prefix,
+        tmp_suffix=tmp_suffix,
+    )
+
+
+def atomic_write_json(
+    path: Path,
+    payload: object,
+    *,
+    mode: int | None = None,
+    sync: bool = True,
+    fsync_parent: bool = False,
+    refuse_symlink: bool = True,
+    allow_nan: bool = False,
+) -> None:
+    """Serialize ``payload`` as compact JSON + newline and write atomically."""
+    raw = (
+        json.dumps(payload, separators=(",", ":"), sort_keys=True, allow_nan=allow_nan) + "\n"
+    ).encode("utf-8")
+    atomic_write_bytes(
+        path,
+        raw,
+        mode=mode,
+        sync=sync,
+        fsync_parent=fsync_parent,
+        refuse_symlink=refuse_symlink,
+    )
+
+
+def atomic_copy_file(
+    src: Path,
+    dst: Path,
+    *,
+    mode: int = 0o600,
+    max_bytes: int | None = None,
+    sync: bool = True,
+    follow_symlinks: bool = False,
+) -> bool:
+    """Atomically copy regular file ``src`` to ``dst`` without shell invocations."""
+    flags = os.O_RDONLY | (0 if follow_symlinks else getattr(os, "O_NOFOLLOW", 0))
+    fd = os.open(src, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"source is not a regular file: {src}")
+        if max_bytes is not None and st.st_size > max_bytes:
+            raise OSError(f"source exceeds {max_bytes} bytes: {src}")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        out_fd, tmp_name = tempfile.mkstemp(dir=str(dst.parent), prefix=f".{dst.name}.", suffix=".tmp")
+        try:
+            os.fchmod(out_fd, mode)
+            total = 0
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if max_bytes is not None and total > max_bytes:
+                    raise OSError(f"source exceeds {max_bytes} bytes: {src}")
+                view = memoryview(chunk)
+                while view:
+                    written = os.write(out_fd, view)
+                    if written <= 0:
+                        raise OSError("short write")
+                    view = view[written:]
+            if sync:
+                os.fsync(out_fd)
+            os.close(out_fd)
+            out_fd = -1
+            os.replace(tmp_name, dst)
+        except BaseException:
+            if out_fd >= 0:
+                try:
+                    os.close(out_fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return True
+
+
+def write_private_text(path: Path, text: str) -> None:
+    """Atomically and durably write UTF-8 text with ``0600`` permissions from creation."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sweep_stale_tmp(path.parent, f".{path.name}.")
+    atomic_write_text(
+        path,
+        text,
+        mode=0o600,
+        sync=True,
+        fsync_parent=True,
+        refuse_symlink=False,
+    )
+
+
+def parse_bool(
+    val: object,
+    *,
+    true_flags: frozenset[str] = _TRUE_FLAGS,
+    false_flags: frozenset[str] = _FALSE_FLAGS,
+) -> bool | None:
+    """Parse flexible boolean config values without guessing unknown strings."""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int) and val in (0, 1):
+        return bool(val)
+    if isinstance(val, str):
+        text = val.strip().lower()
+        if text in true_flags:
+            return True
+        if text in false_flags:
+            return False
+    return None

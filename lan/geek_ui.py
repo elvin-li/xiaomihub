@@ -32,9 +32,10 @@ import ssl
 import sys
 import threading
 import time
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 ROOT = Path((os.environ.get("XIAOMIHUB_ROOT") or "").strip() or Path(__file__).resolve().parents[1])
 for _p in (ROOT / "lib", ROOT / "lan", ROOT):
@@ -44,6 +45,9 @@ for _p in (ROOT / "lib", ROOT / "lan", ROOT):
 import central_link  # noqa: E402
 import hubconf  # noqa: E402
 from loglimit import RateLimitedLog, flush_all, write_line  # noqa: E402
+import safeio  # noqa: E402
+import stat
+from net import tcp_splice, wake_loop  # noqa: E402
 
 USAGE = """usage: geek_ui.py   (takes no arguments)
 Native role-aware Xiaomi Geek UI + /centrallinkws/ HTTP server (replaces nginx)."""
@@ -76,15 +80,15 @@ SECONDARY_HELP_HTML = (
 MAX_CONNECTIONS = 16
 UPSTREAM_TIMEOUT_S = 8.0
 HOLD_TIMEOUT_S = 86400.0
-# A /centrallinkws/ WebSocket that moves no byte for this long is closed, and one peer may hold
-# only a few: 16 idle sockets from one LAN host used to lock the whole UI for HOLD_TIMEOUT_S.
+# Idle /centrallinkws/ WebSockets close after WS_IDLE_TIMEOUT_S, and per-peer connections are capped so idle sockets cannot exhaust the server.
 WS_IDLE_TIMEOUT_S = 3600.0
 MAX_WS_PER_PEER = 8
 _MAX_ASSET_BYTES = 2 * 1024 * 1024
 _MAX_CACHE_BYTES = 4 * 1024 * 1024
-_MAX_CACHE_ITEMS = 48
+_MAX_CACHE_ITEMS = 64
 _HTML_TTL_S = 60.0
 _STATIC_TTL_S = 3600.0
+_STATIC_CACHE_EXTS = frozenset({".js", ".css", ".woff", ".woff2", ".svg", ".png", ".ico", ".webp"})
 
 _BAD_URI_RE = re.compile(r"(?i)(?:<|>|%3c|%3e|<script|</script|\.\.)")
 _SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._~!$&'()*+,;=:@/%-]*$")
@@ -121,32 +125,40 @@ def _data_dir() -> Path:
 
 
 def _read_small_nofollow(path: Path, cap: int = 64) -> bytes:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    return safeio.read_bytes_capped(path, cap, truncate=True) or b""
+
+
+_ROLE_LOCK = threading.Lock()
+_ROLE_CACHE: tuple[str, tuple[int, int, int] | None, str] | None = None
+_PREFIX_CACHE: tuple[str, tuple[int, int, int] | None, str] | None = None
+
+
+def _lstat_sig(path: Path) -> tuple[int, int, int] | None:
     try:
-        fd = os.open(path, flags)
+        st = os.lstat(path)
     except OSError:
-        return b""
-    try:
-        return os.read(fd, cap)
-    except OSError:
-        return b""
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
 
 
 def current_role() -> str:
     """Return active hub role (`primary` or `secondary` default)."""
+    global _ROLE_CACHE
     env_role = (os.environ.get("XH_GEEK_ROLE") or "").strip().lower()
     if env_role in ("primary", "secondary", "bind", "unbind", "none"):
         return env_role
-    raw = _read_small_nofollow(_data_dir() / "local" / "gw_role", 64)
+    role_path = _data_dir() / "local" / "gw_role"
+    key = str(role_path)
+    sig = _lstat_sig(role_path)
+    with _ROLE_LOCK:
+        if _ROLE_CACHE is not None and _ROLE_CACHE[0] == key and _ROLE_CACHE[1] == sig:
+            return _ROLE_CACHE[2]
+    raw = _read_small_nofollow(role_path, 64) if sig is not None else b""
     role = raw.decode("utf-8", "replace").strip().lower()
-    if role in ("primary", "secondary", "bind", "unbind", "none"):
-        return role
-    return "secondary"
+    resolved = role if role in ("primary", "secondary", "bind", "unbind", "none") else "secondary"
+    with _ROLE_LOCK:
+        _ROLE_CACHE = (key, sig, resolved)
+    return resolved
 
 
 def _central_link_sock_candidates() -> tuple[Path, ...]:
@@ -186,13 +198,23 @@ def resolve_port() -> int:
 
 
 def _upstream_prefix() -> str:
+    global _PREFIX_CACHE
     pv_flag = _data_dir() / "share" / "custom" / "autoWebConfig" / ".pv"
+    key = str(pv_flag)
     try:
-        if pv_flag.is_file() and not pv_flag.is_symlink():
-            return UPSTREAM_PV_PREFIX
+        st = os.lstat(pv_flag)
+        sig: tuple[int, int, int] | None = (st.st_ino, st.st_mtime_ns, st.st_size)
+        is_reg = stat.S_ISREG(st.st_mode)
     except OSError:
-        pass
-    return UPSTREAM_PREFIX
+        sig = None
+        is_reg = False
+    with _ROLE_LOCK:
+        if _PREFIX_CACHE is not None and _PREFIX_CACHE[0] == key and _PREFIX_CACHE[1] == sig:
+            return _PREFIX_CACHE[2]
+    resolved = UPSTREAM_PV_PREFIX if is_reg else UPSTREAM_PREFIX
+    with _ROLE_LOCK:
+        _PREFIX_CACHE = (key, sig, resolved)
+    return resolved
 
 
 def sanitize_upstream_path(raw_target: str, prefix: str = UPSTREAM_PREFIX) -> tuple[str, str] | None:
@@ -201,7 +223,7 @@ def sanitize_upstream_path(raw_target: str, prefix: str = UPSTREAM_PREFIX) -> tu
         return None
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_target):
         return None
-    if _BAD_URI_RE.search(raw_target):
+    if _BAD_URI_RE.search(raw_target) or _BAD_URI_RE.search(unquote(raw_target)):
         return None
     parts = urlsplit(raw_target)
     path = parts.path or "/"
@@ -251,40 +273,128 @@ def _cache_put(key: str, code: int, ctype: str, body: bytes, now: float) -> None
         _CACHE_BYTES += len(body)
 
 
-def fetch_upstream(upstream_path: str) -> tuple[int, str, bytes]:
-    """Fetch one Geek UI resource from Xiaomi FDS CDN with bounded read."""
-    if _is_offline():
-        return 503, "text/plain; charset=utf-8", b"Service Unavailable (XH_OFFLINE)\n"
-    conn = http.client.HTTPSConnection(
-        UPSTREAM_HOST,
-        443,
-        timeout=UPSTREAM_TIMEOUT_S,
-        context=_ssl_context(),
-    )
-    try:
-        conn.request(
-            "GET",
-            upstream_path,
-            headers={
-                "Host": UPSTREAM_HOST,
-                "User-Agent": "XiaomiHub-GeekProxy/2.0",
-                "Accept-Encoding": "identity",
-                "Connection": "close",
-            },
-        )
-        resp = conn.getresponse()
-        status = int(resp.status)
-        raw_ct = resp.getheader("Content-Type") or "application/octet-stream"
-        ctype = "".join(ch for ch in raw_ct if 32 <= ord(ch) < 127)[:128] or "application/octet-stream"
-        data = resp.read(_MAX_ASSET_BYTES + 1)
-        if len(data) > _MAX_ASSET_BYTES:
-            return 502, "text/plain; charset=utf-8", b"Upstream response exceeded size limit\n"
-        return status, ctype, data
-    finally:
+_UPSTREAM_LOCK = threading.Lock()
+_UPSTREAM_CONNS: list[tuple[http.client.HTTPSConnection, float]] = []
+_UPSTREAM_POOL_MAX = 4
+_UPSTREAM_KEEPALIVE_TTL_S = 30.0
+
+
+def _decode_gzip_capped(raw: bytes, cap: int) -> bytes | None:
+    dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    out = dec.decompress(raw, cap + 1)
+    if len(out) > cap:
+        return None
+    tail = dec.flush(cap - len(out) + 1)
+    if len(out) + len(tail) > cap:
+        return None
+    return out + tail
+
+
+def _close_upstream_conn() -> None:
+    with _UPSTREAM_LOCK:
+        entries = _UPSTREAM_CONNS[:]
+        _UPSTREAM_CONNS.clear()
+    for conn, _ in entries:
         try:
             conn.close()
         except Exception:
             pass
+
+
+def _take_upstream_conn(now: float) -> tuple[http.client.HTTPSConnection, bool]:
+    stale: list[http.client.HTTPSConnection] = []
+    chosen: http.client.HTTPSConnection | None = None
+    with _UPSTREAM_LOCK:
+        while _UPSTREAM_CONNS:
+            conn, ts = _UPSTREAM_CONNS.pop()
+            if (now - ts) < _UPSTREAM_KEEPALIVE_TTL_S and conn.sock is not None:
+                chosen = conn
+                break
+            stale.append(conn)
+    for sc in stale:
+        try:
+            sc.close()
+        except Exception:
+            pass
+    if chosen is not None:
+        return chosen, True
+    return (
+        http.client.HTTPSConnection(
+            UPSTREAM_HOST,
+            443,
+            timeout=UPSTREAM_TIMEOUT_S,
+            context=_ssl_context(),
+        ),
+        False,
+    )
+
+
+def _return_upstream_conn(conn: http.client.HTTPSConnection, now: float) -> None:
+    evicted: http.client.HTTPSConnection | None = None
+    with _UPSTREAM_LOCK:
+        if len(_UPSTREAM_CONNS) >= _UPSTREAM_POOL_MAX:
+            evicted, _ = _UPSTREAM_CONNS.pop(0)
+        _UPSTREAM_CONNS.append((conn, now))
+    if evicted is not None:
+        try:
+            evicted.close()
+        except Exception:
+            pass
+
+
+def fetch_upstream(upstream_path: str) -> tuple[int, str, bytes]:
+    """Fetch one Geek UI resource from Xiaomi FDS CDN with keep-alive, gzip & bounded read."""
+    if _is_offline():
+        return 503, "text/plain; charset=utf-8", b"Service Unavailable (XH_OFFLINE)\n"
+    for attempt in range(2):
+        now = time.monotonic()
+        conn, reused = _take_upstream_conn(now)
+        keep = False
+        try:
+            conn.request(
+                "GET",
+                upstream_path,
+                headers={
+                    "Host": UPSTREAM_HOST,
+                    "User-Agent": "XiaomiHub-GeekProxy/2.0",
+                    "Accept-Encoding": "gzip, identity",
+                    "Connection": "keep-alive",
+                },
+            )
+            resp = conn.getresponse()
+            status = int(resp.status)
+            raw_ct = resp.getheader("Content-Type") or "application/octet-stream"
+            ctype = "".join(ch for ch in raw_ct if 32 <= ord(ch) < 127)[:128] or "application/octet-stream"
+            data = resp.read(_MAX_ASSET_BYTES + 1)
+            conn_hdr = (resp.getheader("Connection") or "").lower()
+            keep = not resp.will_close and "close" not in conn_hdr
+            if len(data) > _MAX_ASSET_BYTES:
+                keep = False
+                return 502, "text/plain; charset=utf-8", b"Upstream response exceeded size limit\n"
+            cenc = (resp.getheader("Content-Encoding") or "").strip().lower()
+            if cenc == "gzip" and data:
+                try:
+                    dec = _decode_gzip_capped(data, _MAX_ASSET_BYTES)
+                except zlib.error:
+                    return 502, "text/plain; charset=utf-8", b"Upstream gzip decode error\n"
+                if dec is None:
+                    return 502, "text/plain; charset=utf-8", b"Upstream response exceeded size limit\n"
+                data = dec
+            if keep:
+                _return_upstream_conn(conn, time.monotonic())
+            return status, ctype, data
+        except (http.client.HTTPException, OSError):
+            keep = False
+            if reused and attempt == 0:
+                continue
+            raise
+        finally:
+            if not keep:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return 502, "text/plain; charset=utf-8", b"Upstream error\n"
 
 
 def _connect_central_link_unix() -> socket.socket | None:
@@ -313,6 +423,7 @@ def _splice_sockets(
     a: socket.socket, b: socket.socket, timeout_s: float = HOLD_TIMEOUT_S, idle_s: float | None = None
 ) -> None:
     sel = selectors.DefaultSelector()
+    buf = bytearray(65536)
     try:
         a.setblocking(False)
         b.setblocking(False)
@@ -327,7 +438,7 @@ def _splice_sockets(
                 rem = min(rem, last_io + idle_s - now)
             if rem <= 0:
                 break
-            events = sel.select(timeout=min(30.0, rem))
+            events = sel.select(timeout=rem)
             if not events:
                 continue
             last_io = time.monotonic()
@@ -335,23 +446,25 @@ def _splice_sockets(
                 src = key.fileobj  # type: ignore[assignment]
                 dst = key.data
                 try:
-                    chunk = src.recv(16384)
+                    n = src.recv_into(buf)
                 except BlockingIOError:
                     continue
                 except OSError:
                     return
-                if not chunk:
+                if not n:
                     return
-                dst.setblocking(True)
-                dst.settimeout(10.0)
+                view = memoryview(buf)[:n]
                 try:
-                    dst.sendall(chunk)
+                    sent = dst.send(view)
+                except BlockingIOError:
+                    sent = 0
                 except OSError:
                     return
-                try:
-                    dst.setblocking(False)
-                except OSError:
-                    return
+                if sent < n:
+                    try:
+                        tcp_splice.send_all_nb(dst, view[sent:], stall_s=10.0)
+                    except (OSError, TimeoutError):
+                        return
     finally:
         try:
             sel.close()
@@ -364,6 +477,13 @@ class GeekHandler(BaseHTTPRequestHandler):
     timeout = 15
     server_version = "xiaomihub-geek"
     sys_version = ""
+
+    def setup(self) -> None:
+        super().setup()
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
 
     def log_message(self, _fmt: str, *_args) -> None:
         return
@@ -388,14 +508,41 @@ class GeekHandler(BaseHTTPRequestHandler):
         head_only: bool = False,
         geek_headers: bool = False,
         no_cache: bool = False,
+        static_cache: bool = False,
         extra: tuple[tuple[str, str], ...] = (),
     ) -> None:
+        req_conn = (self.headers.get("Connection") or "").lower()
+        keep_alive = (
+            not no_cache
+            and not head_only
+            and code < 400
+            and self.request_version == "HTTP/1.1"
+            and req_conn != "close"
+        )
+        gzip_ok = (
+            code == 200
+            and len(body) > 1024
+            and content_type.startswith(("text/", "application/javascript", "application/json", "image/svg+xml"))
+            and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+        )
+        send_gzip = False
+        if gzip_ok:
+            comp = zlib.compressobj(6, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
+            gz = comp.compress(body) + comp.flush()
+            if len(gz) < len(body):
+                body = gz
+                send_gzip = True
         try:
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Connection", "close")
-            if geek_headers or no_cache:
+            self.send_header("Connection", "keep-alive" if keep_alive else "close")
+            if send_gzip:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
+            if static_cache and code == 200:
+                self.send_header("Cache-Control", f"public, max-age={int(_STATIC_TTL_S)}")
+            elif geek_headers or no_cache:
                 self.send_header("Cache-Control", "max-age=0, no-cache, no-store, must-revalidate")
                 self.send_header("Pragma", "no-cache")
             if geek_headers:
@@ -406,11 +553,11 @@ class GeekHandler(BaseHTTPRequestHandler):
             if body and not head_only:
                 self.wfile.write(body)
             self.wfile.flush()
+            self.close_connection = not keep_alive
         except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
-            pass
-        self.close_connection = True
+            self.close_connection = True
 
-    def _proxy_central_link_unix(self, us: socket.socket, *, head_only: bool) -> None:
+    def _proxy_central_link_unix(self, us: socket.socket, *, head_only: bool, is_ws: bool) -> None:
         """Proxy `/centrallinkws/` HTTP/WebSocket directly onto `autoWebConfig_service`."""
         try:
             method = "HEAD" if head_only else "GET"
@@ -418,7 +565,6 @@ class GeekHandler(BaseHTTPRequestHandler):
             lines = [f"{method} {target} HTTP/1.1"]
             host_hdr = _CTRL_RE.sub("", str(self.headers.get("Host") or "127.0.0.1"))[:128] or "127.0.0.1"
             lines.append(f"Host: {host_hdr}")
-            is_ws = not head_only and central_link._is_websocket_upgrade(self.headers)
             if is_ws:
                 lines.append("Upgrade: websocket")
                 lines.append("Connection: Upgrade")
@@ -440,6 +586,15 @@ class GeekHandler(BaseHTTPRequestHandler):
             raw_req = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1", "ignore")
             us.sendall(raw_req)
             self.close_connection = True
+            self.connection.setblocking(False)
+            while True:
+                try:
+                    pre = self.rfile.read1(65536)
+                except (BlockingIOError, OSError, ValueError):
+                    break
+                if not pre:
+                    break
+                us.sendall(pre)
             _splice_sockets(
                 self.connection,
                 us,
@@ -455,8 +610,9 @@ class GeekHandler(BaseHTTPRequestHandler):
                 pass
 
     def _handle_central_link(self, *, head_only: bool) -> None:
-        if head_only or not central_link._is_websocket_upgrade(self.headers):
-            self._handle_central_link_held(head_only=head_only)
+        is_ws = not head_only and central_link._is_websocket_upgrade(self.headers)
+        if not is_ws:
+            self._handle_central_link_held(head_only=head_only, is_ws=False)
             return
         server = self.server
         peer = str(self.client_address[0])
@@ -465,17 +621,17 @@ class GeekHandler(BaseHTTPRequestHandler):
             self._send_bytes(503, "text/plain; charset=utf-8", b"Too many WebSocket connections\n")
             return
         try:
-            self._handle_central_link_held(head_only=head_only)
+            self._handle_central_link_held(head_only=head_only, is_ws=True)
         finally:
             if counted:
                 server.ws_release(peer)
 
-    def _handle_central_link_held(self, *, head_only: bool) -> None:
+    def _handle_central_link_held(self, *, head_only: bool, is_ws: bool) -> None:
         us = _connect_central_link_unix()
         if us is not None:
-            self._proxy_central_link_unix(us, head_only=head_only)
+            self._proxy_central_link_unix(us, head_only=head_only, is_ws=is_ws)
             return
-        if not head_only and central_link._is_websocket_upgrade(self.headers):
+        if is_ws:
             key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
             accept = central_link._ws_accept(key) if key else None
             try:
@@ -526,11 +682,19 @@ class GeekHandler(BaseHTTPRequestHandler):
             return
 
         cache_key, upstream_url = sanitized
+        is_static = os.path.splitext(clean_path.lower())[1] in _STATIC_CACHE_EXTS
         now = time.monotonic()
         cached = _cache_get(cache_key, now)
         if cached is not None:
             code, ctype, body = cached
-            self._send_bytes(code, ctype, body, head_only=head_only, geek_headers=True)
+            self._send_bytes(
+                code,
+                ctype,
+                body,
+                head_only=head_only,
+                geek_headers=True,
+                static_cache=is_static,
+            )
             return
 
         try:
@@ -541,7 +705,14 @@ class GeekHandler(BaseHTTPRequestHandler):
             return
 
         _cache_put(cache_key, code, ctype, body, time.monotonic())
-        self._send_bytes(code, ctype, body, head_only=head_only, geek_headers=True)
+        self._send_bytes(
+            code,
+            ctype,
+            body,
+            head_only=head_only,
+            geek_headers=True,
+            static_cache=is_static,
+        )
 
     def do_GET(self) -> None:
         self._serve_req(head_only=False)
@@ -550,7 +721,7 @@ class GeekHandler(BaseHTTPRequestHandler):
         self._serve_req(head_only=True)
 
 
-class GeekServer(ThreadingHTTPServer):
+class GeekServer(wake_loop.WakeableHTTPServerMixin, ThreadingHTTPServer):
     """Bounded ThreadingHTTPServer for Geek UI + `/centrallinkws/`."""
 
     address_family = socket.AF_INET
@@ -563,7 +734,13 @@ class GeekServer(ThreadingHTTPServer):
         self._live_lock = threading.Lock()
         self._live = 0
         self._ws_by_peer: dict[str, int] = {}
-        super().__init__(*args, **kwargs)
+        self._conns: set[socket.socket] = set()
+        self._init_wake()
+        try:
+            super().__init__(*args, **kwargs)
+        except BaseException:
+            self._close_wake()
+            raise
 
     def ws_acquire(self, peer: str) -> bool:
         """Count one held WebSocket for `peer`; False once the peer is at MAX_WS_PER_PEER."""
@@ -603,14 +780,32 @@ class GeekServer(ThreadingHTTPServer):
             raise
 
     def process_request_thread(self, request, client_address):
+        with self._live_lock:
+            self._conns.add(request)
         try:
             super().process_request_thread(request, client_address)
         finally:
             with self._live_lock:
+                self._conns.discard(request)
                 self._live = max(0, self._live - 1)
+
+    def shutdown(self) -> None:
+        super().shutdown()
+        with self._live_lock:
+            conns = list(self._conns)
+        for sock in conns:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
 
 
 def close() -> None:
+    _close_upstream_conn()
     with _SERVER_LOCK:
         srv = _ACTIVE_SERVER
     if srv is not None:

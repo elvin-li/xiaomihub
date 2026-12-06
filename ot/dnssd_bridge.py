@@ -29,7 +29,6 @@ import socket
 import stat
 import struct
 import sys
-import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -41,7 +40,8 @@ for _p in (ROOT / "lib", ROOT / "ot", ROOT):
         sys.path.insert(0, str(_p))
 
 import hubconf  # noqa: E402
-from loglimit import write_line  # noqa: E402
+from loglimit import KeyedRateLimiter, write_line  # noqa: E402
+import safeio  # noqa: E402
 
 USAGE = """usage: dnssd_bridge.py   (takes no arguments)
 In-container /var/run/mdnsd IPC bridge for Xiaomi central_service."""
@@ -71,7 +71,7 @@ FLAGS_ADD = 0x2
 
 _MAX_PAYLOAD = 16 * 1024
 _MAX_CLIENTS = 16
-_PEER_POLL_S = 0.5
+_PEER_POLL_S = 2.0
 _MAX_OUT = 256 * 1024  # queued reply bytes per client before it is dropped as a non-reader
 _STALL_S = 2.0  # how long a client may leave a reply unread, or hold back the last byte of a request
 
@@ -82,17 +82,10 @@ def log(msg: str) -> None:
 
 
 _LOG_RL_S = 30.0
-_log_rl_last: dict[str, float] = {}
-
-
-def log_rate_limited(key: str, msg: str, interval: float = _LOG_RL_S) -> None:
-    """`log` at most once per `interval` seconds per `key` (repeated every poll otherwise)."""
-    now = time.monotonic()
-    last = _log_rl_last.get(key)
-    if last is not None and now - last < interval:
-        return
-    _log_rl_last[key] = now
-    log(msg)
+_LOG_RL_MAX_KEYS = 64
+_log_rl = KeyedRateLimiter(lambda msg: log(msg), max_keys=_LOG_RL_MAX_KEYS)
+_log_rl_last = _log_rl._last
+log_rate_limited = _log_rl
 
 
 def _data_dir() -> Path:
@@ -124,50 +117,11 @@ def _eth0_ifindex() -> int:
 
 
 def _read_bytes_nofollow(path: Path, cap: int = 32768) -> bytes:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError:
-        return b""
-    try:
-        return os.read(fd, cap)
-    except OSError:
-        return b""
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+    return safeio.read_bytes_capped(path, cap, truncate=True) or b""
 
 
 def _atomic_write_json(path: Path, obj: dict) -> None:
-    if path.is_symlink():
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = (json.dumps(obj, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-    try:
-        os.chmod(fd, 0o600)
-        view = memoryview(data)
-        while view:
-            n = os.write(fd, view)
-            if n <= 0:
-                raise OSError("short write")
-            view = view[n:]
-        os.close(fd)
-        fd = -1
-        os.replace(tmp, path)
-    except BaseException:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    safeio.atomic_write_json(path, obj, mode=0o600, sync=False, refuse_symlink=True)
 
 
 _PEERS_CAP = 32768
@@ -215,7 +169,7 @@ def load_live_peers_checked(data_dir: Path) -> tuple[dict[str, dict], str | None
             for item in doc["peers"]:
                 if not isinstance(item, dict):
                     continue
-                inst = str(item.get("instance") or "").strip()
+                inst = str(item.get("instance") or "").replace("\x00", "").strip()
                 ip = str(item.get("ip") or "").strip()
                 port = item.get("port", 18883)
                 if not inst or not ip:
@@ -226,7 +180,7 @@ def load_live_peers_checked(data_dir: Path) -> tuple[dict[str, dict], str | None
                     continue
                 peers[inst] = {
                     "instance": inst,
-                    "host": str(item.get("host") or f"{inst}.local.").strip(),
+                    "host": str(item.get("host") or f"{inst}.local.").replace("\x00", "").strip(),
                     "ip": ip,
                     "port": port if _valid_port(port) else 18883,
                     "profile": str(item.get("profile") or "").strip(),
@@ -249,7 +203,7 @@ def load_live_peers_checked(data_dir: Path) -> tuple[dict[str, dict], str | None
             if bad is None:
                 bad = "live-primary.json is not valid JSON"
         if isinstance(item, dict):
-            inst = str(item.get("instance") or "").strip()
+            inst = str(item.get("instance") or "").replace("\x00", "").strip()
             ip = str(item.get("ip") or "").strip()
             port = item.get("port", 18883)
             if inst and ip and not _valid_port(port):
@@ -257,7 +211,7 @@ def load_live_peers_checked(data_dir: Path) -> tuple[dict[str, dict], str | None
             elif inst and ip:
                 peers[inst] = {
                     "instance": inst,
-                    "host": str(item.get("host") or f"{inst}.local.").strip(),
+                    "host": str(item.get("host") or f"{inst}.local.").replace("\x00", "").strip(),
                     "ip": ip,
                     "port": port,
                     "profile": str(item.get("profile") or "").strip(),
@@ -488,7 +442,7 @@ class DnssdBridgeServer:
         pfile = self.data_dir / "local" / "live-peers.json"
         try:
             st = pfile.stat()
-            sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+            sig: tuple[int, int, int] | None = (st.st_ino, st.st_mtime_ns, st.st_size)
         except OSError:
             sig = None
         if not force and sig == self._peers_sig:
@@ -599,7 +553,7 @@ class DnssdBridgeServer:
                 return True
             prof = synthesize_profile_b64(peer)
             if prof:
-                kv = f"profile={prof}".encode("ascii")
+                kv = f"profile={prof}".encode("ascii", "ignore")[:255]
                 txt_rdata = bytes([len(kv)]) + kv
             else:
                 txt_rdata = b"\x00"
@@ -818,27 +772,33 @@ class DnssdBridgeServer:
             except OSError:
                 pass
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        srv.bind(str(self.uds_path))
-        try:
-            os.chmod(self.uds_path, 0o666)
-        except OSError:
-            pass
-        srv.listen(16)
-        srv.setblocking(False)
-        self._srv = srv
-        log(f"listening unix:{self.uds_path} (ifindex={self.ifindex})")
-
         sel = selectors.DefaultSelector()
         try:
+            srv.bind(str(self.uds_path))
+            try:
+                os.chmod(self.uds_path, 0o666)
+            except OSError:
+                pass
+            srv.listen(16)
+            srv.setblocking(False)
+            self._srv = srv
+            log(f"listening unix:{self.uds_path} (ifindex={self.ifindex})")
+
             sel.register(srv, selectors.EVENT_READ, data="accept")
             sel.register(self._wake_r, selectors.EVENT_READ, data="wake")
             self._sel = sel
             last_poll = time.monotonic()
             while stop is None or not stop.is_set():
-                has_browsers = any(c.browsers for c in self._clients.values())
-                wait_s = _PEER_POLL_S if has_browsers else None
-                if any(c.out or c.scm_since is not None for c in self._clients.values()):
-                    wait_s = _PEER_POLL_S  # notice a stalled client even when nobody is browsing
+                has_browsers = False
+                has_pending_io = False
+                for c in self._clients.values():
+                    if c.browsers:
+                        has_browsers = True
+                    if c.out or c.scm_since is not None:
+                        has_pending_io = True
+                    if has_browsers and has_pending_io:
+                        break
+                wait_s = _PEER_POLL_S if (has_browsers or has_pending_io) else None
                 try:
                     events = sel.select(timeout=wait_s)
                 except (OSError, ValueError):

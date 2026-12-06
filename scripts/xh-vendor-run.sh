@@ -40,7 +40,6 @@ if [ -z "$MDNSD_PID" ] && [ -z "$MIIO_PID" ]; then
   exec sleep infinity
 fi
 
-# One worker exiting used to take only its own container down
-# (restart: unless-stopped). Wait for both; docker restarts the pair.
+# Exit on the first worker exiting so docker restart policy restarts the pair.
 wait
 exit 0

@@ -20,7 +20,7 @@ RUN apk add --no-cache \
       rsync \
     && ARCH="$(uname -m)" \
     && case "$ARCH" in armv7*|armhf) ;; *) apk add --no-cache qemu-arm || true ;; esac \
-    && find /usr/lib/python3* -depth \( -name '__pycache__' -o -name '*.pyc' -o -name '*.pyo' \) -exec rm -rf {} + \
+    && find /usr/lib/python3* -depth \( -name '__pycache__' -o -name '*.pyc' -o -name '*.pyo' -o -name '*.pyi' -o -name '*.dist-info' \) -exec rm -rf {} + \
     && rm -rf /usr/lib/python3*/test /usr/lib/python3*/unittest /usr/lib/python3*/pydoc_data \
               /usr/lib/python3*/idlelib /usr/lib/python3*/tkinter /usr/lib/python3*/turtledemo \
               /usr/lib/python3*/ensurepip /usr/lib/python3*/lib2to3 \
@@ -29,7 +29,7 @@ RUN apk add --no-cache \
 
 WORKDIR /app
 
-# Copy source-available runtime code only (no secrets, no vendor firmware blobs).
+# Copy runtime code only (.dockerignore excludes tests, docs, C sources, and local data).
 COPY LICENSE hub.yaml platform.conf /app/
 COPY lib/ /app/lib/
 COPY lan/ /app/lan/
@@ -38,9 +38,8 @@ COPY mesh/ /app/mesh/
 COPY ot/ /app/ot/
 COPY scripts/ /app/scripts/
 
-# Strip unit test files from the runtime image and wire persistent /data symlinks.
-RUN find /app -name 'test_*.py' -delete \
-    && chmod +x /app/scripts/docker-entrypoint.sh /app/scripts/supervisor.py /app/scripts/apple_supervisor.py \
+# Wire persistent /data symlinks and executable entrypoints.
+RUN chmod +x /app/scripts/docker-entrypoint.sh /app/scripts/supervisor.py /app/scripts/apple_supervisor.py \
     && rm -rf /app/data /app/identity /app/external \
     && ln -s /data /app/data \
     && ln -s /data/identity /app/identity \
@@ -49,6 +48,6 @@ RUN find /app -name 'test_*.py' -delete \
 VOLUME ["/data"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD python3 -OO -c "import os, urllib.request; p = os.environ.get('LUCI_PORT', '18088'); urllib.request.urlopen(f'http://127.0.0.1:{p}/cgi-bin/luci/api/xqsystem/init_info', timeout=3).read(16)" || exit 1
+  CMD wget -q -T 3 -O /dev/null "http://127.0.0.1:${LUCI_PORT:-18088}/cgi-bin/luci/api/xqsystem/init_info" || exit 1
 
 ENTRYPOINT ["/app/scripts/docker-entrypoint.sh"]

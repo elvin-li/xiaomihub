@@ -23,6 +23,11 @@ import stat
 import threading
 import time
 
+try:
+    import safeio
+except ImportError:
+    from lib import safeio  # type: ignore[no-redef]
+
 _CACHE_TTL_S = 15.0
 _INVENTORY_MAX_BYTES = 1 << 20  # refuse to parse inventory files above 1 MiB
 # Most rows one inventory.json may contribute, which is not the same bound as
@@ -45,11 +50,7 @@ MAX_INVENTORY_ROWS = 4096
 _DISCOVER_TIMEOUT_S = 0.6
 _cached_at: float = 0.0
 _cached_devices: list[dict] = []
-# One scan at a time. The shim answers on a thread per connection, so N
-# concurrent devicelist GETs that miss the cache used to mean N simultaneous
-# UDP broadcasts, each holding its socket for the full timeout, and N racing
-# writes to the two module globals below. The waiters re-check the cache the
-# holder just filled instead of scanning again.
+# Single scan at a time under _scan_lock; waiters reuse the freshly populated cache.
 _scan_lock = threading.Lock()
 # Longer than one scan, short enough that a request never hangs on it: a
 # thread that cannot get the lock in this long serves the last known list.
@@ -242,19 +243,9 @@ def _node_mac(dev: dict, did: str) -> str:
     a *blank* field, so a value that is not an address kept the slot:
 
       * Topo fills the mac of a node it has no mac for with
-        00:00:00:00:00:00, which is not one node's address — it is "no mac"
-        written in the shape of one. Two such routers therefore came out of
-        as_devicelist(), as_mesh_info() and as_scan_mesh_node() carrying the
-        *same* mac, and the panel's device rows are keyed by it, so two mesh
-        nodes rendered as one. display_mac() exists precisely to hand each
-        node a distinct stable address when there is no real one, and this is
-        the case it was not reached for.
-      * ff:ff:ff:ff:ff:ff is the broadcast address, and `unknown` or `n/a` is
-        not an address at all. Each went into the mac column as written.
-
-    lib/device_list.py already reads all of those as the absent field they
-    stand for, so before this the two views of one LAN disagreed about the
-    same device out of the same inventory.json.
+    Missing/placeholder addresses (blank, all-zero, broadcast, `unknown`, `n/a`)
+    fall back to `display_mac(did)`, matching `lib/device_list.py` so every view
+    derives the same key per node.
     """
     raw = str(dev.get("mac") or "").strip()
     if _real_mac(raw):
@@ -703,11 +694,8 @@ def _stat_key(path: str) -> tuple | None:
     already refuses both for its own store files, for this reason, and the whole
     stat is already in hand here.
 
-    S_ISREG follows symlinks, because os.stat() does: a symlink to a regular
-    file is how a mounted path is often spelled and stays readable. Refusing is
-    not a new failure mode either — the answer for a directory was already {},
-    from the IsADirectoryError the reader used to catch; this reaches the same
-    answer for the two shapes that never got as far as an error.
+    S_ISREG follows symlinks (via `os.stat()`) so mounted paths work, while
+    directories and FIFOs return `None` -> `{}`.
     """
     try:
         name = os.fspath(path)
@@ -726,9 +714,7 @@ def _key_size(key: tuple) -> int:
     return key[_STAT_KEY_SIZE]
 
 
-# Index of st_size in a _stat_key() tuple. Spelled out because _index_inventory()
-# reads it positionally, and it used to be key[1] — the position st_dev took when
-# the path and the device were added to the key.
+# Index of st_size in a _stat_key() tuple (name, dev, ino, mtime_ns, size).
 _STAT_KEY_SIZE = 4
 
 
@@ -774,43 +760,8 @@ def _set_inventory_cache(key: bytes, index: dict[str, dict]) -> None:
 
 
 def _read_inventory(inventory_path) -> bytes | None:
-    """At most _INVENTORY_MAX_BYTES of a regular file, or None. Never raises.
-
-    Opened first and checked afterwards, on the descriptor that came back rather
-    than on the path. _stat_key() above answers the same question, but a path is
-    not a file: between that stat and this open the name can come to hold
-    something else, and inventory.json is not this repo's file — docker-compose
-    mounts it read-only off the host — so what is at that path is whatever the
-    host's generator last put there. O_NONBLOCK is what makes the order safe: it
-    is a no-op on a regular file and it stops a FIFO from parking the opener
-    until someone writes, which is the hazard _stat_key() documents and could
-    only rule out one instant early. lib/identity_store.py _load_store_json()
-    reads its own files this way, for this reason.
-
-    Read in chunks to a hard cap rather than to what stat said, because st_size
-    is not the length of every regular file: a procfs entry is S_ISREG, reports
-    0 and yields content, and a file being rewritten in place can be statted
-    short. Over the cap is None, not a truncated parse — half a JSON document is
-    a syntax error, not a shorter inventory.
-    """
-    try:
-        fd = os.open(inventory_path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-    except (OSError, TypeError, ValueError, UnicodeError):
-        return None
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return None
-        raw = b""
-        while len(raw) <= _INVENTORY_MAX_BYTES:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            raw += chunk
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
-    return None if len(raw) > _INVENTORY_MAX_BYTES else raw
+    """Read at most ``_INVENTORY_MAX_BYTES`` from a regular inventory file, or ``None``."""
+    return safeio.read_bytes_capped(inventory_path, _INVENTORY_MAX_BYTES, follow_symlinks=True, nonblock=True)
 
 
 def _index_inventory(raw: bytes) -> dict[str, dict]:
@@ -877,15 +828,8 @@ def snapshot(
 ) -> dict:
     """Build local + neighbor rows. If devices is None, do not scan (tests pass a list).
 
-    Rows that are not dicts are dropped here rather than at the first .get():
-    `devices` is a discover result or a caller's list, and one junk element
-    used to be an AttributeError out of the shim's every mesh GET.
-
-    The local row goes through _local_row() like the other two routes do. It was
-    the third hand-built spelling of that node — the five fields written out as
-    `str(x or "")`, which is the spelling _local_row() exists to replace — and
-    being the one the other two are *built from* did not make it agree with
-    them:
+    Non-dict elements in `devices` are skipped safely, and the local row is
+    formatted through `_local_row()` for consistency with all other routes.
 
       * The mac. A local mac of 00:00:00:00:00:00 (what topo writes for "no
         mac"), ff:ff:ff:ff:ff:ff, `unknown` or blank was kept verbatim here,
@@ -1038,8 +982,7 @@ def live_devices(
     cannot get the scan lock within `_SCAN_LOCK_WAIT_S` gets the last known
     list rather than queueing — an HTTP handler is on the other end.
 
-    Rows are copied on the way out. Callers (the shim's snapshot path)
-    treat them as their own, and a mutation used to land in the cache.
+    Rows are copied on return so caller mutations never corrupt the cache.
     """
     if offline_mode(offline):
         return []

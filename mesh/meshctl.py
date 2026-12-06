@@ -320,8 +320,7 @@ def cmd_detect(args: argparse.Namespace) -> int:
     if offline:
         payload["offline"] = True
         payload["reason"] = offline_reason()
-        # _note(), not print(): this line is written *before* the payload, so a
-        # closed stderr used to take the document with it. See _note().
+        # Write via _note() so a closed stderr does not suppress the payload.
         _note(f"not detecting: {payload['reason']}")
     _emit(payload)
     return 0 if found else 1
@@ -437,8 +436,7 @@ def cmd_cap(_: argparse.Namespace) -> int:
 def _serve_after_up(stop: threading.Event, server) -> int:
     """Block until SIGTERM/SIGINT, then close the tbus listener."""
     try:
-        while not stop.is_set():
-            stop.wait(0.5)
+        stop.wait()
     except KeyboardInterrupt:
         stop.set()
     finally:
@@ -499,10 +497,8 @@ def cmd_up(args: argparse.Namespace) -> int:
     start_mqtt_thread(stop)
     start_apinfo_thread(stop)
 
-    # Join is opt-in. `xh mesh up` / mac_run pass --no-join, but a bare
-    # `python3 -m mesh.meshctl up` used to handshake anyway, which is a
-    # cab_meshd AUTH/SYNC against the live CAP from a box that is already a
-    # wired RE. --no-join stays as a documented alias of the default.
+    # Join is opt-in so a bare `python3 -m mesh.meshctl up` skips cab_meshd
+    # AUTH/SYNC unless `--join` is explicitly passed; `--no-join` remains an alias.
     if not getattr(args, "join", False):
         if getattr(args, "no_join", False):
             why = "--no-join; cab_meshd handshake skipped"

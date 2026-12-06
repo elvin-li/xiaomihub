@@ -14,10 +14,9 @@ or the gate that kept the scan off the wire.
 
 `--timeout` is the whole scan, name lookups included: miio_discover resolves
 every destination before it arms the socket and collects replies with what is
-left. A `production.host` or a `--target` written as a name used to be looked up
-inside sendto(), on the resolver's schedule rather than this command's — see
-miio_discover.resolve(). `--luci` is the one phase outside it, with a budget of
-its own (LUCI_BUDGET_S).
+left. `production.host` and `--target` names are resolved up front inside the
+overall timeout budget — see miio_discover.resolve(). `--luci` runs in its own
+phase with a separate budget (LUCI_BUDGET_S).
 
 exit codes:
   0  a scan ran (it may have found nothing), or offline mode was honoured
@@ -92,11 +91,9 @@ MAX_TARGETS = 24
 # still come back, without the `luci` key and with a line on stderr saying so.
 LUCI_BUDGET_S = 10.0
 
-# Per-device ceiling, the same number miio_discover.luci_init_info defaults to.
-# Passed explicitly so the last device before the deadline cannot overrun the
-# budget by a whole request. It is the ceiling for that device's whole lookup,
-# ports included — a reply from one of this box's own addresses is tried on 80
-# and on the shim's port, and that used to be two of these apiece.
+# Per-device ceiling matching miio_discover.luci_init_info. Passing it explicitly
+# prevents the last device before a deadline from overrunning the budget; it caps
+# all port attempts (80 and shim port) combined for that device.
 LUCI_TIMEOUT_S = 1.0
 
 
@@ -172,12 +169,8 @@ def _timeout(raw: str) -> float:
 def _target(raw: str) -> str:
     """One extra scan target: an IP literal or a plain DNS name.
 
-    The grammar is miio_discover.safe_target(), which is where the sendto()
-    it protects lives. It used to be spelled out here instead, so the
-    hub.yaml-supplied default target — the one on every scan — never went
-    through it; see safe_target for what that cost. Refusing here as well
-    keeps a typo on argv a usage error before any socket is opened, rather
-    than a target silently dropped from the list.
+    Validates via miio_discover.safe_target() alongside hub.yaml default targets
+    so argv typos fail as usage errors before opening any socket.
     """
     target = safe_target(raw)
     if not target:
@@ -368,24 +361,11 @@ def main(argv: list[str] | None = None) -> int:
 def cli(argv: list[str] | None = None) -> int:
     """main()'s status, settled before the interpreter can substitute its own.
 
-    _note() and _emit() keep a write from ending the run; this keeps a
-    *deferred* write from ending it. A pipe makes stdout block-buffered, so a
-    document short enough to fit the buffer never reaches the fd at all and
-    CPython's flush at shutdown is the first thing to fail -- "Exception ignored
-    in: <_io.TextIOWrapper name='<stdout>'>" and exit **120**, which is in
-    neither this file's exit table nor scripts/lan.sh's reading of it.
-
-    Measured on the tree before this, every documented status behind
-    `2>&1 | head -0`:
-
-        miio_scan.py --help   ->  120, documented 0
-        miio_scan.py          ->  120, documented 3 (the master gate refused it)
-        miio_scan.py --nope   ->  120, documented 2
-
-    The middle one is the one that matters: 3 is how scripts/lan.sh and
-    scripts/status.sh learn the LAN plane is off, and `xh lan discover | head -1`
-    is an ordinary way to read a JSON document. lib/device_list.py cli() and
-    lib/mesh_role.py cli() are this wrapper, for this reason.
+    `_note()`, `_emit()`, and `jsonout.settle()` prevent broken pipes from
+    aborting the command or causing CPython shutdown exit 120, preserving the
+    documented exit codes (such as 3 when the gate is disabled) for shell
+    callers like scripts/lan.sh and scripts/status.sh. lib/device_list.py cli()
+    and lib/mesh_role.py cli() follow the same pattern.
     """
     try:
         try:

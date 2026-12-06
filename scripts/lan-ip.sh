@@ -360,14 +360,8 @@ ping_state() {
 # The neighbour table, numerically. `-n` is not an option here, it is the whole
 # reason this is a read that sends nothing.
 #
-# The fallback used to be a bare `arp "$HUB_IP"` for when `arp -n` exited
-# non-zero, and without `-n` arp displays addresses *symbolically* — a reverse
-# DNS lookup for a LAN address, from `xh ip` with no subcommand, which the header
-# of this file documents as a read path and the comment above ping_state
-# documents as sending nothing either way. It was not even reached rarely: BSD
-# arp — the macOS one this script is written for, en0/en7 — exits 1 when the
-# address has no entry, which is the ordinary state of local.host before `up`
-# runs. So the common case of the default subcommand put a query on the wire,
+# Always pass `-n` on arp (including any fallback) so querying an absent
+# neighbour entry (normal before `up`) never triggers reverse DNS traffic.
 # and XH_OFFLINE did not stop it because the switch is applied to the ping and
 # this read was believed not to need it.
 #

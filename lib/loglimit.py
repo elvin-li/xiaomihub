@@ -30,6 +30,7 @@ import atexit
 import math
 import os
 import sys
+import tempfile
 import threading
 import time
 import weakref
@@ -225,30 +226,9 @@ def emit(write, stream=_NO_STREAM) -> bool:
     log() functions already imports for flush_all(), and a second module for
     one lock would be one more thing to remember to call.
 
-    The other half of "the interpreter must not find one inside the write" is
-    that a write that cannot happen must not end the unit either. A log sink is
-    somebody else's pipe: `docker stop`ping the log collector, a daemon restart
-    that breaks a container's log pipe, `2>&1 | head -1`, `2>&1 | grep -q`, a
-    supervisor that merges both streams and stops reading. Measured, on the
-    tree before this: the reader leaving took `lan/run.py` down at exit **120**
-    -- the whole LAN plane, both workers, on a BrokenPipeError out of a log
-    line -- and `luci/luci_shim.py`, which serves the App handshake, at 120 as
-    well. ot/mock_ot.py survived, because its log() already had this guard
-    inline for its own reason ("a closed or detached stdout must not be what
-    ends a connection"); the other four each wrote to the stream bare.
-
-    Which makes it the same bug scripts/decrypt-unqlite-ot.py `_say`/`_warn`
-    fixed for that tool, in the four units that log the most, and the reason
-    the answer belongs here rather than as a fifth copy: these are the two
-    things every one of these log() functions has to get right about a stream
-    it does not own, and this is the one place all of them already pass
-    through. lan/run.py's log() did not even do that, and its own docstring is
-    the one that says nothing here is allowed to end in a traceback.
-
-    Dropped rather than retried, and the stream silenced -- see silence(). A
-    log line is a note about the run, never its result; lib/jsonout.py takes
-    the opposite line for the opposite reason, because there stdout *is* the
-    document.
+    The other half is that a broken log pipe (`docker stop`, pipe close,
+    `2>&1 | head -1`) must not kill a worker at exit 120; failed writes are
+    dropped and silenced via `silence()`.
     """
     if _EMIT_CLOSED:
         return False
@@ -348,7 +328,7 @@ def close_logging(timeout: float = 2.0) -> bool:
     _EMIT_CLOSED = True
     if got:
         _EMIT_LOCK.release()
-    settle(sys.stdout, sys.stderr)
+        settle(sys.stdout, sys.stderr)
     return got
 
 
@@ -379,27 +359,9 @@ def _window(value) -> float:
     two opposite directions, and both are reachable from a caller that reads
     the length out of a config or an env var:
 
-      * zero or negative. `now - start >= window` is then true on every call,
-        so every line opens a fresh window with a fresh budget and nothing is
-        ever limited. That is the unbounded log an unauthenticated datagram
-        used to write, back again, from a value that looks like it makes the
-        limiter stricter.
-      * NaN. The comparison is false forever, so the first window never
-        closes: after `burst` lines everything is dropped for the life of the
-        process and the count is never emitted. Suppression going silent is
-        the one thing this class documents that it does not do.
-
-    RangeError is not the answer — this wraps a *logger*, and refusing to
-    construct one turns a bad number into a dead LAN worker — so an unusable
-    length reads as the documented default.
-
-    Which is why OverflowError belongs beside the other two: float() raises it,
-    not ValueError, for an int too large for a double, so `window=10 ** 400`
-    came out of RateLimitedLog.__init__ — a traceback at module import for
-    lan/miio_lan.py, lan/mdns_advertise.py, luci/luci_shim.py and
-    ot/mock_ot.py, each of which builds one of these at import time. Exactly
-    the dead worker this function exists to avoid, reached through the
-    function that avoids it.
+      * zero or negative: `now - start >= window` would be true on every call,
+        disabling throttling cleanly by falling back to default.
+      * NaN/inf/OverflowError: returns the documented default instead of raising.
     """
     try:
         seconds = float(value)
@@ -411,14 +373,7 @@ def _window(value) -> float:
 
 
 def _burst(value) -> int:
-    """Lines to keep per window: a non-negative int, or the default.
-
-    int(NaN) and int(inf) raise (ValueError / OverflowError) rather than
-    clamping, so a non-finite burst used to come out of the constructor
-    instead of out of the logger. A negative one shows nothing at all, which
-    is not a rate limit but a mute — 0 is the spelling for that, and it is
-    reachable on purpose.
-    """
+    """Lines to keep per window: non-negative int, or default on NaN/inf/bad input."""
     try:
         count = int(value)
     except (TypeError, ValueError, OverflowError):
@@ -511,14 +466,9 @@ class RateLimitedLog:
         the whole question, since one line per datagram is the shape a chatty
         Bonjour network and a peer pointing at :54321 share.
 
-        Says "final" rather than "before this one", because there is no next
-        line for it to be before, and a shutdown log that claims otherwise is
-        describing a line an operator would then go looking for.
-
-        Idempotent: the window is closed as it is reported, so a shutdown path
-        that runs twice — run.py's stop and then main()'s finally, which is a
-        real pair — reports the count once. Safe to call on a limiter that
-        dropped nothing, which is the ordinary case and stays silent.
+        Uses "final" rather than "earlier" in shutdown summaries since no later
+        line follows. Idempotent across repeated shutdown flushes; stays silent
+        when nothing was dropped.
         """
         with self._lock:
             summary = self._dropped
@@ -595,18 +545,43 @@ class LogFileCap:
             return False
         if size <= self.cap or not self._is_path():
             return False
-        tmp = f"{self.path}.1.tmp"
-        with open(self.path, "rb") as src:
-            src.seek(size - self.cap)
-            tail = src.read(self.cap)
-        nl = tail.find(b"\n")
-        if 0 <= nl < len(tail) - 1:
-            tail = tail[nl + 1 :]  # drop the line the cut went through
-        with open(tmp, "wb") as dst:
-            dst.write(tail)
-        os.replace(tmp, f"{self.path}.1")
-        os.truncate(self.path, 0)  # fd is O_APPEND: the next write lands at the new end
-        return True
+        parent = os.path.dirname(os.path.abspath(self.path)) or "."
+        base = os.path.basename(self.path)
+        tfd = -1
+        tmp = ""
+        try:
+            with open(self.path, "rb") as src:
+                src.seek(size - self.cap)
+                tail = src.read(self.cap)
+            nl = tail.find(b"\n")
+            if 0 <= nl < len(tail) - 1:
+                tail = tail[nl + 1 :]  # drop the line the cut went through
+            tfd, tmp = tempfile.mkstemp(prefix=f".{base}.1.", dir=parent)
+            view = memoryview(tail)
+            while view:
+                written = os.write(tfd, view)
+                if written <= 0:
+                    raise OSError("short write")
+                view = view[written:]
+            os.close(tfd)
+            tfd = -1
+            os.replace(tmp, f"{self.path}.1")
+            tmp = ""
+            os.truncate(self.path, 0)  # fd is O_APPEND: the next write lands at the new end
+            return True
+        except OSError:
+            return False
+        finally:
+            if tfd >= 0:
+                try:
+                    os.close(tfd)
+                except OSError:
+                    pass
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
     def rotate_if_needed(self) -> bool:
         try:
@@ -620,7 +595,10 @@ class LogFileCap:
         except OSError:
             return False
         try:
-            os.dup2(new_fd, self.fd)
+            try:
+                os.dup2(new_fd, self.fd)
+            except OSError:
+                return False
             for afd in dict.fromkeys((*follow, *self.alias_fds)):
                 if afd == self.fd:
                     continue
@@ -640,3 +618,32 @@ class LogFileCap:
                     on_tick()
                 except Exception:  # noqa: BLE001
                     pass
+
+
+class KeyedRateLimiter:
+    """Bounded per-key rate limiter for diagnostic log messages."""
+
+    __slots__ = ("_emit", "_max_keys", "_last")
+
+    def __init__(self, emit, *, max_keys: int = 64) -> None:
+        self._emit = emit
+        self._max_keys = max(1, int(max_keys))
+        self._last: dict[str, float] = {}
+
+    def __call__(self, key: str, msg: str, interval: float = 30.0) -> None:
+        now = time.monotonic()
+        last = self._last.get(key)
+        if last is not None and now - last < interval:
+            return
+        if key not in self._last and len(self._last) >= self._max_keys:
+            expired = [k for k, ts in self._last.items() if now - ts >= interval]
+            for k in expired:
+                self._last.pop(k, None)
+            if len(self._last) >= self._max_keys:
+                oldest = min(self._last, key=lambda k: self._last[k])
+                self._last.pop(oldest, None)
+        self._last[key] = now
+        self._emit(msg)
+
+    def reset(self) -> None:
+        self._last.clear()

@@ -465,7 +465,7 @@ class SocketpairTests(unittest.TestCase):
         client, server = self._pair()
         server.close()
         with patch("socket.create_connection", side_effect=_no_network) as conn:
-            with self.assertRaises(Exception):
+            with self.assertRaises((RuntimeError, OSError)):
                 send_once(TEST_IDENT, sock=client, sn="")
         conn.assert_not_called()
 

@@ -9,12 +9,12 @@ stdlib only. No HMAC seeds, tokens, or SYNC_REQ bodies live here.
 from __future__ import annotations
 
 import struct
+import time
 from dataclasses import dataclass
 
 MSG_HELLO = 0
 MSG_STATUS = 1
 MSG_DATA = 2
-MSG_PING = 3
 MSG_LOOKUP = 4
 MSG_INVOKE = 5
 
@@ -30,14 +30,9 @@ UBUS_ATTR_DATA = 7
 UBUS_STATUS_OK = 0
 UBUS_STATUS_NOT_FOUND = 4
 
-BLOBMSG_TYPE_UNSPEC = 0
-BLOBMSG_TYPE_ARRAY = 1
 BLOBMSG_TYPE_TABLE = 2
 BLOBMSG_TYPE_STRING = 3
-BLOBMSG_TYPE_INT64 = 4
 BLOBMSG_TYPE_INT32 = 5
-BLOBMSG_TYPE_INT16 = 6
-BLOBMSG_TYPE_INT8 = 7
 BLOBMSG_NAMED = 0x80
 
 HDR_LEN = 8
@@ -351,9 +346,11 @@ def encode_invoke_data(
     return encode_msg(MSG_DATA, seq, peer, inner)
 
 
-def recvn(sock, n: int) -> bytes:
+def recvn(sock, n: int, *, deadline: float | None = None) -> bytes:
     buf = bytearray()
     while len(buf) < n:
+        if deadline is not None and time.monotonic() > deadline:
+            raise TimeoutError("ubus message deadline exceeded")
         chunk = sock.recv(n - len(buf))
         if not chunk:
             return bytes(buf)
@@ -361,24 +358,35 @@ def recvn(sock, n: int) -> bytes:
     return bytes(buf)
 
 
-def read_message(sock, max_blob: int = MAX_BLOB) -> UbusMessage | None:
+def read_message(sock, max_blob: int = MAX_BLOB, *, timeout: float | None = None) -> UbusMessage | None:
     """Read one framed message. None on clean EOF. ValueError on a bad peer."""
-    hdr = recvn(sock, HDR_LEN)
-    if not hdr:
+    eff_t = timeout
+    if eff_t is None:
+        get_to = getattr(sock, "gettimeout", None)
+        if callable(get_to):
+            try:
+                eff_t = get_to()
+            except OSError:
+                eff_t = None
+    deadline = (time.monotonic() + eff_t) if (eff_t is not None and eff_t > 0) else None
+    head = recvn(sock, HDR_LEN + BLOB_HDR_LEN, deadline=deadline)
+    if not head:
         return None
-    if len(hdr) < HDR_LEN:
+    if len(head) < HDR_LEN:
         raise ValueError("short ubus header")
-    lenbuf = recvn(sock, BLOB_HDR_LEN)
-    if len(lenbuf) < BLOB_HDR_LEN:
+    if len(head) < HDR_LEN + BLOB_HDR_LEN:
         raise ValueError("short blob header")
+    hdr, lenbuf = head[:HDR_LEN], head[HDR_LEN:]
     length = struct.unpack(">I", lenbuf)[0] & 0xFFFFFF
     if length < BLOB_HDR_LEN or length > max_blob:
         raise ValueError("invalid blob length")
     need = length - BLOB_HDR_LEN
-    rest = recvn(sock, need) if need else b""
-    if len(rest) < need:
-        raise ValueError("truncated blob")
     pad = _pad4(length)
-    if pad and len(recvn(sock, pad)) < pad:
+    body_len = need + pad
+    raw_rest = recvn(sock, body_len, deadline=deadline) if body_len else b""
+    if len(raw_rest) < need:
+        raise ValueError("truncated blob")
+    if len(raw_rest) < body_len:
         raise ValueError("truncated blob padding")
+    rest = raw_rest[:need]
     return decode_msg(hdr + lenbuf + rest)

@@ -32,6 +32,8 @@ for _p in (str(_ROOT), str(_ROOT / "lib")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from net import tcp_splice, wake_loop  # noqa: E402
+
 from mesh.backends.tbus_ubus import (  # noqa: E402
     BLOBMSG_TYPE_STRING,
     MAX_BLOB,
@@ -362,7 +364,10 @@ class NetapiServer:
         )
         self._stop = threading.Event()
         self._wake_lock = threading.Lock()
+        self._wake: wake_loop.WakePipe | None = None
         self._wake_w = None
+        self._serving = False
+        self._conns: set[socket.socket] = set()
         self._owned = False
         if sock is not None:
             self._sock = sock
@@ -387,41 +392,50 @@ class NetapiServer:
     def _poke(self) -> None:
         """Wake serve_forever()'s select (no-op when it is not running)."""
         with self._wake_lock:
-            w = self._wake_w
-            if w is None:
-                return
-            try:
-                w.send(b"\0")
-            except OSError:
-                pass
+            wake = self._wake
+        if wake is not None:
+            wake.poke()
 
     def close(self) -> None:
         self._stop.set()
+        with self._wake_lock:
+            serving = self._serving
+            conns = list(self._conns)
         self._poke()
-        sock = self._sock
-        if sock is None:
-            return
-        try:
-            sock.close()
-        except OSError:
-            pass
-        self._sock = None
+        for c in conns:
+            try:
+                c.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                c.close()
+            except OSError:
+                pass
+        if not serving:
+            sock = self._sock
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                self._sock = None
 
     def serve_forever(self, stop: threading.Event | None = None) -> None:
         own = self._stop
         if stop is None:
             stop = own
         sock = self._sock
-        if sock is None:
+        if sock is None or stop.is_set() or own.is_set():
             return
-        wake_r, wake_w = socket.socketpair()
+        self._ext_stop = stop
+        wake = wake_loop.WakePipe()
         done = threading.Event()
         workers: list[threading.Thread] = []
         try:
-            wake_r.setblocking(False)
-            wake_w.setblocking(False)
             with self._wake_lock:
-                self._wake_w = wake_w
+                self._wake = wake
+                self._wake_w = wake.w
+                self._serving = True
             # close() from another thread may already have closed the
             # listener; settimeout() then raises EBADF, which is a stop.
             sock.settimeout(ACCEPT_POLL_S)
@@ -439,17 +453,15 @@ class NetapiServer:
                 ).start()
             with selectors.DefaultSelector() as sel:
                 sel.register(sock, selectors.EVENT_READ)
-                sel.register(wake_r, selectors.EVENT_READ)
+                if wake.r is not None:
+                    sel.register(wake.r, selectors.EVENT_READ)
                 while not (stop.is_set() or own.is_set()):
                     try:
                         ready = sel.select()
                     except OSError:
                         break
                     if not any(key.fileobj is sock for key, _ev in ready):
-                        try:
-                            wake_r.recv(64)
-                        except OSError:
-                            pass
+                        wake.drain(64)
                         continue
                     try:
                         conn, _addr = sock.accept()
@@ -475,34 +487,62 @@ class NetapiServer:
                         daemon=True,
                     )
                     workers.append(t)
-                    t.start()
+                    try:
+                        t.start()
+                    except RuntimeError:
+                        workers.pop()
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
         except (OSError, ValueError):
             pass  # the listener was closed under us: that is a stop
         finally:
             done.set()
             with self._wake_lock:
+                self._serving = False
+                self._wake = None
                 self._wake_w = None
-            wake_r.close()
-            wake_w.close()
+                conns = list(self._conns)
+                self._conns.clear()
+            for c in conns:
+                try:
+                    c.close()
+                except OSError:
+                    pass
+            cur_sock = self._sock
+            if cur_sock is not None:
+                try:
+                    cur_sock.close()
+                except OSError:
+                    pass
+                self._sock = None
+            wake.close()
         for t in workers:
             t.join(0.1)
 
-    def _handle_safe(self, conn) -> None:
+    def _handle_safe(self, conn, stop: threading.Event | None = None) -> None:
+        eff_stop = stop if stop is not None else getattr(self, "_ext_stop", None)
+        with self._wake_lock:
+            self._conns.add(conn)
         try:
-            self.handle(conn)
+            self.handle(conn, eff_stop)
         except Exception:
             pass
         finally:
+            with self._wake_lock:
+                self._conns.discard(conn)
             try:
                 conn.close()
             except OSError:
                 pass
 
-    def handle(self, conn) -> None:
+    def handle(self, conn, stop: threading.Event | None = None) -> None:
         """One accepted client. HELLO first, then LOOKUP/INVOKE until drop."""
+        tcp_splice.tune_socket(conn, keepalive=False, nodelay=True)
         conn.settimeout(self.timeout)
         conn.sendall(encode_hello(self.hello_peer))
-        while not self._stop.is_set():
+        while not self._stop.is_set() and (stop is None or not stop.is_set()):
             try:
                 msg = read_message(conn, max_blob=MAX_BLOB)
             except (OSError, ValueError, TimeoutError):
@@ -526,16 +566,16 @@ class NetapiServer:
                 self.obj_id,
                 {NETAPI_METHOD_INIT: {"data": BLOBMSG_TYPE_STRING}},
             )
+            + encode_status(msg.seq, UBUS_STATUS_OK)
         )
-        conn.sendall(encode_status(msg.seq, UBUS_STATUS_OK))
 
     def _on_invoke(self, conn, msg: UbusMessage) -> None:
         data = msg.invoke_data()
         fields = self.identity.quire_table() if is_whc_quire(data) else None
         peer = msg.peer or self.obj_id
-        conn.sendall(encode_invoke_data(msg.seq, self.obj_id, fields, peer=peer))
         conn.sendall(
-            encode_status(msg.seq, UBUS_STATUS_OK, obj_id=self.obj_id, peer=peer)
+            encode_invoke_data(msg.seq, self.obj_id, fields, peer=peer)
+            + encode_status(msg.seq, UBUS_STATUS_OK, obj_id=self.obj_id, peer=peer)
         )
 
 

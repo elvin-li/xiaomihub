@@ -25,10 +25,10 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import re
 import signal
 import socket
 import ssl
-import struct
 import sys
 import threading
 import time
@@ -42,6 +42,10 @@ if str(_LIB) not in sys.path:
 import hubconf  # noqa: E402
 import identity_store  # noqa: E402
 import lanplane  # noqa: E402
+from loglimit import write_line  # noqa: E402
+from wire import mqtt as mqtt_wire  # noqa: E402
+import safeio  # noqa: E402
+from net import tcp_splice  # noqa: E402
 
 USAGE = """usage: central_secondary.py   (takes no arguments)
 Passive mTLS backup-hub client connecting the spare DID to the live primary :18883."""
@@ -53,27 +57,19 @@ _DEFAULT_PORT = 18883
 _KEEPALIVE_S = 30
 _PING_INTERVAL_S = 20.0
 _RECONNECT_S = 5.0
+_MAX_RECONNECT_S = 60.0
 _CONNECT_TIMEOUT_S = 8.0
 _POLL_TIMEOUT_S = 1.0
 _MAX_STATE_BYTES = 4096
 _MAX_CERT_BYTES = 16 * 1024
 _MAX_PACKET_BYTES = 64 * 1024
+_CERT_UID_RE = re.compile(rb"mips\.(\d+)\.[0-9a-fA-F]{40}\.\d+")
 
 _STOP = threading.Event()
 
 
-def _write_line(stream, text: str) -> None:
-    if stream is None:
-        return
-    try:
-        stream.write(text)
-        stream.flush()
-    except (OSError, ValueError):
-        pass
-
-
 def log(msg: str) -> None:
-    _write_line(sys.stderr, f"[central-secondary] {msg}\n")
+    write_line(sys.stderr, f"[central-secondary] {msg}\n")
 
 
 def _offline_env() -> str | None:
@@ -92,20 +88,7 @@ def _repo_root() -> Path:
 
 
 def _read_bytes_capped(path: Path, max_bytes: int = _MAX_STATE_BYTES) -> bytes:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError:
-        return b""
-    try:
-        return os.read(fd, max_bytes)
-    except OSError:
-        return b""
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+    return safeio.read_bytes_capped(path, max_bytes, truncate=True) or b""
 
 
 def _read_first_line_capped(path: Path, max_bytes: int = _MAX_STATE_BYTES) -> str:
@@ -180,13 +163,10 @@ def _own_cert_uid(device_crt: Path) -> str:
     if not raw:
         return ""
     try:
-        from cryptography import x509  # type: ignore[import-not-found]
-        from cryptography.x509.oid import NameOID  # type: ignore[import-not-found]
-
-        cert = x509.load_pem_x509_certificate(raw)
-        attrs = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
-        if attrs:
-            return _extract_cn_uid(str(attrs[0].value))
+        der = ssl.PEM_cert_to_DER_cert(raw.decode("ascii", "ignore"))
+        m = _CERT_UID_RE.search(der)
+        if m:
+            return m.group(1).decode("ascii")
     except Exception:
         pass
     return ""
@@ -246,82 +226,65 @@ def cert_paths(root: Path | None = None) -> tuple[Path, Path, Path]:
 
 
 def encode_remaining_length(length: int) -> bytes:
-    if length < 0:
-        raise ValueError("negative MQTT remaining length")
-    out = bytearray()
-    while True:
-        byte = length % 128
-        length //= 128
-        if length > 0:
-            byte |= 0x80
-        out.append(byte)
-        if length == 0:
-            break
-    return bytes(out)
+    return mqtt_wire.encode_remaining_length(length, max_len=None)
 
 
 def build_connect_packet(client_id: str, keepalive: int = _KEEPALIVE_S) -> bytes:
     """Build MQTT 3.1.1 CONNECT packet (clean_session=1, no username/password)."""
-    cid = client_id.encode("utf-8")
-    if not cid or len(cid) > 65535:
+    if not client_id:
         raise ValueError("invalid MQTT client_id")
-    var_header = b"\x00\x04MQTT\x04\x02" + struct.pack(">H", keepalive)
-    payload = struct.pack(">H", len(cid)) + cid
-    body = var_header + payload
-    return b"\x10" + encode_remaining_length(len(body)) + body
+    return mqtt_wire.build_connect(client_id, keepalive=keepalive)
 
 
 def build_puback_packet(packet_id: int) -> bytes:
-    return b"\x40\x02" + struct.pack(">H", packet_id & 0xFFFF)
+    return mqtt_wire.build_puback(packet_id)
 
 
 def build_subscribe_packet(packet_id: int, topic_filter: str, qos: int = 1) -> bytes:
     """Build MQTT 3.1.1 SUBSCRIBE packet for one topic filter."""
-    tf = topic_filter.encode("utf-8")
-    if not tf or len(tf) > 65535:
+    if not topic_filter:
         raise ValueError("invalid MQTT topic filter")
-    body = struct.pack(">H", packet_id & 0xFFFF) + struct.pack(">H", len(tf)) + tf + bytes([qos & 0x03])
-    return b"\x82" + encode_remaining_length(len(body)) + body
+    return mqtt_wire.build_subscribe(packet_id, topic_filter, qos=qos)
 
 
-def _recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
-        if not chunk:
-            raise ConnectionError("EOF")
-        buf.extend(chunk)
-    return bytes(buf)
-
-
-def read_mqtt_packet(sock: socket.socket) -> tuple[int, bytes]:
+def read_mqtt_packet(
+    sock: socket.socket,
+    *,
+    stream_timeout: float = _CONNECT_TIMEOUT_S,
+    buf: bytearray | None = None,
+    idle: bool = False,
+) -> tuple[int, bytes]:
     """Read one MQTT control packet; returns (header_byte, remaining_bytes)."""
-    first = _recv_exact(sock, 1)[0]
-    multiplier = 1
-    remaining = 0
-    for _ in range(4):
-        encoded = _recv_exact(sock, 1)[0]
-        remaining += (encoded & 0x7F) * multiplier
-        if (encoded & 0x80) == 0:
-            break
-        multiplier *= 128
-    else:
-        raise ValueError("malformed MQTT remaining length")
-    if remaining > _MAX_PACKET_BYTES:
-        raise ValueError(f"MQTT packet too large ({remaining} bytes)")
-    body = _recv_exact(sock, remaining) if remaining else b""
-    return first, body
+    if buf is not None:
+        try:
+            raw = mqtt_wire.read_packet_buffered(
+                sock,
+                buf,
+                idle=idle,
+                stream_timeout=stream_timeout,
+                max_packet=_MAX_PACKET_BYTES,
+            )
+        except socket.timeout as exc:
+            if idle:
+                raise
+            raise ConnectionError("incomplete MQTT packet timeout") from exc
+        if raw is None:
+            raise socket.timeout("idle")
+        res = mqtt_wire.decode_remaining_length(raw, 1, max_packet=_MAX_PACKET_BYTES, raise_truncated=True)
+        assert res is not None
+        _rem, hdr_end = res
+        return raw[0], raw[hdr_end:]
+    return mqtt_wire.read_packet_parts_unbuffered(
+        sock,
+        idle=idle,
+        timeout=stream_timeout,
+        stream_timeout=stream_timeout,
+        max_packet=_MAX_PACKET_BYTES,
+    )
 
 
 def _parse_publish_packet_id(header: int, body: bytes) -> int | None:
-    qos = (header >> 1) & 0x03
-    if qos == 0 or len(body) < 2:
-        return None
-    topic_len = struct.unpack(">H", body[:2])[0]
-    idx = 2 + topic_len
-    if len(body) < idx + 2:
-        return None
-    return struct.unpack(">H", body[idx : idx + 2])[0]
+    return mqtt_wire.parse_publish_packet_id(header, body)
 
 
 def make_ssl_context(ca_crt: Path, device_crt: Path, device_key: Path) -> ssl.SSLContext:
@@ -343,19 +306,29 @@ def run_session(
     root: Path | None = None,
     expected_uid: str = "",
     ping_interval: float = _PING_INTERVAL_S,
-) -> None:
+) -> bool:
     """Run one mTLS MQTT backup session until peer closes, primary moves, or stop."""
     raw = socket.create_connection((host, port), timeout=_CONNECT_TIMEOUT_S)
-    sock = ssl_ctx.wrap_socket(raw, server_hostname=host)
+    tcp_splice.tune_socket(raw, keepalive=True, nodelay=True)
+    try:
+        sock = ssl_ctx.wrap_socket(raw, server_hostname=host)
+    except BaseException:
+        try:
+            raw.close()
+        except OSError:
+            pass
+        raise
+    primary_moved = False
     try:
         peer_cn = _peer_cert_cn(sock)
         peer_uid = _extract_cn_uid(peer_cn)
-        if expected_uid and peer_uid and peer_uid != expected_uid:
+        if expected_uid and peer_uid != expected_uid:
             raise ConnectionError(f"peer home UID mismatch ({peer_uid} != {expected_uid})")
 
+        rbuf = bytearray()
         sock.settimeout(_CONNECT_TIMEOUT_S)
         sock.sendall(build_connect_packet(did, keepalive=_KEEPALIVE_S))
-        hdr, body = read_mqtt_packet(sock)
+        hdr, body = read_mqtt_packet(sock, buf=rbuf)
         if (hdr & 0xF0) != 0x20 or len(body) != 2:
             raise ConnectionError(f"unexpected MQTT response 0x{hdr:02x}")
         rc = body[1]
@@ -366,31 +339,35 @@ def run_session(
         # central_service adds this DID to getGwList and POST /hub/topology.
         sub_topic = f"{did}/#"
         sock.sendall(build_subscribe_packet(1, sub_topic, qos=1))
-        shdr, sbody = read_mqtt_packet(sock)
+        shdr, sbody = read_mqtt_packet(sock, buf=rbuf)
         sub_rc = sbody[2] if (shdr & 0xF0) == 0x90 and len(sbody) >= 3 else -1
         log(f"connected primary={host}:{port} did={did} tls={sock.version()} sub={sub_topic} rc={sub_rc}")
 
         sock.settimeout(_POLL_TIMEOUT_S)
         last_tx = time.monotonic()
         last_rx = last_tx
+        last_stat_check = last_tx
         last_stat = _endpoint_stat(root)
 
         while not stop.is_set():
             now = time.monotonic()
-            cur_stat = _endpoint_stat(root)
-            if cur_stat != last_stat:
-                last_stat = cur_stat
-                new_host, new_port = resolve_primary_endpoint(root)
-                if new_host and (new_host != host or new_port != port):
-                    log(f"primary moved {host}:{port} -> {new_host}:{new_port}; reconnecting")
-                    break
+            if (now - last_stat_check) >= 5.0:
+                last_stat_check = now
+                cur_stat = _endpoint_stat(root)
+                if cur_stat != last_stat:
+                    last_stat = cur_stat
+                    new_host, new_port = resolve_primary_endpoint(root)
+                    if new_host and (new_host != host or new_port != port):
+                        log(f"primary moved {host}:{port} -> {new_host}:{new_port}; reconnecting")
+                        primary_moved = True
+                        break
             if now - last_tx >= ping_interval:
                 sock.sendall(b"\xc0\x00")
                 last_tx = now
             if now - last_rx >= _KEEPALIVE_S * 2.5:
                 raise TimeoutError("MQTT keepalive expired")
             try:
-                pkt_hdr, pkt_body = read_mqtt_packet(sock)
+                pkt_hdr, pkt_body = read_mqtt_packet(sock, buf=rbuf, idle=True)
             except socket.timeout:
                 continue
             last_rx = time.monotonic()
@@ -412,6 +389,7 @@ def run_session(
             sock.close()
         except OSError:
             pass
+    return primary_moved
 
 
 def serve_forever(stop: threading.Event, root: Path | None = None) -> int:
@@ -425,7 +403,15 @@ def serve_forever(stop: threading.Event, root: Path | None = None) -> int:
         return 0
 
     base = root if root is not None else _repo_root()
+    backoff_s = _RECONNECT_S
+    last_target: tuple[str, int] | None = None
+    cert_cache_sig: tuple | None = None
+    cert_cache_ctx = None
+    cert_cache_uid: str = ""
     while not stop.is_set():
+        if lanplane.open_gate("allow_primary") or lanplane.flag("mosquitto_18883"):
+            log("allow_primary or mosquitto_18883 opened; stopping passive backup client")
+            return 0
         did = resolve_did(base)
         if not did:
             log("no non-production spare DID ready; waiting")
@@ -436,19 +422,40 @@ def serve_forever(stop: threading.Event, root: Path | None = None) -> int:
             log("no primary host resolved; waiting")
             stop.wait(_RECONNECT_S)
             continue
+        if (host, port) != last_target:
+            last_target = (host, port)
+            backoff_s = _RECONNECT_S
         ca_crt, dev_crt, dev_key = cert_paths(base)
         if not (ca_crt.is_file() and dev_crt.is_file() and dev_key.is_file()):
             log(f"central_service certs missing in {ca_crt.parent}; waiting")
             stop.wait(_RECONNECT_S)
             continue
+        started_at = time.monotonic()
+        moved = False
         try:
-            ctx = make_ssl_context(ca_crt, dev_crt, dev_key)
-            own_uid = _own_cert_uid(dev_crt)
-            run_session(host, port, did, ctx, stop, root=base, expected_uid=own_uid)
+            sig = tuple((p.stat().st_mtime_ns, p.stat().st_size) for p in (ca_crt, dev_crt, dev_key))
+            if sig == cert_cache_sig and cert_cache_ctx is not None:
+                ctx = cert_cache_ctx
+                own_uid = cert_cache_uid
+            else:
+                ctx = make_ssl_context(ca_crt, dev_crt, dev_key)
+                own_uid = _own_cert_uid(dev_crt)
+                cert_cache_sig = sig
+                cert_cache_ctx = ctx
+                cert_cache_uid = own_uid
+            moved = bool(run_session(host, port, did, ctx, stop, root=base, expected_uid=own_uid))
+            if (time.monotonic() - started_at) >= 10.0:
+                backoff_s = _RECONNECT_S
         except Exception as exc:  # noqa: BLE001
             log(f"session to {host}:{port} ended ({type(exc).__name__}: {exc})")
+            if (time.monotonic() - started_at) >= 30.0:
+                backoff_s = _RECONNECT_S
+        if moved:
+            backoff_s = _RECONNECT_S
+            continue
         if not stop.is_set():
-            stop.wait(_RECONNECT_S)
+            stop.wait(backoff_s)
+            backoff_s = min(_MAX_RECONNECT_S, backoff_s * 2.0)
     log("stopped")
     return 0
 
@@ -461,10 +468,10 @@ def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else list(argv)
     if args:
         if len(args) == 1 and args[0] in _HELP_WORDS:
-            _write_line(sys.stdout, USAGE + "\n")
+            write_line(sys.stdout, USAGE + "\n")
             return 0
-        _write_line(sys.stderr, f"central_secondary.py: unexpected argument '{args[0]}'\n")
-        _write_line(sys.stderr, USAGE + "\n")
+        write_line(sys.stderr, f"central_secondary.py: unexpected argument '{args[0]}'\n")
+        write_line(sys.stderr, USAGE + "\n")
         return 2
 
     try:

@@ -121,5 +121,25 @@ class SpliceCloseTests(unittest.TestCase):
         splice.serve(threading.Event())  # returns at once
 
 
+class SupervisorWorkerExitAndCloseTests(unittest.TestCase):
+    def test_run_worker_handles_system_exit_zero_and_nonzero(self) -> None:
+        stop0 = threading.Event()
+        failed0 = threading.Event()
+        core_sup._run_worker(lambda: (_ for _ in ()).throw(SystemExit(0)), "w0", stop0, fatal=True, failed=failed0)
+        self.assertFalse(stop0.is_set())
+        self.assertFalse(failed0.is_set())
+
+        stop1 = threading.Event()
+        failed1 = threading.Event()
+        core_sup._run_worker(lambda: (_ for _ in ()).throw(SystemExit(1)), "w1", stop1, fatal=True, failed=failed1)
+        self.assertTrue(stop1.is_set())
+        self.assertTrue(failed1.is_set())
+
+    def test_supervisor_closes_mesh_server_with_close(self) -> None:
+        src = (ROOT / "scripts" / "supervisor.py").read_text(encoding="utf-8")
+        self.assertIn("mesh_server.close()", src)
+        self.assertNotIn("mesh_server.server_close()", src)
+
+
 if __name__ == "__main__":
     unittest.main()

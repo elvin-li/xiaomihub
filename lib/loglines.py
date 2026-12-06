@@ -25,13 +25,19 @@ import faulthandler
 import os
 import re
 import select
+import selectors
 import socket
 import stat
 import threading
 import time
-import traceback
+
+try:
+    from net import wake_loop
+except ImportError:
+    from lib.net import wake_loop  # type: ignore[no-redef]
 
 RING_LINES = 4000
+_CLIENT_QUEUE_MAX = 512
 DISK_LINES_PER_MIN = 60
 BLOCKS_PER_MIN = 10
 REPEAT_WINDOW_S = 60.0   # an identical line this soon after the previous one is counted, not written
@@ -153,7 +159,14 @@ class _DiskLog:
         # A dup of its own: _close_fd() may close self._fd, and faulthandler would
         # then hold a number the next socket or file could get.
         new = os.dup(self._fd)
-        faulthandler.enable(file=new)
+        try:
+            faulthandler.enable(file=new)
+        except BaseException:
+            try:
+                os.close(new)
+            except OSError:
+                pass
+            raise
         old, self._crash_fd = self._crash_fd, new
         if old >= 0:
             os.close(old)
@@ -257,6 +270,16 @@ class _DiskLog:
     def close(self) -> None:
         self.flush_summary()
         self._fd = self._close_fd()
+        if self._crash_fd >= 0:
+            try:
+                faulthandler.disable()
+            except Exception:
+                pass
+            try:
+                os.close(self._crash_fd)
+            except OSError:
+                pass
+            self._crash_fd = -1
 
 
 class Tee:
@@ -285,14 +308,17 @@ class Tee:
             except (OSError, ValueError) as exc:
                 orig_exc = exc
         with self._lock:
-            self._partial += text
-            if "\n" in self._partial:
-                *lines, self._partial = self._partial.split("\n")
-                for ln in lines:
-                    self._line(ln + "\n")
-            elif len(self._partial) > _MAX_LINE * 4:
-                self._line(self._partial + "\n")
-                self._partial = ""
+            if not self._partial and text.endswith("\n") and text.find("\n") == len(text) - 1:
+                self._line(text)
+            else:
+                self._partial += text
+                if "\n" in self._partial:
+                    *lines, self._partial = self._partial.split("\n")
+                    for ln in lines:
+                        self._line(ln + "\n")
+                elif len(self._partial) > _MAX_LINE * 4:
+                    self._line(self._partial + "\n")
+                    self._partial = ""
         if orig_exc is not None:
             raise orig_exc
         return n
@@ -358,7 +384,7 @@ class Tee:
 
     @property
     def buffer(self):
-        return getattr(self._orig, "buffer")
+        return self._orig.buffer
 
     def __getattr__(self, name):
         # Only reached for names the Tee does not define.
@@ -403,14 +429,18 @@ class LineRing:
     """The last RING_LINES lines, with subscribers for `follow`."""
 
     def __init__(self, maxlen: int = RING_LINES) -> None:
-        self._lines = collections.deque(maxlen=maxlen)
+        self._maxlen = max(0, int(maxlen))
+        self._lines = collections.deque(maxlen=self._maxlen)
         self._lock = threading.Lock()
         self._subs = []
 
     def add(self, line: str) -> None:
+        if self._maxlen == 0 and not self._subs:
+            return
         with self._lock:
-            self._lines.append(line)
-            subs = list(self._subs)
+            if self._maxlen > 0:
+                self._lines.append(line)
+            subs = list(self._subs) if self._subs else ()
         for sub in subs:
             sub.offer(line)
 
@@ -433,10 +463,12 @@ class LineRing:
 class _Client:
     """One socket client; a bounded queue so a slow reader costs logging nothing."""
 
+    __slots__ = ("conn", "ring", "_q", "_cv", "_dead")
+
     def __init__(self, conn: socket.socket, ring: LineRing) -> None:
         self.conn = conn
         self.ring = ring
-        self._q = collections.deque(maxlen=RING_LINES)
+        self._q = collections.deque(maxlen=_CLIENT_QUEUE_MAX)
         self._cv = threading.Condition()
         self._dead = False
 
@@ -476,8 +508,8 @@ class _Client:
                 backlog = self.ring.snapshot()
             try:
                 self.conn.settimeout(_CLIENT_SEND_TIMEOUT_S)
-                for ln in backlog:
-                    self.conn.sendall(ln.encode("utf-8", "backslashreplace"))
+                for i in range(0, len(backlog), 128):
+                    self.conn.sendall("".join(backlog[i : i + 128]).encode("utf-8", "backslashreplace"))
                 while follow:
                     with self._cv:
                         if not self._q and not self._dead:
@@ -512,6 +544,7 @@ class LogServer:
         self._srv = None
         self._stop = threading.Event()
         self._thread = None
+        self._wake: wake_loop.WakePipe | None = None
         self._active = 0
         self._lock = threading.Lock()
         self._clients = []
@@ -519,6 +552,8 @@ class LogServer:
         self._ino = None
 
     def start(self) -> bool:
+        srv = None
+        wake = None
         try:
             try:
                 st = os.lstat(self.path)
@@ -535,43 +570,80 @@ class LogServer:
             os.chmod(self.path, 0o600)
             self._ino = os.lstat(self.path).st_ino
             srv.listen(8)
-            srv.settimeout(0.5)
+            srv.setblocking(False)
+            wake = wake_loop.WakePipe()
         except OSError as exc:
             self.error = exc
-            try:
-                srv.close()
-            except (OSError, UnboundLocalError):
-                pass
+            if wake is not None:
+                wake.close()
+            if srv is not None:
+                try:
+                    srv.close()
+                except OSError:
+                    pass
             return False
         self._srv = srv
+        self._wake = wake
         self._thread = threading.Thread(target=self._accept_loop, name="loglines-sock", daemon=True)
         self._thread.start()
         return True
 
     def _accept_loop(self) -> None:
-        while not self._stop.is_set():
-            try:
-                conn, _ = self._srv.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                return
-            with self._lock:
-                if self._active >= self.max_clients:
-                    refuse = True
-                else:
-                    refuse = False
-                    self._active += 1
-            if refuse:
+        sel = selectors.DefaultSelector()
+        try:
+            sel.register(self._srv, selectors.EVENT_READ, data="accept")
+            if self._wake is not None and self._wake.r is not None:
+                sel.register(self._wake.r, selectors.EVENT_READ, data="wake")
+            while not self._stop.is_set():
                 try:
-                    conn.close()
-                except OSError:
-                    pass
-                continue
-            cl = _Client(conn, self.ring)
-            with self._lock:
-                self._clients.append(cl)
-            threading.Thread(target=self._serve, args=(cl,), name="loglines-client", daemon=True).start()
+                    events = sel.select(timeout=None)
+                except (OSError, ValueError):
+                    return
+                for key, _ in events:
+                    if key.data == "wake":
+                        if self._wake is not None:
+                            self._wake.drain(64)
+                        return
+                    try:
+                        conn, _ = self._srv.accept()
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        if self._stop.is_set():
+                            return
+                        continue
+                    conn.setblocking(True)
+                    with self._lock:
+                        if self._active >= self.max_clients:
+                            refuse = True
+                        else:
+                            refuse = False
+                            self._active += 1
+                    if refuse:
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+                        continue
+                    cl = _Client(conn, self.ring)
+                    with self._lock:
+                        self._clients.append(cl)
+                    try:
+                        threading.Thread(target=self._serve, args=(cl,), name="loglines-client", daemon=True).start()
+                    except Exception:
+                        with self._lock:
+                            self._active = max(0, self._active - 1)
+                            if cl in self._clients:
+                                self._clients.remove(cl)
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+        finally:
+            try:
+                sel.close()
+            except Exception:
+                pass
 
     def _serve(self, cl: _Client) -> None:
         try:
@@ -584,24 +656,38 @@ class LogServer:
 
     def close(self) -> None:
         self._stop.set()
+        wake = self._wake
+        if wake is not None:
+            wake.poke()
         with self._lock:
             clients = list(self._clients)
+            thread = self._thread
+            self._thread = None
         for cl in clients:
             cl.kill()
             try:
                 cl.conn.close()
             except OSError:
                 pass
-        if self._srv is not None:
+        if thread is not None:
+            thread.join(timeout=2.0)
+        with self._lock:
+            srv = self._srv
+            self._srv = None
+            ino = self._ino
+            self._ino = None
+            wake = self._wake
+            self._wake = None
+        if srv is not None:
             try:
-                self._srv.close()
+                srv.close()
             except OSError:
                 pass
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
+        if wake is not None:
+            wake.close()
         # Only our own socket: a newer process may have bound the same path.
         try:
-            if self._ino is not None and os.lstat(self.path).st_ino == self._ino:
+            if ino is not None and os.lstat(self.path).st_ino == ino:
                 os.unlink(self.path)
         except OSError:
             pass
@@ -615,14 +701,14 @@ def _is_file(stream, path) -> bool:
     return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
 
 
-def install(disk_path, socket_path=None):
+def install(disk_path, socket_path=None, *, ring_maxlen: int = RING_LINES):
     """Replace sys.stdout and sys.stderr with Tees sharing one ring and one disk log.
 
     Returns (ring, server_or_None, uninstall). Never raises.
     """
     import sys
 
-    ring = LineRing()
+    ring = LineRing(maxlen=ring_maxlen)
     out, err = sys.stdout, sys.stderr
     # One disk log object for both streams (one rate limit, one cap).
     t_err = Tee(err, disk_path, ring)
@@ -635,6 +721,8 @@ def install(disk_path, socket_path=None):
 
     def _excepthook(exc_type, exc, tb):
         try:
+            import traceback
+
             t_err.write_block("".join(traceback.format_exception(exc_type, exc, tb)))
         except Exception:  # noqa: BLE001 - a hook must not raise
             old_hooks[0](exc_type, exc, tb)
@@ -643,6 +731,8 @@ def install(disk_path, socket_path=None):
         if args.exc_type is SystemExit:
             return
         try:
+            import traceback
+
             name = args.thread.name if args.thread is not None else "<unknown>"
             t_err.write_block(
                 "Exception in thread %s:\n" % name
@@ -654,6 +744,8 @@ def install(disk_path, socket_path=None):
     def _unraisable_hook(u):
         # "Exception ignored in: ..." (a __del__, a weakref callback): whole on disk.
         try:
+            import traceback
+
             head = "%s: %r\n" % (u.err_msg or "Exception ignored in", u.object)
             t_err.write_block(head + "".join(
                 traceback.format_exception(u.exc_type, u.exc_value, u.exc_traceback)))

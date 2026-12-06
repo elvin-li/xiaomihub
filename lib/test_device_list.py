@@ -2518,13 +2518,13 @@ class BodyDeadlineTests(EnvBase):
                 clock = [1000.0]
                 trickle = _Trickle(self.TOPO_BODY, clock, 0.05)
                 self.assertIsNone(
-                    mod._read_bounded(trickle, cap, 1000.5, lambda: clock[0])
+                    mod._read_bounded(trickle, cap, 1000.5, lambda c=clock: c[0])
                 )
                 self.assertLessEqual(clock[0] - 1000.0, 0.55)
                 clock = [1000.0]
                 whole = _Trickle(self.TOPO_BODY, clock, 0.0)
                 self.assertEqual(
-                    mod._read_bounded(whole, cap, 1001.0, lambda: clock[0]),
+                    mod._read_bounded(whole, cap, 1001.0, lambda c=clock: c[0]),
                     self.TOPO_BODY,
                 )
                 over = _Trickle(b"x" * (cap + 8), [1000.0], 0.0, piece=8192)
@@ -4659,8 +4659,8 @@ class FileSizeBoundTests(unittest.TestCase):
             with self.subTest(reader=name):
                 box = {}
 
-                def run(fn=call):
-                    box["value"] = fn()
+                def run(fn=call, out=box):
+                    out["value"] = fn()
 
                 thread = threading.Thread(target=run, daemon=True)
                 thread.start()

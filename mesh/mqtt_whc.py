@@ -39,9 +39,9 @@ import json
 import math
 import os
 import re
+import selectors
 import signal
 import socket
-import stat
 import struct
 import sys
 import threading
@@ -52,6 +52,12 @@ _ROOT = Path(__file__).resolve().parents[1]
 for _p in (str(_ROOT), str(_ROOT / "lib")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
+
+from wire import mqtt as mqtt_wire  # noqa: E402
+import safeio  # noqa: E402
+from net import tcp_splice, wake_loop  # noqa: E402
+
+_WAKE_TLS = threading.local()
 
 from mesh.backends.xiaomi_cab import (  # noqa: E402
     JOIN_GATE,
@@ -69,6 +75,7 @@ from mesh.backends.xiaomi_cab import (  # noqa: E402
 )
 from hubconf import get as _hub_get  # noqa: E402
 from identity_store import is_production_did  # noqa: E402
+from loglimit import write_line  # noqa: E402
 import lanplane  # noqa: E402
 
 from mesh.tbus_netapi import (  # noqa: E402
@@ -86,7 +93,6 @@ DEFAULT_RECONNECT_S = 5.0
 MIN_RECONNECT_S = 0.0
 MAX_RECONNECT_S = 60.0
 _RECONNECT_ENV = "XH_MQTT_RECONNECT_S"
-PROTOCOL_LEVEL = 4  # MQTT 3.1.1
 CLIENT_ID_PREFIX = "xq_re_"
 SUBSCRIBE_TOPIC = "RE/ALL"
 SUBSCRIBE_RE_PACKET_ID = 2
@@ -152,8 +158,7 @@ class ConnackError(RuntimeError):
 
 
 def log(msg: str) -> None:
-    sys.stderr.write(f"[mqtt-whc] {msg}\n")
-    sys.stderr.flush()
+    write_line(sys.stderr, f"[mqtt-whc] {msg}\n")
 
 
 def mqtt_timeout(value: object = None) -> float:
@@ -163,9 +168,8 @@ def mqtt_timeout(value: object = None) -> float:
 def mqtt_reconnect_s(value: object = None) -> float:
     """Backoff before a dropped WHC MQTT session is redialled.
 
-    Official REs stay on CAP:8883 for the life of the node. This client
-    used to run one session and exit the thread, so CAP topo omitted 206
-    after the first drop. Env `XH_MQTT_RECONNECT_S` (0–60, default 5).
+    Official REs stay on CAP:8883 for the life of the node, so dropped sessions
+    redial after this backoff. Env `XH_MQTT_RECONNECT_S` (0–60, default 5).
     """
     if value is None:
         raw = os.environ.get(_RECONNECT_ENV, DEFAULT_RECONNECT_S)
@@ -233,41 +237,9 @@ def quire_response_message(identity: NetapiIdentity) -> dict:
 
 
 def _dinfo_dict(path: Path | None = None) -> dict:
-    """dinfo.json object, or {}. Never logs field values.
-
-    O_NOFOLLOW | O_NONBLOCK: Path.is_file()/read_text() followed a symlink
-    dropped over dinfo.json onto any file (and a fifo parked the MQTT
-    thread). Same floor as identity_store._load_store_json and the cab
-    handshake profile. A symlink or fifo here is not identity; return {}.
-    """
-    target = _DINFO_PATH if path is None else path
-    try:
-        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
-        return {}
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            return {}
-        raw = b""
-        while len(raw) <= _DINFO_MAX_BYTES:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            raw += chunk
-    except OSError:
-        return {}
-    finally:
-        os.close(fd)
-    if len(raw) > _DINFO_MAX_BYTES:
-        return {}
-    try:
-        data = json.loads(raw.decode("utf-8"))
-    except (UnicodeError, ValueError, RecursionError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    return data
+    """dinfo.json object, or {}. Never logs field values."""
+    data = safeio.read_json_capped(_DINFO_PATH if path is None else path, max_bytes=_DINFO_MAX_BYTES)
+    return data if isinstance(data, dict) else {}
 
 
 def load_optional_sn(path: Path | None = None) -> str:
@@ -491,47 +463,26 @@ def topo_info_response_message(
 
 
 def encode_remaining_length(length: int) -> bytes:
-    if length < 0 or length > 268435455:
-        raise ValueError("MQTT remaining length out of range")
-    out = bytearray()
-    x = length
-    while True:
-        digit = x % 128
-        x //= 128
-        if x > 0:
-            digit |= 0x80
-        out.append(digit)
-        if x == 0:
-            break
-    return bytes(out)
+    return mqtt_wire.encode_remaining_length(length, max_len=268435455)
 
 
 def decode_remaining_length(packet: bytes, start: int = 1) -> tuple[int, int]:
-    """`(remaining, header_len)` — header_len includes the type byte."""
-    multiplier = 1
-    value = 0
-    n = 0
-    while True:
-        if start + n >= len(packet):
-            raise ValueError("truncated MQTT remaining length")
-        digit = packet[start + n]
-        n += 1
-        value += (digit & 0x7F) * multiplier
-        if digit & 0x80 == 0:
-            break
-        multiplier *= 128
-        if n >= 4:
-            raise ValueError("MQTT remaining length too long")
-    if value > MAX_PACKET:
-        raise ValueError("MQTT packet too large")
-    return value, start + n
+    """``(remaining, header_len)`` — header_len includes the type byte."""
+    try:
+        res = mqtt_wire.decode_remaining_length(packet, start, max_packet=MAX_PACKET, raise_truncated=True)
+    except ValueError as exc:
+        if "malformed" in str(exc):
+            raise ValueError("MQTT remaining length too long") from exc
+        raise
+    assert res is not None
+    return res
 
 
 def encode_utf8(text: str) -> bytes:
-    data = text.encode("utf-8")
-    if len(data) > 65535:
-        raise ValueError("MQTT string too long")
-    return struct.pack("!H", len(data)) + data
+    try:
+        return mqtt_wire.encode_utf8(text)
+    except ValueError as exc:
+        raise ValueError("MQTT string too long") from exc
 
 
 def encode_connect(
@@ -542,63 +493,28 @@ def encode_connect(
     keepalive: int = KEEPALIVE_S,
 ) -> bytes:
     """MQTT 3.1.1 CONNECT, clean session, optional user/pass. Never logs."""
-    if keepalive < 0 or keepalive > 65535:
-        raise ValueError("MQTT keepalive out of range")
-    variable = encode_utf8("MQTT") + bytes([PROTOCOL_LEVEL])
-    flags = 0x02  # clean session
-    if username:
-        flags |= 0x80
-    if password:
-        flags |= 0x40
-    variable += bytes([flags]) + struct.pack("!H", keepalive)
-    payload = encode_utf8(client_id)
-    if flags & 0x80:
-        payload += encode_utf8(username)
-    if flags & 0x40:
-        payload += encode_utf8(password)
-    body = variable + payload
-    return bytes([CONNECT]) + encode_remaining_length(len(body)) + body
+    return mqtt_wire.build_connect(client_id, username=username, password=password, keepalive=keepalive)
 
 
 def encode_subscribe(packet_id: int, topic: str, qos: int = 0) -> bytes:
-    body = struct.pack("!H", packet_id & 0xFFFF) + encode_utf8(topic) + bytes(
-        [qos & 0x03]
-    )
-    return bytes([SUBSCRIBE]) + encode_remaining_length(len(body)) + body
+    return mqtt_wire.build_subscribe(packet_id, topic, qos=qos)
 
 
 def encode_publish(topic: str, payload: bytes) -> bytes:
-    body = encode_utf8(topic) + bytes(payload)
-    return bytes([PUBLISH]) + encode_remaining_length(len(body)) + body
+    return mqtt_wire.build_publish(topic, payload, retain=False)
 
 
 def parse_publish(packet: bytes) -> tuple[str, bytes]:
-    """`(topic, payload)` for a PUBLISH packet (QoS 0/1/2)."""
-    if not packet or (packet[0] & 0xF0) != PUBLISH:
-        raise ValueError("not a PUBLISH packet")
-    qos = (packet[0] >> 1) & 0x03
-    remaining, hlen = decode_remaining_length(packet)
-    buf = packet[hlen : hlen + remaining]
-    if len(buf) < 2:
-        raise ValueError("short PUBLISH")
-    tlen = struct.unpack("!H", buf[:2])[0]
-    if 2 + tlen > len(buf):
-        raise ValueError("short PUBLISH topic")
-    topic = buf[2 : 2 + tlen].decode("utf-8")
-    i = 2 + tlen
-    if qos > 0:
-        if i + 2 > len(buf):
-            raise ValueError("short PUBLISH packet id")
-        i += 2
-    return topic, buf[i:]
+    """``(topic, payload)`` for a PUBLISH packet (QoS 0/1/2)."""
+    return mqtt_wire.parse_publish(packet, max_packet=MAX_PACKET)
 
 
 def encode_pingreq() -> bytes:
-    return bytes([PINGREQ, 0x00])
+    return mqtt_wire.encode_pingreq()
 
 
 def encode_disconnect() -> bytes:
-    return bytes([DISCONNECT, 0x00])
+    return mqtt_wire.encode_disconnect()
 
 
 def parse_connack(packet: bytes) -> int:
@@ -622,40 +538,77 @@ def parse_suback(packet: bytes) -> int:
     return struct.unpack("!H", packet[hlen : hlen + 2])[0]
 
 
-def read_packet(sock, *, idle: bool = False) -> bytes | None:
+def read_packet(
+    sock,
+    *,
+    idle: bool = False,
+    timeout: float = DEFAULT_TIMEOUT,
+    buf: bytearray | None = None,
+) -> bytes | None:
     """One MQTT packet. `idle=True` returns None on a timeout before byte 1."""
-    try:
-        first = sock.recv(1)
-    except (socket.timeout, TimeoutError):
-        if idle:
-            return None
-        raise
-    if not first:
-        raise OSError("mqtt: connection closed")
-    multiplier = 1
-    value = 0
-    rl = bytearray()
-    while True:
-        digit_b = sock.recv(1)
-        if not digit_b:
-            raise OSError("mqtt: closed in remaining length")
-        rl.extend(digit_b)
-        digit = digit_b[0]
-        value += (digit & 0x7F) * multiplier
-        if digit & 0x80 == 0:
-            break
-        multiplier *= 128
-        if len(rl) >= 4:
-            raise ValueError("MQTT remaining length too long")
-    if value > MAX_PACKET:
-        raise ValueError("MQTT packet too large")
-    body = bytearray()
-    while len(body) < value:
-        chunk = sock.recv(value - len(body))
-        if not chunk:
-            raise OSError("mqtt: truncated packet")
-        body.extend(chunk)
-    return first + bytes(rl) + bytes(body)
+    if buf is not None:
+        return mqtt_wire.read_packet_buffered(
+            sock,
+            buf,
+            idle=idle,
+            timeout=timeout,
+            max_packet=MAX_PACKET,
+        )
+    return mqtt_wire.read_packet_unbuffered(
+        sock,
+        idle=idle,
+        timeout=timeout,
+        max_packet=MAX_PACKET,
+    )
+
+
+def validate_connect_target(
+    host: object,
+    port: object,
+    *,
+    default_host: str,
+    default_port: int,
+    prefix: str,
+    non_loopback_label: str,
+    offline_fn=None,
+    gate_open_fn=None,
+    gate_why_fn=None,
+) -> tuple[str, int]:
+    """Resolve and gate-check a `(host, port)` target before opening a socket."""
+    if host is None:
+        raw_host = _hub_get("production.host", default_host)
+        if raw_host is None or str(raw_host).strip() == "":
+            raw_host = default_host
+    else:
+        raw_host = host
+    parsed_host = safe_host(raw_host)
+    if not parsed_host:
+        raise RuntimeError(
+            f"{prefix}: {shown_host(raw_host)} is not a bare hostname or IP"
+        )
+
+    if port is None:
+        parsed_port = default_port
+    else:
+        parsed_port = safe_port(port)
+        if not parsed_port:
+            raise RuntimeError(
+                f"{prefix}: {shown_port(port)} is not a TCP port in 1-65535"
+            )
+
+    if not is_loopback_bind(parsed_host):
+        is_off = offline_mode if offline_fn is None else offline_fn
+        if is_off():
+            why = offline_reason() or "offline mode is pinned"
+            raise RuntimeError(f"{prefix}: {why}; refusing non-loopback {non_loopback_label}")
+        gate_open = lanplane.open_gate if gate_open_fn is None else gate_open_fn
+        if not gate_open(JOIN_GATE):
+            gate_why = lanplane.why_closed if gate_why_fn is None else gate_why_fn
+            why = gate_why(JOIN_GATE) or (
+                f"lan_plane.{JOIN_GATE} is false in hub.yaml"
+            )
+            raise RuntimeError(f"{prefix}: {why}; refusing non-loopback {non_loopback_label}")
+    return parsed_host, parsed_port
 
 
 def connect_target(host: object = None, port: object = None) -> tuple[str, int]:
@@ -664,37 +617,14 @@ def connect_target(host: object = None, port: object = None) -> tuple[str, int]:
     Default production.host:8883. Non-loopback is refused unless the
     cab_meshd_join gate is open and the offline floor is off.
     """
-    if host is None:
-        raw_host = _hub_get("production.host", DEFAULT_HOST)
-        if raw_host is None or str(raw_host).strip() == "":
-            raw_host = DEFAULT_HOST
-    else:
-        raw_host = host
-    parsed_host = safe_host(raw_host)
-    if not parsed_host:
-        raise RuntimeError(
-            f"mqtt: {shown_host(raw_host)} is not a bare hostname or IP"
-        )
-
-    if port is None:
-        parsed_port = WHC_MQTT_PORT
-    else:
-        parsed_port = safe_port(port)
-        if not parsed_port:
-            raise RuntimeError(
-                f"mqtt: {shown_port(port)} is not a TCP port in 1-65535"
-            )
-
-    if not is_loopback_bind(parsed_host):
-        if offline_mode():
-            why = offline_reason() or "offline mode is pinned"
-            raise RuntimeError(f"mqtt: {why}; refusing non-loopback MQTT")
-        if not lanplane.open_gate(JOIN_GATE):
-            why = lanplane.why_closed(JOIN_GATE) or (
-                f"lan_plane.{JOIN_GATE} is false in hub.yaml"
-            )
-            raise RuntimeError(f"mqtt: {why}; refusing non-loopback MQTT")
-    return parsed_host, parsed_port
+    return validate_connect_target(
+        host,
+        port,
+        default_host=DEFAULT_HOST,
+        default_port=WHC_MQTT_PORT,
+        prefix="mqtt",
+        non_loopback_label="MQTT",
+    )
 
 
 def load_creds() -> tuple[str, str] | None:
@@ -752,6 +682,7 @@ def open_connection(
         return sock, False
     target = connect_target(host, port)
     raw = socket.create_connection(target, budget)
+    tcp_splice.tune_socket(raw, keepalive=True, nodelay=True)
     if not tls:
         raw.settimeout(budget)
         return raw, True
@@ -771,10 +702,13 @@ def _json_bytes(obj: dict) -> bytes:
 
 
 def _publish_messages(sock, topics: tuple[str, ...], messages: tuple[dict, ...]) -> None:
+    frames: list[bytes] = []
     for msg in messages:
         raw = _json_bytes(msg)
         for topic in topics:
-            sock.sendall(encode_publish(topic, raw))
+            frames.append(encode_publish(topic, raw))
+    if frames:
+        sock.sendall(b"".join(frames))
 
 
 def _message_method(payload: bytes) -> str:
@@ -878,6 +812,14 @@ def _on_incoming_publish(
         return
 
 
+def _usable_fileno(sock: object) -> bool:
+    try:
+        fd = sock.fileno()  # type: ignore[attr-defined]
+        return isinstance(fd, int) and fd >= 0
+    except (AttributeError, TypeError, ValueError, OSError):
+        return False
+
+
 def run_session(
     sock,
     creds: tuple[str, str],
@@ -895,8 +837,9 @@ def run_session(
     """CONNECT / SUBSCRIBE / PUBLISH, then idle until `stop` unless `once`."""
     username, password = creds
     client_id = client_id_from_mac(identity.wanmac)
+    rbuf = bytearray()
     sock.sendall(encode_connect(client_id, username, password))
-    connack = read_packet(sock)
+    connack = read_packet(sock, buf=rbuf)
     if connack is None:
         raise RuntimeError("mqtt: no CONNACK")
     code = parse_connack(connack)
@@ -904,16 +847,25 @@ def run_session(
     # (`send__connack(..., 6, ...)` after auth_check). 1–5 stay fatal.
     if code not in (0, 6):
         raise ConnackError(code)
+    deferred_publishes: list[bytes] = []
+
+    def _read_suback(expected_id: int) -> None:
+        while True:
+            pkt = read_packet(sock, buf=rbuf)
+            if pkt is None:
+                raise RuntimeError("mqtt: no SUBACK")
+            if (pkt[0] & 0xF0) == PUBLISH:
+                if len(deferred_publishes) < 64:
+                    deferred_publishes.append(pkt)
+                continue
+            got_id = parse_suback(pkt)
+            if got_id == expected_id:
+                return
+
     sock.sendall(encode_subscribe(1, SUBSCRIBE_TOPIC))
-    suback = read_packet(sock)
-    if suback is None:
-        raise RuntimeError("mqtt: no SUBACK")
-    parse_suback(suback)
+    _read_suback(1)
     sock.sendall(encode_subscribe(SUBSCRIBE_RE_PACKET_ID, re_identity_topic(identity)))
-    suback_re = read_packet(sock)
-    if suback_re is None:
-        raise RuntimeError("mqtt: no SUBACK")
-    parse_suback(suback_re)
+    _read_suback(SUBSCRIBE_RE_PACKET_ID)
     topics = publish_topics(cap_host=cap_host, cap_mac=cap_mac)
     use_disk_dinfo = sn is None
     if sn is None:
@@ -924,11 +876,14 @@ def run_session(
         did = load_optional_did() if use_disk_dinfo else ""
     if router_name is None:
         router_name = load_optional_router_name() if use_disk_dinfo else ""
+    desc_msg = description_message(identity, sn=sn, bound=bound, did=did)
     messages = (
         quire_response_message(identity),
-        description_message(identity, sn=sn, bound=bound, did=did),
+        desc_msg,
     )
     _publish_messages(sock, topics, messages)
+    for dpkt in deferred_publishes:
+        _on_incoming_publish(sock, dpkt, topics, identity, router_name=router_name)
     if not once:
         log(f"connected client_id={client_id} topics={','.join(topics)}")
     if once or stop.is_set():
@@ -937,36 +892,85 @@ def run_session(
     sock.settimeout(POLL_S)
     last_ping = time.monotonic()
     last_desc = time.monotonic()
-    while not stop.is_set():
-        try:
-            pkt = read_packet(sock, idle=True)
-        except (OSError, ValueError, TimeoutError) as exc:
-            log(f"mqtt recv {type(exc).__name__}: {exc}")
-            break
-        if pkt is not None and (pkt[0] & 0xF0) == PUBLISH:
-            try:
-                _on_incoming_publish(
-                    sock, pkt, topics, identity, router_name=router_name
-                )
-            except OSError:
+    ping_sent_at: float | None = None
+    sel = None
+    wake = getattr(_WAKE_TLS, "wake", None)
+    wr = wake.r if wake is not None else None
+    if _usable_fileno(sock):
+        sel = selectors.DefaultSelector()
+        sel.register(sock, selectors.EVENT_READ)
+        if wr is not None:
+            sel.register(wr, selectors.EVENT_READ)
+    pending_fn = getattr(sock, "pending", None)
+    try:
+        while not stop.is_set():
+            sock_ready = True
+            if sel is not None and not rbuf:
+                ssl_pending = pending_fn() if callable(pending_fn) else 0
+                if not ssl_pending:
+                    now_sel = time.monotonic()
+                    next_due = min(
+                        last_desc + DESCRIPTION_INTERVAL_S,
+                        last_ping + KEEPALIVE_S,
+                        (ping_sent_at + 15.0) if ping_sent_at is not None else float("inf"),
+                    )
+                    wait_for = max(0.05, next_due - now_sel)
+                    if wr is None:
+                        wait_for = min(POLL_S, wait_for)
+                    events = sel.select(timeout=wait_for)
+                    sock_ready = False
+                    for key, _mask in events:
+                        if wr is not None and key.fileobj is wr:
+                            if wake is not None:
+                                wake.drain()
+                        else:
+                            sock_ready = True
+                    if stop.is_set():
+                        break
+            pkt = None
+            if sock_ready or rbuf:
+                try:
+                    pkt = read_packet(sock, idle=True, buf=rbuf)
+                except (OSError, ValueError, TimeoutError) as exc:
+                    log(f"mqtt recv {type(exc).__name__}: {exc}")
+                    break
+            now = time.monotonic()
+            if pkt is not None:
+                ping_sent_at = None
+                if (pkt[0] & 0xF0) == PUBLISH:
+                    try:
+                        _on_incoming_publish(
+                            sock, pkt, topics, identity, router_name=router_name
+                        )
+                    except OSError:
+                        break
+            if ping_sent_at is not None and (now - ping_sent_at) >= 15.0:
+                log("mqtt PINGRESP timeout; reconnecting")
                 break
-        now = time.monotonic()
-        if now - last_desc >= DESCRIPTION_INTERVAL_S:
+            if now - last_desc >= DESCRIPTION_INTERVAL_S:
+                try:
+                    _publish_messages(
+                        sock,
+                        topics,
+                        (desc_msg,),
+                    )
+                except OSError:
+                    break
+                last_desc = now
+            if now - last_ping >= KEEPALIVE_S:
+                try:
+                    sock.sendall(encode_pingreq())
+                except OSError:
+                    break
+                last_ping = now
+                if ping_sent_at is None:
+                    ping_sent_at = now
+    finally:
+        if sel is not None:
             try:
-                _publish_messages(
-                    sock,
-                    topics,
-                    (description_message(identity, sn=sn, bound=bound, did=did),),
-                )
-            except OSError:
-                break
-            last_desc = now
-        if now - last_ping >= KEEPALIVE_S:
-            try:
-                sock.sendall(encode_pingreq())
-            except OSError:
-                break
-            last_ping = now
+                sel.close()
+            except Exception:
+                pass
     _try_disconnect(sock)
     return 0
 
@@ -1002,35 +1006,62 @@ def install_signal_handlers(stop: threading.Event) -> None:
 def serve_in_thread(stop: threading.Event, creds: tuple[str, str]) -> None:
     """Background MQTT; redial until `stop`. Never logs the password.
 
-    One dropped session used to end the thread, so CAP:8883 lost this RE
-    and topo_graph never listed 192.168.1.206. Missing creds still exit
-    once (nothing to redial). `stop` interrupts the backoff wait.
+    Redials automatically across dropped sessions until `stop` so CAP:8883
+    retains this RE in topo_graph. Missing creds exit once. `stop` wakes the
+    backoff wait immediately.
     """
-    while not stop.is_set():
-        sock = None
-        owned = False
-        try:
-            sock, owned = open_connection(creds=creds)
-            run_session(sock, creds, load_identity(), stop)
-        except MissingCreds:
-            log(_CREDS_HELP)
-            return
-        except ConnackError as exc:
-            log(f"CONNACK return code {exc.code}")
-        except Exception as exc:
-            log(f"{type(exc).__name__}: {exc}")
-        finally:
-            if sock is not None and owned:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
-        if stop.is_set():
-            return
-        backoff = mqtt_reconnect_s()
-        log(f"session ended; redial in {backoff:.0f}s")
-        if stop.wait(backoff):
-            return
+    failures = 0
+    wake = wake_loop.WakePipe()
+
+    def _wake_on_stop() -> None:
+        stop.wait()
+        wake.poke()
+
+    threading.Thread(target=_wake_on_stop, name="mqtt-whc-stop", daemon=True).start()
+    _WAKE_TLS.wake = wake
+    try:
+        while not stop.is_set():
+            sock = None
+            owned = False
+            started_at = time.monotonic()
+            try:
+                sock, owned = open_connection(creds=creds)
+                run_session(sock, creds, load_identity(), stop)
+                if (time.monotonic() - started_at) >= 15.0:
+                    failures = 0
+                else:
+                    failures += 1
+            except MissingCreds:
+                log(_CREDS_HELP)
+                return
+            except ConnackError as exc:
+                failures += 1
+                log(f"CONNACK return code {exc.code}")
+            except Exception as exc:
+                if (time.monotonic() - started_at) >= 15.0:
+                    failures = 1
+                else:
+                    failures += 1
+                log(f"{type(exc).__name__}: {exc}")
+            finally:
+                if sock is not None and owned:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+            if stop.is_set():
+                return
+            base_backoff = mqtt_reconnect_s()
+            if base_backoff <= 0.0:
+                backoff = 1.0 if failures > 1 else 0.0
+            else:
+                backoff = min(MAX_RECONNECT_S, base_backoff * (2 ** min(4, max(0, failures - 1))))
+            log(f"session ended; redial in {backoff:.0f}s")
+            if stop.wait(backoff):
+                return
+    finally:
+        _WAKE_TLS.wake = None
+        wake.close()
 
 
 def start_mqtt_thread(stop: threading.Event) -> threading.Thread | None:

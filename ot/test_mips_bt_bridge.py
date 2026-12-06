@@ -553,6 +553,123 @@ class MipsRemoteDeviceBoundsTests(unittest.TestCase):
         finally:
             hk.close()
 
+    def test_mips_mesh_rpc_replies_route_to_reply_topic_even_when_parked_or_disabled(self) -> None:
+        st = bg.BleGatewayState(local_did="300000003")
+        hk = _SocketPairBroker(st)
+        try:
+            hk.complete_handshake(now=10.0, wall_ts=1700000010)
+            hk.bridge.role = 1
+            hk.drain_client()
+
+            # 1. Mesh disabled -> immediate JSON-RPC error on reply_topic (never hangs)
+            cloud_out = hk.publish_mips(
+                "local/bt/rpcReq",
+                {"id": 601, "method": "get_properties", "params": [{"did": "200000901", "siid": 2, "piid": 1}]},
+                msg_id=91,
+                reply_topic="local/app/ack601",
+                now=11.0,
+                wall_ts=1700000011,
+            )
+            self.assertEqual(cloud_out, [])
+            pkts = hk.drain_client()
+            ack601 = [(m.msg_id, json.loads(m.payload)) for _, t, m in pkts if t == "local/app/ack601" and m]
+            self.assertEqual(len(ack601), 1)
+            self.assertEqual(ack601[0][0], 91)
+            self.assertEqual(ack601[0][1]["id"], 601)
+            self.assertIn("error", ack601[0][1])
+
+            # Enable mesh + load ctl_info + mark proxy connected
+            st.mesh_enabled = True
+            self.assertTrue(
+                st.mesh.load_ctl_info(
+                    {
+                        "primary_netkey": {"key": "00112233445566778899aabbccddeeff", "index": 0},
+                        "ctl_appkey": {"key": "112233445566778899aabbccddeeff00", "index": 0},
+                        "iv_index": 0,
+                        "uni_address": 1,
+                    },
+                    seq_seed=1,
+                )
+            )
+            st.mesh.proxy_connected = True
+
+            # 2. Parked set_properties waiting on mesh_query_dev -> reply routes to reply_topic, NOT miio_client
+            cloud_out = hk.publish_mips(
+                "local/bt/rpcReq",
+                {
+                    "id": 602,
+                    "method": "set_properties",
+                    "params": [{"did": "200000901", "siid": 2, "piid": 1, "value": True}],
+                },
+                msg_id=92,
+                reply_topic="local/app/ack602",
+                now=12.0,
+                wall_ts=1700000012,
+            )
+            self.assertTrue(any(m.get("method") == "_sync.ble_mesh_query_dev" for m in cloud_out))
+            q_id = next(m["id"] for m in cloud_out if m.get("method") == "_sync.ble_mesh_query_dev")
+
+            # Resolve mesh_query_dev + format_rules -> reply must go to pending_mips_replies, not after_rules
+            after_q = st.handle_downlink(
+                {
+                    "id": q_id,
+                    "result": {
+                        "did": "200000901",
+                        "pdid": 4101,
+                        "mac": "AA:BB:CC:DD:EE:01",
+                        "dev_key": "2233445566778899aabbccddeeff0011",
+                        "pri_address": 0x0010,
+                        "ele_num": 1,
+                        "mesh_type": 0,
+                    },
+                },
+                now=12.1,
+                wall_ts=1700000012,
+            )
+            f_id = next(m["id"] for m in after_q if m.get("method") == "_sync.ble_mesh_format_rules")
+            after_f = st.handle_downlink(
+                {
+                    "id": f_id,
+                    "result": {
+                        "pdid": 4101,
+                        "rule": [{"siid": 2, "piid": 1, "fmt": "bool", "ele_idx": 0}],
+                    },
+                },
+                now=12.2,
+                wall_ts=1700000012,
+            )
+            self.assertFalse(any(m.get("id") == 602 for m in after_f))
+            hk.bridge.flush_pending_replies()
+            pkts = hk.drain_client()
+            ack602 = [(m.msg_id, json.loads(m.payload)) for _, t, m in pkts if t == "local/app/ack602" and m]
+            self.assertEqual(len(ack602), 1)
+            self.assertEqual(ack602[0][0], 92)
+            self.assertEqual(ack602[0][1]["id"], 602)
+            self.assertEqual(ack602[0][1]["result"][0]["code"], 0)
+
+            # 3. Parked get_properties when proxy_connected=True -> timeout in tick() routes to reply_topic
+            cloud_out = hk.publish_mips(
+                "local/bt/rpcReq",
+                {"id": 603, "method": "get_properties", "params": [{"did": "200000901", "siid": 2, "piid": 1}]},
+                msg_id=93,
+                reply_topic="local/app/ack603",
+                now=13.0,
+                wall_ts=1700000013,
+            )
+            self.assertEqual(cloud_out, [])
+            tick_out = st.tick(13.0 + bg._MESH_GET_TIMEOUT_S + 0.1, 1700000020)
+            self.assertFalse(any(m.get("id") == 603 for m in tick_out))
+            self.assertEqual(st.pending_cloud_rpcs, [])
+            hk.bridge.flush_pending_replies()
+            pkts = hk.drain_client()
+            ack603 = [(m.msg_id, json.loads(m.payload)) for _, t, m in pkts if t == "local/app/ack603" and m]
+            self.assertEqual(len(ack603), 1)
+            self.assertEqual(ack603[0][0], 93)
+            self.assertEqual(ack603[0][1]["id"], 603)
+            self.assertEqual(ack603[0][1]["result"][0]["value"], True)
+        finally:
+            hk.close()
+
 
 if __name__ == "__main__":
     unittest.main()

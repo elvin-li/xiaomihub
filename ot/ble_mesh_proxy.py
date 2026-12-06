@@ -28,23 +28,18 @@ Security & privacy invariants:
 """
 from __future__ import annotations
 
+import hmac
 import math
 import re
 import struct
 from dataclasses import dataclass, field
 
-GATT_PROXY_SERVICE_UUID = "00001828-0000-1000-8000-00805f9b34fb"
-GATT_PROXY_DATA_IN_UUID = "00002add-0000-1000-8000-00805f9b34fb"
-GATT_PROXY_DATA_OUT_UUID = "00002ade-0000-1000-8000-00805f9b34fb"
-
 PROXY_MSG_NETWORK = 0x00
 PROXY_MSG_BEACON = 0x01
 PROXY_MSG_CONFIG = 0x02
-PROXY_MSG_PROV = 0x03
 
 PROXY_CFG_SET_FILTER_TYPE = 0x00
 PROXY_CFG_FILTER_STATUS = 0x03
-PROXY_FILTER_WHITELIST = 0x00
 PROXY_FILTER_BLACKLIST = 0x01
 
 # Xiaomi Vendor Model (Company ID 0x038F -> LE bytes 0x8F 0x03)
@@ -126,12 +121,14 @@ def aes_cmac(key: bytes, msg: bytes) -> bytes:
     return c.finalize()
 
 
-def aes_ecb(key: bytes, block16: bytes) -> bytes:
-    mod = _crypto()
-    if mod is None:
-        raise RuntimeError("cryptography unavailable")
-    _cmac, cipher_cls, algorithms, modes, _aesccm = mod
-    enc = cipher_cls(algorithms.AES(key), modes.ECB()).encryptor()
+def aes_ecb(key: bytes, block16: bytes, *, cipher_obj=None) -> bytes:
+    if cipher_obj is None:
+        mod = _crypto()
+        if mod is None:
+            raise RuntimeError("cryptography unavailable")
+        _cmac, cipher_cls, algorithms, modes, _aesccm = mod
+        cipher_obj = cipher_cls(algorithms.AES(key), modes.ECB())
+    enc = cipher_obj.encryptor()
     return enc.update(block16) + enc.finalize()
 
 
@@ -259,13 +256,10 @@ def encrypt_network_pdu(
     dst: int,
     transport_pdu: bytes,
     is_proxy_config: bool = False,
+    aesccm_obj=None,
+    ecb_cipher=None,
 ) -> bytes:
     """Encrypt & obfuscate a SIG Mesh Network PDU or Proxy Configuration PDU."""
-    mod = _crypto()
-    if mod is None:
-        raise RuntimeError("cryptography unavailable")
-    aesccm = mod[4]
-
     ctl_ttl = ((1 if ctl else 0) << 7) | (ttl & 0x7F)
     seq_b = _pack_u24(seq & 0xFFFFFF)
     src_b = struct.pack(">H", src & 0xFFFF)
@@ -279,11 +273,16 @@ def encrypt_network_pdu(
         nonce = bytes([0x00, ctl_ttl]) + seq_b + src_b + b"\x00\x00" + iv_b
         tag_len = 8 if ctl else 4
 
-    enc_payload = aesccm(enc_key, tag_length=tag_len).encrypt(nonce, dst_b + transport_pdu, b"")
+    if aesccm_obj is None:
+        mod = _crypto()
+        if mod is None:
+            raise RuntimeError("cryptography unavailable")
+        aesccm_obj = mod[4](enc_key, tag_length=tag_len)
+    enc_payload = aesccm_obj.encrypt(nonce, dst_b + transport_pdu, b"")
     priv_rand = enc_payload[:7].ljust(7, b"\x00")
-    pec = aes_ecb(priv_key, b"\x00\x00\x00\x00\x00" + iv_b + priv_rand)
+    pec = aes_ecb(priv_key, b"\x00\x00\x00\x00\x00" + iv_b + priv_rand, cipher_obj=ecb_cipher)
     hdr6 = bytes([ctl_ttl]) + seq_b + src_b
-    obf6 = bytes(a ^ b for a, b in zip(hdr6, pec[:6]))
+    obf6 = bytes(a ^ b for a, b in zip(hdr6, pec[:6], strict=True))
     ivi_nid = ((iv_index & 1) << 7) | (nid & 0x7F)
     return bytes([ivi_nid]) + obf6 + enc_payload
 
@@ -308,12 +307,12 @@ def decrypt_network_pdu(
     priv_key: bytes,
     iv_index: int,
     is_proxy_config: bool = False,
+    aesccm_obj=None,
+    ecb_cipher=None,
 ) -> DecryptedNetworkPdu | None:
     """De-obfuscate & decrypt a SIG Mesh Network or Proxy Configuration PDU."""
-    mod = _crypto()
-    if mod is None or len(pdu) < 14:
+    if len(pdu) < 14:
         return None
-    aesccm = mod[4]
     ivi = (pdu[0] >> 7) & 0x01
     pdu_nid = pdu[0] & 0x7F
     if pdu_nid != (nid & 0x7F):
@@ -325,8 +324,15 @@ def decrypt_network_pdu(
     enc_payload = pdu[7:]
     if len(enc_payload) < 7:
         return None
-    pec = aes_ecb(priv_key, b"\x00\x00\x00\x00\x00" + iv_b + enc_payload[:7])
-    hdr6 = bytes(a ^ b for a, b in zip(obf6, pec[:6]))
+    if aesccm_obj is None or ecb_cipher is None:
+        mod = _crypto()
+        if mod is None:
+            return None
+        aesccm = mod[4]
+    else:
+        aesccm = None
+    pec = aes_ecb(priv_key, b"\x00\x00\x00\x00\x00" + iv_b + enc_payload[:7], cipher_obj=ecb_cipher)
+    hdr6 = bytes(a ^ b for a, b in zip(obf6, pec[:6], strict=True))
     ctl_ttl = hdr6[0]
     ctl = bool(ctl_ttl & 0x80)
     ttl = ctl_ttl & 0x7F
@@ -344,7 +350,15 @@ def decrypt_network_pdu(
     if len(enc_payload) < 2 + tag_len:
         return None
     try:
-        plain = aesccm(enc_key, tag_length=tag_len).decrypt(nonce, enc_payload, b"")
+        ccm = aesccm_obj
+        if ccm is None or getattr(ccm, "_tag_length", tag_len) != tag_len:
+            if aesccm is None:
+                mod = _crypto()
+                if mod is None:
+                    return None
+                aesccm = mod[4]
+            ccm = aesccm(enc_key, tag_length=tag_len)
+        plain = ccm.decrypt(nonce, enc_payload, b"")
     except Exception:  # noqa: BLE001
         return None
     dst = struct.unpack(">H", plain[:2])[0]
@@ -369,18 +383,20 @@ def encrypt_access_payload(
     dst: int,
     access_payload: bytes,
     aszmic: int = 0,
+    aesccm_obj=None,
 ) -> bytes:
     """Encrypt Upper Transport Access payload with `AppKey` (Section 3.8.5.2)."""
-    mod = _crypto()
-    if mod is None:
-        raise RuntimeError("cryptography unavailable")
-    aesccm = mod[4]
+    if aesccm_obj is None:
+        mod = _crypto()
+        if mod is None:
+            raise RuntimeError("cryptography unavailable")
+        aesccm_obj = mod[4](app_key, tag_length=8 if aszmic else 4)
     nonce = (
         bytes([0x01, (aszmic & 1) << 7])
         + _pack_u24(seq & 0xFFFFFF)
         + struct.pack(">HHI", src & 0xFFFF, dst & 0xFFFF, iv_index & 0xFFFFFFFF)
     )
-    return aesccm(app_key, tag_length=8 if aszmic else 4).encrypt(nonce, access_payload, b"")
+    return aesccm_obj.encrypt(nonce, access_payload, b"")
 
 
 def decrypt_access_payload(
@@ -392,20 +408,24 @@ def decrypt_access_payload(
     dst: int,
     enc_access: bytes,
     aszmic: int = 0,
+    aesccm_obj=None,
 ) -> bytes | None:
     """Decrypt Upper Transport Access payload with `AppKey`."""
-    mod = _crypto()
     tag_len = 8 if aszmic else 4
-    if mod is None or len(enc_access) < tag_len + 1:
+    if len(enc_access) < tag_len + 1:
         return None
-    aesccm = mod[4]
+    if aesccm_obj is None:
+        mod = _crypto()
+        if mod is None:
+            return None
+        aesccm_obj = mod[4](app_key, tag_length=tag_len)
     nonce = (
         bytes([0x01, (aszmic & 1) << 7])
         + _pack_u24(seq & 0xFFFFFF)
         + struct.pack(">HHI", src & 0xFFFF, dst & 0xFFFF, iv_index & 0xFFFFFFFF)
     )
     try:
-        return aesccm(app_key, tag_length=tag_len).decrypt(nonce, enc_access, b"")
+        return aesccm_obj.decrypt(nonce, enc_access, b"")
     except Exception:  # noqa: BLE001
         return None
 
@@ -493,7 +513,7 @@ def encode_miot_value(fmt: str, value: object) -> bytes | None:
             return str(value).encode("utf-8")[:64]
         if f == "hex":
             return bytes.fromhex(str(value).strip())[:64]
-    except (TypeError, ValueError, struct.error):
+    except (TypeError, ValueError, OverflowError, struct.error):
         return None
     return None
 
@@ -613,7 +633,7 @@ def encode_property_set(
             op = OP_CTL_SET if ack else OP_CTL_SET_UNACK
             kelvin = max(800, min(20000, int(value)))  # type: ignore[arg-type]
             return op + struct.pack("<HHhB", 0xFFFF, kelvin, 0, t)
-    except (TypeError, ValueError, struct.error):
+    except (TypeError, ValueError, OverflowError, struct.error):
         return None
 
     val_bytes = encode_miot_value(fmt, value)
@@ -759,6 +779,7 @@ class BleMeshProxyState:
         self.nid: int = 0
         self.enc_key: bytes = b""
         self.priv_key: bytes = b""
+        self.beacon_key: bytes = b""
         self.network_id: bytes = b""
         self.aid: int = 0
         self.iv_index: int = 0
@@ -785,6 +806,11 @@ class BleMeshProxyState:
         # Product spec rules from _sync.ble_mesh_format_rules
         self.rules_by_pdid: dict[int, dict[tuple[int, int], MeshSpecRule]] = {}
         self.rules_by_notify: dict[tuple[int, int, str], MeshSpecRule] = {}
+        self._ecb_cipher = None
+        self._enc_ccm4 = None
+        self._enc_ccm8 = None
+        self._app_ccm4 = None
+        self._app_ccm8 = None
 
     def _next_seq(self) -> int:
         val = self.seq & 0xFFFFFF
@@ -1083,7 +1109,10 @@ class BleMeshProxyState:
         if kind == "miot_status":
             siid = evt.get("siid")
             piid = evt.get("piid")
-            raw = bytes.fromhex(str(evt.get("data_hex") or ""))
+            try:
+                raw = bytes.fromhex(str(evt.get("data_hex") or ""))
+            except ValueError:
+                raw = b""
             if isinstance(siid, int) and isinstance(piid, int):
                 rule = self.get_rule(dev.pdid, siid, piid)
                 val = decode_miot_value(rule.fmt if rule else "", raw)
@@ -1145,7 +1174,13 @@ class BleMeshProxyState:
                 }
         return dev, props, ev_out
 
-    def load_ctl_info(self, result: dict, *, seq_seed: int = 1) -> bool:
+    def load_ctl_info(
+        self,
+        result: dict,
+        *,
+        seq_seed: int = 1,
+        watermark: tuple[int, int] | None = None,
+    ) -> bool:
         """Load NetKey, AppKey, IV Index, and unicast address from `_sync.ble_mesh_ctl_info`."""
         if not isinstance(result, dict) or not has_crypto():
             self.last_error = "cryptography package unavailable" if not has_crypto() else "invalid ctl_info"
@@ -1174,6 +1209,7 @@ class BleMeshProxyState:
             return False
 
         nid, enc_k, priv_k = k2(nk, b"\x00")
+        beacon_k = k1(nk, s1(b"nkbk"), b"id128\x01")
         net_id = k3(nk)
         aid = k4(ak)
 
@@ -1190,16 +1226,30 @@ class BleMeshProxyState:
         self.nid = nid
         self.enc_key = enc_k
         self.priv_key = priv_k
+        self.beacon_key = beacon_k
         self.network_id = net_id
         self.aid = aid
         self.iv_index = iv & 0xFFFFFFFF
         self.uni_address = uni & 0x7FFF
         self.ctl_group_address = int(grp) & 0xFFFF if isinstance(grp, int) else 0
         seeded = max(1, int(seq_seed) & 0x7FFFFF)
+        if watermark is not None and len(watermark) == 2:
+            wm_iv = int(watermark[0]) & 0xFFFFFFFF
+            wm_seq = int(watermark[1])
+            if wm_iv == self.iv_index and 0 < wm_seq < 0xFFFF00:
+                seeded = max(seeded, min(0xFFFF00, wm_seq + 64))
         if seeded > self.seq:
             self.seq = seeded
         self.keys_ready = True
         self.last_error = ""
+        mod = _crypto()
+        if mod is not None:
+            _cmac, cipher_cls, algorithms, modes, aesccm = mod
+            self._ecb_cipher = cipher_cls(algorithms.AES(self.priv_key), modes.ECB())
+            self._enc_ccm4 = aesccm(self.enc_key, tag_length=4)
+            self._enc_ccm8 = aesccm(self.enc_key, tag_length=8)
+            self._app_ccm4 = aesccm(self.app_key, tag_length=4)
+            self._app_ccm8 = aesccm(self.app_key, tag_length=8)
         return True
 
     def build_proxy_set_filter_blacklist(self, mtu: int = 23) -> list[bytes]:
@@ -1219,6 +1269,8 @@ class BleMeshProxyState:
             dst=0x0000,
             transport_pdu=cfg_pdu,
             is_proxy_config=True,
+            aesccm_obj=self._enc_ccm8,
+            ecb_cipher=self._ecb_cipher,
         )
         self.tx_pdus += 1
         return sar_encode(PROXY_MSG_CONFIG, net_pdu, mtu=mtu)
@@ -1243,6 +1295,7 @@ class BleMeshProxyState:
             dst=dst,
             access_payload=access_payload,
             aszmic=0,
+            aesccm_obj=self._app_ccm4,
         )
         chunks: list[bytes] = []
         if len(enc_access) <= 15:
@@ -1258,6 +1311,8 @@ class BleMeshProxyState:
                 src=self.uni_address,
                 dst=dst,
                 transport_pdu=lt_pdu,
+                aesccm_obj=self._enc_ccm4,
+                ecb_cipher=self._ecb_cipher,
             )
             self.tx_pdus += 1
             chunks.extend(sar_encode(PROXY_MSG_NETWORK, net_pdu, mtu=mtu))
@@ -1283,6 +1338,8 @@ class BleMeshProxyState:
                 src=self.uni_address,
                 dst=dst,
                 transport_pdu=lt_pdu,
+                aesccm_obj=self._enc_ccm4,
+                ecb_cipher=self._ecb_cipher,
             )
             self.tx_pdus += 1
             chunks.extend(sar_encode(PROXY_MSG_NETWORK, net_pdu, mtu=mtu))
@@ -1299,11 +1356,19 @@ class BleMeshProxyState:
         self.rx_pdus += 1
 
         if mtype == PROXY_MSG_BEACON:
-            if len(payload) >= 14 and payload[0] == 0x01 and payload[2:10] == self.network_id:
+            if (
+                len(payload) >= 22
+                and payload[0] == 0x01
+                and payload[2:10] == self.network_id
+                and len(self.beacon_key) == 16
+            ):
+                expected_auth = aes_cmac(self.beacon_key, payload[1:14])[:8]
+                if not hmac.compare_digest(expected_auth, payload[14:22]):
+                    return []
                 beacon_iv = struct.unpack(">I", payload[10:14])[0]
-                if beacon_iv >= self.iv_index:
+                if self.iv_index <= beacon_iv <= self.iv_index + 42:
                     self.iv_index = beacon_iv
-                return [{"kind": "mesh_beacon", "iv_index": self.iv_index}]
+                    return [{"kind": "mesh_beacon", "iv_index": self.iv_index}]
             return []
 
         if mtype == PROXY_MSG_CONFIG:
@@ -1314,6 +1379,8 @@ class BleMeshProxyState:
                 priv_key=self.priv_key,
                 iv_index=self.iv_index,
                 is_proxy_config=True,
+                aesccm_obj=self._enc_ccm8,
+                ecb_cipher=self._ecb_cipher,
             )
             if dec is not None and len(dec.transport_pdu) >= 4 and dec.transport_pdu[0] == PROXY_CFG_FILTER_STATUS:
                 ftype = dec.transport_pdu[1]
@@ -1329,6 +1396,8 @@ class BleMeshProxyState:
             enc_key=self.enc_key,
             priv_key=self.priv_key,
             iv_index=self.iv_index,
+            aesccm_obj=self._enc_ccm4,
+            ecb_cipher=self._ecb_cipher,
         )
         if dec is None or dec.ctl or not dec.transport_pdu:
             return []
@@ -1349,6 +1418,7 @@ class BleMeshProxyState:
                 dst=dec.dst,
                 enc_access=dec.transport_pdu[1:],
                 aszmic=0,
+                aesccm_obj=self._app_ccm4,
             )
             if access is None:
                 return []
@@ -1382,6 +1452,8 @@ class BleMeshProxyState:
                 seg_n=seg_n,
             )
             self._segs[key] = buf
+        elif seg_n != buf.seg_n or seg_o > buf.seg_n or szmic != buf.szmic or dec.dst != buf.dst:
+            return []
         buf.parts[seg_o] = dec.transport_pdu[4:]
         if len(buf.parts) < buf.seg_n + 1:
             return []
@@ -1395,6 +1467,7 @@ class BleMeshProxyState:
             dst=buf.dst,
             enc_access=full_enc,
             aszmic=buf.szmic,
+            aesccm_obj=self._app_ccm8 if buf.szmic else self._app_ccm4,
         )
         if access is None:
             return []

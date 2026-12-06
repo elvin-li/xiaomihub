@@ -36,6 +36,7 @@ for _p in (ROOT / "lib", ROOT / "lan", ROOT):
 
 import ble_config  # noqa: E402
 from loglimit import RateLimitedLog, flush_all, write_line  # noqa: E402
+from net import tcp_splice  # noqa: E402
 
 USAGE = """usage: ble_scanner.py   (takes no arguments)
 Passive Xiaomi 0xFE95 MiBeacon + optional Mesh 2.0 GATT Proxy scanner."""
@@ -54,13 +55,12 @@ PROV_CHAR_VERSION_UUID = "00000004-0000-1000-8000-00805f9b34fb"
 PROV_CHAR_CONTROL_UUID = "00000010-0000-1000-8000-00805f9b34fb"
 PROV_CHAR_SECURE_AUTH_UUID = "00000016-0000-1000-8000-00805f9b34fb"
 
-_DEDUP_WINDOW_S = 1.5
+_DEDUP_WINDOW_S = 10.0
 _MAX_DEDUP_ENTRIES = 512
 _RETRY_SLEEP_S = 10.0
-_CONFIG_POLL_S = 2.0
+_CONFIG_POLL_S = 5.0
 _STATUS_FLUSH_S = 30.0
-# `frames_tx` grows with every forwarded frame, so a write for it alone is the
-# one that used to happen every 30 s forever; it is refreshed this often instead.
+# `frames_tx` grows continuously; rate-limit counter-only status writes to this interval.
 _STATUS_FRAMES_S = 120.0
 # A changed state (error text, proxy link) is written at once unless the last
 # write was less than this long ago; then on the first tick after it. A proxy
@@ -86,10 +86,8 @@ def log(msg: str) -> None:
 
 
 _scan_log = RateLimitedLog(log, burst=10, window=60.0)
-# One reachable-but-failing Mesh proxy or provisioning target is retried every
-# reconnect_s (5 s minimum) and used to log two lines per retry. These four
-# allow one line per minute each; the window's count of suppressed lines is
-# logged when it closes. A success after failures gets one line of its own.
+# Rate-limit connect/disconnect retry chatter to one line per minute per class;
+# recovery logs its own line separately.
 _proxy_try_log = RateLimitedLog(log, burst=1, window=60.0)
 _proxy_end_log = RateLimitedLog(log, burst=1, window=60.0)
 _prov_try_log = RateLimitedLog(log, burst=1, window=60.0)
@@ -122,7 +120,9 @@ def _find_service_bytes(service_data: dict[str, bytes] | None, exact_uuid: str, 
     if not service_data:
         return None
     direct = service_data.get(exact_uuid)
-    if isinstance(direct, (bytes, bytearray)):
+    if type(direct) is bytes:
+        return direct
+    if isinstance(direct, bytearray):
         return bytes(direct)
     for uuid, raw in service_data.items():
         if needle in str(uuid).lower() and isinstance(raw, (bytes, bytearray)):
@@ -130,13 +130,10 @@ def _find_service_bytes(service_data: dict[str, bytes] | None, exact_uuid: str, 
     return None
 
 
-def extract_mibeacon_datagram(
-    service_data: dict[str, bytes] | None,
-    rssi: int,
+def _parse_mibeacon_raw(
+    data: bytes | None,
     fallback_mac: str = "",
-) -> tuple[str, int, bytes] | None:
-    """Extract `(mac, frame_cnt, udp_json_bytes)` from a BLE `service_data` dict."""
-    data = _find_service_bytes(service_data, FE95_SERVICE_UUID, "fe95")
+) -> tuple[str, int, int, bytes] | None:
     if data is None or len(data) < 5 or len(data) > 256:
         return None
     fctrl, pdid, cnt = struct.unpack_from("<HHB", data, 0)
@@ -149,14 +146,30 @@ def extract_mibeacon_datagram(
         mac = fallback_mac.upper()
     else:
         return None
+    return mac, pdid, cnt, data
+
+
+def _encode_mibeacon_payload(mac: str, pdid: int, rssi: int, data: bytes) -> bytes:
     rval = int(rssi) if isinstance(rssi, int) and not isinstance(rssi, bool) else -75
     if rval >= 0 or rval < -127:
         rval = -75
-    payload = json.dumps(
-        {"m": mac, "p": pdid, "r": rval, "d": data.hex()},
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return mac, cnt, payload
+    return f'{{"m":"{mac}","p":{int(pdid)},"r":{rval},"d":"{data.hex()}"}}'.encode("utf-8")
+
+
+def extract_mibeacon_datagram(
+    service_data: dict[str, bytes] | None,
+    rssi: int,
+    fallback_mac: str = "",
+) -> tuple[str, int, bytes] | None:
+    """Extract `(mac, frame_cnt, udp_json_bytes)` from a BLE `service_data` dict."""
+    parsed = _parse_mibeacon_raw(
+        _find_service_bytes(service_data, FE95_SERVICE_UUID, "fe95"),
+        fallback_mac=fallback_mac,
+    )
+    if parsed is None:
+        return None
+    mac, pdid, cnt, data = parsed
+    return mac, cnt, _encode_mibeacon_payload(mac, pdid, rssi, data)
 
 
 def extract_mesh_proxy_service_data(service_data: dict[str, bytes] | None) -> bytes | None:
@@ -189,8 +202,8 @@ class FrameDeduplicator:
         if len(self._seen) >= _MAX_DEDUP_ENTRIES:
             cutoff = now - self._window_s
             self._seen = {k: ts for k, ts in self._seen.items() if ts >= cutoff}
-            if len(self._seen) >= _MAX_DEDUP_ENTRIES:
-                self._seen.clear()
+            while len(self._seen) >= _MAX_DEDUP_ENTRIES:
+                self._seen.pop(next(iter(self._seen)), None)
         self._seen[key] = now
         return True
 
@@ -201,10 +214,11 @@ def _pick_best_proxy(
     rssi_min: int,
     name_filter: str,
     now: float,
+    cooldown: dict[str, float] | None = None,
 ) -> tuple[str, object, int] | None:
     """Select the strongest fresh matching `0x1828` GATT Proxy candidate."""
     filt = name_filter.strip().lower()
-    best: tuple[int, str, object] | None = None
+    best: tuple[int, int, str, object] | None = None
     for key, (dev, name, rssi, seen) in list(proxies.items()):
         if (now - seen) > _PROXY_STALE_S:
             proxies.pop(key, None)
@@ -213,11 +227,31 @@ def _pick_best_proxy(
             continue
         if filt and filt not in name.lower() and filt not in key.lower():
             continue
-        if best is None or rssi > best[0]:
-            best = (rssi, key, dev)
+        ready = 0 if (cooldown is not None and cooldown.get(key, 0.0) > now) else 1
+        cand = (ready, rssi, key, dev)
+        if best is None or cand[:2] > best[:2]:
+            best = cand
     if best is None:
         return None
-    return best[1], best[2], best[0]
+    return best[2], best[3], best[1]
+
+
+def _install_cb_service_data_filter(scanner: object) -> None:
+    """Drop advertisements lacking `kCBAdvDataServiceData` before Bleak object allocation."""
+    backend = getattr(scanner, "_backend", None)
+    manager = getattr(backend, "_manager", None)
+    cb_map = getattr(manager, "callbacks", None)
+    if not isinstance(cb_map, dict) or not cb_map:
+        return
+    for key, orig_cb in list(cb_map.items()):
+        if callable(orig_cb) and not getattr(orig_cb, "_xh_sd_filtered", False):
+
+            def _filtered(p, a, r, _orig=orig_cb):
+                if a.get("kCBAdvDataServiceData"):
+                    _orig(p, a, r)
+
+            _filtered._xh_sd_filtered = True  # type: ignore[attr-defined]
+            cb_map[key] = _filtered
 
 
 def _trim_seen_devices(scanner: object) -> int:
@@ -288,20 +322,27 @@ async def _get_or_wake(queue: "asyncio.Queue", wake: asyncio.Event):
     with no await in between, so a change that set it earlier is already seen.
     """
     wake.clear()
+    try:
+        return queue.get_nowait()
+    except asyncio.QueueEmpty:
+        pass
     getter = asyncio.ensure_future(queue.get())
     waker = asyncio.ensure_future(wake.wait())
     try:
         await asyncio.wait({getter, waker}, return_when=asyncio.FIRST_COMPLETED)
         return getter.result() if getter.done() else None
     finally:
-        getter.cancel()
-        waker.cancel()
+        for task in (getter, waker):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(getter, waker, return_exceptions=True)
 
 
 async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target: tuple[str, int]) -> None:
     from bleak import BleakClient, BleakScanner  # type: ignore[import-not-found]
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setblocking(False)
     dedup = FrameDeduplicator()
     forwarded = 0
     cfg = ble_config.load_config()
@@ -326,12 +367,13 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
     prov_cmd_queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=64)
     status_dirty = True
     fwd_log_ts: float | None = None
-    # One Event per open GATT session (Proxy tx loop, provisioning relay). Set whenever a flag the
-    # session loops used to poll once a second changes (gateway link, prov flag, config), so they
-    # can block on their queue instead of waking up to look.
+    # One Event per open GATT session (Proxy tx loop, provisioning relay), signaled whenever gateway
+    # link, provisioning, or config state changes so sessions can wait cleanly on their queue.
     mesh_wake: set[asyncio.Event] = set()
+    proxy_ready_ev = asyncio.Event()
 
     def _wake_sessions() -> None:
+        proxy_ready_ev.set()
         for ev in list(mesh_wake):
             ev.set()
 
@@ -354,33 +396,52 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
 
         # Layer 1 + Mesh discovery: passive 0xFE95 MiBeacon forwarding
         if fe95_raw is not None:
-            item = extract_mibeacon_datagram({FE95_SERVICE_UUID: fe95_raw}, rval, fallback_mac=addr)
-            if item is not None:
-                mac, cnt, dgram = item
-                if cfg["mesh_enabled"] and cfg.get("mesh_prov_enabled"):
-                    if len(fe95_devices) >= _MAX_FE95_DEVS and mac not in fe95_devices:
-                        oldest_m = min(fe95_devices, key=lambda k: fe95_devices[k][1])
-                        fe95_devices.pop(oldest_m, None)
-                    fe95_devices[mac] = (dev, now)
-                if dedup.allow(mac, cnt, now):
-                    try:
-                        sock.sendto(dgram, target)
-                        forwarded += 1
-                        if fwd_log_ts is None or (now - fwd_log_ts) >= _FORWARD_LOG_S:
-                            fwd_log_ts = now
-                            _scan_log(f"forwarded {forwarded} MiBeacon frames -> {target[0]}:{target[1]}")
-                    except OSError:
-                        pass
+            prov_on = bool(cfg["mesh_enabled"] and cfg.get("mesh_prov_enabled"))
+            if not prov_on and rval < int(cfg.get("rssi_min", -92)):
+                fe95_raw = None
+            elif (
+                not prov_on
+                and 11 <= len(fe95_raw) <= 256
+                and (fe95_raw[0] & 0x10)
+                and not dedup.allow(fe95_raw[5:11], fe95_raw[4], now)  # type: ignore[arg-type]
+            ):
+                fe95_raw = None
+            if fe95_raw is not None:
+                parsed = _parse_mibeacon_raw(fe95_raw, fallback_mac=addr)
+                if parsed is not None:
+                    mac, pdid, cnt, raw_bytes = parsed
+                    if prov_on:
+                        if len(fe95_devices) >= _MAX_FE95_DEVS and mac not in fe95_devices:
+                            oldest_m = min(fe95_devices, key=lambda k: fe95_devices[k][1])
+                            fe95_devices.pop(oldest_m, None)
+                        fe95_devices[mac] = (dev, now)
+                        allowed = dedup.allow(mac, cnt, now)
+                    elif fe95_raw[0] & 0x10:
+                        allowed = True
+                    else:
+                        allowed = dedup.allow(mac, cnt, now)
+                    if allowed:
+                        dgram = _encode_mibeacon_payload(mac, pdid, rval, raw_bytes)
+                        try:
+                            sock.sendto(dgram, target)
+                            forwarded += 1
+                            if fwd_log_ts is None or (now - fwd_log_ts) >= _FORWARD_LOG_S:
+                                fwd_log_ts = now
+                                _scan_log(f"forwarded {forwarded} MiBeacon frames -> {target[0]}:{target[1]}")
+                        except OSError:
+                            pass
 
         # Layer 2: passive 0x1828 Mesh Proxy discovery (verified against k3(NetKey))
-        if psvc is not None and len(psvc) >= 9:
-            if match_network_id(psvc, mesh_state["net_id"]):  # type: ignore[arg-type]
+        if psvc is not None and len(psvc) >= 9 and match_network_id(psvc, mesh_state["net_id"]):  # type: ignore[arg-type]
                 name = getattr(dev, "name", "") or getattr(adv, "local_name", "") or ""
                 pkey = addr or name or str(id(dev))
-                if len(proxies) >= _MAX_PROXIES and pkey not in proxies:
+                is_new = pkey not in proxies
+                if len(proxies) >= _MAX_PROXIES and is_new:
                     oldest = min(proxies, key=lambda k: proxies[k][3])
                     proxies.pop(oldest, None)
                 proxies[pkey] = (dev, name, rval, now)
+                if is_new:
+                    proxy_ready_ev.set()
 
     async def _mesh_bridge_task() -> None:
         """Maintain loopback TCP :15434 session with `ot/ble_gateway.py` ONLY when Mesh 2.0 is ON."""
@@ -398,31 +459,44 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                     asyncio.open_connection(mesh_target[0], mesh_target[1]),
                     timeout=3.0,
                 )
+                bsock = writer.get_extra_info("socket")
+                if bsock is not None:
+                    tcp_splice.tune_socket(bsock, keepalive=True, nodelay=True)
                 log(f"Mesh 2.0 bridge connected -> {mesh_target[0]}:{mesh_target[1]}")
 
-                async def _writer_loop() -> None:
-                    assert writer is not None
+                async def _writer_loop(w: asyncio.StreamWriter | None = writer) -> None:
+                    assert w is not None
                     # Ends when the reader loop below cancels it; stop / mesh off cancel the whole bridge task.
                     while True:
                         msg = await rx_queue.get()
-                        writer.write((json.dumps(msg, separators=(",", ":")) + "\n").encode("utf-8"))
-                        await writer.drain()
+                        lines = [(json.dumps(msg, separators=(",", ":")) + "\n").encode("utf-8")]
+                        for _ in range(15):
+                            try:
+                                nxt = rx_queue.get_nowait()
+                            except asyncio.QueueEmpty:
+                                break
+                            lines.append((json.dumps(nxt, separators=(",", ":")) + "\n").encode("utf-8"))
+                        w.write(b"".join(lines))
+                        await w.drain()
 
                 wtask = asyncio.create_task(_writer_loop())
-                rbuf = b""
+                rbuf = bytearray()
                 try:
                     while True:
                         chunk = await reader.read(4096)
                         if not chunk:
                             break
-                        rbuf += chunk
+                        rbuf.extend(chunk)
                         if len(rbuf) > 16384:
-                            rbuf = b""
+                            rbuf.clear()
                             continue
-                        while b"\n" in rbuf:
-                            nl = rbuf.index(b"\n")
-                            raw_line = rbuf[:nl]
-                            rbuf = rbuf[nl + 1 :]
+                        pos = 0
+                        while True:
+                            nl = rbuf.find(b"\n", pos)
+                            if nl < 0:
+                                break
+                            raw_line = bytes(rbuf[pos:nl])
+                            pos = nl + 1
                             try:
                                 obj = json.loads(raw_line.decode("utf-8"))
                             except (UnicodeDecodeError, json.JSONDecodeError):
@@ -466,6 +540,8 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                                     prov_cmd_queue.put_nowait(obj)
                                 except asyncio.QueueFull:
                                     pass
+                        if pos:
+                            del rbuf[:pos]
                 finally:
                     wtask.cancel()
                     try:
@@ -478,7 +554,7 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                 mesh_state["gw_enabled"] = False
                 mesh_state["prov_enabled"] = False
                 _wake_sessions()
-                for q in (tx_queue, prov_cmd_queue):
+                for q in (tx_queue, rx_queue, prov_cmd_queue):
                     while not q.empty():
                         try:
                             q.get_nowait()
@@ -499,13 +575,20 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
             failed_sessions[kind] = 0
             log(f"{what} connected again after {n} failed attempt(s)")
 
+    proxy_cooldown: dict[str, float] = {}
+
     async def _gatt_proxy_task() -> None:
         """Connect to one verified `0x1828` GATT Proxy node ONLY while `mesh_enabled=True`."""
         while not stop.is_set() and (cfg["enabled"] or cfg["mesh_enabled"]):
             if not (cfg["mesh_enabled"] and mesh_state["gw_enabled"] and mesh_state["net_id"]):
                 mesh_state["connected"] = False
                 mesh_state["proxy_rssi"] = 0
-                await asyncio.sleep(1.0)
+                proxy_ready_ev.clear()
+                if not (cfg["mesh_enabled"] and mesh_state["gw_enabled"] and mesh_state["net_id"]):
+                    try:
+                        await asyncio.wait_for(proxy_ready_ev.wait(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        pass
                 continue
 
             now = time.monotonic()
@@ -514,6 +597,7 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                 rssi_min=int(mesh_state["rssi_min"]),  # type: ignore[arg-type]
                 name_filter=str(mesh_state["filter"] or ""),
                 now=now,
+                cooldown=proxy_cooldown,
             )
             if picked is None:
                 try:
@@ -528,7 +612,11 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                     )
                 except asyncio.QueueFull:
                     pass
-                await asyncio.sleep(2.0)
+                proxy_ready_ev.clear()
+                try:
+                    await asyncio.wait_for(proxy_ready_ev.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    pass
                 continue
 
             _pkey, dev, prssi = picked
@@ -536,9 +624,9 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
             tx_wake = asyncio.Event()
             mesh_wake.add(tx_wake)
 
-            def _on_disc(_client) -> None:
-                disconnected.set()
-                tx_wake.set()
+            def _on_disc(_client, ev: asyncio.Event = disconnected, wk: asyncio.Event = tx_wake) -> None:
+                ev.set()
+                wk.set()
 
             def _on_notify(_sender, data: bytearray) -> None:
                 try:
@@ -583,6 +671,8 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                 mesh_state["error"] = f"{type(exc).__name__}: {exc}"[:160]
                 _proxy_end_log(f"Mesh 2.0 GATT Proxy session ended: {mesh_state['error']}")
                 failed_sessions["proxy"] += 1
+                proxies.pop(_pkey, None)
+                proxy_cooldown[_pkey] = time.monotonic() + max(15.0, float(mesh_state["reconnect_s"]))  # type: ignore[arg-type]
             finally:
                 mesh_wake.discard(tx_wake)
                 mesh_state["connected"] = False
@@ -600,7 +690,9 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                     pass
 
             if cfg["mesh_enabled"] and not stop.is_set():
-                wait_s = max(5, int(mesh_state["reconnect_s"]))  # type: ignore[arg-type]
+                now_w = time.monotonic()
+                has_other = any(proxy_cooldown.get(k, 0.0) <= now_w for k in proxies)
+                wait_s = 1 if has_other else max(5, int(mesh_state["reconnect_s"]))  # type: ignore[arg-type]
                 for _ in range(wait_s):
                     if stop.is_set() or not cfg["mesh_enabled"]:
                         break
@@ -636,9 +728,9 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
             prov_wake = asyncio.Event()
             mesh_wake.add(prov_wake)
 
-            def _on_prov_disc(_client) -> None:
-                disc_evt.set()
-                prov_wake.set()
+            def _on_prov_disc(_client, ev: asyncio.Event = disc_evt, wk: asyncio.Event = prov_wake) -> None:
+                ev.set()
+                wk.set()
 
             def _make_notify_cb(cname: str):
                 def _cb(_sender, data: bytearray) -> None:
@@ -741,6 +833,7 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
         await _sync_mesh_tasks(bool(cfg["mesh_enabled"]))
         scanner = BleakScanner(detection_callback=on_adv)
         async with scanner:
+            _install_cb_service_data_filter(scanner)
             log(f"CoreBluetooth/BlueZ passive scan active -> {target[0]}:{target[1]}")
             last_cfg_ts = time.monotonic()
             gate = _StatusGate()
@@ -748,7 +841,8 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                 await asyncio.sleep(1.0)
                 _trim_seen_devices(scanner)
                 now = time.monotonic()
-                if (now - last_cfg_ts) >= _CONFIG_POLL_S:
+                cfg_poll_s = 2.0 if cfg.get("mesh_prov_enabled") else _CONFIG_POLL_S
+                if (now - last_cfg_ts) >= cfg_poll_s:
                     last_cfg_ts = now
                     prev_mesh = bool(cfg["mesh_enabled"])
                     prev_prov = bool(cfg.get("mesh_prov_enabled"))
@@ -797,10 +891,11 @@ def serve_forever(stop: threading.Event | None = None) -> int:
     mesh_target = _mesh_endpoint()
     idle_logged = False
     missing_logged = False
+    bleak_ok = importlib.util.find_spec("bleak") is not None
+    last_bleak_probe = time.monotonic()
     try:
         while not evt.is_set():
             cfg = ble_config.load_config()
-            bleak_ok = importlib.util.find_spec("bleak") is not None
             if not (cfg["enabled"] or cfg["mesh_enabled"]):
                 if not idle_logged:
                     ble_config.write_scanner_status(
@@ -813,6 +908,11 @@ def serve_forever(stop: threading.Event | None = None) -> int:
                     idle_logged = True
                 evt.wait(_CONFIG_POLL_S)
                 continue
+
+            now_b = time.monotonic()
+            if not bleak_ok and (now_b - last_bleak_probe) >= 60.0:
+                last_bleak_probe = now_b
+                bleak_ok = importlib.util.find_spec("bleak") is not None
 
             idle_logged = False
             if not bleak_ok:

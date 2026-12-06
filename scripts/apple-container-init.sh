@@ -13,7 +13,7 @@ if [ -z "${XIAOMIHUB_CONFIG:-}" ] && [ -f "$ROOT/hub.local.yaml" ]; then
   export XIAOMIHUB_CONFIG="$ROOT/hub.local.yaml"
 fi
 LOGDIR="$ROOT/data/log"
-mkdir -p "$LOGDIR" "$ROOT/external"
+mkdir -p "$LOGDIR" "$ROOT/data/local" "$ROOT/external"
 
 # Routine log lines live in RAM, important ones are appended to $LOGDIR by
 # supervisor.py (lib/loglines.py). PID 1's stdout/stderr therefore go to a file
@@ -106,6 +106,11 @@ if [ -n "$_nat_cidr" ] && [ -n "$_nat_gw" ] && ip -4 addr show dev eth0 2>/dev/n
   ip route add default via "$_nat_gw" dev eth0 2>/dev/null || true
 fi
 printf 'secondary\n' > "$ROOT/data/local/gw_role"
+if [ -d /dev/shm ] && [ -w /dev/shm ]; then
+  mkdir -p /dev/shm/miio_ot
+  rm -rf /tmp/miio_ot
+  ln -sfn /dev/shm/miio_ot /tmp/miio_ot
+fi
 
 export XIAOMIHUB_ROOT="$ROOT"
 export XIAOMIHUB_LIB="$ROOT/lib"
@@ -122,6 +127,9 @@ export XH_MIIO_SPEC_RESPONDER="${XH_MIIO_SPEC_RESPONDER:-1}"
 export XH_NATIVE_OTA_HANDLER="${XH_NATIVE_OTA_HANDLER:-1}"
 export PYTHONDONTWRITEBYTECODE="1"
 export MALLOC_ARENA_MAX="2"
+if [ -n "$RAMLOG_DIR" ]; then
+  export XH_BLE_GW_STATUS_PATH="$RAMLOG_DIR/ble-gateway-status.json"
+fi
 
 # stdout goes to the RAM file; stderr stays on the disk log until supervisor.py has
 # installed lib/loglines (then it moves stderr to the RAM file too), so an error

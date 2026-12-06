@@ -98,19 +98,6 @@ def _env_flag(name: str) -> bool:
     return _env(name).lower() in _TRUE_FLAGS
 
 
-def _safe(value, limit: int = 64) -> str:
-    if isinstance(value, str):
-        text = value
-    elif isinstance(value, int) and not isinstance(value, bool):
-        text = str(value)
-    else:
-        text = type(value).__name__
-    text = _CTRL_RE.sub(".", text)
-    if len(text) > limit:
-        text = text[:limit] + "..."
-    return text or "?"
-
-
 def _secret_values(store: IdentityStore | None) -> tuple[str, ...]:
     found: set[str] = set()
     if store is not None:
@@ -204,11 +191,10 @@ def _client_addr() -> tuple[str, int]:
 
 
 def _mesh_id() -> str:
-    """CAP DEVICE_ID (UUID). Garbage XH_MESH_ID used to win over hub.yaml.
+    """CAP DEVICE_ID (UUID). Rejects non-UUID XH_MESH_ID so hub.yaml wins cleanly.
 
-    vendor miio_bind.sh mesh_id is the live CAP's DEVICE_ID. A non-UUID
-    env value was returned as-is and never fell through to
-    production.mesh_device_id, so bind_v2 joined an invented mesh.
+    vendor miio_bind.sh mesh_id is the live CAP's DEVICE_ID; invalid env values
+    fall through to production.mesh_device_id instead of joining a bogus mesh.
     """
     env = _as_uuid(_env("XH_MESH_ID"))
     if env:
@@ -422,8 +408,7 @@ def build_payload(
     mac = info.get("mac") if isinstance(info.get("mac"), str) else ""
     mac = (mac or "").strip()
     if isinstance(mesh_id, str):
-        # Explicit empty stays empty (tests / skip). Non-empty must be a
-        # UUID; garbage used to go on the wire as mesh_id.
+        # Empty string stays empty (tests / skip); non-empty must parse as UUID.
         mid = mesh_id.strip()
         if mid:
             mid = _as_uuid(mid)

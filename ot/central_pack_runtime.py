@@ -28,7 +28,6 @@ import shutil
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -41,7 +40,8 @@ for _p in (ROOT / "lib", ROOT / "lan", ROOT / "ot", ROOT):
 import central_secondary  # noqa: E402
 import hubconf  # noqa: E402
 import lanplane  # noqa: E402
-from loglimit import write_line  # noqa: E402
+from loglimit import KeyedRateLimiter, write_line  # noqa: E402
+import safeio  # noqa: E402
 
 USAGE = """usage: central_pack_runtime.py   (takes no arguments)
 Supervises official central_software_pack Secondary sync and Primary failover."""
@@ -108,19 +108,13 @@ def log(msg: str) -> None:
 
 
 _LOG_EVERY_S = 30.0
-_log_last: dict[str, float] = {}
+_log_rl = KeyedRateLimiter(lambda msg: log(msg), max_keys=256)
+_log_last = _log_rl._last
 
 
 def log_limited(key: str, msg: str, every: float = _LOG_EVERY_S) -> None:
     """`log()` at most once per `every` seconds for each `key`."""
-    now = time.monotonic()
-    last = _log_last.get(key)
-    if last is not None and now - last < every:
-        return
-    if len(_log_last) > 256:
-        _log_last.clear()
-    _log_last[key] = now
-    log(msg)
+    _log_rl(key, msg, every)
 
 
 class RestartBackoff:
@@ -176,49 +170,11 @@ def _data_dir() -> Path:
 
 
 def _read_bytes_nofollow(path: Path, limit: int = 65536) -> bytes:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError:
-        return b""
-    try:
-        return os.read(fd, limit)
-    except OSError:
-        return b""
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+    return safeio.read_bytes_capped(path, limit) or b""
 
 
 def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o644) -> None:
-    if path.is_symlink():
-        raise OSError(f"refusing symlink target: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-    try:
-        os.chmod(fd, mode)
-        view = memoryview(data)
-        while view:
-            n = os.write(fd, view)
-            if n <= 0:
-                raise OSError("short write")
-            view = view[n:]
-        os.close(fd)
-        fd = -1
-        os.replace(tmp, path)
-    except BaseException:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    safeio.atomic_write_bytes(path, data, mode=mode, sync=False)
 
 
 def is_available(rootfs: Path | None = None, root: Path | None = None) -> bool:
@@ -298,7 +254,7 @@ def patch_stunnel_conf(rootfs: Path, stunnel_port: int = STUNNEL_PORT) -> None:
         _atomic_write_bytes(conf, updated.encode("utf-8"), 0o644)
 
 
-def install_netstat_shim(rootfs: Path, stunnel_port: int = STUNNEL_PORT, rsync_port: int = RSYNC_PORT) -> None:
+def install_netstat_shim(rootfs: Path) -> None:
     """Ensure chroot `netstat -nltp` reports real daemon names for any `qemu-arm` process (e.g. `file_sync_primary`)."""
     if not (rootfs / "bin" / "busybox").exists():
         return
@@ -439,13 +395,14 @@ def _patch_mosq_plugin_if_present(rootfs: Path, data_dir: Path) -> None:
     ca_raw = _read_bytes_nofollow(data_dir / "local" / "central_service" / "ca.crt", 8192)
     if ca_raw:
         try:
-            from cryptography import x509
+            import ssl
 
-            cert = x509.load_pem_x509_certificate(ca_raw)
-            if "Mijia Root" in cert.issuer.rfc4514_string():
+            der = ssl.PEM_cert_to_DER_cert(ca_raw.decode("ascii", "ignore"))
+            if b"Mijia Root" in der:
                 return
         except Exception:
-            pass
+            if b"Mijia Root" in ca_raw:
+                return
     try:
         spec = importlib.util.spec_from_file_location("_xh_patch_mosq", str(patcher_path))
         if spec is None or spec.loader is None:
@@ -487,7 +444,7 @@ def prepare_rootfs(rootfs: Path, data_dir: Path, lan_ip: str) -> None:
     _atomic_write_bytes(rootfs / "etc" / "platform.conf", build_platform_conf(lan_ip, prio, model), 0o644)
 
     patch_stunnel_conf(rootfs, STUNNEL_PORT)
-    install_netstat_shim(rootfs, STUNNEL_PORT, RSYNC_PORT)
+    install_netstat_shim(rootfs)
 
     gw_path = rootfs / "usr" / "bin" / "gw_runlevel"
     if gw_path.parent.is_dir() and not gw_path.is_symlink():
@@ -536,6 +493,8 @@ def _start_native_mips_broker(rootfs: Path) -> subprocess.Popen:
     conf_text = (
         "user root\n"
         "per_listener_settings true\n"
+        "persistence false\n"
+        "sys_interval 0\n"
         f"listener 0 {sock_path}\n"
         "allow_anonymous true\n"
         f"listener {MIPS_PORT} 127.0.0.1\n"
@@ -608,8 +567,8 @@ class RunlevelSupervisor:
         self.chroot_env = dict(chroot_env)
         self.current_level = "none"
         self.procs: dict[str, subprocess.Popen] = {}
-        self._FallbackRsync: subprocess.Popen | None = None
         self.backoff = RestartBackoff()
+        self._present_cache: dict[str, bool] = {}
 
     def _spawn_service(self, name: str, stop: threading.Event) -> subprocess.Popen | None:
         rfs = self.rootfs
@@ -690,8 +649,8 @@ class RunlevelSupervisor:
                 )
             except (subprocess.TimeoutExpired, OSError) as exc:
                 log_limited("autolocal-upgrader", f"autolocal_upgrader.sh did not finish: {exc!r}; starting autoLocal_service anyway")
-            (self.data_dir / "local" / "autoLocal" / "log").mkdir(parents=True, exist_ok=True)
-            cmd = _chroot_cmd(rfs, "/usr/bin/autoLocal_service", "--logPath", "/data/local/autoLocal/log")
+            (rfs / "tmp" / "autoLocal" / "log").mkdir(parents=True, exist_ok=True)
+            cmd = _chroot_cmd(rfs, "/usr/bin/autoLocal_service", "--logPath", "/tmp/autoLocal/log")
         elif name == "autowebconfig_service":
             cmd = _chroot_cmd(rfs, "/usr/bin/autoWebConfig_service")
         elif name == "fds_backup_service":
@@ -708,6 +667,16 @@ class RunlevelSupervisor:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+
+    def _service_present(self, name: str) -> bool:
+        cached = self._present_cache.get(name)
+        if cached is not None:
+            return cached
+        present = True
+        if name == "fds_backup_service":
+            present = (self.rootfs / "usr" / "bin" / "fds_backup_service").is_file()
+        self._present_cache[name] = present
+        return present
 
     def _spawn_guarded(self, name: str, stop: threading.Event) -> subprocess.Popen | None:
         """`_spawn_service` that never raises: a failed start is logged and retried with backoff."""
@@ -733,6 +702,8 @@ class RunlevelSupervisor:
         for name in target:
             if stop.is_set():
                 break
+            if not self._service_present(name):
+                continue
             existing = self.procs.get(name)
             if existing is not None and existing.poll() is None:
                 continue
@@ -752,6 +723,8 @@ class RunlevelSupervisor:
         for name in target:
             if stop.is_set():
                 break
+            if not self._service_present(name):
+                continue
             proc = self.procs.get(name)
             if proc is not None and proc.poll() is None:
                 self.backoff.note_alive(name, now)
@@ -800,6 +773,8 @@ def _run_pack(evt: threading.Event, rootfs: Path, data_dir: Path, did: str, lan_
         "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
         "HOME": "/root",
         "TZ": "Asia/Shanghai",
+        "MALLOC_ARENA_MAX": "1",
+        "MALLOC_TRIM_THRESHOLD_": "65536",
     }
     sup = RunlevelSupervisor(rootfs, data_dir, did, chroot_env)
     # The broker, syslogd and property_service are what every vendor service
@@ -807,9 +782,7 @@ def _run_pack(evt: threading.Event, rootfs: Path, data_dir: Path, did: str, lan_
     # PSK, the upgrader) that the 300 s cap of the per-service gate is for.
     gate = RestartBackoff(cap=30.0)
 
-    try:
-        mips_proc = _start_native_mips_broker(rootfs)
-        sock_file = rootfs / "tmp" / "mosquitto.sock"
+    def _chmod_mips_sock(sock_file: Path) -> None:
         deadline = time.monotonic() + 5.0
         while not sock_file.exists() and time.monotonic() < deadline and not evt.is_set():
             evt.wait(0.05)
@@ -817,6 +790,11 @@ def _run_pack(evt: threading.Event, rootfs: Path, data_dir: Path, did: str, lan_
             os.chmod(sock_file, 0o777)
         except OSError:
             pass
+
+    try:
+        mips_proc = _start_native_mips_broker(rootfs)
+        sock_file = rootfs / "tmp" / "mosquitto.sock"
+        _chmod_mips_sock(sock_file)
 
         syslog_proc = _start_native_syslogd(rootfs, chroot_env)
         prop_proc = _spawn_chroot_property_service(rootfs, chroot_env)
@@ -879,15 +857,11 @@ def _run_pack(evt: threading.Event, rootfs: Path, data_dir: Path, did: str, lan_
 
         def start_mips() -> subprocess.Popen:
             new = _start_native_mips_broker(rootfs)
-            try:
-                os.chmod(sock_file, 0o777)
-            except OSError:
-                pass
+            _chmod_mips_sock(sock_file)
             return new
 
-        last_reap = time.monotonic()
         last_role_sig: tuple[int, int] | None = None
-        while not evt.wait(0.5):
+        while not evt.wait(3.0):
             try:
                 try:
                     rst = role_file.stat()
@@ -901,20 +875,17 @@ def _run_pack(evt: threading.Event, rootfs: Path, data_dir: Path, did: str, lan_
                         log(f"active gw_role -> {role_raw}")
                         sup.apply_level(role_raw, evt)
 
-                now = time.monotonic()
-                if now - last_reap >= 2.0:
-                    last_reap = now
-                    mips_proc = restart_if_dead("mips_broker", mips_proc, "native mips_broker", start_mips)
-                    syslog_proc = restart_if_dead(
-                        "syslogd", syslog_proc, "syslogd", lambda: _start_native_syslogd(rootfs, chroot_env)
-                    )
-                    prop_proc = restart_if_dead(
-                        "property_service",
-                        prop_proc,
-                        "property_service",
-                        lambda: _spawn_chroot_property_service(rootfs, chroot_env),
-                    )
-                    sup.reap_and_restart(evt)
+                mips_proc = restart_if_dead("mips_broker", mips_proc, "native mips_broker", start_mips)
+                syslog_proc = restart_if_dead(
+                    "syslogd", syslog_proc, "syslogd", lambda: _start_native_syslogd(rootfs, chroot_env)
+                )
+                prop_proc = restart_if_dead(
+                    "property_service",
+                    prop_proc,
+                    "property_service",
+                    lambda: _spawn_chroot_property_service(rootfs, chroot_env),
+                )
+                sup.reap_and_restart(evt)
             except Exception as exc:  # noqa: BLE001 - one bad iteration must not stop the pack
                 log_limited("pack-loop", f"pack loop iteration failed: {exc!r}")
     finally:

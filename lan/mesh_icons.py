@@ -41,6 +41,7 @@ import ipaddress
 import os
 import posixpath
 import re
+import stat
 import sys
 import threading
 from http.client import HTTPConnection
@@ -114,6 +115,8 @@ from loglimit import (  # noqa: E402,F811
     flush_all,
     write_line,
 )
+import safeio  # noqa: E402
+from net.wake_loop import WakeableHTTPServerMixin  # noqa: E402
 
 GATE = "cab_meshd_join"
 PREFIX = "/xiaoqiang/web/img/icons/"
@@ -377,17 +380,21 @@ class _ProxyRefuse(Exception):
 MAX_CONNECTIONS = 32
 
 
-class IconServer(ThreadingHTTPServer):
+class IconServer(WakeableHTTPServerMixin, ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
     request_queue_size = 128
-    timeout = 0.25
     max_connections = MAX_CONNECTIONS
 
     def __init__(self, *args, **kwargs):
         self._live_lock = threading.Lock()
         self._live = 0
-        super().__init__(*args, **kwargs)
+        self._init_wake()
+        try:
+            super().__init__(*args, **kwargs)
+        except BaseException:
+            self._close_wake()
+            raise
 
     def process_request(self, request, client_address):
         with self._live_lock:
@@ -415,6 +422,31 @@ class IconServer(ThreadingHTTPServer):
                 self._live = max(0, self._live - 1)
 
 
+_PNG_CACHE_LOCK = threading.Lock()
+_PNG_CACHE: dict[str, tuple[tuple[int, int, int], bytes, str]] = {}
+
+
+def _cached_icon(name: str, path: Path) -> tuple[bytes, str] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_ICON_BYTES:
+        return None
+    sig = (st.st_ino, int(st.st_mtime_ns), st.st_size)
+    with _PNG_CACHE_LOCK:
+        hit = _PNG_CACHE.get(name)
+        if hit is not None and hit[0] == sig:
+            return hit[1], hit[2]
+    body = safeio.read_bytes_capped(path, _MAX_ICON_BYTES, follow_symlinks=True, nonblock=True)
+    if body is None:
+        return None
+    etag = f'"{int(st.st_mtime_ns):x}-{st.st_size:x}"'
+    with _PNG_CACHE_LOCK:
+        _PNG_CACHE[name] = (sig, body, etag)
+    return body, etag
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 5
@@ -427,13 +459,21 @@ class Handler(BaseHTTPRequestHandler):
         # Stock send_error traces to stderr; keep it on the bounded logger.
         request_log(_safe_line(fmt % args))
 
-    def _send(self, code: int, body: bytes = b"",
-              content_type: str | None = None) -> None:
+    def _send(
+        self,
+        code: int,
+        body: bytes = b"",
+        content_type: str | None = None,
+        *,
+        headers: tuple[tuple[str, str], ...] = (),
+    ) -> None:
         try:
             self.send_response(code)
             if content_type:
                 self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
+            for k, v in headers:
+                self.send_header(k, v)
             self.send_header("Connection", "close")
             self.end_headers()
             if body and self.command != "HEAD":
@@ -535,18 +575,18 @@ class Handler(BaseHTTPRequestHandler):
                 request_log(f"icon file missing: {name}")
                 self._not_found()
                 return
-            try:
-                with open(path, "rb") as fh:
-                    body = fh.read(_MAX_ICON_BYTES + 1)
-            except OSError:
-                request_log(f"icon file unreadable: {name}")
+            cached = _cached_icon(name, path)
+            if cached is None:
+                request_log(f"icon file unreadable or over {_MAX_ICON_BYTES} bytes: {name}")
                 self._not_found()
                 return
-            if len(body) > _MAX_ICON_BYTES:
-                request_log(f"icon file over {_MAX_ICON_BYTES} bytes: {name}")
-                self._not_found()
+            body, etag = cached
+            hdrs = (("ETag", etag), ("Cache-Control", "public, max-age=3600"))
+            inm = (self.headers.get("If-None-Match") or "").strip()
+            if inm == etag:
+                self._send(304, headers=hdrs)
                 return
-            self._send(200, body, "image/png")
+            self._send(200, body, "image/png", headers=hdrs)
             request_log(f"served {name}")
             return
         if luci_target(self.path):

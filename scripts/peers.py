@@ -16,11 +16,9 @@ and LAN-local onto a host nobody asked about, and report *that* host's status
 as production.host's. A refused redirect is reported as the 3xx it is.
 
 Each check costs the wall clock it advertises, counted from before the name
-lookup: the numbers here used to be socket timeouts, which bound one connect
-attempt and one recv rather than the check, so a host named rather than
-addressed (a spelling both production.host and --host accept) or a peer that
-trickles its status line could hold a "1.5s" probe open for as long as it
-liked. See `_connect_bounded` for the dial and `_DeadlineReader` for the read.
+lookup: these budgets cap the entire check wall-clock time (including name
+lookup and trickle reads) rather than per-socket connect/recv timeouts. See
+`_connect_bounded` for the dial and `_DeadlineReader` for the read.
 
 When no --host is given and nothing interactive is on stdin — not a TTY, closed,
 or absent altogether (scripts, CI, cron) — a warning is printed to stderr
@@ -227,13 +225,10 @@ _TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
 # The first character may not be "-". xh_host in scripts/lib.sh, safe_host in
 # mesh/backends/xiaomi_cab.py and safe_target in lib/miio_discover.py all refuse
 # a leading hyphen and all three name this reader as keeping the same grammar —
-# but it did not, and this key is read by every one of them. So
-# `production.host: -evil.example` was refused by name in `xh status`,
-# `xh detect` and `xh lan discover`, while `xh peers` reported it as `primary`
-# and then resolved it: a DNS query for somebody else's domain, and an HTTP
-# request to it, out of the one command in this repo whose whole job is to say
-# whether the *configured* CAP is up. Narrower than before and in exactly one
-# position, so no host that used to be accepted here is refused now.
+# First character excludes leading `-` (consistent with xh_host /
+# safe_target across `xh status`, `xh detect`, and `xh lan discover`) so
+# flag-like strings cannot trigger unintended DNS/HTTP requests while still
+# accepting every valid hostname and bracketed IPv6 literal.
 _HOST_RE = re.compile(r"^(?:[A-Za-z0-9._][A-Za-z0-9._\-]{0,252}|\[[0-9A-Fa-f:.]{2,45}\])$")
 
 # 65535 is five characters. See _port() for why the count of digits has to be
@@ -549,13 +544,10 @@ def probe_http(url: str) -> int:
             return int(getattr(r, "status", 0) or 0)
     except urllib.error.HTTPError as e:
         return int(e.code)
-    # HTTPException (BadStatusLine, LineTooLong, IncompleteRead, …) is neither
-    # an OSError nor a ValueError. `xh peers` is the command you run when the
-    # hub is behaving strangely, so the case where the geek UI port answers
-    # with something that is not HTTP is precisely the case it has to survive:
-    # it used to end the whole report in a traceback, taking the other checks
-    # with it. 0 is what this function already means by "nothing usable
-    # answered", and checks_ok() reads it as a failure, which is correct.
+    # Catch HTTPException (BadStatusLine, LineTooLong, IncompleteRead, …)
+    # alongside transport errors so non-HTTP replies on the geek UI port return
+    # 0 ("nothing usable answered", failing checks_ok()) without breaking the rest
+    # of the report.
     #
     # Same guard as lib/miio_discover.py and lib/device_list.py; these three
     # are the repo's HTTP GETs onto the LAN and they fail the same way.

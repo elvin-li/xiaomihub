@@ -583,8 +583,8 @@ class EmitGuardTests(unittest.TestCase):
                     OSError(9, "Bad file descriptor"),
                     ValueError("I/O operation on closed file")):
             with self.subTest(exc=type(exc).__name__):
-                def boom():
-                    raise exc
+                def boom(err=exc):
+                    raise err
 
                 self.assertFalse(loglimit.emit(boom),
                                  "a failed write reported success")
@@ -612,8 +612,8 @@ class EmitGuardTests(unittest.TestCase):
         for exc in (TypeError("not a string"), KeyError("did"),
                     AttributeError("'NoneType' object has no attribute 'x'")):
             with self.subTest(exc=type(exc).__name__):
-                def boom():
-                    raise exc
+                def boom(err=exc):
+                    raise err
 
                 with self.assertRaises(type(exc)):
                     loglimit.emit(boom, io.StringIO())
@@ -630,7 +630,7 @@ class EmitGuardTests(unittest.TestCase):
         for sink in (None, object(), 7):
             with self.subTest(sink=type(sink).__name__):
                 ran = []
-                self.assertFalse(loglimit.emit(lambda: ran.append("x"), sink))
+                self.assertFalse(loglimit.emit(lambda r=ran: r.append("x"), sink))
                 self.assertEqual(ran, [], "a write was attempted anyway")
 
     def test_not_passing_a_stream_is_not_the_same_as_passing_none(self):

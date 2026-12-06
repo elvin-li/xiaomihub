@@ -4451,6 +4451,25 @@ class UnihomeLinkRouteTests(unittest.TestCase):
             self.assertIn(marker, html)
         self.assertNotIn(secret, html)
 
+    def test_bounded_http_server_early_shutdown_before_serve_forever(self):
+        import threading
+
+        srv = self.mod.BoundedHTTPServer(("127.0.0.1", 0), self.mod.Handler)
+        try:
+            srv.shutdown()
+            done = threading.Event()
+
+            def _run() -> None:
+                srv.serve_forever()
+                done.set()
+
+            t = threading.Thread(target=_run, daemon=True)
+            t.start()
+            self.assertTrue(done.wait(timeout=1.5), "serve_forever hung after early shutdown()")
+            t.join(timeout=1.0)
+        finally:
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

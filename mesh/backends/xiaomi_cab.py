@@ -126,13 +126,11 @@ MSG_SYNC_REPLY = 0x0007
 # AUTH_REQ body: 16-byte id slot + 128-byte standard-base64 HMAC slot +
 # 19-byte MAC slot. Measured on RD08 cab_meshd (2026-08-27).
 AUTH_BODY_LEN = 163
-AUTH_ID_LEN = 14
 AUTH_ID_SLOT = 16
 AUTH_PASS_SLOT = 128
 AUTH_MAC_SLOT = 19
 AUTH_REPLY_LEN = 32
 SYNC_REPLY_LEN = 32
-HMAC_SEED_LEN = 32
 
 # cab_meshd overwrites seed[0] at runtime: RE (TLS client) uses "q",
 # CAP uses "x". HMAC is SHA-256 over the 14-char ascii id.
@@ -148,10 +146,6 @@ MAX_HOLD_S = 120.0
 _MAC_ENV = "XH_CAB_MAC"
 _MAX_DINFO_BYTES = 64 * 1024
 
-# Compatibility names for callers which imported the old placeholders. Their
-# values now name the production-observed first request/reply, not the former
-# in-repo 0x0001/0x0002 construction.
-MSG_RE_INIT = MSG_AUTH_REQ
 MSG_CAP_ACK = MSG_AUTH_REPLY
 
 DEFAULT_PORT = 19553
@@ -418,9 +412,17 @@ def _optional_profile_payload(document: dict, field: str, expected: int) -> byte
     return _decode_profile_payload(document.get(field), field, expected)
 
 
+_HMAC_SEED_RE = re.compile(r"[0-9a-f]{32}")
+_MAC_COLON_RE = re.compile(r"([0-9a-f]{2}:){5}[0-9a-f]{2}")
+_MAC_SEP_RE = re.compile(r"[:.\-]")
+_MAC_HEX12_RE = re.compile(r"[0-9a-f]{12}")
+_AUTH_ID_RE = re.compile(r"[0-9a-f]{14}")
+_SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+
+
 def require_hmac_seed(value: object) -> str:
     """32 lowercase ascii hex chars, or a refusal that does not echo the value."""
-    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{32}", value):
+    if not isinstance(value, str) or not _HMAC_SEED_RE.fullmatch(value):
         raise RuntimeError(
             "xiaomi_cab: hmac_seed must be 32 lowercase hex characters"
         )
@@ -439,10 +441,10 @@ def canonicalize_mac(value: object) -> str:
     text = "" if value is None else str(value).strip().lower()
     if not text or not text.isascii():
         return ""
-    if re.fullmatch(r"([0-9a-f]{2}:){5}[0-9a-f]{2}", text):
+    if _MAC_COLON_RE.fullmatch(text):
         return text
-    compact = re.sub(r"[:.\-]", "", text)
-    if re.fullmatch(r"[0-9a-f]{12}", compact):
+    compact = _MAC_SEP_RE.sub("", text)
+    if _MAC_HEX12_RE.fullmatch(compact):
         return ":".join(compact[i : i + 2] for i in range(0, 12, 2))
     return ""
 
@@ -465,7 +467,7 @@ def make_auth_req(
             ) from exc
     else:
         ident_text = str(ident)
-    if not re.fullmatch(r"[0-9a-f]{14}", ident_text):
+    if not _AUTH_ID_RE.fullmatch(ident_text):
         raise RuntimeError(
             "xiaomi_cab: AUTH_REQ id must be 14 lowercase hex characters"
         )
@@ -707,12 +709,15 @@ class CabHandshakeProfile:
                     f"xiaomi_cab profile permissions are too open: {path} "
                     "(expected owner-only)"
                 )
-            raw = b""
-            while len(raw) <= _MAX_PROFILE_BYTES:
-                chunk = os.read(fd, 65536)
+            chunks: list[bytes] = []
+            total = 0
+            limit = _MAX_PROFILE_BYTES + 1
+            while total < limit:
+                chunk = os.read(fd, min(65536, limit - total))
                 if not chunk:
                     break
-                raw += chunk
+                chunks.append(chunk)
+                total += len(chunk)
         except RuntimeError:
             raise
         except OSError as exc:
@@ -721,6 +726,7 @@ class CabHandshakeProfile:
             ) from exc
         finally:
             os.close(fd)
+        raw = b"".join(chunks)
         if len(raw) > _MAX_PROFILE_BYTES:
             raise RuntimeError("xiaomi_cab profile is unexpectedly large")
         try:
@@ -730,9 +736,7 @@ class CabHandshakeProfile:
         if not isinstance(document, dict) or document.get("version") != 1:
             raise RuntimeError("xiaomi_cab profile version is not supported")
         fingerprint = document.get("expected_cap_id_sha256")
-        if not isinstance(fingerprint, str) or not re.fullmatch(
-            r"[0-9a-f]{64}", fingerprint
-        ):
+        if not isinstance(fingerprint, str) or not _SHA256_HEX_RE.fullmatch(fingerprint):
             raise RuntimeError("xiaomi_cab profile has an invalid CAP ID fingerprint")
         seed = require_hmac_seed(document.get("hmac_seed"))
         return cls(
@@ -905,7 +909,7 @@ def safe_timeout(value: object) -> float:
 def _owner_only_file(path: Path, what: str) -> Path:
     """Regular owner-only file, or a refusal that does not dump contents."""
     try:
-        info = path.stat()
+        info = os.lstat(path)
     except OSError as exc:
         raise RuntimeError(f"xiaomi_cab cap: {what} unavailable") from exc
     if not stat.S_ISREG(info.st_mode):
@@ -1013,6 +1017,9 @@ def cap_listen_target(bind: object = None, port: object = None) -> tuple[str, in
     return host, parsed
 
 
+_CLIENT_TLS_CTX: ssl.SSLContext | None = None
+
+
 def tls_context() -> ssl.SSLContext:
     """TLS client context for cab_meshd. Encrypted, NOT authenticated.
 
@@ -1028,12 +1035,15 @@ def tls_context() -> ssl.SSLContext:
     owner-only profile. Real peer authentication would need a pinned
     cab_meshd certificate; until then, do not treat this channel as trusted.
     """
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    # OpenWrt 18 / OpenSSL 1.1 on Xiaoqiang.
-    ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
-    return ctx
+    global _CLIENT_TLS_CTX
+    if _CLIENT_TLS_CTX is None:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        # OpenWrt 18 / OpenSSL 1.1 on Xiaoqiang.
+        ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
+        _CLIENT_TLS_CTX = ctx
+    return _CLIENT_TLS_CTX
 
 
 def _needs_lookup(host: str) -> bool:
@@ -1175,7 +1185,7 @@ def _recv_frame(
     def _expired() -> bool:
         return deadline is not None and time.monotonic() >= deadline
 
-    buf = b""
+    buf = bytearray()
     prefix_len = HDR_LEN + COMMON_LEN
     while len(buf) < prefix_len:
         if _expired():
@@ -1188,29 +1198,27 @@ def _recv_frame(
             raise RuntimeError(
                 f"xiaomi_cab {side}: protocol incomplete (closed before {where})"
             )
-        buf += chunk
-    length = struct.unpack("!BBHHH", buf[:HDR_LEN])[2]
-    body = buf[prefix_len:]
-    buf = buf[:prefix_len]
-    while len(body) < length:
+        buf.extend(chunk)
+    length = struct.unpack_from("!BBHHH", buf, 0)[2]
+    total_need = prefix_len + length
+    while len(buf) < total_need:
         if _expired():
             raise RuntimeError(
-                f"xiaomi_cab {side}: timed out {len(body)}/{length} bytes into the frame body"
+                f"xiaomi_cab {side}: timed out {len(buf) - prefix_len}/{length} bytes into the frame body"
             )
-        chunk = reader(length - len(body))
+        chunk = reader(total_need - len(buf))
         if not chunk:
             raise RuntimeError(
                 f"xiaomi_cab {side}: protocol incomplete (truncated frame)"
             )
-        body += chunk
-    return decode_frame(buf[:prefix_len] + body[:length])
+        buf.extend(chunk)
+    return decode_frame(bytes(buf[:total_need]))
 
 
 @dataclass
 class XiaomiCabBackend:
     name: str = "xiaomi_cab"
-    # What `meshctl backends` prints for this name. On the class because that
-    # command used to carry its own copy of both lines — see cmd_backends().
+    # Single source of truth for `meshctl backends`; see cmd_backends().
     description: str = (
         "Xiaomi WHC cable (cab_meshd). Detects CAP. "
         "Join gated by lan_plane.cab_meshd_join."

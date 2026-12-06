@@ -16,7 +16,6 @@ for _p in (ROOT / "lib", ROOT / "lan", ROOT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import ble_scanner as bs  # noqa: E402
 import test_ble_scanner_status as harness  # noqa: E402
 
 
@@ -36,7 +35,7 @@ class ForwardedLogTests(unittest.TestCase):
         self.assertEqual(totals[0], 1)
         self.assertEqual(totals, sorted(set(totals)))
         # the total of line k is the number of frames sent by its fake time, about 600 s apart
-        for a, b in zip(totals[1:], totals[2:]):
+        for a, b in zip(totals[1:], totals[2:], strict=False):
             self.assertAlmostEqual(b - a, 600, delta=3)
         self.assertIn("-> 127.0.0.1:", lines[0])
 

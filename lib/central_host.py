@@ -1,19 +1,10 @@
 """Resolve the family's 中枢 MQTT host.
 
 production.host (192.168.1.202) is both the WHC CAP (cab_meshd, geek UI, tbus)
-and the production 中枢 that owns :18883. It does not move: the resolver no
-longer follows a heartbeat or mDNS answer from any other router.
-
-One function, resolve(), with this precedence:
-  1. env XH_CENTRAL_HOST
-  2. production.host
-production.host (192.168.1.202) is the production 中枢: the primary that owns
-:18883. The resolver used to prefer a fresh heartbeat from any host and then
-mDNS, so another router on the LAN (e.g. a secondary router) could become
-"the 中枢", and role-policy PROD_HOST, the heartbeat gate and the MQTT splice
-all followed it. The heartbeat writer (lan/mdns_advertise.py) now accepts
-only production.host's own primary profile, and nothing here looks at any
-other host.
+and the production 中枢 that owns :18883. The resolver always prefers XH_CENTRAL_HOST
+and otherwise falls back to production.host, ignoring any other router's heartbeat
+or mDNS answer. The heartbeat writer (lan/mdns_advertise.py) accepts only
+production.host's primary profile.
 A resolved address that is this box (local.host / local.mac_host /
 192.168.1.204 / 192.168.1.206 / loopback) is refused: splicing 18883 to
 ourselves is the Address-already-in-use loop in central-pass.log.
@@ -25,16 +16,19 @@ from __future__ import annotations
 
 import os
 import socket
-import stat
 import struct
 import sys
-import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from hubconf import get
 import lanplane
+try:
+    from wire import mdns as mdns_wire
+except ImportError:
+    from lib.wire import mdns as mdns_wire  # type: ignore[no-redef]
+import safeio
 
 ENV_HOST = "XH_CENTRAL_HOST"
 ENV_SEEN = "XH_PRODUCTION_SEEN_FILE"
@@ -139,14 +133,11 @@ def central_instance() -> str:
 
 
 def yaml_central() -> str:
-    """Unicast mDNS hint: production.host, not a second hardcoded 中枢.
+    """Unicast mDNS hint: production.host, not a separate hardcoded 中枢.
 
-    browse_mdns() (and the observer's unicast query) still send one packet
-    at a known unicast besides the multicast group — multicast often
-    misses the first packet on this LAN. The hint used to be
-    production.central_host, which sat above production.host in resolve()
-    and won with a stale RP02 address whenever the 中枢 had moved back to
-    the CAP. production.host is at least the documented CAP.
+    browse_mdns() and the observer query both multicast and unicast because
+    multicast often drops the first packet on this LAN; the unicast target is
+    production.host.
     """
     return production_host()
 
@@ -160,36 +151,8 @@ def seen_path() -> Path:
 
 def _read_capped_ascii(path: Path, max_bytes: int) -> str | None:
     """Read a regular non-symlink ASCII file up to `max_bytes`, or None."""
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-    )
-    try:
-        fd = os.open(path, flags)
-    except OSError:
-        return None
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return None
-        chunks: list[bytes] = []
-        total = 0
-        limit = max_bytes + 1
-        while total < limit:
-            chunk = os.read(fd, min(65536, limit - total))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-    except OSError:
-        return None
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-    raw = b"".join(chunks)
-    if len(raw) > max_bytes:
+    raw = safeio.read_bytes_capped(path, max_bytes, follow_symlinks=False, nonblock=True)
+    if raw is None:
         return None
     try:
         return raw.decode("ascii")
@@ -201,8 +164,7 @@ def read_seen(path: Path | None = None) -> tuple[str, int] | None:
     """(`ip`, unix_ts) from a well-formed seen file, or None.
 
     Same shape gw_runlevel.local production_seen() requires: `<ts> <ip>` and
-    nothing else. A symlink, a leftover extra field, or a non-digit ts is
-    not a heartbeat — it is how a hand-edited file used to unbind the box.
+    nothing else. A symlink, extra field, or non-digit ts is rejected.
     """
     target = path if path is not None else seen_path()
     text = _read_capped_ascii(target, _MAX_SEEN_BYTES)
@@ -250,50 +212,11 @@ def _mdns_disabled() -> bool:
 
 
 def _encode_name(name: str) -> bytes:
-    out = b""
-    for label in str(name).rstrip(".").split("."):
-        raw = label.encode("utf-8", "replace")[:_MAX_LABEL]
-        if not raw:
-            continue
-        if len(out) + 1 + len(raw) + 1 > _MAX_NAME:
-            break
-        out += bytes([len(raw)]) + raw
-    return out + b"\x00"
+    return mdns_wire.encode_name(name, max_label=_MAX_LABEL, max_name=_MAX_NAME)
 
 
 def _decode_name(data: bytes, off: int) -> tuple[str, int]:
-    labels: list[str] = []
-    size = 0
-    jumped = False
-    jumps = 0
-    end = off
-    while len(labels) < 128 and size <= _MAX_NAME:
-        if off >= len(data):
-            break
-        n = data[off]
-        if n == 0:
-            off += 1
-            if not jumped:
-                end = off
-            break
-        if n & 0xC0 == 0xC0:
-            if off + 2 > len(data):
-                break
-            jumps += 1
-            if jumps > _MAX_NAME_JUMPS:
-                break
-            ptr = struct.unpack(">H", data[off:off + 2])[0] & 0x3FFF
-            if not jumped:
-                end = off + 2
-            off = ptr
-            jumped = True
-            continue
-        labels.append(data[off + 1:off + 1 + n].decode("utf-8", "replace"))
-        size += 1 + n
-        off += 1 + n
-        if not jumped:
-            end = off
-    return ".".join(labels), end
+    return mdns_wire.decode_name(data, off, max_jumps=_MAX_NAME_JUMPS, max_name=_MAX_NAME)
 
 
 def a_for_instance(data: bytes, instance: str) -> str:
@@ -432,34 +355,9 @@ def central_host() -> str:
 
 
 def _atomic_write(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
-    )
-    try:
-        if path.is_symlink():
-            path.unlink()
-        view = memoryview(text.encode("ascii"))
-        while view:
-            written = os.write(fd, view)
-            if written <= 0:
-                raise OSError("short write")
-            view = view[written:]
-        os.fsync(fd)
-        os.close(fd)
-        fd = -1
-        os.replace(tmp, path)
-    except BaseException:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    if path.is_symlink():
+        path.unlink()
+    safeio.atomic_write_bytes(path, text.encode("ascii"), sync=True, refuse_symlink=False)
 
 
 def _policy_set(text: str, key: str, value: str) -> str:

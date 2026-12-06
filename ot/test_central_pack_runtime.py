@@ -403,7 +403,7 @@ class RestartBackoffTests(unittest.TestCase):
                     sup.reap_and_restart(evt)
             per = [t - t0 for n, t in spawns if n == "ot_service"]
             self.assertLessEqual(len(per), 11, per)  # old code: 301
-            gaps = [b - a for a, b in zip(per, per[1:])]
+            gaps = [b - a for a, b in zip(per, per[1:], strict=False)]
             self.assertEqual(gaps, [2.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0])
             # the first restart comes 2 s after the start, as before the change
             self.assertEqual(per[1] - per[0], 2.0)

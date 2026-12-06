@@ -131,10 +131,11 @@ SELECTORS = frozenset({
 NAME_LOOP = "['did','model','vendor','mac','source_host']"
 EVENTS = frozenset({
     ("#auth-form", "submit"), ("#ble-form", "submit"), ("#ble-reload", "click"),
-    ("#f", "submit"), ("#ha-form", "submit"), ("#ha-host", "input"),
-    ("#ha-reload", "click"), ("#link-clear-key", "change"),
-    ("#link-form", "submit"), ("#link-host", "input"), ("#link-key", "input"),
-    ("#link-reload", "click"), ("#mesh-reset", "click"), ("#reload", "click"),
+    ("#f", "submit"), ("#ha-enabled", "change"), ("#ha-form", "submit"),
+    ("#ha-host", "input"), ("#ha-reload", "click"), ("#link-clear-key", "change"),
+    ("#link-enabled", "change"), ("#link-form", "submit"), ("#link-host", "input"),
+    ("#link-key", "input"), ("#link-port", "input"), ("#link-reload", "click"),
+    ("#link-sock", "input"), ("#mesh-reset", "click"), ("#reload", "click"),
     ("#show-auth", "click"),
 })
 FETCH_CALLS = (
@@ -344,7 +345,7 @@ class IdentityPageContractTests(unittest.TestCase):
         js = self.p.script
         calls = re.findall(r"fetch\([^\n]*", js)
         self.assertEqual(len(calls), len(FETCH_CALLS))
-        for want, got in zip(FETCH_CALLS, calls):
+        for want, got in zip(FETCH_CALLS, calls, strict=True):
             self.assertIn(want, got)
         self.assertEqual(js.count("method: 'POST'"), 6)
         self.assertEqual(js.count("headers: {'Content-Type': 'application/json'}"), 5)
@@ -431,7 +432,7 @@ class IdentityPagePolishTests(unittest.TestCase):
         self.assertEqual(len(self.p.label_for), len(set(self.p.label_for)))
         for lid in self.p.label_for:
             self.assertIn(lid, ids, lid)
-        for cid, ctype, name in self.p.fields:
+        for cid, _ctype, name in self.p.fields:
             with self.subTest(control=name):
                 self.assertIsNotNone(cid, "control without id")
                 self.assertIn(cid, self.p.label_for)
@@ -471,7 +472,7 @@ class IdentityPagePolishTests(unittest.TestCase):
         )
         ui_pairs = (("edge", "card"), ("track", "card"), ("focus", "card"),
                     ("focus", "bg"), ("accent", "card"))
-        for scheme, block in zip(("light", "dark"), blocks):
+        for scheme, block in zip(("light", "dark"), blocks, strict=True):
             vars_ = {
                 k: _expand(v.strip())
                 for k, v in re.findall(r"--([a-z-]+):\s*(#[0-9a-fA-F]{3,6})", block)

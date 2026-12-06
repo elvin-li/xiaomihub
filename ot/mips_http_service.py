@@ -27,21 +27,19 @@ JIT memory while keeping zero-process overhead inside the unified supervisor:
 from __future__ import annotations
 
 import concurrent.futures
-import dataclasses
-import datetime
 import http.client
+import ipaddress
 import json
 import os
 import re
 import selectors
 import socket
 import ssl
-import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
+import zlib
 import urllib.parse
 from pathlib import Path
 from typing import Callable
@@ -51,7 +49,16 @@ for _p in (ROOT / "lib", ROOT / "ot", ROOT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from loglimit import write_line  # noqa: E402
+from loglimit import KeyedRateLimiter, write_line  # noqa: E402
+from net import tcp_splice  # noqa: E402
+import safeio  # noqa: E402
+from wire.mips import (  # noqa: E402
+    MipsMessage,
+    format_mips_error,
+    pack_mips_message,
+    unpack_mips_message,
+)
+from wire import mqtt as mqtt_wire  # noqa: E402
 
 USAGE = """usage: mips_http_service.py   (takes no arguments)
 Native MIPS http_service (v0.0.8) over /opt/miot_rootfs/tmp/mosquitto.sock."""
@@ -69,8 +76,8 @@ ERR_ARG = -10004
 _PACKET_LIMIT_BYTES = 2 * 1024 * 1024
 _BODY_LIMIT_BYTES = 2 * 1024 * 1024
 _CACHE_READ_LIMIT = 16 * 1024
-_MQTT_KEEPALIVE_S = 30
-_MQTT_PING_S = 15.0
+_MQTT_KEEPALIVE_S = 120
+_MQTT_PING_S = 60.0
 _TOKEN_CHECK_S = 30.0
 _DEFAULT_CONNECT_TIMEOUT_S = 20.0
 _DEFAULT_TOTAL_TIMEOUT_S = 60.0
@@ -93,25 +100,18 @@ def log(msg: str) -> None:
 
 
 _LOG_RL_S = 30.0
-_log_rl_last: dict[str, float] = {}
-
-
-def log_rate_limited(key: str, msg: str, interval: float = _LOG_RL_S) -> None:
-    """`log` at most once per `interval` seconds per `key` (a peer can trigger these at will)."""
-    now = time.monotonic()
-    last = _log_rl_last.get(key)
-    if last is not None and now - last < interval:
-        return
-    _log_rl_last[key] = now
-    log(msg)
+_LOG_RL_MAX_KEYS = 64
+_log_rl = KeyedRateLimiter(lambda msg: log(msg), max_keys=_LOG_RL_MAX_KEYS)
+_log_rl_last = _log_rl._last
+log_rate_limited = _log_rl
 
 
 def _epoch_sec() -> int:
-    return int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+    return time.time_ns() // 1_000_000_000
 
 
 def _epoch_ms() -> int:
-    return int(datetime.datetime.now(datetime.timezone.utc).timestamp() * 1000)
+    return time.time_ns() // 1_000_000
 
 
 def resolve_http_base_url(country: str | None) -> str:
@@ -138,180 +138,34 @@ def _same_cloud_origin(full_url: str, base_url: str) -> bool:
 
 
 def _read_bytes_nofollow(path: Path, limit: int = _CACHE_READ_LIMIT) -> bytes:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError:
-        return b""
-    try:
-        return os.read(fd, limit)
-    except OSError:
-        return b""
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+    return safeio.read_bytes_capped(path, limit) or b""
 
 
 def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
-    if path.is_symlink():
-        raise OSError(f"refusing symlink target: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-    try:
-        os.chmod(fd, mode)
-        view = memoryview(data)
-        while view:
-            n = os.write(fd, view)
-            if n <= 0:
-                raise OSError("short write")
-            view = view[n:]
-        os.close(fd)
-        fd = -1
-        os.replace(tmp, path)
-    except BaseException:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-
-@dataclasses.dataclass(frozen=True)
-class MipsMessage:
-    msg_id: int
-    version: str = "local"
-    reply_topic: str | None = None
-    payload: bytes = b""
-
-
-def pack_mips_message(
-    msg_id: int,
-    payload: bytes | str = b"",
-    reply_topic: str | None = None,
-    version: str = "local",
-) -> bytes:
-    """Pack a `libmipssdk.so.1` binary TLV payload (`mips_message_pack`)."""
-    body = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
-    parts = [struct.pack("<IBI", 4, 0, msg_id & 0xFFFFFFFF)]
-    if version:
-        vb = version.encode("utf-8") + b"\x00"
-        parts.append(struct.pack("<IB", len(vb), 3) + vb)
-    if reply_topic:
-        rb = reply_topic.encode("utf-8") + b"\x00"
-        parts.append(struct.pack("<IB", len(rb), 1) + rb)
-    if body:
-        parts.append(struct.pack("<IB", len(body), 2) + body)
-    return b"".join(parts)
-
-
-def unpack_mips_message(buf: bytes) -> MipsMessage | None:
-    """Unpack a `libmipssdk.so.1` binary TLV payload (`mips_message_unpack`)."""
-    if not buf or len(buf) > _PACKET_LIMIT_BYTES:
-        return None
-    pos = 0
-    end = len(buf)
-    msg_id = 0
-    has_id = False
-    version = ""
-    reply_topic: str | None = None
-    payload = b""
-    while pos < end:
-        if pos + 5 > end:
-            return None
-        val_len, tag = struct.unpack_from("<IB", buf, pos)
-        pos += 5
-        if pos + val_len > end:
-            return None
-        raw = buf[pos : pos + val_len]
-        pos += val_len
-        if tag == 0:
-            if val_len != 4:
-                return None
-            msg_id = struct.unpack_from("<I", raw, 0)[0]
-            has_id = True
-        elif tag == 1:
-            reply_topic = raw.rstrip(b"\x00").decode("utf-8", "replace")
-        elif tag == 2:
-            payload = bytes(raw)
-        elif tag == 3:
-            version = raw.rstrip(b"\x00").decode("utf-8", "replace")
-    if not has_id:
-        return None
-    return MipsMessage(msg_id=msg_id, version=version, reply_topic=reply_topic, payload=payload)
-
-
-def format_mips_error(code: int, message: str) -> bytes:
-    clean_msg = _CTRL_RE.sub(" ", message or "Unknown server error")
-    return json.dumps(
-        {"error": {"code": int(code), "message": clean_msg}},
-        separators=(",", ":"),
-        ensure_ascii=False,
-    ).encode("utf-8")
+    safeio.atomic_write_bytes(path, data, mode=mode, sync=False)
 
 
 # --- Minimal stdlib MQTT v3.1.1 framing ---
 
 
 def _mqtt_encode_len(length: int) -> bytes:
-    out = bytearray()
-    val = length
-    while True:
-        digit = val & 0x7F
-        val >>= 7
-        if val:
-            digit |= 0x80
-        out.append(digit)
-        if not val:
-            break
-    return bytes(out)
+    return mqtt_wire.encode_remaining_length(length, max_len=None)
 
 
 def _mqtt_decode_len(buf: bytes | bytearray, start: int = 1) -> tuple[int, int] | None:
-    mult = 1
-    val = 0
-    idx = start
-    while True:
-        if idx >= len(buf):
-            return None
-        b = buf[idx]
-        idx += 1
-        val += (b & 0x7F) * mult
-        if (b & 0x80) == 0:
-            return val, idx
-        mult *= 128
-        if mult > 128 * 128 * 128:
-            raise ValueError("malformed MQTT remaining length")
-
-
-def _mqtt_str(text: str) -> bytes:
-    raw = text.encode("utf-8")
-    return struct.pack("!H", len(raw)) + raw
+    return mqtt_wire.decode_remaining_length(buf, start)
 
 
 def _mqtt_connect_pkt(client_id: str, keepalive: int = _MQTT_KEEPALIVE_S) -> bytes:
-    vhdr = b"\x00\x04MQTT\x04\x02" + struct.pack("!H", keepalive)
-    body = vhdr + _mqtt_str(client_id)
-    return b"\x10" + _mqtt_encode_len(len(body)) + body
+    return mqtt_wire.build_connect(client_id, keepalive=keepalive)
 
 
 def _mqtt_subscribe_pkt(pkt_id: int, topics: list[str]) -> bytes:
-    body = bytearray(struct.pack("!H", pkt_id & 0xFFFF))
-    for t in topics:
-        body.extend(_mqtt_str(t))
-        body.append(0)  # QoS 0
-    return b"\x82" + _mqtt_encode_len(len(body)) + bytes(body)
+    return mqtt_wire.build_subscribe(pkt_id, topics, qos=0)
 
 
 def _mqtt_publish_pkt(topic: str, payload: bytes) -> bytes:
-    body = _mqtt_str(topic) + payload
-    return b"\x30" + _mqtt_encode_len(len(body)) + body
+    return mqtt_wire.build_publish(topic, payload, retain=False)
 
 
 def _build_ssl_context(ca_path: Path | None = None) -> ssl.SSLContext:
@@ -333,10 +187,115 @@ def _build_ssl_context(ca_path: Path | None = None) -> ssl.SSLContext:
     return ssl.create_default_context()
 
 
+def _is_global_ip_addr(addr_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(addr_str.split("%", 1)[0])
+    except ValueError:
+        return False
+    return bool(
+        ip.is_global
+        and not ip.is_private
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_multicast
+        and not ip.is_reserved
+        and not ip.is_unspecified
+    )
+
+
+def _reject_ssrf_url(url: str) -> str | None:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return "invalid url"
+    host = (parsed.hostname or "").strip().lower()
+    if parsed.scheme.lower() != "https" or not host:
+        return "url must be 'https://'"
+    try:
+        port = parsed.port or 443
+    except ValueError:
+        return "invalid url port"
+    if port != 443:
+        return "only https port 443 is allowed"
+    if host == "localhost" or host.endswith((".local", ".internal")):
+        return "local host refused"
+    try:
+        ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        return None
+    if not _is_global_ip_addr(host):
+        return "non-global IP refused"
+    return None
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """`HTTPSConnection` dialing a pre-validated peer IP while preserving TLS SNI."""
+
+    def __init__(self, host: str, *, peer_ip: str, **kwargs) -> None:
+        super().__init__(host, **kwargs)
+        self._peer_ip = peer_ip
+
+    def connect(self) -> None:
+        raw = socket.create_connection((self._peer_ip, self.port), self.timeout)
+        tcp_splice.tune_socket(raw, keepalive=False, nodelay=True)
+        try:
+            self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+        except Exception:
+            tcp_splice.close_sock(raw)
+            raise
+
+
 def default_https_requester(
     ssl_ctx: ssl.SSLContext,
 ) -> Callable[[str, bool, list[str], bytes | None, float, float], tuple[int, bytes]]:
     """Return `(status_code, body_bytes)` for an `https://` request using stdlib `http.client`."""
+    _pool_max = 4
+    _pool_ttl_s = 30.0
+    _pool_lock = threading.Lock()
+    _pool: dict[tuple[str, int], list[tuple[http.client.HTTPSConnection, float]]] = {}
+
+    def _checkout(host: str, port: int) -> http.client.HTTPSConnection | None:
+        now = time.monotonic()
+        with _pool_lock:
+            for key in list(_pool):
+                fresh: list[tuple[http.client.HTTPSConnection, float]] = []
+                for conn, ts in _pool[key]:
+                    if now - ts < _pool_ttl_s and conn.sock is not None:
+                        fresh.append((conn, ts))
+                    else:
+                        tcp_splice.close_sock(conn)
+                if fresh:
+                    _pool[key] = fresh
+                else:
+                    _pool.pop(key, None)
+            bucket = _pool.get((host, port))
+            if not bucket:
+                return None
+            conn, _ = bucket.pop()
+            if not bucket:
+                _pool.pop((host, port), None)
+            return conn
+
+    def _checkin(host: str, port: int, conn: http.client.HTTPSConnection) -> None:
+        now = time.monotonic()
+        with _pool_lock:
+            total = sum(len(v) for v in _pool.values())
+            if total >= _pool_max:
+                oldest_key: tuple[str, int] | None = None
+                oldest_idx = -1
+                oldest_ts = float("inf")
+                for k, v in _pool.items():
+                    for idx, (_c, ts) in enumerate(v):
+                        if ts < oldest_ts:
+                            oldest_ts = ts
+                            oldest_key = k
+                            oldest_idx = idx
+                if oldest_key is not None and oldest_idx >= 0:
+                    evicted, _ = _pool[oldest_key].pop(oldest_idx)
+                    if not _pool[oldest_key]:
+                        _pool.pop(oldest_key, None)
+                    tcp_splice.close_sock(evicted)
+            _pool.setdefault((host, port), []).append((conn, now))
 
     def _do_req(
         url: str,
@@ -350,39 +309,61 @@ def default_https_requester(
         if parsed.scheme.lower() != "https" or not parsed.hostname:
             raise ValueError("invalid https url")
         port = parsed.port or 443
+        host = parsed.hostname
+
+        def _resolve_peer_ip() -> str:
+            try:
+                infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            except OSError as exc:
+                raise ValueError(f"dns resolution failed: {exc}") from exc
+            if not infos or any(not _is_global_ip_addr(info[4][0]) for info in infos):
+                raise ValueError("non-global target address refused")
+            return infos[0][4][0]
+
         path = parsed.path or "/"
         if parsed.query:
             path = f"{path}?{parsed.query}"
         hdr_map: dict[str, str] = {}
+        has_conn_hdr = False
+        has_ae_hdr = False
+        has_range_hdr = False
         for h in headers:
             if ":" in h:
                 k, v = h.split(":", 1)
                 ks = k.strip()
                 if ks:
                     hdr_map[ks] = v.strip()
-        if "Connection" not in hdr_map:
-            hdr_map["Connection"] = "close"
+                    kl = ks.lower()
+                    if kl == "connection":
+                        has_conn_hdr = True
+                    elif kl == "accept-encoding":
+                        has_ae_hdr = True
+                    elif kl == "range":
+                        has_range_hdr = True
+        if not has_conn_hdr:
+            hdr_map["Connection"] = "keep-alive"
+        want_gzip = not has_ae_hdr and not has_range_hdr
+        if want_gzip:
+            hdr_map["Accept-Encoding"] = "gzip, identity"
 
         deadline = time.monotonic() + total_timeout
-        conn = http.client.HTTPSConnection(
-            parsed.hostname,
-            port=port,
-            timeout=min(connect_timeout, total_timeout),
-            context=ssl_ctx,
-        )
-        try:
-            conn.connect()
+        method = "POST" if is_post else "GET"
+
+        def _exec(conn: http.client.HTTPSConnection) -> tuple[int, bytes, bool]:
             rem = max(0.5, deadline - time.monotonic())
+            conn.timeout = rem
             if conn.sock is not None:
                 conn.sock.settimeout(rem)
-            method = "POST" if is_post else "GET"
             conn.request(method, path, body=body if is_post else None, headers=hdr_map)
             resp = conn.getresponse()
             chunks: list[bytes] = []
             total = 0
             while True:
-                if time.monotonic() > deadline:
+                rem_read = deadline - time.monotonic()
+                if rem_read <= 0:
                     raise TimeoutError("http total timeout")
+                if conn.sock is not None:
+                    conn.sock.settimeout(max(0.1, rem_read))
                 chunk = resp.read(32768)
                 if not chunk:
                     break
@@ -390,12 +371,68 @@ def default_https_requester(
                 if total > _BODY_LIMIT_BYTES:
                     raise OverflowError("http response too large")
                 chunks.append(chunk)
-            return int(resp.status), b"".join(chunks)
-        finally:
+            raw_body = b"".join(chunks)
+            cenc = (resp.getheader("Content-Encoding") or "").strip().lower()
+            if cenc == "gzip" and raw_body:
+                dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                out = dec.decompress(raw_body, _BODY_LIMIT_BYTES + 1)
+                if len(out) > _BODY_LIMIT_BYTES:
+                    raise OverflowError("http response too large")
+                tail = dec.flush(_BODY_LIMIT_BYTES - len(out) + 1)
+                if len(out) + len(tail) > _BODY_LIMIT_BYTES:
+                    raise OverflowError("http response too large")
+                raw_body = out + tail
+            reusable = (not resp.will_close) and (conn.sock is not None)
+            return int(resp.status), raw_body, reusable
+
+        conn = _checkout(host, port)
+        reused = conn is not None
+        peer_ip: str | None = None
+        if conn is None:
+            peer_ip = _resolve_peer_ip()
+            conn = _PinnedHTTPSConnection(
+                host,
+                port=port,
+                timeout=min(connect_timeout, total_timeout),
+                context=ssl_ctx,
+                peer_ip=peer_ip,
+            )
+
+        retried = False
+        while True:
             try:
-                conn.close()
+                status, data, reusable = _exec(conn)
+                if reusable:
+                    _checkin(host, port, conn)
+                else:
+                    tcp_splice.close_sock(conn)
+                return status, data
+            except (
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+                BrokenPipeError,
+                ConnectionResetError,
+                OSError,
+            ):
+                tcp_splice.close_sock(conn)
+                if reused and not is_post and not retried:
+                    retried = True
+                    reused = False
+                    rem = max(0.5, deadline - time.monotonic())
+                    if peer_ip is None:
+                        peer_ip = _resolve_peer_ip()
+                    conn = _PinnedHTTPSConnection(
+                        host,
+                        port=port,
+                        timeout=min(connect_timeout, rem),
+                        context=ssl_ctx,
+                        peer_ip=peer_ip,
+                    )
+                    continue
+                raise
             except Exception:
-                pass
+                tcp_splice.close_sock(conn)
+                raise
 
     return _do_req
 
@@ -430,6 +467,7 @@ class MipsHttpService:
         self._lock = threading.Lock()
         self._send_lock = threading.Lock()
         self._sock: socket.socket | None = None
+        self._wake_w: socket.socket | None = None
         self._next_id = int.from_bytes(os.urandom(4), "little") & 0x7FFFFFFF
         self._rpc_id = int.from_bytes(os.urandom(4), "little") & 0x7FFFFFFF
         self._pending_calls: dict[int, tuple[threading.Event, list[bytes | None]]] = {}
@@ -444,6 +482,7 @@ class MipsHttpService:
         self._service_ready_announced = False
         self._token_refresh_lock = threading.Lock()
         self._token_ready_evt = threading.Event()
+        self._refresh_evt: threading.Event | None = None
         self._http_jobs = 0
         self._executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="xh-mips-http"
@@ -574,9 +613,21 @@ class MipsHttpService:
             if sock is None:
                 return False
             try:
-                sock.sendall(pkt)
+                tcp_splice.send_all_nb(sock, pkt, stall_s=5.0)
                 return True
-            except OSError:
+            except (OSError, TimeoutError, ValueError):
+                if self._sock is sock:
+                    self._sock = None
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                wake_w = self._wake_w
+                if wake_w is not None:
+                    try:
+                        wake_w.send(b"x")
+                    except OSError:
+                        pass
                 return False
 
     def _publish_mips(
@@ -638,8 +689,16 @@ class MipsHttpService:
 
     def refresh_access_token(self, force: bool = False) -> bool:
         if not self._token_refresh_lock.acquire(blocking=False):
-            # Another thread is already refreshing; wait briefly for it
-            return self._token_ready_evt.wait(4.5)
+            # Another thread is already refreshing; wait for that in-flight refresh
+            with self._lock:
+                wait_evt = self._refresh_evt
+            if wait_evt is not None:
+                wait_evt.wait(4.5)
+            with self._lock:
+                return bool(self._access_token and self._expire_time > _epoch_sec())
+        my_evt = threading.Event()
+        with self._lock:
+            self._refresh_evt = my_evt
         try:
             now = _epoch_sec()
             with self._lock:
@@ -666,6 +725,10 @@ class MipsHttpService:
             log(f"updated access token (expires in {exp - now}s)")
             return True
         finally:
+            my_evt.set()
+            with self._lock:
+                if self._refresh_evt is my_evt:
+                    self._refresh_evt = None
             self._token_refresh_lock.release()
 
     def query_country_async(self) -> None:
@@ -728,8 +791,9 @@ class MipsHttpService:
         conn_t, total_t = self._extract_timeouts(req_obj)
 
         if is_generic:
-            if not rel_url.startswith("https://"):
-                self._reply_error(req_msg, ERR_ARG, "url must be 'https://'")
+            ssrf_err = _reject_ssrf_url(rel_url)
+            if ssrf_err:
+                self._reply_error(req_msg, ERR_ARG, ssrf_err)
                 return
             full_url = rel_url
             headers: list[str] = []
@@ -760,6 +824,9 @@ class MipsHttpService:
                 separators=(",", ":"),
                 ensure_ascii=False,
             ).encode("utf-8")
+            if len(out) > _PACKET_LIMIT_BYTES:
+                self._reply_error(req_msg, ERR_RESOURCE, "http response too large")
+                return
             self._reply(req_msg, out)
             return
 
@@ -906,6 +973,7 @@ class MipsHttpService:
         if self.tcp_endpoint is not None:
             try:
                 s = socket.create_connection(self.tcp_endpoint, timeout=3.0)
+                tcp_splice.tune_socket(s, keepalive=False, nodelay=True)
                 return s
             except OSError:
                 pass
@@ -956,6 +1024,7 @@ class MipsHttpService:
                 pass
 
         threading.Thread(target=_wake_on_stop, name="xh-mips-http-stop", daemon=True).start()
+        self._wake_w = wake_w
         try:
             while not evt.is_set():
                 sock = self._open_broker_socket()
@@ -990,11 +1059,25 @@ class MipsHttpService:
                     buf = bytearray()
                     skip = 0  # bytes of an oversize packet still to be discarded
                     last_ping = time.monotonic()
+                    last_rx = last_ping
                     last_token_check = time.monotonic()
                     while not evt.is_set():
-                        next_due = min(last_ping + _MQTT_PING_S, last_token_check + _TOKEN_CHECK_S)
-                        events = sel.select(timeout=max(0.01, next_due - time.monotonic()))
+                        now_sel = time.monotonic()
+                        now_ep_sel = _epoch_sec()
+                        with self._lock:
+                            if not self._access_token or now_ep_sel >= self._refresh_at or now_ep_sel >= self._expire_time - 120:
+                                token_wait = max(0.0, (last_token_check + _TOKEN_CHECK_S) - now_sel)
+                            else:
+                                next_ref_ep = min(self._refresh_at, self._expire_time - 120)
+                                token_wait = max(_TOKEN_CHECK_S, min(600.0, next_ref_ep - now_ep_sel))
+                        next_due = min(last_ping + _MQTT_PING_S, now_sel + token_wait)
+                        events = sel.select(timeout=max(0.01, next_due - now_sel))
                         now_mono = time.monotonic()
+                        if any(key.fileobj is wake_r for key, _mask in events):
+                            try:
+                                wake_r.recv(64)
+                            except OSError:
+                                pass
                         if any(key.fileobj is sock for key, _mask in events):
                             try:
                                 chunk = sock.recv(65536)
@@ -1004,6 +1087,8 @@ class MipsHttpService:
                                 break
                             if chunk == b"":
                                 break
+                            if chunk:
+                                last_rx = now_mono
                             if chunk and skip:
                                 dropped = min(skip, len(chunk))
                                 skip -= dropped
@@ -1012,50 +1097,59 @@ class MipsHttpService:
                                 buf.extend(chunk)
                                 if len(buf) > _PACKET_LIMIT_BYTES * 2:
                                     break
-                                while len(buf) >= 2:
-                                    decoded = _mqtt_decode_len(buf, 1)
+                                pos = 0
+                                end = len(buf)
+                                while end - pos >= 2:
+                                    decoded = _mqtt_decode_len(buf, pos + 1)
                                     if decoded is None:
                                         break
                                     rem_len, hdr_end = decoded
                                     pkt_end = hdr_end + rem_len
-                                    if pkt_end > _PACKET_LIMIT_BYTES + 16:
+                                    pkt_len = pkt_end - pos
+                                    if pkt_len > _PACKET_LIMIT_BYTES + 16:
                                         # Discard exactly this packet; what follows is a new frame.
-                                        dropped = min(pkt_end, len(buf))
-                                        del buf[:dropped]
-                                        skip = pkt_end - dropped
-                                        log_rate_limited("pkt-oversize", f"dropped oversize MQTT packet ({pkt_end} bytes)")
+                                        step_drop = min(pkt_end, end)
+                                        skip = pkt_end - step_drop
+                                        pos = step_drop
+                                        log_rate_limited("pkt-oversize", f"dropped oversize MQTT packet ({pkt_len} bytes)")
                                         continue
-                                    if len(buf) < pkt_end:
+                                    if end < pkt_end:
                                         break
-                                    first_byte = buf[0]
+                                    first_byte = buf[pos]
                                     body = bytes(buf[hdr_end:pkt_end])
-                                    del buf[:pkt_end]
-                                    pkt_type = first_byte & 0xF0
-                                    if pkt_type == 0x30 and len(body) >= 2:
-                                        tlen = struct.unpack_from("!H", body, 0)[0]
-                                        pos = 2 + tlen
-                                        if (first_byte & 0x06) != 0:
-                                            pos += 2  # QoS > 0 packet identifier
-                                        if pos <= len(body):
-                                            topic = body[2 : 2 + tlen].decode("utf-8", "replace")
-                                            self._dispatch_publish(topic, body[pos:])
+                                    pos = pkt_end
+                                    if (first_byte & 0xF0) == 0x30:
+                                        parsed = mqtt_wire.parse_publish_body(first_byte, body)
+                                        if parsed is not None:
+                                            self._dispatch_publish(parsed[0], parsed[2])
+                                if pos:
+                                    del buf[:pos]
+
+                        if self._sock is not sock:
+                            break
+
+                        if now_mono - last_rx > (_MQTT_PING_S * 3.5):
+                            log("broker keepalive idle timeout; reconnecting")
+                            break
 
                         if now_mono - last_ping >= _MQTT_PING_S:
                             if not self._send_raw(b"\xc0\x00"):
                                 break
                             last_ping = now_mono
 
-                        if now_mono - last_token_check >= _TOKEN_CHECK_S:
+                        now_ep = _epoch_sec()
+                        with self._lock:
+                            token_stale = bool(
+                                not self._access_token
+                                or now_ep >= self._refresh_at
+                                or now_ep >= self._expire_time - 120
+                            )
+                        if token_stale and (now_mono - last_token_check) >= _TOKEN_CHECK_S:
                             last_token_check = now_mono
-                            now_ep = _epoch_sec()
-                            with self._lock:
-                                need_refresh = bool(
-                                    not self._access_token
-                                    or now_ep >= self._refresh_at
-                                    or now_ep >= self._expire_time - 120
-                                )
-                            if need_refresh:
+                            try:
                                 self._executor.submit(self.refresh_access_token, False)
+                            except RuntimeError:
+                                pass
                 except Exception as exc:
                     log(f"broker loop error: {type(exc).__name__}")
                 finally:
@@ -1072,6 +1166,8 @@ class MipsHttpService:
                 if not evt.is_set():
                     evt.wait(0.5)
         finally:
+            evt.set()
+            self._wake_w = None
             self._executor.shutdown(wait=False, cancel_futures=True)
             for _s in (wake_r, wake_w):
                 try:

@@ -16,11 +16,15 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import math
 import os
 import re
+import selectors
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -34,10 +38,6 @@ _MAX_OS_RELEASE = 4096
 _TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _PROGRESS_RE = re.compile(r"download progress:\s*(\d+)/")
-_DEFAULT_OS_RELEASE = (
-    Path("/opt/miot_rootfs/usr/lib/os-release"),
-    Path("/opt/miot_rootfs/etc/os-release"),
-)
 _OTA_LOCK = threading.Lock()
 
 
@@ -63,6 +63,8 @@ from identity_store import (  # noqa: E402
 )
 from loglimit import RateLimitedLog, flush_all, write_line  # noqa: E402
 from miio_info import _advertisable, advertise_ip, firmware_ver, production_gateway  # noqa: E402
+import safeio  # noqa: E402
+from net import tcp_splice, wake_loop  # noqa: E402
 
 _SHUTDOWN = threading.Event()
 
@@ -107,21 +109,51 @@ class SpecSession:
         self.store = store
         self._led_on = True
         self._rate_cfg = ""
+        self._did_sig: tuple | None = None
+        self._did_cached = ""
+        self._dinfo_cached: dict = {}
 
-    def _local_did(self) -> str:
+    @staticmethod
+    def _file_sig(p: Path | None) -> tuple | None:
+        if p is None:
+            return None
         try:
-            info = self.store.dinfo()
-        except Exception:
-            return ""
-        did = info.get("did")
+            st = os.lstat(p)
+        except OSError:
+            return None
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        return (st.st_dev, st.st_ino, int(st.st_mtime_ns), st.st_size)
+
+    def _cached_dinfo(self) -> dict:
+        sig = (
+            self._file_sig(getattr(self.store, "dinfo_path", None)),
+            self._file_sig(getattr(self.store, "secrets_path", None)),
+        )
+        if sig[0] is not None and sig == self._did_sig:
+            return self._dinfo_cached
+        info = self.store.dinfo()
+        info_dict = info if isinstance(info, dict) else {}
+        did = info_dict.get("did")
         if isinstance(did, int) and not isinstance(did, bool):
             did = str(did)
         if not isinstance(did, str):
+            res = ""
+        else:
+            did = did.strip()
+            res = "" if (not did or is_production_did(did)) else did
+        self._did_cached = res
+        if sig[0] is not None:
+            self._did_sig = sig
+            self._dinfo_cached = info_dict
+        return info_dict
+
+    def _local_did(self) -> str:
+        try:
+            self._cached_dinfo()
+        except Exception:
             return ""
-        did = did.strip()
-        if not did or is_production_did(did):
-            return ""
-        return did
+        return self._did_cached
 
     def _get_prop(self, did: str, siid: int, piid: int) -> dict:
         base: dict = {"did": did, "siid": siid, "piid": piid}
@@ -159,7 +191,7 @@ class SpecSession:
         method = req.get("method")
         if not isinstance(method, str) or req_id is None:
             return None
-        if method.startswith("_internal.") or method.startswith("local."):
+        if method.startswith(("_internal.", "local.")):
             return None
         local_did = self._local_did()
         if not local_did:
@@ -213,7 +245,7 @@ class SpecSession:
             return {"id": req_id, "result": out}
 
         if method == "miIO.info":
-            info = self.store.dinfo()
+            info = self._cached_dinfo()
             _rpc_log(f"rx miIO.info id={_safe(req_id)}")
             return {
                 "id": req_id,
@@ -236,31 +268,61 @@ class SpecSession:
         return None
 
 
+def _valid_req_id(val: object) -> bool:
+    if isinstance(val, int):
+        return True
+    if isinstance(val, str):
+        return True
+    if isinstance(val, float):
+        return math.isfinite(val)
+    return False
+
+
 def _encode(body: dict) -> bytes:
     return (json.dumps(body, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+
+
+def _decode_utf8_prefix(buf: bytes) -> tuple[str, bytes]:
+    # Trim up to 3 trailing incomplete UTF-8 bytes rather than corrupting split runes.
+    for trim in range(min(4, len(buf) + 1)):
+        head = buf[: len(buf) - trim] if trim else buf
+        try:
+            return head.decode("utf-8", errors="strict"), (buf[len(buf) - trim :] if trim else b"")
+        except UnicodeDecodeError:
+            continue
+    return buf.decode("utf-8", errors="replace"), b""
+
+
+_JSON_DECODER = json.JSONDecoder()
 
 
 def _extract_objects(buf: bytes) -> tuple[list[dict], bytes]:
     """Extract complete newline-delimited or concatenated JSON objects."""
     objs: list[dict] = []
-    dec = json.JSONDecoder()
-    text = buf.decode("utf-8", errors="replace")
+    dec = _JSON_DECODER
+    text, utf8_tail = _decode_utf8_prefix(buf)
     pos = 0
     n = len(text)
     while pos < n:
         while pos < n and text[pos] in " \t\r\n":
             pos += 1
         if pos >= n:
-            return objs, b""
+            return objs, utf8_tail
         try:
             obj, end = dec.raw_decode(text, pos)
         except json.JSONDecodeError:
             # Wait for more bytes unless buffer is garbage over limit.
             break
+        except (ValueError, RecursionError):
+            nl = text.find("\n", pos)
+            if nl < 0:
+                return objs, b""
+            pos = nl + 1
+            continue
         if isinstance(obj, dict):
             objs.append(obj)
         pos = end
-    return objs, text[pos:].encode("utf-8")
+    return objs, text[pos:].encode("utf-8") + utf8_tail
 
 
 def _native_ota_enabled() -> bool:
@@ -283,23 +345,17 @@ def read_central_pack_version(os_release: Path | tuple[Path, ...] | None = None)
         paths: tuple[Path, ...] = _default_os_release_paths()
     else:
         paths = (os_release,) if isinstance(os_release, Path) else os_release
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     raw = b""
     for path in paths:
-        try:
-            fd = os.open(path, flags)
-        except OSError:
-            continue
-        try:
-            raw = os.read(fd, _MAX_OS_RELEASE)
-        except OSError:
-            raw = b""
-        finally:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        if raw:
+        data = safeio.read_bytes_capped(
+            path,
+            _MAX_OS_RELEASE,
+            follow_symlinks=False,
+            nonblock=True,
+            truncate=True,
+        )
+        if data:
+            raw = data
             break
     for line in raw.decode("utf-8", "replace").splitlines():
         if line.startswith("XIAOMI_VERSION="):
@@ -331,9 +387,10 @@ def _run_on_demand_ota(req: dict, host: str, port: int) -> None:
         log("ota already in progress; ignoring duplicate request")
         return
     mosq_proc = None
+    proc = None
     rootfs = _miot_rootfs()
     sock_file = rootfs / "tmp" / "mosquitto.sock"
-    mosq_conf = Path("/tmp/xh_ota_mosq.conf")
+    mosq_conf: Path | None = None
     try:
         req_id = req.get("id", 1)
         log(f"on-demand OTA starting id={_safe(req_id)}")
@@ -344,10 +401,20 @@ def _run_on_demand_ota(req: dict, host: str, port: int) -> None:
             sock_file.unlink()
         except OSError:
             pass
-        mosq_conf.write_text(
-            f"listener 0 {sock_file}\nallow_anonymous true\nlog_dest none\n",
-            encoding="utf-8",
-        )
+        cfd, cname = tempfile.mkstemp(prefix="xh_ota_mosq_", suffix=".conf", dir="/tmp")
+        mosq_conf = Path(cname)
+        try:
+            os.fchmod(cfd, 0o600)
+            with os.fdopen(cfd, "w", encoding="utf-8") as cfp:
+                cfd = -1
+                cfp.write(f"listener 0 {sock_file}\nallow_anonymous true\nlog_dest none\n")
+        except BaseException:
+            if cfd >= 0:
+                try:
+                    os.close(cfd)
+                except OSError:
+                    pass
+            raise
         mosq_proc = subprocess.Popen(
             ["/usr/sbin/mosquitto", "-c", str(mosq_conf)],
             stdout=subprocess.DEVNULL,
@@ -369,27 +436,40 @@ def _run_on_demand_ota(req: dict, host: str, port: int) -> None:
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
         )
         last_pct = -1
         rpc_seq = 92002
+        ota_deadline = time.monotonic() + 300.0
         if proc.stdout is not None:
-            while True:
-                line = proc.stdout.readline(1024)
-                if not line:
-                    break
-                m = _PROGRESS_RE.search(line)
-                if m:
-                    pct = min(98, int(m.group(1)))
-                    if pct >= last_pct + 10 or pct == 98:
-                        last_pct = pct
-                        _send_ot_rpc(
-                            host,
-                            port,
-                            {"id": rpc_seq, "method": "props", "params": {"ota_state": "downloading", "ota_progress": pct}},
-                        )
-                        rpc_seq += 1
-        rc = proc.wait(timeout=300)
+            sel = selectors.DefaultSelector()
+            try:
+                sel.register(proc.stdout, selectors.EVENT_READ)
+                while True:
+                    rem = ota_deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError("miio_ota.sh timeout")
+                    if not sel.select(timeout=min(5.0, rem)):
+                        if proc.poll() is not None:
+                            break
+                        continue
+                    line_b = proc.stdout.readline(1024)
+                    if not line_b:
+                        break
+                    line = line_b.decode("utf-8", "replace")
+                    m = _PROGRESS_RE.search(line)
+                    if m:
+                        pct = min(98, int(m.group(1)))
+                        if pct >= last_pct + 10 or pct == 98:
+                            last_pct = pct
+                            _send_ot_rpc(
+                                host,
+                                port,
+                                {"id": rpc_seq, "method": "props", "params": {"ota_state": "downloading", "ota_progress": pct}},
+                            )
+                            rpc_seq += 1
+            finally:
+                sel.close()
+        rc = proc.wait(timeout=max(1.0, ota_deadline - time.monotonic()))
         if rc == 0:
             _send_ot_rpc(host, port, {"id": rpc_seq, "method": "props", "params": {"ota_state": "installing"}})
             import centralctl_peer  # noqa: E402
@@ -403,6 +483,22 @@ def _run_on_demand_ota(req: dict, host: str, port: int) -> None:
         log(f"on-demand OTA error: {type(exc).__name__}: {exc}")
         _send_ot_rpc(host, port, {"id": 92099, "method": "props", "params": {"ota_state": "failed"}})
     finally:
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
         if mosq_proc is not None and mosq_proc.poll() is None:
             try:
                 mosq_proc.terminate()
@@ -416,10 +512,11 @@ def _run_on_demand_ota(req: dict, host: str, port: int) -> None:
             sock_file.unlink()
         except OSError:
             pass
-        try:
-            mosq_conf.unlink()
-        except OSError:
-            pass
+        if mosq_conf is not None:
+            try:
+                mosq_conf.unlink()
+            except OSError:
+                pass
         _OTA_LOCK.release()
 
 
@@ -448,6 +545,10 @@ def _announce_online_delayed(
         log(f"announced central_software_pack={ver} ota_state=idle")
 
 
+def _usable_fileno(sock: object) -> bool:
+    return tcp_splice.usable_fileno(sock)
+
+
 def serve_forever(
     store: IdentityStore,
     host: str = LOOPBACK,
@@ -458,12 +559,30 @@ def serve_forever(
     session = SpecSession(store)
     native_ota = _native_ota_enabled()
     announced = False
+    wake = wake_loop.WakePipe()
+
+    def _wake_on_stop() -> None:
+        stop.wait()
+        wake.poke()
+
+    threading.Thread(target=_wake_on_stop, name="miio-spec-stop", daemon=True).start()
     try:
         while not stop.is_set():
             sock = None
+            sel = None
+            wr = wake.r
             try:
                 sock = socket.create_connection((host, port), timeout=5.0)
-                sock.settimeout(_STOP_CHECK)
+                has_fd = _usable_fileno(sock) and wr is not None
+                if has_fd:
+                    tcp_splice.tune_socket(sock, keepalive=True, nodelay=True)
+                    sock.settimeout(5.0)
+                    sel = selectors.DefaultSelector()
+                    sel.register(sock, selectors.EVENT_READ)
+                    assert wr is not None
+                    sel.register(wr, selectors.EVENT_READ)
+                else:
+                    sock.settimeout(_STOP_CHECK)
                 log(f"connected {host}:{port}")
                 if native_ota and not announced and session._local_did():
                     announced = True
@@ -475,8 +594,20 @@ def serve_forever(
                     ).start()
                 buf = b""
                 while not stop.is_set():
+                    if sel is not None:
+                        events = sel.select(timeout=None)
+                        sock_ready = False
+                        for key, _mask in events:
+                            if key.fileobj is wr:
+                                wake.drain()
+                            else:
+                                sock_ready = True
+                        if stop.is_set():
+                            break
+                        if not sock_ready:
+                            continue
                     try:
-                        chunk = sock.recv(4096)
+                        chunk = sock.recv(16384)
                     except TimeoutError:
                         continue
                     except OSError as exc:
@@ -491,7 +622,9 @@ def serve_forever(
                         continue
                     msgs, buf = _extract_objects(buf)
                     for req in msgs:
-                        if native_ota and req.get("method") == "miIO.ota_central" and req.get("id") is not None and session._local_did():
+                        if not _valid_req_id(req.get("id")):
+                            continue
+                        if native_ota and req.get("method") == "miIO.ota_central" and session._local_did():
                             sock.sendall(_encode({"id": req["id"], "result": ["ok"]}))
                             threading.Thread(
                                 target=_run_on_demand_ota,
@@ -503,9 +636,14 @@ def serve_forever(
                         resp = session.reply_for(req)
                         if resp is not None:
                             sock.sendall(_encode(resp))
-            except OSError:
+            except (OSError, ValueError, RecursionError):
                 pass
             finally:
+                if sel is not None:
+                    try:
+                        sel.close()
+                    except Exception:
+                        pass
                 if sock is not None:
                     try:
                         sock.close()
@@ -513,6 +651,7 @@ def serve_forever(
                         pass
             stop.wait(_RECONNECT_SLEEP)
     finally:
+        wake.close()
         flush_all()
 
 

@@ -43,26 +43,15 @@ def _usable(stream, method: str = "write") -> bool:
     sys.stdout and sys.stderr are *None*, not a closed file, when their fd was
     closed before the interpreter started — `python3 -m mesh.meshctl backends
     >&-`, `xh devices 1>&-`, an init script or a supervisor that discards a
-    stream. Every guard in this module was written for the other failure, a
-    pipe whose reader went away, and catches BrokenPipeError/OSError/ValueError
-    accordingly. None raises AttributeError, which is in none of those clauses,
-    so the sink this module exists to keep a traceback off of was the one that
-    produced one. Measured on the tree before this, with fd 1 closed:
-
-        python3 -m mesh.meshctl backends   ->  exit 1, two tracebacks
-        python3 lib/device_list.py --help  ->  exit 1, two tracebacks
-
-    against a documented 0 for both — `--help` is 0 everywhere in this repo,
-    and `backends` prints a fixed table and cannot fail. Two tracebacks
-    because settle() raises again out of the `finally` that was added to make
-    the refusal paths quiet, so the second one replaces whatever the first left
-    behind.
+    stream. Unlike closed-pipe writes that raise BrokenPipeError/OSError/ValueError,
+    a pre-exec closed fd leaves the stream as `None` (which raises AttributeError),
+    so the guard checks the stream object itself so `--help` and normal commands
+    never turn into tracebacks or exit 120.
 
     lib/loglimit.py emit() makes the same test with the same reasoning for the
     four long-running entrypoints ("None, not a closed file, when the fd was
-    closed before exec"). This is the CLI half of it: the guard has to be a
-    question about the object, not a clause on the exception, because
-    AttributeError is also what a defect in a caller's own formatting raises
+    closed before exec"). Checking the object rather than catching
+    AttributeError avoids masking genuine formatting bugs in the caller.
     and that one has to keep surfacing.
 
     Asked about the method rather than about the type, so settle() — whose
@@ -401,12 +390,10 @@ def emit(payload, *, indent: int | None = None) -> int:
     list because one field of one row is odd is the outcome this module was
     written to avoid.
 
-    A serialisation that cannot happen is an exit status for the same reason a
-    write that cannot happen is one. json.dumps raises TypeError for a value it
-    has no rendering for, ValueError for a structure that refers to itself and
-    for an int too long to render as a string, and RecursionError for one nested
-    deeply enough — every one of them used to leave `emit` as a traceback, which
-    is exactly what `write` below refuses to do two lines later.
+    A serialisation failure exits cleanly just like a write failure. json.dumps
+    raises TypeError for unrenderable values, ValueError for self-referential
+    structures or oversized ints, and RecursionError for excessive nesting; each
+    is handled here rather than leaking a traceback out of `emit`.
     """
     try:
         text = json.dumps(payload, ensure_ascii=False, indent=indent,

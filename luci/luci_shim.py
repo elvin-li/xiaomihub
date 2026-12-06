@@ -83,6 +83,7 @@ GETs are served from the store plus inventory.json. See offline_mode().
 """
 from __future__ import annotations
 
+import gzip
 import hashlib
 import hmac
 import io
@@ -93,11 +94,11 @@ import posixpath
 import re
 import secrets
 import signal
+import socket
 import stat
 import sys
 import threading
 import time
-import traceback
 import uuid
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -174,6 +175,7 @@ for _lib in (ROOT / "lib", _env_dir("XIAOMIHUB_LIB")):
     if _lib and str(_lib) not in sys.path:
         sys.path.insert(0, str(_lib))
 from hubconf import get  # noqa: E402
+from net import wake_loop  # noqa: E402
 from identity_store import (  # noqa: E402
     PUBLIC as _PUBLIC_KEYS,
     SECRET_KEYS as _SECRET_KEYS,
@@ -267,9 +269,8 @@ DEFAULT_PORT = 18088
 # 65535 is five characters. See _port() for why the count, and not just the
 # alphabet, has to be checked before int().
 MAX_PORT_DIGITS = 5
-# Spellings of "this box only". The listener is AF_INET, so every one of them
-# is the IPv4 loopback here — ::1 has never been bindable through this socket
-# and used to end the run in getaddrinfo instead.
+# IPv4 loopback aliases resolved directly so AF_INET binding never fails in
+# getaddrinfo on IPv6 spellings such as "::1".
 _BIND_LOOPBACK_NAMES = frozenset({"localhost", "::1", "[::1]", "::ffff:127.0.0.1"})
 # The ROM version reported on init_info / fac_info / misystem/status. Grammar
 # and default are lib/miio_info.py's _FW_VER_RE and DEFAULT_FW_VER, character
@@ -538,12 +539,10 @@ MAX_FORM_FIELDS = 128
 # BaseHTTPRequestHandler accepts 64 KiB of that: the rate limiter caps how
 # many lines a peer can buy, this caps how large one of them is.
 MAX_LOG_LINE = 512
-# Ceiling on connections being served at once. ThreadingHTTPServer starts a
-# thread per accept and tracks none of them, and Handler.timeout lets one sit
-# for 30s without sending a request line, so a peer opening sockets in a loop
-# used to buy a thread each. LOOPBACK_RESERVED of them are held back for
-# 127.0.0.1: a LAN flood (only reachable with a non-loopback LUCI_BIND) must
-# not lock the operator out of the identity panel on this box.
+# Ceiling on concurrent connections. Handler.timeout lets each idle socket
+# wait up to 30s, so capping accepts prevents connection floods from allocating
+# unbounded threads. LOOPBACK_RESERVED slots stay reserved for 127.0.0.1 so a
+# LAN flood (when LUCI_BIND is non-loopback) cannot lock out local access.
 MAX_CONNECTIONS = 64
 LOOPBACK_RESERVED = 8
 # Wall clock one connection may spend being read — request line, headers and
@@ -731,17 +730,20 @@ def _read_capped(path: Path, cap: int) -> bytes | None:
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return None
-        raw = b""
-        while len(raw) <= cap:
-            chunk = os.read(fd, 65536)
+        chunks: list[bytes] = []
+        total = 0
+        limit = cap + 1
+        while total < limit:
+            chunk = os.read(fd, min(65536, limit - total))
             if not chunk:
                 break
-            raw += chunk
+            chunks.append(chunk)
+            total += len(chunk)
     except OSError:
         return None
     finally:
         os.close(fd)
-    return None if len(raw) > cap else raw
+    return None if total > cap else b"".join(chunks)
 
 
 # identity/current, cached against both store files' stat(). Same shape and
@@ -859,7 +861,9 @@ def store_dinfo() -> dict:
 # block goes with it: nothing legitimate on this path is in \x80-\x9f, and
 # leaving the rest of it in would only invite the next reader that treats
 # one of them as a break.
-_LOG_STOK_RE = re.compile(r"(?i)(?:;|%3b)stok=[^\s/&\"]+")
+_LOG_STOK_RE = re.compile(
+    r"(?i)(?:;|%3b)(?:s|%73)(?:t|%74)(?:o|%6f)(?:k|%6b)(?:=|%3d)[^\s/&\"]+"
+)
 _LOG_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 
@@ -1015,17 +1019,10 @@ def profile() -> dict:
             try:
                 write_json(PROFILE_PATH, data)
             except OSError as exc:
-                # A read-only or full identity/current used to raise from
-                # here, out of init_info, topo_graph and misystem/status —
-                # the first of which needs no stok. The handler thread had
-                # sent nothing yet, so the peer got a dropped connection
-                # rather than a reply, and socketserver printed a full
-                # traceback that does not go through the bounded access log.
-                # _local_mesh_row() already wraps this call for the mesh
-                # GETs; these three routes were the ones that did not.
-                #
-                # Pinned rather than only returned: this is the one profile
-                # this process hands out from here on. See the docstring.
+                # Non-writable identity/current falls back to pinning the
+                # in-memory profile for the lifetime of this process (matching
+                # _local_mesh_row()) rather than dropping the response or
+                # logging a traceback.
                 _profile_unsaved = dict(data)
                 access_log(f"cannot write {PROFILE_PATH.name} ({exc}); "
                            f"serving a profile that exists only in memory — "
@@ -1125,14 +1122,45 @@ def password() -> str:
     with _init_lock:
         key = _stat_key(PASSWORD_PATH)
         stored = ""
+        file_missing = False
+        unreadable = False
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
-            if PASSWORD_PATH.is_file():
-                # Capped: a hand-edited or corrupt file must not be pulled
-                # into memory whole on an unauthenticated login attempt.
-                with PASSWORD_PATH.open("r", encoding="utf-8", errors="replace") as fh:
-                    stored = fh.readline(MAX_PASSWORD_BYTES).strip()
+            fd = os.open(PASSWORD_PATH, flags)
+        except FileNotFoundError:
+            file_missing = True
+            fd = -1
         except OSError:
-            stored = ""
+            unreadable = True
+            fd = -1
+        if fd >= 0:
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    unreadable = True
+                else:
+                    chunks: list[bytes] = []
+                    total = 0
+                    while total < MAX_PASSWORD_BYTES:
+                        chunk = os.read(fd, MAX_PASSWORD_BYTES - total)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        total += len(chunk)
+                    text = b"".join(chunks).decode("utf-8", "replace")
+                    for line in text.splitlines():
+                        s = line.strip()
+                        if s:
+                            stored = s[:MAX_PASSWORD_BYTES]
+                            break
+            except OSError:
+                unreadable = True
+                stored = ""
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         if stored:
             # Re-stat: a file that moved while we read it is not the one the
             # fingerprint describes, so cache nothing rather than pin a
@@ -1146,15 +1174,16 @@ def password() -> str:
             # writable later persists the password this process has been
             # accepting.
             pw = _password_unsaved or _default_admin_password()
+        if unreadable and not file_missing:
+            with _password_lock:
+                _password_unsaved = pw
+            return pw
         try:
             write_private(PASSWORD_PATH, pw + "\n")
         except OSError as exc:
-            # A read-only or full identity/current used to raise from here,
-            # out of the unauthenticated login route: no reply on the
-            # connection and a traceback on stderr that does not go through
-            # the bounded access log. Keep one credential for this process
-            # instead of resolving a fresh one per attempt, and name the way
-            # out. The value itself stays out of the line.
+            # Non-writable identity/current keeps a single ephemeral password in
+            # memory for this process rather than dropping login or rolling per
+            # request (value stays redacted from logs).
             with _password_lock:
                 _password_unsaved = pw
             access_log(f"cannot write {PASSWORD_PATH.name} ({exc}); "
@@ -1180,11 +1209,10 @@ def _utf8(text: str) -> bytes:
     nothing yet: the peer got a dropped connection with no reply and stderr
     got a traceback that does not go through the bounded access log.
 
-    `replace` rather than a stricter handler because the encoding only has
-    to be total here. Every value that encodes today still encodes to the
-    same bytes, so no working login changes; the ones that used to raise
-    now simply fail to match, which is the answer they were always going
-    to get.
+    Uses `errors="replace"` because encoding is total here: valid UTF-8 values
+    produce identical bytes, while lone surrogates (from JSON `\\ud800` or
+    surrogateescape env vars) fail password matching cleanly instead of dropping
+    unauthenticated login connections with UnicodeEncodeError.
     """
     return text.encode("utf-8", "replace")
 
@@ -1228,12 +1256,14 @@ def new_stok() -> str:
     now = time.monotonic()
     tok = secrets.token_hex(16)
     with _stok_lock:
-        for old, born in list(_stok.items()):
+        while _stok:
+            old, born = next(iter(_stok.items()))
             if now - born > STOK_TTL:
                 _stok.pop(old, None)
+            else:
+                break
         while len(_stok) >= MAX_STOKS:
-            oldest = min(_stok, key=_stok.__getitem__)
-            _stok.pop(oldest, None)
+            _stok.pop(next(iter(_stok)), None)
         _stok[tok] = now
     return tok
 
@@ -1986,9 +2016,8 @@ class RefreshGate:
     The refresh is two HTTP attempts against PROD_HOST, each up to
     device_list's timeout. It runs whenever the stored list has no CAP row
     — which is the steady state on a box with no CAP on the LAN, i.e. the
-    checked-in default — and the app polls devicelist. So the shim used to
-    spend a handler thread and a pair of connection attempts per request,
-    all racing each other and all writing the same file.
+    checked-in default — and the app polls devicelist. Gating prevents each poll
+    from spawning concurrent upstream fetches racing to write the same file.
 
     Skipping is not a degradation: the caller already has the stored list
     and the inventory-plus-mesh fallback below, both of which answer the
@@ -2042,6 +2071,15 @@ class RefreshGate:
             self._last = None
             self._busy = False
 
+    def allow(self) -> bool:
+        """Cooldown check without running under ``_busy``."""
+        with self._lock:
+            now = self._time()
+            if self._busy or (self._last is not None and now - self._last < self.COOLDOWN):
+                return False
+            self._last = now
+            return True
+
 
 REFRESH_GATE = RefreshGate()
 
@@ -2068,7 +2106,10 @@ def lan_devicelist_payload() -> dict:
     if not devices or not _has_cap_ip_row(devices):
         try:
             if offline:
-                fresh = refresh_device_list(scan=False, offline=True)
+                if not payload.get("offline") or REFRESH_GATE.allow():
+                    fresh = refresh_device_list(scan=False, offline=True)
+                else:
+                    fresh = None
             else:
                 ran, fresh = REFRESH_GATE.run(lambda: refresh_device_list(scan=False))
                 if not ran:
@@ -2081,6 +2122,7 @@ def lan_devicelist_payload() -> dict:
     if not _has_cap_ip_row(devices):
         # refresh already tried once (topo <=2s). Snapshot uses cached
         # live_devices (timeout 0.6s) + inventory; do not hang the request.
+        prev_payload = payload if isinstance(payload, dict) else {}
         try:
             snap = mesh_snapshot()
             payload = build_device_list(
@@ -2088,10 +2130,13 @@ def lan_devicelist_payload() -> dict:
                 inventory=_inventory_payload(),
                 miio=_mesh_rows_as_miio(snap),
             )
-            try:
-                save_device_list(payload)
-            except Exception:
-                pass
+            if offline and isinstance(payload, dict):
+                payload["offline"] = True
+            if not prev_payload or payload.get("devices") != prev_payload.get("devices"):
+                try:
+                    save_device_list(payload)
+                except Exception:
+                    pass
             devices = _devices_of(payload)
         except Exception:
             pass
@@ -2562,11 +2607,17 @@ IDENTITY_HTML = """<!DOCTYPE html>
 <script>
 const $ = (n) => document.querySelector(n);
 const XQ_KEY = 'a2ffa5c9be07488bbb04a3a47d3c5f6a';
+const _reloadTimers = {};
 let stok = '';
 try { stok = sessionStorage.getItem('xh_stok') || ''; } catch (_) {}
 
 function apiUrl(path) {
   return stok ? '/;stok=' + encodeURIComponent(stok) + path : path;
+}
+
+function scheduleReload(key, fn, delayMs) {
+  clearTimeout(_reloadTimers[key]);
+  _reloadTimers[key] = setTimeout(() => fn().catch(() => {}), delayMs);
 }
 
 // Pure-JS SHA-256 (FIPS 180-4) so login works on plain HTTP LAN origins where crypto.subtle is absent.
@@ -2686,6 +2737,7 @@ async function loadBle() {
   $('#mesh-rssi').value = b.mesh_proxy_rssi_min ?? -85;
   $('#mesh-reconn').value = b.mesh_reconnect_s ?? 30;
   $('#mesh-filter').value = b.mesh_proxy_filter || '';
+  syncSwitchAria();
   renderBleStatus(b);
 }
 
@@ -2734,20 +2786,29 @@ $('#reload').addEventListener('click', () => load().catch((e) => { $('#msg').cla
 $('#ble-reload').addEventListener('click', () => loadBle().catch((e) => { $('#ble-msg').className = 'err'; $('#ble-msg').textContent = e; }));
 
 $('#mesh-reset').addEventListener('click', async () => {
+  const btn = $('#mesh-reset');
+  btn.disabled = true;
   $('#msg').className = '';
   $('#msg').textContent = '重置 Mesh…';
-  const r = await fetch(apiUrl('/api/mesh-reset'), { method: 'POST' });
-  const j = await r.json();
-  if (j.code === 401) {
+  try {
+    const r = await fetch(apiUrl('/api/mesh-reset'), { method: 'POST' });
+    const j = await r.json();
+    if (j.code === 401) {
+      $('#msg').className = 'err';
+      $('#msg').textContent = '需要管理密码解锁后才能重置 Mesh。';
+      promptAuth('请先输入管理密码解锁，再点击重置 Mesh。');
+      return;
+    }
+    const ok = r.ok && !j.error && j.code !== 403 && j.code !== 503;
+    $('#msg').className = ok ? 'ok' : 'err';
+    $('#msg').textContent = ok ? '已重置 Mesh 角色（DID 保留）。' : (j.error || j.msg || '失败');
+    if (ok) load().catch(() => {});
+  } catch (e) {
     $('#msg').className = 'err';
-    $('#msg').textContent = '需要管理密码解锁后才能重置 Mesh。';
-    promptAuth('请先输入管理密码解锁，再点击重置 Mesh。');
-    return;
+    $('#msg').textContent = e;
+  } finally {
+    btn.disabled = false;
   }
-  const ok = r.ok && !j.error && j.code !== 403 && j.code !== 503;
-  $('#msg').className = ok ? 'ok' : 'err';
-  $('#msg').textContent = ok ? '已重置 Mesh 角色（DID 保留）。' : (j.error || j.msg || '失败');
-  if (ok) load();
 });
 
 $('#f').addEventListener('submit', async (ev) => {
@@ -2775,7 +2836,7 @@ $('#f').addEventListener('submit', async (ev) => {
     const ok = r.ok && !j.error;
     $('#msg').className = ok ? 'ok' : 'err';
     $('#msg').textContent = ok ? '已写入。ot_host 下次 request_dinfo 会读到（不含密钥明文）。' : (j.error || j.msg || '失败');
-    if (ok) load();
+    if (ok) load().catch(() => {});
   } catch (e) {
     $('#msg').className = 'err';
     $('#msg').textContent = String(e);
@@ -2823,7 +2884,7 @@ $('#ble-form').addEventListener('submit', async (ev) => {
       : (j.error || j.msg || '保存失败');
     if (ok) {
       renderBleStatus(j);
-      setTimeout(() => loadBle().catch(() => {}), 2500);
+      scheduleReload('ble', loadBle, 2500);
     }
   } catch (e) {
     $('#ble-msg').className = 'err';
@@ -2865,24 +2926,24 @@ async function loadHa() {
   renderHaStatus(h);
 }
 
+const _switchPolyfill = !('switch' in HTMLInputElement.prototype);
 function syncSwitchAria() {
-  if ('switch' in HTMLInputElement.prototype) return;
+  if (!_switchPolyfill) return;
   document.querySelectorAll('input[type="checkbox"][switch]').forEach((el) => {
-    el.setAttribute('role', 'switch');
     el.setAttribute('aria-checked', el.checked ? 'true' : 'false');
   });
 }
-
-if (!('switch' in HTMLInputElement.prototype)) {
+if (_switchPolyfill) {
   document.querySelectorAll('input[type="checkbox"][switch]').forEach((el) => {
     el.setAttribute('role', 'switch');
-    el.setAttribute('aria-checked', el.checked ? 'true' : 'false');
     el.addEventListener('change', () => {
       el.setAttribute('aria-checked', el.checked ? 'true' : 'false');
     });
   });
+  syncSwitchAria();
 }
 
+$('#ha-enabled').addEventListener('change', () => $('#ha-host').setCustomValidity(''));
 $('#ha-host').addEventListener('input', () => $('#ha-host').setCustomValidity(''));
 $('#ha-reload').addEventListener('click', () => loadHa().catch(() => {}));
 
@@ -2930,7 +2991,7 @@ $('#ha-form').addEventListener('submit', async (ev) => {
     if (ok) {
       $('#ha-pass').value = '';
       renderHaStatus(j);
-      setTimeout(() => loadHa().catch(() => {}), 2000);
+      scheduleReload('ha', loadHa, 2000);
     }
   } catch (e) {
     $('#ha-msg').className = 'err';
@@ -2965,7 +3026,10 @@ async function loadLink() {
   renderLinkStatus(l);
 }
 
+$('#link-enabled').addEventListener('change', () => $('#link-host').setCustomValidity(''));
 $('#link-host').addEventListener('input', () => $('#link-host').setCustomValidity(''));
+$('#link-port').addEventListener('input', () => $('#link-host').setCustomValidity(''));
+$('#link-sock').addEventListener('input', () => $('#link-host').setCustomValidity(''));
 $('#link-key').addEventListener('input', () => {
   if ($('#link-key').value) $('#link-clear-key').checked = false;
 });
@@ -3020,7 +3084,7 @@ $('#link-form').addEventListener('submit', async (ev) => {
       $('#link-key').value = '';
       $('#link-clear-key').checked = false;
       renderLinkStatus(j);
-      setTimeout(() => loadLink().catch(() => {}), 1500);
+      scheduleReload('link', loadLink, 1500);
     }
   } catch (e) {
     $('#link-msg').className = 'err';
@@ -3030,8 +3094,8 @@ $('#link-form').addEventListener('submit', async (ev) => {
   }
 });
 
-load();
-loadBle().then(syncSwitchAria).catch(() => {});
+load().catch(() => {});
+loadBle().catch(() => {});
 loadLink().catch(() => {});
 loadHa().catch(() => {});
 </script>
@@ -3055,10 +3119,10 @@ def script_string(val: str) -> str:
     )
 
 
-def identity_page(msg: str = "", ok: bool | None = None) -> str:
+def identity_page(msg: str = "", ok: bool | None = None) -> str | bytes:
     """填写身份 + 重置 Mesh. Secrets are never echoed."""
     if not msg:
-        return IDENTITY_HTML
+        return _IDENTITY_HTML_BYTES
     cls = "ok" if ok else ("err" if ok is False else "")
     snippet = (
         "<script>document.addEventListener('DOMContentLoaded',function(){"
@@ -3067,6 +3131,10 @@ def identity_page(msg: str = "", ok: bool | None = None) -> str:
         "});</script></body>"
     )
     return IDENTITY_HTML.replace("</body>", snippet, 1)
+
+
+_HOME_HTML_BYTES = HOME_HTML.encode("utf-8")
+_IDENTITY_HTML_BYTES = IDENTITY_HTML.encode("utf-8")
 
 
 # Fixed, pure-ASCII body for a payload that cannot be encoded at all. Same
@@ -3276,6 +3344,10 @@ class Handler(BaseHTTPRequestHandler):
         while any of them are outstanding.
         """
         super().setup()
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
         self.rfile.close()
         self.rfile = io.BufferedReader(
             _RequestReader(self.connection, REQUEST_READ_BUDGET, self.timeout),
@@ -3305,10 +3377,24 @@ class Handler(BaseHTTPRequestHandler):
         access_log(line)
 
     def _send(self, raw: bytes, content_type: str, code: int = 200) -> None:
+        send_gzip = False
+        if (
+            code == 200
+            and len(raw) > 1024
+            and content_type.startswith(("text/", "application/json"))
+            and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+        ):
+            gz = gzip.compress(raw, compresslevel=6)
+            if len(gz) < len(raw):
+                raw = gz
+                send_gzip = True
         try:
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(raw)))
+            if send_gzip:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Connection", "close")
@@ -3316,7 +3402,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(raw)
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
             self.close_connection = True
 
     def _json(self, payload: dict, code: int = 200,
@@ -3327,16 +3413,17 @@ class Handler(BaseHTTPRequestHandler):
             raw, code = UNENCODABLE_REPLY, 500
         self._send(raw, content_type, code)
 
-    def _html(self, body: str = HOME_HTML, code: int = 200) -> None:
-        self._send(body.encode("utf-8"), "text/html; charset=utf-8", code)
+    def _html(self, body: str | bytes = _HOME_HTML_BYTES, code: int = 200) -> None:
+        raw = body if isinstance(body, bytes) else body.encode("utf-8")
+        self._send(raw, "text/html; charset=utf-8", code)
 
     def _is_loopback(self) -> bool:
         peer = (self.client_address[0] if self.client_address else "") or ""
         return peer in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 
     def _wants_json(self) -> bool:
-        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip()
-        accept = self.headers.get("Accept") or ""
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        accept = (self.headers.get("Accept") or "").lower()
         return ctype == "application/json" or "application/json" in accept
 
     def _csrf_ok(self) -> bool:
@@ -3352,20 +3439,10 @@ class Handler(BaseHTTPRequestHandler):
         that can legitimately be talking to us is a loopback one on the port
         we are actually listening on — nothing else.
 
-        There used to be a shortcut in front of that: an Origin equal to the
-        Host header was accepted as same-origin. Host is the peer's to write,
-        which made it two holes at once.
-
-        A browser cannot forge Host — it mirrors the URL it fetched — but it
-        does not have to. A page on evil.example whose name resolves to
-        127.0.0.1 (DNS rebinding, a TTL nobody has to ask permission for)
-        fetches http://evil.example:<port>/api/save and sends Host and Origin
-        that agree, both naming evil.example. The shortcut called that
-        same-origin, and a hostile page wrote this box's identity.
-
-        The second hole is the one the port check below was added to close:
-        every other service on this box shares 127.0.0.1, so a page from a
-        local dev server or any local app with an XSS is not us. The
+        Loopback-only origin check (see _deny_identity_write) requires the actual
+        listening loopback host and port, rather than trusting Origin == Host, so
+        neither DNS-rebinding pages nor unrelated local services/dev servers can
+        write identity.
         shortcut skipped that check entirely whenever Host agreed, which any
         non-browser client can arrange.
 
@@ -3432,18 +3509,16 @@ class Handler(BaseHTTPRequestHandler):
             return True
         return False
 
+    _IDENTITY_ALLOWED = frozenset(_PUBLIC_KEYS) | frozenset(_SECRET_KEYS) | frozenset({"bound", "luci_password"})
+
     def _identity_payload(self, body: dict) -> dict:
         """Only identity fields reach the store. Extra flags are dropped.
 
-        A request-body allow_production used to OR with the hub.yaml gate.
-        The same copy-the-whole-body path still let allow_primary, role,
-        mesh_role, has_key and has_token ride along. Those are not store
-        keys today, but bound is, and a planted mesh_role.json is a
-        different file — dropping unknown flags here is the one filter
-        every HTTP writer shares. luci_password is local to the shim.
+        Only declared identity keys reach the store; extra flags (allow_production,
+        allow_primary, role, mesh_role, has_key, has_token) are stripped here so
+        every HTTP writer shares one allowlist. luci_password stays local.
         """
-        allowed = set(_PUBLIC_KEYS) | set(_SECRET_KEYS) | {"bound", "luci_password"}
-        payload = {key: body[key] for key in body if key in allowed}
+        payload = {key: body[key] for key in body if key in self._IDENTITY_ALLOWED}
         if "bound" in payload:
             payload["bound"] = _flag(payload, "bound")
         return payload
@@ -3466,9 +3541,8 @@ class Handler(BaseHTTPRequestHandler):
         payload = self._identity_payload(body)
         try:
             validate_identity(payload)
-            # hub.yaml lan_plane.allow_production_identity is the only
-            # switch. A request-body flag used to OR with that gate and
-            # write DID 100000001 while the file still said false.
+            # hub.yaml lan_plane.allow_production_identity is the sole switch;
+            # request-body flags are never ORed with it.
             save_identity(payload)
         except ValueError as exc:
             if self._wants_json():
@@ -3495,9 +3569,8 @@ class Handler(BaseHTTPRequestHandler):
         payload = self._identity_payload(body)
         try:
             validate_identity(payload)
-            # hub.yaml lan_plane.allow_production_identity is the only
-            # switch. A request-body flag used to OR with that gate and
-            # write DID 100000001 while the file still said false.
+            # hub.yaml lan_plane.allow_production_identity is the sole switch;
+            # request-body flags are never ORed with it.
             save_identity(payload)
         except ValueError as exc:
             self._json({"code": 403, "error": str(exc), "msg": str(exc)}, code=403)
@@ -3578,7 +3651,13 @@ class Handler(BaseHTTPRequestHandler):
     def _ha_mesh_cmd(self, tok: str, body: dict) -> None:
         if self._deny_identity_write(tok):
             return
-        ok, reason = ha_mqtt.bridge().dispatch_mesh_command(body)
+        try:
+            ok, reason = ha_mqtt.bridge().dispatch_mesh_command(body)
+        except Exception as exc:
+            msg = f"mesh command failed: {type(exc).__name__}"
+            access_log(msg)
+            self._json({"code": 500, "error": msg, "msg": msg}, code=500)
+            return
         code = 200 if ok else 400
         self._json({"code": 0 if ok else 400, "ok": ok, "msg": reason}, code=code)
 
@@ -3596,11 +3675,10 @@ class Handler(BaseHTTPRequestHandler):
         a different handler than the literal path would. Nothing here ever
         touches the filesystem.
 
-        via_luci is True after a /cgi-bin/luci or /cgi-bin/luci.ubus prefix
-        was stripped. Sidecar-only routes (/api/save, /api/state,
-        /api/mesh-reset) must not ride that prefix: they used to, so a
-        luci-looking POST wrote identity the same way /api/save does.
-        /identity stays aliased under the prefix (the panel bookmark).
+        via_luci is True after stripping /cgi-bin/luci or /cgi-bin/luci.ubus.
+        Sidecar-only routes (/api/save, /api/state, /api/mesh-reset) require
+        no LuCI prefix and reject prefix spoofing; /identity stays aliased
+        under the prefix for bookmarks.
         """
         # Unquote first so `%3Bstok=` matches the same as literal `;stok=`.
         try:
@@ -3699,11 +3777,11 @@ class Handler(BaseHTTPRequestHandler):
         # headers (see _RequestReader). A peer that declares a body and then
         # trickles it gets an answer and a closed connection instead of a
         # thread for as long as it keeps sending.
-        except TimeoutError:
+        except (TimeoutError, socket.timeout):
             raise BadRequest(408, "request body timed out") from None
         if len(raw) < n:
             raise BadRequest(400, "truncated request body")
-        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip()
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         if ctype == "application/json":
             try:
                 data = json.loads(raw or b"{}")
@@ -3869,9 +3947,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if api == "api/xqsystem/miio_ot":
             try:
-                # Same coercion as /api/save and /identity: bool("false") is
-                # True, so a JSON/form string that looks unbound used to
-                # write option bound '1'. _identity_payload runs _flag.
+                # _identity_payload normalizes `bound` via _flag() so string
+                # falsy values like "false" store as unbound rather than truthy.
                 payload = self._identity_payload(body)
                 validate_identity(payload)
                 save_identity(payload)
@@ -3894,6 +3971,10 @@ class Handler(BaseHTTPRequestHandler):
     def _login(self, body: dict) -> None:
         source = (self.client_address[0] if self.client_address else "") or "?"
         loopback = self._is_loopback()
+        if loopback and not self._csrf_ok():
+            msg = "cross-origin request rejected"
+            self._json({"code": 403, "error": msg, "msg": msg}, code=403)
+            return
         nonce = str(body.get("nonce") or "")
         given = str(body.get("password") or "")
         user = str(body.get("username") or "admin")
@@ -3956,7 +4037,7 @@ def _grace_seconds(value) -> float:
     return min(max(seconds, 0.0), MAX_DRAIN_GRACE)
 
 
-class BoundedHTTPServer(ThreadingHTTPServer):
+class BoundedHTTPServer(wake_loop.WakeableHTTPServerMixin, ThreadingHTTPServer):
     """ThreadingHTTPServer that refuses connections past a ceiling.
 
     The mixin spawns a thread per accept and counts none of them. Handler
@@ -3989,7 +4070,12 @@ class BoundedHTTPServer(ThreadingHTTPServer):
         self.refused = 0
         self._refused_logged = 0
         self._refused_logged_at = 0.0
-        super().__init__(*args, **kwargs)
+        self._init_wake()
+        try:
+            super().__init__(*args, **kwargs)
+        except BaseException:
+            self._close_wake()
+            raise
 
     @property
     def live_connections(self) -> int:
@@ -4113,12 +4199,14 @@ class BoundedHTTPServer(ThreadingHTTPServer):
         exc = sys.exc_info()[1]
         peer = (client_address[0] if client_address else "") or "?"
         if isinstance(exc, (BrokenPipeError, ConnectionResetError,
-                            ConnectionAbortedError, TimeoutError)):
+                            ConnectionAbortedError, TimeoutError, socket.timeout)):
             access_log(f"{peer} hung up mid-request ({type(exc).__name__})")
             return
         if exc is None:  # pragma: no cover - handle_error is only called on one
             crash_log(f"error serving {peer} with no exception set")
             return
+        import traceback
+
         where = " <- ".join(
             f"{os.path.basename(frame.filename)}:{frame.lineno} {frame.name}"
             for frame in reversed(traceback.extract_tb(exc.__traceback__)[-3:])
@@ -4305,15 +4393,8 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as exc:
         log(f"bind {BIND}:{PORT} failed: {exc}")
         raise SystemExit(1) from exc
-    # Everything from here on is inside the try, so the listening socket is
-    # released on every way out and not only on the ones that reach
-    # serve_forever(). It used to start at that call, with three statements
-    # ahead of it holding a bound tcp/18088 that nothing would have closed:
-    # install_sigterm_handler() raised ValueError off the main thread (see
-    # there), and the two log lines below reach the store and the locale. A
-    # traceback keeps the frame that holds `httpd` alive, so the port stayed
-    # held by a process that was no longer serving on it — measured: the
-    # listener's fd was still open after main() had raised.
+    # Cover _register(), signal setup, and log lines inside this try/finally
+    # so the bound listening socket is always released on any exit path.
     try:
         if not _register(httpd):
             return 0

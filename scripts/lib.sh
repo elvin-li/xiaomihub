@@ -89,12 +89,9 @@ xh_py() {
 #   * U+00A0 and U+0085 are stripped by python and by neither shell, because
 #     glibc does not classify either as space;
 #   * U+1680, U+2000..U+200A, U+2028, U+2029, U+202F, U+205F and U+3000 are
-#     stripped by python, and by *bash* — glibc's UTF-8 tables put them in
-#     [:space:] — but not by dash. So dash and bash disagreed with each other,
-#     which is what the comment here used to deny ("it is the character class
-#     both dash and bash match against"). /bin/sh is bash on macOS, the box
-#     this sidecar runs on, and dash in the container, so one hub.yaml meant
-#     two things depending on where it was read.
+#     stripped by python and by bash [:space:], but not by dash — and /bin/sh
+#     is bash on macOS and dash in the container — so explicit matching keeps both
+#     shells consistent with Python's str.strip().
 #
 # What that cost is the switch this file gates. `XH_OFFLINE` with any of those
 # nine leading characters — a fullwidth space from an IME in fullwidth mode,
@@ -170,12 +167,10 @@ xh_hub_named() {  # $1 = dotted key, $2 = documented default
   return "$_xhn_rc"
 }
 
-# The _miot-central instance name the live CAP advertises, in the spelling
+# The _miot-central instance name the live CAP advertises, matching
 # lan/mdns_advertise.py DEFAULT_PRODUCTION_INSTANCE and scripts/peers.py
-# DEFAULT_MDNS_INSTANCE repeat. Report-only: `xh status` prints it beside the
-# local instance so an operator can see the two differ. It used to print
-# nothing at all for a blank `mdns_instance:` while the advertiser's collision
-# guard read the documented value.
+# DEFAULT_MDNS_INSTANCE. Report-only for `xh status`; blank keys fall back
+# to the documented default so it stays aligned with the collision guard.
 xh_prod_mdns_instance() {
   xh_hub_named production.mdns_instance xiaomi-gateway-hub1-0001
 }
@@ -213,9 +208,8 @@ xh_local_mdns_instance() {
   python3 -c 'import sys; sys.path.insert(0, sys.argv[1] + "/lan"); import mdns_advertise; print(mdns_advertise.instance_name())' "$ROOT"
 }
 
-# The MiWiFi-{HW}-srv label this sidecar would publish an A record for: the
-# name lan/mdns_advertise.py miwifi_hostname() resolves, not the literal
-# `MiWiFi-RD08-srv` the report used to print.
+# The MiWiFi-{HW}-srv label this sidecar advertises, resolved via
+# lan/mdns_advertise.py miwifi_hostname() so status matches the live mDNS name.
 #
 # Two hand-editable inputs move that name and neither is this script's:
 # lan_plane.miwifi_hostname in hub.yaml overrides it outright, and with the key
@@ -275,11 +269,8 @@ sys.exit(0 if miio_probe.loopback_target(os.environ.get("XH_PROBE_TARGET", "")) 
 # no value arrived here as the empty string — "there is no production hub" —
 # out of a helper whose whole job is to name the one that must not be touched.
 #
-# This is a value to *name*, not a value to dial. The two callers that print it
-# (`xh role gw`'s report and the refusal in scripts/ingest-identity.sh) sit one
-# line away from a verdict xh_refuse_production reaches through
-# identity_store, which falls back; they used to disagree with it over a blank
-# line in hub.yaml.
+# Reporting helper aligned with identity_store fallback on blank hub.yaml lines
+# (used by `xh role gw` and scripts/ingest-identity.sh).
 #
 # Probe targets read the key themselves and keep refusing a blank one, because
 # a host nobody wrote must not be dialled on the strength of a fallback:
@@ -332,10 +323,8 @@ xh_prod_host() {
 xh_port() {  # $1 = raw value, $2 = fallback (may be empty: "no usable port")
   xh_trim "${1:-}"
   _xp_val="$xh_trimmed"
-  # $XH_DIGITS and not [0-9]: see the note where it is defined. The
-  # hand-rolled `case "$PORT" in *[!0-9]*)` these callers used to carry
-  # accepted "１８０８８" under bash and printed it into a URL, while
-  # luci/luci_shim.py refused the same value and listened on 18088.
+  # $XH_DIGITS (ASCII 0-9 only) matches luci/luci_shim.py instead of [0-9],
+  # rejecting non-ASCII Unicode digits under bash.
   case "$_xp_val" in
     ''|*[!$XH_DIGITS]*) printf '%s' "${2:-}"; return 1 ;;
   esac
@@ -865,15 +854,14 @@ PY
 # answer: the whole point of the shared spelling is that one variable means one
 # thing everywhere.
 #
-# The trim is exactly the twenty-nine characters str.strip() removes and not a
-# `[[:space:]]` class, which is where this note used to claim "it is the
-# character class both dash and bash match against" — it is not, and nine of
-# those characters were online here and offline to python because of it. See
-# xh_trim, which is where that loop lives and where the nine are listed. Only
-# the ends are stripped, so an interior space keeps the value non-truthy exactly
-# as .strip() does.
+# Trims the exact 29 whitespace codepoints Python str.strip() removes (rather
+# than shell `[[:space:]]`, which diverges between bash and dash), only at
+# both ends so interior spaces stay non-truthy just like `.strip()`.
 xh_offline() {  # [extra env var names...]
   for _xo_name in XH_OFFLINE "$@"; do
+    case "$_xo_name" in
+      '' | [!A-Za-z_]* | *[!A-Za-z0-9_]*) continue ;;
+    esac
     eval "_xo_val=\${$_xo_name:-}"
     # xh_trim, which is this loop: the four value guards above needed the same
     # trim for the same reason and there is now one copy of it.
@@ -911,12 +899,8 @@ xh_offline() {  # [extra env var names...]
 #   1  hub.yaml says it is false — the gate is closed
 #   2  nobody could answer: no python3, no lib/lanplane.py, or the import raised
 #
-# Non-zero is still non-zero, so `if ! xh_lan_enabled` fails closed exactly as
-# before; what changes is that a caller can now say which of the two it was.
-# It used to be unable to: an ImportError leaves python at exit 1, byte for byte
-# the status a closed gate returns, so `xh lan start` on a tree with no python3
-# printed "refusing: lan_plane.enabled is false in hub.yaml" — a specific claim
-# about a file it had not read. That is right by coincidence in this checkout,
+# Returns 2 explicitly when unreadable/missing python3/lanplane rather than
+# collapsing into exit 1 so callers distinguish "disabled" from "unknown".
 # where the key really is false, and wrong in the case that matters: an operator
 # who has already set it to true is sent to edit a line that already says what
 # the message asks for. Naming a cause this side did not verify is the same
@@ -1001,6 +985,92 @@ xh_lan_gate_reason() {  # $1 = status from xh_lan_enabled
   else
     printf 'lan_plane.enabled could not be read (no python3, or lib/lanplane.py is missing)'
   fi
+}
+
+xh_read_pidfile() {
+  xh_pid=""
+  _xrp_pf="${1:?}"
+  if [ -h "$_xrp_pf" ]; then
+    rm -f "$_xrp_pf"
+    return 0
+  fi
+  [ -f "$_xrp_pf" ] || return 0
+  IFS= read -r xh_pid 2>/dev/null <"$_xrp_pf" || :
+  case "$xh_pid" in
+    '' | 0* | *[!$XH_DIGITS]*) xh_pid="" ;;
+  esac
+  if [ "${#xh_pid}" -gt 20 ]; then
+    xh_pid=""
+  fi
+}
+
+xh_stop_pidfile() {
+  _xsp_pf="${1:?}"
+  [ -f "$_xsp_pf" ] || [ -h "$_xsp_pf" ] || return 0
+  _xsp_match="${2:-}"
+  _xsp_kill9="${3:-0}"
+  xh_read_pidfile "$_xsp_pf"
+  if [ -n "$xh_pid" ] && kill -0 "$xh_pid" 2>/dev/null; then
+    _xsp_ok=1
+    if [ -n "$_xsp_match" ]; then
+      _xsp_cmd="$(ps -p "$xh_pid" -o command= 2>/dev/null || true)"
+      case "$_xsp_cmd" in
+        *"$_xsp_match"*) _xsp_ok=1 ;;
+        *) _xsp_ok=0 ;;
+      esac
+    fi
+    if [ "$_xsp_ok" = "1" ]; then
+      kill -TERM "$xh_pid" 2>/dev/null || true
+      if [ "$_xsp_kill9" = "1" ]; then
+        _xsp_i=0
+        while [ "$_xsp_i" -lt 20 ] && kill -0 "$xh_pid" 2>/dev/null; do
+          _xsp_i=$((_xsp_i + 1))
+          sleep 0.1
+        done
+        kill -9 "$xh_pid" 2>/dev/null || true
+      fi
+    fi
+  fi
+  [ -f "$_xsp_pf" ] && rm -f "$_xsp_pf" || true
+}
+
+xh_write_role_policy() {
+  _xwrp_dst="${1:-$ROOT/data/local/role-policy}"
+  _xwrp_tmp="${_xwrp_dst%/*}/.role-policy.tmp.$$"
+  trap 'rm -f "$_xwrp_tmp"; exit 129' HUP
+  trap 'rm -f "$_xwrp_tmp"; exit 130' INT
+  trap 'rm -f "$_xwrp_tmp"; exit 131' QUIT
+  trap 'rm -f "$_xwrp_tmp"; exit 143' TERM
+  trap 'rm -f "$_xwrp_tmp"' EXIT
+  XH_ROOT="$ROOT" python3 - >"$_xwrp_tmp" <<'PY'
+import os, re, sys
+sys.path.insert(0, os.path.join(os.environ["XH_ROOT"], "lib"))
+import hubconf, lanplane
+
+def clean(v):
+    return re.sub(r"[^A-Za-z0-9._:-]", "", str(v))
+
+def is_did(v):
+    return bool(v) and v.isascii() and v.isdigit()
+
+def refuse_target(dotted, fallback, numeric=False):
+    val = clean(hubconf.get(dotted, fallback))
+    if numeric and not is_did(val):
+        val = ""
+    return val if val else clean(fallback)
+
+print(f"PROD_DID={refuse_target('production.did', '100000001', numeric=True)}")
+print(f"PROD_HOST={refuse_target('production.host', '192.168.1.202')}")
+for gate, name in (
+    ("allow_secondary", "ALLOW_SECONDARY"),
+    ("allow_primary", "ALLOW_PRIMARY"),
+    ("mosquitto_18883", "MQTT_LAN"),
+    ("ble_mesh", "BLE_MESH"),
+):
+    print(f"{name}={1 if lanplane.open_gate(gate) else 0}")
+PY
+  mv "$_xwrp_tmp" "$_xwrp_dst"
+  trap - HUP INT QUIT TERM EXIT
 }
 
 # Stop+rm compose profile lan (lan_plane) and leftover names from the old

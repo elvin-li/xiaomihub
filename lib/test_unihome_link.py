@@ -94,6 +94,15 @@ class TestUnihomeLinkCodec(unittest.TestCase):
         with self.assertRaises(ul.CodecError):
             ul.decode_value(b"\x3f")  # unknown tag
 
+    def test_dec_rejects_out_of_range_signed_int64(self) -> None:
+        self.assertEqual(ul.decode_value(ul.encode_value((1 << 63) - 1)), (1 << 63) - 1)
+        self.assertEqual(ul.decode_value(ul.encode_value(-(1 << 63))), -(1 << 63))
+        for bad in (1 << 63, -(1 << 63) - 1):
+            raw = bytes([ul.T_INT]) + ul.enc_uvarint(ul._zz(bad))
+            with self.subTest(bad=bad):
+                with self.assertRaises(ul.CodecError):
+                    ul.decode_value(raw)
+
     def test_frame_decoder_streaming(self) -> None:
         f1 = ul.encode_frame(ul.PING, 7)
         f2 = ul.encode_frame(ul.PROPS, 0, [[0, 2, 1, True]])
@@ -150,6 +159,19 @@ class TestUnihomeLinkConfig(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 ul.save_config(bad)
+
+    def test_socket_path_rejects_parent_traversal_and_root_only(self) -> None:
+        for bad_sock in ("../link.sock", "/tmp/../link.sock", "///"):
+            with self.subTest(socket_path=bad_sock):
+                with self.assertRaises(ValueError):
+                    ul.save_config({"socket_path": bad_sock})
+
+        self.cfg_file.write_text(
+            json.dumps({"enabled": False, "socket_path": "/tmp/../evil.sock"}),
+            encoding="utf-8",
+        )
+        loaded = ul.load_raw_config()
+        self.assertEqual(loaded["socket_path"], "")
 
     def test_clear_key_false_and_ctrl_only_key_preserve_secret(self) -> None:
         ul.save_config({"enabled": False, "key": "keep-me-123"})
@@ -664,6 +686,183 @@ class TestUnihomeLinkServer(unittest.TestCase):
         # Offline env blocks registration cleanly
         with mock.patch.dict(os.environ, {"XH_OFFLINE": "1"}):
             self.assertEqual(srv.register_mesh_devices([("200009999", 3169)]), 0)
+
+    def test_register_ble_device_before_start_and_nonfinite_set_and_isolation(self) -> None:
+        srv = ul.UniHomeLinkServer({
+            "enabled": True,
+            "host": "127.0.0.1",
+            "tcp_port": 0,
+            "_allow_ephemeral_port": True,
+            "socket_path": "",
+            "key": "",
+            "require_auth_on_unix": False,
+            "server_name": "xh-test",
+        })
+        # Before start(): _devinfo_last_check == 0.0 must not call removed _sync_devinfo_locked
+        srv.register_ble_device(did="blt.3.prestart", pdid=2038, rssi=-60)
+        srv.register_mesh_device(did="200009001", pdid=3169, rssi=-61)
+        srv.set_mesh_writable(True)
+        srv.set_mesh_command_handler(lambda rpc: True)
+        self.addCleanup(srv.stop)
+        self.assertTrue(srv.start())
+        port = srv.bound_tcp_port
+
+        with (
+            socket.create_connection(("127.0.0.1", port), timeout=2.0) as s1,
+            socket.create_connection(("127.0.0.1", port), timeout=2.0) as s2,
+        ):
+            dec1, _ = _handshake(s1)
+            dec2, _ = _handshake(s2)
+
+            # Non-finite float in SET returns ERR_UNREADABLE
+            s1.sendall(
+                ul.encode_frame(
+                    ul.SET,
+                    11,
+                    [["200009001", 2, 2, float("nan")], ["200009001", 2, 2, float("inf")]],
+                )
+            )
+            ftype, seq, codes = _recv_frame(s1, dec1)
+            self.assertEqual((ftype, seq, codes), (ul.RESULT, 11, [ul.ERR_UNREADABLE, ul.ERR_UNREADABLE]))
+
+            # CodecError inside _handle_frame drops only s1 while s2 keeps serving
+            with mock.patch.object(srv, "_handle_set", side_effect=ul.CodecError("bad codec payload")):
+                s1.sendall(ul.encode_frame(ul.SET, 12, [["200009001", 2, 1, True]]))
+                ftype, seq, err_body = _recv_frame(s1, dec1)
+                self.assertEqual(ftype, ul.ERROR)
+                self.assertEqual(err_body[0], ul.E_BAD_REQUEST)
+
+            s2.sendall(ul.encode_frame(ul.PING, 99))
+            self.assertEqual(_recv_frame(s2, dec2), (ul.PONG, 99, None))
+
+    def test_handshake_timeout_drops_idle_unauthenticated_client(self) -> None:
+        srv = ul.UniHomeLinkServer({
+            "enabled": True,
+            "host": "127.0.0.1",
+            "tcp_port": 0,
+            "_allow_ephemeral_port": True,
+            "socket_path": "",
+            "key": "",
+            "require_auth_on_unix": False,
+            "server_name": "xh-test",
+        })
+        self.addCleanup(srv.stop)
+        with mock.patch.object(ul, "_HANDSHAKE_TIMEOUT_S", 0.15):
+            self.assertTrue(srv.start())
+            port = srv.bound_tcp_port
+            with socket.create_connection(("127.0.0.1", port), timeout=2.0) as idle:
+                idle.settimeout(2.0)
+                deadline = time.monotonic() + 1.5
+                closed = False
+                while time.monotonic() < deadline:
+                    chunk = idle.recv(64)
+                    if not chunk:
+                        closed = True
+                        break
+                self.assertTrue(closed, "idle unauthenticated client was not dropped after handshake timeout")
+            self.assertEqual(srv.public_state()["status"]["error"], "")
+
+    def test_broadcast_devices_locked_no_recursion_when_subscribed(self) -> None:
+        srv = ul.UniHomeLinkServer({
+            "enabled": True,
+            "host": "127.0.0.1",
+            "tcp_port": 0,
+            "_allow_ephemeral_port": True,
+            "socket_path": "",
+            "key": "",
+            "require_auth_on_unix": False,
+            "server_name": "xh-test",
+        })
+        self.addCleanup(srv.stop)
+        self.assertTrue(srv.start())
+        srv.register_mesh_device(did="200009002", pdid=3169, rssi=-55)
+        with srv._lock:
+            srv._subscribed_count = 0
+            self.assertFalse(srv._broadcast_devices_locked())
+            srv._subscribed_count = 1
+            outbox_before = len(srv._outbox)
+            self.assertTrue(srv._broadcast_devices_locked())
+            self.assertEqual(len(srv._outbox), outbox_before + 1)
+            dec = ul.FrameDecoder()
+            frames = dec.feed(srv._outbox[-1])
+            self.assertEqual(len(frames), 1)
+            self.assertEqual(frames[0][0], ul.DEVICES)
+            self.assertEqual({rec[1] for rec in frames[0][2]}, {"200009002"})
+
+    def test_mesh_cmd_handler_exception_returns_error_without_dropping_client(self) -> None:
+        srv = ul.UniHomeLinkServer({
+            "enabled": True,
+            "host": "127.0.0.1",
+            "tcp_port": 0,
+            "_allow_ephemeral_port": True,
+            "socket_path": "",
+            "key": "",
+            "require_auth_on_unix": False,
+            "server_name": "xh-test",
+        })
+        srv.register_mesh_device(did="200009003", pdid=3169, rssi=-52)
+        srv.set_mesh_writable(True)
+
+        def _boom(_rpc: dict) -> bool:
+            raise RuntimeError("handler exploded")
+
+        srv.set_mesh_command_handler(_boom)
+        self.addCleanup(srv.stop)
+        self.assertTrue(srv.start())
+        with socket.create_connection(("127.0.0.1", srv.bound_tcp_port), timeout=2.0) as s:
+            dec, _ = _handshake(s)
+            s.sendall(ul.encode_frame(ul.SET, 21, [["200009003", 2, 1, True]]))
+            self.assertEqual(_recv_frame(s, dec), (ul.RESULT, 21, [-1]))
+            s.sendall(ul.encode_frame(ul.ACTION, 22, ["200009003", 2, 1, []]))
+            ftype, seq, err_body = _recv_frame(s, dec)
+            self.assertEqual(ftype, ul.ERROR)
+            self.assertEqual(seq, 22)
+            self.assertEqual(err_body[1], "mesh command failed")
+            s.sendall(ul.encode_frame(ul.PING, 23))
+            self.assertEqual(_recv_frame(s, dec), (ul.PONG, 23, None))
+
+    def test_action_rejects_unknown_readonly_and_inactive_handler(self):
+        srv = ul.UniHomeLinkServer({
+            "enabled": True,
+            "host": "127.0.0.1",
+            "tcp_port": 0,
+            "_allow_ephemeral_port": True,
+            "socket_path": "",
+            "key": "",
+            "require_auth_on_unix": False,
+            "server_name": "xh-test",
+        })
+        srv.register_mesh_device(did="200009010", pdid=4101, rssi=-50)
+        srv.register_ble_device(did="blt.3.ro", pdid=2038, rssi=-60)
+        self.addCleanup(srv.stop)
+        self.assertTrue(srv.start())
+        with socket.create_connection(("127.0.0.1", srv.bound_tcp_port), timeout=2.0) as s:
+            dec, _ = _handshake(s)
+            # Unknown device
+            s.sendall(ul.encode_frame(ul.ACTION, 30, ["no.such.did", 2, 1, []]))
+            ftype, seq, body = _recv_frame(s, dec)
+            self.assertEqual((ftype, seq), (ul.ERROR, 30))
+            self.assertEqual(body[1], "unknown device")
+
+            # Read-only BLE device
+            s.sendall(ul.encode_frame(ul.ACTION, 31, ["blt.3.ro", 2, 1, []]))
+            ftype, seq, body = _recv_frame(s, dec)
+            self.assertEqual((ftype, seq), (ul.ERROR, 31))
+            self.assertEqual(body[1], "device is read-only")
+
+            # Mesh writable toggled False -> read-only
+            srv.set_mesh_writable(False)
+            s.sendall(ul.encode_frame(ul.ACTION, 32, ["200009010", 2, 1, []]))
+            ftype, seq, body = _recv_frame(s, dec)
+            self.assertEqual((ftype, seq), (ul.ERROR, 32))
+            self.assertEqual(body[1], "device is read-only")
+
+            # Mesh writable True but handler=None -> inactive
+            srv.set_mesh_writable(True)
+            s.sendall(ul.encode_frame(ul.ACTION, 33, ["200009010", 2, 1, []]))
+            ftype, seq, body = _recv_frame(s, dec)
+            self.assertEqual((ftype, seq), (ul.ERROR, 33))
+            self.assertEqual(body[1], "mesh command handler inactive")
 
 
 if __name__ == "__main__":

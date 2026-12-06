@@ -302,7 +302,7 @@ class MacRunTests(unittest.TestCase):
         )
         state = self.mod.ChildState(spec, limiter)
         state.limiter = limiter
-        for i in range(200):
+        for _i in range(200):
             state.limiter("bind failed: Address already in use")
         self.assertEqual(len([s for s in seen if "bind failed" in s]), 3)
         clock[0] += 61.0

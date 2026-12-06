@@ -363,10 +363,8 @@ perphup() {
         echo "gw_runlevel.local: the running service set is unchanged until the next perphup" >&2
         return 1
     fi
-    # A perphup that runs and fails leaves perp in the same un-reloaded state
-    # as one that is not there, so it gets the same note rather than the bare
-    # exit status it used to pass straight through to a caller with no `set -e`
-    # to notice it.
+    # Treat failed perphup identically to missing perphup so callers without
+    # `set -e` receive both a clear diagnostic and non-zero return.
     if ! "$PERPHUP"; then
         PERPHUP_APPLIED=0
         echo "gw_runlevel.local: $PERPHUP failed; the sticky bits are set but perp may not have re-read them" >&2
@@ -537,10 +535,8 @@ current_role() {
 
 auto_role() {
     cur="$(current_role)"
-    # The fuse is durable on purpose: a fresh production heartbeat used to
-    # clear it and re-enter the election, so the box cycled refused-primary →
-    # cleared → refused-primary while 202 was up the whole time. Only an
-    # operator deletes it.
+    # Durable fuse: stays armed across production heartbeats to prevent cycling
+    # refused-primary while CAP is reachable; only an operator clears it.
     if primary_is_blocked; then
         apply_unbind
         write_role blocked-primary
@@ -601,11 +597,8 @@ start_level() {
             write_role none
             ;;
         unbind)
-            # Vendor election / S50 send unbind, and unbind always means
-            # unbind. The MQTT_LAN remap to secondary/primary is gone: a
-            # ready identity and a permissive policy used to reinterpret the
-            # vendor's own lost-election callback and start sync before the
-            # election had accepted this hub.
+            # Vendor election / S50 unbind always means unbind (never remapped
+            # into primary/secondary even when identity and policy allow).
             apply_unbind
             if primary_is_blocked; then
                 write_role blocked-primary

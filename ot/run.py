@@ -23,10 +23,9 @@ worker is already holding a port. A second stop signal escalates: the stop path
 calls each worker's close() synchronously, so a closer that blocks is the one
 thing that could still outlast the container's grace period.
 
-mock_ot.main raises SystemExit on a bind/config failure (it used to be PID 1).
-That exception in a worker thread is a traceback on stderr, so the thread
-target swallows it and logs one line; the supervisor then sees the dead
-worker and exits 1.
+mock_ot.main raises SystemExit on bind/config failures; running it inside
+a worker thread catches that and logs one line so the supervisor exits 1
+cleanly without printing a traceback.
 """
 from __future__ import annotations
 
@@ -149,8 +148,8 @@ def _shutdown(workers, closers, *, timeout: float = 5.0) -> None:
     explicit close() makes the TCP ports free deterministically and lets each
     worker run its own cleanup path instead of being killed mid-accept. A worker
     that still has not returned when the deadline passes is logged and left to
-    die with the process. Threads that were never started (a failed start, or a
-    failure before this unit got that far) are skipped: joining one raises.
+    die with the process. Threads that were never started (due to startup
+    failures) are skipped because joining an unstarted thread raises.
     """
     for close in closers:
         try:
@@ -343,6 +342,30 @@ def _watch_proc(proc, stop: threading.Event, name: str) -> None:
         log(f"{name} exited {proc.returncode}")
 
 
+def _restart_miio_proc(
+    name: str,
+    starter,
+    proc_box: list,
+    stop: threading.Event,
+    wd: _CloudOfflineWatchdog,
+    delay_s: float,
+) -> float | None:
+    if stop.wait(delay_s):
+        return None
+    try:
+        new_proc = starter()
+        if stop.is_set():
+            _stop_proc(new_proc)
+            return None
+        proc_box[0] = new_proc
+        now = time.monotonic()
+        wd.note_started(now)
+        return now
+    except OSError as exc:
+        log(f"cannot restart {name}: {exc}")
+        return None
+
+
 def supervise_miio_client(
     proc_box: list,
     stop: threading.Event,
@@ -360,21 +383,17 @@ def supervise_miio_client(
     now = time.monotonic()
     wd.note_started(now)
     last_check = now
-    wait_s = min(2.0, max(0.05, poll_s))
+    wait_s = min(5.0, max(0.05, poll_s))
     while not stop.wait(wait_s):
         proc = proc_box[0] if proc_box else None
         if proc is None or proc.poll() is not None:
             rc = proc.returncode if proc is not None else None
             log(f"{name} exited {rc}; restarting")
-            if stop.wait(2.0):
+            restarted = _restart_miio_proc(name, starter, proc_box, stop, wd, 2.0)
+            if stop.is_set():
                 return
-            try:
-                proc_box[0] = starter()
-                now = time.monotonic()
-                wd.note_started(now)
-                last_check = now
-            except OSError as exc:
-                log(f"cannot restart {name}: {exc}")
+            if restarted is not None:
+                last_check = restarted
             continue
         now = time.monotonic()
         if (now - last_check) < poll_s:
@@ -384,15 +403,11 @@ def supervise_miio_client(
         if wd.should_restart(now, status):
             log(f"{name} stuck offline (status={status or 'timeout'}); restarting")
             _stop_proc(proc)
-            if stop.wait(1.0):
+            restarted = _restart_miio_proc(name, starter, proc_box, stop, wd, 1.0)
+            if stop.is_set():
                 return
-            try:
-                proc_box[0] = starter()
-                now = time.monotonic()
-                wd.note_started(now)
-                last_check = now
-            except OSError as exc:
-                log(f"cannot restart {name}: {exc}")
+            if restarted is not None:
+                last_check = restarted
 
 
 def _stop_proc(proc) -> None:

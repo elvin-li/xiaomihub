@@ -194,7 +194,7 @@ def _idle(stop: threading.Event, *, poll: float) -> None:
         left = deadline - time.monotonic()
         if left <= 0:
             return
-        stop.wait(min(left, 0.05))
+        stop.wait(min(left, 0.5))
     _KICK.clear()
 
 
@@ -221,16 +221,6 @@ def spawn_lan():
     except OSError as exc:
         log(f"cannot start lan: {exc.__class__.__name__}: {exc}")
         return None
-
-
-def observer_wanted() -> bool:
-    """Observer child always runs; mdns_advertise idles if the gate is closed.
-
-    The former xh_mdns_observer unit was a default compose service, not
-    gated by lan-armed. Putting XH_MDNS_OBSERVER_ONLY on this process
-    would leak into the LAN child via Popen's inherited env.
-    """
-    return True
 
 
 def observer_env() -> dict:
@@ -352,7 +342,7 @@ def _loop(
     wanted=lan_wanted,
     spawn=spawn_lan,
     stop_child=stop_lan,
-    obs_wanted=observer_wanted,
+    obs_wanted=lambda: True,
     spawn_obs=spawn_observer,
     stop_obs=stop_lan,
 ) -> int:
@@ -421,9 +411,9 @@ Started by the container; help never starts any of it."""
 _HELP_WORDS = ("-h", "--help", "help")
 def _argless(argv: list[str] | None) -> int | None:
     """None to go on running, else the exit status for an argv we will not run.
-    Help must never dispatch: this used to ignore argv and start the whole
-    supervisor (identity HTTP, observer child) for `run.py -h`. argv is None for
-    the callers that legitimately pass nothing; only __main__ hands over argv."""
+    Help must never dispatch: non-empty argv is validated before launching the
+    supervisor (identity HTTP, observer child). argv is None for callers that
+    pass nothing; only __main__ hands over argv."""
     if not argv:
         return None
     if len(argv) == 1 and argv[0] in _HELP_WORDS:

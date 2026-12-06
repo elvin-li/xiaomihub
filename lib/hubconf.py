@@ -28,6 +28,14 @@ import sys
 import threading
 from pathlib import Path
 
+try:
+    import safeio
+except ImportError:
+    try:
+        from lib import safeio  # type: ignore[no-redef]
+    except ImportError:
+        safeio = None  # type: ignore[assignment]
+
 ROOT = Path(__file__).resolve().parents[1]
 HUB = ROOT / "hub.yaml"
 # The import-time value of HUB, kept so _hub_path() can tell "a test patched
@@ -181,11 +189,8 @@ def _parse(text: str) -> dict[str, dict[str, str]]:
         line still wins for the same key, which is what re-stating a key
         means) instead of dropping the ones an operator wrote first.
 
-    An unindented line that is *not* a header closes the open section instead
-    of joining it, which is the same rule as the tab case above approached from
-    the other side. `current` used to survive such a line, so a key that lost
-    its indent was reparented into the block above it — and to YAML it is a
-    top-level key that has nothing to do with that block:
+    An unindented non-header line closes the active section instead of keeping
+    subsequent lines attached to it.
 
         lan_plane:
           enabled: false
@@ -248,81 +253,36 @@ def _parse(text: str) -> dict[str, dict[str, str]]:
 
 
 def _read_hub(hub: Path) -> bytes | None:
-    """At most MAX_HUB_BYTES of a regular file, or None. Never raises.
-
-    Always utf-8, never the process locale: hub.yaml is checked in with
-    Chinese comments, and `read_text()` picks its codec from the locale, so
-    under LC_ALL=C (a bare container, cron, BusyBox init) the decode raised
-    UnicodeDecodeError. That is a ValueError, so it went straight past the
-    OSError guard and out of _sections() — and _sections() is what every
-    lan_plane gate check and every shim request calls. An unreadable
-    hub.yaml has to read as empty sections (all gates closed) here too,
-    not as a traceback.
-
-    Opened first and checked afterwards, on the descriptor that came back
-    rather than on the path. _regular_size() asks the same question one
-    instant earlier and that is the check that saves the open, but a path is
-    not a file: docker-compose mounts hub.yaml into all three services off
-    the host (`./hub.yaml:/work/hub.yaml:ro`), so between that stat and this
-    open the name can come to hold something else — and hub.yaml is replaced
-    by rename, which is exactly a path coming to hold a different file.
-    O_NONBLOCK is what makes the order safe: a no-op on a regular file, and
-    it stops a FIFO from parking the opener until someone writes.
-    lib/mesh_view.py _read_inventory() and lib/identity_store.py
-    _load_store_json() read their files this way, for this reason.
-
-    `read_text()` was three separate holes, all of them on the path every
-    gate check and every shim request takes:
-
-      * A FIFO. open() on one with no writer blocks, with no timeout and
-        nothing to interrupt it. There is no bound to fall back on: the read
-        never starts, so the caller never returns. lanplane.enabled() hung,
-        and so did `python3 lib/hubconf.py` — the CLI every script in
-        scripts/ opens by reading several keys from under `set -eu`. Worse
-        than one wedged caller, the parked open held _cache_lock, so every
-        other reader in the process queued behind it for good, including the
-        ones the cache would otherwise have answered without touching disk.
-      * A character device. /dev/zero stats as size 0, so the cap passed it,
-        and read_text() then read from it until the process ran out of
-        memory. That is a 1 MiB bound answering with a MemoryError.
-      * The cap itself. It bounded what stat() said and then read the whole
-        file anyway. st_size is not the length of every regular file: a
-        procfs entry is S_ISREG, reports 0 and yields content, and a file
-        being rewritten in place can be statted short and read long. The
-        bound has to be on the bytes that enter memory, so the read goes in
-        chunks to a hard ceiling. Over it is None, not a truncated parse:
-        half of hub.yaml is a section list nobody wrote, and for a gate that
-        is a value read from the wrong half of a line.
-
-    Bytes, not text: the caller digests them to decide whether this is the
-    hub.yaml the cached parse came from, and a digest of the decoded string
-    would fold two different files onto one key wherever errors="replace"
-    had something to replace.
-
-    S_ISREG and not O_NOFOLLOW: os.stat() follows symlinks and so does this
-    open, because a symlink to a regular file is a legitimate way to spell a
-    deployed config path and has always been readable here. What is refused
-    is the *type* at the end of the link, which is the same reading
-    lib/mesh_view.py _stat_key() documents for inventory.json.
-    """
+    """Read at most ``MAX_HUB_BYTES`` from a regular file at ``hub`` (following symlinks)."""
+    if safeio is not None:
+        return safeio.read_bytes_capped(hub, MAX_HUB_BYTES, follow_symlinks=True, nonblock=True)
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(hub, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-    except (OSError, TypeError, ValueError, UnicodeError):
+        fd = os.open(hub, flags)
+    except (OSError, ValueError):
         return None
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_HUB_BYTES:
             return None
-        raw = b""
-        while len(raw) <= MAX_HUB_BYTES:
+        chunks: list[bytes] = []
+        total = 0
+        while total <= MAX_HUB_BYTES:
             chunk = os.read(fd, 65536)
             if not chunk:
                 break
-            raw += chunk
+            total += len(chunk)
+            if total > MAX_HUB_BYTES:
+                return None
+            chunks.append(chunk)
+        return b"".join(chunks)
     except OSError:
         return None
     finally:
-        os.close(fd)
-    return None if len(raw) > MAX_HUB_BYTES else raw
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def _regular_size(hub: Path) -> int | None:

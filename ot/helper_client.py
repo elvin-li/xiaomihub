@@ -27,6 +27,7 @@ import json
 import math
 import os
 import re
+import selectors
 import signal
 import socket
 import sys
@@ -87,6 +88,9 @@ from miio_info import (  # noqa: E402
     firmware_ver,
     production_gateway,
 )
+from net import tcp_splice, wake_loop  # noqa: E402
+
+_WAKE_TLS = threading.local()
 
 try:
     from ot import cloud_bind  # noqa: E402
@@ -354,6 +358,14 @@ def _status_text(req: dict) -> str:
     return ""
 
 
+def _valid_req_id(val: object) -> bool:
+    if isinstance(val, int) or isinstance(val, str):
+        return True
+    if isinstance(val, float):
+        return math.isfinite(val)
+    return False
+
+
 def _encode(body: dict) -> bytes:
     return (json.dumps(body, separators=(",", ":"), allow_nan=False) + "\n").encode(
         "utf-8"
@@ -369,6 +381,7 @@ class HelperSession:
         self._bind_attempted = False
         self._cloud_connected = False
         self._prod_logged = False
+        self._last_sec_sig: tuple | None = None
         self._bind_lock = threading.Lock()
 
     def _maybe_bind(self) -> None:
@@ -387,6 +400,7 @@ class HelperSession:
         info = self.store.dinfo()
         did = info.get("did") if isinstance(info.get("did"), str) else ""
         if is_production_did(did or ""):
+            self._bind_attempted = True
             if not self._prod_logged:
                 log(
                     f"refusing production DID {production_did()}; idle (no cloud bind)",
@@ -401,11 +415,22 @@ class HelperSession:
             return
         if not _gate_open():
             return
+        sec_path = getattr(self.store, "secrets_path", None)
+        sec_sig: tuple | None = None
+        if sec_path is not None:
+            try:
+                st = os.lstat(sec_path)
+                sec_sig = (st.st_dev, st.st_ino, int(st.st_mtime_ns), st.st_size)
+            except OSError:
+                sec_sig = None
+        if sec_sig is not None and sec_sig == self._last_sec_sig:
+            return
         try:
             sec = self.store.secrets()
         except Exception:
             return
         if not isinstance(sec, dict):
+            self._last_sec_sig = sec_sig
             return
         partner = sec.get("partner_id")
         key = sec.get("bind_key")
@@ -425,6 +450,8 @@ class HelperSession:
                     f"bind failed: {type(exc).__name__}: {_safe(str(exc), 200)}",
                     self.store,
                 )
+        else:
+            self._last_sec_sig = sec_sig
 
     def reply_for(self, req: dict) -> dict | None:
         if not isinstance(req, dict):
@@ -525,65 +552,100 @@ class HelperSession:
                 body = {"method": "local.bind", "result": "failed"}
         elif method == "_internal.helper_ready":
             body = {"method": "_internal.hello"}
-        elif method.startswith("_internal.") or method.startswith("local."):
+        elif method.startswith(("_internal.", "local.")):
             body = {"method": method, "result": "ok"}
         else:
             log(f"unhandled method {_safe(method)}", self.store)
             body = {"method": method or "unknown", "result": "ok"}
-        if req_id is not None:
+        if _valid_req_id(req_id):
             body["id"] = req_id
         return body
+
+
+def _usable_fileno(sock: object) -> bool:
+    return tcp_splice.usable_fileno(sock)
 
 
 def _read_json_line(
     sock: socket.socket,
     timeout: float,
     shutdown: threading.Event | None = None,
+    *,
+    wake: wake_loop.WakePipe | None = None,
 ) -> dict | None:
     """One JSON object. Newline-terminated, or a complete object on EOF.
 
     With `shutdown`, the wait is official miio_recv_line: block until a
-    request, EOF, or stop. `timeout` is not a wait budget; the socket uses a
-    ≤1s stop-check only. Empty stop-checks are not a failed handshake.
+    request, EOF, or stop. `timeout` is not a wait budget; without `wake`, the
+    socket uses a <=1s stop-check only. Empty stop-checks are not a failed handshake.
     """
-    check = _STOP_CHECK if shutdown is not None else timeout
-    sock.settimeout(check)
+    eff_wake = wake if wake is not None else getattr(_WAKE_TLS, "wake", None)
+    wr = eff_wake.r if eff_wake is not None else None
+    use_sel = shutdown is not None and wr is not None and _usable_fileno(sock)
+    sel = None
+    if use_sel:
+        sock.settimeout(timeout)
+        sel = selectors.DefaultSelector()
+        sel.register(sock, selectors.EVENT_READ)
+        sel.register(wr, selectors.EVENT_READ)
+    else:
+        check = _STOP_CHECK if shutdown is not None else timeout
+        sock.settimeout(check)
     buf = b""
-    while True:
-        if shutdown is not None and shutdown.is_set():
-            return None
-        try:
-            chunk = sock.recv(4096)
-        except TimeoutError:
-            if shutdown is None:
+    try:
+        while True:
+            if shutdown is not None and shutdown.is_set():
+                return None
+            if sel is not None:
+                events = sel.select(timeout=None)
+                sock_ready = False
+                for key, _mask in events:
+                    if key.fileobj is wr:
+                        eff_wake.drain()
+                    else:
+                        sock_ready = True
+                if shutdown is not None and shutdown.is_set():
+                    return None
+                if not sock_ready:
+                    continue
+            try:
+                chunk = sock.recv(4096)
+            except TimeoutError:
+                if shutdown is None:
+                    if buf.strip():
+                        break
+                    return None
+                continue
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    continue
                 if buf.strip():
                     break
                 return None
-            continue
-        except OSError as exc:
-            if exc.errno == errno.EINTR:
-                continue
-            if buf.strip():
+            if not chunk:
                 break
-            return None
-        if not chunk:
-            break
-        buf += chunk
-        if len(buf) > _MAX_LINE and b"\n" not in buf:
-            peer_log(f"line over {_MAX_LINE} bytes; closing")
-            return None
-        if b"\n" in buf:
-            break
-        # Vendor client sometimes writes one JSON object and holds the
-        # socket without a trailing newline.
-        raw = buf.strip()
-        if raw.startswith(b"{") and raw.endswith(b"}"):
+            buf += chunk
+            if len(buf) > _MAX_LINE and b"\n" not in buf:
+                peer_log(f"line over {_MAX_LINE} bytes; closing")
+                return None
+            if b"\n" in buf:
+                break
+            # Vendor client sometimes writes one JSON object and holds the
+            # socket without a trailing newline.
+            raw = buf.strip()
+            if raw.startswith(b"{") and raw.endswith(b"}"):
+                try:
+                    msg = json.loads(raw.decode("utf-8", "replace"))
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(msg, dict):
+                    return msg
+    finally:
+        if sel is not None:
             try:
-                msg = json.loads(raw.decode("utf-8", "replace"))
-            except (ValueError, RecursionError):
-                continue
-            if isinstance(msg, dict):
-                return msg
+                sel.close()
+            except Exception:
+                pass
     raw = buf.split(b"\n", 1)[0].strip()
     if not raw:
         return None
@@ -605,13 +667,14 @@ def recv_request(
 
     Official miio_recv_line sends hello then recv; it does not retry hello
     every 30s. `timeout` is the connect/send budget. After hello, reads use a
-    ≤1s stop-check on the same socket so SIGTERM can land. Vendor miio_client
-    4.5.8 treats hello as 'helper is here' and pushes the next method on that
-    socket. Replies go on a *new* connection (send_line). A long-lived
-    helper_ready socket is ignored (`No helper script?`).
+    selector + WakePipe (or <=1s stop-check) on the same socket so SIGTERM can
+    land. Vendor miio_client 4.5.8 treats hello as 'helper is here' and pushes
+    the next method on that socket. Replies go on a *new* connection (send_line).
+    A long-lived helper_ready socket is ignored (`No helper script?`).
     """
     sock = socket.create_connection((host, port), timeout=timeout)
     try:
+        tcp_splice.tune_socket(sock, keepalive=False, nodelay=True)
         sock.sendall(_encode({"method": "_internal.hello"}))
         return _read_json_line(sock, timeout, shutdown=shutdown)
     except OSError:
@@ -627,6 +690,7 @@ def send_reply(host: str, port: int, body: dict, timeout: float) -> None:
     """send_line dialect: connect, write one JSON line, close."""
     sock = socket.create_connection((host, port), timeout=timeout)
     try:
+        tcp_splice.tune_socket(sock, keepalive=False, nodelay=True)
         sock.settimeout(timeout)
         sock.sendall(_encode(body))
     finally:
@@ -646,7 +710,7 @@ def _reply_bytes(session: HelperSession, req: dict) -> dict | None:
             f" {type(exc).__name__}: {_safe(str(exc), 200)}"
         )
         resp = {"method": _method(req) or "unknown", "result": "error"}
-        if req.get("id") is not None:
+        if _valid_req_id(req.get("id")):
             resp["id"] = req["id"]
         return resp
 
@@ -674,7 +738,7 @@ def handle_connection(
         if resp is None:
             return
         sock.sendall(_encode(resp))
-    except OSError:
+    except (OSError, ValueError):
         return
 
 
@@ -737,59 +801,71 @@ def serve_forever(
     idle_rounds = 0
     logged = False
     need_ready = False
+    wake = wake_loop.WakePipe()
+
+    def _wake_on_stop() -> None:
+        stop.wait()
+        wake.poke()
+
+    threading.Thread(target=_wake_on_stop, name="helper-stop-wake", daemon=True).start()
+    _WAKE_TLS.wake = wake
     try:
-        send_reply(host, port, {"method": "_internal.helper_ready"}, timeout)
-        log("helper_ready sent", store)
-    except (OSError, socket.timeout) as exc:
-        log(f"helper_ready not sent: {type(exc).__name__}", store)
-    while not stop.is_set():
-        if not logged and attempts >= _MAX_CONNECTIONS:
-            peer_log(
-                f"{_MAX_CONNECTIONS} connect attempts without a session; idle"
-            )
-            stop.wait(_idle_backoff_s(idle_rounds))
-            idle_rounds += 1
-            attempts = 0
-            continue
-        if need_ready:
+        try:
+            send_reply(host, port, {"method": "_internal.helper_ready"}, timeout)
+            log("helper_ready sent", store)
+        except (OSError, socket.timeout) as exc:
+            log(f"helper_ready not sent: {type(exc).__name__}", store)
+        while not stop.is_set():
+            if not logged and attempts >= _MAX_CONNECTIONS:
+                peer_log(
+                    f"{_MAX_CONNECTIONS} connect attempts without a session; idle"
+                )
+                stop.wait(_idle_backoff_s(idle_rounds))
+                idle_rounds += 1
+                attempts = 0
+                continue
+            if need_ready:
+                try:
+                    send_reply(host, port, {"method": "_internal.helper_ready"}, timeout)
+                    log("helper_ready sent", store)
+                    need_ready = False
+                except (OSError, socket.timeout):
+                    stop.wait(_RECONNECT_SLEEP)
+                    continue
             try:
-                send_reply(host, port, {"method": "_internal.helper_ready"}, timeout)
-                log("helper_ready sent", store)
-                need_ready = False
+                req = recv_request(host, port, timeout, shutdown=stop)
             except (OSError, socket.timeout):
+                if logged:
+                    need_ready = True
+                else:
+                    attempts += 1
                 stop.wait(_RECONNECT_SLEEP)
                 continue
-        try:
-            req = recv_request(host, port, timeout, shutdown=stop)
-        except (OSError, socket.timeout):
-            if logged:
-                need_ready = True
-            else:
-                attempts += 1
-            stop.wait(_RECONNECT_SLEEP)
-            continue
-        if req is None:
-            if stop.is_set():
-                break
-            if logged:
-                need_ready = True
-            else:
-                attempts += 1
-            stop.wait(_RECONNECT_SLEEP)
-            continue
-        attempts = 0
-        idle_rounds = 0
-        if not logged:
-            log(f"connected {host}:{port}", store)
-            logged = True
-        resp = _reply_bytes(session, req)
-        if resp is None:
-            continue
-        try:
-            send_reply(host, port, resp, timeout)
-        except (OSError, socket.timeout) as exc:
-            log(f"send_line failed: {type(exc).__name__}", store)
-            stop.wait(_RECONNECT_SLEEP)
+            if req is None:
+                if stop.is_set():
+                    break
+                if logged:
+                    need_ready = True
+                else:
+                    attempts += 1
+                stop.wait(_RECONNECT_SLEEP)
+                continue
+            attempts = 0
+            idle_rounds = 0
+            if not logged:
+                log(f"connected {host}:{port}", store)
+                logged = True
+            resp = _reply_bytes(session, req)
+            if resp is None:
+                continue
+            try:
+                send_reply(host, port, resp, timeout)
+            except (OSError, socket.timeout, ValueError) as exc:
+                log(f"send_line failed: {type(exc).__name__}", store)
+                stop.wait(_RECONNECT_SLEEP)
+    finally:
+        _WAKE_TLS.wake = None
+        wake.close()
 
 
 _HELP_WORDS = ("-h", "--help", "help")

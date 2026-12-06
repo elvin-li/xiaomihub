@@ -85,17 +85,9 @@ fi
 xh_refuse_production "$INCOMING_DID" "$INCOMING_HOST" "$ALLOW_PROD" "$INCOMING_MAC" \
   "$INCOMING_DISPLAY" "$INCOMING_ROUTERNAME" || exit 3
 
-# Promote under the same lock IdentityStore takes.
-#
-# This used to be `rm -rf "$DST"; mkdir -p "$DST"; cp -a "$SRC/." "$DST/"`,
-# which broke the cross-process lock in two ways at once. identity.lock lives
-# inside identity/current, so the rm deleted it: a shim or mock_ot holding the
-# flock kept its (now unlinked) inode while the next process created a fresh
-# file at the same path, and the two locked different inodes without either
-# noticing. And the copy itself never took the lock, so a promote could
-# interleave with a running write cycle mid-way through dinfo/secrets/uci.
-#
-# Between the rm and the cp there was also no identity at all, so a responder
+# Promote atomically under the same IdentityStore flock (identity.lock stays in
+# place so open fds held by shim/mock_ot stay synchronized and responders never
+# observe a partial or absent identity slot).
 # reading in that window answered a miio hello with an empty DID.
 #
 # So: hold the exclusive flock for the whole promote, mirror in place instead

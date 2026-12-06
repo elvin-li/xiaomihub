@@ -87,7 +87,7 @@ if [ -f "$DATA_DIR/image/armv7_image.tar" ] && [ ! -f "$ROOTFS_DIR/usr/lib/os-re
   log "extracting user-supplied armv7_image.tar into $ROOTFS_DIR"
   mkdir -p "$ROOTFS_DIR"
   tar -xf "$DATA_DIR/image/armv7_image.tar" -C "$ROOTFS_DIR" || true
-  python3 -OO -c "from pathlib import Path; import linux_ota_apply; linux_ota_apply.prune_miot_rootfs(Path('$ROOTFS_DIR'))" 2>/dev/null || true
+  python3 -OO -c 'import sys; from pathlib import Path; import linux_ota_apply; linux_ota_apply.prune_miot_rootfs(Path(sys.argv[1]))' "$ROOTFS_DIR" 2>/dev/null || true
 fi
 
 if [ -d "$ROOTFS_DIR/usr/bin" ]; then

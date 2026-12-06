@@ -3253,5 +3253,25 @@ class BleGatewayConfigRouteTests(ShimServerTestCase):
         self.assertIn("/api/ble-gateway", page)
 
 
+class LoginCsrfAndEncodedStokTests(ShimServerTestCase):
+    def test_login_rejects_cross_origin_request(self):
+        resp, body = self._post_json(
+            "/api/xqsystem/login",
+            {"username": "admin", "password": "bad"},
+            headers={"Origin": "http://evil.example:18088"},
+        )
+        self.assertEqual(resp.status, 403)
+        self.assertIn("cross-origin", body.get("error") or "")
+
+    def test_redact_log_redacts_percent_encoded_stok(self):
+        redact = self.mod.redact_log
+        out1 = redact("GET /;stok%3dsecret123/api HTTP/1.1")
+        out2 = redact("GET /;%73tok=secret456/api HTTP/1.1")
+        self.assertNotIn("secret123", out1)
+        self.assertNotIn("secret456", out2)
+        self.assertIn("<redacted>", out1)
+        self.assertIn("<redacted>", out2)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -34,9 +34,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -51,6 +51,7 @@ for _p in (_FILE_ROOT, _LIB):
 from hubconf import get  # noqa: E402
 import jsonout  # noqa: E402
 import lanplane  # noqa: E402
+import safeio  # noqa: E402
 
 
 def _note(*parts) -> None:
@@ -216,14 +217,32 @@ def load(path: Path | None = None) -> dict:
         src = path if isinstance(path, Path) else Path(path or state_path())
     except (TypeError, ValueError):
         return default_state()
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     try:
-        if not src.is_file():
-            return default_state()
-        with open(src, "rb") as handle:
-            raw = handle.read(MAX_STATE_BYTES + 1)
-    except (OSError, ValueError, UnicodeError):
+        fd = os.open(src, flags)
+    except (OSError, ValueError):
         # NUL and a lone surrogate are the non-OSError spellings.
         return default_state()
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return default_state()
+        chunks: list[bytes] = []
+        total = 0
+        limit = MAX_STATE_BYTES + 1
+        while total < limit:
+            chunk = os.read(fd, min(16384, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    except OSError:
+        return default_state()
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    raw = b"".join(chunks)
     if len(raw) > MAX_STATE_BYTES:
         return default_state()
     try:
@@ -242,81 +261,18 @@ _STALE_TMP_AGE = 3600.0
 
 
 def _sweep_stale_tmp(parent: Path, max_age: float = _STALE_TMP_AGE) -> None:
-    """Remove temp files a writer that died mid-write left behind.
-
-    save() is called on a timer (`role.sh sync`, the mDNS advertiser), and a
-    SIGKILL or a power loss between mkstemp and os.replace leaves the temp file
-    forever. reset() deliberately does not sweep these — it must not delete
-    what a concurrent writer is part-way through — and nothing else did either,
-    so a container crash-looping on this path grew data/local without bound.
-    lib/identity_store.py _sweep_stale_tmp() is the same sweep for the same
-    reason; an age bound is what makes it safe to run from a live writer.
-    """
-    now = time.time()
-    try:
-        entries = list(parent.iterdir())
-    except OSError:
-        return
-    for entry in entries:
-        if not entry.name.startswith(_TMP_PREFIX) or not entry.name.endswith(".tmp"):
-            continue
-        try:
-            if entry.is_file() and now - entry.stat().st_mtime > max_age:
-                entry.unlink()
-        except OSError:
-            pass
+    """Remove leftover temporary writer files older than ``max_age`` seconds."""
+    safeio.sweep_stale_tmp(parent, _TMP_PREFIX, suffix=".tmp", max_age_s=max_age)
 
 
 def _dump_state(out: dict) -> str:
-    """The state as a JSON document that is always encodable as utf-8.
-
-    `reason` is not this module's text: sync() fills it from a probe result and
-    a caller can pass one straight through, and JSON carries lone surrogates —
-    the escape `"\\ud800"` decodes to a one-character str that utf-8 cannot
-    encode, so `open(..., encoding="utf-8")` below raised UnicodeEncodeError
-    and the role was never recorded. A role this module could not write down is
-    a router that keeps reading as `alone`.
-
-    ensure_ascii=True as the fallback, not a replace-errors handler, so the
-    file stays valid utf-8 and load() reads back exactly what was stored;
-    lib/device_list.py _dump_snapshot() and lib/identity_store.py _dump_json()
-    do the same for the same reason. Only the fallback escapes non-ASCII.
-    """
-    text = json.dumps(out, indent=2, ensure_ascii=False) + "\n"
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        return json.dumps(out, indent=2, ensure_ascii=True) + "\n"
-    return text
+    """Serialize state as UTF-8 JSON with ASCII fallback for lone surrogates."""
+    return safeio.dump_json_utf8(out, indent=2)
 
 
 def _fsync_dir(path: Path) -> None:
-    """Persist a rename so the new name cannot survive without its data.
-
-    The fsync in save() below covers the temp file's *contents*; the directory
-    entry that gives them their final name is a separate write, and os.replace
-    does not order the two. A power loss just after the rename could therefore
-    leave mesh_role.json still holding the previous role while the bytes for the
-    new one sat on disk under the temp name — which _sweep_stale_tmp() removes
-    an hour later. That is the failure save() already describes ("the panel
-    reported `alone` for a router that was an RE"), reached through the crash
-    the fsync was added for.
-
-    lib/identity_store.py _fsync_dir() is this function, for this reason;
-    duplicated rather than imported because lib/ modules here are importable one
-    at a time. Every failure is ignored: a directory we cannot fsync has already
-    taken the write, and raising now would lose it for certain.
-    """
-    try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    except OSError:
-        return
-    try:
-        os.fsync(fd)
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
+    """Fsync parent directory after an atomic rename, ignoring unsupported filesystems."""
+    safeio.fsync_dir(path)
 
 
 def save(state: dict, path: Path | None = None) -> dict:
@@ -439,27 +395,7 @@ def _offline_reason() -> str:
 
 
 def _cab_host() -> tuple[str, str]:
-    """(host, why_refused) for the cab_meshd probe. Exactly one is set.
-
-    production.host reaches socket.create_connection and TLS SNI through the
-    backend, and this reader used to hand it over exactly as hub.yaml spelled
-    it. mesh/meshctl.py — the same key, the same probe, the other entry point
-    — has always refused a value that is not a bare hostname or IP as a usage
-    error before any lookup, so `xh detect` said "not a hostname or IP" while
-    `xh role sync`, which runs the probe on a timer, resolved and dialled it.
-
-    There is no safer default (probing 192.168.1.202 because hub.yaml named
-    something else is not one), so an unusable value is a refusal that names
-    the key, like the refused host in scripts/status.sh and scripts/lan-ip.sh.
-
-    The grammar itself is the backend's, next to the connect() and the SNI
-    that consume it, and is imported the same lazy defensive way
-    `_offline_reason` imports from there: lib/ is importable from a tree with
-    no mesh/, and a missing backend must not turn `role.sh sync` into an
-    ImportError — nor into a refusal blamed on the host, since with nothing
-    to dial with the grammar was never consulted. That tree keeps the answer
-    it always had: _detect_cap reports the import failure it hits.
-    """
+    """(host, why_refused) for the cab_meshd probe. Validates against `safe_host` when importable."""
     raw = str(get("production.host", "192.168.1.202") or "").strip()
     try:
         from mesh.backends.xiaomi_cab import safe_host
@@ -473,30 +409,7 @@ def _cab_host() -> tuple[str, str]:
 
 
 def _cab_port() -> tuple[int, str]:
-    """(port, why_refused) for the cab_meshd probe. Exactly one is set.
-
-    int() on a hand-edited value used to raise straight out of sync(), which
-    is the one call `role.sh sync` and the mDNS advertiser make on a timer.
-
-    int() is not the grammar either, which is the half the try/except could
-    never catch: it accepts a leading "+", PEP 515 underscores and non-ascii
-    decimal digits, so "+19553", "1_9553" and fullwidth "９５５３" were read
-    as ports — 9553 for the last one, which is not a number anybody wrote in
-    hub.yaml, recorded in the role state file as the address a CAP was looked
-    for at. Same grammar as mesh/meshctl.py _numeric_port(), which reads this
-    key for the same probe: ascii decimal digits, at most five.
-
-    Refusing the value was the half that was still missing. This reader
-    answered a port it would not dial with 19553 — so `production.cab_meshd_port:
-    70000` had sync() probe 19553, record `cap_address: 192.168.1.202:19553`
-    and persist `no_cap`, which is a claim about the LAN drawn from a port
-    nobody configured. That is exactly what _cab_host() above stopped doing
-    for the other half of the same target, and what mesh/meshctl.py
-    config_port() and scripts/peers.py _port() (exit 2) already do for this
-    key. An absent value, or a key written with no value, stays the
-    documented default: peers.py reads it that way and hub.yaml carries 19553
-    in the file.
-    """
+    """(port, why_refused) for cab_meshd: ASCII decimal digits in 1..65535."""
     default = str(DEFAULT_CAB_PORT)
     raw = str(get("production.cab_meshd_port", default) or default).strip()
     if (raw.isascii() and raw.isdigit()) and len(raw) <= 5 and 1 <= int(raw) <= 65535:
@@ -534,31 +447,15 @@ def _detect_cap() -> dict:
         # same reason: half an address is not one to record either.
         return {"present": False, "address": "", "error": why_port, "bad_port": True}
     address = _address_text(host, port)
-    # The backend refuses the socket on its own while the switch is set;
-    # asking first is what lets the persisted state say "offline" instead of
-    # recording an indistinguishable "no CAP on the LAN". Before the import,
-    # because the switch is the operator's decision not to look and it
-    # outranks not having anything to look with — the order the module
-    # docstring lists these in. It used to be asked after the import for one
-    # reason only: `_offline_reason` could not read the switch without that
-    # module, and now it can.
+    # Consult the offline switch before importing the backend, matching docstring precedence.
     why = _offline_reason()
     if why:
         return {"present": False, "address": address, "error": why, "offline": True}
     try:
         from mesh.backends.xiaomi_cab import XiaomiCabBackend
     except Exception as exc:
-        # The third way not to have looked, and it used to be the one that
-        # went unrecorded: this import failing was folded in with a probe that
-        # ran and found nothing, so sync() persisted `no_cap` — "the LAN has
-        # no CAP" — for a process that had nothing to dial with. The error was
-        # reported here and then dropped, exactly as `bad_host` was before it.
-        #
-        # Not hypothetical. lib/ is importable from a tree with no mesh/ (see
-        # `_cab_host`, which is written for that tree), and the backend also
-        # imports `ssl` at module scope, which OpenWrt's python3-light does
-        # not ship — so a router running the light interpreter recorded a
-        # verdict about its own LAN from a probe that never opened a socket.
+        # Record unavailable backend explicitly rather than reporting `no_cap`
+        # (e.g., OpenWrt python3-light without `ssl` or a checkout without mesh/).
         return {
             "present": False,
             "address": address,
@@ -579,19 +476,7 @@ def _detect_cap() -> dict:
 
 
 def _cap_from_detect(detect: Callable | None) -> dict:
-    """Normalize a probe result. The offline floor covers an injected one too.
-
-    `_detect_cap` consults the switch itself, but an injected `detect` used to
-    be called regardless, so `XH_OFFLINE=1` stopped the probe this module runs
-    and not the one a caller handed it. A caller's callable is still a probe
-    of the LAN — the same reading `try_join` already applies to an injected
-    `join_fn`, and mesh/backends/xiaomi_cab.py `join` to an injected
-    reader/writer: the switch says this process does not go on the wire, not
-    merely that it does not open its own socket.
-
-    No address is reported for that case, unlike the one below: the target of
-    somebody else's probe is not ours to name.
-    """
+    """Normalize a probe result; offline switches also suppress injected probes."""
     raw: Any
     if detect is None:
         raw = _detect_cap()

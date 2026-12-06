@@ -69,11 +69,8 @@ stop_watch() {
     fi
     [ -f "$PIDFILE" ] || return 0
     pid=""
-    # One line, not the whole file: `cat` pulled all of a world-writable path
-    # into a shell variable, and a pidfile has exactly one line in it. `IFS=`
-    # keeps the value byte-for-byte so the digit guard below still refuses the
-    # stray space or tab it used to refuse; a short read (no trailing newline)
-    # still assigns, so the status is deliberately ignored.
+    # Read one line only (`IFS=` preserves spaces/tabs so the digit guard
+    # rejects malformed pidfiles; `read -r` assigns even without trailing newline).
     #
     # `2>/dev/null` before the input redirect, not after: redirections are
     # applied left to right, so spelled the other way round the shell's own
@@ -146,8 +143,8 @@ start_watch() {
             disable_stray_multicast || :
             ensure_orbstack_default || :
             "$GW" -s auto >/dev/null 2>&1
-            # Do not call apply_br_lan_election: that used to recreate dummy
-            # br-lan/xh-lan0. Tear-down is do_start only.
+            # Do not call apply_br_lan_election so dummy br-lan/xh-lan0 stay
+            # torn down after do_start.
         done
     ) &
     watch_pid=$!
@@ -491,27 +488,17 @@ do_start() {
     fi
     "$GW" -s auto
     stop_watch
-    # Watcher uses the same $GW resolve_gw just picked, including the
-    # /data/local fallback. Returning here without start_watch is what
-    # used to leave auto applied once and never re-hammered.
-    # `|| :`, and the `exit 0` below stands: the runlevel above is the part
-    # of this that boot depends on, and start_watch already said on stderr
-    # why it gave up. Same reading as the missing-$GW branch.
+    # Start background watcher using $GW from resolve_gw (including /data/local
+    # fallback) to keep role-policy auto re-enforced across vendor changes.
+    # Ignore non-zero return (`|| :`) so boot succeeds cleanly; reason is logged.
     start_watch || :
     # After the runlevel: autowebconfig may have copied nginx.conf. Skip
     # if the file is not there yet rather than fail init.
     rewrite_central_link_proxy || :
 }
 
-# `restart` used to re-run this file as `"$0" stop` and `"$0" start`, so the
-# one subcommand that exists to re-pin the router's role was also the only one
-# whose work depended on how the caller had spelled the invocation:
-#
-#   * `sh S99local-overrides restart` on a copy without the execute bit —
-#     what a `cp` out of this repo, or an unpack from a tarball, leaves behind
-#     — got "Permission denied" twice from the shell and still exited 0,
-#     because the `exit 0` below covers every branch. So the watcher was
-#     neither killed nor replaced, `gw_runlevel -s auto` never ran, and the
+# `restart` invokes `do_stop; do_start` directly instead of re-execing `"$0"`
+# so `sh S99local-overrides restart` works even without the execute bit.
 #     caller was told it had. The watcher already running kept re-applying
 #     whatever role it was started with, which is precisely the state restart
 #     exists to get out of;

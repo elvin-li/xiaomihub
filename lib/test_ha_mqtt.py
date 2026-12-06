@@ -72,6 +72,10 @@ class HaMqttTests(unittest.TestCase):
             {"enabled": True, "host": ""},
             {"host": "http://evil.example"},
             {"host": "-flag"},
+            {"host": "a..b"},
+            {"host": ".example.com"},
+            {"host": "example.com."},
+            {"host": ("a" * 64) + ".local"},
             {"port": 0},
             {"port": 70000},
             {"discovery_prefix": "bad/slash"},
@@ -230,6 +234,14 @@ class HaMqttTests(unittest.TestCase):
             self.assertEqual(payload["device"]["name"], "走廊夜灯")
             self.assertEqual(payload["device"]["model"], "yeelink.light.nl1")
             self.assertEqual(payload["device"]["suggested_area"], "走廊")
+
+    def test_dispatch_mesh_command_rejects_bool_ids_and_unknown_method(self):
+        b = ha_mqtt.HaMqttBridge()
+        b.set_mesh_command_handler(lambda rpc: True)
+        self.assertEqual(b.dispatch_mesh_command({"did": "200000101", "siid": True, "piid": 1, "value": 1}), (False, "invalid set_properties siid/piid/value"))
+        self.assertEqual(b.dispatch_mesh_command({"did": "200000101", "siid": 2, "piid": False, "value": 1}), (False, "invalid set_properties siid/piid/value"))
+        self.assertEqual(b.dispatch_mesh_command({"did": "200000101", "method": "action", "siid": True, "aiid": 1}), (False, "invalid action siid/aiid/in"))
+        self.assertEqual(b.dispatch_mesh_command({"did": "200000101", "method": "delete_all"}), (False, "unsupported method"))
 
 
 if __name__ == "__main__":

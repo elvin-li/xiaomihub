@@ -36,11 +36,8 @@ import json
 import math
 import os
 import re
-import select
 import socket
-import struct
 import sys
-import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -50,16 +47,19 @@ for _p in (ROOT / "lib", ROOT / "ot", ROOT):
         sys.path.insert(0, str(_p))
 
 from loglimit import RateLimitedLog, flush_all, write_line  # noqa: E402
-from mips_http_service import (  # noqa: E402
+from net import tcp_splice  # noqa: E402
+from wire.mips import (  # noqa: E402
     MipsMessage,
-    _mqtt_connect_pkt,
-    _mqtt_decode_len,
-    _mqtt_publish_pkt,
-    _mqtt_subscribe_pkt,
     format_mips_error,
     pack_mips_message,
     unpack_mips_message,
 )
+from wire import mqtt as mqtt_wire  # noqa: E402
+
+_mqtt_connect_pkt = mqtt_wire.build_connect
+_mqtt_decode_len = mqtt_wire.decode_remaining_length
+_mqtt_publish_pkt = mqtt_wire.build_publish
+_mqtt_subscribe_pkt = mqtt_wire.build_subscribe
 
 if TYPE_CHECKING:
     from ble_gateway import BleGatewayState
@@ -82,9 +82,9 @@ _MAX_SRC_GW_LEN = 64
 _REMOTE_DEV_TTL_S = 7200
 _REMOTE_SWEEP_S = 60
 
-_MQTT_KEEPALIVE_S = 30
-_MQTT_PING_S = 15.0
-_MQTT_IDLE_TIMEOUT_S = 50.0
+_MQTT_KEEPALIVE_S = 120
+_MQTT_PING_S = 60.0
+_MQTT_IDLE_TIMEOUT_S = 150.0
 _HANDSHAKE_TIMEOUT_S = 6.0
 _RECONNECT_BACKOFF_S = 8.0
 _ROLE_RETRY_S = 10.0
@@ -151,43 +151,18 @@ _DELEGATE_GW_METHODS = frozenset(
 # A peer that takes nothing for this long is treated as gone (the caller's
 # OSError path closes the connection) instead of being fed half a message.
 SEND_STALL_S = 2.0
+send_all_nb = tcp_splice.send_all_nb
 
 
-def send_all_nb(sock, data: bytes, stall_s: float = SEND_STALL_S) -> None:
-    """sendall() that is safe on a non-blocking socket.
-
-    CPython's sendall() on a non-blocking socket sends what fits and raises
-    BlockingIOError, leaving a prefix of the message on the wire (half a JSON
-    object on the miio stream, half an MQTT packet on the MIPS socket). This
-    keeps going until every byte is written, waiting for the socket to become
-    writable between attempts. If the whole message is not accepted within
-    `stall_s` seconds it raises TimeoutError (an OSError), which every caller
-    already treats as a dead connection. The deadline is for the whole
-    message, not per byte: a peer that reads a little now and then must not
-    hold the single gateway loop for longer than that. Blocking sockets and
-    test fakes go straight to sendall().
-    """
-    try:
-        nonblocking = sock.gettimeout() == 0.0
-    except AttributeError:
-        nonblocking = False
-    if not nonblocking:
-        sock.sendall(data)
-        return
-    view = memoryview(data)
-    deadline = time.monotonic() + stall_s
-    while len(view):
-        try:
-            sent = sock.send(view)
-        except (BlockingIOError, InterruptedError):
-            sent = 0
-        if sent:
-            view = view[sent:]
-            continue
-        remaining = deadline - time.monotonic()
-        if remaining <= 0.0:
-            raise TimeoutError("peer is not reading")
-        select.select([], [sock], [], remaining)
+def _extract_msg_did(method: str, params: object) -> str:
+    if method == "_async.ble_event":
+        dev = params.get("dev") if isinstance(params, dict) else None
+        return str(dev.get("did") or "").strip() if isinstance(dev, dict) else ""
+    if isinstance(params, dict):
+        return str(params.get("did") or "").strip()
+    if isinstance(params, list) and params and isinstance(params[0], dict):
+        return str(params[0].get("did") or "").strip()
+    return ""
 
 
 def log(msg: str) -> None:
@@ -280,6 +255,7 @@ class MipsBtBridge:
         self._pkt_id: int = 1
         self._init_inflight: dict[int, str] = {}
         self._master_inflight: dict[int, tuple[str, int]] = {}
+        self._unsupported_master_methods: set[str] = set()
 
         # Primary-mode tracking: local announced DIDs + Secondary hubs & their sub-devices
         self._announced_local_dids: set[str] = set()
@@ -307,17 +283,14 @@ class MipsBtBridge:
         return self._pkt_id
 
     def close(self) -> None:
-        if self._sock is not None:
-            try:
-                self._sock.close()
-            except OSError:
-                pass
-            self._sock = None
+        tcp_splice.close_sock(self._sock)
+        self._sock = None
         self._mqtt_ready = False
         self._subscribed = False
         self._rx_buf.clear()
         self._init_inflight.clear()
         self._master_inflight.clear()
+        self._unsupported_master_methods.clear()
         self.master_registered = False
 
     def shutdown(self) -> None:
@@ -373,17 +346,14 @@ class MipsBtBridge:
                 sock.connect(str(self.unix_sock))
             elif self.tcp_endpoint is not None:
                 sock = socket.create_connection(self.tcp_endpoint, timeout=2.0)
+                tcp_splice.tune_socket(sock, keepalive=False, nodelay=True)
             else:
                 return False
             cid = f"bt-gw-{os.getpid() & 0xFFFF}-{os.urandom(3).hex()}"
             sock.sendall(_mqtt_connect_pkt(cid, keepalive=_MQTT_KEEPALIVE_S))
             sock.setblocking(False)
         except OSError:
-            if sock is not None:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
+            tcp_splice.close_sock(sock)
             return False
 
         self._sock = sock
@@ -411,10 +381,15 @@ class MipsBtBridge:
             "feature": {"ota": 1, "cs": 1},
         }
 
+    def _record_init_inflight(self, mid: int, kind: str) -> None:
+        if len(self._init_inflight) >= _MAX_INFLIGHT:
+            self._init_inflight.pop(next(iter(self._init_inflight)), None)
+        self._init_inflight[mid] = kind
+
     def _query_gw_info(self) -> None:
         mid = self._publish_mips("local/baseGw/getGwInfo", {}, reply_topic=_TOPIC_INIT_ACK)
         if mid:
-            self._init_inflight[mid] = "gw_info"
+            self._record_init_inflight(mid, "gw_info")
 
     def _query_role(self, now: float) -> None:
         did = self.local_did or self.state.local_did
@@ -424,7 +399,7 @@ class MipsBtBridge:
         self._last_role_req_at = now
         mid = self._publish_mips("local/central/getRole", {"did": did}, reply_topic=_TOPIC_INIT_ACK)
         if mid:
-            self._init_inflight[mid] = "get_role"
+            self._record_init_inflight(mid, "get_role")
 
     def _send_gateway_info_report(self, now: float) -> None:
         if not self._mqtt_ready or self.role != 2:
@@ -494,7 +469,7 @@ class MipsBtBridge:
 
     def _record_master_inflight(self, mid: int, method: str, count: int) -> None:
         if len(self._master_inflight) >= _MAX_INFLIGHT:
-            self._master_inflight.clear()
+            self._master_inflight.pop(next(iter(self._master_inflight)), None)
         self._master_inflight[mid] = (method, count)
 
     def _apply_role(
@@ -562,7 +537,7 @@ class MipsBtBridge:
         if self.role == 2:
             for rpc in rpcs:
                 method = rpc.get("method")
-                if method not in _FORWARD_TO_MASTER_METHODS:
+                if method not in _FORWARD_TO_MASTER_METHODS or method in self._unsupported_master_methods:
                     continue
                 mid = self._publish_mips(_TOPIC_MASTER_REQ, rpc, reply_topic=_TOPIC_MASTER_ACK)
                 if mid:
@@ -595,27 +570,27 @@ class MipsBtBridge:
                                 self._announced_local_dids.discard(did)
                                 if not self._is_did_on_any_remote(did):
                                     self._publish_mips("local/bt/devOffline", {"did": did})
-                elif method == "_async.ble_event":
+                elif method in ("_async.ble_event", "properties_changed", "event_occured"):
                     params = rpc.get("params")
-                    dev = params.get("dev") if isinstance(params, dict) else None
-                    did = str(dev.get("did") or "").strip() if isinstance(dev, dict) else ""
+                    did = _extract_msg_did(method, params)
                     if did:
                         self._publish_mips(
                             "local/bt/devMsg",
                             {"did": did, "method": method, "params": params},
                         )
-                elif method in ("properties_changed", "event_occured"):
-                    params = rpc.get("params")
-                    did = ""
-                    if isinstance(params, dict):
-                        did = str(params.get("did") or "").strip()
-                    elif isinstance(params, list) and params and isinstance(params[0], dict):
-                        did = str(params[0].get("did") or "").strip()
-                    if did:
-                        self._publish_mips(
-                            "local/bt/devMsg",
-                            {"did": did, "method": method, "params": params},
-                        )
+
+    def flush_pending_replies(self) -> None:
+        """Publish any deferred MIPS replies queued by BleGatewayState onto their reply_topic."""
+        pending = self.state.pending_mips_replies
+        if not pending:
+            return
+        items = pending[:]
+        pending.clear()
+        if not self._mqtt_ready:
+            return
+        for reply_topic, msg_id, payload in items:
+            if reply_topic:
+                self._publish_mips(reply_topic, payload, msg_id=msg_id)
 
     def _remote_map(self, src_gw: str) -> dict[str, tuple[int, int, int]] | None:
         """The device map of a remote gateway, created within the same cap as _remote_gws.
@@ -683,6 +658,7 @@ class MipsBtBridge:
             if not self._send_raw(b"\xc0\x00"):
                 return []
 
+        self.flush_pending_replies()
         cloud_out: list[dict] = []
         if self.role == 0:
             if (now - self._last_role_req_at) >= _ROLE_RETRY_S:
@@ -724,13 +700,13 @@ class MipsBtBridge:
             return []
 
         cloud_out: list[dict] = []
-        while self._rx_buf:
-            if len(self._rx_buf) < 2:
-                break
-            pkt_type = self._rx_buf[0] >> 4
-            flags = self._rx_buf[0] & 0x0F
+        pos = 0
+        buf = self._rx_buf
+        while len(buf) - pos >= 2:
+            pkt_type = buf[pos] >> 4
+            flags = buf[pos] & 0x0F
             try:
-                dec = _mqtt_decode_len(self._rx_buf, 1)
+                dec = _mqtt_decode_len(buf, pos + 1)
             except ValueError:
                 self.close()
                 return cloud_out
@@ -738,16 +714,18 @@ class MipsBtBridge:
                 break
             rem_len, hdr_end = dec
             total_len = hdr_end + rem_len
-            if len(self._rx_buf) < total_len:
+            if len(buf) < total_len:
                 break
-            body = bytes(self._rx_buf[hdr_end:total_len])
-            del self._rx_buf[:total_len]
+            body = bytes(buf[hdr_end:total_len])
+            pos = total_len
 
             if pkt_type == 2:  # CONNACK
                 if len(body) >= 2 and body[1] == 0:
                     self._mqtt_ready = True
                     sub_pkt = _mqtt_subscribe_pkt(self._next_pkt_id(), _SUB_TOPICS)
                     if not self._send_raw(sub_pkt):
+                        if pos:
+                            del buf[:pos]
                         return cloud_out
                 else:
                     self.close()
@@ -764,8 +742,12 @@ class MipsBtBridge:
             elif pkt_type == 13:  # PINGRESP
                 pass
             elif pkt_type == 14:  # DISCONNECT
+                if pos:
+                    del buf[:pos]
                 self.close()
                 return cloud_out
+        if pos:
+            del buf[:pos]
         return cloud_out
 
     def _handle_publish(
@@ -776,19 +758,10 @@ class MipsBtBridge:
         wall_ts: int,
         cloud_out: list[dict],
     ) -> None:
-        if len(body) < 2:
+        parsed = mqtt_wire.parse_publish_body((3 << 4) | flags, body)
+        if parsed is None:
             return
-        tlen = struct.unpack_from("!H", body, 0)[0]
-        pos = 2 + tlen
-        if pos > len(body):
-            return
-        topic = body[2:pos].decode("utf-8", "replace")
-        qos = (flags >> 1) & 0x03
-        if qos > 0:
-            if pos + 2 > len(body):
-                return
-            pos += 2
-        payload = body[pos:]
+        topic, _pkt_id, payload = parsed
         try:
             msg = unpack_mips_message(payload)
             if msg is None:
@@ -910,6 +883,8 @@ class MipsBtBridge:
             code = err.get("code")
             emsg = _CTRL_RE.sub(" ", str(err.get("message") or ""))[:120]
             method = meta[0] if meta else "unknown"
+            if code == -1 and meta and "not support" in emsg.lower():
+                self._unsupported_master_methods.add(method)
             log(f"master rpc {method} error code={code} msg={emsg}")
             return
         method = meta[0] if meta else ""
@@ -990,7 +965,12 @@ class MipsBtBridge:
             return
 
         if method in _DELEGATE_GW_METHODS:
-            replies = self.state.handle_downlink(obj, now, wall_ts=wall_ts)
+            mips_reply = (
+                (msg.reply_topic or "", msg.msg_id)
+                if method in ("set_properties", "get_properties", "action")
+                else None
+            )
+            replies = self.state.handle_downlink(obj, now, wall_ts=wall_ts, mips_reply=mips_reply)
             replied = False
             for rep in replies:
                 if "method" not in rep and rep.get("id") == rid:
@@ -1088,14 +1068,7 @@ class MipsBtBridge:
 
         if method in ("_async.ble_event", "properties_changed", "event_occured") and is_remote:
             params = obj.get("params")
-            did = ""
-            if method == "_async.ble_event" and isinstance(params, dict):
-                dev = params.get("dev")
-                did = str(dev.get("did") or "").strip() if isinstance(dev, dict) else ""
-            elif isinstance(params, dict):
-                did = str(params.get("did") or "").strip()
-            elif isinstance(params, list) and params and isinstance(params[0], dict):
-                did = str(params[0].get("did") or "").strip()
+            did = _extract_msg_did(method, params)
             if self.role == 1 and did:
                 self._publish_mips("local/bt/devMsg", {"did": did, "method": method, "params": params})
             if msg.reply_topic:

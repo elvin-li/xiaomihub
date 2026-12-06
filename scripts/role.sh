@@ -37,13 +37,9 @@ cmd_gw() {
   HUB_READ=0
   PROD="$(xh_prod_host)" || HUB_READ=$?
   PROD_DID="$(xh_prod_did)" || HUB_READ=$?
-  # 160.0.0 is hub.yaml local.priority, not a property of this script.
-  # lan/mdns_advertise.py publishes whatever that key says as the `version=`
-  # value in the _miot-central TXT record, so the line below used to assert
-  # that this box loses an election its own advertisement would win — one
-  # screen above the peers.py JSON, which now reports the configured number.
-  # xh_hub_named because this is a value to name and not one to dial: absent
-  # or blank is the documented default the advertiser falls back to.
+  # Defaults to hub.yaml local.priority (160.0.0) matching the mDNS TXT record
+  # version= advertised by lan/mdns_advertise.py; uses xh_hub_named because it
+  # is display-only rather than dialled.
   LOCAL_PRI="$(xh_hub_named local.priority 160.0.0)" || HUB_READ=$?
   DINFO="$ROOT/identity/current/dinfo.json"
   if [ "$HUB_READ" != 0 ]; then
@@ -161,15 +157,9 @@ cmd_gw() {
   else
     echo "state: identity present — watch loop should apply secondary"
   fi
-  # peers.py's exit status is a verdict about the live hub: 1 means "a check
-  # failed", which on any box that is not sharing a segment with 192.168.1.202
-  # is the ordinary answer. It used to be this function's last command, so it
-  # became role.sh's exit status — and role.sh documents 1 as "join ran but
-  # did not reach re". `gw` never joins anything: it printed its whole report
-  # and then reported a join failure, and under `set -e` a peers.py that
-  # refuses hub.yaml outright (a production.host it will not dial) did the
-  # same. The reachability answer is in the JSON below, where a reader can
-  # act on it; the exit status stays role.sh's own.
+  # peers.py exits 1 whenever CAP checks fail (normal when 192.168.1.202 is off-LAN);
+  # ignore its return status here so `role.sh gw` keeps its own exit contract and
+  # reports reachability in the JSON output.
   PEERS_RC=0
   python3 "$ROOT/scripts/peers.py" || PEERS_RC=$?
   [ "$PEERS_RC" = 0 ] || \

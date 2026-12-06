@@ -248,10 +248,8 @@ os.umask(0o077)
 
 sys.path.insert(0, os.path.join(os.environ["XH_ROOT"], "lib"))
 
-# A production refusal is exit 3 here as well as in the shell guard above.
-# `raise SystemExit("...")` prints the message but exits 1, so the same
-# refusal used to come back with two different codes depending on which
-# check caught it.
+# Refuse production identities with exit 3 (matching the shell guard) instead
+# of bare SystemExit(1).
 E_PRODUCTION, E_INVALID = 3, 6
 
 # lib/identity_store.py MAX_PUBLIC: the longest a public field may be in the
@@ -323,12 +321,9 @@ if did_ok:
         did_ok = False
 if not did_ok:
     refuse("invalid/empty DID from router", E_INVALID)
-# Refuse the production identity even if the CLI --host check was bypassed
-# (e.g. the same DID/MAC reached over a different address). Mirrors the shell
-# guard, and like it asks identity_store rather than comparing strings:
-# "0100000001" is decimal digits, passes int() as 100000001, and used to
-# walk straight past a `did == prod_did` compare into identity/incoming.
-# "02-00-00-00-02-02" names production.lan_mac the same way.
+# Also enforce via identity_store canonicalization in case --host was bypassed
+# (so zero-padded DIDs like "0100000001" or dashed MACs like "02-00-00-00-02-02"
+# still match production.did / production.lan_mac).
 if os.environ.get("XH_ALLOW_PROD", "0") != "1":
     try:
         import identity_store as store
@@ -433,10 +428,8 @@ if [ -e "$DEST" ]; then
   mv "$DEST" "$OLD"
   HAVE_OLD=1
 fi
-# Two renames cannot be one atomic step for a directory, so the second one
-# failing (ENOSPC, a stale NFS handle, someone recreating identity/incoming in
-# the gap) used to leave no incoming at all: the EXIT trap removed the stage
-# and the previous identity sat orphaned under .incoming.old.$$. Put it back.
+# Restore OLD if swapping STAGE into DEST fails so identity/incoming never
+# vanishes mid-replace on ENOSPC or transient errors.
 if ! mv "$STAGE" "$DEST"; then
   if [ "$HAVE_OLD" = 1 ]; then
     mv "$OLD" "$DEST" 2>/dev/null || \

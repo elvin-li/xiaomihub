@@ -34,3 +34,18 @@ central_docker.zip
 *.sock
 ot/*.pid
 ot/*.log
+
+# Exclude unit/shell tests, C helpers, docs, and non-runtime reference YAML from image builds
+**/test_*.py
+scripts/test-*.sh
+scripts/test-*.py
+scripts/test.sh
+scripts/test-env.sh
+scripts/*.c
+.ruff_cache/
+docs/
+luci/xqluci-surface.yaml
+mesh/202-stack.yaml
+mesh/overview.yaml
+mesh/bluetooth.yaml
+mesh/openwrt-re.template

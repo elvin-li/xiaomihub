@@ -386,8 +386,8 @@ class UnencodableTextTests(unittest.TestCase):
             with self.subTest(failure=failure):
                 class Broken(io.StringIO):
                     class _Buf:
-                        def write(self, *_a):
-                            raise failure
+                        def write(self, *_a, err=failure):
+                            raise err
 
                         def flush(self):
                             return None

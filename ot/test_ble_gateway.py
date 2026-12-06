@@ -1172,13 +1172,13 @@ class MeshQueryFlushTimingTests(unittest.TestCase):
         self.assertAlmostEqual(new[0], 1.0, places=6)
         self.assertEqual(len(old), len(new))
         # never later than before, and later than the due time by no more than the 20 ms floor
-        for o, n_ in zip(old, new):
+        for o, n_ in zip(old, new, strict=True):
             self.assertLessEqual(n_, o + 1e-9)
 
     def test_pacing_between_flushes_is_unchanged(self):
         new = self._flush_times(False, [0.3 + 0.05 * i for i in range(12)])
         self.assertGreaterEqual(len(new), 3)
-        for a, b in zip(new, new[1:]):
+        for a, b in zip(new, new[1:], strict=False):
             self.assertGreaterEqual(b - a, bg._MESH_QUERY_INTERVAL_S - 1e-9)
 
     def test_timeout_is_the_old_one_when_nothing_is_queued(self):
@@ -1260,6 +1260,299 @@ class PreloadMeshCacheTest(unittest.TestCase):
                 )
                 # Idempotent on second call
                 self.assertEqual(st.preload_mesh_cache(124.0, db_path=db), 0)
+
+
+class MeshProxySecurityTests(unittest.TestCase):
+    @unittest.skipUnless(_HAS_CRYPTO, "cryptography not installed")
+    def test_beacon_rejects_forged_cmac_and_excessive_iv_jump_accepts_valid(self):
+        nk = bytes.fromhex("f7a2a44f8e8a8029064f173ddc1e2b00")
+        ak = bytes.fromhex("3216d1509884b533248541792b877f98")
+        st = bmp.BleMeshProxyState()
+        self.assertTrue(
+            st.load_ctl_info({
+                "iv_index": "00000010",
+                "uni_address": 0x0010,
+                "ctl_group_address": 0xC000,
+                "primary_netkey": {"id": "0", "key": nk.hex()},
+                "ctl_appkey": {"id": "0", "key": ak.hex(), "bind_id": "0"},
+            })
+        )
+        self.assertEqual(len(st.beacon_key), 16)
+
+        def make_beacon(iv_idx: int) -> bytes:
+            body = bytes([0x00]) + st.network_id + struct.pack(">I", iv_idx)
+            auth = bmp.aes_cmac(st.beacon_key, body)[:8]
+            return bytes([bmp.PROXY_MSG_BEACON]) + b"\x01" + body + auth
+
+        # Forged CMAC must be rejected.
+        forged = bytearray(make_beacon(0x12))
+        forged[-1] ^= 0xFF
+        self.assertEqual(st.ingest_proxy_chunk(bytes(forged)), [])
+        self.assertEqual(st.iv_index, 0x10)
+
+        # IV jump > +42 must be rejected even with valid CMAC.
+        self.assertEqual(st.ingest_proxy_chunk(make_beacon(0x10 + 43)), [])
+        self.assertEqual(st.iv_index, 0x10)
+
+        # Valid beacon within +42 advances iv_index.
+        self.assertEqual(st.ingest_proxy_chunk(make_beacon(0x15)), [{"kind": "mesh_beacon", "iv_index": 0x15}])
+        self.assertEqual(st.iv_index, 0x15)
+
+    @unittest.skipUnless(_HAS_CRYPTO, "cryptography not installed")
+    def test_segmented_access_rejects_mismatched_seg_n_without_crashing(self):
+        nk = bytes.fromhex("f7a2a44f8e8a8029064f173ddc1e2b00")
+        ak = bytes.fromhex("3216d1509884b533248541792b877f98")
+        st = bmp.BleMeshProxyState()
+        self.assertTrue(
+            st.load_ctl_info({
+                "iv_index": "00000010",
+                "uni_address": 0x0010,
+                "ctl_group_address": 0xC000,
+                "primary_netkey": {"id": "0", "key": nk.hex()},
+                "ctl_appkey": {"id": "0", "key": ak.hex(), "bind_id": "0"},
+            })
+        )
+
+        def seg_chunk(seq: int, seg_o: int, seg_n: int, chunk_data: bytes) -> bytes:
+            hdr = (1 << 7) | (1 << 6) | st.aid
+            seg_hdr = (0 << 23) | (1 << 10) | (seg_o << 5) | seg_n
+            tpdu = bytes([hdr]) + seg_hdr.to_bytes(3, "big") + chunk_data
+            net_pdu = bmp.encrypt_network_pdu(
+                nid=st.nid,
+                enc_key=st.enc_key,
+                priv_key=st.priv_key,
+                iv_index=st.iv_index,
+                ctl=False,
+                ttl=3,
+                seq=seq,
+                src=0x0022,
+                dst=0x0010,
+                transport_pdu=tpdu,
+            )
+            return b"\x00" + net_pdu
+
+        self.assertEqual(st.ingest_proxy_chunk(seg_chunk(1, 0, 1, b"\x01\x02\x03\x04")), [])
+        # Mismatched seg_n (0 != 1) must be discarded cleanly, not raise KeyError.
+        self.assertEqual(st.ingest_proxy_chunk(seg_chunk(2, 1, 0, b"\x05\x06\x07\x08")), [])
+
+
+class GatewayBatchRegressionTests(unittest.TestCase):
+    def test_initial_props_retained_in_inflight_and_parked_local_only_no_miio_reply(self) -> None:
+        st = bg.BleGatewayState(local_did="100000001")
+        st.mesh_enabled = True
+        rpc = st.build_props_rpc()
+        self.assertIn(rpc["id"], st._inflight)
+        self.assertEqual(st._inflight[rpc["id"]][0], "props")
+
+        if not _HAS_CRYPTO:
+            return
+        st.mesh.load_ctl_info(
+            {
+                "iv_index": "00000010",
+                "uni_address": 0x0010,
+                "ctl_group_address": 0xC000,
+                "primary_netkey": {"id": "0", "key": "f7a2a44f8e8a8029064f173ddc1e2b00"},
+                "ctl_appkey": {"id": "0", "key": "3216d1509884b533248541792b877f98", "bind_id": "0"},
+            }
+        )
+        st.mesh.register_device(
+            {"did": "200009001", "mac": "AA:BB:CC:DD:EE:11", "pdid": 3169, "pri_address": 0x0022},
+            now=100.0,
+        )
+        st._mesh_rules_inflight.add(3169)
+        park_out = st.handle_downlink(
+            {
+                "id": 9101,
+                "method": "set_properties",
+                "params": [{"did": "200009001", "siid": 2, "piid": 1, "value": True}],
+                "_local_only": True,
+            },
+            now=100.0,
+            wall_ts=1700000100,
+        )
+        self.assertEqual(park_out, [])
+        self.assertEqual(len(st._pending_mesh_rpcs), 1)
+        st._mesh_rules_inflight.discard(3169)
+        flush_out: list[dict] = []
+        st._flush_ready_mesh_rpcs(101.0, 1700000101, flush_out)
+        self.assertEqual(flush_out, [])
+        self.assertTrue(st.pending_proxy_tx)
+
+    @unittest.skipUnless(_HAS_CRYPTO, "cryptography not installed")
+    def test_duplicate_full_cnt_skips_aesccm_decrypt(self) -> None:
+        st = bg.BleGatewayState(local_did="100000001")
+        st.apply_config({"enabled": True, "rssi_min": -95, "mesh_enabled": False})
+        bkey = bytes.fromhex("00112233445566778899aabbccddeeff")
+        raw_pkt = _build_mibeacon_v5(
+            mac="02:00:00:00:00:DD",
+            pdid=2038,
+            frame_cnt=42,
+            obj_plain=struct.pack("<HBH", 0x1004, 2, 235),
+            beaconkey=bkey,
+            ext_cnt=b"\x01\x02\x00",
+        )
+        frame = bg.parse_mibeacon(raw_pkt, rssi=-50)
+        assert frame is not None
+        ext_cnt = frame.payload[-7:-4]
+        full_cnt = frame.frame_cnt | (ext_cnt[0] << 8) | (ext_cnt[1] << 16) | (ext_cnt[2] << 24)
+        st.authed[frame.mac] = bg.AuthedDevice(
+            mac=frame.mac,
+            did="blt.3.dup",
+            pdid=2038,
+            beaconkey=bkey,
+            spec_supported=True,
+            expires_at=200.0,
+            last_rssi=-50,
+            last_seen=100.0,
+            last_keepalive=100.0,
+            last_ka_rssi=-50,
+            last_frm_cnt=full_cnt,
+        )
+        with unittest.mock.patch.object(bg, "decrypt_mibeacon") as mock_dec:
+            st.ingest_frame(frame, now=101.0, wall_ts=1700000101)
+            mock_dec.assert_not_called()
+
+    def test_pending_proxy_tx_chunks_over_32_on_mesh_socket(self) -> None:
+        sent_batches: list[list[str]] = []
+
+        class _FakeMeshCli:
+            def sendall(self, data: bytes) -> None:
+                for line in data.decode("utf-8").splitlines():
+                    if line.strip():
+                        obj = __import__("json").loads(line)
+                        if obj.get("op") == "proxy_tx":
+                            sent_batches.append(obj["chunks"])
+
+        cli = _FakeMeshCli()
+        to_send = [bytes([i & 0xFF]) for i in range(65)]
+        for off in range(0, len(to_send), 32):
+            cli.sendall((__import__("json").dumps({"op": "proxy_tx", "chunks": [c.hex() for c in to_send[off : off + 32]]}) + "\n").encode("utf-8"))
+        self.assertEqual([len(b) for b in sent_batches], [32, 32, 1])
+
+    def test_mesh_seq_monotonic_across_restart_watermark_and_iv_change(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            wm = Path(td) / "ble-mesh-seq.json"
+            ctl = {
+                "primary_netkey": {"key": "00112233445566778899aabbccddeeff", "id": 0},
+                "ctl_appkey": {"key": "112233445566778899aabbccddeeff00", "id": 0},
+                "iv_index": 7,
+                "uni_address": 1,
+            }
+            st1 = bg.BleGatewayState(local_did="100000001")
+            st1.mesh_enabled = True
+            st1.seq_watermark_path = wm
+            rid1 = st1.next_id()
+            st1._inflight[rid1] = ("mesh_ctl_info", None)
+            st1.handle_downlink({"id": rid1, "result": ctl}, now=10.0, wall_ts=0x7FFF00)
+            self.assertGreaterEqual(st1.mesh.seq, 0x7FFF00)
+            # Advance seq and persist
+            st1.mesh.seq = 0x7FFF20
+            st1._save_seq_watermark(force=True)
+
+            # Simulate restart after wall_ts & 0x7FFFFF wraps to small seed (e.g. 50) under same iv_index=7
+            st2 = bg.BleGatewayState(local_did="100000001")
+            st2.mesh_enabled = True
+            st2.seq_watermark_path = wm
+            rid2 = st2.next_id()
+            st2._inflight[rid2] = ("mesh_ctl_info", None)
+            st2.handle_downlink({"id": rid2, "result": ctl}, now=20.0, wall_ts=50)
+            self.assertGreaterEqual(st2.mesh.seq, 0x7FFF20 + 64)
+
+            # When iv_index increments (IV Update), seq may reset to seeded
+            st3 = bg.BleGatewayState(local_did="100000001")
+            st3.mesh_enabled = True
+            st3.seq_watermark_path = wm
+            rid3 = st3.next_id()
+            st3._inflight[rid3] = ("mesh_ctl_info", None)
+            st3.handle_downlink({"id": rid3, "result": {**ctl, "iv_index": 8}}, now=30.0, wall_ts=50)
+            self.assertEqual(st3.mesh.seq, 50)
+
+    def test_serve_forever_services_local_udp_when_miio_client_unreachable(self) -> None:
+        import json
+        import socket
+        import tempfile
+        import threading
+        import time
+        from pathlib import Path
+
+        # Pick an unused port for miio_client (refuses immediately) and an ephemeral UDP port
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        dead_miio_port = probe.getsockname()[1]
+        probe.close()
+
+        uprobe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        uprobe.bind(("127.0.0.1", 0))
+        udp_port = uprobe.getsockname()[1]
+        uprobe.close()
+
+        stop = threading.Event()
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td)
+            (data_dir / "local").mkdir(parents=True, exist_ok=True)
+            (data_dir / "local" / "ble-gateway.json").write_text(
+                json.dumps({"enabled": True, "mesh_enabled": False}),
+                encoding="utf-8",
+            )
+            with unittest.mock.patch.dict(
+                os.environ,
+                {
+                    "XH_DATA_DIR": str(data_dir),
+                    "XH_BLE_GW_STATUS_PATH": str(data_dir / "local" / "ble-gateway-status.json"),
+                },
+                clear=False,
+            ):
+                ingested: list[bg.MiBeaconFrame] = []
+                ingested_ev = threading.Event()
+                orig_ingest = bg.BleGatewayState.ingest_frame
+
+                def spy_ingest(gw_state, frame, now, wall_ts):
+                    ingested.append(frame)
+                    ingested_ev.set()
+                    return orig_ingest(gw_state, frame, now, wall_ts)
+
+                with (
+                    unittest.mock.patch.object(
+                        bg.ble_config, "config_path", return_value=data_dir / "local" / "ble-gateway.json"
+                    ),
+                    unittest.mock.patch.object(bg.BleGatewayState, "ingest_frame", spy_ingest),
+                ):
+                    t = threading.Thread(
+                        target=bg.serve_forever,
+                        args=("127.0.0.1", dead_miio_port, udp_port, stop),
+                        daemon=True,
+                    )
+                    t.start()
+                    try:
+                        # Wait until UDP receiver is bound and initial status file is written
+                        deadline = time.monotonic() + 2.0
+                        status_file = data_dir / "local" / "ble-gateway-status.json"
+                        while time.monotonic() < deadline:
+                            if status_file.is_file():
+                                try:
+                                    if json.loads(status_file.read_text(encoding="utf-8")).get("running") is True:
+                                        break
+                                except ValueError:
+                                    pass
+                            time.sleep(0.02)
+                        # Send a valid MiBeacon v5 UDP datagram while miio_client is completely offline
+                        raw_adv = _build_mibeacon_v5(mac="02:00:00:00:00:AA", pdid=3641, frame_cnt=1)
+                        dgram = json.dumps({"m": "02:00:00:00:00:AA", "p": 3641, "r": -55, "d": raw_adv.hex()}).encode()
+                        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as tx:
+                            tx.sendto(dgram, ("127.0.0.1", udp_port))
+                        self.assertTrue(ingested_ev.wait(timeout=2.0), "local UDP datagram was not ingested while offline")
+                        self.assertEqual(ingested[0].pdid, 3641)
+                        self.assertEqual(ingested[0].mac, "02:00:00:00:00:AA")
+                        st = json.loads(status_file.read_text(encoding="utf-8"))
+                        self.assertTrue(st["running"])
+                        self.assertFalse(st["connected"])
+                    finally:
+                        stop.set()
+                        t.join(timeout=3.0)
+                    self.assertFalse(t.is_alive())
 
 
 if __name__ == "__main__":

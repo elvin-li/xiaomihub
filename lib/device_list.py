@@ -19,7 +19,6 @@ from __future__ import annotations
 import argparse
 import functools
 import http.client
-import io
 import json
 import math
 import os
@@ -35,7 +34,12 @@ from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
+try:
+    from net import http_deadline
+except ImportError:
+    from lib.net import http_deadline  # type: ignore[no-redef]
 import jsonout
+import safeio
 
 
 def _note(*parts) -> None:
@@ -98,12 +102,7 @@ DEFAULT_INVENTORY = REPO / "inventory.json"
 STOK_FILE = REPO / "identity" / "incoming" / "xq_stok"
 DEFAULT_TIMEOUT = 2.0
 MAX_TIMEOUT = 30.0
-# The whole budget for refresh(scan=True)'s miio scan, and deliberately shorter
-# than DEFAULT_TIMEOUT: that one bounds two HTTP fetches from one gateway, this
-# one bounds a UDP broadcast on the local segment, where a reply either arrives
-# in a few tens of milliseconds or is not coming. Named rather than written into
-# the call, because refresh()'s docstring quotes the number and _discover_miio()
-# is the only thing that may set it -- see the retry that used to be there.
+# Overall budget for refresh(scan=True)'s miio scan; _discover_miio() is the only caller that overrides it.
 MIIO_SCAN_TIMEOUT = 0.6
 
 # Env switches that pin this module offline. Shared spelling with
@@ -143,16 +142,7 @@ MAX_SOURCE_ROWS = 4096
 # build, so reject it outright. The optional ":port" this module also accepts
 # is not part of the pattern: see _safe_host for why it needs its own grammar.
 #
-# The first character may not be "-", for the reason scripts/peers.py _HOST_RE
-# now spells out: xh_host in scripts/lib.sh, safe_host in
-# mesh/backends/xiaomi_cab.py and safe_target in lib/miio_discover.py all refuse
-# a leading hyphen on the same key, and this reader was one of the two that
-# claimed the same grammar without having it. `production.host: -evil.example`
-# was refused by name in `xh status`, `xh detect` and `xh lan discover` while
-# this command queried it — and `xh devices --host=-evil.example` slipped past
-# the `-*` check in scripts/lan.sh (that check only sees the separate-word
-# form), so argv could name it too. Both are now a refusal by name / exit 2.
-# Narrower in exactly one position: no host that used to be accepted is refused.
+# Leading hyphen is refused to match xh_host / safe_host / safe_target.
 _STOK_MAX = 128
 _STOK_RE = re.compile(r"^[A-Za-z0-9]{1,%d}$" % _STOK_MAX)
 _HOST_RE = re.compile(r"^(?:[A-Za-z0-9._][A-Za-z0-9._\-]{0,252}|\[[0-9A-Fa-f:.]{2,45}\])$")
@@ -305,10 +295,8 @@ def _online_flag(value: Any) -> int:
 def _first_ip(value: Any) -> str:
     """First address in a str, an {ip|onip|ipv4} dict, or nested lists of those.
 
-    Iterative and node-capped. json.loads bounds the nesting of anything we
-    read off the wire, but callers hand us their own structures, and walking
-    a deep one recursively used to raise RecursionError out of
-    from_cap_devicelist().
+    Iterative and node-capped so deeply nested caller structures cannot overflow
+    the recursion stack.
     """
     stack: list[Any] = [value]
     seen = 0
@@ -439,22 +427,7 @@ def _unstok(value: Any, token: str, depth: int) -> Any:
 
 
 def _drop_secrets(row: Any) -> dict:
-    """`row` without its credential material, at any depth.
-
-    The filter used to be one level deep, so `{"blob": {"token": ...}}` and
-    `{"list": [{"ntoken": ...}]}` kept theirs. That mattered because of what
-    this function is: _SECRET_PARTS above says "rows reach us from
-    inventory.json and from callers", and this is the guard that has to hold
-    for both — save() applies it to the whole payload as the last thing before
-    device_list.json is written, and that file is what the shim renders on its
-    devicelist route. A guard against a value nobody in this module chose
-    cannot assume the shape that value has.
-
-    Nothing this module builds is affected: flatten_topo(), from_cap_devicelist(),
-    from_inventory() and from_miio() each write a fixed list of scalar columns,
-    so there is no nesting for this to walk. `sources: ["topo"]` and the other
-    scalar lists in a snapshot come through unchanged.
-    """
+    """Strip credential fields recursively at any nesting depth before save()."""
     if not isinstance(row, dict):
         return {}
     return _scrub(row, 0)
@@ -697,10 +670,8 @@ def _ip_sort_key(value: Any) -> tuple:
     .100 in the other. These are lists an operator reads down looking for a
     device, and the address column is the one they read.
 
-    Three groups rather than two, because this key replaces a bare `_str(ip)`
-    and an empty address used to sort first: blank stays first, then dotted
-    quads in numeric order, then anything else (a hostname, an IPv6 literal)
-    in text order. So no row moves except the ones that were misordered.
+    Empty addresses sort first (`(0,)`), then dotted IPv4 quads numerically (`(1, octets)`),
+    then other hostnames/IPv6 literals lexically (`(2, text)`).
     """
     ip = _str(value)
     if not ip:
@@ -929,22 +900,9 @@ def merge(parts: list[list[dict]]) -> list[dict]:
     Later sources fill empty name/model/ip/mac. Sort by ip then name.
     Drop entries with no ip, no mac, and no did.
 
-    A row can be the first to name two aliases that until then belonged to
-    two different rows — the ordinary case being a CAP devicelist entry that
-    carries both the mac topo reported and the address inventory.json listed.
-    Only the first matching alias used to win, so the other row stayed in the
-    output and one device was listed twice, once per half of its identity,
-    with the second copy missing whatever the first had absorbed. Every row
-    the new one's aliases reach is folded into a single survivor, and each of
-    their aliases is repointed at it, so the merge is transitive.
-
-    An alias hit alone does not make two rows one device: see `_conflicts`.
-
-    `parts` that is not a sequence yields no devices. Every other reader in
-    this module answers a shape it does not understand with an empty list, and
-    this one used to raise TypeError from `for group in parts` — reachable
-    through build() from a `data/local/device_list.json` or an inventory.json
-    that has been hand-edited into a different shape.
+    Merges are transitive: every row reached by a row's aliases folds into one
+    survivor. See `_conflicts` for conflicting identifiers. Non-sequence inputs
+    yield `[]`.
     """
     if not isinstance(parts, (list, tuple)):
         return []
@@ -1002,62 +960,12 @@ def merge(parts: list[list[dict]]) -> list[dict]:
             held.append(row)
 
     def claimants(alias: str):
-        """Live rows that have claimed `alias`, in an order their contents fix.
+        """Live rows claiming `alias`, ordered deterministically by `_claim_rank`.
 
-        Only the first claim used to be reachable, and that made whether two
-        rows merge depend on a third row neither of them shares a field with.
-        Three rows on one address again, but this time the *first* is the one
-        that conflicts:
-
-            R  mac=A1  ip=.11                  (a stale row)
-            B         ip=.11  did=D2  mac=ff:ff:ff:ff:ff:ff
-            A  mac=A0  ip=.11
-
-        R claims `ip:.11`. B disagrees with R on mac and becomes its own row.
-        A disagrees with R on mac too, so it also became its own row — even
-        though A and B contradict nothing (B's mac is the broadcast placeholder,
-        so it has none, and A has no did) and, with R absent, merge them into
-        one device. That is the same order-sensitivity the docstring above
-        rejects: which row survives a merge may depend on arrival order,
-        whether one happens must not.
-
-        Sorted by `_claim_rank`, and that is the rest of the same invariant.
-        Returning them in claim order left one case where the *count* still
-        moved with arrival order, because claim order is arrival order:
-
-            R0        ip=.9   did=111
-            R1        ip=.9   did=222      (two devices on one address)
-            R2  mac=A1        did=222
-            R3  mac=A2  ip=.9              (no did: fits either)
-
-        `ip:.9` is a *contested* alias — two rows that disagree hold it — so R3,
-        which shares only that alias with both and contradicts neither, may
-        attach to whichever of them claimed it first. Given R0 first it joined
-        the did=111 row, R2 then joined did=222, and the answer was two devices.
-        Given R1 first it joined did=222 instead and handed that row mac=A2 —
-        after which R2, which carries *both* mac=A1 and did=222, disagreed with
-        it and became a third row. One device (did=222) was listed twice, in the
-        list `xh devices` prints and the shim's devicelist route renders, out of
-        the same four rows in a different order. Nothing here is a hostile
-        source: two rows on one address is a DHCP lease that changed hands,
-        which is the case `remember` above is entirely about, and the order a
-        gateway lists its devices in is not this module's to fix.
-
-        `_claim_rank` is a function of a row's own identity fields, so the
-        winner of a contested alias is the same row whichever order the four
-        arrive in. The sort is stable, so nothing moves where the rank is equal,
-        and it cannot reorder a *single* claimant — which is every alias that is
-        not contested, i.e. all of them on a LAN where each address belongs to
-        one device.
-
-        Walking every claimant is bounded by _MAX_ALIAS_CLAIMS rather than by
-        the number of rows, because the rows behind the first are exactly the
-        ones that conflicted with it, and 4096 of them can share one address in
-        a MAX_TOPO_NODES topo. That would be the O(n**2) scan that
-        coalesce_ap_pairs() was already bucketed to avoid, on the same request
-        path. An address claimed by more rows than that is not a lease that
-        changed hands; it is a source this module does not understand, and
-        keeping those rows apart is what it does with one.
+        Deterministic ranking ensures a contested alias (such as a shared IP
+        across multiple rows) always resolves to the same survivor regardless
+        of row arrival order, while scanning at most `_MAX_ALIAS_CLAIMS` rows
+        to keep lookups O(1)-bounded per alias.
         """
         seen: list[dict] = []
         for claim in index.get(alias, ()):
@@ -1195,27 +1103,7 @@ def _unify_ap_pair(topo_row: dict, inv_row: dict) -> dict:
 
 
 def _cap_pair_ip(host: Any = None) -> str:
-    """The gateway address the last-resort pairing rule may key on, or "".
-
-    `host` is the authority this run actually queried (`--host`, else
-    production.host); with none given the key is read the way every other
-    reader in this module reads it. The rule below used to compare against
-    DEFAULT_HOST — the literal 192.168.1.202 — while the topo row it is trying
-    to pair came from whatever `config_host()` resolved. So
-    `production.host: 192.168.1.5` had this command query .5, receive that
-    gateway's own topo row (address, no DID) and the inventory row for the same
-    box (DID, no address), and then look for a leftover at .202: the two halves
-    stayed apart and `xh devices` listed one gateway twice, once with no DID
-    and once with no address. Moving the CAP is the ordinary case here — it is
-    what `--host` and that key are for.
-
-    Through `_safe_host()`, so the value is one this module would have dialled,
-    and without the optional ":port" that grammar allows: a topo row carries an
-    address, not an authority. A blank or unusable key answers "" and the rule
-    simply does not fire, which is the same refusal `config_host()` gives it —
-    pairing two rows on the strength of an address nobody wrote is the merge
-    this is least entitled to make.
-    """
+    """Resolved gateway IPv4/host for pairing the leftover topo AP row, or ""."""
     base, _port = _split_port(_safe_host(_str(host) or _production_host()))
     return base
 
@@ -1282,9 +1170,7 @@ def coalesce_ap_pairs(rows: list[dict], *, cap_host: Any = None) -> list[dict]:
     def _name_of(row: dict) -> str:
         return _str(row.get("name") or row.get("hostname"))
 
-    # Bucket the inventory side once per criterion instead of rescanning it
-    # for every AP: a big topo (up to MAX_TOPO_NODES rows) against a big
-    # inventory used to cost O(A*B) equality tests.
+    # Bucket the inventory side once per criterion to avoid O(A*B) scans.
     by_token: dict[str, list[int]] = {}
     by_name: dict[str, list[int]] = {}
     for bi in b_idx:
@@ -1329,7 +1215,7 @@ def coalesce_ap_pairs(rows: list[dict], *, cap_host: Any = None) -> list[dict]:
 
     drop = {bi for _ai, bi in pairs}
     out: list[dict] = []
-    paired_a = {ai: bi for ai, bi in pairs}
+    paired_a = dict(pairs)
     for i, row in enumerate(rows):
         if i in drop:
             continue
@@ -1373,135 +1259,23 @@ _STALE_TMP_AGE = 3600.0
 
 
 def _sweep_stale_tmp(parent: Path, max_age: float = _STALE_TMP_AGE) -> None:
-    """Remove temp files a writer that died mid-write left behind.
-
-    save() runs on every refresh — including from the shim's devicelist route —
-    so a SIGKILL or a power loss between mkstemp and os.replace leaves a temp
-    file, forever, and a container crash-looping on that path grew data/local
-    without bound. lib/identity_store.py carries the same sweep for the same
-    reason, and the age bound is what makes it safe to run from a live writer.
-    """
-    now = time.time()
-    try:
-        entries = list(parent.iterdir())
-    except OSError:
-        return
-    for entry in entries:
-        if not entry.name.startswith(_TMP_PREFIX) or not entry.name.endswith(".tmp"):
-            continue
-        try:
-            if entry.is_file() and now - entry.stat().st_mtime > max_age:
-                entry.unlink()
-        except OSError:
-            pass
+    """Remove leftover temporary writer files older than ``max_age`` seconds."""
+    safeio.sweep_stale_tmp(parent, _TMP_PREFIX, suffix=".tmp", max_age_s=max_age)
 
 
 def _dump_snapshot(clean: dict) -> str:
-    """The snapshot as a JSON document that is always encodable as utf-8.
-
-    A device name is not this module's text. It comes out of inventory.json or
-    out of a gateway HTTP body, and JSON can carry a lone surrogate: the escape
-    `"\\ud800"` decodes to a one-character str holding U+D800, which utf-8
-    cannot encode. `open(..., encoding="utf-8")` in save() then raised
-    UnicodeEncodeError — and refresh() calls save() on every scan, including
-    from the shim's devicelist route, so one such name in the inventory meant
-    `xh devices` fetched the whole list and then died writing it down, every
-    time, with the rows already printed to stderr.
-
-    ensure_ascii=True as the fallback rather than a replace-errors handler,
-    because load() reads this file back with a strict utf-8 decode: escaping
-    the surrogate as `\\ud800` keeps the file pure ASCII and json.loads returns
-    exactly the character it came from, where a `surrogatepass` write would
-    have produced invalid utf-8 and load() would have read the whole snapshot
-    as corrupt — an empty device list, which is what the shim would then serve.
-    Only the fallback escapes non-ASCII, so an ordinary snapshot keeps its
-    readable Chinese names. lib/identity_store.py _dump_json() and
-    lib/jsonout.py _encode() are the same fallback for the same reason.
-    """
-    text = json.dumps(clean, ensure_ascii=False, indent=2, default=str) + "\n"
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        return json.dumps(clean, ensure_ascii=True, indent=2, default=str) + "\n"
-    return text
+    """Serialize snapshot as UTF-8 JSON with ASCII fallback for lone surrogates."""
+    return safeio.dump_json_utf8(clean, indent=2, default=str)
 
 
 def _fsync_dir(path: Path) -> None:
-    """Persist a rename so the new name cannot survive without its data.
-
-    The fsync in save() below covers the temp file's *contents*; it says
-    nothing about the directory entry that gives them their final name.
-    os.replace does not order the two either, so a power loss just after the
-    rename could leave device_list.json still pointing at the previous
-    snapshot while the bytes for the new one sat on disk under the temp name —
-    where _sweep_stale_tmp() removes them an hour later. The write was durable
-    and lost at the same time.
-
-    lib/identity_store.py _fsync_dir() is this function, for this reason; it is
-    duplicated rather than imported because lib/ modules here are importable
-    one at a time. Every failure is ignored: a directory we cannot fsync (a
-    read-only mount, a filesystem that refuses it) has already taken the
-    write, and refusing to return the path now would lose it for certain.
-    """
-    try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    except OSError:
-        return
-    try:
-        os.fsync(fd)
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
+    """Fsync parent directory after an atomic rename, ignoring unsupported filesystems."""
+    safeio.fsync_dir(path)
 
 
 def _read_json_file(src: Path, cap: int) -> Any:
-    """The JSON in `src`, or None. At most `cap` bytes enter memory. Never raises.
-
-    The cap goes on the read, not on what stat said before it. load() and
-    _load_inventory() both checked `src.stat().st_size > cap` and then called
-    read_text(), which reads whatever is there when it runs — so the bound was
-    on a number rather than on what comes into the process. For a regular file
-    that number is usually right, and in two cases it is not: a procfs entry is
-    S_ISREG, reports st_size 0 and yields content, and a file being rewritten in
-    place can be statted short and read long. inventory.json is exactly a file
-    this repo does not write — docker-compose mounts it read-only off the host —
-    so whether it is replaced atomically is not this module's choice.
-
-    lib/identity_store.py read_json() and _read_capped() above already read
-    cap + 1 bytes and refuse a longer document; this is the same bound, for the
-    two readers that had expressed it as the other kind.
-
-    Oversized reads as None rather than as a truncated parse: half a JSON
-    document is not a shorter device list, it is a syntax error, and None is
-    already what both callers answer for a file they cannot use.
-
-    The os.fspath() guard is the question "is this a path at all", asked before
-    open() gets to answer it differently: open() takes an int as a *file
-    descriptor*, so `_read_json_file(1, cap)` read from this process's stdout
-    and then closed it on the way out of the `with`. Both callers coerce to Path
-    now, so nothing reaches here with a number; this is the same refusal at the
-    bottom, so that a caller added later cannot bring the hazard back by
-    forgetting to. It is the one lib/mesh_view.py _stat_key() documents at
-    length, and this was the last reader in the repo still open to it.
-    """
-    try:
-        target = os.fspath(src)
-    except TypeError:
-        return None
-    try:
-        with open(target, "rb") as handle:
-            raw = handle.read(cap + 1)
-    except (OSError, ValueError, UnicodeError):
-        # NUL and a lone surrogate are the non-OSError spellings of a path
-        # open() will not take; _load_inventory() catches the same three.
-        return None
-    if len(raw) > cap:
-        return None
-    try:
-        return json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeError, RecursionError):
-        return None
+    """Read and parse bounded JSON from a regular file, or return ``None``."""
+    return safeio.read_json_capped(src, cap, expect_dict=False, follow_symlinks=True, nonblock=True)
 
 
 def save(payload: dict, path: Path | None = None) -> Path:
@@ -1631,41 +1405,8 @@ def _clean_stok(value: Any) -> str:
 
 
 def _read_bounded(handle: Any, cap: int, deadline: float, now) -> bytes | None:
-    """At most `cap` + 1 bytes of `handle`, or None once `deadline` has passed.
-
-    The twin of lib/miio_discover.py _read_bounded, which spells the whole
-    reason out: a socket timeout bounds one recv and `read(cap + 1)` is many
-    of them, so a gateway (or whatever holds that DHCP lease today) that
-    answers with one byte per timeout held this GET for as many timeouts as it
-    cared to send bytes. `read1()` returns as soon as any bytes are in hand,
-    which is what makes checking the deadline in this loop a bound; a
-    file-like object without one — the HTTPError-with-a-BytesIO path below, a
-    test double — keeps the single capped read() this always did, where a
-    short answer is the end of the body.
-
-    One bytearray and not a list of chunks, for the reason the twin spells out:
-    `cap` is meant to bound the memory this read costs, and a list made it bound
-    the count of recvs instead. A gateway sending a byte per segment — fast
-    enough to stay inside the deadline — cost a 34-byte object plus a list slot
-    per body byte, i.e. 178 MB against a 2 MiB ceiling, on the request path the
-    shim's devicelist route takes.
-    """
-    read = getattr(handle, "read1", None)
-    incremental = callable(read)
-    if not incremental:
-        read = handle.read
-    buf = bytearray()
-    while len(buf) <= cap:
-        if now() >= deadline:
-            return None
-        want = cap + 1 - len(buf)
-        chunk = read(want)
-        if not chunk:
-            break
-        buf += chunk
-        if not incremental and len(chunk) < want:
-            break
-    return bytes(buf)
+    """Read at most ``cap + 1`` bytes from ``handle`` before ``deadline``, or return ``None``."""
+    return http_deadline.read_bounded(handle, cap, deadline, now)
 
 
 def _read_capped(handle: Any, deadline: float, now=time.monotonic) -> str | None:
@@ -1698,87 +1439,9 @@ def _clamp_timeout(value: Any) -> float:
     return min(seconds, MAX_TIMEOUT)
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Refuse every 3xx.
-
-    A redirect from the gateway would take the request — stok and all, since
-    the stok lives in the URL path — somewhere we never chose to talk to,
-    which is exactly the cloud call this repo does not make. Returning None
-    makes urllib surface the 3xx as an HTTPError instead of following it.
-    """
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ARG002
-        return None
-
-
-class _DeadlineReader(io.RawIOBase):
-    """The read side of one HTTP request, armed against a single deadline.
-
-    The twin of lib/miio_discover.py _DeadlineReader, which spells the whole
-    reason out: settimeout() bounds one recv and a request is many of them —
-    the status line, up to a hundred header lines of up to 64 KiB each, then
-    the body — so a peer answering a byte at a time held the request for as
-    many timeouts as it cared to keep sending. Arming the socket here with what
-    is left of one monotonic deadline is a bound and not a poll, because a recv
-    armed with `left` cannot return after the deadline; past it this raises
-    TimeoutError, which _http_json() already answers with (0, None).
-
-    luci/luci_shim.py _RequestReader is this reader on the server side of the
-    same problem. What is read from is the socket's own file object, because
-    that is what holds the socket's io reference: urllib closes the socket as
-    soon as the response exists, and the descriptor outlives that only while a
-    makefile() object is outstanding.
-    """
-
-    def __init__(self, sock, raw, deadline: float, now=time.monotonic):
-        super().__init__()
-        self._sock = sock
-        self._raw = raw
-        self._deadline = deadline
-        self._now = now
-
-    def readable(self) -> bool:
-        return True
-
-    def readinto(self, buf):
-        left = self._deadline - self._now()
-        if left <= 0:
-            raise TimeoutError("request budget spent")
-        self._sock.settimeout(left)
-        return self._raw.readinto(buf)
-
-    def close(self) -> None:
-        try:
-            self._raw.close()
-        finally:
-            super().close()
-
-
-class _DeadlineResponse(http.client.HTTPResponse):
-    """An HTTPResponse whose reads all come out of one request's budget.
-
-    http.client reads through `sock.makefile("rb")`, which hands every recv the
-    socket's timeout over again. This swaps in the same reader behind a
-    _DeadlineReader before a byte has been read, so the status line and the
-    headers are inside the budget too — _read_capped() bounds the body of any
-    response object, a mock's included, but it cannot bound bytes that arrive
-    before it is reached.
-
-    A stdlib whose response does not have this shape keeps the stock reader
-    rather than costing us the gateway read: a per-recv bound is what this has
-    always had, and the body is bounded either way.
-    """
-
-    def __init__(self, sock, debuglevel=0, method=None, url=None, *,
-                 deadline: float, now=time.monotonic):
-        super().__init__(sock, debuglevel, method=method, url=url)
-        try:
-            raw = sock.makefile("rb", buffering=0)
-            bounded = io.BufferedReader(_DeadlineReader(sock, raw, deadline, now))
-        except Exception:  # pragma: no cover - stdlib shape changed
-            return
-        stock, self.fp = self.fp, bounded
-        stock.close()
+_NoRedirect = http_deadline.NoRedirectHandler
+_DeadlineReader = http_deadline.DeadlineReader
+_DeadlineResponse = http_deadline.DeadlineResponse
 
 
 def _connect_bounded(address, timeout, source_address, *, deadline: float,
@@ -1961,13 +1624,21 @@ def _http_json(
     except urllib.error.HTTPError as exc:
         status = int(exc.code)
         try:
-            raw = _read_capped(exc, deadline, now) if exc.fp is not None else ""
-        except Exception:
-            raw = ""
-        if status == 401:
-            return 401, None
-        if not raw:
-            return status, None
+            if status == 401:
+                return 401, None
+            if 300 <= status < 400:
+                return status, None
+            try:
+                raw = _read_capped(exc, deadline, now) if exc.fp is not None else ""
+            except Exception:
+                raw = ""
+            if not raw:
+                return status, None
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
     # HTTPException (BadStatusLine, LineTooLong, IncompleteRead, …) is neither
     # an OSError nor a ValueError, so it walked straight out of a function
     # whose contract is "never raises" — and out of refresh(), and out of

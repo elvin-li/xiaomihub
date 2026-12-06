@@ -27,7 +27,6 @@ import ssl
 import stat
 import struct
 import sys
-import tempfile
 import threading
 import time
 import urllib.parse
@@ -41,6 +40,9 @@ for _p in (_FILE_ROOT, _LIB):
         sys.path.insert(0, str(_p))
 
 from loglimit import RateLimitedLog, flush_all, write_line  # noqa: E402
+from wire import mqtt as mqtt_wire  # noqa: E402
+import safeio  # noqa: E402
+from net import tcp_splice, wake_loop  # noqa: E402
 
 _TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
 _FALSE_FLAGS = frozenset({"0", "false", "no", "off"})
@@ -86,13 +88,7 @@ def repo_root() -> Path:
 
 
 def config_path() -> Path:
-    override = (os.environ.get("XH_HA_MQTT_CONFIG_PATH") or "").strip()
-    if override:
-        return Path(override)
-    data_dir = (os.environ.get("XH_DATA_DIR") or "").strip()
-    if data_dir:
-        return Path(data_dir) / "local" / "ha-mqtt.json"
-    return repo_root() / "data" / "local" / "ha-mqtt.json"
+    return safeio.local_config_path("XH_HA_MQTT_CONFIG_PATH", "ha-mqtt.json", repo_root())
 
 
 _DEVINFO_CACHE_LOCK = threading.Lock()
@@ -259,7 +255,20 @@ def load_devinfo_catalog(
 def get_devinfo_entry(did: str) -> dict[str, object] | None:
     if not did:
         return None
-    _st, cat = load_devinfo_catalog()
+    path = devinfo_db_path()
+    if path is None:
+        return None
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None
+    cache_key = (str(path), int(st.st_mtime_ns), int(st.st_size))
+    with _DEVINFO_CACHE_LOCK:
+        if _DEVINFO_CACHE_KEY == cache_key:
+            return _DEVINFO_CACHE_DATA.get(did)
+    _st, cat = load_devinfo_catalog(db_path=path)
     return cat.get(did)
 
 
@@ -270,71 +279,15 @@ def _clean_text(val: object, max_len: int) -> str:
 
 
 def _parse_bool(val: object) -> bool | None:
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, int) and val in (0, 1):
-        return bool(val)
-    if isinstance(val, str):
-        t = val.strip().lower()
-        if t in _TRUE_FLAGS:
-            return True
-        if t in _FALSE_FLAGS:
-            return False
-    return None
+    return safeio.parse_bool(val, true_flags=_TRUE_FLAGS, false_flags=_FALSE_FLAGS)
 
 
 def _read_json_capped(path: Path, max_bytes: int = _MAX_FILE_BYTES) -> dict | None:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError:
-        return None
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return None
-        raw = os.read(fd, max_bytes + 1)
-    except OSError:
-        return None
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-    if not raw or len(raw) > max_bytes:
-        return None
-    try:
-        obj = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
-        return None
-    return obj if isinstance(obj, dict) else None
+    return safeio.read_json_capped(path, max_bytes=max_bytes)
 
 
 def _atomic_write_0600(path: Path, payload: dict) -> None:
-    if path.is_symlink():
-        raise OSError(f"refusing to write symlink: {path.name}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = (json.dumps(payload, separators=(",", ":"), sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
-    fd, tmp = tempfile.mkstemp(prefix="." + path.name + ".", dir=str(path.parent))
-    try:
-        try:
-            os.fchmod(fd, 0o600)
-            view = memoryview(data)
-            while view:
-                n = os.write(fd, view)
-                if n <= 0:
-                    raise OSError("short write")
-                view = view[n:]
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    safeio.atomic_write_json(path, payload, mode=0o600, sync=True)
 
 
 def default_config() -> dict:
@@ -350,11 +303,32 @@ def default_config() -> dict:
     }
 
 
+_RAW_CFG_LOCK = threading.Lock()
+_RAW_CFG_CACHE: tuple[str, tuple[int, int, int] | None, dict] | None = None
+
+
+def _cfg_lstat_sig(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
 def load_raw_config() -> dict:
+    global _RAW_CFG_CACHE
+    cpath = config_path()
+    ckey = str(cpath)
+    sig = _cfg_lstat_sig(cpath)
+    with _RAW_CFG_LOCK:
+        if _RAW_CFG_CACHE is not None and _RAW_CFG_CACHE[0] == ckey and _RAW_CFG_CACHE[1] == sig:
+            return dict(_RAW_CFG_CACHE[2])
     base = default_config()
-    raw = _read_json_capped(config_path())
+    raw = _read_json_capped(cpath)
     if raw is None:
-        return base
+        with _RAW_CFG_LOCK:
+            _RAW_CFG_CACHE = (ckey, sig, base)
+        return dict(base)
     en = _parse_bool(raw.get("enabled"))
     tls = _parse_bool(raw.get("tls"))
     host = _clean_text(raw.get("host", ""), 253)
@@ -377,7 +351,7 @@ def load_raw_config() -> dict:
     tpref = _clean_text(raw.get("topic_prefix", DEFAULT_TOPIC_PREFIX), 64)
     if not _TOPIC_TOKEN_RE.fullmatch(tpref):
         tpref = DEFAULT_TOPIC_PREFIX
-    return {
+    parsed = {
         "enabled": bool(en) if en is not None else False,
         "host": host,
         "port": port,
@@ -387,6 +361,9 @@ def load_raw_config() -> dict:
         "discovery_prefix": disc,
         "topic_prefix": tpref,
     }
+    with _RAW_CFG_LOCK:
+        _RAW_CFG_CACHE = (ckey, sig, parsed)
+    return dict(parsed)
 
 
 def validate_and_merge(body: dict, *, cur: dict | None = None) -> dict:
@@ -408,8 +385,17 @@ def validate_and_merge(body: dict, *, cur: dict | None = None) -> dict:
         if not isinstance(val, str):
             raise ValueError("invalid host: expected string")
         h = _CTRL_RE.sub("", val).strip()
-        if h and (h.startswith("-") or not _HOST_RE.fullmatch(h)):
-            raise ValueError("invalid host: expected bare hostname or IP literal")
+        if h:
+            bare = h[1:-1] if (h.startswith("[") and h.endswith("]")) else h
+            if (
+                h.startswith("-")
+                or not _HOST_RE.fullmatch(h)
+                or ".." in bare
+                or bare.startswith(".")
+                or bare.endswith(".")
+                or any(len(lbl) > 63 for lbl in bare.split("."))
+            ):
+                raise ValueError("invalid host: expected bare hostname or IP literal")
         out["host"] = h
     if "port" in body:
         pval = body["port"]
@@ -529,32 +515,22 @@ def decode_mibeacon_eid(eid: int, edata: bytes) -> list[tuple[str, object, str, 
         btn_type = _BUTTON_NAMES.get(edata[2], f"type_{edata[2]}")
         act = f"button_{btn_idx}_{btn_type}" if btn_idx > 0 else btn_type
         out.append(("action", act, "sensor", {"icon": "mdi:gesture-tap-button"}))
-    elif eid in (0x4E01, 0x4E02, 0x4E0C, 0x4E0D, 0x4E0E):
-        kind_map = {0x4E01: "single", 0x4E02: "double", 0x4E0C: "single", 0x4E0D: "double", 0x4E0E: "long"}
+    elif eid in _EID_4E_KINDS:
         suffix = f"_{edata[0]}" if n >= 1 and edata[0] not in (0, 1) else ""
-        out.append(("action", f"{kind_map[eid]}{suffix}", "sensor", {"icon": "mdi:gesture-tap-button"}))
+        out.append(("action", f"{_EID_4E_KINDS[eid]}{suffix}", "sensor", {"icon": "mdi:gesture-tap-button"}))
     return out
 
 
+_EID_4E_KINDS: dict[int, str] = {
+    0x4E01: "single",
+    0x4E02: "double",
+    0x4E0C: "single",
+    0x4E0D: "double",
+    0x4E0E: "long",
+}
+
+
 # Minimal MQTT v3.1.1 wire helpers (QoS 0, clean session, LWT, Subscribe)
-def _enc_varlen(length: int) -> bytes:
-    out = bytearray()
-    while True:
-        b = length % 128
-        length //= 128
-        if length > 0:
-            b |= 0x80
-        out.append(b)
-        if length == 0:
-            break
-    return bytes(out)
-
-
-def _enc_utf8(text: str) -> bytes:
-    raw = text.encode("utf-8")
-    return struct.pack(">H", len(raw)) + raw
-
-
 def build_mqtt_connect(
     client_id: str,
     *,
@@ -564,69 +540,27 @@ def build_mqtt_connect(
     will_payload: bytes = b"offline",
     keepalive: int = _KEEPALIVE_S,
 ) -> bytes:
-    flags = 0x02  # CleanSession
-    payload = bytearray(_enc_utf8(client_id))
-    if will_topic:
-        flags |= 0x04 | 0x20  # Will Flag + Will Retain (QoS 0)
-        payload.extend(_enc_utf8(will_topic))
-        payload.extend(struct.pack(">H", len(will_payload)) + will_payload)
-    if username:
-        flags |= 0x80
-        payload.extend(_enc_utf8(username))
-        if password:
-            flags |= 0x40
-            pw_bytes = password.encode("utf-8")
-            payload.extend(struct.pack(">H", len(pw_bytes)) + pw_bytes)
-    var_hdr = b"\x00\x04MQTT\x04" + bytes([flags]) + struct.pack(">H", keepalive)
-    body = var_hdr + bytes(payload)
-    return b"\x10" + _enc_varlen(len(body)) + body
+    return mqtt_wire.build_connect(
+        client_id,
+        username=username,
+        password=password,
+        will_topic=will_topic,
+        will_payload=will_payload,
+        keepalive=keepalive,
+    )
 
 
 def build_mqtt_publish(topic: str, payload: bytes, *, retain: bool = False) -> bytes:
-    hdr_byte = 0x31 if retain else 0x30
-    body = _enc_utf8(topic) + payload
-    return bytes([hdr_byte]) + _enc_varlen(len(body)) + body
+    return mqtt_wire.build_publish(topic, payload, retain=retain)
 
 
 def build_mqtt_subscribe(packet_id: int, topic_filter: str) -> bytes:
-    body = struct.pack(">H", packet_id & 0xFFFF) + _enc_utf8(topic_filter) + b"\x00"
-    return b"\x82" + _enc_varlen(len(body)) + body
+    return mqtt_wire.build_subscribe(packet_id, topic_filter, qos=0)
 
 
 def _parse_mqtt_packets(buf: bytearray) -> list[tuple[int, int, bytes]]:
-    """Extract complete `(pkt_type, flags, body)` frames from `buf` in-place."""
-    frames: list[tuple[int, int, bytes]] = []
-    while len(buf) >= 2:
-        first = buf[0]
-        mult = 1
-        rem_len = 0
-        idx = 1
-        complete = True
-        while True:
-            if idx >= len(buf):
-                complete = False
-                break
-            encoded = buf[idx]
-            rem_len += (encoded & 0x7F) * mult
-            idx += 1
-            if (encoded & 0x80) == 0:
-                break
-            mult *= 128
-            if mult > 128 * 128 * 128:
-                buf.clear()
-                return frames
-        if not complete:
-            break
-        if rem_len > _MAX_PACKET_BYTES:
-            buf.clear()
-            return frames
-        total = idx + rem_len
-        if len(buf) < total:
-            break
-        body = bytes(buf[idx:total])
-        del buf[:total]
-        frames.append(((first >> 4) & 0x0F, first & 0x0F, body))
-    return frames
+    """Extract complete ``(pkt_type, flags, body)`` frames from ``buf`` in-place."""
+    return mqtt_wire.drain_packets(buf, max_packet=_MAX_PACKET_BYTES, clear_on_error=True)
 
 
 class HaMqttBridge:
@@ -636,21 +570,35 @@ class HaMqttBridge:
         self._lock = threading.Lock()
         self._cfg = load_raw_config()
         self._queue: collections.deque[tuple[str, bytes, bool]] = collections.deque(maxlen=256)
-        self._discovered: set[tuple[str, str]] = set()
+        self._discovered: dict[tuple[str, str], None] = {}
         self._node_to_did: dict[str, str] = {}
         self._mesh_cmd_handler: Callable[[dict], bool] | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
-        self._wake_r: socket.socket | None = None
-        self._wake_w: socket.socket | None = None
+        self._wake_pipe: wake_loop.WakePipe | None = None
+        self._sock: socket.socket | None = None
         self._connected = False
         self._tx_count = 0
         self._rx_cmds = 0
         self._last_error = ""
+        self._worker_gen = 0
 
     def set_mesh_command_handler(self, handler: Callable[[dict], bool] | None) -> None:
         with self._lock:
             self._mesh_cmd_handler = handler
+
+    def register_node_dids(self, dids: list[str] | tuple[str, ...]) -> None:
+        """Seed `node_id -> did` mappings so retained HA discovery commands work after restart."""
+        if not dids:
+            return
+        with self._lock:
+            for raw in dids:
+                did = str(raw or "").strip()
+                if not did or not did.isascii() or len(did) > 64:
+                    continue
+                nid = node_id_for_did(did)
+                if len(self._node_to_did) < 512 or nid in self._node_to_did:
+                    self._node_to_did[nid] = did
 
     def reload_config(self) -> dict:
         cfg = load_raw_config()
@@ -683,48 +631,44 @@ class HaMqttBridge:
                 return
             if self._thread is not None and self._thread.is_alive():
                 return
+            self._worker_gen += 1
+            gen = self._worker_gen
             self._stop = threading.Event()
-            wr, ww = socket.socketpair()
-            wr.setblocking(False)
-            ww.setblocking(False)
-            self._wake_r, self._wake_w = wr, ww
+            wake = wake_loop.WakePipe()
+            self._wake_pipe = wake
             self._discovered.clear()
-            t = threading.Thread(target=self._worker_loop, args=(self._stop, wr), daemon=True, name="ha-mqtt")
+            t = threading.Thread(target=self._worker_loop, args=(self._stop, wake, gen), daemon=True, name="ha-mqtt")
             self._thread = t
             t.start()
 
     def _wake(self) -> None:
-        ww = self._wake_w
-        if ww is not None:
-            try:
-                ww.send(b"\x01")
-            except OSError:
-                pass
+        with self._lock:
+            wake = self._wake_pipe
+        if wake is not None:
+            wake.poke()
 
     def stop_worker(self) -> None:
         with self._lock:
+            self._worker_gen += 1
             self._stop.set()
             t = self._thread
-            wr, ww = self._wake_r, self._wake_w
+            wake = self._wake_pipe
+            sock = self._sock
             self._thread = None
-            self._wake_r = None
-            self._wake_w = None
+            self._wake_pipe = None
+            self._sock = None
             self._connected = False
-        if ww is not None:
+        if wake is not None:
+            wake.poke()
+        if sock is not None:
             try:
-                ww.send(b"\x01")
+                sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
         if t is not None and t is not threading.current_thread():
             t.join(timeout=2.5)
-        for s in (wr, ww):
-            if s is not None:
-                try:
-                    s.close()
-                except OSError:
-                    pass
 
-    def _enqueue(self, topic: str, payload: dict | str, *, retain: bool = False) -> None:
+    def _enqueue(self, topic: str, payload: dict | str, *, retain: bool = False, wake: bool = True) -> None:
         raw = (
             payload.encode("utf-8")
             if isinstance(payload, str)
@@ -732,7 +676,8 @@ class HaMqttBridge:
         )
         with self._lock:
             self._queue.append((topic, raw, retain))
-        self._wake()
+        if wake:
+            self._wake()
 
     def _ensure_discovery(
         self,
@@ -745,14 +690,15 @@ class HaMqttBridge:
         meta: dict,
         cmd_topic: str = "",
         did: str = "",
-    ) -> None:
+        wake: bool = True,
+    ) -> bool:
         pair = (node_id, key)
         with self._lock:
             if pair in self._discovered:
-                return
+                return False
             if len(self._discovered) >= 512:
-                self._discovered.clear()
-            self._discovered.add(pair)
+                self._discovered.pop(next(iter(self._discovered)), None)
+            self._discovered[pair] = None
 
         disc_prefix = cfg["discovery_prefix"]
         top_prefix = cfg["topic_prefix"]
@@ -778,6 +724,8 @@ class HaMqttBridge:
             "name": dev_name,
             "via_device": "xiaomihub_bridge",
         }
+        if pdid:
+            dev_doc["hw_version"] = f"PDID {pdid}"
         if info and info.get("room"):
             dev_doc["suggested_area"] = str(info["room"])
         doc: dict[str, object] = {
@@ -791,7 +739,8 @@ class HaMqttBridge:
         if cmd_topic:
             doc["command_topic"] = cmd_topic
         doc.update(meta)
-        self._enqueue(disc_topic, doc, retain=True)
+        self._enqueue(disc_topic, doc, retain=True, wake=wake)
+        return True
 
     def publish_mibeacon(
         self,
@@ -818,7 +767,9 @@ class HaMqttBridge:
             state_doc[f"eid_{eid:04x}"] = edata.hex()
             for key, val, comp, meta in decode_mibeacon_eid(eid, edata):
                 state_doc[key] = val
-                self._ensure_discovery(cfg=cfg, node_id=nid, pdid=pdid, key=key, component=comp, meta=meta, did=did)
+                self._ensure_discovery(
+                    cfg=cfg, node_id=nid, pdid=pdid, key=key, component=comp, meta=meta, did=did, wake=False
+                )
 
         self._ensure_discovery(
             cfg=cfg,
@@ -828,8 +779,10 @@ class HaMqttBridge:
             component="sensor",
             meta={"device_class": "signal_strength", "unit_of_measurement": "dBm", "state_class": "measurement"},
             did=did,
+            wake=False,
         )
-        self._enqueue(f"{cfg['topic_prefix']}/{nid}/state", state_doc, retain=False)
+        self._enqueue(f"{cfg['topic_prefix']}/{nid}/state", state_doc, retain=False, wake=False)
+        self._wake()
 
     def publish_mesh_props(
         self,
@@ -855,56 +808,96 @@ class HaMqttBridge:
         top_prefix = cfg["topic_prefix"]
         cmd_topic = f"{top_prefix}/mesh/{nid}/set"
         state_doc: dict[str, object] = {"rssi": int(rssi)}
+        dirty = False
         for p in props:
             siid = p.get("siid")
             piid = p.get("piid")
             val = p.get("value")
-            if isinstance(siid, int) and isinstance(piid, int):
+            if isinstance(siid, int) and not isinstance(siid, bool) and isinstance(piid, int) and not isinstance(piid, bool):
                 key = f"s{siid}_p{piid}"
                 if isinstance(val, bool) and siid == 2 and piid == 1:
                     state_doc["switch"] = "ON" if val else "OFF"
+                    dirty = (
+                        self._ensure_discovery(
+                            cfg=cfg,
+                            node_id=nid,
+                            pdid=pdid,
+                            key="switch",
+                            component="switch",
+                            meta={"payload_on": "ON", "payload_off": "OFF"},
+                            cmd_topic=cmd_topic,
+                            did=did,
+                            wake=False,
+                        )
+                        or dirty
+                    )
+                state_doc[key] = val
+                dirty = (
+                    self._ensure_discovery(
+                        cfg=cfg, node_id=nid, pdid=pdid, key=key, component="sensor", meta={}, did=did, wake=False
+                    )
+                    or dirty
+                )
+        parsed_events: list[dict[str, object]] = []
+        for ev in events or ():
+            siid = ev.get("siid")
+            eiid = ev.get("eiid")
+            if isinstance(siid, int) and not isinstance(siid, bool) and isinstance(eiid, int) and not isinstance(eiid, bool):
+                raw_args = ev.get("arguments")
+                ev_args = [a for a in raw_args if isinstance(a, dict)][:32] if isinstance(raw_args, list) else []
+                state_doc["event"] = f"s{siid}_e{eiid}"
+                if ev_args:
+                    state_doc["event_args"] = ev_args
+                else:
+                    state_doc.pop("event_args", None)
+                parsed_events.append({"siid": siid, "eiid": eiid, "arguments": ev_args})
+                dirty = (
                     self._ensure_discovery(
                         cfg=cfg,
                         node_id=nid,
                         pdid=pdid,
-                        key="switch",
-                        component="switch",
-                        meta={"payload_on": "ON", "payload_off": "OFF"},
-                        cmd_topic=cmd_topic,
+                        key="event",
+                        component="sensor",
+                        meta={"icon": "mdi:bell-ring-outline"},
                         did=did,
+                        wake=False,
                     )
-                state_doc[key] = val
-                self._ensure_discovery(cfg=cfg, node_id=nid, pdid=pdid, key=key, component="sensor", meta={}, did=did)
-        for ev in events or ():
-            siid = ev.get("siid")
-            eiid = ev.get("eiid")
-            if isinstance(siid, int) and isinstance(eiid, int):
-                state_doc["event"] = f"s{siid}_e{eiid}"
+                    or dirty
+                )
+        if parsed_events:
+            state_doc["events"] = parsed_events
+        if props or parsed_events:
+            dirty = (
                 self._ensure_discovery(
                     cfg=cfg,
                     node_id=nid,
                     pdid=pdid,
-                    key="event",
+                    key="rssi",
                     component="sensor",
-                    meta={"icon": "mdi:bell-ring-outline"},
+                    meta={"device_class": "signal_strength", "unit_of_measurement": "dBm", "state_class": "measurement"},
                     did=did,
+                    wake=False,
                 )
+                or dirty
+            )
         if len(state_doc) > 1:
-            self._enqueue(f"{top_prefix}/{nid}/state", state_doc, retain=False)
+            self._enqueue(f"{top_prefix}/{nid}/state", state_doc, retain=False, wake=False)
+            dirty = True
+        if dirty:
+            self._wake()
 
     def dispatch_mesh_command(self, cmd: dict) -> tuple[bool, str]:
         """Dispatch a local Home Assistant BLE Mesh control request (`set_properties` / `action`)."""
         if not isinstance(cmd, dict):
             return False, "invalid command object"
-        with self._lock:
-            handler = self._mesh_cmd_handler
-            node_map = dict(self._node_to_did)
-        if handler is None:
-            return False, "BLE Mesh gateway worker is not active"
         did = str(cmd.get("did") or "").strip()
         node_id = str(cmd.get("node_id") or "").strip()
-        if not did and node_id:
-            did = node_map.get(node_id, "")
+        with self._lock:
+            handler = self._mesh_cmd_handler
+            if not did and node_id:
+                did = self._node_to_did.get(node_id, "")
+        if handler is None:
+            return False, "BLE Mesh gateway worker is not active"
         if not did or not did.isascii() or len(did) > 64:
             return False, "unknown or missing target did / node_id"
 
@@ -914,17 +907,31 @@ class HaMqttBridge:
         if method == "action":
             aiid = cmd.get("aiid", 1)
             args = cmd.get("in", [])
-            if not (isinstance(siid, int) and isinstance(aiid, int) and isinstance(args, list)):
+            if (
+                isinstance(siid, bool)
+                or not isinstance(siid, int)
+                or isinstance(aiid, bool)
+                or not isinstance(aiid, int)
+                or not isinstance(args, list)
+            ):
                 return False, "invalid action siid/aiid/in"
             rpc = {"id": int(time.monotonic() * 1000) % 900000 + 100000, "method": "action", "params": {"did": did, "siid": siid, "aiid": aiid, "in": args[:16]}}
-        else:
-            if "value" not in cmd or not (isinstance(siid, int) and isinstance(piid, int)):
+        elif method == "set_properties":
+            if (
+                "value" not in cmd
+                or isinstance(siid, bool)
+                or not isinstance(siid, int)
+                or isinstance(piid, bool)
+                or not isinstance(piid, int)
+            ):
                 return False, "invalid set_properties siid/piid/value"
             rpc = {
                 "id": int(time.monotonic() * 1000) % 900000 + 100000,
                 "method": "set_properties",
                 "params": [{"did": did, "siid": siid, "piid": piid, "value": cmd["value"]}],
             }
+        else:
+            return False, "unsupported method"
         ok = bool(handler(rpc))
         if ok:
             with self._lock:
@@ -940,7 +947,9 @@ class HaMqttBridge:
         text = payload.decode("utf-8", "replace").strip()
         if text in ("ON", "OFF", "on", "off", "true", "false", "1", "0"):
             on_val = text.lower() in _TRUE_FLAGS
-            self.dispatch_mesh_command({"node_id": node_id, "siid": 2, "piid": 1, "value": on_val})
+            ok, why = self.dispatch_mesh_command({"node_id": node_id, "siid": 2, "piid": 1, "value": on_val})
+            if not ok:
+                _bridge_log(f"ignored MQTT command ({why})")
             return
         try:
             obj = json.loads(text)
@@ -948,15 +957,27 @@ class HaMqttBridge:
             return
         if isinstance(obj, dict):
             obj.setdefault("node_id", node_id)
-            self.dispatch_mesh_command(obj)
+            ok, why = self.dispatch_mesh_command(obj)
+            if not ok:
+                _bridge_log(f"ignored MQTT command ({why})")
 
-    def _worker_loop(self, stop: threading.Event, wake_r: socket.socket) -> None:
+    def _worker_loop(
+        self,
+        stop: threading.Event,
+        wake: wake_loop.WakePipe,
+        gen: int,
+    ) -> None:
+        def _active() -> bool:
+            return not stop.is_set() and self._worker_gen == gen
+
         try:
-            while not stop.is_set():
+            while _active():
                 if _is_offline():
                     stop.wait(_RECONNECT_S)
                     continue
                 with self._lock:
+                    if not _active():
+                        return
                     cfg = dict(self._cfg)
                 if not (cfg["enabled"] and cfg["host"]):
                     return
@@ -964,14 +985,24 @@ class HaMqttBridge:
                 sock: socket.socket | None = None
                 sel = selectors.DefaultSelector()
                 try:
-                    raw_sock = socket.create_connection((cfg["host"], cfg["port"]), timeout=6.0)
+                    raw_sock = socket.create_connection((cfg["host"].strip("[]"), cfg["port"]), timeout=6.0)
+                    sock = raw_sock
+                    if not _active():
+                        return
+                    tcp_splice.tune_socket(raw_sock, keepalive=True, nodelay=True)
+                    with self._lock:
+                        if self._worker_gen == gen:
+                            self._sock = sock
                     if cfg["tls"]:
                         ctx = ssl.create_default_context()
                         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
                         server_hn = cfg["host"].strip("[]")
                         sock = ctx.wrap_socket(raw_sock, server_hostname=server_hn)
-                    else:
-                        sock = raw_sock
+                        if not _active():
+                            return
+                        with self._lock:
+                            if self._worker_gen == gen:
+                                self._sock = sock
 
                     avail_topic = f"{cfg['topic_prefix']}/bridge/availability"
                     cid = f"xiaomihub_{os.getpid() & 0xFFFF:04x}"
@@ -985,58 +1016,88 @@ class HaMqttBridge:
                             will_payload=b"offline",
                         )
                     )
-                    head = sock.recv(256)
-                    rbuf = bytearray(head)
-                    pkts = _parse_mqtt_packets(rbuf)
-                    if not pkts or pkts[0][0] != 2 or len(pkts[0][2]) < 2 or pkts[0][2][1] != 0:
+                    rbuf = bytearray()
+                    pkts: list[tuple[int, int, bytes]] = []
+                    conn_deadline = time.monotonic() + 5.0
+                    while not pkts:
+                        if time.monotonic() > conn_deadline or not _active():
+                            raise OSError("MQTT CONNACK timeout")
+                        head = sock.recv(512)
+                        if not head:
+                            raise OSError("broker closed during CONNACK")
+                        rbuf.extend(head)
+                        if len(rbuf) > _MAX_PACKET_BYTES:
+                            raise OSError("MQTT CONNACK too large")
+                        pkts = _parse_mqtt_packets(rbuf)
+                    if pkts[0][0] != 2 or len(pkts[0][2]) < 2 or pkts[0][2][1] != 0:
                         rc = pkts[0][2][1] if pkts and len(pkts[0][2]) >= 2 else -1
                         raise OSError(f"MQTT CONNACK refused (code={rc})")
 
-                    sock.sendall(build_mqtt_publish(avail_topic, b"online", retain=True))
-                    sock.sendall(build_mqtt_subscribe(1, f"{cfg['topic_prefix']}/mesh/+/set"))
+                    init_wire = build_mqtt_publish(avail_topic, b"online", retain=True) + build_mqtt_subscribe(
+                        1, f"{cfg['topic_prefix']}/mesh/+/set"
+                    )
+                    sock.sendall(init_wire)
                     sock.setblocking(False)
                     sel.register(sock, selectors.EVENT_READ, data="mqtt")
-                    sel.register(wake_r, selectors.EVENT_READ, data="wake")
+                    if wake.r is not None:
+                        sel.register(wake.r, selectors.EVENT_READ, data="wake")
 
                     with self._lock:
+                        if self._worker_gen != gen:
+                            return
                         self._connected = True
                         self._last_error = ""
                         self._discovered.clear()
                     log(f"connected Home Assistant MQTT broker {cfg['host']}:{cfg['port']} (tls={int(cfg['tls'])})")
 
+                    for ptype, _pflags, pbody in pkts[1:]:
+                        if ptype == 3 and len(pbody) >= 2:
+                            tlen = struct.unpack_from(">H", pbody, 0)[0]
+                            if 2 + tlen <= len(pbody):
+                                in_topic = pbody[2 : 2 + tlen].decode("utf-8", "replace")
+                                in_data = pbody[2 + tlen :]
+                                try:
+                                    self._handle_incoming_publish(in_topic, in_data, cfg["topic_prefix"])
+                                except Exception:
+                                    pass
+
                     last_ping = time.monotonic()
-                    while not stop.is_set():
-                        # Drain outbound queue first
-                        while True:
-                            with self._lock:
-                                item = self._queue.popleft() if self._queue else None
-                            if item is None:
-                                break
-                            t_str, p_bytes, ret = item
+                    last_rx = last_ping
+                    while _active():
+                        # Drain all queued outbound publishes in one syscall batch
+                        batch_items: list[tuple[str, bytes, bool]] = []
+                        with self._lock:
+                            while self._queue:
+                                batch_items.append(self._queue.popleft())
+                        if batch_items:
+                            wire = b"".join(build_mqtt_publish(t_str, p_bytes, retain=ret) for t_str, p_bytes, ret in batch_items)
                             sock.setblocking(True)
                             sock.settimeout(5.0)
-                            sock.sendall(build_mqtt_publish(t_str, p_bytes, retain=ret))
+                            sock.sendall(wire)
                             sock.setblocking(False)
                             with self._lock:
-                                self._tx_count += 1
-                            last_ping = time.monotonic()
+                                self._tx_count += len(batch_items)
 
                         wait_s = max(1.0, _PING_INTERVAL_S - (time.monotonic() - last_ping))
                         events = sel.select(timeout=wait_s)
                         for key, _ in events:
                             if key.data == "wake":
-                                try:
-                                    wake_r.recv(256)
-                                except OSError:
-                                    pass
+                                wake.drain()
                             elif key.data == "mqtt":
-                                chunk = sock.recv(8192)
-                                if not chunk:
-                                    raise OSError("broker closed connection")
-                                rbuf.extend(chunk)
-                                if len(rbuf) > _MAX_PACKET_BYTES * 2:
-                                    rbuf.clear()
-                                    continue
+                                while True:
+                                    try:
+                                        chunk = sock.recv(8192)
+                                    except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                                        break
+                                    if not chunk:
+                                        raise OSError("broker closed connection")
+                                    last_rx = time.monotonic()
+                                    rbuf.extend(chunk)
+                                    if len(rbuf) > _MAX_PACKET_BYTES * 2:
+                                        rbuf.clear()
+                                        break
+                                    if not (isinstance(sock, ssl.SSLSocket) and sock.pending() > 0):
+                                        break
                                 for ptype, _pflags, pbody in _parse_mqtt_packets(rbuf):
                                     if ptype == 3 and len(pbody) >= 2:  # PUBLISH (QoS 0)
                                         tlen = struct.unpack_from(">H", pbody, 0)[0]
@@ -1049,21 +1110,28 @@ class HaMqttBridge:
                                                 _bridge_log(f"dropped one incoming MQTT command ({type(exc).__name__})")
 
                         now = time.monotonic()
+                        if (now - last_rx) > (_KEEPALIVE_S * 1.5):
+                            raise OSError("MQTT keepalive timeout")
                         if now - last_ping >= _PING_INTERVAL_S:
                             sock.setblocking(True)
                             sock.settimeout(5.0)
                             sock.sendall(b"\xc0\x00")  # PINGREQ
                             sock.setblocking(False)
                             last_ping = now
-                except OSError as exc:
+                except (OSError, UnicodeError) as exc:
                     err = _clean_text(f"{type(exc).__name__}: {exc}", _MAX_ERR_LEN)
                     with self._lock:
-                        self._connected = False
-                        self._last_error = err
-                    _bridge_log(f"MQTT session ended ({err}); retrying in {_RECONNECT_S:.0f}s")
+                        if self._worker_gen == gen:
+                            self._connected = False
+                            self._last_error = err
+                    if _active():
+                        _bridge_log(f"MQTT session ended ({err}); retrying in {_RECONNECT_S:.0f}s")
                 finally:
                     with self._lock:
-                        self._connected = False
+                        if self._worker_gen == gen:
+                            self._connected = False
+                        if self._sock is sock:
+                            self._sock = None
                     try:
                         sel.close()
                     except Exception:
@@ -1073,8 +1141,10 @@ class HaMqttBridge:
                             sock.close()
                         except OSError:
                             pass
-                stop.wait(_RECONNECT_S)
+                if _active():
+                    stop.wait(_RECONNECT_S)
         finally:
+            wake.close()
             flush_all()
 
     def public_state(self) -> dict:

@@ -12,8 +12,8 @@
 
 ### Fixed
 
-- **Mesh GATT Proxy 断开时自动回退**：`ble_gateway` 与 `unihome_link` 实时同步 GATT Proxy 连通状态；当 Proxy 不可用时自动将 Mesh 子设备置为只读并拒绝假成功（返回 `ERR_READONLY` `-4003`），保证 UniHome 自动切换至主中枢或云端通道控制灯光。
-- **链路健壮性**：停止服务发送 `BYE` 时避开未刷完的出站缓冲区防止帧错位；完善监听绑定错误回显与参数边界校验。
+- **Mesh GATT Proxy 断开与备网关状态自动回退**：`ble_gateway` 与 `unihome_link` 实时同步 GATT Proxy 连通状态及主/备蓝牙网关角色；当 Proxy 不可用或处于备蓝牙网关模式（`mips_bridge.role == 2`）时自动将 Mesh 子设备置为只读并拒绝假成功（返回 `ERR_READONLY` `-4003`），保证 UniHome 自动切换至主中枢或云端通道控制灯光；关闭 Mesh（`mesh_enabled: false`）时从 UniHome Link 自动移除 Mesh 设备并保留 BLE 设备。
+- **链路与运行时健壮性**：停止服务发送 `BYE` 时避开未刷完的出站缓冲区防止帧错位；完善监听绑定错误回显、协议边界校验、空闲唤醒消除与脚本/配置安全校验。
 
 ## 0.3.2 - 2026-12-01
 

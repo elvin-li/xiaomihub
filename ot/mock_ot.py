@@ -74,13 +74,11 @@ _MAX_CERT_BYTES = 64 * 1024
 # The helper opens one long-lived connection per port and can sit idle on it
 # for hours, so there is no idle timeout once it has sent a whole request
 # line. Until then there is: a peer that connects and sends nothing this
-# handler can read is not the helper, and without this it held a thread until
-# the process died. "Sent a request" is a newline and not a byte — see
-# LineHandler.handle() for the byte that used to be enough.
+# handler can read is not the helper and times out rather than pinning a
+# thread. "Sent a request" requires a newline — see LineHandler.handle().
 _HANDSHAKE_TIMEOUT = 30.0
-# Ceiling on live connections per listener. ThreadingTCPServer starts one
-# thread per accept and never counts them, so the same silent peer opening
-# sockets in a loop used to be an unbounded thread (and 8 MiB stack) each.
+# Ceiling on live connections per listener so concurrent silent peers cannot
+# allocate unbounded worker threads (with 8 MiB stacks each).
 # Two listeners times this is still far more than the one helper connection
 # each that the real deployment makes.
 _MAX_CONNECTIONS = 32
@@ -250,17 +248,9 @@ def log(msg: str) -> None:
     the line we refused to print). backslashreplace rather than replace:
     a log line is for reading back, and \\uXXXX says what arrived.
 
-    Through loglimit.emit(), for both of the things this write can do to a
-    process whose stdout it does not own. It serialises the write and lets
-    main() latch it shut before the interpreter finalises: every caller below
-    is a daemon thread, and a daemon thread inside this write when finalisation
-    runs is a SIGABRT rather than an exit status. And it absorbs a write that
-    cannot happen -- a closed or detached stdout must not be what ends a
-    connection -- while silencing the stream, which is the part this module
-    used to be missing: the guard was inline here, so emit() never learned the
-    sink was gone, nothing took it out of the interpreter's final flush, and a
-    clean run behind a closed stdout still came out as exit 120.
-    See loglimit.emit().
+    # Route through loglimit.emit() so daemon threads latch cleanly before
+    # interpreter finalisation and broken/closed stdout pipes fail quietly
+    # without turning into exit 120. See loglimit.emit().
     """
     line = f"[ot_host] {_redact(str(msg))}\n"
 
@@ -631,11 +621,7 @@ def _params(req: dict) -> dict:
 
 
 def _method(req: dict) -> str:
-    """The request method, or "" when the peer sent something that is not one.
-
-    A non-string method used to reach str.startswith() and raise AttributeError
-    out of reply_for.
-    """
+    """Return the request method, or "" if missing or non-string."""
     raw = req.get("method")
     return raw if isinstance(raw, str) else ""
 
@@ -760,10 +746,8 @@ def _take_request(buf: bytes) -> tuple[object | None, bytes, bytes | None]:
 def _discard_unread(sock: socket.socket) -> None:
     """Drop queued input so close() is a FIN rather than a RST.
 
-    Closing a TCP socket that still has unread bytes in the receive buffer
-    resets the peer on this platform. The oversize-cap path used to hit that
-    after a newline-less flood: the helper's next readline raised
-    ConnectionResetError instead of seeing the empty line that means "gone".
+    Closing a TCP socket with unread bytes in the receive buffer sends RST on
+    this platform, so draining first ensures the peer sees a clean FIN/EOF.
     """
     try:
         sock.settimeout(0.05)
@@ -788,10 +772,7 @@ def reply_for(req: dict) -> dict | None:
     body: dict
 
     # Lazy: STORE.dinfo() takes the cross-process flock and reads both store
-    # files, and it used to run for every request including the three that
-    # never look at it — hello, local.info and the catch-all. A peer on this
-    # port needs no credential, so it decided how often this process took a
-    # lock that `xh mesh sync` and the shim also wait on.
+    # files, so hello, local.info, and the catch-all skip it completely.
     cached_info: dict | None = None
 
     def info_now() -> dict:
@@ -932,7 +913,7 @@ def reply_for(req: dict) -> dict | None:
             body = {"method": "local.bind", "result": "failed"}
     elif method == "_internal.helper_ready":
         body = {"method": "_internal.hello"}
-    elif method.startswith("_internal.") or method.startswith("local."):
+    elif method.startswith(("_internal.", "local.")):
         body = {"method": method, "result": "ok"}
     else:
         log(f"unhandled method {_safe(method)}")
@@ -983,12 +964,8 @@ class LineHandler(socketserver.StreamRequestHandler):
                 if line_terminated:
                     buf = buf[1:]
                 if not isinstance(req, dict):
-                    # Logged, not dropped in silence: valid JSON that is not an
-                    # object is the one malformed shape that used to leave no
-                    # trace at all, so `[]` was indistinguishable in the log
-                    # from a peer that had sent nothing — and it is now also the
-                    # difference between keeping the deadline and clearing it,
-                    # which is worth being able to read.
+                    # Log valid non-object JSON shapes (such as `[]`) so they are
+                    # visible in logs and still keep the handshake deadline armed.
                     peer_log(f"not an object {_safe(type(req).__name__)}")
                     continue
                 if not spoke:
@@ -1173,11 +1150,8 @@ def _unix_socket_alive(path: Path) -> bool:
         errno None, so the errno test below lets it through as live);
       * EACCES / EPERM on a path whose mode we cannot connect through, which
         means somebody with different credentials bound it;
-      * EMFILE / ENFILE / ENOMEM out of socket() itself -- our own resource
-        limit, said about somebody else's socket, and formerly not even
-        caught here: it escaped serve_unix() and main()'s only `except
-        KeyboardInterrupt` as a traceback from a sidecar whose entry point
-        goes to lengths to avoid one.
+      * EMFILE / ENFILE / ENOMEM out of socket() itself (our own resource
+        limit; caught here so serve_unix() never raises a traceback).
 
     These paths live on the `external` volume, which docker-compose.yml shares
     with miot_central (`./external:/tmp/external`) and which persists across
@@ -1208,9 +1182,8 @@ def _unix_socket_alive(path: Path) -> bool:
 
 
 def serve_unix(path: Path) -> tuple[socket.socket, Path] | None:
-    # lstat once instead of exists()+lstat(): exists() follows symlinks, so a
-    # dangling one at this path used to skip the cleanup below and then fail
-    # the bind, and the entry could vanish between the two calls.
+    # lstat once so dangling symlinks are still cleaned up and races between
+    # exists() and lstat() are avoided.
     try:
         mode = path.lstat().st_mode
     except OSError:
@@ -1271,16 +1244,10 @@ def serve_unix(path: Path) -> tuple[socket.socket, Path] | None:
 def close_unix(sock: socket.socket, path: Path | None = None) -> None:
     """Stop a `serve_unix` stub: wake its accept thread, then release it.
 
-    `sock.close()` on its own does not stop that thread, which is what the
-    shutdown path here used to assume. A thread already parked in `accept()`
-    entered the syscall holding a kernel reference to the socket, so dropping
-    the descriptor does not disturb it; it stays blocked on a backlog that can
-    now never be filled, because the listener it is waiting on is unreachable
-    and its path has just been unlinked. The thread is daemonised, so the
-    container exiting hides it -- but `main()` returns rather than exits, and
-    every in-process caller that runs it more than once (the tests here, and
-    anything that supervises it in-process) accumulates one unkillable thread
-    per stub per run, each holding a socket object and a closed-over path.
+    `sock.close()` alone leaves a thread parked in `accept()` holding a kernel
+    socket reference (accumulating dangling threads across in-process runs
+    after the listener path is unlinked), so `shutdown(SHUT_RDWR)` is called
+    first to wake the blocked `accept()` reliably on Linux.
 
     `shutdown(SHUT_RDWR)` is what a blocked accept() notices: on Linux it
     fails the parked call with EINVAL, which `_accept` reads as its exit. It is

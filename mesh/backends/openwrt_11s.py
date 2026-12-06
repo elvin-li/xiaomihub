@@ -9,9 +9,7 @@ from mesh.backends.base import MeshNode
 
 class OpenWrt11sBackend:
     name = "openwrt_11s"
-    # What `meshctl backends` prints for this name. See cmd_backends() there:
-    # the command used to hold its own copy of this line, so a backend added to
-    # the registry was absent from the one command that lists the registry.
+    # Single source of truth for `meshctl backends`; see cmd_backends().
     description = "Stub for later 802.11s / batman-adv. Not WHC."
 
     def detect(self, *, offline: bool | None = None) -> list[MeshNode]:

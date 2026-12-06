@@ -6,7 +6,7 @@
 
 - **超低内存占用**：纯原生侧车模式约 **27 MB** 内存；加载自备去壳官方 `central_software_pack` 约 **95 MB PSS**（零 `nginx`，无闲置轮询唤醒）。
 - **官方主备同步与自动故障接管**：通过 mDNS 自动跟踪局域网主中枢，建立 mTLS 备中枢链路，支持 `fileSync` 与 `hotDataSync` 实时同步。主备角色严格交由官方 `central_service`（与小米云）仲裁：平时作为备中枢静默跟随；仅当局域网内探测不到主中枢时（主中枢离线或故障）按官方逻辑升主接管；主中枢恢复后自动交还。
-- **UniHome Link 原生二进制直连（`link-tcp` `:18089` / Unix Socket）**：内置零依赖 `v1` 二进制长连接服务端（`lib/unihome_link.py`），供 UniHome / Home Assistant 无需额外部署 MQTT Broker，即可实现亚毫秒级传感器事件推送、自动读取 `devInfo.db` / `bt_service_rpc.db` 补全真实设备名与房间元数据，以及 BLE Mesh 2.0 本地控制。当本机 GATT Proxy 未连接或断开时，会自动将 Mesh 子设备置为只读并返回 `ERR_READONLY`（`-4003`），确保 UniHome 无缝回退至主中枢或云端通道。
+- **UniHome Link 原生二进制直连（`link-tcp` `:18089` / Unix Socket）**：内置零依赖 `v1` 二进制长连接服务端（`lib/unihome_link.py`），供 UniHome / Home Assistant 无需额外部署 MQTT Broker，即可实现亚毫秒级传感器事件推送、自动读取 `devInfo.db` / `bt_service_rpc.db` 补全真实设备名与房间元数据，以及 BLE Mesh 2.0 本地控制。当本机 GATT Proxy 未连接/断开，或当前处于备蓝牙网关模式（`mips_bridge.role == 2`，主中枢在线）时，会自动将 Mesh 子设备置为只读并返回 `ERR_READONLY`（`-4003`），确保 UniHome 无缝回退至主中枢或云端通道；关闭 Mesh 时自动从 UniHome Link 清理 Mesh 设备并保留标准 BLE 设备。
 - **MiBeacon 蓝牙广播网关 & BLE Mesh 1.0/2.0 GATT Proxy**：支持 macOS CoreBluetooth 与 Linux BlueZ 被动扫描并解密 `0xFE95` MiBeacon 广播，以及通过 `0x1828` GATT Proxy 本地直控 BLE Mesh 子设备、自动同步云端 Mesh 密钥。
 - **Home Assistant MQTT 自动发现**：内置标准 HA MQTT Discovery 桥接（`lib/ha_mqtt.py`），断外网同样可自动建实体并反向控制。
 - **一体化控制台（`:18088/identity`）与极客版 UI（`:18086`）**：单页支持备用身份导入、Mesh 状态查看、蓝牙网关、Mesh 2.0、UniHome Link 与 HA MQTT 热配置（保存即时生效，无需重启容器），内置原生 `/centrallinkws/` 极客版服务与 `/data/miot_rootfs` 原地验签 OTA。
@@ -19,10 +19,9 @@
 
 支持 `aarch64`（树莓派 4/5、ARM 盒子、Apple Silicon VM）、`armv7`、`amd64`：
 
-1. 进入 Home Assistant **设置 → 加载项 → 加载项商店 → 右上角菜单 → 仓库**，添加仓库地址：
-   ```text
-   https://github.com/elvin-li/xiaomihub
-   ```
+1. 点击下方按钮一键添加加载项仓库（或手动进入 Home Assistant **设置 → 加载项 → 加载项商店 → 右上角菜单 → 仓库**，添加 `https://github.com/elvin-li/xiaomihub`）：
+
+   [![Open your Home Assistant instance and show the add add-on repository dialog with a specific repository URL pre-filled.](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Felvin-li%2Fxiaomihub)
 2. 刷新商店并安装 **XiaomiHub (小米中枢备网关)**。
 3. 启动后访问 `http://<HAOS-IP>:18088/identity` 导入你的**备用**路由器身份信息（切勿导入正在服役的主路由 DID），极客版页面位于 `http://<HAOS-IP>:18086`。
 4. （可选）如需真实小米云 OT 或完整官方中枢包同步/接管，请从合法拥有的路由器提取对应架构的 `miio_client` 或 `armv7_image.tar` 放入 HAOS 共享目录 `/share/xiaomihub/`（公开镜像不包含任何小米私有固件或二进制文件）。
@@ -174,7 +173,7 @@ bash scripts/test-init.sh   # 启动配置、容器初始化与角色策略脚�
 **XiaomiHub** is a lightweight standby Xiaomi Central Hub, failover gateway, and local BLE / Mesh 2.0 bridge for **Home Assistant OS Add-on**, **Linux Docker** (`aarch64` / `armv7` / `amd64`), and **macOS Apple `container`**.
 
 - **Unified single-process supervisor (`scripts/supervisor.py`)**: ~27 MB RAM in pure-native sidecar mode, or ~95 MB PSS with a user-supplied `central_software_pack` (zero `nginx`, real-time `fileSync` + `hotDataSync`, and official `central_service` primary/backup failover).
-- **UniHome Link (`link-tcp` `:18089` & `/tmp/xiaomihub/link.sock`)**: Zero-dependency v1 binary framing server (`lib/unihome_link.py`) giving UniHome / Home Assistant sub-millisecond BLE / Mesh 2.0 state updates and local control without an MQTT broker, with automatic `ERR_READONLY` fallback when the local GATT Proxy disconnects.
+- **UniHome Link (`link-tcp` `:18089` & `/tmp/xiaomihub/link.sock`)**: Zero-dependency v1 binary framing server (`lib/unihome_link.py`) giving UniHome / Home Assistant sub-millisecond BLE / Mesh 2.0 state updates and local control without an MQTT broker, with automatic `ERR_READONLY` fallback when the local GATT Proxy disconnects or when running as a secondary BT gateway (`mips_bridge.role == 2`), and clearing Mesh devices while retaining BLE devices when Mesh is disabled.
 - **All-in-one Web Console (`:18088/identity`)**: Live-reloading management UI for spare identity import, BLE gateway, Mesh 2.0 GATT Proxy, UniHome Link, and optional HA MQTT Discovery, alongside the built-in Geek UI (`:18086`).
 - **Offline verification**: Run `sh scripts/test.sh`, `bash scripts/test-shell.sh`, and `bash scripts/test-init.sh`.
 

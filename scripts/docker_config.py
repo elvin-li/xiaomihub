@@ -19,13 +19,10 @@ Safety invariants:
 from __future__ import annotations
 
 import ipaddress
-import json
 import os
 import re
-import shutil
 import socket
 import sys
-import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,6 +30,7 @@ if str(ROOT / "lib") not in sys.path:
     sys.path.insert(0, str(ROOT / "lib"))
 
 from loglimit import write_line  # noqa: E402
+import safeio  # noqa: E402
 
 USAGE = """usage: docker_config.py   (takes no arguments)
 Generate /data/hub.yaml from HAOS options.json or Docker XH_* environment."""
@@ -48,27 +46,7 @@ def log(msg: str) -> None:
 
 
 def _read_json_capped(path: Path, max_bytes: int = _MAX_OPTIONS_BYTES) -> dict | None:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError:
-        return None
-    try:
-        raw = os.read(fd, max_bytes + 1)
-    except OSError:
-        return None
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-    if not raw or len(raw) > max_bytes:
-        return None
-    try:
-        obj = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return None
-    return obj if isinstance(obj, dict) else None
+    return safeio.read_json_capped(path, max_bytes=max_bytes)
 
 
 def detect_lan_ip() -> str:
@@ -145,20 +123,7 @@ def _valid_did(raw: object, default: str = "0") -> str:
 
 
 def _atomic_write(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix="." + path.name + ".", dir=str(path.parent))
-    try:
-        data = text.encode("utf-8")
-        view = memoryview(data)
-        while view:
-            n = os.write(fd, view)
-            if n <= 0:
-                raise OSError("short write")
-            view = view[n:]
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
+    safeio.atomic_write_text(path, text, sync=True, refuse_symlink=False)
 
 
 def build_config_dict(
@@ -286,23 +251,34 @@ def render_hub_yaml(cfg: dict[str, object]) -> str:
     )
 
 
+def _atomic_copy_file(src: Path, dst: Path, mode: int | None = None) -> None:
+    safeio.atomic_copy_file(src, dst, mode=0o600 if mode is None else mode, follow_symlinks=True)
+
+
 def sync_share_assets(share_dir: Path, data_dir: Path) -> None:
     """Optionally copy user-placed `miio_client` / `armv7_image.tar` from `/share/xiaomihub`."""
     if not share_dir.is_dir():
         return
     src_miio = share_dir / "miio_client"
     dst_miio = data_dir / "tools" / "miio" / "miio_client"
-    if src_miio.is_file() and not src_miio.is_symlink() and not dst_miio.exists():
-        dst_miio.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src_miio, dst_miio)
-        os.chmod(dst_miio, 0o755)
+    if (
+        src_miio.is_file()
+        and not src_miio.is_symlink()
+        and not dst_miio.exists()
+        and not dst_miio.is_symlink()
+    ):
+        _atomic_copy_file(src_miio, dst_miio, mode=0o755)
         log("imported miio_client from /share/xiaomihub")
 
     src_img = share_dir / "armv7_image.tar"
     dst_img = data_dir / "image" / "armv7_image.tar"
-    if src_img.is_file() and not src_img.is_symlink() and not dst_img.exists():
-        dst_img.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src_img, dst_img)
+    if (
+        src_img.is_file()
+        and not src_img.is_symlink()
+        and not dst_img.exists()
+        and not dst_img.is_symlink()
+    ):
+        _atomic_copy_file(src_img, dst_img)
         log("imported armv7_image.tar from /share/xiaomihub")
 
 
@@ -358,7 +334,8 @@ def main(argv: list[str] | None = None) -> int:
     geek_port = _valid_port(hubconf.get("local.geek_ui_port", ""), int(cfg["geek_ui_port"]), allow_zero=True)
     luci_port = _valid_port(hubconf.get("local.luci_port", ""), int(cfg["luci_port"]))
     mqtt_port = _valid_port(hubconf.get("local.mqtt_lan_port", ""), int(cfg["mqtt_lan_port"]), allow_zero=True)
-    cloud_ot = _valid_bool(hubconf.get("lan_plane.cloud_ot", ""), bool(cfg["enable_cloud_ot"]))
+    lan_enabled = _valid_bool(hubconf.get("lan_plane.enabled", ""), True)
+    cloud_ot = lan_enabled and _valid_bool(hubconf.get("lan_plane.cloud_ot", ""), bool(cfg["enable_cloud_ot"]))
     # Emit shell-safe key=value summary for docker-entrypoint.sh
     write_line(
         sys.stdout,

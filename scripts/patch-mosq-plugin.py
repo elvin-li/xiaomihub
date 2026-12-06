@@ -112,10 +112,8 @@ def _looks_v008(data: bytearray) -> bool:
     if cn not in (_OLD, _NEW) or typ not in (_TYPE_OLD, _TYPE_NEW):
         return False
     return (
-        auth == _AUTH_NEW
-        or auth == _AUTH_OLD
-        or auth.startswith(b"\x00\x00\xa0\xe3")
-        or auth.startswith(b"\x01\x00\xa0\xe3")
+        auth in (_AUTH_NEW, _AUTH_OLD)
+        or auth.startswith((b"\x00\x00\xa0\xe3", b"\x01\x00\xa0\xe3"))
     )
 
 
@@ -199,12 +197,14 @@ def _patch_v0108(data: bytearray) -> int:
     return n
 
 
-def _read_plugin_bytes(src: Path) -> bytearray:
+def _read_plugin_bytes(src: Path) -> tuple[bytearray, int]:
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(src, flags)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
             raise OSError("not a regular file")
+        mode = stat.S_IMODE(st.st_mode) or 0o755
         chunks: list[bytes] = []
         total = 0
         limit = _MAX_PLUGIN_BYTES + 1
@@ -222,10 +222,10 @@ def _read_plugin_bytes(src: Path) -> bytearray:
     raw = b"".join(chunks)
     if len(raw) > _MAX_PLUGIN_BYTES:
         raise OSError(f"input exceeds {_MAX_PLUGIN_BYTES} bytes")
-    return bytearray(raw)
+    return bytearray(raw), mode
 
 
-def _write_atomic(dst: Path, data: bytes) -> None:
+def _write_atomic(dst: Path, data: bytes, mode: int | None = None) -> None:
     if dst.is_symlink():
         raise OSError("refusing to write through symlink")
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -233,6 +233,8 @@ def _write_atomic(dst: Path, data: bytes) -> None:
         prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent)
     )
     try:
+        if mode is not None:
+            os.fchmod(fd, mode)
         view = memoryview(data)
         while view:
             written = os.write(fd, view)
@@ -267,7 +269,7 @@ def main(argv: list[str]) -> int:
     src = Path(args[0])
     dst = Path(args[1])
     try:
-        data = _read_plugin_bytes(src)
+        data, src_mode = _read_plugin_bytes(src)
     except FileNotFoundError:
         print(f"missing input: {src}", file=sys.stderr)
         return 1
@@ -288,10 +290,15 @@ def main(argv: list[str]) -> int:
     if n < 0:
         return 1
     try:
-        _write_atomic(dst, bytes(data))
-    except OSError as e:
-        print(f"cannot write {dst}: {e}", file=sys.stderr)
-        return 1
+        same_target = src.resolve() == dst.resolve()
+    except OSError:
+        same_target = False
+    if not (same_target and n == 0):
+        try:
+            _write_atomic(dst, bytes(data), mode=src_mode)
+        except OSError as e:
+            print(f"cannot write {dst}: {e}", file=sys.stderr)
+            return 1
     print(f"wrote {dst} ({n} new patch(es))")
     return 0
 

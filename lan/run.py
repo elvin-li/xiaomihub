@@ -38,31 +38,11 @@ from pathlib import Path
 def _write_line(stream, text: str) -> bool:
     """One line on `stream`. A sink that has gone must not end PID 1.
 
-    Every write in this module went bare to the stream, and this is the one
-    logger in the tree that is not also on a daemon thread -- so the SIGABRT
-    the other four go through loglimit.emit() for cannot reach it, and it
-    looked like it did not need any of this. It needed the other half. stderr
-    and stdout here are somebody else's (compose's json-file driver, a
-    supervisor that merges both streams, `2>&1 | head -1`, `2>&-`), and a sink
-    that goes away makes the next line an exception from the main thread: out
-    of _supervise(), out of main()'s finally, out of PID 1. Measured on the
-    tree before this, against a module whose own docstring opens with "Nothing
-    here is allowed to end in a traceback" and promises "the process exits 0
-    on a normal stop":
-
-      * a log reader that took one line and exited -> exit **120**, the whole
-        LAN plane down, both workers with it;
-      * fd 2 closed before exec, which leaves sys.stderr as None -> exit 1 on
-        the first line;
-      * `--bogus-flag` with stderr gone -> exit 1 and a traceback, for a usage
-        error this module documents as 2.
-
-    loglimit.write_line() when there is a loglimit to import, and its guard
-    inline when there is not: main() puts ROOT/lib on sys.path only when it
-    reaches the worker imports, and argless() and log() both run before that.
-    A caller with no loglimit is one whose workers were never going to load
-    either, so there is no daemon thread to keep out of the stream and nothing
-    for the serialisation to serialise against.
+    Routes all writes safely through loglimit.write_line() (or an inline guard
+    when loglimit is not yet on sys.path) so broken pipe readers or closed
+    stderr fds at startup never raise exceptions or exit 120 out of PID 1.
+    main() adds ROOT/lib to sys.path only when loading workers, while
+    argless() and early log() calls run before that.
     """
     # None when the fd was closed before exec. loglimit.emit() checks the same
     # thing, and this is the branch that does not reach it.
@@ -147,8 +127,8 @@ def _shutdown(workers, closers, *, timeout: float = 5.0) -> None:
     explicit close() makes the UDP ports free deterministically and lets each
     worker run its own cleanup path instead of being killed mid-recv. A worker
     that still has not returned when the deadline passes is logged and left to
-    die with the process. Threads that were never started (a failed start, or a
-    failure before this unit got that far) are skipped: joining one raises.
+    die with the process. Threads that were never started (due to startup
+    failure or early abort) are skipped because joining an unstarted thread raises.
     """
     for close in closers:
         try:
@@ -207,22 +187,11 @@ def main(argv: list[str] | None = None) -> int:
     status = argless(argv)
     if status is not None:
         return status
-    # Before the worker imports, not after them. Those imports run two module
-    # bodies that read the environment, hub.yaml and the identity store —
-    # ~130ms of file I/O on this tree, and unbounded in principle — and until
-    # a handler exists the signal gets its default disposition. Measured with
-    # the import held open, on the tree before this:
-    #
-    #   * SIGTERM -> exit -15. The process dies by signal, so _shutdown()
-    #     never runs and the documented "exits 0 on a normal stop" does not
-    #     hold. As PID 1, where there is no default disposition, the same
-    #     signal is instead *discarded*: `docker stop` then blocks for the
-    #     whole grace period before SIGKILL, which is the one thing the
-    #     handlers in this module exist to prevent.
-    #   * SIGINT -> KeyboardInterrupt, straight out of PID 1 as a traceback,
-    #     against a docstring that opens "Nothing here is allowed to end in a
-    #     traceback".
-    #
+    # Install signal handlers before worker imports because importing those
+    # modules reads hub.yaml and the identity store (~130 ms of file I/O).
+    # Without handlers in place early, SIGTERM/SIGINT during import would take
+    # the default disposition (or be ignored in PID 1 until docker SIGKILL)
+    # instead of triggering clean _shutdown() and exit 0.
     # Installing first costs nothing: the handler only sets an event, and a
     # signal that lands during the import is picked up by _supervise()'s
     # already-stopped check, which declines to bind udp/54321 at all.

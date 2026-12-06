@@ -125,11 +125,11 @@ class KeepaliveVolumeTests(unittest.TestCase):
         old_lines: list[str] = []
         old = RateLimitedLog(old_lines.append, burst=20, window=60.0, time_fn=clock, owner="t")
         with ctx:
-            for i in range(720):  # an ack every 5 s for an hour
+            for _i in range(720):  # an ack every 5 s for an hour
                 rid = st.next_id()
                 st._inflight[rid] = ("keep_alive", 4)
                 st.handle_downlink({"id": rid, "result": {"intvl": 1200}}, now=clock.t)
-                old(f"keepalive ack count=4 intvl=1200 demoted=0")
+                old("keepalive ack count=4 intvl=1200 demoted=0")
                 clock.t += 5.0
         self.assertEqual(len(old_lines), 720)  # old: one line per ack under the 20/min cap
         self.assertLessEqual(len(lines), 8)

@@ -1,13 +1,11 @@
 """C22: a bad incoming command must not end the Home Assistant MQTT bridge thread."""
 from __future__ import annotations
 
-import json
 import os
 import socket
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 from unittest import mock

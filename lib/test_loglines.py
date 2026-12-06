@@ -678,7 +678,7 @@ class HourOfTrafficTests(unittest.TestCase):
         self.addCleanup(tee.close_disk)
         before = 0
         mixed = []
-        for i, (a, b) in enumerate(zip(sup, host)):
+        for i, (a, b) in enumerate(zip(sup, host, strict=False)):
             mixed += [a, b]
             if i in (100, 900, 901, 1800, 2700):
                 mixed.append(incidents[[100, 900, 901, 1800, 2700].index(i)])

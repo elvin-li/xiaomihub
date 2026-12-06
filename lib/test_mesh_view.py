@@ -1249,8 +1249,8 @@ class InventoryCacheKeyTests(unittest.TestCase):
             with self.subTest(reader=name):
                 box = {}
 
-                def run(fn=call):
-                    box["value"] = fn()
+                def run(fn=call, out=box):
+                    out["value"] = fn()
 
                 thread = threading.Thread(target=run, daemon=True)
                 thread.start()

@@ -97,7 +97,7 @@ def run_scan(*, per_tick: int, stop_at: float, with_seen: bool = True, tick_hook
         async def __aenter__(self):
             async def feed():
                 while True:
-                    for i in range(per_tick):
+                    for _i in range(per_tick):
                         key = "%032x" % rng.getrandbits(128)
                         sdata = {}
                         if out["fed"] % 20 == 0:

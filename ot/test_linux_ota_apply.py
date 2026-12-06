@@ -7,7 +7,6 @@ import os
 import sys
 import tarfile
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -307,6 +306,38 @@ class HardLinkConfinementTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 linux_ota_apply._safe_extract_tar(tarp, Path(td) / "out")
             self.assertFalse((outside / "pwn").exists())
+
+
+class RootfsHelperSymlinkTests(unittest.TestCase):
+    def test_prune_miot_rootfs_skips_symlinked_subtrees(self):
+        with tempfile.TemporaryDirectory() as td:
+            outside = Path(td) / "outside"
+            outside.mkdir()
+            victim = outside / "keep.txt"
+            victim.write_text("keep", encoding="utf-8")
+
+            rootfs = Path(td) / "rootfs"
+            rootfs.mkdir()
+            (rootfs / "etc").symlink_to(outside)
+            (rootfs / "usr").symlink_to(outside)
+
+            linux_ota_apply.prune_miot_rootfs(rootfs)
+            self.assertTrue(victim.exists())
+
+    def test_patch_rootfs_shebangs_skips_symlinked_usr_bin(self):
+        with tempfile.TemporaryDirectory() as td:
+            outside = Path(td) / "outside"
+            outside.mkdir()
+            script = outside / "tool.sh"
+            script.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+
+            rootfs = Path(td) / "rootfs"
+            (rootfs / "usr").mkdir(parents=True)
+            (rootfs / "usr" / "bin").symlink_to(outside)
+
+            patched = linux_ota_apply.patch_rootfs_shebangs(rootfs)
+            self.assertEqual(patched, 0)
+            self.assertEqual(script.read_text(encoding="utf-8"), "#!/bin/sh\necho hi\n")
 
 
 if __name__ == "__main__":

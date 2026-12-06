@@ -109,6 +109,57 @@ class DockerConfigTests(unittest.TestCase):
         self.assertEqual(docker_config.main(["--help"]), 0)
         self.assertEqual(docker_config.main(["--bogus"]), 2)
 
+    def test_sync_share_assets_refuses_dangling_symlink(self):
+        with tempfile.TemporaryDirectory() as td:
+            share = Path(td) / "share"
+            data = Path(td) / "data"
+            share.mkdir()
+            (share / "miio_client").write_bytes(b"#!/bin/sh\n")
+            (share / "armv7_image.tar").write_bytes(b"tar-stub")
+            dst_miio = data / "tools" / "miio" / "miio_client"
+            dst_img = data / "image" / "armv7_image.tar"
+            dst_miio.parent.mkdir(parents=True, exist_ok=True)
+            dst_img.parent.mkdir(parents=True, exist_ok=True)
+            target_secret = Path(td) / "outside_target"
+            os.symlink(target_secret, dst_miio)
+            os.symlink(target_secret, dst_img)
+            docker_config.sync_share_assets(share, data)
+            self.assertTrue(dst_miio.is_symlink())
+            self.assertTrue(dst_img.is_symlink())
+            self.assertFalse(target_secret.exists())
+
+    def test_main_gates_cloud_ot_on_lan_plane_enabled(self):
+        import io
+        from contextlib import redirect_stdout
+
+        with tempfile.TemporaryDirectory() as td:
+            data = Path(td) / "data"
+            share = Path(td) / "share"
+            data.mkdir()
+            (data / "hub.yaml").write_text(
+                "local:\n  host: 192.0.2.50\n"
+                "production:\n  host: 192.0.2.1\n"
+                "lan_plane:\n  enabled: false\n  cloud_ot: true\n",
+                encoding="utf-8",
+            )
+            old_env = {k: os.environ.get(k) for k in ("XH_DATA_DIR", "XH_SHARE_DIR", "XIAOMIHUB_CONFIG")}
+            buf = io.StringIO()
+            try:
+                os.environ["XH_DATA_DIR"] = str(data)
+                os.environ["XH_SHARE_DIR"] = str(share)
+                os.environ["XIAOMIHUB_CONFIG"] = str(data / "hub.yaml")
+                with redirect_stdout(buf):
+                    rc = docker_config.main([])
+                self.assertEqual(rc, 0)
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+                hubconf.invalidate_cache()
+            self.assertIn("CLOUD_OT=0\n", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

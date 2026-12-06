@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import functools
 import http.client
-import io
 import ipaddress
 import json
 import math
@@ -41,8 +40,12 @@ import time
 import urllib.request
 from http.client import HTTPException
 from pathlib import Path
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
+try:
+    from net import http_deadline
+except ImportError:
+    from lib.net import http_deadline  # type: ignore[no-redef]
 from miio_frame import HELLO, is_hello, parse_hello_reply
 
 _DEFAULT_PROD = "192.168.1.202"
@@ -276,10 +279,8 @@ def resolve(host: str, port: int) -> tuple:
     `production.host` that is an address) costing no lookups at all, and
     keeps this module's own tests off the resolver.
 
-    AF_INET, because that is the socket the datagram leaves from. An IPv6
-    literal — safe_target() accepts one, bare or bracketed — is a gaierror
-    here rather than the "address family not supported" OSError it used to
-    be at the sendto, and either way that destination is dropped.
+    AF_INET matches the outgoing datagram socket; IPv6 literals raise
+    `gaierror` here and are dropped like any other unresolvable host.
     """
     try:
         ipaddress.IPv4Address(host)
@@ -341,10 +342,8 @@ def _destinations(
     handed to getaddrinfo — see safe_target for what it costs to hand it
     over.
 
-    The dedupe is the one _default_targets() does, moved next to the socket
-    and one layer more accurate: it used to be by spelling, and the resolver
-    is what tells two spellings of one host apart, so `localhost` alongside
-    `127.0.0.1` is one hello rather than two.
+    Deduplication runs after name resolution so aliases pointing to the same
+    IPv4 address (`localhost` and `127.0.0.1`) receive only one hello packet.
 
     A destination that does not resolve is dropped, not fatal — a scan is a
     question put to several hosts and one bad name must not silence the
@@ -497,12 +496,7 @@ def discover(
                     continue
                 sent += 1
         if not sent:
-            # Nothing left the box, so nothing can answer: waiting out the
-            # rest of the budget here is waiting for a reply to a hello that
-            # was never sent. A container with no LAN (ENETUNREACH) and a
-            # caller-supplied socket without SO_BROADCAST (EACCES) both reach
-            # this, and both used to hold the socket for the whole timeout —
-            # including on the shim's request path through lib/mesh_view.py.
+            # Return immediately when no probe left the host (ENETUNREACH/EACCES).
             return []
         return _collect(sock, deadline - now(), now=now)
     finally:
@@ -880,93 +874,9 @@ def _luci_ports(ip: str) -> list[int]:
     return ports
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Refuse every 3xx, the way lib/device_list.py does.
-
-    The peer here is whatever answered a broadcast hello. A redirect would
-    take a read that is documented as a LAN probe somewhere we never chose
-    to talk to, and the answer would then be reported as that device's
-    init_info. Returning None makes urllib raise the 3xx as an HTTPError
-    instead of following it, and the caller skips the port.
-    """
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ARG002
-        return None
-
-
-class _DeadlineReader(io.RawIOBase):
-    """The read side of one HTTP request, armed against a single deadline.
-
-    settimeout() bounds one recv, and one request is many of them: the status
-    line, then up to 100 header lines of up to 64 KiB each, then the body. Every
-    one of those got the whole timeout again, so a device that answers a byte at
-    a time held the request for as many timeouts as it cared to keep sending —
-    hours, out of the one second lan/miio_scan.py budgets a `--luci` lookup at,
-    against a host it has only just learned about from a broadcast reply.
-
-    So the timeout is armed here, before each recv, with what is left of one
-    monotonic deadline for the whole request. That is a bound and not a poll: a
-    recv armed with `left` cannot return later than the deadline, and past it
-    this raises TimeoutError — which _get_json() already answers with None, so
-    the caller skips the port. luci/luci_shim.py _RequestReader is the same
-    reader on the server side of the same problem, and lan/miio_probe.py
-    read_reply() is its shape on the UDP side.
-
-    The socket's own file object is what is read from rather than the socket,
-    because http.client's is what holds the socket's io reference: urllib closes
-    the socket as soon as the response exists, and the descriptor survives that
-    only while a makefile() object is outstanding.
-    """
-
-    def __init__(self, sock, raw, deadline: float, now=time.monotonic):
-        super().__init__()
-        self._sock = sock
-        self._raw = raw
-        self._deadline = deadline
-        self._now = now
-
-    def readable(self) -> bool:
-        return True
-
-    def readinto(self, buf):
-        left = self._deadline - self._now()
-        if left <= 0:
-            raise TimeoutError("request budget spent")
-        self._sock.settimeout(left)
-        return self._raw.readinto(buf)
-
-    def close(self) -> None:
-        try:
-            self._raw.close()
-        finally:
-            super().close()
-
-
-class _DeadlineResponse(http.client.HTTPResponse):
-    """An HTTPResponse whose reads all come out of one request's budget.
-
-    http.client reads through `sock.makefile("rb")`, which hands every recv the
-    socket's timeout over again. This swaps in the same reader behind a
-    _DeadlineReader before a single byte has been read, so the status line and
-    the headers are inside the budget too — _read_bounded() bounds the body of
-    any response object, including a caller's fake, but it cannot bound bytes
-    that arrive before it is reached.
-
-    A stdlib whose response does not have this shape keeps the stock reader
-    rather than costing us the LAN read: a per-recv bound is what this has
-    always had, and the body is bounded either way.
-    """
-
-    def __init__(self, sock, debuglevel=0, method=None, url=None, *,
-                 deadline: float, now=time.monotonic):
-        super().__init__(sock, debuglevel, method=method, url=url)
-        try:
-            raw = sock.makefile("rb", buffering=0)
-            bounded = io.BufferedReader(_DeadlineReader(sock, raw, deadline, now))
-        except Exception:  # pragma: no cover - stdlib shape changed
-            return
-        stock, self.fp = self.fp, bounded
-        stock.close()
+_NoRedirect = http_deadline.NoRedirectHandler
+_DeadlineReader = http_deadline.DeadlineReader
+_DeadlineResponse = http_deadline.DeadlineResponse
 
 
 class _DeadlineHTTPHandler(urllib.request.HTTPHandler):
@@ -1030,58 +940,8 @@ def _probe_target(ip) -> str:
 
 
 def _read_bounded(resp, cap: int, deadline: float, now) -> bytes | None:
-    """At most `cap` + 1 bytes of `resp`, or None once `deadline` has passed.
-
-    settimeout() bounds one recv, not one request, and `resp.read(cap + 1)`
-    is many recvs: it returns when the body ends or when that many bytes have
-    arrived, and every recv on the way got the whole timeout again. So a peer
-    that answers with one byte per timeout held this GET for as many timeouts
-    as it cared to send bytes — up to `cap` + 1 of them — while
-    lan/miio_scan.py budgets the whole `--luci` lookup at LUCI_TIMEOUT_S (1s)
-    and only re-checks its own budget *between* devices. The cap bounded
-    memory; nothing bounded the clock, on a request path the shim also walks
-    against a host it has just learned about from a broadcast reply.
-
-    The read is therefore a loop with the deadline checked inside it, and
-    `read1()` is what makes that a bound rather than a poll: it returns as
-    soon as any bytes are in hand — at most one recv — where `read()` blocks
-    until it has everything it asked for. Every http.client response has one,
-    so a trickling peer costs one recv past the deadline and no more.
-
-    A file-like object without `read1()` keeps the single capped `read()` this
-    always did, which is what a test double and lib/device_list.py's
-    HTTPError-with-a-BytesIO path hand over: for those a short answer is the
-    end of the body, because that is what `read(n)` means by one.
-
-    The bytes go into one bytearray rather than a list of chunks, because `cap`
-    is meant to be the memory this read costs and a list made it the *count of
-    recvs* instead. `read1()` returns what one recv brought, so a peer sending a
-    byte per segment — trickling, but fast enough to stay inside the deadline —
-    got one 34-byte bytes object plus a list slot per body byte: ninety times
-    the cap, or 22 MB out of a 256 KiB ceiling. A bytearray is the body's own
-    size however many pieces it arrives in, and the final copy is the only other
-    one.
-
-    None rather than what arrived, because a body cut off mid-flight is not a
-    JSON document and the caller's contract is to skip an answer it cannot
-    use. b"" still means "the peer sent nothing", which is not one either.
-    """
-    read = getattr(resp, "read1", None)
-    incremental = callable(read)
-    if not incremental:
-        read = resp.read
-    buf = bytearray()
-    while len(buf) <= cap:
-        if now() >= deadline:
-            return None
-        want = cap + 1 - len(buf)
-        chunk = read(want)
-        if not chunk:
-            break
-        buf += chunk
-        if not incremental and len(chunk) < want:
-            break
-    return bytes(buf)
+    """Read at most ``cap + 1`` bytes from ``resp`` before ``deadline``, or return ``None``."""
+    return http_deadline.read_bounded(resp, cap, deadline, now)
 
 
 def _get_json(url: str, timeout: float, *, now=time.monotonic) -> dict | None:
@@ -1120,10 +980,15 @@ def _get_json(url: str, timeout: float, *, now=time.monotonic) -> dict | None:
     try:
         with _LAN_OPENER.open(req, timeout=timeout) as resp:
             raw = _read_bounded(resp, _MAX_BODY_BYTES, deadline, now)
-    # HTTPException (BadStatusLine, IncompleteRead, …) is neither an OSError
-    # nor a ValueError: a peer that answers with a malformed HTTP response
-    # used to abort the whole scan instead of being skipped. HTTPError (a 3xx
-    # turned into one by _NoRedirect, or a real 4xx/5xx) is a URLError.
+    except HTTPError as exc:
+        try:
+            return None
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+    # Catch HTTPException alongside socket/URL errors so malformed peer HTTP replies skip cleanly.
     except (OSError, URLError, TimeoutError, ValueError, HTTPException):
         return None
     if raw is None or len(raw) > _MAX_BODY_BYTES:

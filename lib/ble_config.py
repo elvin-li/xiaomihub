@@ -31,7 +31,6 @@ import os
 import re
 import stat
 import sys
-import tempfile
 import threading
 from pathlib import Path
 
@@ -42,6 +41,7 @@ for _p in (_FILE_ROOT, _LIB):
         sys.path.insert(0, str(_p))
 
 import lanplane  # noqa: E402
+import safeio  # noqa: E402
 
 _TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
 _FALSE_FLAGS = frozenset({"0", "false", "no", "off"})
@@ -84,16 +84,13 @@ def repo_root() -> Path:
 
 
 def config_path() -> Path:
-    override = (os.environ.get("XH_BLE_CONFIG_PATH") or "").strip()
-    if override:
-        return Path(override)
-    data_dir = (os.environ.get("XH_DATA_DIR") or "").strip()
-    if data_dir:
-        return Path(data_dir) / "local" / "ble-gateway.json"
-    return repo_root() / "data" / "local" / "ble-gateway.json"
+    return safeio.local_config_path("XH_BLE_CONFIG_PATH", "ble-gateway.json", repo_root())
 
 
 def gateway_status_path() -> Path:
+    override = (os.environ.get("XH_BLE_GW_STATUS_PATH") or "").strip()
+    if override:
+        return Path(override)
     return config_path().parent / "ble-gateway-status.json"
 
 
@@ -102,31 +99,14 @@ def scanner_status_path() -> Path:
 
 
 def _read_json_capped(path: Path, max_bytes: int = _MAX_FILE_BYTES) -> dict | None:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError:
-        return None
-    try:
-        raw = os.read(fd, max_bytes + 1)
-    except OSError:
-        return None
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-    if not raw or len(raw) > max_bytes:
-        return None
-    try:
-        obj = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
-        return None
-    return obj if isinstance(obj, dict) else None
+    return safeio.read_json_capped(path, max_bytes=max_bytes)
 
 
 _CACHE_LOCK = threading.Lock()
+_CFG_WRITE_LOCK = threading.Lock()
 _CFG_CACHE: tuple[tuple, dict] | None = None
+_STATUS_CACHE: tuple[tuple, dict] | None = None
+_MEM_GW_STATUS: tuple[str, tuple[int, int, int] | None, dict] | None = None
 _LAST_STATUS_BYTES: dict[str, tuple[tuple[int, int, int], bytes]] = {}
 
 
@@ -143,7 +123,6 @@ def _stat_sig(path: Path) -> tuple[int, int, int] | None:
 def _atomic_write_json(path: Path, payload: dict, *, sync: bool = True) -> None:
     if path.is_symlink():
         raise OSError(f"refusing to write symlink: {path.name}")
-    path.parent.mkdir(parents=True, exist_ok=True)
     data = (json.dumps(payload, separators=(",", ":"), sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
     if not sync:
         key = str(path)
@@ -152,47 +131,18 @@ def _atomic_write_json(path: Path, payload: dict, *, sync: bool = True) -> None:
             prev = _LAST_STATUS_BYTES.get(key)
             if sig is not None and prev is not None and prev[0] == sig and prev[1] == data:
                 return
-    fd, tmp = tempfile.mkstemp(prefix="." + path.name + ".", dir=str(path.parent))
-    try:
-        try:
-            view = memoryview(data)
-            while view:
-                n = os.write(fd, view)
-                if n <= 0:
-                    raise OSError("short write")
-                view = view[n:]
-            if sync:
-                os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, path)
-        if not sync:
-            new_sig = _stat_sig(path)
-            if new_sig is not None:
-                with _CACHE_LOCK:
-                    if len(_LAST_STATUS_BYTES) >= 16 and str(path) not in _LAST_STATUS_BYTES:
-                        _LAST_STATUS_BYTES.clear()
-                    _LAST_STATUS_BYTES[str(path)] = (new_sig, data)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    safeio.atomic_write_bytes(path, data, sync=sync)
+    if not sync:
+        new_sig = _stat_sig(path)
+        if new_sig is not None:
+            with _CACHE_LOCK:
+                if len(_LAST_STATUS_BYTES) >= 16 and str(path) not in _LAST_STATUS_BYTES:
+                    _LAST_STATUS_BYTES.clear()
+                _LAST_STATUS_BYTES[str(path)] = (new_sig, data)
 
 
 def _parse_bool(val: object) -> bool | None:
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, int) and val in (0, 1):
-        return bool(val)
-    if isinstance(val, str):
-        text = val.strip().lower()
-        if text in _TRUE_FLAGS:
-            return True
-        if text in _FALSE_FLAGS:
-            return False
-    return None
+    return safeio.parse_bool(val, true_flags=_TRUE_FLAGS, false_flags=_FALSE_FLAGS)
 
 
 def _parse_int_in_range(val: object, lo: int, hi: int) -> int | None:
@@ -218,9 +168,10 @@ def _clean_text(text: object, max_len: int) -> str:
     return _CTRL_RE.sub("", text).strip()[:max_len]
 
 
-def default_config() -> dict:
+def default_config(mesh_gate: bool | None = None) -> dict:
     """Default config: standard BLE enabled (True), Mesh 2.0 disabled (False)."""
-    mesh_gate = lanplane.open_gate("ble_mesh")
+    if mesh_gate is None:
+        mesh_gate = bool(lanplane.open_gate("ble_mesh"))
     return {
         "enabled": DEFAULT_ENABLED,
         "rssi_min": DEFAULT_RSSI_MIN,
@@ -239,23 +190,26 @@ def load_config() -> dict:
     """Return effective BLE + Mesh 2.0 config (explicit file > defaults, stat-cached)."""
     global _CFG_CACHE
     cpath = config_path()
-    mesh_gate = bool(lanplane.open_gate("ble_mesh"))
     sig = _stat_sig(cpath)
-    cache_key = (str(cpath), sig, mesh_gate)
     if sig is not None and sig[0] != -1:
         with _CACHE_LOCK:
-            if _CFG_CACHE is not None and _CFG_CACHE[0] == cache_key:
-                return dict(_CFG_CACHE[1])
+            cached = _CFG_CACHE
+        if cached is not None and cached[0] == str(cpath) and cached[1] == sig:
+            _path, _sig, has_explicit_mesh, mesh_gate_used, out_copy = cached
+            if has_explicit_mesh or bool(lanplane.open_gate("ble_mesh")) == mesh_gate_used:
+                return dict(out_copy)
 
-    base = default_config()
+    if sig is None or sig[0] == -1:
+        return default_config()
     raw = _read_json_capped(cpath)
     if raw is None:
-        return base
+        return default_config()
     enabled = _parse_bool(raw.get("enabled"))
     rssi_min = _parse_int_in_range(raw.get("rssi_min"), MIN_RSSI_MIN, MAX_RSSI_MIN)
     keepalive_s = _parse_int_in_range(raw.get("keepalive_s"), MIN_KEEPALIVE_S, MAX_KEEPALIVE_S)
     offline_s = _parse_int_in_range(raw.get("offline_s"), MIN_OFFLINE_S, MAX_OFFLINE_S)
     mesh_enabled = _parse_bool(raw.get("mesh_enabled"))
+    mesh_gate = False if mesh_enabled is not None else bool(lanplane.open_gate("ble_mesh"))
     mesh_prov_enabled = _parse_bool(raw.get("mesh_prov_enabled"))
     mesh_rssi = _parse_int_in_range(
         raw.get("mesh_proxy_rssi_min"), MIN_MESH_PROXY_RSSI_MIN, MAX_MESH_PROXY_RSSI_MIN
@@ -269,20 +223,20 @@ def load_config() -> dict:
     if off < ka:
         off = max(ka, DEFAULT_OFFLINE_S)
     out = {
-        "enabled": base["enabled"] if enabled is None else enabled,
+        "enabled": DEFAULT_ENABLED if enabled is None else enabled,
         "rssi_min": DEFAULT_RSSI_MIN if rssi_min is None else rssi_min,
         "keepalive_s": ka,
         "offline_s": off,
-        "mesh_enabled": base["mesh_enabled"] if mesh_enabled is None else mesh_enabled,
+        "mesh_enabled": mesh_gate if mesh_enabled is None else mesh_enabled,
         "mesh_prov_enabled": DEFAULT_MESH_PROV_ENABLED if mesh_prov_enabled is None else mesh_prov_enabled,
         "mesh_proxy_rssi_min": DEFAULT_MESH_PROXY_RSSI_MIN if mesh_rssi is None else mesh_rssi,
         "mesh_proxy_filter": mesh_filter,
         "mesh_reconnect_s": DEFAULT_MESH_RECONNECT_S if mesh_reconn is None else mesh_reconn,
         "source": "file",
     }
-    if sig is not None and sig[0] != -1:
+    if sig is not None and sig[0] != -1 and _stat_sig(cpath) == sig:
         with _CACHE_LOCK:
-            _CFG_CACHE = (cache_key, dict(out))
+            _CFG_CACHE = (str(cpath), sig, mesh_enabled is not None, mesh_gate, dict(out))
     return out
 
 
@@ -371,9 +325,13 @@ def validate_config(body: dict, *, base: dict | None = None) -> dict:
 
 def save_config(body: dict) -> dict:
     """Validate and atomically persist BLE + Mesh 2.0 config to `ble-gateway.json`."""
-    clean = validate_config(body, base=load_config())
-    _atomic_write_json(config_path(), clean)
-    return load_config()
+    global _CFG_CACHE
+    with _CFG_WRITE_LOCK:
+        clean = validate_config(body, base=load_config())
+        _atomic_write_json(config_path(), clean)
+        with _CACHE_LOCK:
+            _CFG_CACHE = None
+        return load_config()
 
 
 def _safe_nonneg_int(val: object) -> int:
@@ -440,10 +398,16 @@ def write_gateway_status(
         "mesh_events_sent": _safe_nonneg_int(mesh_events_sent),
         "mesh_error": _clean_text(mesh_error, _MAX_ERR_LEN),
     }
+    global _MEM_GW_STATUS
+    gpath = gateway_status_path()
     try:
-        _atomic_write_json(gateway_status_path(), payload, sync=False)
+        _atomic_write_json(gpath, payload, sync=False)
     except OSError:
         pass
+    gsig = _stat_sig(gpath)
+    if gsig is not None and gsig[0] != -1:
+        with _CACHE_LOCK:
+            _MEM_GW_STATUS = (str(gpath), gsig, dict(payload))
 
 
 def write_scanner_status(
@@ -474,8 +438,27 @@ def write_scanner_status(
 
 def read_status() -> dict:
     """Read sanitized combined gateway + Mesh 2.0 + scanner status snapshot."""
-    gw = _read_json_capped(gateway_status_path()) or {}
-    sc = _read_json_capped(scanner_status_path()) or {}
+    global _STATUS_CACHE
+    gw_path = gateway_status_path()
+    sc_path = scanner_status_path()
+    gw_sig = _stat_sig(gw_path)
+    sc_sig = _stat_sig(sc_path)
+    skey = (str(gw_path), gw_sig, str(sc_path), sc_sig)
+    if (gw_sig is None or gw_sig[0] != -1) and (sc_sig is None or sc_sig[0] != -1):
+        with _CACHE_LOCK:
+            if _STATUS_CACHE is not None and _STATUS_CACHE[0] == skey:
+                return dict(_STATUS_CACHE[1])
+
+    gw = None
+    if gw_sig is not None and gw_sig[0] != -1:
+        with _CACHE_LOCK:
+            mem_gw = _MEM_GW_STATUS
+        if mem_gw is not None and mem_gw[0] == str(gw_path) and mem_gw[1] == gw_sig:
+            gw = mem_gw[2]
+        else:
+            gw = _read_json_capped(gw_path)
+    gw = gw or {}
+    sc = (_read_json_capped(sc_path) if (sc_sig is not None and sc_sig[0] != -1) else None) or {}
     mesh_active = bool(gw.get("mesh_active", False))
     proxy_conn = mesh_active and bool(gw.get("mesh_proxy_connected", False) or sc.get("proxy_connected", False))
     proxy_cnt = (
@@ -487,7 +470,7 @@ def read_status() -> dict:
         else 0
     )
     proxy_rssi = (_safe_rssi(gw.get("mesh_proxy_rssi", 0)) or _safe_rssi(sc.get("proxy_rssi", 0))) if mesh_active else 0
-    return {
+    out = {
         "running": bool(gw.get("running", False)),
         "connected": bool(gw.get("connected", False)),
         "authed_count": _safe_nonneg_int(gw.get("authed_count", 0)),
@@ -516,6 +499,15 @@ def read_status() -> dict:
         "scanner_frames_tx": _safe_nonneg_int(sc.get("frames_tx", 0)),
         "scanner_error": _clean_text(sc.get("error", ""), _MAX_ERR_LEN),
     }
+    if (
+        (gw_sig is None or gw_sig[0] != -1)
+        and (sc_sig is None or sc_sig[0] != -1)
+        and _stat_sig(gw_path) == gw_sig
+        and _stat_sig(sc_path) == sc_sig
+    ):
+        with _CACHE_LOCK:
+            _STATUS_CACHE = (skey, dict(out))
+    return out
 
 
 def public_payload() -> dict:

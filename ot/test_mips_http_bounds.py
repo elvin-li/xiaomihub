@@ -110,7 +110,7 @@ class _ScriptedBroker:
         self.conn = conn
         got_sub = False
         while not got_sub:
-            for first, body in self._read_frames():
+            for first, _body in self._read_frames():
                 if (first & 0xF0) == 0x10:
                     conn.sendall(b"\x20\x02\x00\x00")
                 elif (first & 0xF0) == 0x80:

@@ -829,5 +829,49 @@ class ReconfirmApiTests(unittest.TestCase):
             self.assertIsNone(hd._load_dnssd())
 
 
+class LivenessBackoffAndCoHostedBackupTests(unittest.TestCase):
+    def test_ehostunreach_probe_backoff_limits_probe_rate(self) -> None:
+        tcp_calls: list[str] = []
+        self.addCleanup(hd._PROBE_ERRORS.pop, (PRIMARY_IP, 18883), None)
+
+        def tcp_ok(ip: str) -> bool:
+            tcp_calls.append(ip)
+            hd._PROBE_ERRORS[(ip, 18883)] = "EHOSTUNREACH"
+            return False
+
+        h = _Harness(self, resolve=lambda inst: _peer(), tcp_ok=tcp_ok)
+        h.emit(_line("Add", PRIMARY_INST))
+        self.assertTrue(h.wait_for(lambda: len(tcp_calls) >= 2, 5.0), h.logs)
+        base = len(tcp_calls)
+        time.sleep(1.5)
+        extra = len(tcp_calls) - base
+        # At _LIVENESS_POLL_S=0.2 without backoff, 1.5s would trigger ~7 probes;
+        # exponential EHOSTUNREACH backoff (0.4s, 0.8s, 1.6s...) keeps extra <= 4.
+        self.assertLessEqual(extra, 4, f"too many EHOSTUNREACH probes: extra={extra}, logs={h.logs}")
+        h.finish()
+        self.assertEqual(h.errors, [])
+
+    def test_cohosted_backup_skips_promotion_probe(self) -> None:
+        backup = "xiaomi-gateway-hub1-0009"
+        resolve_calls = {PRIMARY_INST: 0, backup: 0}
+
+        def resolve(inst: str):
+            resolve_calls[inst] = resolve_calls.get(inst, 0) + 1
+            if inst == backup:
+                return _peer(inst=backup, ip=PRIMARY_IP, role=0x04, did=100000002, prio=(160, 0, 0))
+            return _peer()
+
+        h = _Harness(self, resolve=resolve, tcp_ok=lambda ip: True)
+        h.emit(_line("Add", PRIMARY_INST))
+        self.assertTrue(h.wait_for(lambda: h.primary() == PRIMARY_INST, 5.0), h.logs)
+        h.emit(_line("Add", backup))
+        self.assertTrue(h.wait_for(lambda: resolve_calls[backup] >= 1 and backup in (h.peers() or []), 5.0), h.logs)
+        after_add = resolve_calls[backup]
+        time.sleep(0.8)
+        self.assertEqual(resolve_calls[backup], after_add, f"co-hosted backup was re-probed: {resolve_calls}")
+        h.finish()
+        self.assertEqual(h.errors, [])
+
+
 if __name__ == "__main__":
     unittest.main()

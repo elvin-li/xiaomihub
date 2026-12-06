@@ -131,13 +131,8 @@ def emit(write, stream=None):
 
 
 def log(msg: str) -> None:
-    # Through emit(), for both of the things this write can do to the process
-    # it does not own: a daemon thread inside it when the interpreter finalises
-    # is a SIGABRT rather than an exit status (lan/run.py runs this worker's
-    # main() as one), and a sink whose reader has gone away is a
-    # BrokenPipeError out of a log line, which used to end the worker -- and
-    # with it, through _supervise(), the whole LAN plane. sys.stderr is passed
-    # so a failed write can take it out of the interpreter's final flush.
+    # Route through emit() so closed stderr pipes or interpreter-finalisation
+    # daemon-thread flushes do not abort the worker or fail _supervise().
     # See loglimit.emit().
     def _write() -> None:
         sys.stderr.write(f"[mdns] {msg}\n")
@@ -168,6 +163,7 @@ from identity_store import (  # noqa: E402
 # F811 as well as E402: this rebinds the emit() passthrough defined above, and
 # the docstring there is why the module carries one at all.
 from loglimit import RateLimitedLog, emit, flush_all, write_line  # noqa: E402,F811
+from wire import mdns as mdns_wire  # noqa: E402
 from miio_info import _advertisable, advertise_ip  # noqa: E402
 
 GATE = "mdns_miot_central"
@@ -193,10 +189,10 @@ PRODUCTION_SEEN_ENV = "XH_PRODUCTION_SEEN_FILE"
 PRODUCTION_SEEN_NAME = "production-central.seen"
 ADVERTISE_PID_ENV = "XH_MDNS_ADVERTISE_PIDFILE"
 OBSERVER_PID_ENV = "XH_MDNS_OBSERVER_PIDFILE"
-ROLE_LEASE_TTL_S = 8.0
-ROLE_LEASE_REFRESH_S = 2.0
-PRODUCTION_QUERY_INTERVAL = 5.0
-PRODUCTION_HEARTBEAT_INTERVAL = 2.0
+ROLE_LEASE_TTL_S = 45.0
+ROLE_LEASE_REFRESH_S = 15.0
+PRODUCTION_QUERY_INTERVAL = 15.0
+PRODUCTION_HEARTBEAT_INTERVAL = 15.0
 DEFAULT_SRV_PORT = 18883
 DEFAULT_VERSION = "160.0.0"
 # Live 中枢 TXT (RP02 …0003) is one string profile=<std base64 of 23 bytes>:
@@ -375,11 +371,8 @@ def _register(sock: socket.socket | None) -> None:
 def _take() -> socket.socket | None:
     """Hand out the registered socket exactly once (close() is idempotent).
 
-    Same shape as lan/miio_lan.py's. close() used to read the slot without
-    clearing it, so two stop signals — run.py escalates on the second one —
-    each closed the socket and each sent a poke datagram, the second of them
-    at an address read back off an already closed fd. It also left this
-    module holding the dead socket for the life of the process.
+    Same shape as lan/miio_lan.py: consume _ACTIVE_SOCK atomically so repeated
+    stop signals close and poke the socket once without keeping a dead reference.
     """
     global _ACTIVE_SOCK
     with _ACTIVE_LOCK:
@@ -820,21 +813,8 @@ def srv_port() -> int:
 
 
 def encode_name(name: str) -> bytes:
-    """Wire form of `name`, always a name a resolver can parse.
-
-    Labels are clamped to 63 bytes and the whole name to 255; empty labels are
-    dropped ("a..b" is "a.b"). Without the clamps a long MDNS_INSTANCE would
-    raise in bytes([len(raw)]) rather than publish anything.
-    """
-    out = b""
-    for label in str(name).rstrip(".").split("."):
-        raw = _clamp_utf8(label, _MAX_LABEL)
-        if not raw:
-            continue
-        if len(out) + 1 + len(raw) + 1 > _MAX_NAME:
-            break
-        out += bytes([len(raw)]) + raw
-    return out + b"\x00"
+    """Wire form of `name`, always a name a resolver can parse."""
+    return mdns_wire.encode_name(name, max_label=_MAX_LABEL, max_name=_MAX_NAME)
 
 
 _MAX_NAME_JUMPS = 16  # bound compression-pointer chases (loop -> DoS otherwise)
@@ -842,47 +822,15 @@ _MAX_NAME_LABELS = 128
 
 
 def decode_name(data: bytes, off: int) -> tuple[str, int]:
-    """One name out of a received packet. Never longer than a DNS name is.
-
-    The label count and the pointer chases were bounded; the total length
-    was not, so 128 labels of 63 bytes decoded to an 8 KiB string — and
-    reply_for() walks up to 64 questions per datagram, lower()s each name
-    and looks it up. encode_name() already clamps what we publish to
-    _MAX_NAME; a name arriving longer than that is not one this responder
-    holds, so stopping there costs no answer.
-    """
-    labels: list[str] = []
-    size = 0
-    jumped = False
-    jumps = 0
-    end = off
-    while len(labels) < _MAX_NAME_LABELS and size <= _MAX_NAME:
-        if off >= len(data):
-            break
-        n = data[off]
-        if n == 0:
-            off += 1
-            if not jumped:
-                end = off
-            break
-        if n & 0xC0 == 0xC0:
-            if off + 2 > len(data):
-                break
-            jumps += 1
-            if jumps > _MAX_NAME_JUMPS:
-                break
-            ptr = struct.unpack(">H", data[off:off + 2])[0] & 0x3FFF
-            if not jumped:
-                end = off + 2
-            off = ptr
-            jumped = True
-            continue
-        labels.append(data[off + 1:off + 1 + n].decode("utf-8", "replace"))
-        size += 1 + n
-        off += 1 + n
-        if not jumped:
-            end = off
-    return ".".join(labels), end
+    """One name out of a received packet. Never longer than a DNS name is."""
+    return mdns_wire.decode_name(
+        data,
+        off,
+        max_jumps=_MAX_NAME_JUMPS,
+        max_labels=_MAX_NAME_LABELS,
+        max_name=_MAX_NAME,
+        strict=False,
+    )
 
 
 def packet_names(data: bytes) -> set[str]:
@@ -1636,11 +1584,8 @@ def reset_txt_tracking() -> None:
 def refresh_txt(table: dict[tuple[str, int], bytes]) -> bool:
     """Rebuild the TXT record if the identity changed. True when it did.
 
-    The answer table is built once at startup, but DID and LAN MAC in the
-    profile blob come from identity/current/dinfo.json, which changes while
-    this process runs: the identity panel writes a new DID. The advertiser
-    used to publish whatever was on disk at boot until the container
-    restarted.
+    The answer table is built at startup and rebuilt dynamically whenever
+    identity/current/dinfo.json changes (for example via the identity panel).
 
     Cheap on the hot path: two stat() calls per query, and the store is
     only read when the fingerprint moved. A store that cannot be
@@ -1786,7 +1731,7 @@ def reply_for(query: bytes, table: dict[tuple[str, int], bytes],
     if flags & 0x8000:  # a response, not a question
         return b""
     lookup = {(n.lower(), t): rec for (n, t), rec in table.items()}
-    body = b""
+    body_parts: list[bytes] = []
     count = 0
     off = 12
     answered: set[tuple[str, int]] = set()
@@ -1806,9 +1751,9 @@ def reply_for(query: bytes, table: dict[tuple[str, int], bytes],
             if limiter is not None and not limiter.allow(key):
                 continue
             answered.add(key)
-            body += rec
+            body_parts.append(rec)
             count += 1
-    extra = b""
+    extra_parts: list[bytes] = []
     extra_n = 0
     if count:
         miot_hit = any(
@@ -1823,11 +1768,11 @@ def reply_for(query: bytes, table: dict[tuple[str, int], bytes],
                 if limiter is not None and not limiter.allow(key):
                     continue
                 answered.add(key)
-                extra += rec
+                extra_parts.append(rec)
                 extra_n += 1
     if not count:
         return b""
-    return struct.pack(">HHHHHH", 0, 0x8400, 0, count, 0, extra_n) + body + extra
+    return struct.pack(">HHHHHH", 0, 0x8400, 0, count, 0, extra_n) + b"".join(body_parts) + b"".join(extra_parts)
 
 
 GATE_ROLE_MAX_AGE_S = 45.0
@@ -2163,10 +2108,8 @@ def _main_claimed() -> int:
         holddown_until = 0.0
         held_logged = False
         published_at = _mono() if gate_open else None
-        # Not `while True`: close() sets _CLOSED and pokes the socket, and a
-        # poke that lands between the recvfrom() returning and the fd being
-        # closed used to be answered as an ordinary (empty) query and looped
-        # on. Same condition lan/miio_lan.py serve() runs under.
+        # Loop on _CLOSED so a close() wakeup landing between recvfrom() and
+        # fd teardown exits cleanly instead of answering an empty datagram.
         while not _CLOSED.is_set():
             refresh_role_lease()
             try:
