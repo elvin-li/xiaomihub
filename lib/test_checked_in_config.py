@@ -1471,6 +1471,9 @@ class FieldCapAgreementTests(unittest.TestCase):
         ("lib/central_host.py", "_MAX_LABEL", 63),
         # A count of labels in a name, not a length. 128 by coincidence.
         ("lan/mdns_advertise.py", "_MAX_NAME_LABELS", 128),
+        # Shared DNS wire codec bounds in lib/wire/mdns.py matching above.
+        ("lib/wire/mdns.py", "MAX_LABEL", 63),
+        ("lib/wire/mdns.py", "MAX_NAME_LABELS", 128),
         # A count of form fields in a POST body. 128 by coincidence too, which
         # is why a scan by value would be worse than no scan.
         ("luci/luci_shim.py", "MAX_FORM_FIELDS", 128),

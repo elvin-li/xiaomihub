@@ -11,8 +11,8 @@ import stat
 import tempfile
 import time
 
-_TRUE_FLAGS = frozenset({"1", "true", "yes", "on", "enable", "enabled"})
-_FALSE_FLAGS = frozenset({"0", "false", "no", "off", "disable", "disabled"})
+_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
+_FALSE_FLAGS = frozenset({"0", "false", "no", "off"})
 STALE_TMP_AGE_S = 3600.0
 
 
