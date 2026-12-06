@@ -11,6 +11,7 @@ real mDNSResponder; every address is in 192.0.2.0/24.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import socket
@@ -286,7 +287,7 @@ class ProbeDiagnosticsTests(unittest.TestCase):
         self.assertFalse(hd.tcp_reachable("127.0.0.1", port, timeout=1.0))
         self.assertEqual(hd.last_probe_error("127.0.0.1", port), "ECONNREFUSED")
         self.assertEqual(hd._probe_reason(socket.timeout("timed out")), "timeout")
-        self.assertEqual(hd._probe_reason(OSError(65, "No route to host")), "EHOSTUNREACH")
+        self.assertEqual(hd._probe_reason(OSError(errno.EHOSTUNREACH, "No route to host")), "EHOSTUNREACH")
 
     def test_a_failing_check_is_logged_once_with_its_meaning_and_once_on_recovery(self) -> None:
         state = {"ok": False}
