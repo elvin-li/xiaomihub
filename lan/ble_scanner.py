@@ -130,18 +130,23 @@ def _find_service_bytes(service_data: dict[str, bytes] | None, exact_uuid: str, 
     return None
 
 
+_HEX_UPPER = tuple(f"{i:02X}" for i in range(256))
+_STRUCT_FCTRL = struct.Struct("<HHB")
+
+
 def _parse_mibeacon_raw(
     data: bytes | None,
     fallback_mac: str = "",
 ) -> tuple[str, int, int, bytes] | None:
     if data is None or len(data) < 5 or len(data) > 256:
         return None
-    fctrl, pdid, cnt = struct.unpack_from("<HHB", data, 0)
+    fctrl, pdid, cnt = _STRUCT_FCTRL.unpack_from(data, 0)
     has_mac = bool(fctrl & 0x0010)
     if has_mac:
         if len(data) < 11:
             return None
-        mac = ":".join(f"{b:02X}" for b in data[5:11][::-1])
+        b5, b4, b3, b2, b1, b0 = data[5:11]
+        mac = f"{_HEX_UPPER[b0]}:{_HEX_UPPER[b1]}:{_HEX_UPPER[b2]}:{_HEX_UPPER[b3]}:{_HEX_UPPER[b4]}:{_HEX_UPPER[b5]}"
     elif fallback_mac and len(fallback_mac) == 17 and fallback_mac.count(":") == 5:
         mac = fallback_mac.upper()
     else:
@@ -343,6 +348,23 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setblocking(False)
+    try:
+        await _scan_once_with_sock(sock, stop, target, mesh_target, BleakClient, BleakScanner)
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+async def _scan_once_with_sock(
+    sock: socket.socket,
+    stop: threading.Event,
+    target: tuple[str, int],
+    mesh_target: tuple[str, int],
+    BleakClient,
+    BleakScanner,
+) -> None:
     dedup = FrameDeduplicator()
     forwarded = 0
     cfg = ble_config.load_config()
@@ -392,23 +414,22 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
         rssi = getattr(adv, "rssi", -70)
         rval = rssi if isinstance(rssi, int) else -70
         addr = getattr(dev, "address", "") or ""
-        now = time.monotonic()
+        now: float | None = None
 
         # Layer 1 + Mesh discovery: passive 0xFE95 MiBeacon forwarding
         if fe95_raw is not None:
             prov_on = bool(cfg["mesh_enabled"] and cfg.get("mesh_prov_enabled"))
             if not prov_on and rval < int(cfg.get("rssi_min", -92)):
                 fe95_raw = None
-            elif (
-                not prov_on
-                and 11 <= len(fe95_raw) <= 256
-                and (fe95_raw[0] & 0x10)
-                and not dedup.allow(fe95_raw[5:11], fe95_raw[4], now)  # type: ignore[arg-type]
-            ):
-                fe95_raw = None
+            elif not prov_on and 11 <= len(fe95_raw) <= 256 and (fe95_raw[0] & 0x10):
+                now = time.monotonic()
+                if not dedup.allow(fe95_raw[5:11], fe95_raw[4], now):  # type: ignore[arg-type]
+                    fe95_raw = None
             if fe95_raw is not None:
                 parsed = _parse_mibeacon_raw(fe95_raw, fallback_mac=addr)
                 if parsed is not None:
+                    if now is None:
+                        now = time.monotonic()
                     mac, pdid, cnt, raw_bytes = parsed
                     if prov_on:
                         if len(fe95_devices) >= _MAX_FE95_DEVS and mac not in fe95_devices:
@@ -433,6 +454,8 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
 
         # Layer 2: passive 0x1828 Mesh Proxy discovery (verified against k3(NetKey))
         if psvc is not None and len(psvc) >= 9 and match_network_id(psvc, mesh_state["net_id"]):  # type: ignore[arg-type]
+                if now is None:
+                    now = time.monotonic()
                 name = getattr(dev, "name", "") or getattr(adv, "local_name", "") or ""
                 pkey = addr or name or str(id(dev))
                 is_new = pkey not in proxies
@@ -672,7 +695,13 @@ async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target
                 _proxy_end_log(f"Mesh 2.0 GATT Proxy session ended: {mesh_state['error']}")
                 failed_sessions["proxy"] += 1
                 proxies.pop(_pkey, None)
-                proxy_cooldown[_pkey] = time.monotonic() + max(15.0, float(mesh_state["reconnect_s"]))  # type: ignore[arg-type]
+                now_cd = time.monotonic()
+                if len(proxy_cooldown) >= 256:
+                    for ck in [k for k, exp in proxy_cooldown.items() if exp <= now_cd]:
+                        proxy_cooldown.pop(ck, None)
+                    while len(proxy_cooldown) >= 256:
+                        proxy_cooldown.pop(next(iter(proxy_cooldown)), None)
+                proxy_cooldown[_pkey] = now_cd + max(15.0, float(mesh_state["reconnect_s"]))  # type: ignore[arg-type]
             finally:
                 mesh_wake.discard(tx_wake)
                 mesh_state["connected"] = False

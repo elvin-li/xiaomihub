@@ -37,6 +37,7 @@ for _p in (ROOT / "lib", ROOT / "lan", ROOT / "ot", ROOT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+import ble_config  # noqa: E402
 import central_secondary  # noqa: E402
 import hubconf  # noqa: E402
 import lanplane  # noqa: E402
@@ -177,14 +178,62 @@ def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o644) -> None:
     safeio.atomic_write_bytes(path, data, mode=mode, sync=False)
 
 
-def is_available(rootfs: Path | None = None, root: Path | None = None) -> bool:
+def ensure_offline_certs(data_dir: Path, did: str = "800000001") -> bool:
+    """Generate self-signed P-256 CA + device mTLS certs when operating cloud-free."""
+    cert_dir = data_dir / "local" / "central_service"
+    ca_crt = cert_dir / "ca.crt"
+    dev_crt = cert_dir / "device.crt"
+    dev_key = cert_dir / "device.key"
+    if ca_crt.is_file() and dev_crt.is_file() and dev_key.is_file():
+        return True
+    openssl = shutil.which("openssl")
+    if not openssl:
+        return False
+    cert_dir.mkdir(parents=True, exist_ok=True)
+    ca_key = cert_dir / "ca.key"
+    csr = cert_dir / "device.csr"
+    clean_did = re.sub(r"[^0-9A-Za-z._-]", "", did) or "800000001"
+    cn = f"mips.{clean_did}.0000000000000000000000000000000000000000.2"
+    try:
+        for cmd in (
+            [openssl, "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(ca_key)],
+            [openssl, "req", "-new", "-x509", "-days", "3650", "-key", str(ca_key), "-out", str(ca_crt), "-subj", "/CN=XiaomiHub Offline Root CA"],
+            [openssl, "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(dev_key)],
+            [openssl, "req", "-new", "-key", str(dev_key), "-out", str(csr), "-subj", f"/CN={cn}"],
+            [openssl, "x509", "-req", "-days", "3650", "-in", str(csr), "-CA", str(ca_crt), "-CAkey", str(ca_key), "-CAcreateserial", "-out", str(dev_crt)],
+        ):
+            r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10.0, check=False)
+            if r.returncode != 0:
+                return False
+        for p in (ca_key, dev_key):
+            try:
+                os.chmod(p, 0o600)
+            except OSError:
+                pass
+        return ca_crt.is_file() and dev_crt.is_file() and dev_key.is_file()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    finally:
+        for tmp in (csr, cert_dir / "ca.srl"):
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def is_available(
+    rootfs: Path | None = None,
+    root: Path | None = None,
+    *,
+    allow_offline_primary: bool = False,
+) -> bool:
     """Return True when full `central_software_pack` runtime should run."""
     flag = (os.environ.get("XH_ENABLE_CENTRAL_PACK") or "1").strip().lower()
     if flag in _FALSE_FLAGS:
         return False
     if (os.environ.get("XH_OFFLINE") or "").strip().lower() in _TRUE_FLAGS:
         return False
-    if not lanplane.open_gate("allow_secondary"):
+    if not allow_offline_primary and not lanplane.open_gate("allow_secondary"):
         return False
     rfs = rootfs if rootfs is not None else _rootfs_dir()
     if not (
@@ -194,8 +243,10 @@ def is_available(rootfs: Path | None = None, root: Path | None = None) -> bool:
         return False
     base = root if root is not None else ROOT
     did = central_secondary.resolve_did(base)
-    if not did:
+    if not did and not allow_offline_primary:
         return False
+    if allow_offline_primary:
+        return True
     ca_crt, dev_crt, dev_key = central_secondary.cert_paths(base)
     return ca_crt.is_file() and dev_crt.is_file() and dev_key.is_file()
 
@@ -450,6 +501,9 @@ def prepare_rootfs(rootfs: Path, data_dir: Path, lan_ip: str) -> None:
     if gw_path.parent.is_dir() and not gw_path.is_symlink():
         _atomic_write_bytes(gw_path, build_deshelled_gw_runlevel().encode("utf-8"), 0o755)
 
+    cfg_boot = ble_config.load_config()
+    if cfg_boot.get("offline_mode") and cfg_boot.get("offline_standalone_primary"):
+        ensure_offline_certs(data_dir, central_secondary.resolve_did(ROOT) or "800000001")
     _patch_mosq_plugin_if_present(rootfs, data_dir)
 
     # Clean up any leftover OTA archive on /data to reclaim disk
@@ -757,6 +811,15 @@ def _spawn_chroot_property_service(rootfs: Path, chroot_env: dict[str, str]) -> 
     )
 
 
+def _want_offline_primary(data_dir: Path, lan_ip: str) -> bool:
+    """True when offline standalone primary promotion should run without external hubs."""
+    cfg = ble_config.load_config()
+    if not (cfg.get("offline_mode") and cfg.get("offline_standalone_primary")):
+        return False
+    peer_ip = _read_bytes_nofollow(data_dir / "local" / "live-primary.ip", 128).decode("utf-8", "replace").strip()
+    return (not peer_ip) or (peer_ip == lan_ip)
+
+
 def _run_pack(evt: threading.Event, rootfs: Path, data_dir: Path, did: str, lan_ip: str) -> None:
     """One start-to-stop life of the pack. Raises when it cannot start; returns on `evt`.
 
@@ -823,8 +886,9 @@ def _run_pack(evt: threading.Event, rootfs: Path, data_dir: Path, did: str, lan_
             evt.wait(0.2)
 
         http_svc = _mips_http_service().MipsHttpService(rootfs=rootfs, data_dir=data_dir)
+        http_target = getattr(http_svc, "_serve_close_woken", http_svc.serve_forever)
         http_thread = threading.Thread(
-            target=http_svc.serve_forever,
+            target=http_target,
             args=(http_stop,),
             name="xh-mips-http",
             daemon=True,
@@ -832,11 +896,14 @@ def _run_pack(evt: threading.Event, rootfs: Path, data_dir: Path, did: str, lan_
         http_thread.start()
 
         role_file = data_dir / "local" / "gw_role"
+        offline_promoted = False
         if not evt.is_set():
-            _atomic_write_bytes(role_file, b"unbind\n", 0o644)
-            sup.apply_level("unbind", evt)
+            init_role = "primary" if _want_offline_primary(data_dir, lan_ip) else "unbind"
+            offline_promoted = init_role == "primary"
+            _atomic_write_bytes(role_file, f"{init_role}\n".encode("utf-8"), 0o644)
+            sup.apply_level(init_role, evt)
             log(
-                f"started de-shelled central_software_pack (lan_ip={lan_ip}, "
+                f"started de-shelled central_software_pack (lan_ip={lan_ip}, role={init_role}, "
                 f"native_http=on, native_stunnel=:{STUNNEL_PORT}, idle_rsync=0)"
             )
 
@@ -860,12 +927,19 @@ def _run_pack(evt: threading.Event, rootfs: Path, data_dir: Path, did: str, lan_
             _chmod_mips_sock(sock_file)
             return new
 
-        last_role_sig: tuple[int, int] | None = None
+        last_role_sig: tuple[int, int, int] | None = None
         while not evt.wait(3.0):
             try:
+                want_off_pri = _want_offline_primary(data_dir, lan_ip)
+                if want_off_pri and sup.current_level != "primary":
+                    offline_promoted = True
+                    _atomic_write_bytes(role_file, b"primary\n", 0o644)
+                elif not want_off_pri and offline_promoted and sup.current_level == "primary":
+                    offline_promoted = False
+                    _atomic_write_bytes(role_file, b"secondary\n", 0o644)
                 try:
                     rst = role_file.stat()
-                    role_sig: tuple[int, int] | None = (rst.st_mtime_ns, rst.st_size)
+                    role_sig: tuple[int, int, int] | None = (rst.st_ino, rst.st_mtime_ns, rst.st_size)
                 except OSError:
                     role_sig = None
                 if role_sig != last_role_sig:
@@ -890,6 +964,10 @@ def _run_pack(evt: threading.Event, rootfs: Path, data_dir: Path, did: str, lan_
                 log_limited("pack-loop", f"pack loop iteration failed: {exc!r}")
     finally:
         http_stop.set()
+        if "http_svc" in locals() and http_svc is not None:
+            close_http = getattr(http_svc, "close", None)
+            if callable(close_http):
+                close_http()
         sup.shutdown()
         if http_thread is not None:
             http_thread.join(timeout=2.0)
@@ -902,11 +980,13 @@ def serve_forever(stop: threading.Event | None = None) -> int:
     evt = stop if stop is not None else threading.Event()
     rootfs = _rootfs_dir()
     data_dir = _data_dir()
-    if not is_available(rootfs, ROOT):
+    cfg = ble_config.load_config()
+    allow_off_pri = bool(cfg.get("offline_mode") and cfg.get("offline_standalone_primary"))
+    if not is_available(rootfs, ROOT, allow_offline_primary=allow_off_pri):
         log("central_software_pack unavailable or disabled; skipping")
         return 0
 
-    did = central_secondary.resolve_did(ROOT) or ""
+    did = central_secondary.resolve_did(ROOT) or ("800000001" if allow_off_pri else "")
     lan_ip = (
         os.environ.get("SIDECAR_LAN_IP")
         or str(hubconf.get("local.host", "192.168.1.206") or "192.168.1.206")

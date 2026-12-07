@@ -75,6 +75,10 @@ DEFAULT_MESH_RECONNECT_S = 30
 MIN_MESH_RECONNECT_S = 10
 MAX_MESH_RECONNECT_S = 300
 
+DEFAULT_OFFLINE_MODE = False
+DEFAULT_OFFLINE_STANDALONE_PRIMARY = False
+DEFAULT_GEEK_AUTO_LOGIN = False
+
 
 def repo_root() -> Path:
     raw = (os.environ.get("XIAOMIHUB_ROOT") or "").strip()
@@ -182,6 +186,9 @@ def default_config(mesh_gate: bool | None = None) -> dict:
         "mesh_proxy_rssi_min": DEFAULT_MESH_PROXY_RSSI_MIN,
         "mesh_proxy_filter": "",
         "mesh_reconnect_s": DEFAULT_MESH_RECONNECT_S,
+        "offline_mode": DEFAULT_OFFLINE_MODE,
+        "offline_standalone_primary": DEFAULT_OFFLINE_STANDALONE_PRIMARY,
+        "geek_auto_login": DEFAULT_GEEK_AUTO_LOGIN,
         "source": "hub.yaml" if mesh_gate else "default",
     }
 
@@ -218,6 +225,9 @@ def load_config() -> dict:
     mesh_reconn = _parse_int_in_range(
         raw.get("mesh_reconnect_s"), MIN_MESH_RECONNECT_S, MAX_MESH_RECONNECT_S
     )
+    offline_mode = _parse_bool(raw.get("offline_mode"))
+    offline_primary = _parse_bool(raw.get("offline_standalone_primary"))
+    geek_auto = _parse_bool(raw.get("geek_auto_login"))
     ka = keepalive_s if keepalive_s is not None else DEFAULT_KEEPALIVE_S
     off = offline_s if offline_s is not None else DEFAULT_OFFLINE_S
     if off < ka:
@@ -232,6 +242,11 @@ def load_config() -> dict:
         "mesh_proxy_rssi_min": DEFAULT_MESH_PROXY_RSSI_MIN if mesh_rssi is None else mesh_rssi,
         "mesh_proxy_filter": mesh_filter,
         "mesh_reconnect_s": DEFAULT_MESH_RECONNECT_S if mesh_reconn is None else mesh_reconn,
+        "offline_mode": DEFAULT_OFFLINE_MODE if offline_mode is None else offline_mode,
+        "offline_standalone_primary": (
+            DEFAULT_OFFLINE_STANDALONE_PRIMARY if offline_primary is None else offline_primary
+        ),
+        "geek_auto_login": DEFAULT_GEEK_AUTO_LOGIN if geek_auto is None else geek_auto,
         "source": "file",
     }
     if sig is not None and sig[0] != -1 and _stat_sig(cpath) == sig:
@@ -255,6 +270,11 @@ def validate_config(body: dict, *, base: dict | None = None) -> dict:
         "mesh_proxy_rssi_min": int(cur.get("mesh_proxy_rssi_min", DEFAULT_MESH_PROXY_RSSI_MIN)),
         "mesh_proxy_filter": _clean_text(cur.get("mesh_proxy_filter", ""), _MAX_FILTER_LEN),
         "mesh_reconnect_s": int(cur.get("mesh_reconnect_s", DEFAULT_MESH_RECONNECT_S)),
+        "offline_mode": bool(cur.get("offline_mode", DEFAULT_OFFLINE_MODE)),
+        "offline_standalone_primary": bool(
+            cur.get("offline_standalone_primary", DEFAULT_OFFLINE_STANDALONE_PRIMARY)
+        ),
+        "geek_auto_login": bool(cur.get("geek_auto_login", DEFAULT_GEEK_AUTO_LOGIN)),
     }
     if "enabled" in body:
         parsed_en = _parse_bool(body["enabled"])
@@ -320,6 +340,12 @@ def validate_config(body: dict, *, base: dict | None = None) -> dict:
                 f"{MIN_MESH_RECONNECT_S}..{MAX_MESH_RECONNECT_S}"
             )
         out["mesh_reconnect_s"] = parsed_rec
+    for opt_key in ("offline_mode", "offline_standalone_primary", "geek_auto_login"):
+        if opt_key in body:
+            parsed_flag = _parse_bool(body[opt_key])
+            if parsed_flag is None:
+                raise ValueError(f"invalid {opt_key}: expected boolean")
+            out[opt_key] = parsed_flag
     return out
 
 
@@ -371,6 +397,8 @@ def write_gateway_status(
     mesh_tx_pdus: int = 0,
     mesh_events_sent: int = 0,
     mesh_error: str = "",
+    offline_mode: bool = False,
+    mesh_keys_source: str = "",
 ) -> None:
     """Persist sanitized BLE + Mesh 1.0/2.0 gateway counters (no MACs, DIDs, or keys)."""
     payload = {
@@ -397,6 +425,8 @@ def write_gateway_status(
         "mesh_tx_pdus": _safe_nonneg_int(mesh_tx_pdus),
         "mesh_events_sent": _safe_nonneg_int(mesh_events_sent),
         "mesh_error": _clean_text(mesh_error, _MAX_ERR_LEN),
+        "offline_mode": bool(offline_mode),
+        "mesh_keys_source": _clean_text(mesh_keys_source, 32),
     }
     global _MEM_GW_STATUS
     gpath = gateway_status_path()
@@ -494,6 +524,8 @@ def read_status() -> dict:
         "mesh_tx_pdus": _safe_nonneg_int(gw.get("mesh_tx_pdus", 0)) if mesh_active else 0,
         "mesh_events_sent": _safe_nonneg_int(gw.get("mesh_events_sent", 0)) if mesh_active else 0,
         "mesh_error": _clean_text(gw.get("mesh_error", ""), _MAX_ERR_LEN),
+        "offline_mode": bool(gw.get("offline_mode", False)),
+        "mesh_keys_source": _clean_text(gw.get("mesh_keys_source", ""), 32),
         "scanner_active": bool(sc.get("scanning", False)),
         "bleak_available": sc.get("bleak_available") if isinstance(sc.get("bleak_available"), bool) else None,
         "scanner_frames_tx": _safe_nonneg_int(sc.get("frames_tx", 0)),

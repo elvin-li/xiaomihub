@@ -32,7 +32,6 @@ from __future__ import annotations
 import atexit
 import base64
 import errno
-import gc
 import ipaddress
 import json
 import os
@@ -80,7 +79,7 @@ _FAILOVER_GRACE_S = 12.0
 # After a (re)start, how long an empty or primary-less peer set is kept off
 # disk while the first browse/resolve round has not found a primary yet.
 _STARTUP_HOLD_S = 30.0
-_TCP_PROBE_TIMEOUT_S = 1.5
+_TCP_PROBE_TIMEOUT_S = 2.5
 # A failed TCP check of a primary only asks mDNSResponder to reconfirm its
 # records (DNSServiceReconfirmRecord); asked again at most this often while
 # the check keeps failing (the API asks callers to use it conservatively).
@@ -362,6 +361,7 @@ def _run_dnssd_brief(
     *,
     timeout: float = _LOOKUP_TIMEOUT_S,
     stop_pattern: re.Pattern | None = None,
+    settle_s: float | None = None,
 ) -> str:
     """Run a brief dns-sd lookup/resolve over a PTY so output flushes immediately."""
     master_fd, slave_fd = pty.openpty()
@@ -381,8 +381,12 @@ def _run_dnssd_brief(
 
         deadline = time.monotonic() + timeout
         total = 0
-        while time.monotonic() < deadline and total < _MAX_LINE_BYTES * 8:
-            wait = max(0.05, min(0.2, deadline - time.monotonic()))
+        matched = False
+        while total < _MAX_LINE_BYTES * 8:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            wait = min(0.2, rem)
             ready, _, _ = select.select([master_fd], [], [], wait)
             if not ready:
                 if proc.poll() is not None:
@@ -396,10 +400,14 @@ def _run_dnssd_brief(
                 break
             chunks.append(data)
             total += len(data)
-            if stop_pattern is not None:
+            if stop_pattern is not None and not matched:
                 text_so_far = b"".join(chunks).decode("utf-8", "replace")
                 if stop_pattern.search(text_so_far):
-                    break
+                    matched = True
+                    settle = 0.12 if settle_s is None else settle_s
+                    if settle <= 0:
+                        break
+                    deadline = min(deadline, time.monotonic() + settle)
     finally:
         try:
             os.close(master_fd)
@@ -409,6 +417,7 @@ def _run_dnssd_brief(
     return b"".join(chunks).decode("utf-8", "replace")
 
 
+_DIAG_LOCK = threading.Lock()
 _PROBE_ERRORS: dict[tuple[str, int], str] = {}
 _RESOLVE_FAIL: dict[str, str] = {}
 _DIAG_CAP = 64
@@ -431,12 +440,14 @@ def _remember(table: dict, key, value: str) -> None:
 
 def last_probe_error(ip: str, port: int) -> str:
     """Why the last `tcp_reachable(ip, port)` failed ("" after a success or none yet)."""
-    return _PROBE_ERRORS.get((ip, port), "")
+    with _DIAG_LOCK:
+        return _PROBE_ERRORS.get((ip, port), "")
 
 
 def last_resolve_failure(inst: str) -> str:
     """The step at which the last `resolve_peer(inst)` failed ("" after a success)."""
-    return _RESOLVE_FAIL.get(inst, "")
+    with _DIAG_LOCK:
+        return _RESOLVE_FAIL.get(inst, "")
 
 
 def tcp_reachable(ip: str, port: int, timeout: float = _TCP_PROBE_TIMEOUT_S) -> bool:
@@ -450,10 +461,12 @@ def tcp_reachable(ip: str, port: int, timeout: float = _TCP_PROBE_TIMEOUT_S) -> 
     sock: socket.socket | None = None
     try:
         sock = socket.create_connection((ip, port), timeout=timeout)
-        _PROBE_ERRORS.pop((ip, port), None)
+        with _DIAG_LOCK:
+            _PROBE_ERRORS.pop((ip, port), None)
         return True
     except OSError as exc:
-        _remember(_PROBE_ERRORS, (ip, port), _probe_reason(exc))
+        with _DIAG_LOCK:
+            _remember(_PROBE_ERRORS, (ip, port), _probe_reason(exc))
         return False
     finally:
         if sock is not None:
@@ -593,15 +606,18 @@ def resolve_peer(
     )
     srv_m = _SRV_RE.search(lookup)
     if not srv_m:
-        _remember(_RESOLVE_FAIL, inst, f"dns-sd -L found no SRV within {_LOOKUP_TIMEOUT_S:g}s")
+        with _DIAG_LOCK:
+            _remember(_RESOLVE_FAIL, inst, f"dns-sd -L found no SRV within {_LOOKUP_TIMEOUT_S:g}s")
         return None
     host = srv_m.group(1)
     if host.startswith("-"):
-        _remember(_RESOLVE_FAIL, inst, f"dns-sd -L gave invalid SRV host {host!r}")
+        with _DIAG_LOCK:
+            _remember(_RESOLVE_FAIL, inst, f"dns-sd -L gave invalid SRV host {host!r}")
         return None
     port = int(srv_m.group(2))
     if not (1 <= port <= 65535):
-        _remember(_RESOLVE_FAIL, inst, f"dns-sd -L gave SRV port {port}")
+        with _DIAG_LOCK:
+            _remember(_RESOLVE_FAIL, inst, f"dns-sd -L gave SRV port {port}")
         return None
 
     role_byte, did, mid, priority = 0x04, 0, b"", (0, 0, 0)
@@ -617,7 +633,8 @@ def resolve_peer(
     gv4 = _run_dnssd_brief(
         [_DNSSD, "-G", "v4", host],
         timeout=0.6,
-        stop_pattern=None,
+        stop_pattern=_GV4_RE,
+        settle_s=0.12 if host.lower().startswith("xiaoqiang.") else 0.02,
     )
     ips: list[str] = []
     for line in gv4.splitlines():
@@ -638,10 +655,12 @@ def resolve_peer(
         probe_fn=probe_fn,
     )
     if not ip:
-        _remember(_RESOLVE_FAIL, inst, f"dns-sd -G v4 {host} found no usable IPv4 address within 0.6s")
+        with _DIAG_LOCK:
+            _remember(_RESOLVE_FAIL, inst, f"dns-sd -G v4 {host} found no usable IPv4 address within 0.6s")
         return None
 
-    _RESOLVE_FAIL.pop(inst, None)
+    with _DIAG_LOCK:
+        _RESOLVE_FAIL.pop(inst, None)
     return PeerHub(
         instance=inst,
         host=host,
@@ -758,6 +777,7 @@ def _read_small_nofollow(path: Path, cap: int = 4096) -> bytes:
     return safeio.read_bytes_capped(path, cap, truncate=True) or b""
 
 
+_ROLE_LOCK = threading.Lock()
 _ROLE_CACHE: dict[Path, tuple[tuple[int, int, int], str]] = {}
 
 
@@ -766,20 +786,24 @@ def _read_local_gw_role(root: Path) -> str:
     try:
         st = os.lstat(role_path)
     except OSError:
-        _ROLE_CACHE.pop(role_path, None)
+        with _ROLE_LOCK:
+            _ROLE_CACHE.pop(role_path, None)
         return ""
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        _ROLE_CACHE.pop(role_path, None)
+        with _ROLE_LOCK:
+            _ROLE_CACHE.pop(role_path, None)
         return ""
     sig = (int(st.st_mtime_ns), int(st.st_size), int(st.st_ino))
-    cached = _ROLE_CACHE.get(role_path)
-    if cached is not None and cached[0] == sig:
-        return cached[1]
+    with _ROLE_LOCK:
+        cached = _ROLE_CACHE.get(role_path)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
     raw = _read_small_nofollow(role_path, 64)
     role = raw.decode("utf-8", "replace").strip().lower()
-    if len(_ROLE_CACHE) >= 32:
-        _ROLE_CACHE.clear()
-    _ROLE_CACHE[role_path] = (sig, role)
+    with _ROLE_LOCK:
+        if len(_ROLE_CACHE) >= 32:
+            _ROLE_CACHE.clear()
+        _ROLE_CACHE[role_path] = (sig, role)
     return role
 
 
@@ -961,6 +985,7 @@ def _mdns_negotiator_loop(
     relist_until: float | None = None
     browse_started = False
     last_winner_key: tuple | None = None
+    last_seen_ts = 0.0
     family_mid = own_mid
     last_unfollowed: tuple[str, ...] = ()
     placeholder_logged = False
@@ -1035,6 +1060,8 @@ def _mdns_negotiator_loop(
             return
         reason = last_probe_error(peer.ip, peer.port) or "unknown"
         last_fail_reason[inst] = reason
+        if reason == "timeout" and fails < _LIVENESS_FAIL_LIMIT:
+            return
         prev = probe_log.get(inst)
         if reason == "EHOSTUNREACH" and prev is not None and prev[0] == reason:
             return
@@ -1071,7 +1098,7 @@ def _mdns_negotiator_loop(
         return refreshed_any
 
     def _apply_peer_changes(now: float | None = None) -> None:
-        nonlocal last_winner_key, family_mid, last_unfollowed, placeholder_logged
+        nonlocal last_winner_key, last_seen_ts, family_mid, last_unfollowed, placeholder_logged
         ts = time.monotonic() if now is None else now
         if not peers and last_winner_key is not None:
             _revive_dormant(ts, force=True)
@@ -1106,6 +1133,8 @@ def _mdns_negotiator_loop(
             if wkey != last_winner_key:
                 _write_negotiated(root, winner, prod_host)
                 last_winner_key = wkey
+                if prod_host and winner.ip == prod_host:
+                    last_seen_ts = ts
                 log(
                     f"negotiated primary={winner.ip}:{winner.port} "
                     f"inst={winner.instance} did={winner.did} "
@@ -1422,12 +1451,26 @@ def _mdns_negotiator_loop(
                             _apply_peer_changes(now)
                     if grace.empty_since is not None and (now - grace.empty_since) >= grace.grace_s:
                         _apply_peer_changes(now)
+                    if (
+                        last_winner_key is not None
+                        and prod_host
+                        and last_winner_key[0] == prod_host
+                        and (now - last_seen_ts) >= _SEEN_REFRESH_S
+                    ):
+                        try:
+                            mdns_advertise._write_production_seen(prod_host)
+                        except OSError:
+                            pass
+                        last_seen_ts = now
 
                     next_due = min(
                         last_liveness_ts + _LIVENESS_POLL_S,
                         last_reg_poll + 3.0,
                         relist_until if relist_until is not None else float("inf"),
                         (grace.empty_since + grace.grace_s) if grace.empty_since is not None else float("inf"),
+                        (last_seen_ts + _SEEN_REFRESH_S)
+                        if (last_winner_key is not None and prod_host and last_winner_key[0] == prod_host)
+                        else float("inf"),
                     )
                     wait_s = min(5.0, max(0.05, next_due - time.monotonic()))
                     rlist = [master_fd]
@@ -1755,7 +1798,7 @@ class BeaconBridge:
             while not stop.is_set():
                 now = time.monotonic()
                 role = _read_local_gw_role(self.root)
-                if (now - last_sync) >= _BEACON_SYNC_S:
+                if (role != "secondary" or self._peers) and (now - last_sync) >= _BEACON_SYNC_S:
                     last_sync = now
                     self._sync_peer_beacons(now, role=role)
                 wait_s = 5.0 if role == "secondary" else _BEACON_SYNC_S
@@ -1972,8 +2015,6 @@ def main(argv: list[str] | None = None) -> int:
             _add_thread(bb.serve, (_STOP,), "hostd-beacon")
 
         mdns_wake = wake_loop.WakePipe() if want_sec else None
-        if mdns_wake is not None:
-            closables.append(mdns_wake)
         _add_thread(
             _mdns_negotiator_loop,
             (root, bind_ip, prod_host, own_inst, own_mid, miwifi_host, want_miwifi, want_sec, _STOP, mdns_wake),
@@ -1995,9 +2036,6 @@ def main(argv: list[str] | None = None) -> int:
 
         for t in threads:
             t.start()
-        gc.collect()
-        if hasattr(gc, "freeze"):
-            gc.freeze()
 
         mqtt_due = 0.0 if mqtt_l is not None else float("inf")
         ota_due = 0.0 if want_ota else float("inf")
@@ -2052,6 +2090,11 @@ def main(argv: list[str] | None = None) -> int:
         _STOP.set()
         if mqtt_l is not None:
             mqtt_l.sync("")
+        if mdns_wake is not None:
+            try:
+                mdns_wake.poke()
+            except Exception:
+                pass
         for obj in closables:
             if hasattr(obj, "poke"):
                 try:
@@ -2066,6 +2109,11 @@ def main(argv: list[str] | None = None) -> int:
         for t in threads:
             if t.ident is not None:
                 t.join(timeout=3.0)
+        if mdns_wake is not None:
+            try:
+                mdns_wake.close()
+            except Exception:
+                pass
         apple_bridge.flush_all()
         log("stopped")
     return 1 if worker_failed.is_set() else 0

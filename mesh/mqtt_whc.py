@@ -106,6 +106,7 @@ DEFAULT_TIMEOUT = 90.0
 MAX_PACKET = 64 * 1024
 POLL_S = 1.0
 _DINFO_PATH = Path(__file__).resolve().parents[1] / "identity" / "current" / "dinfo.json"
+_DEFAULT_DINFO_PATH = _DINFO_PATH
 _DINFO_MAX_BYTES = 1 << 20
 _SN_MAX = 256
 _DID_MAX_DIGITS = 20
@@ -238,13 +239,19 @@ def quire_response_message(identity: NetapiIdentity) -> dict:
 
 def _dinfo_dict(path: Path | None = None) -> dict:
     """dinfo.json object, or {}. Never logs field values."""
-    data = safeio.read_json_capped(_DINFO_PATH if path is None else path, max_bytes=_DINFO_MAX_BYTES)
+    if path is not None:
+        target = path
+    elif _DINFO_PATH != _DEFAULT_DINFO_PATH:
+        target = _DINFO_PATH
+    else:
+        env_id = (os.environ.get("IDENTITY_DIR") or "").strip()
+        target = (Path(env_id) / "dinfo.json") if env_id else _DINFO_PATH
+    data = safeio.read_json_capped(target, max_bytes=_DINFO_MAX_BYTES)
     return data if isinstance(data, dict) else {}
 
 
-def load_optional_sn(path: Path | None = None) -> str:
-    """String `sn` from dinfo.json, or "". Never logs the value."""
-    sn = _dinfo_dict(path).get("sn")
+def _sn_from_dinfo(doc: dict) -> str:
+    sn = doc.get("sn")
     if not isinstance(sn, str):
         return ""
     sn = sn.strip()
@@ -253,6 +260,11 @@ def load_optional_sn(path: Path | None = None) -> str:
     if any(ord(c) < 32 for c in sn):
         return ""
     return sn
+
+
+def load_optional_sn(path: Path | None = None) -> str:
+    """String `sn` from dinfo.json, or "". Never logs the value."""
+    return _sn_from_dinfo(_dinfo_dict(path))
 
 
 def load_optional_bound(path: Path | None = None) -> bool:
@@ -290,9 +302,8 @@ def load_optional_did(path: Path | None = None) -> str:
     return report_did(_dinfo_dict(path).get("did"))
 
 
-def load_optional_router_name(path: Path | None = None) -> str:
-    """ASCII `routername` from dinfo.json, or "". Never logs."""
-    name = _dinfo_dict(path).get("routername")
+def _router_name_from_dinfo(doc: dict) -> str:
+    name = doc.get("routername")
     if not isinstance(name, str):
         return ""
     name = name.strip()
@@ -301,6 +312,17 @@ def load_optional_router_name(path: Path | None = None) -> str:
     if any(ord(c) < 32 or ord(c) == 127 for c in name):
         return ""
     return name
+
+
+def load_optional_router_name(path: Path | None = None) -> str:
+    """ASCII `routername` from dinfo.json, or "". Never logs."""
+    return _router_name_from_dinfo(_dinfo_dict(path))
+
+
+def load_optional_dinfo(path: Path | None = None) -> tuple[str, bool, str]:
+    """Read `(sn, bound, did)` in one capped `dinfo.json` read. Never logs."""
+    doc = _dinfo_dict(path)
+    return _sn_from_dinfo(doc), (doc.get("bound") is True), report_did(doc.get("did"))
 
 
 def _local_hex(identity: NetapiIdentity, tag: str, n: int) -> str:
@@ -681,19 +703,21 @@ def open_connection(
         sock.settimeout(budget)
         return sock, False
     target = connect_target(host, port)
-    raw = socket.create_connection(target, budget)
+    dial_t = min(budget, 15.0)
+    raw = socket.create_connection(target, dial_t)
     tcp_splice.tune_socket(raw, keepalive=True, nodelay=True)
     if not tls:
         raw.settimeout(budget)
         return raw, True
     try:
-        ss = _mqtt_handshake(raw, target[0], budget)
+        ss = _mqtt_handshake(raw, target[0], dial_t)
     except Exception:
         try:
             raw.close()
         except OSError:
             pass
         raise
+    ss.settimeout(budget)
     return ss, True
 
 
@@ -867,15 +891,25 @@ def run_session(
     sock.sendall(encode_subscribe(SUBSCRIBE_RE_PACKET_ID, re_identity_topic(identity)))
     _read_suback(SUBSCRIBE_RE_PACKET_ID)
     topics = publish_topics(cap_host=cap_host, cap_mac=cap_mac)
-    use_disk_dinfo = sn is None
+    if sn is None or (bound is None and sn is not None):
+        disk_doc = _dinfo_dict() if (sn is None or bound is None or did is None or router_name is None) else {}
+    else:
+        disk_doc = {}
     if sn is None:
-        sn = load_optional_sn()
-    if bound is None:
-        bound = load_optional_bound() if use_disk_dinfo else False
-    if did is None:
-        did = load_optional_did() if use_disk_dinfo else ""
-    if router_name is None:
-        router_name = load_optional_router_name() if use_disk_dinfo else ""
+        sn = _sn_from_dinfo(disk_doc)
+        if bound is None:
+            bound = disk_doc.get("bound") is True
+        if did is None:
+            did = report_did(disk_doc.get("did"))
+        if router_name is None:
+            router_name = _router_name_from_dinfo(disk_doc)
+    else:
+        if bound is None:
+            bound = False
+        if did is None:
+            did = ""
+        if router_name is None:
+            router_name = ""
     desc_msg = description_message(identity, sn=sn, bound=bound, did=did)
     messages = (
         quire_response_message(identity),
@@ -977,6 +1011,7 @@ def run_session(
 
 def _try_disconnect(sock) -> None:
     try:
+        sock.settimeout(1.0)
         sock.sendall(encode_disconnect())
     except OSError:
         pass

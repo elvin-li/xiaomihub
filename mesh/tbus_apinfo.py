@@ -18,6 +18,7 @@ import os
 import socket
 import sys
 import threading
+import time
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -45,6 +46,7 @@ from mesh.backends.xiaomi_cab import (  # noqa: E402
     safe_timeout,
 )
 from loglimit import RateLimitedLog, flush_all, write_line  # noqa: E402
+from net import tcp_splice  # noqa: E402
 import lanplane  # noqa: E402
 
 from mesh.mqtt_whc import (  # noqa: E402
@@ -52,9 +54,8 @@ from mesh.mqtt_whc import (  # noqa: E402
     HARDWARE,
     VERSION,
     _ROUTER_NAME_PLAIN,
-    load_optional_bound,
-    load_optional_did,
-    load_optional_sn,
+    load_optional_did as load_optional_did,
+    load_optional_dinfo,
     report_did,
     validate_connect_target,
 )
@@ -66,8 +67,9 @@ from mesh.tbus_netapi import (  # noqa: E402
 
 TBUS_PORT = DEFAULT_PORT
 DEFAULT_HOST = "192.168.1.202"
-DEFAULT_TIMEOUT = 10.0
+DEFAULT_TIMEOUT = 4.0
 DEFAULT_PERIOD_S = 3.0
+_TARGET_CACHE_TTL_S = 15.0
 MIN_PERIOD_S = 1.0
 MAX_PERIOD_S = 60.0
 _PERIOD_ENV = "XH_TBUS_APINFO_S"
@@ -90,7 +92,7 @@ def log(msg: str) -> None:
     write_line(sys.stderr, f"[tbus-apinfo] {msg}\n")
 
 
-_err_log = RateLimitedLog(log, burst=5, window=60.0)
+_err_log = RateLimitedLog(log, burst=1, window=600.0)
 
 
 def apinfo_timeout(value: object = None) -> float:
@@ -208,14 +210,16 @@ def open_connection(
     port: object = None,
     timeout: object = None,
     sock=None,
+    resolved_target: tuple[str, int] | None = None,
 ):
     """Connected socket, or raise before create_connection when the gate fails."""
     budget = apinfo_timeout(timeout)
     if sock is not None:
         sock.settimeout(budget)
         return sock, False
-    target = connect_target(host, port)
+    target = resolved_target if resolved_target is not None else connect_target(host, port)
     raw = socket.create_connection(target, budget)
+    tcp_splice.tune_socket(raw, keepalive=False, nodelay=True)
     raw.settimeout(budget)
     return raw, True
 
@@ -231,10 +235,13 @@ def send_once(
     bound: bool = False,
     did: object = "",
     frame: bytes | None = None,
+    resolved_target: tuple[str, int] | None = None,
 ) -> None:
     """Wait for the server HELLO, then send one trafficd INVOKE."""
     payload = frame if frame is not None else encode_trafficd_invoke(identity, sn=sn, bound=bound, did=did)
-    conn, owned = open_connection(host=host, port=port, timeout=timeout, sock=sock)
+    conn, owned = open_connection(
+        host=host, port=port, timeout=timeout, sock=sock, resolved_target=resolved_target
+    )
     try:
         hello = read_message(conn)
         if hello is None:
@@ -265,20 +272,31 @@ def run_loop(
     did: object | None = None,
 ) -> int:
     """Send trafficd apinfo, then repeat until `stop` unless `once`."""
-    if sn is None:
-        sn = load_optional_sn()
-    if bound is None:
-        bound = load_optional_bound()
-    if did is None:
-        did = load_optional_did()
+    if sn is None or bound is None or did is None:
+        d_sn, d_bound, d_did = load_optional_dinfo()
+        if sn is None:
+            sn = d_sn
+        if bound is None:
+            bound = d_bound
+        if did is None:
+            did = d_did
     interval = apinfo_period(period)
     frame = encode_trafficd_invoke(identity, sn=sn, bound=bound, did=did)
     injected = sock
     failures = 0
+    cached_target: tuple[str, int] | None = None
+    next_target_at = 0.0
     try:
         while not stop.is_set():
             wait_s = interval
             try:
+                resolved: tuple[str, int] | None = None
+                if injected is None and not once:
+                    now_m = time.monotonic()
+                    if cached_target is None or now_m >= next_target_at:
+                        cached_target = connect_target(host, port)
+                        next_target_at = now_m + _TARGET_CACHE_TTL_S
+                    resolved = cached_target
                 send_once(
                     identity,
                     sock=injected,
@@ -289,14 +307,19 @@ def run_loop(
                     bound=bound,
                     did=did,
                     frame=frame,
+                    resolved_target=resolved,
                 )
+                if failures >= 3:
+                    log(f"CAP:784 succeeds again after {failures} failure(s)")
                 failures = 0
             except Exception as exc:
                 failures += 1
-                _err_log(f"{type(exc).__name__}: {exc}")
+                cached_target = None
+                if once or not isinstance(exc, (TimeoutError, OSError)) or failures >= 3:
+                    _err_log(f"{type(exc).__name__}: {exc}")
                 if once:
                     raise
-                wait_s = min(30.0, interval * (2 ** min(failures, 4)))
+                wait_s = min(30.0, interval * (2 ** min(max(0, failures - 1), 4)))
             injected = None
             if once or stop.is_set():
                 return 0

@@ -490,12 +490,8 @@ def _open_mdns_socket(bind_ip: str) -> socket.socket:
     return sock
 
 
-def _write_negotiated(root: Path, primary: apple_hostd.PeerHub) -> None:
-    apple_hostd._write_negotiated(root, primary, "")
-    try:
-        mdns_advertise._write_production_seen(primary.ip)
-    except Exception:  # noqa: BLE001
-        pass
+def _write_negotiated(root: Path, primary: apple_hostd.PeerHub, prod_host: str = "") -> None:
+    apple_hostd._write_negotiated(root, primary, prod_host)
 
 
 def serve_forever(stop: threading.Event | None = None) -> int:
@@ -524,7 +520,9 @@ def serve_forever(stop: threading.Event | None = None) -> int:
     want_sec = lanplane.open_gate("allow_secondary")
     own_inst = mdns_advertise.instance_name()
     own_mid = mdns_advertise.profile_mid()
-    prod_did = str(hubconf.get("production.did", "") or "").strip()
+    prod_host = str(hubconf.get("production.host", "192.168.1.202") or "").strip()
+    raw_prod_did = str(hubconf.get("production.did", "100000001") or "").strip()
+    prod_did: int | None = int(raw_prod_did) if raw_prod_did.isascii() and raw_prod_did.isdigit() else None
 
     state = NegotiatorState(own_mid=own_mid, own_inst=own_inst, self_ip=bind_ip)
     try:
@@ -540,6 +538,7 @@ def serve_forever(stop: threading.Event | None = None) -> int:
 
     last_written: tuple[str, int, int, str] | None = None
     last_peers_sig: tuple | None = None
+    last_seen_ts = 0.0
     liveness = LivenessTracker()
     last_liveness = 0.0
     probe_lock = threading.Lock()
@@ -581,25 +580,54 @@ def serve_forever(stop: threading.Event | None = None) -> int:
         except OSError:
             pass
 
-    def _reconcile_primary(cur_peers: dict, now_ts: float, *, log_change: bool) -> None:
-        nonlocal own_mid, last_written
+    def _peers_sig(cur_peers: dict) -> tuple:
+        return tuple(
+            (k, cur_peers[k].ip, cur_peers[k].port, cur_peers[k].role_byte, cur_peers[k].priority)
+            for k in sorted(cur_peers)
+        )
+
+    def _sync_peers_and_primary(
+        cur_peers: dict,
+        now_ts: float,
+        *,
+        log_change: bool,
+        force_flush: bool = False,
+    ) -> None:
+        nonlocal own_mid, last_written, last_peers_sig, last_seen_ts
         own_mid = apple_hostd.learn_family_mid(cur_peers, own_mid, prod_did)
         primary = apple_hostd.select_primary(cur_peers, own_mid, own_inst, bind_ip)
+        cur_sig = _peers_sig(cur_peers)
         if primary is not None:
-            grace.note_primary(now_ts)
+            grace.note_winner()
+            grace.reset()
+            if cur_sig != last_peers_sig:
+                last_peers_sig = cur_sig
+                apple_hostd.write_live_peers(root, cur_peers)
             key = (primary.ip, primary.port, primary.did, primary.priority_str)
             if key != last_written:
-                _write_negotiated(root, primary)
+                _write_negotiated(root, primary, prod_host)
                 last_written = key
+                if prod_host and primary.ip == prod_host:
+                    last_seen_ts = now_ts
                 if log_change:
                     log(
                         f"negotiated primary={primary.ip}:{primary.port} "
                         f"inst={primary.instance} did={primary.did} "
                         f"priority={primary.priority_str} role={primary.role_name}"
                     )
-        elif last_written is not None and grace.should_clear(now_ts):
-            last_written = None
-            apple_hostd._clear_negotiated(root)
+            return
+        if not cur_peers and grace.in_startup_hold(now_ts) and not force_flush:
+            return
+        flush_empty = True if force_flush else grace.should_flush_empty(
+            now_ts, had_winner=(last_written is not None)
+        )
+        if flush_empty:
+            if cur_sig != last_peers_sig or force_flush:
+                last_peers_sig = cur_sig
+                apple_hostd.write_live_peers(root, cur_peers)
+            if last_written is not None:
+                last_written = None
+                apple_hostd._clear_negotiated(root)
 
     active_reg: tuple[str, int, str] | None = None
     last_reg_sig: tuple[int, int] | None = None
@@ -675,6 +703,21 @@ def serve_forever(stop: threading.Event | None = None) -> int:
                     except OSError:
                         pass
                     next_query = now + _QUERY_INTERVAL_S
+                if grace.startup_hold_expired(now):
+                    _sync_peers_and_primary(state.peers(), now, log_change=False, force_flush=True)
+                if grace.empty_since is not None and (now - grace.empty_since) >= grace.grace_s:
+                    _sync_peers_and_primary(state.peers(), now, log_change=True)
+                if (
+                    last_written is not None
+                    and prod_host
+                    and last_written[0] == prod_host
+                    and (now - last_seen_ts) >= apple_hostd._SEEN_REFRESH_S
+                ):
+                    try:
+                        mdns_advertise._write_production_seen(prod_host)
+                    except OSError:
+                        pass
+                    last_seen_ts = now
 
             wait_s = 5.0
             if want_sec:
@@ -683,6 +726,12 @@ def serve_forever(stop: threading.Event | None = None) -> int:
                 else:
                     wait_s = min(wait_s, max(0.05, next_query - now))
                 wait_s = min(wait_s, max(0.05, last_liveness + apple_hostd._LIVENESS_POLL_S - now))
+                if grace.startup_until is not None:
+                    wait_s = min(wait_s, max(0.05, grace.startup_until - now))
+                if grace.empty_since is not None:
+                    wait_s = min(wait_s, max(0.05, grace.empty_since + grace.grace_s - now))
+                if last_written is not None and prod_host and last_written[0] == prod_host:
+                    wait_s = min(wait_s, max(0.05, last_seen_ts + apple_hostd._SEEN_REFRESH_S - now))
                 if liveness.pending:
                     wait_s = min(wait_s, 0.5)
 
@@ -713,12 +762,7 @@ def serve_forever(stop: threading.Event | None = None) -> int:
                                 sock.sendto(build_query(qname, qtype), (MDNS_GROUP, MDNS_PORT))
                             except OSError:
                                 pass
-                        cur_peers = state.peers()
-                        cur_sig = tuple((k, cur_peers[k].ip, cur_peers[k].port, cur_peers[k].role_byte, cur_peers[k].priority) for k in sorted(cur_peers))
-                        if cur_sig != last_peers_sig:
-                            last_peers_sig = cur_sig
-                            apple_hostd.write_live_peers(root, cur_peers)
-                        _reconcile_primary(cur_peers, now, log_change=True)
+                        _sync_peers_and_primary(state.peers(), now, log_change=True)
                     if bind_ip and questions:
                         for qname, qtype in questions:
                             if active_reg is not None and (now - last_answer_by_kind.get("central", 0.0)) >= _ANSWER_MIN_GAP_S:
@@ -754,25 +798,13 @@ def serve_forever(stop: threading.Event | None = None) -> int:
                 last_liveness = now
                 state.prune(now)
                 cur_peers = state.peers()
-                cur_sig = tuple(
-                    (k, cur_peers[k].ip, cur_peers[k].port, cur_peers[k].role_byte, cur_peers[k].priority)
-                    for k in sorted(cur_peers)
-                )
-                if cur_sig != last_peers_sig:
-                    last_peers_sig = cur_sig
-                    apple_hostd.write_live_peers(root, cur_peers)
-                    _reconcile_primary(cur_peers, now, log_change=False)
+                if _peers_sig(cur_peers) != last_peers_sig:
+                    _sync_peers_and_primary(cur_peers, now, log_change=False)
                 liveness.check(state, now, _async_probe, _send_query)
             if want_sec and liveness.pending:
                 evicted = liveness.expire(state, now, _send_query)
                 if evicted:
-                    cur_peers = state.peers()
-                    last_peers_sig = tuple(
-                        (k, cur_peers[k].ip, cur_peers[k].port, cur_peers[k].role_byte, cur_peers[k].priority)
-                        for k in sorted(cur_peers)
-                    )
-                    apple_hostd.write_live_peers(root, cur_peers)
-                    _reconcile_primary(cur_peers, now, log_change=True)
+                    _sync_peers_and_primary(state.peers(), now, log_change=True)
     finally:
         try:
             sel.close()

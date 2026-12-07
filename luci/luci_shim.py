@@ -214,6 +214,7 @@ from mesh_view import (  # noqa: E402
 import ble_config  # noqa: E402
 import ha_mqtt  # noqa: E402
 import mesh_role  # noqa: E402
+import offline  # noqa: E402
 import unihome_link  # noqa: E402
 
 def _identity_root(default: Path) -> Path:
@@ -1484,7 +1485,6 @@ def newstatus() -> dict:
     Live 202 includes 2g/5g `passwd`. This box has no radio and must not
     echo CAP wifi secrets, so those objects have ssid only.
     """
-    miot = miio_ot_state()
     info = store_dinfo()
     prof = profile()
     role = ""
@@ -1502,7 +1502,7 @@ def newstatus() -> dict:
         "count": 0,
         "bsd": "1",
         "hardware": {
-            "mac": miot.get("mac") or "",
+            "mac": info.get("mac") or "",
             "platform": (str(info.get("model") or "xiaomi.router.rd08")
                          .rsplit(".", 1)[-1].upper()),
             "version": ROMVERSION,
@@ -1924,7 +1924,7 @@ def mesh_snapshot() -> dict:
             local_mac=local["mac"],
             local_name=local["name"],
             local_model=local["model"],
-            inventory_path=str(inv) if inv.is_file() else None,
+            inventory_path=str(inv),
         )
     except Exception:
         # A corrupt inventory.json must degrade to "just this box", not
@@ -2275,6 +2275,85 @@ def unihome_link_state() -> dict:
         return cfg
 
 
+def _geek_cached_count() -> int:
+    try:
+        lan_dir = str(ROOT / "lan")
+        if lan_dir not in sys.path:
+            sys.path.insert(0, lan_dir)
+        import geek_ui as _gu  # noqa: E402
+
+        return _gu.geek_cached_count()
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _reload_offline_listeners() -> None:
+    for mod_name, fn_name in (("ble_gateway", "reload_offline_keys"),):
+        try:
+            ot_dir = str(ROOT / "ot")
+            if ot_dir not in sys.path:
+                sys.path.insert(0, ot_dir)
+            mod = __import__(mod_name)
+            fn = getattr(mod, fn_name, None)
+            if callable(fn):
+                fn()
+        except Exception:  # noqa: BLE001
+            pass
+    for bridge_fn in (
+        lambda: ha_mqtt.bridge().reload_config(),
+        lambda: unihome_link.server().reload_config(),
+    ):
+        try:
+            bridge_fn()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def offline_keys_state() -> dict:
+    """Public sanitized summary of offline mode, key bundle counts, and Geek cache."""
+    try:
+        return offline.public_offline_summary(geek_cached_count=_geek_cached_count())
+    except Exception:  # noqa: BLE001
+        return {
+            "code": 0,
+            "offline_mode": False,
+            "offline_standalone_primary": False,
+            "geek_auto_login": False,
+            "has_mesh_keys": False,
+            "mesh_keys_source": "",
+            "ble_key_count": 0,
+            "mesh_dev_count": 0,
+            "mesh_rule_count": 0,
+            "catalog_count": 0,
+            "db_present": False,
+            "geek_cached_count": 0,
+        }
+
+
+def save_offline_keys(body: dict) -> dict:
+    """Save offline flags and optionally import or clear local BLE/Mesh keys."""
+    if not isinstance(body, dict):
+        raise ValueError("invalid payload: expected JSON object")
+    cfg_patch: dict[str, object] = {}
+    for k in ("offline_mode", "offline_standalone_primary", "geek_auto_login"):
+        if k in body:
+            cfg_patch[k] = body[k]
+    if cfg_patch:
+        ble_config.save_config(cfg_patch)
+    if _flag(body, "clear_keys"):
+        offline.clear_offline_bundle()
+    elif any(
+        str(body.get(k) or "").strip()
+        for k in ("net_key", "app_key", "iv_index", "import_json")
+    ) or (
+        isinstance(body.get("uni_address"), (int, str))
+        and str(body.get("uni_address") or "").strip() not in ("", "1")
+    ):
+        offline.import_key_payload(body)
+    _reload_offline_listeners()
+    return offline_keys_state()
+
+
 def save_unihome_link(body: dict) -> dict:
     """Validate and persist UniHome fast-link config (0600, never echoes key)."""
     return unihome_link.save_config(body)
@@ -2370,6 +2449,7 @@ IDENTITY_HTML = """<!DOCTYPE html>
     <a href="#sec-ble">蓝牙网关</a>
     <a href="#sec-mesh2">Mesh 2.0</a>
     <a href="#sec-link">UniHome Link</a>
+    <a href="#sec-offline">离线模式</a>
     <a href="#sec-ha">HA MQTT</a>
   </nav>
 </header>
@@ -2602,6 +2682,75 @@ IDENTITY_HTML = """<!DOCTYPE html>
     <p id="ha-msg" class="msg" role="status" aria-live="polite"></p>
   </form>
 </section>
+
+<section class="card" id="sec-offline" aria-labelledby="off-heading">
+  <h2 id="off-heading"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/></svg>离线模式与本地密钥</h2>
+  <p class="hint">脱离小米云纯本地运行：支持扫码一次性拉取蓝牙 <code>beaconkey</code> 与 Mesh 密钥，或离线导入 JSON / ESPHome YAML，支持极客版免输 6 位连接码自动登录。</p>
+  <form id="off-form" action="/api/offline-keys" method="POST" aria-labelledby="off-heading">
+    <div class="switch-row">
+      <input id="off-mode" name="offline_mode" type="checkbox" switch>
+      <label for="off-mode">纯本地离线模式（停止 miio_client 与云端上报，仅本地解密与 HA/UniHome 局域网控制）</label>
+    </div>
+    <div class="switch-row">
+      <input id="off-promote" name="offline_standalone_primary" type="checkbox" switch>
+      <label for="off-promote">离线独立升主（无外部主中枢时本地自签证书并拉起自动化与极客版服务）</label>
+    </div>
+    <div class="switch-row">
+      <input id="off-geek-auto" name="geek_auto_login" type="checkbox" switch>
+      <label for="off-geek-auto">极客版免输 6 位连接码自动登录（从本地 MIPS 实时获取连接码并自动完成 EC-JPAKE 握手）</label>
+    </div>
+    <fieldset>
+      <legend>扫码拉取账号密钥（用后即焚，不保存云端 Token）</legend>
+      <div class="row">
+        <div class="field">
+          <label for="off-region">区域（cn / de / us / sg）</label>
+          <input id="off-region" name="region" type="text" maxlength="8" value="cn" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+        </div>
+        <button type="button" id="off-qr-btn" class="end">扫码获取蓝牙/Mesh密钥</button>
+        <button type="button" id="off-passcode-btn" class="end">获取极客版本地连接码</button>
+        <button type="button" id="off-ota-btn" class="end">应用本地固件包更新</button>
+      </div>
+      <div id="off-qr-box" hidden>
+        <canvas id="off-qr-canvas" width="196" height="196"></canvas>
+      </div>
+    </fieldset>
+    <fieldset>
+      <legend>手动 / 离线粘贴密钥包（支持原生 JSON、token-extractor 或 ESPHome bindkey）</legend>
+      <div class="grid-2">
+        <div class="field">
+          <label for="off-netkey">Mesh NetKey（32 位 hex，留空不变）</label>
+          <input id="off-netkey" name="net_key" type="password" maxlength="32" autocomplete="new-password">
+        </div>
+        <div class="field">
+          <label for="off-appkey">Mesh AppKey（32 位 hex，留空不变）</label>
+          <input id="off-appkey" name="app_key" type="password" maxlength="32" autocomplete="new-password">
+        </div>
+        <div class="field">
+          <label for="off-iv">IV Index（默认 00000000）</label>
+          <input id="off-iv" name="iv_index" type="text" maxlength="10" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+        </div>
+        <div class="field">
+          <label for="off-uni">本地控制单播地址（1–32767）</label>
+          <input id="off-uni" name="uni_address" type="number" inputmode="numeric" min="1" max="32767" step="1" value="1">
+        </div>
+        <div class="field full">
+          <label for="off-json">批量导入 JSON / ESPHome bindkey 文本（0600 保存，绝不回显）</label>
+          <input id="off-json" name="import_json" type="text" maxlength="524288" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+        </div>
+      </div>
+      <label class="check" for="off-clear">
+        <input id="off-clear" name="clear_keys" type="checkbox">
+        保存时清空已导入的本地离线密钥包
+      </label>
+    </fieldset>
+    <p class="status" id="off-status" role="status" aria-live="polite"></p>
+    <div class="row">
+      <button class="primary" type="submit" id="off-save">保存离线设置并应用密钥</button>
+      <button type="button" id="off-reload">刷新离线状态</button>
+    </div>
+    <p id="off-msg" class="msg" role="status" aria-live="polite"></p>
+  </form>
+</section>
 </div>
 
 <script>
@@ -2685,7 +2834,7 @@ function meshLine(s) {
 function renderBleStatus(b) {
   const st = b.status || {};
   const bleText = b.enabled
-    ? ('普通蓝牙: ' + (st.running ? (st.connected ? '运行中（已连 miio_client）' : '运行中（等待 miio_client）') : '启动中') +
+    ? ('普通蓝牙: ' + (st.running ? (st.connected ? '运行中（已连 miio_client）' : (st.offline_mode ? '运行中（纯本地离线模式）' : '运行中（等待 miio_client）')) : '启动中') +
        ' · 已授权 ' + (st.authed_count || 0) + ' 个子设备 · 事件 ' + (st.events_sent || 0) +
        ' · 心跳 ' + (st.keepalives_sent || 0) +
        ' · 扫描器 ' + (st.scanner_active ? ('在线 (转发 ' + (st.scanner_frames_tx || 0) + ' 帧)') :
@@ -2698,7 +2847,7 @@ function renderBleStatus(b) {
     meshText += ' · 附近待入网 ' + st.mesh_unprov_count + ' 台';
   }
   if (b.mesh_enabled) {
-    const keyPart = st.mesh_keys_ready ? '密钥已就绪' : '等待云端密钥';
+    const keyPart = st.mesh_keys_ready ? '密钥已就绪' : (st.offline_mode ? '等待导入本地密钥' : '等待云端密钥');
     const proxyPart = st.mesh_proxy_connected
       ? ('GATT 代理已连接 (' + (st.mesh_proxy_rssi || 0) + ' dBm)')
       : ('未连接代理 (发现 ' + (st.mesh_proxy_count || 0) + ' 个本家候选)');
@@ -3094,10 +3243,232 @@ $('#link-form').addEventListener('submit', async (ev) => {
   }
 });
 
+let _qrTimer = null;
+function renderOff(j) {
+  $('#off-mode').checked = !!j.offline_mode;
+  $('#off-promote').checked = !!j.offline_standalone_primary;
+  $('#off-geek-auto').checked = !!j.geek_auto_login;
+  syncSwitchAria();
+  $('#off-status').textContent = '离线模式: ' + (j.offline_mode ? '已开启' : '未开启') +
+    ' · 独立升主: ' + (j.offline_standalone_primary ? '开' : '关') +
+    ' · 极客免码: ' + (j.geek_auto_login ? '开' : '关') +
+    ' · Mesh密钥: ' + (j.has_mesh_keys ? ('就绪 (' + (j.mesh_keys_source || 'local') + ')') : '无') +
+    ' · BLE密钥 ' + (j.ble_key_count || 0) + ' 条 · Mesh节点 ' + (j.mesh_dev_count || 0) +
+    ' · 规则 ' + (j.mesh_rule_count || 0) + ' · 目录 ' + (j.catalog_count || 0) +
+    ' · bt_db: ' + (j.db_present ? '有' : '无') + ' · 极客缓存: ' + (j.geek_cached_count || 0) +
+    ' · 固件: ' + (j.pack_version || '未安装') + (j.ota_staged ? ' (待更新包已就绪)' : '');
+}
+
+async function loadOff() {
+  const j = await (await fetch('/api/offline-keys')).json();
+  renderOff(j);
+}
+
+function drawQrRows(rows) {
+  const cv = $('#off-qr-canvas');
+  const ctx = cv.getContext('2d');
+  const n = rows.length;
+  const pad = 4;
+  const total = n + pad * 2;
+  const scale = Math.max(1, Math.floor(cv.width / total));
+  const size = total * scale;
+  cv.width = size;
+  cv.height = size;
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, size, size);
+  ctx.fillStyle = '#000';
+  for (let y = 0; y < n; y++) {
+    const row = rows[y];
+    for (let x = 0; x < row.length; x++) {
+      if (row[x] === '1') ctx.fillRect((x + pad) * scale, (y + pad) * scale, scale, scale);
+    }
+  }
+  $('#off-qr-box').hidden = false;
+}
+
+async function pollQr(sid, left) {
+  if (left <= 0) {
+    $('#off-msg').className = 'err';
+    $('#off-msg').textContent = '扫码超时，请重新生成二维码。';
+    $('#off-qr-box').hidden = true;
+    return;
+  }
+  try {
+    const r = await fetch(apiUrl('/api/offline-qr'), {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({action: 'poll', session_id: sid}),
+    });
+    const j = await r.json();
+    if (!r.ok || j.status === 'expired' || j.status === 'error') {
+      $('#off-msg').className = 'err';
+      $('#off-msg').textContent = j.error || j.msg || '扫码拉取失败';
+      $('#off-qr-box').hidden = true;
+      return;
+    }
+    if (j.status === 'synced') {
+      $('#off-qr-box').hidden = true;
+      $('#off-msg').className = 'ok';
+      $('#off-msg').textContent = '已一次性提取 BLE 密钥 ' + (j.ble_key_count || 0) + ' 条，Mesh 设备 ' + (j.mesh_dev_count || 0) + ' 个，云端凭据已销毁。';
+      loadOff().catch(() => {});
+      loadBle().catch(() => {});
+      return;
+    }
+    _qrTimer = setTimeout(() => pollQr(sid, left - 1), 2200);
+  } catch (e) {
+    $('#off-msg').className = 'err';
+    $('#off-msg').textContent = String(e);
+  }
+}
+
+$('#off-reload').addEventListener('click', () => loadOff().catch(() => {}));
+
+$('#off-qr-btn').addEventListener('click', async () => {
+  clearTimeout(_qrTimer);
+  const btn = $('#off-qr-btn');
+  btn.disabled = true;
+  $('#off-msg').className = '';
+  $('#off-msg').textContent = '获取小米扫码登录二维码中…';
+  try {
+    const r = await fetch(apiUrl('/api/offline-qr'), {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({action: 'start', region: ($('#off-region').value || 'cn').trim()}),
+    });
+    const j = await r.json();
+    if (j.code === 401) {
+      $('#off-msg').className = 'err';
+      $('#off-msg').textContent = '需要管理密码解锁后才能发起扫码拉取。';
+      promptAuth('请先输入管理密码解锁。');
+      return;
+    }
+    if (r.ok && j.code === 0 && j.qr_rows && j.session_id) {
+      drawQrRows(j.qr_rows);
+      $('#off-msg').className = 'ok';
+      $('#off-msg').textContent = '请用米家/小米账号扫码确认（完成后仅保存本地密钥）。';
+      _qrTimer = setTimeout(() => pollQr(j.session_id, 60), 2000);
+    } else {
+      $('#off-msg').className = 'err';
+      $('#off-msg').textContent = j.error || j.msg || '获取二维码失败';
+    }
+  } catch (e) {
+    $('#off-msg').className = 'err';
+    $('#off-msg').textContent = String(e);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('#off-passcode-btn').addEventListener('click', async () => {
+  const btn = $('#off-passcode-btn');
+  btn.disabled = true;
+  $('#off-msg').className = '';
+  $('#off-msg').textContent = '读取本地极客版连接码…';
+  try {
+    const r = await fetch(apiUrl('/api/geek-passcode'), { method: 'POST' });
+    const j = await r.json();
+    if (j.code === 401) {
+      $('#off-msg').className = 'err';
+      $('#off-msg').textContent = '需要管理密码解锁后才能查看连接码。';
+      promptAuth('请先输入管理密码解锁。');
+      return;
+    }
+    if (r.ok && j.code === 0 && j.passcode) {
+      $('#off-msg').className = 'ok';
+      $('#off-msg').textContent = '极客版 6 位连接码: ' + j.passcode + (j.url ? (' · 地址 ' + j.url) : '');
+    } else {
+      $('#off-msg').className = 'err';
+      $('#off-msg').textContent = j.error || j.msg || '未获取到连接码';
+    }
+  } catch (e) {
+    $('#off-msg').className = 'err';
+    $('#off-msg').textContent = String(e);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('#off-ota-btn').addEventListener('click', async () => {
+  const btn = $('#off-ota-btn');
+  btn.disabled = true;
+  $('#off-msg').className = '';
+  $('#off-msg').textContent = '提交本地固件包更新请求…';
+  try {
+    const r = await fetch(apiUrl('/api/offline-ota'), { method: 'POST' });
+    const j = await r.json();
+    if (j.code === 401) {
+      $('#off-msg').className = 'err';
+      $('#off-msg').textContent = '需要管理密码解锁后才能应用固件更新。';
+      promptAuth('请先输入管理密码解锁。');
+      return;
+    }
+    const ok = r.ok && j.code === 0;
+    $('#off-msg').className = ok ? 'ok' : 'err';
+    $('#off-msg').textContent = ok
+      ? ('已安排本地 OTA 更新（当前版本 ' + (j.pack_version || '未安装') + '），容器将自动验签替换并重启生效。')
+      : (j.error || j.msg || '未找到可应用的本地固件包');
+  } catch (e) {
+    $('#off-msg').className = 'err';
+    $('#off-msg').textContent = String(e);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('#off-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const btn = $('#off-save');
+  const payload = {
+    offline_mode: $('#off-mode').checked,
+    offline_standalone_primary: $('#off-promote').checked,
+    geek_auto_login: $('#off-geek-auto').checked,
+    net_key: $('#off-netkey').value.trim(),
+    app_key: $('#off-appkey').value.trim(),
+    iv_index: $('#off-iv').value.trim(),
+    uni_address: Number($('#off-uni').value || 1),
+    import_json: $('#off-json').value.trim(),
+    clear_keys: $('#off-clear').checked,
+  };
+  btn.disabled = true;
+  $('#off-msg').className = '';
+  $('#off-msg').textContent = '保存离线配置中…';
+  try {
+    const r = await fetch(apiUrl('/api/offline-keys'), {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    const j = await r.json();
+    if (j.code === 401) {
+      $('#off-msg').className = 'err';
+      $('#off-msg').textContent = '需要管理密码解锁后才能保存离线配置。';
+      promptAuth('请先输入管理密码解锁。');
+      return;
+    }
+    const ok = r.ok && !j.error;
+    $('#off-msg').className = ok ? 'ok' : 'err';
+    $('#off-msg').textContent = ok ? '已保存并即时热重载离线密钥。' : (j.error || j.msg || '保存失败');
+    if (ok) {
+      $('#off-netkey').value = '';
+      $('#off-appkey').value = '';
+      $('#off-json').value = '';
+      $('#off-clear').checked = false;
+      renderOff(j);
+      scheduleReload('ble', loadBle, 1500);
+    }
+  } catch (e) {
+    $('#off-msg').className = 'err';
+    $('#off-msg').textContent = String(e);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 load().catch(() => {});
 loadBle().catch(() => {});
 loadLink().catch(() => {});
 loadHa().catch(() => {});
+loadOff().catch(() => {});
 </script>
 </body>
 </html>
@@ -3135,6 +3506,7 @@ def identity_page(msg: str = "", ok: bool | None = None) -> str | bytes:
 
 _HOME_HTML_BYTES = HOME_HTML.encode("utf-8")
 _IDENTITY_HTML_BYTES = IDENTITY_HTML.encode("utf-8")
+_IDENTITY_HTML_GZIP = gzip.compress(_IDENTITY_HTML_BYTES, compresslevel=6)
 
 
 # Fixed, pure-ASCII body for a payload that cannot be encoded at all. Same
@@ -3181,7 +3553,7 @@ def reply_bytes(payload: dict) -> bytes | None:
     """
     for ascii_only in (False, True):
         try:
-            text = json.dumps(payload, ensure_ascii=ascii_only, allow_nan=False)
+            text = json.dumps(payload, ensure_ascii=ascii_only, allow_nan=False, separators=(",", ":"))
         except (TypeError, ValueError, RecursionError):
             return None
         try:
@@ -3384,7 +3756,10 @@ class Handler(BaseHTTPRequestHandler):
             and content_type.startswith(("text/", "application/json"))
             and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
         ):
-            gz = gzip.compress(raw, compresslevel=6)
+            if raw is _IDENTITY_HTML_BYTES:
+                gz = _IDENTITY_HTML_GZIP
+            else:
+                gz = gzip.compress(raw, compresslevel=6)
             if len(gz) < len(raw):
                 raw = gz
                 send_gzip = True
@@ -3661,6 +4036,73 @@ class Handler(BaseHTTPRequestHandler):
         code = 200 if ok else 400
         self._json({"code": 0 if ok else 400, "ok": ok, "msg": reason}, code=code)
 
+    def _offline_keys_save(self, tok: str, body: dict) -> None:
+        if self._deny_identity_write(tok):
+            return
+        try:
+            state = save_offline_keys(body)
+        except ValueError as exc:
+            msg = str(exc)
+            self._json({"code": 400, "error": msg, "msg": msg}, code=400)
+            return
+        except OSError as exc:
+            msg = f"offline keys could not be saved: {exc}"
+            access_log(msg)
+            self._json({"code": 503, "error": msg, "msg": msg}, code=503)
+            return
+        log("offline mode/keys updated via luci shim")
+        self._json(state)
+
+    def _offline_qr(self, tok: str, body: dict) -> None:
+        if self._deny_identity_write(tok):
+            return
+        action = str(body.get("action") or "").strip().lower()
+        if action == "start":
+            try:
+                res = offline.start_qr_login(str(body.get("region") or "cn"))
+            except ValueError as exc:
+                msg = str(exc)
+                self._json({"code": 400, "error": msg, "msg": msg}, code=400)
+                return
+            except Exception as exc:  # noqa: BLE001
+                msg = f"qr login start failed: {type(exc).__name__}: {exc}"
+                self._json({"code": 502, "error": msg, "msg": msg}, code=502)
+                return
+            self._json(res)
+            return
+        if action == "poll":
+            res = offline.poll_qr_and_sync(str(body.get("session_id") or ""))
+            if res.get("status") == "synced":
+                _reload_offline_listeners()
+                log("offline keys synced via one-shot QR login")
+            status = 200 if res.get("code", 0) == 0 else (404 if res.get("code") == 404 else 502)
+            self._json(res, code=status)
+            return
+        self._json({"code": 400, "error": "invalid action: expected start or poll"}, code=400)
+
+    def _geek_passcode(self, tok: str) -> None:
+        if self._deny_identity_write(tok):
+            return
+        res = offline.request_geek_passcode()
+        self._json(res, code=200 if res.get("code") == 0 else 503)
+
+    def _offline_ota(self, tok: str) -> None:
+        if self._deny_identity_write(tok):
+            return
+        try:
+            res = offline.trigger_local_ota()
+        except ValueError as exc:
+            msg = str(exc)
+            self._json({"code": 400, "error": msg, "msg": msg}, code=400)
+            return
+        except OSError as exc:
+            msg = f"offline OTA trigger failed: {exc}"
+            access_log(msg)
+            self._json({"code": 503, "error": msg, "msg": msg}, code=503)
+            return
+        log("scheduled offline/local firmware OTA via luci shim")
+        self._json(res)
+
     # 202 answers HTTP 200 + code 401 for anything without a stok,
     # including paths that do not exist. Mirror that exactly.
     def _unauthorized(self) -> None:
@@ -3862,6 +4304,9 @@ class Handler(BaseHTTPRequestHandler):
         if api == "api/unihome-link" and not via_luci:
             self._json(unihome_link_state())
             return
+        if api == "api/offline-keys" and not via_luci:
+            self._json(offline_keys_state())
+            return
         if not stok_valid(tok):
             self._unauthorized()
             return
@@ -3941,6 +4386,18 @@ class Handler(BaseHTTPRequestHandler):
             return
         if api == "api/ha-mesh-cmd" and not via_luci:
             self._ha_mesh_cmd(tok, body)
+            return
+        if api == "api/offline-keys" and not via_luci:
+            self._offline_keys_save(tok, body)
+            return
+        if api == "api/offline-qr" and not via_luci:
+            self._offline_qr(tok, body)
+            return
+        if api == "api/geek-passcode" and not via_luci:
+            self._geek_passcode(tok)
+            return
+        if api == "api/offline-ota" and not via_luci:
+            self._offline_ota(tok)
             return
         if not stok_valid(tok):
             self._unauthorized()
@@ -4300,6 +4757,8 @@ def install_sigterm_handler(httpd: ThreadingHTTPServer):
     carried on with rather than refused. main() closes the listener either
     way, which is the part that was missing.
     """
+    if threading.current_thread() is not threading.main_thread():
+        return None
     stopping = threading.Event()
 
     def handler(signum, frame):  # noqa: ARG001 - signal API signature

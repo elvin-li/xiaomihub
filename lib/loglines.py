@@ -180,10 +180,28 @@ class _DiskLog:
             return
         self._next_check = now + self.check_s
         try:
-            size = os.fstat(self._open()).st_size
+            fd_st = os.fstat(self._open())
         except OSError:
             return
-        if size <= self.cap:
+        try:
+            path_st = os.stat(self.path)
+            stale = (
+                (path_st.st_dev, path_st.st_ino) != (fd_st.st_dev, fd_st.st_ino)
+                or path_st.st_size < fd_st.st_size
+            )
+        except FileNotFoundError:
+            stale = True
+        except OSError:
+            stale = False
+        if stale:
+            # External truncation or replacement leaves a stale fd offset whose next
+            # O_APPEND write creates a sparse NUL hole (notably on VirtioFS).
+            self._fd = self._close_fd()
+            try:
+                fd_st = os.fstat(self._open())
+            except OSError:
+                return
+        if fd_st.st_size <= self.cap:
             return
         try:
             os.replace(self.path, self.path + ".1")
@@ -282,6 +300,48 @@ class _DiskLog:
             self._crash_fd = -1
 
 
+class _TeeBuffer:
+    """Binary stream proxy so ``sys.stdout.buffer.write(...)`` reaches ``Tee``."""
+
+    def __init__(self, tee) -> None:
+        self._tee = tee
+
+    def write(self, data) -> int:
+        raw = bytes(data)
+        orig_exc = None
+        orig = self._tee._orig
+        orig_buf = getattr(orig, "buffer", None) if orig is not None else None
+        if orig_buf is not None:
+            try:
+                orig_buf.write(raw)
+            except (OSError, ValueError) as exc:
+                orig_exc = exc
+        self._tee._ingest(raw.decode("utf-8", "backslashreplace"))
+        if orig_exc is not None:
+            raise orig_exc
+        return len(raw)
+
+    def flush(self) -> None:
+        self._tee.flush()
+
+    def fileno(self) -> int:
+        orig = self._tee._orig
+        orig_buf = getattr(orig, "buffer", None) if orig is not None else None
+        if orig_buf is not None:
+            return orig_buf.fileno()
+        return self._tee.fileno()
+
+    def writable(self) -> bool:
+        return True
+
+    def __getattr__(self, name):
+        orig = self._tee._orig
+        orig_buf = getattr(orig, "buffer", None) if orig is not None else None
+        if orig_buf is None:
+            raise AttributeError(name)
+        return getattr(orig_buf, name)
+
+
 class Tee:
     """A text stream that fans each complete line out. Replaces sys.stdout/stderr."""
 
@@ -294,19 +354,10 @@ class Tee:
         )
         self._lock = threading.Lock()
         self._partial = ""
+        self._buf = None
         self.errors = getattr(original, "errors", "strict")
 
-    # -- stream protocol -------------------------------------------------
-    def write(self, text) -> int:
-        if not isinstance(text, str):
-            raise TypeError("write() argument must be str, not %s" % type(text).__name__)
-        n = len(text)
-        orig_exc = None
-        if self._orig is not None:
-            try:
-                self._orig.write(text)
-            except (OSError, ValueError) as exc:
-                orig_exc = exc
+    def _ingest(self, text: str) -> None:
         with self._lock:
             if not self._partial and text.endswith("\n") and text.find("\n") == len(text) - 1:
                 self._line(text)
@@ -319,6 +370,19 @@ class Tee:
                 elif len(self._partial) > _MAX_LINE * 4:
                     self._line(self._partial + "\n")
                     self._partial = ""
+
+    # -- stream protocol -------------------------------------------------
+    def write(self, text) -> int:
+        if not isinstance(text, str):
+            raise TypeError("write() argument must be str, not %s" % type(text).__name__)
+        n = len(text)
+        orig_exc = None
+        if self._orig is not None:
+            try:
+                self._orig.write(text)
+            except (OSError, ValueError) as exc:
+                orig_exc = exc
+        self._ingest(text)
         if orig_exc is not None:
             raise orig_exc
         return n
@@ -384,7 +448,9 @@ class Tee:
 
     @property
     def buffer(self):
-        return self._orig.buffer
+        if self._buf is None:
+            self._buf = _TeeBuffer(self)
+        return self._buf
 
     def __getattr__(self, name):
         # Only reached for names the Tee does not define.

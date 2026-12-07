@@ -230,7 +230,10 @@ def _label(value: Any) -> str:
     """
     if isinstance(value, (dict, list, tuple, set, frozenset)):
         return ""
-    return _LABEL_CTRL_RE.sub("", _str(value)).strip()[:_MAX_LABEL]
+    s = _str(value)
+    if not s.isprintable():
+        s = _LABEL_CTRL_RE.sub("", s).strip()
+    return s[:_MAX_LABEL]
 
 
 # Longest ip/parent value a row keeps. A dotted quad is 15 characters, an IPv6
@@ -259,7 +262,10 @@ def _addr(value: Any) -> str:
     """
     if isinstance(value, (dict, list, tuple, set, frozenset)):
         return ""
-    return _LABEL_CTRL_RE.sub("", _str(value)).strip()[:_MAX_ADDR]
+    s = _str(value)
+    if not s.isprintable():
+        s = _LABEL_CTRL_RE.sub("", s).strip()
+    return s[:_MAX_ADDR]
 
 
 def _int(value: Any, default: int = 0) -> int:
@@ -478,29 +484,27 @@ def flatten_topo(graph: dict) -> list[dict]:
         ip = _addr(node.get("ip") or node.get("onip"))
         if ip:
             out.append(
-                _drop_secrets(
-                    {
-                        "ip": ip,
-                        # _label, not _str: this graph is an HTTP body from the
-                        # gateway, and these fields become columns of the
-                        # `xh devices` table. See _label().
-                        "name": _label(
-                            node.get("name") or node.get("hostname") or node.get("locale")
-                        ),
-                        "locale": _label(node.get("locale")),
-                        "hardware": _label(node.get("hardware") or node.get("model")),
-                        "link_type": _label(node.get("link_type")),
-                        "onlines": _int(node.get("onlines")),
-                        "isap": 1,
-                        "source": "topo",
-                        "parent": parent_ip,
-                        "mac": _str(node.get("mac")).lower(),
-                        "online": 1,
-                        "model": _label(node.get("hardware") or node.get("model")),
-                        "did": _str(node.get("did") or node.get("device_id")),
-                        "hostname": _label(node.get("hostname") or node.get("name")),
-                    }
-                )
+                {
+                    "ip": ip,
+                    # _label, not _str: this graph is an HTTP body from the
+                    # gateway, and these fields become columns of the
+                    # `xh devices` table. See _label().
+                    "name": _label(
+                        node.get("name") or node.get("hostname") or node.get("locale")
+                    ),
+                    "locale": _label(node.get("locale")),
+                    "hardware": _label(node.get("hardware") or node.get("model")),
+                    "link_type": _label(node.get("link_type")),
+                    "onlines": _int(node.get("onlines")),
+                    "isap": 1,
+                    "source": "topo",
+                    "parent": parent_ip,
+                    "mac": _str(node.get("mac")).lower(),
+                    "online": 1,
+                    "model": _label(node.get("hardware") or node.get("model")),
+                    "did": _str(node.get("did") or node.get("device_id")),
+                    "hostname": _label(node.get("hostname") or node.get("name")),
+                }
             )
         leafs = node.get("leafs") or node.get("leaf") or []
         if isinstance(leafs, dict):
@@ -558,21 +562,19 @@ def from_cap_devicelist(body: dict) -> list[dict]:
         name = _label(item.get("name") or item.get("hostname"))
         hostname = _label(item.get("hostname") or item.get("name"))
         out.append(
-            _drop_secrets(
-                {
-                    "mac": mac,
-                    "ip": ip,
-                    "onip": ip,
-                    "name": name,
-                    "hostname": hostname,
-                    "online": _online_flag(item.get("online")),
-                    "isap": _int(item.get("isap"), 0),
-                    "parent": _addr(item.get("parent")),
-                    "source": "cap",
-                    "did": _str(item.get("did") or item.get("device_id")),
-                    "model": _label(item.get("model") or item.get("hardware")),
-                }
-            )
+            {
+                "mac": mac,
+                "ip": ip,
+                "onip": ip,
+                "name": name,
+                "hostname": hostname,
+                "online": _online_flag(item.get("online")),
+                "isap": _int(item.get("isap"), 0),
+                "parent": _addr(item.get("parent")),
+                "source": "cap",
+                "did": _str(item.get("did") or item.get("device_id")),
+                "model": _label(item.get("model") or item.get("hardware")),
+            }
         )
     return out
 
@@ -603,28 +605,26 @@ def from_inventory(payload: dict) -> list[dict]:
         # same two fields of the same file this way. See _label().
         model = _label(item.get("model") or item.get("spec_type") or item.get("type"))
         out.append(
-            _drop_secrets(
-                {
-                    "did": did,
-                    # `hostname` is the one alias of this field that only
-                    # lib/mesh_view.py read, so a hostname-keyed inventory.json
-                    # named the router in the shim's mesh list and left the
-                    # `xh devices` name column blank for the same device. The
-                    # three readers of this file now take the same aliases for
-                    # every field they share; see lib/mesh_view.py _INV_NAME.
-                    "name": _label(item.get("name") or item.get("hostname")
-                                   or item.get("localName")
-                                   or item.get("local_name")),
-                    "model": model,
-                    "online": _online_flag(
-                        item.get("online") if "online" in item else item.get("isOnline")
-                    ),
-                    "source": "inventory",
-                    "ip": _addr(item.get("ip") or item.get("localIp") or item.get("local_ip")),
-                    "mac": _str(item.get("mac") or item.get("macAddress")).lower(),
-                    "isap": 1 if model.startswith("xiaomi.router.") else 0,
-                }
-            )
+            {
+                "did": did,
+                # `hostname` is the one alias of this field that only
+                # lib/mesh_view.py read, so a hostname-keyed inventory.json
+                # named the router in the shim's mesh list and left the
+                # `xh devices` name column blank for the same device. The
+                # three readers of this file now take the same aliases for
+                # every field they share; see lib/mesh_view.py _INV_NAME.
+                "name": _label(item.get("name") or item.get("hostname")
+                               or item.get("localName")
+                               or item.get("local_name")),
+                "model": model,
+                "online": _online_flag(
+                    item.get("online") if "online" in item else item.get("isOnline")
+                ),
+                "source": "inventory",
+                "ip": _addr(item.get("ip") or item.get("localIp") or item.get("local_ip")),
+                "mac": _str(item.get("mac") or item.get("macAddress")).lower(),
+                "isap": 1 if model.startswith("xiaomi.router.") else 0,
+            }
         )
     return out
 
@@ -656,7 +656,7 @@ def from_miio(devices: list[dict]) -> list[dict]:
             "source": "miio",
             "online": 1,
         }
-        out.append(_drop_secrets(row))
+        out.append(row)
     return out
 
 
@@ -1282,9 +1282,10 @@ def save(payload: dict, path: Path | None = None) -> Path:
     dest = path or STORE_PATH
     dest.parent.mkdir(parents=True, exist_ok=True)
     _sweep_stale_tmp(dest.parent)
-    clean = _drop_secrets(dict(payload)) if isinstance(payload, dict) else {}
-    if isinstance(clean.get("devices"), list):
-        clean["devices"] = [_drop_secrets(d) for d in clean["devices"] if isinstance(d, dict)]
+    raw = dict(payload) if isinstance(payload, dict) else {}
+    if isinstance(raw.get("devices"), list):
+        raw["devices"] = [d for d in raw["devices"] if isinstance(d, dict)]
+    clean = _drop_secrets(raw)
     # default=str keeps one odd value (Path, set, ...) from failing the whole
     # snapshot; tmp + os.replace means readers never see a truncated file.
     text = _dump_snapshot(clean)

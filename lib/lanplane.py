@@ -116,9 +116,10 @@ def bind_addr(name: str, key: str = "miio_bind") -> str:
 
 
 def why_closed(name: str) -> str:
-    if not enabled():
+    sec = _section()
+    if not _flag_in(sec, "enabled"):
         return "lan_plane.enabled is false in hub.yaml"
-    if not flag(name):
+    if not _flag_in(sec, name):
         return f"lan_plane.{name} is false in hub.yaml"
     return ""
 

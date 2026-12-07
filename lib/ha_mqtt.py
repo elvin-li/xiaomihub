@@ -92,7 +92,7 @@ def config_path() -> Path:
 
 
 _DEVINFO_CACHE_LOCK = threading.Lock()
-_DEVINFO_CACHE_KEY: tuple[str, int, int] | None = None
+_DEVINFO_CACHE_KEY: tuple | None = None
 _DEVINFO_CACHE_DATA: dict[str, dict[str, object]] = {}
 
 
@@ -195,80 +195,90 @@ def _unquote_devinfo(val: object, max_len: int = 128) -> str:
 def load_devinfo_catalog(
     db_path: Path | None = None,
 ) -> tuple[tuple[int, int] | None, dict[str, dict[str, object]]]:
-    """Read non-secret device metadata (name, room, model, pdid, urn, connect_type, online) from devInfo.db."""
+    """Read non-secret device metadata (name, room, model, pdid, urn, connect_type, online)."""
     global _DEVINFO_CACHE_KEY, _DEVINFO_CACHE_DATA
+    from offline import store as offline_store  # noqa: E402
+
+    off_sig = offline_store.bundle_stat_sig()
     path = db_path if db_path is not None else devinfo_db_path()
-    if path is None:
-        return None, {}
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return None, {}
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        return None, {}
-    stat_sig = (int(st.st_mtime_ns), int(st.st_size))
-    cache_key = (str(path), stat_sig[0], stat_sig[1])
+    db_sig: tuple[int, int] | None = None
+    if path is not None:
+        try:
+            st = os.lstat(path)
+            if not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode):
+                db_sig = (int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            db_sig = None
+
+    cache_key = (str(path or ""), db_sig, off_sig)
     with _DEVINFO_CACHE_LOCK:
         if _DEVINFO_CACHE_KEY == cache_key:
-            return stat_sig, dict(_DEVINFO_CACHE_DATA)
-    try:
-        import sqlite3
-    except ImportError:
-        return None, {}
-    uri = f"file:{urllib.parse.quote(str(path))}?mode=ro"
+            return db_sig, dict(_DEVINFO_CACHE_DATA)
+
     out: dict[str, dict[str, object]] = {}
-    try:
-        conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+    if path is not None and db_sig is not None:
         try:
-            rows = conn.execute(
-                "SELECT did, dev_name, room_name, model, pdid, urn, connect_type, online "
-                "FROM device_v4 LIMIT 2048"
-            ).fetchall()
-        finally:
-            conn.close()
-    except sqlite3.Error:
-        return None, {}
-    for row in rows:
-        did = _unquote_devinfo(row[0], 64)
-        if not did:
+            import sqlite3
+        except ImportError:
+            sqlite3 = None  # type: ignore[assignment]
+        if sqlite3 is not None:
+            uri = f"file:{urllib.parse.quote(str(path))}?mode=ro"
+            try:
+                conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+                try:
+                    rows = conn.execute(
+                        "SELECT did, dev_name, room_name, model, pdid, urn, connect_type, online "
+                        "FROM device_v4 LIMIT 2048"
+                    ).fetchall()
+                finally:
+                    conn.close()
+            except sqlite3.Error:
+                rows = []
+            for row in rows:
+                did = _unquote_devinfo(row[0], 64)
+                if not did:
+                    continue
+                pdid_s = _unquote_devinfo(row[4], 16)
+                ct_s = _unquote_devinfo(row[6], 8)
+                onl_s = _unquote_devinfo(row[7], 8).lower()
+                online: bool | None = True if onl_s in _TRUE_FLAGS else (False if onl_s in _FALSE_FLAGS else None)
+                out[did] = {
+                    "did": did,
+                    "name": _unquote_devinfo(row[1], 128),
+                    "room": _unquote_devinfo(row[2], 64),
+                    "model": _unquote_devinfo(row[3], 128),
+                    "pdid": int(pdid_s) if pdid_s.isdigit() else 0,
+                    "urn": _unquote_devinfo(row[5], 128),
+                    "connect_type": int(ct_s) if ct_s.isdigit() else -1,
+                    "online": online,
+                }
+
+    off_cat = offline_store.load_offline_catalog()
+    for did, meta in off_cat.items():
+        if did in out:
             continue
-        pdid_s = _unquote_devinfo(row[4], 16)
-        ct_s = _unquote_devinfo(row[6], 8)
-        onl_s = _unquote_devinfo(row[7], 8).lower()
-        online: bool | None = True if onl_s in _TRUE_FLAGS else (False if onl_s in _FALSE_FLAGS else None)
         out[did] = {
             "did": did,
-            "name": _unquote_devinfo(row[1], 128),
-            "room": _unquote_devinfo(row[2], 64),
-            "model": _unquote_devinfo(row[3], 128),
-            "pdid": int(pdid_s) if pdid_s.isdigit() else 0,
-            "urn": _unquote_devinfo(row[5], 128),
-            "connect_type": int(ct_s) if ct_s.isdigit() else -1,
-            "online": online,
+            "name": _clean_text(meta.get("name"), 128),
+            "room": _clean_text(meta.get("room"), 64),
+            "model": _clean_text(meta.get("model"), 128),
+            "pdid": int(meta.get("pdid") or 0) if isinstance(meta.get("pdid"), int) else 0,
+            "urn": "",
+            "connect_type": -1,
+            "online": True,
         }
+
     with _DEVINFO_CACHE_LOCK:
         _DEVINFO_CACHE_KEY = cache_key
         _DEVINFO_CACHE_DATA = out
-    return stat_sig, dict(out)
+    eff_sig = db_sig if db_sig is not None else ((off_sig[1], off_sig[2]) if off_sig is not None else None)
+    return eff_sig, dict(out)
 
 
 def get_devinfo_entry(did: str) -> dict[str, object] | None:
     if not did:
         return None
-    path = devinfo_db_path()
-    if path is None:
-        return None
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return None
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        return None
-    cache_key = (str(path), int(st.st_mtime_ns), int(st.st_size))
-    with _DEVINFO_CACHE_LOCK:
-        if _DEVINFO_CACHE_KEY == cache_key:
-            return _DEVINFO_CACHE_DATA.get(did)
-    _st, cat = load_devinfo_catalog(db_path=path)
+    _st, cat = load_devinfo_catalog()
     return cat.get(did)
 
 
@@ -447,15 +457,46 @@ def validate_and_merge(body: dict, *, cur: dict | None = None) -> dict:
     return out
 
 
+_DID_NODE_LOCK = threading.Lock()
+_DID_NODE_CACHE: dict[str, str] = {}
+
+
 def node_id_for_did(did: str) -> str:
     """Deterministic anonymized Home Assistant node ID (`xh_<10-hex>`) from DID."""
-    digest = hashlib.sha1(did.strip().encode("utf-8")).hexdigest()[:10]
-    return f"xh_{digest}"
+    cleaned = did.strip()
+    cached = _DID_NODE_CACHE.get(cleaned)
+    if cached is not None:
+        return cached
+    digest = hashlib.sha1(cleaned.encode("utf-8")).hexdigest()[:10]
+    nid = f"xh_{digest}"
+    with _DID_NODE_LOCK:
+        if len(_DID_NODE_CACHE) >= 512:
+            _DID_NODE_CACHE.pop(next(iter(_DID_NODE_CACHE)), None)
+        _DID_NODE_CACHE[cleaned] = nid
+    return nid
 
 
 # Standard Xiaomi MiBeacon v2-v5 + MIoT BLE Object EID decoder
 # Returns list of `(key, value, component, discovery_meta)` tuples.
 _BUTTON_NAMES = {0: "single", 1: "double", 2: "long", 3: "triple"}
+_STRUCT_I16 = struct.Struct("<h")
+_STRUCT_U16 = struct.Struct("<H")
+_STRUCT_F32 = struct.Struct("<f")
+_STRUCT_I16_U16 = struct.Struct("<hH")
+_STRUCT_U32 = struct.Struct("<I")
+_META_TEMP = {"device_class": "temperature", "unit_of_measurement": "°C", "state_class": "measurement"}
+_META_HUM = {"device_class": "humidity", "unit_of_measurement": "%", "state_class": "measurement"}
+_META_BAT = {"device_class": "battery", "unit_of_measurement": "%", "state_class": "measurement"}
+_META_LUX = {"device_class": "illuminance", "unit_of_measurement": "lx", "state_class": "measurement"}
+_META_DOOR = {"device_class": "door"}
+_META_OCC = {"device_class": "occupancy"}
+_META_IDLE = {"unit_of_measurement": "s"}
+_META_MOIST = {"device_class": "moisture"}
+_META_SMOKE = {"device_class": "smoke"}
+_META_ACTION = {"icon": "mdi:gesture-tap-button"}
+_META_RSSI = {"device_class": "signal_strength", "unit_of_measurement": "dBm", "state_class": "measurement"}
+_META_SWITCH = {"payload_on": "ON", "payload_off": "OFF"}
+_META_EVENT = {"icon": "mdi:bell-ring-outline"}
 
 
 def decode_mibeacon_eid(eid: int, edata: bytes) -> list[tuple[str, object, str, dict]]:
@@ -463,61 +504,61 @@ def decode_mibeacon_eid(eid: int, edata: bytes) -> list[tuple[str, object, str, 
     out: list[tuple[str, object, str, dict]] = []
     n = len(edata)
     if eid == 0x1004 and n >= 2:
-        temp = round(struct.unpack_from("<h", edata, 0)[0] / 10.0, 1)
-        out.append(("temperature", temp, "sensor", {"device_class": "temperature", "unit_of_measurement": "°C", "state_class": "measurement"}))
+        temp = round(_STRUCT_I16.unpack_from(edata, 0)[0] / 10.0, 1)
+        out.append(("temperature", temp, "sensor", _META_TEMP))
     elif eid == 0x4C01 and n >= 4:
-        temp = round(struct.unpack_from("<f", edata, 0)[0], 1)
+        temp = round(_STRUCT_F32.unpack_from(edata, 0)[0], 1)
         if -60.0 <= temp <= 125.0:
-            out.append(("temperature", temp, "sensor", {"device_class": "temperature", "unit_of_measurement": "°C", "state_class": "measurement"}))
+            out.append(("temperature", temp, "sensor", _META_TEMP))
     elif eid == 0x1006 and n >= 2:
-        hum = round(struct.unpack_from("<H", edata, 0)[0] / 10.0, 1)
-        out.append(("humidity", hum, "sensor", {"device_class": "humidity", "unit_of_measurement": "%", "state_class": "measurement"}))
+        hum = round(_STRUCT_U16.unpack_from(edata, 0)[0] / 10.0, 1)
+        out.append(("humidity", hum, "sensor", _META_HUM))
     elif eid == 0x4C02 and n in (1, 4):
-        hum = float(edata[0]) if n == 1 else round(struct.unpack_from("<f", edata, 0)[0], 1)
+        hum = float(edata[0]) if n == 1 else round(_STRUCT_F32.unpack_from(edata, 0)[0], 1)
         if 0.0 <= hum <= 100.0:
-            out.append(("humidity", hum, "sensor", {"device_class": "humidity", "unit_of_measurement": "%", "state_class": "measurement"}))
+            out.append(("humidity", hum, "sensor", _META_HUM))
     elif eid == 0x100D and n >= 4:
-        temp, hum_raw = struct.unpack_from("<hH", edata, 0)
-        out.append(("temperature", round(temp / 10.0, 1), "sensor", {"device_class": "temperature", "unit_of_measurement": "°C", "state_class": "measurement"}))
-        out.append(("humidity", round(hum_raw / 10.0, 1), "sensor", {"device_class": "humidity", "unit_of_measurement": "%", "state_class": "measurement"}))
+        temp, hum_raw = _STRUCT_I16_U16.unpack_from(edata, 0)
+        out.append(("temperature", round(temp / 10.0, 1), "sensor", _META_TEMP))
+        out.append(("humidity", round(hum_raw / 10.0, 1), "sensor", _META_HUM))
     elif eid in (0x100A, 0x4803) and n >= 1:
         bat = min(100, max(0, int(edata[0])))
-        out.append(("battery", bat, "sensor", {"device_class": "battery", "unit_of_measurement": "%", "state_class": "measurement"}))
+        out.append(("battery", bat, "sensor", _META_BAT))
     elif eid == 0x1007 and n >= 3:
         lux = int.from_bytes(edata[:3], "little")
-        out.append(("illuminance", lux, "sensor", {"device_class": "illuminance", "unit_of_measurement": "lx", "state_class": "measurement"}))
+        out.append(("illuminance", lux, "sensor", _META_LUX))
     elif eid == 0x4807 and n >= 4:
-        lux_f = round(struct.unpack_from("<f", edata, 0)[0], 1)
+        lux_f = round(_STRUCT_F32.unpack_from(edata, 0)[0], 1)
         if 0.0 <= lux_f <= 200000.0:
-            out.append(("illuminance", lux_f, "sensor", {"device_class": "illuminance", "unit_of_measurement": "lx", "state_class": "measurement"}))
+            out.append(("illuminance", lux_f, "sensor", _META_LUX))
     elif eid == 0x1019 and n >= 1:
         # 0 = open, 1 = closed, 2 = timeout-open
         is_open = edata[0] != 1
-        out.append(("opening", "ON" if is_open else "OFF", "binary_sensor", {"device_class": "door"}))
+        out.append(("opening", "ON" if is_open else "OFF", "binary_sensor", _META_DOOR))
     elif eid in (0x000F, 0x100F, 0x4A01, 0x4A08) and n >= 1:
         occ = edata[0] != 0
-        out.append(("occupancy", "ON" if occ else "OFF", "binary_sensor", {"device_class": "occupancy"}))
+        out.append(("occupancy", "ON" if occ else "OFF", "binary_sensor", _META_OCC))
         if eid in (0x000F, 0x100F) and n >= 3:
             lux = int.from_bytes(edata[:3], "little") if eid == 0x000F else int.from_bytes(edata[1:4], "little") if n >= 4 else None
             if lux is not None:
-                out.append(("illuminance", lux, "sensor", {"device_class": "illuminance", "unit_of_measurement": "lx", "state_class": "measurement"}))
+                out.append(("illuminance", lux, "sensor", _META_LUX))
     elif eid == 0x1017 and n >= 4:
-        idle_s = struct.unpack_from("<I", edata, 0)[0]
-        out.append(("no_motion_seconds", idle_s, "sensor", {"unit_of_measurement": "s"}))
+        idle_s = _STRUCT_U32.unpack_from(edata, 0)[0]
+        out.append(("no_motion_seconds", idle_s, "sensor", _META_IDLE))
         if idle_s > 0:
-            out.append(("occupancy", "OFF", "binary_sensor", {"device_class": "occupancy"}))
+            out.append(("occupancy", "OFF", "binary_sensor", _META_OCC))
     elif eid in (0x1014, 0x4A12) and n >= 1:
-        out.append(("moisture", "ON" if edata[0] != 0 else "OFF", "binary_sensor", {"device_class": "moisture"}))
+        out.append(("moisture", "ON" if edata[0] != 0 else "OFF", "binary_sensor", _META_MOIST))
     elif eid == 0x1015 and n >= 1:
-        out.append(("smoke", "ON" if edata[0] != 0 else "OFF", "binary_sensor", {"device_class": "smoke"}))
+        out.append(("smoke", "ON" if edata[0] != 0 else "OFF", "binary_sensor", _META_SMOKE))
     elif eid == 0x1001 and n >= 3:
         btn_idx = edata[0]
         btn_type = _BUTTON_NAMES.get(edata[2], f"type_{edata[2]}")
         act = f"button_{btn_idx}_{btn_type}" if btn_idx > 0 else btn_type
-        out.append(("action", act, "sensor", {"icon": "mdi:gesture-tap-button"}))
+        out.append(("action", act, "sensor", _META_ACTION))
     elif eid in _EID_4E_KINDS:
         suffix = f"_{edata[0]}" if n >= 1 and edata[0] not in (0, 1) else ""
-        out.append(("action", f"{_EID_4E_KINDS[eid]}{suffix}", "sensor", {"icon": "mdi:gesture-tap-button"}))
+        out.append(("action", f"{_EID_4E_KINDS[eid]}{suffix}", "sensor", _META_ACTION))
     return out
 
 
@@ -569,6 +610,7 @@ class HaMqttBridge:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._cfg = load_raw_config()
+        self._fast_enabled = bool(self._cfg["enabled"] and self._cfg["host"])
         self._queue: collections.deque[tuple[str, bytes, bool]] = collections.deque(maxlen=256)
         self._discovered: dict[tuple[str, str], None] = {}
         self._node_to_did: dict[str, str] = {}
@@ -605,7 +647,8 @@ class HaMqttBridge:
         with self._lock:
             prev = self._cfg
             self._cfg = cfg
-            want = bool(cfg["enabled"] and cfg["host"] and not _is_offline())
+            self._fast_enabled = bool(cfg["enabled"] and cfg["host"])
+            want = bool(self._fast_enabled and not _is_offline())
             running = self._thread is not None and self._thread.is_alive()
             changed = (
                 cfg["host"] != prev["host"]
@@ -751,10 +794,12 @@ class HaMqttBridge:
         objs: list[tuple[int, bytes]],
     ) -> None:
         """Decode and immediately push decrypted MiBeacon sensor/button objects to HA."""
+        if not self._fast_enabled or not did or not objs or _is_offline():
+            return
         with self._lock:
             cfg = self._cfg
             enabled = bool(cfg["enabled"] and cfg["host"])
-        if not enabled or _is_offline() or not did or not objs:
+        if not enabled:
             return
         self._ensure_worker()
         nid = node_id_for_did(did)
@@ -777,7 +822,7 @@ class HaMqttBridge:
             pdid=pdid,
             key="rssi",
             component="sensor",
-            meta={"device_class": "signal_strength", "unit_of_measurement": "dBm", "state_class": "measurement"},
+            meta=_META_RSSI,
             did=did,
             wake=False,
         )
@@ -794,10 +839,12 @@ class HaMqttBridge:
         events: list[dict] | None = None,
     ) -> None:
         """Push decoded BLE Mesh 1.0/2.0 `properties_changed` / `event_occured` to HA."""
+        if not self._fast_enabled or not did or _is_offline():
+            return
         with self._lock:
             cfg = self._cfg
             enabled = bool(cfg["enabled"] and cfg["host"])
-        if not enabled or _is_offline() or not did:
+        if not enabled:
             return
         self._ensure_worker()
         nid = node_id_for_did(did)
@@ -824,7 +871,7 @@ class HaMqttBridge:
                             pdid=pdid,
                             key="switch",
                             component="switch",
-                            meta={"payload_on": "ON", "payload_off": "OFF"},
+                            meta=_META_SWITCH,
                             cmd_topic=cmd_topic,
                             did=did,
                             wake=False,
@@ -858,7 +905,7 @@ class HaMqttBridge:
                         pdid=pdid,
                         key="event",
                         component="sensor",
-                        meta={"icon": "mdi:bell-ring-outline"},
+                        meta=_META_EVENT,
                         did=did,
                         wake=False,
                     )
@@ -874,7 +921,7 @@ class HaMqttBridge:
                     pdid=pdid,
                     key="rssi",
                     component="sensor",
-                    meta={"device_class": "signal_strength", "unit_of_measurement": "dBm", "state_class": "measurement"},
+                    meta=_META_RSSI,
                     did=did,
                     wake=False,
                 )
@@ -983,7 +1030,7 @@ class HaMqttBridge:
                     return
 
                 sock: socket.socket | None = None
-                sel = selectors.DefaultSelector()
+                sel: selectors.BaseSelector | None = None
                 try:
                     raw_sock = socket.create_connection((cfg["host"].strip("[]"), cfg["port"]), timeout=6.0)
                     sock = raw_sock
@@ -1038,6 +1085,7 @@ class HaMqttBridge:
                     )
                     sock.sendall(init_wire)
                     sock.setblocking(False)
+                    sel = selectors.DefaultSelector()
                     sel.register(sock, selectors.EVENT_READ, data="mqtt")
                     if wake.r is not None:
                         sel.register(wake.r, selectors.EVENT_READ, data="wake")
@@ -1132,10 +1180,11 @@ class HaMqttBridge:
                             self._connected = False
                         if self._sock is sock:
                             self._sock = None
-                    try:
-                        sel.close()
-                    except Exception:
-                        pass
+                    if sel is not None:
+                        try:
+                            sel.close()
+                        except Exception:
+                            pass
                     if sock is not None:
                         try:
                             sock.close()
@@ -1180,6 +1229,9 @@ _GLOBAL_BRIDGE: HaMqttBridge | None = None
 
 def bridge() -> HaMqttBridge:
     global _GLOBAL_BRIDGE
+    b = _GLOBAL_BRIDGE
+    if b is not None:
+        return b
     with _BRIDGE_LOCK:
         if _GLOBAL_BRIDGE is None:
             _GLOBAL_BRIDGE = HaMqttBridge()

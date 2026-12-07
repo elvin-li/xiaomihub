@@ -2,6 +2,18 @@
 
 记录本仓库面向用户的核心功能演进与修复摘要；加载项版本号对应 `xiaomihub/config.yaml` 中的 `version`。
 
+## 0.4.0 - 2026-12-07
+
+### Added
+
+- **纯本地离线模式与米家扫码一键提取密钥（`lib/offline/`）**：在 `:18088/identity` 新增「离线模式与本地密钥」卡片，支持使用官方扫码通道（纯标准库 PNG 解析 + 本地 Canvas 渲染，RC4-drop1024 加密接口）一次性拉取账号下蓝牙子设备 `beaconkey`/`bindkey`、BLE Mesh `NetKey`/`AppKey`、节点单播地址与房间目录并以 `0600` 权限落盘（提取后立即销毁云端临时会话）；同时支持粘贴 JSON / ESPHome `xiaomi_ble` YAML 离线导入、纯本地独立升主（自动生成本地 P-256 证书）以及 `bt_service_rpc.db` 五表完整预加载。
+- **极客版免输 6 位连接码自动登录**：`:18088/identity` 支持一键读取本地极客版 6 位连接码（经本地 MIPS 总线直接查询 `autoWebConfig_service`），并可开启 `geek_auto_login` 在访问 `:18086` 时自动完成首屏与断线重连弹窗的 EC-JPAKE 握手；同时新增极客版前端资源持久化本地缓存（断外网时自动回落本地缓存）。
+- **本地固件包一键更新 & 在线/离线严格隔离**：完整保留原版在线 `miio_client`、云端按需验签 OTA 与在线 BLE/Mesh 自动同步（默认 `offline_mode=false` 行为不变，支持网页热切换在线/离线即时生效）；同时支持在 `/data/` 或 `/share/xiaomihub/` 放置 `ota_package.tar.xz` 后通过控制台一键触发本地原子更新。
+
+### Changed & Optimized
+
+- 完成 `lan/`、`lib/`、`luci/`、`mesh/`、`ot/` 与 `scripts/` 共 40+ 个核心模块的公共逻辑抽离、热路径缓冲优化、无效/重复代码清理与现时态文档注释精简。
+
 ## 0.3.3 - 2026-12-06
 
 ### Added

@@ -35,14 +35,15 @@ XiaomiHub 是运行在 Home Assistant OS 上的小米中枢**备网关、容灾�
 
 ## `:18088/identity` 管理面板说明
 
-控制台提供 6 个核心模块，配置均支持**保存后热重载即时生效（无需重启加载项）**：
+控制台提供 7 个核心模块，配置均支持**保存后热重载即时生效（无需重启加载项）**：
 
 1. **身份**：导入或更新备用路由器身份信息，密钥以 `0600` 权限落盘且绝不回显。
 2. **Mesh**：展示当前协商角色与 Mesh 状态，支持一键重置。
 3. **蓝牙网关**：开启/关闭 `0xFE95` MiBeacon 被动扫描并设置 RSSI、保活与离线阈值。
 4. **Mesh 2.0**：开启/关闭 BLE Mesh 1.0/2.0 GATT Proxy（`0x1828`），配置信号阈值、过滤规则与重连间隔。
 5. **UniHome Link（`link-tcp` / Unix Socket）**：开启后 UniHome / Home Assistant 可通过 `127.0.0.1:18089` 或 `/tmp/xiaomihub/link.sock` 亚毫秒级接收 BLE/Mesh 状态与下发控制（自动融合 `devInfo.db` / `bt_service_rpc.db` 设备名与房间信息；当 GATT Proxy 断开或处于备蓝牙网关 `mips_bridge.role == 2` 时自动置只读并返回 `ERR_READONLY`，让 UniHome 无缝回退主中枢/云端；关闭 Mesh 时自动移除 Mesh 设备并保留 BLE 设备）。
-6. **HA MQTT**：可选开启标准 Home Assistant MQTT Auto-Discovery 与本地 Mesh 控制桥接。
+6. **离线模式与本地密钥**：可选开启纯本地离线模式（停止 `miio_client` 与云端上报，并与在线模式严格隔离、支持随时热切回在线），支持**米家扫码一次性拉取蓝牙 `beaconkey` 与 Mesh 网络密钥**（用后即焚不留云端 Token）或粘贴 JSON / ESPHome YAML 离线导入、**极客版免输 6 位连接码自动登录**，以及从 `/data/` 或 `/share/xiaomihub/` 一键触发本地固件包更新（在线云端 OTA 同样完整保留）。
+7. **HA MQTT**：可选开启标准 Home Assistant MQTT Auto-Discovery 与本地 Mesh 控制桥接。
 
 > 注意：非回环或跨网段访问面板保存修改时，需先输入管理密码解锁（见 `hub.yaml` 的 `identity.default_admin_password`，默认 `XiaomiHub`）。
 

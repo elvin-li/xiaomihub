@@ -263,7 +263,15 @@ def query_miio_status(
         sock = socket.create_connection((host, port), timeout=timeout)
         sock.settimeout(timeout)
         sock.sendall(b'{"id":1,"method":"local.query_status","params":""}\n')
-        raw = sock.recv(4096)
+        chunks = bytearray()
+        while len(chunks) < 4096:
+            chunk = sock.recv(4096 - len(chunks))
+            if not chunk:
+                break
+            chunks.extend(chunk)
+            if b"\n" in chunk:
+                break
+        raw = bytes(chunks)
     except OSError:
         return ""
     finally:
@@ -385,6 +393,23 @@ def supervise_miio_client(
     last_check = now
     wait_s = min(5.0, max(0.05, poll_s))
     while not stop.wait(wait_s):
+        if start_fn is None:
+            try:
+                _lib = str(Path(__file__).resolve().parents[1] / "lib")
+                if _lib not in sys.path:
+                    sys.path.insert(0, _lib)
+                import ble_config as _bc
+
+                if _bc.load_config().get("offline_mode"):
+                    proc = proc_box[0] if proc_box else None
+                    if proc is not None and proc.poll() is None:
+                        log(f"{name} stopping (offline_mode enabled)")
+                        _stop_proc(proc)
+                    if proc_box:
+                        proc_box[0] = None
+                    continue
+            except Exception:
+                pass
         proc = proc_box[0] if proc_box else None
         if proc is None or proc.poll() is not None:
             rc = proc.returncode if proc is not None else None
@@ -399,7 +424,18 @@ def supervise_miio_client(
         if (now - last_check) < poll_s:
             continue
         last_check = now
-        status = querier()
+        status = ""
+        if status_fn is None:
+            try:
+                import helper_client as _hc
+
+                cached = _hc.recent_cloud_status()
+                if cached is not None:
+                    status = cached
+            except Exception:
+                pass
+        if not status:
+            status = querier()
         if wd.should_restart(now, status):
             log(f"{name} stuck offline (status={status or 'timeout'}); restarting")
             _stop_proc(proc)

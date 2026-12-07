@@ -48,6 +48,7 @@ _CTRL = dict.fromkeys(range(32))
 _SHUTDOWN = threading.Event()
 _ACTIVE_LOCK = threading.Lock()
 _ACTIVE_SOCK: socket.socket | None = None
+_ACTIVE_WAKE: wake_loop.WakePipe | None = None
 
 
 def _env_dir(name: str) -> str:
@@ -158,9 +159,17 @@ def _take() -> socket.socket | None:
         return sock
 
 
+def _wake_active() -> None:
+    with _ACTIVE_LOCK:
+        wake = _ACTIVE_WAKE
+    if wake is not None:
+        wake.poke()
+
+
 def close() -> None:
     """Unblock serve_forever from another thread (ot/run.py stop path)."""
     _SHUTDOWN.set()
+    _wake_active()
     sock = _take()
     if sock is None:
         return
@@ -282,18 +291,22 @@ def serve_forever(
     *,
     reconnect: float = _RECONNECT_SLEEP,
 ) -> None:
+    global _ACTIVE_WAKE
     path = path or sock_path()
     stop = shutdown if shutdown is not None else _SHUTDOWN
     waiting = False
     max_backoff = max(reconnect, 30.0)
     delay = reconnect
     wake = wake_loop.WakePipe()
+    with _ACTIVE_LOCK:
+        _ACTIVE_WAKE = wake
 
-    def _wake_on_stop() -> None:
-        stop.wait()
-        wake.poke()
+    if stop is not _SHUTDOWN or threading.current_thread() is threading.main_thread():
+        def _wake_on_stop() -> None:
+            stop.wait()
+            wake.poke()
 
-    threading.Thread(target=_wake_on_stop, name="centralctl-stop-wake", daemon=True).start()
+        threading.Thread(target=_wake_on_stop, name="centralctl-stop-wake", daemon=True).start()
     try:
         while not stop.is_set():
             try:
@@ -327,6 +340,9 @@ def serve_forever(
                 log("peer dropped; reconnecting")
                 stop.wait(reconnect)
     finally:
+        with _ACTIVE_LOCK:
+            if _ACTIVE_WAKE is wake:
+                _ACTIVE_WAKE = None
         wake.close()
         flush_all()
 

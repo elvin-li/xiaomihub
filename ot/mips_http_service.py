@@ -168,7 +168,16 @@ def _mqtt_publish_pkt(topic: str, payload: bytes) -> bytes:
     return mqtt_wire.build_publish(topic, payload, retain=False)
 
 
+_SSL_CTX_LOCK = threading.Lock()
+_DEFAULT_SSL_CTX: ssl.SSLContext | None = None
+
+
 def _build_ssl_context(ca_path: Path | None = None) -> ssl.SSLContext:
+    global _DEFAULT_SSL_CTX
+    if ca_path is None:
+        with _SSL_CTX_LOCK:
+            if _DEFAULT_SSL_CTX is not None:
+                return _DEFAULT_SSL_CTX
     candidates: list[Path] = []
     if ca_path is not None:
         candidates.append(ca_path)
@@ -178,13 +187,22 @@ def _build_ssl_context(ca_path: Path | None = None) -> ssl.SSLContext:
             Path("/opt/miot_rootfs/etc/ssl/certs/ca-certificates.crt"),
         ]
     )
+    ctx: ssl.SSLContext | None = None
     for cand in candidates:
         if cand.is_file():
             try:
-                return ssl.create_default_context(cafile=str(cand))
+                ctx = ssl.create_default_context(cafile=str(cand))
+                break
             except ssl.SSLError:
                 pass
-    return ssl.create_default_context()
+    if ctx is None:
+        ctx = ssl.create_default_context()
+    if ca_path is None:
+        with _SSL_CTX_LOCK:
+            if _DEFAULT_SSL_CTX is None:
+                _DEFAULT_SSL_CTX = ctx
+            return _DEFAULT_SSL_CTX
+    return ctx
 
 
 def _is_global_ip_addr(addr_str: str) -> bool:
@@ -245,6 +263,18 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             raise
 
 
+def _close_http_conn(conn: http.client.HTTPSConnection | None) -> None:
+    if conn is None:
+        return
+    sock = getattr(conn, "sock", None)
+    if sock is not None:
+        tcp_splice.close_sock(sock)
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
 def default_https_requester(
     ssl_ctx: ssl.SSLContext,
 ) -> Callable[[str, bool, list[str], bytes | None, float, float], tuple[int, bytes]]:
@@ -254,30 +284,38 @@ def default_https_requester(
     _pool_lock = threading.Lock()
     _pool: dict[tuple[str, int], list[tuple[http.client.HTTPSConnection, float]]] = {}
 
+    def _evict_expired_locked(now: float) -> list[http.client.HTTPSConnection]:
+        to_close: list[http.client.HTTPSConnection] = []
+        for key in list(_pool):
+            fresh: list[tuple[http.client.HTTPSConnection, float]] = []
+            for conn, ts in _pool[key]:
+                if now - ts < _pool_ttl_s and conn.sock is not None:
+                    fresh.append((conn, ts))
+                else:
+                    to_close.append(conn)
+            if fresh:
+                _pool[key] = fresh
+            else:
+                _pool.pop(key, None)
+        return to_close
+
     def _checkout(host: str, port: int) -> http.client.HTTPSConnection | None:
         now = time.monotonic()
         with _pool_lock:
-            for key in list(_pool):
-                fresh: list[tuple[http.client.HTTPSConnection, float]] = []
-                for conn, ts in _pool[key]:
-                    if now - ts < _pool_ttl_s and conn.sock is not None:
-                        fresh.append((conn, ts))
-                    else:
-                        tcp_splice.close_sock(conn)
-                if fresh:
-                    _pool[key] = fresh
-                else:
-                    _pool.pop(key, None)
+            to_close = _evict_expired_locked(now)
             bucket = _pool.get((host, port))
-            if not bucket:
-                return None
-            conn, _ = bucket.pop()
-            if not bucket:
-                _pool.pop((host, port), None)
-            return conn
+            conn: http.client.HTTPSConnection | None = None
+            if bucket:
+                conn, _ = bucket.pop()
+                if not bucket:
+                    _pool.pop((host, port), None)
+        for stale in to_close:
+            _close_http_conn(stale)
+        return conn
 
     def _checkin(host: str, port: int, conn: http.client.HTTPSConnection) -> None:
         now = time.monotonic()
+        evicted: http.client.HTTPSConnection | None = None
         with _pool_lock:
             total = sum(len(v) for v in _pool.values())
             if total >= _pool_max:
@@ -294,8 +332,26 @@ def default_https_requester(
                     evicted, _ = _pool[oldest_key].pop(oldest_idx)
                     if not _pool[oldest_key]:
                         _pool.pop(oldest_key, None)
-                    tcp_splice.close_sock(evicted)
             _pool.setdefault((host, port), []).append((conn, now))
+        if evicted is not None:
+            _close_http_conn(evicted)
+
+    def _sweep_pool() -> None:
+        now = time.monotonic()
+        with _pool_lock:
+            to_close = _evict_expired_locked(now)
+        for stale in to_close:
+            _close_http_conn(stale)
+
+    def _close_pool() -> None:
+        to_close: list[http.client.HTTPSConnection] = []
+        with _pool_lock:
+            for bucket in _pool.values():
+                for conn, _ in bucket:
+                    to_close.append(conn)
+            _pool.clear()
+        for conn in to_close:
+            _close_http_conn(conn)
 
     def _do_req(
         url: str,
@@ -405,7 +461,7 @@ def default_https_requester(
                 if reusable:
                     _checkin(host, port, conn)
                 else:
-                    tcp_splice.close_sock(conn)
+                    _close_http_conn(conn)
                 return status, data
             except (
                 http.client.RemoteDisconnected,
@@ -414,7 +470,7 @@ def default_https_requester(
                 ConnectionResetError,
                 OSError,
             ):
-                tcp_splice.close_sock(conn)
+                _close_http_conn(conn)
                 if reused and not is_post and not retried:
                     retried = True
                     reused = False
@@ -431,9 +487,11 @@ def default_https_requester(
                     continue
                 raise
             except Exception:
-                tcp_splice.close_sock(conn)
+                _close_http_conn(conn)
                 raise
 
+    _do_req.sweep = _sweep_pool  # type: ignore[attr-defined]
+    _do_req.close = _close_pool  # type: ignore[attr-defined]
     return _do_req
 
 
@@ -461,8 +519,12 @@ class MipsHttpService:
         )
         self.unix_sock = unix_sock if unix_sock is not None else (self.rootfs / "tmp" / "mosquitto.sock")
         self.tcp_endpoint = tcp_endpoint
-        self._ssl_ctx = _build_ssl_context(ca_path)
-        self._requester = https_requester if https_requester is not None else default_https_requester(self._ssl_ctx)
+        if https_requester is not None:
+            self._ssl_ctx = None
+            self._requester = https_requester
+        else:
+            self._ssl_ctx = _build_ssl_context(ca_path)
+            self._requester = default_https_requester(self._ssl_ctx)
 
         self._lock = threading.Lock()
         self._send_lock = threading.Lock()
@@ -997,7 +1059,21 @@ class MipsHttpService:
         # works immediately and `local/http/get` lazily refreshes token on demand.
         self._announce_ready_if_needed()
 
-    def serve_forever(self, stop: threading.Event | None = None) -> int:
+    def close(self) -> None:
+        wake_w = self._wake_w
+        if wake_w is not None:
+            try:
+                wake_w.send(b"x")
+            except OSError:
+                pass
+        close_fn = getattr(self._requester, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    def _serve_close_woken(self, stop: threading.Event | None = None) -> int:
+        return self.serve_forever(stop, wake_via_close=True)
+
+    def serve_forever(self, stop: threading.Event | None = None, *, wake_via_close: bool = False) -> int:
         evt = stop if stop is not None else threading.Event()
         subscribe_topics = [
             f"local/{SERVICE_NAME}/rpcReply",
@@ -1015,15 +1091,15 @@ class MipsHttpService:
         # next ping / token check instead of polling the stop event once a second.
         wake_r, wake_w = socket.socketpair()
         wake_r.setblocking(False)
+        if not wake_via_close:
+            def _wake_on_stop() -> None:
+                evt.wait()
+                try:
+                    wake_w.send(b"x")
+                except OSError:
+                    pass
 
-        def _wake_on_stop() -> None:
-            evt.wait()
-            try:
-                wake_w.send(b"x")
-            except OSError:
-                pass
-
-        threading.Thread(target=_wake_on_stop, name="xh-mips-http-stop", daemon=True).start()
+            threading.Thread(target=_wake_on_stop, name="xh-mips-http-stop", daemon=True).start()
         self._wake_w = wake_w
         try:
             while not evt.is_set():
@@ -1039,8 +1115,13 @@ class MipsHttpService:
                 sel = selectors.DefaultSelector()
                 try:
                     sock.sendall(_mqtt_connect_pkt(SERVICE_NAME, _MQTT_KEEPALIVE_S))
-                    # Read CONNACK (4 bytes: 0x20 0x02 flags rc)
-                    connack = sock.recv(4)
+                    # Read CONNACK (4 bytes: 0x20 0x02 flags rc) in a loop for short reads.
+                    connack = bytearray()
+                    while len(connack) < 4:
+                        chunk = sock.recv(4 - len(connack))
+                        if not chunk:
+                            break
+                        connack.extend(chunk)
                     if len(connack) < 4 or (connack[0] & 0xF0) != 0x20 or connack[3] != 0:
                         evt.wait(1.0)
                         continue
@@ -1136,6 +1217,9 @@ class MipsHttpService:
                             if not self._send_raw(b"\xc0\x00"):
                                 break
                             last_ping = now_mono
+                            sweep_fn = getattr(self._requester, "sweep", None)
+                            if callable(sweep_fn):
+                                sweep_fn()
 
                         now_ep = _epoch_sec()
                         with self._lock:
@@ -1168,6 +1252,9 @@ class MipsHttpService:
         finally:
             evt.set()
             self._wake_w = None
+            close_fn = getattr(self._requester, "close", None)
+            if callable(close_fn):
+                close_fn()
             self._executor.shutdown(wait=False, cancel_futures=True)
             for _s in (wake_r, wake_w):
                 try:

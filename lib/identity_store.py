@@ -1144,12 +1144,8 @@ class IdentityStore:
         finally:
             self._lock.release()
 
-    def dinfo(self) -> dict:
-        # Shared lock only around the file reads: dinfo.json and secrets.json
-        # come from the same write cycle (no transient cross-file split).
-        with self._locked(shared=True):
-            stored = _read_store(self.dinfo_path)
-            sec = _read_store(self.secrets_path)
+    @staticmethod
+    def _format_dinfo(stored: dict, sec: dict) -> dict:
         info = empty_dinfo()
         # Public fields are re-typed on the way out, not trusted as stored:
         # a hand-edited {"did": ["100000001"]} must not reach a caller as a
@@ -1162,17 +1158,29 @@ class IdentityStore:
         info["bound"] = _as_bound(stored.get("bound"))
         return info
 
-    def secrets(self) -> dict:
-        with self._locked(shared=True):
-            sec = _read_store(self.secrets_path)
-        # Same re-typing as dinfo(): callers put these straight into replies,
-        # so every value that survives is a bounded string.
+    @staticmethod
+    def _format_secrets(sec: dict) -> dict:
         out = {}
         for key, value in sec.items():
             text = _text(value)[:MAX_SECRET]
             if isinstance(key, str) and text:
                 out[key] = text
         return out
+
+    def dinfo(self) -> dict:
+        # Shared lock only around the file reads: dinfo.json and secrets.json
+        # come from the same write cycle (no transient cross-file split).
+        with self._locked(shared=True):
+            stored = _read_store(self.dinfo_path)
+            sec = _read_store(self.secrets_path)
+        return self._format_dinfo(stored, sec)
+
+    def secrets(self) -> dict:
+        with self._locked(shared=True):
+            sec = _read_store(self.secrets_path)
+        # Same re-typing as dinfo(): callers put these straight into replies,
+        # so every value that survives is a bounded string.
+        return self._format_secrets(sec)
 
     def refuse_if_production(
         self,
@@ -1280,7 +1288,26 @@ class IdentityStore:
             if sec:
                 write_json(self.secrets_path, sec)
             self._write_uci(info, sec)
-            return self.dinfo()
+            return self._format_dinfo(info, sec)
+
+    def _accept_ntoken_locked(self, ntoken: str, overwrite: bool = False) -> tuple[str, dict]:
+        token = _text(ntoken).strip()
+        if token and not _uci_safe(token):
+            token = ""
+        sec = _read_for_update(self.secrets_path)
+        current = _text(sec.get("token")).strip()
+        if overwrite or not current:
+            if token:
+                sec["token"] = token
+                write_json(self.secrets_path, sec)
+                # _read_for_update, not a plain read: the uci file is
+                # rewritten from this dinfo, so a corrupt dinfo.json has
+                # to be quarantined here too. Reading it silently as {}
+                # would clear "option bound" while dinfo.json on disk
+                # still claimed bound, leaving the two disagreeing.
+                self._write_uci(_read_for_update(self.dinfo_path), sec)
+                current = token
+        return current, sec
 
     def accept_ntoken(self, ntoken: str, overwrite: bool = False) -> str:
         """Match helper request_ot_config (overwrite=False) / update_dtoken (True).
@@ -1289,23 +1316,8 @@ class IdentityStore:
         break the single-quoted uci value) are ignored, keeping the current
         token, so a hostile peer cannot corrupt uci-miio_ot.
         """
-        token = _text(ntoken).strip()
-        if token and not _uci_safe(token):
-            token = ""
         with self._locked():
-            sec = _read_for_update(self.secrets_path)
-            current = _text(sec.get("token")).strip()
-            if overwrite or not current:
-                if token:
-                    sec["token"] = token
-                    write_json(self.secrets_path, sec)
-                    # _read_for_update, not a plain read: the uci file is
-                    # rewritten from this dinfo, so a corrupt dinfo.json has
-                    # to be quarantined here too. Reading it silently as {}
-                    # would clear "option bound" while dinfo.json on disk
-                    # still claimed bound, leaving the two disagreeing.
-                    self._write_uci(_read_for_update(self.dinfo_path), sec)
-                    current = token
+            current, _sec = self._accept_ntoken_locked(ntoken, overwrite=overwrite)
             return current
 
     def set_bound(self, bound: bool = True) -> None:
@@ -1321,10 +1333,12 @@ class IdentityStore:
         # One shared-lock snapshot across both reads: did and key always
         # belong to the same write cycle.
         with self._locked(shared=True):
-            info = self.dinfo()
-            sec = self.secrets()
-        # dinfo()/secrets() already re-typed everything to bounded strings, so
-        # nothing here can put a list or a dict on the wire.
+            stored = _read_store(self.dinfo_path)
+            sec_raw = _read_store(self.secrets_path)
+        info = self._format_dinfo(stored, sec_raw)
+        sec = self._format_secrets(sec_raw)
+        # _format_dinfo()/_format_secrets() already re-typed everything to
+        # bounded strings, so nothing here can put a list or a dict on the wire.
         params: dict = {
             "vendor": info.get("vendor") or "xiaomi",
             "model": info.get("model") or "xiaomi.router.rd08",
@@ -1348,8 +1362,8 @@ class IdentityStore:
         # accept_ntoken may write; hold one exclusive cycle so the returned
         # token, uid and country come from the same snapshot.
         with self._locked():
-            token = self.accept_ntoken(ntoken, overwrite=False)
-            sec = self.secrets()
+            token, sec_raw = self._accept_ntoken_locked(ntoken, overwrite=False)
+        sec = self._format_secrets(sec_raw)
         params: dict = {}
         if token:
             params["token"] = token

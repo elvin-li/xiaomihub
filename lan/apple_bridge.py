@@ -163,6 +163,12 @@ class TcpBridge:
     def _handle(self, client: socket.socket, stop: threading.Event) -> None:
         upstream = None
         try:
+            with self._state:
+                closing = self._closing
+            if closing:
+                return
+            with self._lock:
+                self._conns.add(client)
             tcp_splice.tune_socket(client, keepalive=True, nodelay=True)
             target = self._resolve_upstream()
             if target is None:
@@ -182,7 +188,6 @@ class TcpBridge:
             if closing:
                 return
             with self._lock:
-                self._conns.add(client)
                 self._conns.add(upstream)
             conn_stop = threading.Event()
             if stop.is_set():
@@ -230,6 +235,7 @@ class TcpBridge:
                     break
                 for key, _ in events:
                     if key.data == "wake":
+                        self._wake.drain()
                         return
                     try:
                         conn, _ = self._sock.accept()
@@ -297,7 +303,7 @@ class UdpBridge:
         self._sel.register(self._sock, selectors.EVENT_READ, data=None)
         if self._wake.r is not None:
             self._sel.register(self._wake.r, selectors.EVENT_READ, data="wake")
-        self._clients: dict[tuple[str, int], tuple[socket.socket, float]] = {}
+        self._clients: dict[tuple[str, int], list] = {}
 
     def _drop_client(self, peer: tuple[str, int]) -> None:
         entry = self._clients.pop(peer, None)
@@ -318,13 +324,14 @@ class UdpBridge:
         for peer in stale:
             self._drop_client(peer)
         while len(self._clients) >= MAX_UDP_UPSTREAMS:
-            oldest = min(self._clients.items(), key=lambda item: item[1][1])[0]
+            oldest = next(iter(self._clients))
             self._drop_client(oldest)
 
     def _get_upstream(self, peer: tuple[str, int], now: float) -> socket.socket | None:
-        entry = self._clients.get(peer)
+        entry = self._clients.pop(peer, None)
         if entry is not None:
-            self._clients[peer] = (entry[0], now)
+            entry[1] = now
+            self._clients[peer] = entry
             return entry[0]
         self._prune(now)
         usock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -335,7 +342,7 @@ class UdpBridge:
         except OSError:
             usock.close()
             return None
-        self._clients[peer] = (usock, now)
+        self._clients[peer] = [usock, now]
         return usock
 
     def _release(self) -> None:
@@ -371,6 +378,9 @@ class UdpBridge:
                 return
             self._serving = True
         last_prune = time.monotonic()
+        buf = bytearray(COPY_BUF)
+        view = memoryview(buf)
+        target_addr = (LOOPBACK, self.target_port)
         try:
             while not stop.is_set():
                 with self._state:
@@ -384,11 +394,12 @@ class UdpBridge:
                 now = time.monotonic()
                 for key, _ in events:
                     if key.data == "wake":
+                        self._wake.drain()
                         return
                     if key.data is None:
                         for _ in range(32):
                             try:
-                                data, peer = self._sock.recvfrom(COPY_BUF)
+                                n, peer = self._sock.recvfrom_into(buf)
                             except BlockingIOError:
                                 break
                             except OSError:
@@ -397,23 +408,25 @@ class UdpBridge:
                             if usock is None:
                                 continue
                             try:
-                                usock.sendto(data, (LOOPBACK, self.target_port))
+                                usock.sendto(view[:n], target_addr)
                             except OSError as exc:
                                 _err_log(f"udp send to {LOOPBACK}:{self.target_port} failed: {type(exc).__name__}")
                     else:
                         peer = key.data
                         for _ in range(32):
                             try:
-                                data, _ = key.fileobj.recvfrom(COPY_BUF)
+                                n, _ = key.fileobj.recvfrom_into(buf)
                             except BlockingIOError:
                                 break
                             except OSError:
                                 self._drop_client(peer)
                                 break
-                            if peer in self._clients:
-                                self._clients[peer] = (self._clients[peer][0], now)
+                            entry = self._clients.pop(peer, None)
+                            if entry is not None:
+                                entry[1] = now
+                                self._clients[peer] = entry
                             try:
-                                self._sock.sendto(data, peer)
+                                self._sock.sendto(view[:n], peer)
                             except OSError as exc:
                                 _err_log(f"udp reply failed: {type(exc).__name__}")
                 if now - last_prune >= 30.0:

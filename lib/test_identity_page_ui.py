@@ -21,7 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SHIM = ROOT / "luci" / "luci_shim.py"
 
-PAGE_LIMIT = 48 * 1024
+PAGE_LIMIT = 60 * 1024
 
 OLD_IDS = frozenset({
     "auth-box", "auth-btn", "auth-form", "auth-heading", "auth-msg", "auth-pwd",
@@ -48,6 +48,11 @@ ALLOWED_NEW_IDS = frozenset({
     "link-host-hint", "link-key", "link-key-hint", "link-msg", "link-port",
     "link-port-hint", "link-reload", "link-save", "link-sock", "link-sock-hint",
     "link-status", "link-unix-auth",
+    "off-appkey", "off-clear", "off-form", "off-geek-auto", "off-heading",
+    "off-iv", "off-json", "off-mode", "off-msg", "off-netkey", "off-ota-btn",
+    "off-passcode-btn", "off-promote", "off-qr-box", "off-qr-btn",
+    "off-qr-canvas", "off-region", "off-reload", "off-save", "off-status",
+    "off-uni", "sec-offline",
 })
 
 FORMS = {
@@ -56,6 +61,7 @@ FORMS = {
     "ble-form": ("POST", "/api/ble-gateway"),
     "link-form": ("POST", "/api/unihome-link"),
     "ha-form": ("POST", "/api/ha-bridge"),
+    "off-form": ("POST", "/api/offline-keys"),
 }
 
 # (form id, control name) -> every attribute that changes what is submitted,
@@ -95,6 +101,16 @@ CONTROLS = {
     ("link-form", "key"): {"type": "password", "autocomplete": "new-password", "maxlength": "256"},
     ("link-form", "require_auth_on_unix"): {"type": "checkbox", "switch": ""},
     ("link-form", "clear_key"): {"type": "checkbox"},
+    ("off-form", "offline_mode"): {"type": "checkbox", "switch": ""},
+    ("off-form", "offline_standalone_primary"): {"type": "checkbox", "switch": ""},
+    ("off-form", "geek_auto_login"): {"type": "checkbox", "switch": ""},
+    ("off-form", "region"): {"type": "text", "maxlength": "8", "value": "cn", "autocomplete": "off", "autocorrect": "off", "autocapitalize": "none", "spellcheck": "false"},
+    ("off-form", "net_key"): {"type": "password", "maxlength": "32", "autocomplete": "new-password"},
+    ("off-form", "app_key"): {"type": "password", "maxlength": "32", "autocomplete": "new-password"},
+    ("off-form", "iv_index"): {"type": "text", "maxlength": "10", "autocomplete": "off", "autocorrect": "off", "autocapitalize": "none", "spellcheck": "false"},
+    ("off-form", "uni_address"): {"type": "number", "inputmode": "numeric", "min": "1", "max": "32767", "step": "1", "value": "1"},
+    ("off-form", "import_json"): {"type": "text", "maxlength": "524288", "autocomplete": "off", "autocorrect": "off", "autocapitalize": "none", "spellcheck": "false"},
+    ("off-form", "clear_keys"): {"type": "checkbox"},
 }
 
 # button id -> (enclosing form id, type)
@@ -110,6 +126,11 @@ BUTTONS = {
     "link-reload": ("link-form", "button"),
     "ha-save": ("ha-form", "submit"),
     "ha-reload": ("ha-form", "button"),
+    "off-qr-btn": ("off-form", "button"),
+    "off-passcode-btn": ("off-form", "button"),
+    "off-ota-btn": ("off-form", "button"),
+    "off-save": ("off-form", "submit"),
+    "off-reload": ("off-form", "button"),
 }
 
 # Script: every element it looks up, every listener it adds, every request it
@@ -125,7 +146,13 @@ SELECTORS = frozenset({
     "#link-save", "#link-sock", "#link-status", "#link-unix-auth",
     "#mesh-enabled", "#mesh-filter", "#mesh-flags",
     "#mesh-prov-enabled", "#mesh-reconn", "#mesh-reset", "#mesh-rssi",
-    "#mesh-status", "#msg", "#reload", "#show-auth",
+    "#mesh-status", "#msg",
+    "#off-appkey", "#off-clear", "#off-form", "#off-geek-auto", "#off-iv",
+    "#off-json", "#off-mode", "#off-msg", "#off-netkey", "#off-ota-btn",
+    "#off-passcode-btn", "#off-promote", "#off-qr-box", "#off-qr-btn",
+    "#off-qr-canvas", "#off-region", "#off-reload", "#off-save", "#off-status",
+    "#off-uni",
+    "#reload", "#show-auth",
     "[name=bound]", "[name=luci_password]", "[name=miot_key]", "[name=token]",
 })
 NAME_LOOP = "['did','model','vendor','mac','source_host']"
@@ -135,8 +162,11 @@ EVENTS = frozenset({
     ("#ha-host", "input"), ("#ha-reload", "click"), ("#link-clear-key", "change"),
     ("#link-enabled", "change"), ("#link-form", "submit"), ("#link-host", "input"),
     ("#link-key", "input"), ("#link-port", "input"), ("#link-reload", "click"),
-    ("#link-sock", "input"), ("#mesh-reset", "click"), ("#reload", "click"),
-    ("#show-auth", "click"),
+    ("#link-sock", "input"), ("#mesh-reset", "click"),
+    ("#off-form", "submit"), ("#off-ota-btn", "click"),
+    ("#off-passcode-btn", "click"), ("#off-qr-btn", "click"),
+    ("#off-reload", "click"),
+    ("#reload", "click"), ("#show-auth", "click"),
 })
 FETCH_CALLS = (
     "fetch('/api/state')",
@@ -149,24 +179,34 @@ FETCH_CALLS = (
     "fetch(apiUrl('/api/ha-bridge'), {",
     "fetch('/api/unihome-link')",
     "fetch(apiUrl('/api/unihome-link'), {",
+    "fetch('/api/offline-keys')",
+    "fetch(apiUrl('/api/offline-qr'), {",
+    "fetch(apiUrl('/api/offline-qr'), {",
+    "fetch(apiUrl('/api/geek-passcode'), { method: 'POST' })",
+    "fetch(apiUrl('/api/offline-ota'), { method: 'POST' })",
+    "fetch(apiUrl('/api/offline-keys'), {",
 )
 RESPONSE_FIELDS = frozenset({
-    "authed_count", "bleak_available", "bound", "cap_detected", "clients",
-    "code", "commands_rx", "connected", "devices", "discovery_prefix",
-    "enabled", "entities_discovered", "error", "events_sent", "frames_tx",
-    "has_key", "has_luci_password", "has_password", "has_token", "host",
-    "join_gate", "keepalive_s", "keepalives_sent", "mesh_cmds_sent",
-    "mesh_dev_count", "mesh_enabled", "mesh_error", "mesh_events_sent",
-    "mesh_keys_ready", "mesh_prov_count", "mesh_prov_enabled",
-    "mesh_prov_error", "mesh_prov_stage", "mesh_proxy_connected",
-    "mesh_proxy_count", "mesh_proxy_filter", "mesh_proxy_rssi",
-    "mesh_proxy_rssi_min", "mesh_reason", "mesh_reconnect_s", "mesh_role",
-    "mesh_rx_pdus", "mesh_tx_pdus", "mesh_unprov_count", "msg", "offline_s",
-    "port", "published", "require_auth_on_unix", "rssi_min", "running",
-    "scanner_active", "scanner_error", "scanner_frames_tx", "socket_path",
-    "status", "tcp_port", "tls", "token", "topic_prefix", "username",
+    "authed_count", "ble_key_count", "bleak_available", "bound", "cap_detected",
+    "catalog_count", "clients", "code", "commands_rx", "connected", "db_present",
+    "devices", "discovery_prefix", "enabled", "entities_discovered", "error",
+    "events_sent", "frames_tx", "geek_auto_login", "geek_cached_count",
+    "has_key", "has_luci_password", "has_mesh_keys", "has_password",
+    "has_token", "host", "join_gate", "keepalive_s", "keepalives_sent",
+    "mesh_cmds_sent", "mesh_dev_count", "mesh_enabled", "mesh_error",
+    "mesh_events_sent", "mesh_keys_ready", "mesh_keys_source",
+    "mesh_prov_count", "mesh_prov_enabled", "mesh_prov_error",
+    "mesh_prov_stage", "mesh_proxy_connected", "mesh_proxy_count",
+    "mesh_proxy_filter", "mesh_proxy_rssi", "mesh_proxy_rssi_min",
+    "mesh_reason", "mesh_reconnect_s", "mesh_role", "mesh_rule_count",
+    "mesh_rx_pdus", "mesh_tx_pdus", "mesh_unprov_count", "msg", "offline_mode",
+    "offline_s", "offline_standalone_primary", "ota_staged", "pack_version",
+    "passcode", "port", "published", "qr_rows", "require_auth_on_unix",
+    "rssi_min", "running", "scanner_active", "scanner_error",
+    "scanner_frames_tx", "session_id", "socket_path", "status", "tcp_port",
+    "tls", "token", "topic_prefix", "url", "username",
 })
-# The three POST payload objects the script builds, key by key, in order.
+# The four POST payload objects the script builds, key by key, in order.
 PAYLOAD_KEYS = (
     "enabled", "rssi_min", "keepalive_s", "offline_s", "mesh_enabled",
     "mesh_prov_enabled", "mesh_proxy_rssi_min", "mesh_reconnect_s",
@@ -175,6 +215,9 @@ PAYLOAD_KEYS = (
     "discovery_prefix", "topic_prefix",
     "enabled", "host", "tcp_port", "socket_path", "key", "clear_key",
     "require_auth_on_unix",
+    "offline_mode", "offline_standalone_primary", "geek_auto_login",
+    "net_key", "app_key", "iv_index", "uni_address", "import_json",
+    "clear_keys",
 )
 # Status-code handling, in source order: 0 logs in, 401 asks for the admin
 # password, 403 and 503 are refusals the Mesh reset reports as failures.
@@ -182,6 +225,9 @@ STATUS_TESTS = (
     "r.ok", "j.code === 0", "j.code === 401", "r.ok", "j.code !== 403",
     "j.code !== 503", "j.code === 401", "r.ok", "j.code === 401", "r.ok",
     "j.code === 401", "r.ok", "j.code === 401", "r.ok",
+    "r.ok", "j.code === 401", "r.ok", "j.code === 0", "j.code === 401", "r.ok",
+    "j.code === 0", "j.code === 401", "r.ok", "j.code === 0", "j.code === 401",
+    "r.ok",
 )
 # The login hash and the stok URL helper are security code: byte-frozen.
 FROZEN_FUNCTIONS = {
@@ -347,8 +393,8 @@ class IdentityPageContractTests(unittest.TestCase):
         self.assertEqual(len(calls), len(FETCH_CALLS))
         for want, got in zip(FETCH_CALLS, calls, strict=True):
             self.assertIn(want, got)
-        self.assertEqual(js.count("method: 'POST'"), 6)
-        self.assertEqual(js.count("headers: {'Content-Type': 'application/json'}"), 5)
+        self.assertEqual(js.count("method: 'POST'"), 11)
+        self.assertEqual(js.count("headers: {'Content-Type': 'application/json'}"), 8)
         self.assertIn("JSON.stringify({ username: 'admin', nonce, password: hash })", js)
         self.assertIn("JSON.stringify(body)", js)
         self.assertIn("JSON.stringify(payload)", js)

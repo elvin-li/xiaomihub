@@ -23,7 +23,9 @@ server (~0 MB extra process overhead, zero external nginx):
 """
 from __future__ import annotations
 
+import hashlib
 import http.client
+import json
 import os
 import re
 import selectors
@@ -42,9 +44,11 @@ for _p in (ROOT / "lib", ROOT / "lan", ROOT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+import ble_config  # noqa: E402
 import central_link  # noqa: E402
 import hubconf  # noqa: E402
 from loglimit import RateLimitedLog, flush_all, write_line  # noqa: E402
+from offline import geek_passcode  # noqa: E402
 import safeio  # noqa: E402
 import stat
 from net import tcp_splice, wake_loop  # noqa: E402
@@ -86,9 +90,25 @@ MAX_WS_PER_PEER = 8
 _MAX_ASSET_BYTES = 2 * 1024 * 1024
 _MAX_CACHE_BYTES = 4 * 1024 * 1024
 _MAX_CACHE_ITEMS = 64
+_MAX_DISK_CACHE_BYTES = 8 * 1024 * 1024
 _HTML_TTL_S = 60.0
 _STATIC_TTL_S = 3600.0
 _STATIC_CACHE_EXTS = frozenset({".js", ".css", ".woff", ".woff2", ".svg", ".png", ".ico", ".webp"})
+_AUTO_LOGIN_SNIPPET = (
+    b'<script>(function(){var busy=0,last=0;'
+    b'function fill(){if(busy)return;var now=Date.now();if(now-last<1500)return;'
+    b'var re=document.querySelector("input.pin-code-input"),kb=document.querySelector(".pin-code-with-keyboard");'
+    b'if(!re&&!kb)return;busy=1;last=now;'
+    b'fetch("/__xh_geek_passcode",{cache:"no-store"}).then(function(r){return r.json();}).then(function(d){'
+    b'if(!d||!d.passcode||!/^\\d{6}$/.test(d.passcode))return;'
+    b'var inp=document.querySelector("input.pin-code-input");'
+    b'if(inp){var st=Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,"value").set;'
+    b'st.call(inp,d.passcode);inp.dispatchEvent(new Event("input",{bubbles:true}));return;}'
+    b'var c=d.passcode;for(var i=0;i<6;i++){var n=48+c.charCodeAt(i)-48;'
+    b'document.dispatchEvent(new KeyboardEvent("keydown",{keyCode:n,which:n,key:c[i],bubbles:true}));}'
+    b'}).catch(function(){}).finally(function(){busy=0;});}'
+    b'setInterval(fill,600);})();</script>'
+)
 
 _BAD_URI_RE = re.compile(r"(?i)(?:<|>|%3c|%3e|<script|</script|\.\.)")
 _SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._~!$&'()*+,;=:@/%-]*$")
@@ -98,8 +118,8 @@ _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _SERVER_LOCK = threading.Lock()
 _ACTIVE_SERVER: "GeekServer | None" = None
 _CACHE_LOCK = threading.Lock()
-# path -> (expires_monotonic, status_code, content_type, body_bytes)
-_ASSET_CACHE: dict[str, tuple[float, int, str, bytes]] = {}
+# path -> (expires_monotonic, status_code, content_type, body_bytes, gz_bytes)
+_ASSET_CACHE: dict[str, tuple[float, int, str, bytes, bytes | None]] = {}
 _CACHE_BYTES = 0
 _SSL_LOCK = threading.Lock()
 _SSL_CTX: ssl.SSLContext | None = None
@@ -114,6 +134,67 @@ _err_log = RateLimitedLog(log, burst=6, window=60.0)
 
 def _is_offline() -> bool:
     return (os.environ.get("XH_OFFLINE") or "").strip().lower() in _TRUE_FLAGS
+
+
+def _disk_cache_dir() -> Path | None:
+    if not ((os.environ.get("XH_DATA_DIR") or "").strip() or (os.environ.get("XIAOMIHUB_ROOT") or "").strip()):
+        return None
+    local_dir = _data_dir() / "local"
+    if not local_dir.is_dir():
+        return None
+    return local_dir / "geek_ui_cache"
+
+
+def _disk_cache_key(upstream_path: str) -> str:
+    return hashlib.sha256(upstream_path.encode("utf-8", "replace")).hexdigest()
+
+
+def geek_cached_count() -> int:
+    """Return number of locally cached Geek UI assets."""
+    cdir = _disk_cache_dir()
+    if cdir is None or not cdir.is_dir():
+        return 0
+    try:
+        return sum(1 for p in cdir.iterdir() if p.is_file() and p.name.endswith(".json"))
+    except OSError:
+        return 0
+
+
+def _disk_cache_get(upstream_path: str) -> tuple[int, str, bytes] | None:
+    cdir = _disk_cache_dir()
+    if cdir is None or not cdir.is_dir():
+        return None
+    stem = _disk_cache_key(upstream_path)
+    meta = safeio.read_json_capped(cdir / f"{stem}.json", 1024)
+    if not isinstance(meta, dict):
+        return None
+    body = safeio.read_bytes_capped(cdir / f"{stem}.bin", _MAX_ASSET_BYTES // 2)
+    if body is None:
+        return None
+    ctype = _CTRL_RE.sub("", str(meta.get("ctype") or "application/octet-stream"))[:128]
+    return 200, ctype or "application/octet-stream", body
+
+
+def _disk_cache_put(upstream_path: str, ctype: str, body: bytes) -> None:
+    cdir = _disk_cache_dir()
+    if cdir is None or not body or len(body) > _MAX_ASSET_BYTES // 2:
+        return
+    try:
+        cdir.mkdir(parents=True, exist_ok=True)
+        existing = [p for p in cdir.iterdir() if p.is_file() and p.name.endswith(".bin")]
+        total_b = sum(p.stat().st_size for p in existing)
+        if len(existing) >= _MAX_CACHE_ITEMS or total_b + len(body) > _MAX_DISK_CACHE_BYTES:
+            existing.sort(key=lambda p: p.stat().st_mtime)
+            while existing and (len(existing) >= _MAX_CACHE_ITEMS or total_b + len(body) > _MAX_DISK_CACHE_BYTES):
+                victim = existing.pop(0)
+                total_b = max(0, total_b - victim.stat().st_size)
+                victim.unlink(missing_ok=True)
+                (cdir / (victim.stem + ".json")).unlink(missing_ok=True)
+        stem = _disk_cache_key(upstream_path)
+        safeio.atomic_write_json(cdir / f"{stem}.json", {"ctype": ctype[:128]}, mode=0o600, sync=False)
+        safeio.atomic_write_bytes(cdir / f"{stem}.bin", body, mode=0o600, sync=False)
+    except OSError:
+        pass
 
 
 def _data_dir() -> Path:
@@ -242,35 +323,48 @@ def sanitize_upstream_path(raw_target: str, prefix: str = UPSTREAM_PREFIX) -> tu
     return cache_key, mapped
 
 
-def _cache_get(key: str, now: float) -> tuple[int, str, bytes] | None:
+def _cache_get(key: str, now: float) -> tuple[int, str, bytes, bytes | None] | None:
     global _CACHE_BYTES
     with _CACHE_LOCK:
         entry = _ASSET_CACHE.get(key)
         if entry is None:
             return None
-        exp, code, ctype, body = entry
+        exp, code, ctype, body, gz_body = entry
         if now >= exp:
             _ASSET_CACHE.pop(key, None)
-            _CACHE_BYTES = max(0, _CACHE_BYTES - len(body))
+            _CACHE_BYTES = max(0, _CACHE_BYTES - len(body) - (len(gz_body) if gz_body is not None else 0))
             return None
-        return code, ctype, body
+        return code, ctype, body, gz_body
 
 
 def _cache_put(key: str, code: int, ctype: str, body: bytes, now: float) -> None:
     global _CACHE_BYTES
     if code != 200 or not body or len(body) > _MAX_ASSET_BYTES // 2:
         return
+    gz_body: bytes | None = None
+    if (
+        len(body) > 1024
+        and ctype.startswith(("text/", "application/javascript", "application/json", "image/svg+xml"))
+    ):
+        comp = zlib.compressobj(6, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
+        gz = comp.compress(body) + comp.flush()
+        if len(gz) < len(body):
+            gz_body = gz
+    entry_size = len(body) + (len(gz_body) if gz_body is not None else 0)
     ttl = _HTML_TTL_S if key.endswith(".html") else _STATIC_TTL_S
     with _CACHE_LOCK:
         old = _ASSET_CACHE.pop(key, None)
         if old is not None:
-            _CACHE_BYTES = max(0, _CACHE_BYTES - len(old[3]))
-        while (_CACHE_BYTES + len(body) > _MAX_CACHE_BYTES or len(_ASSET_CACHE) >= _MAX_CACHE_ITEMS) and _ASSET_CACHE:
+            _CACHE_BYTES = max(0, _CACHE_BYTES - len(old[3]) - (len(old[4]) if old[4] is not None else 0))
+        while (_CACHE_BYTES + entry_size > _MAX_CACHE_BYTES or len(_ASSET_CACHE) >= _MAX_CACHE_ITEMS) and _ASSET_CACHE:
             oldest_k = min(_ASSET_CACHE, key=lambda k: _ASSET_CACHE[k][0])
             removed = _ASSET_CACHE.pop(oldest_k)
-            _CACHE_BYTES = max(0, _CACHE_BYTES - len(removed[3]))
-        _ASSET_CACHE[key] = (now + ttl, code, ctype, body)
-        _CACHE_BYTES += len(body)
+            _CACHE_BYTES = max(
+                0,
+                _CACHE_BYTES - len(removed[3]) - (len(removed[4]) if removed[4] is not None else 0),
+            )
+        _ASSET_CACHE[key] = (now + ttl, code, ctype, body, gz_body)
+        _CACHE_BYTES += entry_size
 
 
 _UPSTREAM_LOCK = threading.Lock()
@@ -343,8 +437,12 @@ def _return_upstream_conn(conn: http.client.HTTPSConnection, now: float) -> None
 
 
 def fetch_upstream(upstream_path: str) -> tuple[int, str, bytes]:
-    """Fetch one Geek UI resource from Xiaomi FDS CDN with keep-alive, gzip & bounded read."""
-    if _is_offline():
+    """Fetch one Geek UI resource from Xiaomi FDS CDN with keep-alive, gzip & disk fallback."""
+    offline = _is_offline() or bool(ble_config.load_config().get("offline_mode"))
+    if offline:
+        cached = _disk_cache_get(upstream_path)
+        if cached is not None:
+            return cached
         return 503, "text/plain; charset=utf-8", b"Service Unavailable (XH_OFFLINE)\n"
     for attempt in range(2):
         now = time.monotonic()
@@ -382,11 +480,16 @@ def fetch_upstream(upstream_path: str) -> tuple[int, str, bytes]:
                 data = dec
             if keep:
                 _return_upstream_conn(conn, time.monotonic())
+            if status == 200:
+                _disk_cache_put(upstream_path, ctype, data)
             return status, ctype, data
         except (http.client.HTTPException, OSError):
             keep = False
             if reused and attempt == 0:
                 continue
+            cached = _disk_cache_get(upstream_path)
+            if cached is not None:
+                return cached
             raise
         finally:
             if not keep:
@@ -509,6 +612,7 @@ class GeekHandler(BaseHTTPRequestHandler):
         geek_headers: bool = False,
         no_cache: bool = False,
         static_cache: bool = False,
+        gz_body: bytes | None = None,
         extra: tuple[tuple[str, str], ...] = (),
     ) -> None:
         req_conn = (self.headers.get("Connection") or "").lower()
@@ -527,11 +631,15 @@ class GeekHandler(BaseHTTPRequestHandler):
         )
         send_gzip = False
         if gzip_ok:
-            comp = zlib.compressobj(6, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
-            gz = comp.compress(body) + comp.flush()
-            if len(gz) < len(body):
-                body = gz
+            if gz_body is not None:
+                body = gz_body
                 send_gzip = True
+            else:
+                comp = zlib.compressobj(6, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
+                gz = comp.compress(body) + comp.flush()
+                if len(gz) < len(body):
+                    body = gz
+                    send_gzip = True
         try:
             self.send_response(code)
             self.send_header("Content-Type", content_type)
@@ -659,8 +767,7 @@ class GeekHandler(BaseHTTPRequestHandler):
         self._send_bytes(200, "text/plain", b"ok\n", head_only=head_only)
 
     def _serve_req(self, *, head_only: bool) -> None:
-        prefix = _upstream_prefix()
-        sanitized = sanitize_upstream_path(self.path, prefix=prefix)
+        sanitized = sanitize_upstream_path(self.path, prefix=UPSTREAM_PREFIX)
         if sanitized is None:
             self._send_bytes(400, "text/plain; charset=utf-8", b"Bad Request\n", head_only=head_only)
             return
@@ -681,30 +788,63 @@ class GeekHandler(BaseHTTPRequestHandler):
             self._handle_central_link(head_only=head_only)
             return
 
+        if clean_path == "/__xh_geek_passcode":
+            if not ble_config.load_config().get("geek_auto_login"):
+                self._send_bytes(
+                    403,
+                    "application/json",
+                    b'{"code":403,"error":"geek_auto_login disabled"}\n',
+                    head_only=head_only,
+                    no_cache=True,
+                )
+                return
+            res = geek_passcode.request_geek_passcode()
+            st = 200 if res.get("code") == 0 else 503
+            self._send_bytes(
+                st,
+                "application/json",
+                (json.dumps(res, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"),
+                head_only=head_only,
+                no_cache=True,
+            )
+            return
+
+        prefix = _upstream_prefix()
+        if prefix != UPSTREAM_PREFIX:
+            sanitized = sanitize_upstream_path(self.path, prefix=prefix)
+            if sanitized is None:
+                self._send_bytes(400, "text/plain; charset=utf-8", b"Bad Request\n", head_only=head_only)
+                return
         cache_key, upstream_url = sanitized
         is_static = os.path.splitext(clean_path.lower())[1] in _STATIC_CACHE_EXTS
         now = time.monotonic()
         cached = _cache_get(cache_key, now)
         if cached is not None:
-            code, ctype, body = cached
-            self._send_bytes(
-                code,
-                ctype,
-                body,
-                head_only=head_only,
-                geek_headers=True,
-                static_cache=is_static,
-            )
-            return
+            code, ctype, body, gz_body = cached
+        else:
+            try:
+                code, ctype, body = fetch_upstream(upstream_url)
+            except OSError as exc:
+                _err_log(f"upstream fetch failed: {type(exc).__name__}")
+                self._send_bytes(502, "text/plain; charset=utf-8", b"Bad Gateway\n", head_only=head_only)
+                return
+            _cache_put(cache_key, code, ctype, body, time.monotonic())
+            gz_body = None
 
-        try:
-            code, ctype, body = fetch_upstream(upstream_url)
-        except OSError as exc:
-            _err_log(f"upstream fetch failed: {type(exc).__name__}")
-            self._send_bytes(502, "text/plain; charset=utf-8", b"Bad Gateway\n", head_only=head_only)
-            return
+        if (
+            not head_only
+            and code == 200
+            and clean_path in ("/", "/index.html")
+            and "text/html" in ctype.lower()
+            and ble_config.load_config().get("geek_auto_login")
+        ):
+            idx = body.rfind(b"</body>")
+            if idx >= 0:
+                body = body[:idx] + _AUTO_LOGIN_SNIPPET + body[idx:]
+            else:
+                body = body + _AUTO_LOGIN_SNIPPET
+            gz_body = None
 
-        _cache_put(cache_key, code, ctype, body, time.monotonic())
         self._send_bytes(
             code,
             ctype,
@@ -712,6 +852,7 @@ class GeekHandler(BaseHTTPRequestHandler):
             head_only=head_only,
             geek_headers=True,
             static_cache=is_static,
+            gz_body=gz_body,
         )
 
     def do_GET(self) -> None:
@@ -838,6 +979,7 @@ def serve_forever(port: int | None = None, bind_host: str = DEFAULT_HOST, stop: 
             if _ACTIVE_SERVER is srv:
                 _ACTIVE_SERVER = None
         srv.server_close()
+        _close_upstream_conn()
         flush_all()
     return 0
 

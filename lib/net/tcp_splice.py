@@ -76,11 +76,11 @@ def close_sock(sock: socket.socket | None) -> None:
         return
     try:
         sock.shutdown(socket.SHUT_RDWR)
-    except OSError:
+    except (OSError, AttributeError):
         pass
     try:
         sock.close()
-    except OSError:
+    except (OSError, AttributeError):
         pass
 
 

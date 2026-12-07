@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[1]
+_DEFAULT_ROOT = _ROOT
 for _p in (str(_ROOT), str(_ROOT / "lib")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
@@ -207,7 +208,11 @@ def devid_from_mac(mac: str) -> str:
 
 def _synced_room_locale() -> str:
     """Room name for the local spare DID from synced devInfo.db, or ""."""
-    dinfo_path = _ROOT / "identity" / "current" / "dinfo.json"
+    if _ROOT == _DEFAULT_ROOT:
+        id_env = (os.environ.get("IDENTITY_DIR") or "").strip()
+        dinfo_path = (Path(id_env) / "dinfo.json") if id_env else (_ROOT / "identity" / "current" / "dinfo.json")
+    else:
+        dinfo_path = _ROOT / "identity" / "current" / "dinfo.json"
     try:
         fd = os.open(dinfo_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:

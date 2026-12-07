@@ -14,7 +14,9 @@ import os
 import re
 import socket
 
-from hubconf import get
+from hubconf import _sections as _hubconf_sections, get
+
+_HUBCONF_GET = get
 
 DEFAULT_FW_VER = "1.1.96"
 DEFAULT_GW = "192.168.1.202"
@@ -150,6 +152,13 @@ def advertise_ip() -> str:
     return DEFAULT_ADVERTISE_IP
 
 
+def _gw_from_raw(raw: object) -> str:
+    text = raw.strip() if isinstance(raw, str) else ""
+    if not text:
+        return NO_GATEWAY
+    return _ipv4(text) or NO_GATEWAY
+
+
 def production_gateway() -> str:
     """netif.gw for miIO.info: production.host, or 0.0.0.0 for no gateway.
 
@@ -175,11 +184,30 @@ def production_gateway() -> str:
     rather than substituting for it. info_result() still applies DEFAULT_GW to
     a `gw` from anywhere else; this function never hands it one to fold.
     """
-    raw = get("production.host", DEFAULT_GW)
-    text = raw.strip() if isinstance(raw, str) else ""
-    if not text:
-        return NO_GATEWAY
-    return _ipv4(text) or NO_GATEWAY
+    return _gw_from_raw(get("production.host", DEFAULT_GW))
+
+
+def info_config() -> tuple[str, str, str]:
+    """Return `(firmware_ver, advertise_ip, production_gateway)` with at most one hub.yaml read."""
+    fw = firmware_ver()
+    if get is not _HUBCONF_GET:
+        return fw, advertise_ip(), production_gateway()
+    adv = ""
+    for key in ("MIIO_ADVERTISE_IP", "MDNS_IP"):
+        adv = _advertisable(os.environ.get(key))
+        if adv:
+            break
+    sections = _hubconf_sections()
+    if not adv:
+        local_sec = sections.get("local")
+        local_host = local_sec.get("host", "") if isinstance(local_sec, dict) else ""
+        adv = _advertisable(local_host) or DEFAULT_ADVERTISE_IP
+    prod_sec = sections.get("production")
+    if isinstance(prod_sec, dict) and "host" in prod_sec:
+        raw_gw = prod_sec["host"]
+    else:
+        raw_gw = DEFAULT_GW
+    return fw, adv, _gw_from_raw(raw_gw)
 
 
 def _field(value) -> str:

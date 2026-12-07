@@ -26,6 +26,7 @@ import ipaddress
 import json
 import os
 import re
+import selectors
 import signal
 import socket
 import ssl
@@ -45,7 +46,7 @@ import lanplane  # noqa: E402
 from loglimit import write_line  # noqa: E402
 from wire import mqtt as mqtt_wire  # noqa: E402
 import safeio  # noqa: E402
-from net import tcp_splice  # noqa: E402
+from net import tcp_splice, wake_loop  # noqa: E402
 
 USAGE = """usage: central_secondary.py   (takes no arguments)
 Passive mTLS backup-hub client connecting the spare DID to the live primary :18883."""
@@ -189,13 +190,13 @@ def _peer_cert_cn(sock) -> str:
     return ""
 
 
-def _endpoint_stat(root: Path | None) -> tuple[int, int] | None:
+def _endpoint_stat(root: Path | None) -> tuple[str, int, int, int] | None:
     if root is None:
         return None
     for name in ("live-primary.json", "live-primary.ip"):
         try:
             st = (root / "data" / "local" / name).stat()
-            return (st.st_mtime_ns, st.st_size)
+            return (name, st.st_mtime_ns, st.st_size, st.st_ino)
         except OSError:
             continue
     return None
@@ -343,42 +344,90 @@ def run_session(
         sub_rc = sbody[2] if (shdr & 0xF0) == 0x90 and len(sbody) >= 3 else -1
         log(f"connected primary={host}:{port} did={did} tls={sock.version()} sub={sub_topic} rc={sub_rc}")
 
-        sock.settimeout(_POLL_TIMEOUT_S)
         last_tx = time.monotonic()
         last_rx = last_tx
         last_stat_check = last_tx
         last_stat = _endpoint_stat(root)
+        use_sel = tcp_splice.usable_fileno(sock)
+        sel = None
+        wake: wake_loop.WakePipe | None = None
+        if use_sel:
+            wake = wake_loop.WakePipe()
+            if stop is not _STOP or threading.current_thread() is threading.main_thread():
+                def _wake_on_stop() -> None:
+                    stop.wait()
+                    wake.poke()
 
-        while not stop.is_set():
-            now = time.monotonic()
-            if (now - last_stat_check) >= 5.0:
-                last_stat_check = now
-                cur_stat = _endpoint_stat(root)
-                if cur_stat != last_stat:
-                    last_stat = cur_stat
-                    new_host, new_port = resolve_primary_endpoint(root)
-                    if new_host and (new_host != host or new_port != port):
-                        log(f"primary moved {host}:{port} -> {new_host}:{new_port}; reconnecting")
-                        primary_moved = True
-                        break
-            if now - last_tx >= ping_interval:
-                sock.sendall(b"\xc0\x00")
-                last_tx = now
-            if now - last_rx >= _KEEPALIVE_S * 2.5:
-                raise TimeoutError("MQTT keepalive expired")
-            try:
-                pkt_hdr, pkt_body = read_mqtt_packet(sock, buf=rbuf, idle=True)
-            except socket.timeout:
-                continue
-            last_rx = time.monotonic()
-            ptype = pkt_hdr & 0xF0
-            if ptype == 0x30:
-                pid = _parse_publish_packet_id(pkt_hdr, pkt_body)
-                if pid is not None:
-                    sock.sendall(build_puback_packet(pid))
-                    last_tx = last_rx
-            elif ptype == 0xD0:
-                continue
+                threading.Thread(target=_wake_on_stop, name="central-sec-wake", daemon=True).start()
+            sel = selectors.DefaultSelector()
+            sel.register(sock, selectors.EVENT_READ, data="sock")
+            if wake.r is not None:
+                sel.register(wake.r, selectors.EVENT_READ, data="wake")
+        else:
+            sock.settimeout(_POLL_TIMEOUT_S)
+        pending_fn = getattr(sock, "pending", None)
+        try:
+            while not stop.is_set():
+                now = time.monotonic()
+                if (now - last_stat_check) >= 5.0:
+                    last_stat_check = now
+                    cur_stat = _endpoint_stat(root)
+                    if cur_stat != last_stat:
+                        last_stat = cur_stat
+                        new_host, new_port = resolve_primary_endpoint(root)
+                        if new_host and (new_host != host or new_port != port):
+                            log(f"primary moved {host}:{port} -> {new_host}:{new_port}; reconnecting")
+                            primary_moved = True
+                            break
+                if now - last_tx >= ping_interval:
+                    sock.sendall(b"\xc0\x00")
+                    last_tx = now
+                if now - last_rx >= _KEEPALIVE_S * 2.5:
+                    raise TimeoutError("MQTT keepalive expired")
+
+                sock_ready = True
+                if sel is not None and not rbuf:
+                    ssl_pending = pending_fn() if callable(pending_fn) else 0
+                    if not ssl_pending:
+                        next_due = min(
+                            last_tx + ping_interval,
+                            last_stat_check + 5.0,
+                            last_rx + _KEEPALIVE_S * 2.5,
+                        )
+                        events = sel.select(timeout=max(0.05, next_due - time.monotonic()))
+                        sock_ready = False
+                        for key, _mask in events:
+                            if key.data == "wake" and wake is not None:
+                                wake.drain()
+                            elif key.data == "sock":
+                                sock_ready = True
+                        if stop.is_set():
+                            break
+                        if not sock_ready:
+                            continue
+
+                if sock_ready or rbuf:
+                    try:
+                        pkt_hdr, pkt_body = read_mqtt_packet(sock, buf=rbuf, idle=True)
+                    except socket.timeout:
+                        continue
+                    last_rx = time.monotonic()
+                    ptype = pkt_hdr & 0xF0
+                    if ptype == 0x30:
+                        pid = _parse_publish_packet_id(pkt_hdr, pkt_body)
+                        if pid is not None:
+                            sock.sendall(build_puback_packet(pid))
+                            last_tx = last_rx
+                    elif ptype == 0xD0:
+                        continue
+        finally:
+            if sel is not None:
+                try:
+                    sel.close()
+                except Exception:
+                    pass
+            if wake is not None:
+                wake.close()
         try:
             sock.settimeout(1.0)
             sock.sendall(b"\xe0\x00")

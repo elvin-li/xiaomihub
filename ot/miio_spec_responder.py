@@ -67,6 +67,10 @@ import safeio  # noqa: E402
 from net import tcp_splice, wake_loop  # noqa: E402
 
 _SHUTDOWN = threading.Event()
+_ACTIVE_WAKE_LOCK = threading.Lock()
+_ACTIVE_WAKE: wake_loop.WakePipe | None = None
+_SESSION_TOKEN_LOCK = threading.Lock()
+_SESSION_TOKEN_CACHE: tuple[str, int, str] | None = None
 
 
 def _safe(value: object, limit: int = 64) -> str:
@@ -86,6 +90,10 @@ _rpc_log = RateLimitedLog(log, burst=20, window=60.0)
 
 def close() -> None:
     _SHUTDOWN.set()
+    with _ACTIVE_WAKE_LOCK:
+        wake = _ACTIVE_WAKE
+    if wake is not None:
+        wake.poke()
 
 
 def _identity_root(default: Path) -> Path:
@@ -98,8 +106,16 @@ def _identity_root(default: Path) -> Path:
 
 def _local_session_token(did: str) -> str:
     """Deterministic 32-hex local token for siid=8/piid=1 (never logged)."""
-    seed = f"xiaomihub-spec-8-1:{did}:{os.getpid()}".encode("utf-8")
-    return hashlib.sha256(seed).hexdigest()[:32]
+    global _SESSION_TOKEN_CACHE
+    pid = os.getpid()
+    cached = _SESSION_TOKEN_CACHE
+    if cached is not None and cached[0] == did and cached[1] == pid:
+        return cached[2]
+    seed = f"xiaomihub-spec-8-1:{did}:{pid}".encode("utf-8")
+    tok = hashlib.sha256(seed).hexdigest()[:32]
+    with _SESSION_TOKEN_LOCK:
+        _SESSION_TOKEN_CACHE = (did, pid, tok)
+    return tok
 
 
 class SpecSession:
@@ -311,6 +327,10 @@ def _extract_objects(buf: bytes) -> tuple[list[dict], bytes]:
         try:
             obj, end = dec.raw_decode(text, pos)
         except json.JSONDecodeError:
+            nl = text.find("\n", pos)
+            if nl >= 0:
+                pos = nl + 1
+                continue
             # Wait for more bytes unless buffer is garbage over limit.
             break
         except (ValueError, RecursionError):
@@ -555,17 +575,21 @@ def serve_forever(
     port: int = DEFAULT_PORT,
     shutdown: threading.Event | None = None,
 ) -> None:
+    global _ACTIVE_WAKE
     stop = shutdown if shutdown is not None else _SHUTDOWN
     session = SpecSession(store)
     native_ota = _native_ota_enabled()
     announced = False
     wake = wake_loop.WakePipe()
+    with _ACTIVE_WAKE_LOCK:
+        _ACTIVE_WAKE = wake
 
-    def _wake_on_stop() -> None:
-        stop.wait()
-        wake.poke()
+    if stop is not _SHUTDOWN or threading.current_thread() is threading.main_thread():
+        def _wake_on_stop() -> None:
+            stop.wait()
+            wake.poke()
 
-    threading.Thread(target=_wake_on_stop, name="miio-spec-stop", daemon=True).start()
+        threading.Thread(target=_wake_on_stop, name="miio-spec-stop", daemon=True).start()
     try:
         while not stop.is_set():
             sock = None
@@ -651,6 +675,9 @@ def serve_forever(
                         pass
             stop.wait(_RECONNECT_SLEEP)
     finally:
+        with _ACTIVE_WAKE_LOCK:
+            if _ACTIVE_WAKE is wake:
+                _ACTIVE_WAKE = None
         wake.close()
         flush_all()
 

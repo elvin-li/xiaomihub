@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import ssl
 import struct
 import sys
 import tempfile
@@ -24,7 +25,8 @@ import mips_http_service as mhs  # noqa: E402
 class _MiniMqttBroker:
     """Tiny in-memory MQTT v3.1.1 Unix/TCP broker for deterministic offline tests."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, split_connack: bool = False) -> None:
+        self._split_connack = split_connack
         self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._srv.bind(("127.0.0.1", 0))
@@ -90,7 +92,12 @@ class _MiniMqttBroker:
                     body = bytes(buf[hdr_end:pkt_end])
                     del buf[:pkt_end]
                     if first == 0x10:  # CONNECT -> CONNACK
-                        conn.sendall(b"\x20\x02\x00\x00")
+                        if self._split_connack:
+                            conn.sendall(b"\x20\x02")
+                            time.sleep(0.02)
+                            conn.sendall(b"\x00\x00")
+                        else:
+                            conn.sendall(b"\x20\x02\x00\x00")
                     elif first == 0x80:  # SUBSCRIBE -> SUBACK
                         pkt_id = struct.unpack_from("!H", body, 0)[0]
                         conn.sendall(b"\x90\x03" + struct.pack("!H", pkt_id) + b"\x00")
@@ -305,6 +312,87 @@ class MipsHttpServiceTests(unittest.TestCase):
                     pass
                 srv_thread.join(timeout=3.0)
                 broker.close()
+
+    def test_default_https_requester_close_closes_pooled_conns(self) -> None:
+        req = mhs.default_https_requester(ssl.create_default_context())
+        fake_sock = mock.MagicMock()
+        fake_conn = mock.MagicMock()
+        fake_conn.sock = fake_sock
+        fake_resp = mock.MagicMock()
+        fake_resp.status = 200
+        fake_resp.will_close = False
+        fake_resp.getheader.return_value = None
+        fake_resp.read.side_effect = [b"ok", b""]
+        fake_conn.getresponse.return_value = fake_resp
+
+        with (
+            mock.patch.object(mhs.socket, "getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]),
+            mock.patch.object(mhs, "_PinnedHTTPSConnection", return_value=fake_conn),
+        ):
+            status, body = req("https://cdn.example.com/a", False, [], None, 2.0, 5.0)
+        self.assertEqual((status, body), (200, b"ok"))
+        fake_conn.close.assert_not_called()
+        req.close()
+        self.assertTrue(fake_conn.close.called or fake_sock.close.called)
+
+    def test_split_connack_succeeds(self) -> None:
+        broker = _MiniMqttBroker(split_connack=True)
+        stop = threading.Event()
+        peer = socket.create_connection(("127.0.0.1", broker.port), timeout=3.0)
+        try:
+            peer.sendall(mhs._mqtt_connect_pkt("peer_split", 30))
+            ack = bytearray()
+            while len(ack) < 4:
+                part = peer.recv(4 - len(ack))
+                self.assertTrue(part)
+                ack.extend(part)
+            self.assertEqual(bytes(ack), b"\x20\x02\x00\x00")
+            peer.sendall(mhs._mqtt_subscribe_pkt(1, ["local/http/serviceReady"]))
+            peer.recv(5)
+            peer.settimeout(3.0)
+
+            ready_evt = threading.Event()
+
+            def reader() -> None:
+                buf = bytearray()
+                while not stop.is_set():
+                    try:
+                        chunk = peer.recv(4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if b"local/http/serviceReady" in buf:
+                        ready_evt.set()
+                        break
+
+            threading.Thread(target=reader, daemon=True).start()
+            with tempfile.TemporaryDirectory() as td:
+                svc = mhs.MipsHttpService(
+                    unix_sock=Path(td) / "missing.sock",
+                    tcp_endpoint=("127.0.0.1", broker.port),
+                    rootfs=Path(td),
+                    data_dir=Path(td),
+                    https_requester=lambda *_a: (200, b"{}"),
+                )
+                svc._access_token = "tok_split"
+                svc._expire_time = mhs._epoch_sec() + 3600
+                t = threading.Thread(target=svc.serve_forever, args=(stop,), daemon=True)
+                t.start()
+                try:
+                    self.assertTrue(ready_evt.wait(4.0))
+                finally:
+                    stop.set()
+                    svc.close()
+                    t.join(timeout=3.0)
+        finally:
+            stop.set()
+            try:
+                peer.close()
+            except OSError:
+                pass
+            broker.close()
 
 
 if __name__ == "__main__":

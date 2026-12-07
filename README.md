@@ -9,7 +9,7 @@
 - **UniHome Link 原生二进制直连（`link-tcp` `:18089` / Unix Socket）**：内置零依赖 `v1` 二进制长连接服务端（`lib/unihome_link.py`），供 UniHome / Home Assistant 无需额外部署 MQTT Broker，即可实现亚毫秒级传感器事件推送、自动读取 `devInfo.db` / `bt_service_rpc.db` 补全真实设备名与房间元数据，以及 BLE Mesh 2.0 本地控制。当本机 GATT Proxy 未连接/断开，或当前处于备蓝牙网关模式（`mips_bridge.role == 2`，主中枢在线）时，会自动将 Mesh 子设备置为只读并返回 `ERR_READONLY`（`-4003`），确保 UniHome 无缝回退至主中枢或云端通道；关闭 Mesh 时自动从 UniHome Link 清理 Mesh 设备并保留标准 BLE 设备。
 - **MiBeacon 蓝牙广播网关 & BLE Mesh 1.0/2.0 GATT Proxy**：支持 macOS CoreBluetooth 与 Linux BlueZ 被动扫描并解密 `0xFE95` MiBeacon 广播，以及通过 `0x1828` GATT Proxy 本地直控 BLE Mesh 子设备、自动同步云端 Mesh 密钥。
 - **Home Assistant MQTT 自动发现**：内置标准 HA MQTT Discovery 桥接（`lib/ha_mqtt.py`），断外网同样可自动建实体并反向控制。
-- **一体化控制台（`:18088/identity`）与极客版 UI（`:18086`）**：单页支持备用身份导入、Mesh 状态查看、蓝牙网关、Mesh 2.0、UniHome Link 与 HA MQTT 热配置（保存即时生效，无需重启容器），内置原生 `/centrallinkws/` 极客版服务与 `/data/miot_rootfs` 原地验签 OTA。
+- **一体化控制台（`:18088/identity`）与极客版 UI（`:18086`）**：单页支持备用身份导入、Mesh 状态查看、蓝牙网关、Mesh 2.0、UniHome Link、HA MQTT 与**纯本地离线模式**热配置（支持米家扫码一次性提取蓝牙/Mesh 密钥或粘贴 ESPHome YAML、极客版免输 6 位连接码自动登录、本地/在线双模式无缝切换无需重启容器），内置原生 `/centrallinkws/` 极客版服务与 `/data/miot_rootfs` 在线/本地原地验签 OTA。
 
 ---
 

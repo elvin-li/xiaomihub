@@ -290,7 +290,6 @@ class MipsBtBridge:
         self._rx_buf.clear()
         self._init_inflight.clear()
         self._master_inflight.clear()
-        self._unsupported_master_methods.clear()
         self.master_registered = False
 
     def shutdown(self) -> None:
@@ -885,6 +884,8 @@ class MipsBtBridge:
             method = meta[0] if meta else "unknown"
             if code == -1 and meta and "not support" in emsg.lower():
                 self._unsupported_master_methods.add(method)
+                log(f"master rpc {method} unsupported on primary (code={code}); skipping")
+                return
             log(f"master rpc {method} error code={code} msg={emsg}")
             return
         method = meta[0] if meta else ""

@@ -115,10 +115,12 @@ from miio_frame import FF16, HEADER, MAGIC, is_hello  # noqa: E402
 from miio_info import (  # noqa: E402
     advertise_ip,
     firmware_ver,
+    info_config,
     info_result,
     message_id,
     production_gateway,
 )
+_ORIG_INFO_FNS = (firmware_ver, advertise_ip, production_gateway)
 
 GATE = "miio_udp_54321"
 LOOPBACK = "127.0.0.1"
@@ -665,20 +667,23 @@ def build(
     return head + checksum + payload
 
 
+_CIPHER_LOCK = threading.Lock()
 _CIPHER_CACHE: dict[bytes, object] = {}
 
 
 def crypto(tok: bytes):
     tok_b = bytes(tok)
-    cached = _CIPHER_CACHE.get(tok_b)
-    if cached is not None:
-        return cached
+    with _CIPHER_LOCK:
+        cached = _CIPHER_CACHE.get(tok_b)
+        if cached is not None:
+            return cached
     key = hashlib.md5(tok_b).digest()
     iv = hashlib.md5(key + tok_b).digest()
     cipher = Cipher(algorithms.AES(key), modes.CBC(iv))
-    if len(_CIPHER_CACHE) >= 8:
-        _CIPHER_CACHE.clear()
-    _CIPHER_CACHE[tok_b] = cipher
+    with _CIPHER_LOCK:
+        if len(_CIPHER_CACHE) >= 8:
+            _CIPHER_CACHE.clear()
+        _CIPHER_CACHE[tok_b] = cipher
     return cipher
 
 
@@ -747,7 +752,11 @@ def handle_command(req: dict, snapshot: tuple[dict, dict] | None = None) -> dict
         # production_gateway(), not `get("production.host") or "192.168.1.202"`:
         # a key present with no value named no gateway, and this reply is where
         # that address reaches the App.
-        reply = info_result(info, firmware_ver(), advertise_ip(), production_gateway(), mid)
+        if (firmware_ver, advertise_ip, production_gateway) == _ORIG_INFO_FNS:
+            fw, adv_ip, gw = info_config()
+        else:
+            fw, adv_ip, gw = firmware_ver(), advertise_ip(), production_gateway()
+        reply = info_result(info, fw, adv_ip, gw, mid)
         reply["result"]["life"] = stamp()
         return reply
     if method == "miIO.config_router":
@@ -795,13 +804,16 @@ def serve(sock: socket.socket) -> None:
             # Cheapest rejection first: junk from the LAN must not reach the
             # identity read at all, cached or not.
             continue
-        # One identity snapshot per packet: every field of the reply below
-        # comes from the same read of the store.
-        snapshot = identity()
-        if is_hello(data[:HEADER]) and len(data) == HEADER:
+        if len(data) == HEADER:
+            if not is_hello(data):
+                continue
+            snapshot = identity()
             _send(sock, build(0, checksum=hello_checksum(snapshot), snapshot=snapshot), peer)
             packet_log(f"hello from {_safe(peer[0])}")
             continue
+        # One identity snapshot per packet: every field of the reply below
+        # comes from the same read of the store.
+        snapshot = identity()
         payload = data[HEADER:]
         if not payload:
             continue

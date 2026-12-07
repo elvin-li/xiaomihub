@@ -321,7 +321,9 @@ class DnssdBridgeServer:
         self._reg_owner: tuple[int, bytes] | None = None
         self._peers: dict[str, dict] = {}
         self._peers_good = False  # True once a peers input was read without complaint
-        self._peers_sig: tuple[int, int] | None = None
+        self._peers_sig: tuple[int, int, int] | None = None
+        self._pri_ip_sig: tuple[int, int, int] | None = None
+        self._pri_ip_cached = ""
         self._sel: selectors.BaseSelector | None = None
 
     @property
@@ -491,6 +493,26 @@ class DnssdBridgeServer:
             sub.known[inst] = cur_sigs[inst]
         return self._send_quiet(client, bytes(frames))
 
+    def _primary_ip_hint(self) -> str:
+        pri_path = self.data_dir / "local" / "live-primary.json"
+        try:
+            st = pri_path.stat()
+            sig: tuple[int, int, int] | None = (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+        if sig == self._pri_ip_sig:
+            return self._pri_ip_cached
+        raw_pri = _read_bytes_nofollow(pri_path, 4096) if sig is not None else b""
+        pri_ip = ""
+        if raw_pri:
+            try:
+                pri_ip = str(json.loads(raw_pri.decode("utf-8")).get("ip") or "").strip()
+            except Exception:
+                pri_ip = ""
+        self._pri_ip_sig = sig
+        self._pri_ip_cached = pri_ip
+        return pri_ip
+
     def _handle_message(
         self,
         client: _ClientConn,
@@ -596,13 +618,7 @@ class DnssdBridgeServer:
                     if str(peer.get("host") or "").rstrip(".").lower() == h_clean
                 ]
                 if len(matching) > 1:
-                    raw_pri = _read_bytes_nofollow(self.data_dir / "local" / "live-primary.json", 4096)
-                    pri_ip = ""
-                    if raw_pri:
-                        try:
-                            pri_ip = str(json.loads(raw_pri.decode("utf-8")).get("ip") or "").strip()
-                        except Exception:
-                            pri_ip = ""
+                    pri_ip = self._primary_ip_hint()
                     if pri_ip and any(str(p.get("ip") or "") == pri_ip for p in matching):
                         ip = pri_ip
                 if not ip and matching:

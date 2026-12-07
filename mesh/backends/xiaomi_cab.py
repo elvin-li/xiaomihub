@@ -102,6 +102,7 @@ if str(_LIB) not in sys.path:
     sys.path.insert(0, str(_LIB))
 import lanplane  # noqa: E402
 from identity_store import is_production_host  # noqa: E402
+from net import tcp_splice  # noqa: E402
 
 # Env switches that pin this backend offline. Shared spelling with the rest
 # of the repo (XH_OFFLINE) plus a mesh-scoped one for callers that only want
@@ -1102,7 +1103,9 @@ def _dial(host: str, port: int, timeout: float, shown: str,
     reason `_handshake` gives: this is what ends up in `xh detect`'s errors[].
     """
     if not _needs_lookup(host):
-        return socket.create_connection((host, port), timeout)
+        s = socket.create_connection((host, port), timeout)
+        tcp_splice.tune_socket(s, keepalive=False, nodelay=True)
+        return s
     started = now()
     infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
     if not infos:  # pragma: no cover - getaddrinfo raises instead
@@ -1114,7 +1117,9 @@ def _dial(host: str, port: int, timeout: float, shown: str,
             f"{timeout:g}s budget"
         )
     sockaddr = infos[0][4]
-    return socket.create_connection((sockaddr[0], sockaddr[1]), left)
+    s = socket.create_connection((sockaddr[0], sockaddr[1]), left)
+    tcp_splice.tune_socket(s, keepalive=False, nodelay=True)
+    return s
 
 
 def _handshake(raw, host: str, shown: str, timeout: float):

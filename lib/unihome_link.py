@@ -492,6 +492,7 @@ class UniHomeLinkServer:
         self._reload_lock = threading.Lock()
         self._rpc_seq = 100000
         self._cfg: dict[str, Any] = dict(cfg) if cfg is not None else load_raw_config()
+        self._fast_enabled = bool(self._cfg["enabled"])
         self._devinfo_override: str | Path | None = (
             self._cfg["devinfo_db"] if "devinfo_db" in self._cfg else None
         )
@@ -623,6 +624,7 @@ class UniHomeLinkServer:
             cfg = load_raw_config()
             with self._lock:
                 self._cfg = cfg
+                self._fast_enabled = bool(cfg["enabled"])
             self.stop()
             if cfg["enabled"] and not _is_offline():
                 self.start()
@@ -844,7 +846,7 @@ class UniHomeLinkServer:
 
     # ---- Feed hooks (called by ot/ble_gateway.py alongside ha_mqtt) --------
     def register_ble_device(self, *, did: str, pdid: int, rssi: int = -128) -> None:
-        if not did or _is_offline():
+        if not self._fast_enabled or not did or _is_offline():
             return
         with self._lock:
             if not self._cfg["enabled"]:
@@ -872,8 +874,10 @@ class UniHomeLinkServer:
             self._wake()
 
     def register_mesh_device(self, *, did: str, pdid: int = 0, rssi: int = -128) -> None:
+        if not self._fast_enabled or _is_offline():
+            return
         did_s = did.strip() if isinstance(did, str) else (str(did) if isinstance(did, int) and not isinstance(did, bool) else "")
-        if not did_s or _is_offline():
+        if not did_s:
             return
         with self._lock:
             if not self._cfg["enabled"]:
@@ -908,7 +912,7 @@ class UniHomeLinkServer:
             self._wake()
 
     def register_mesh_devices(self, entries: Iterable[tuple[str, int]]) -> int:
-        if _is_offline():
+        if not self._fast_enabled or _is_offline():
             return 0
         with self._lock:
             if not self._cfg["enabled"]:
@@ -975,7 +979,7 @@ class UniHomeLinkServer:
         rssi: int,
         objs: list[tuple[int, bytes]],
     ) -> None:
-        if not did or not objs or _is_offline():
+        if not self._fast_enabled or not did or not objs or _is_offline():
             return
         with self._lock:
             if not self._cfg["enabled"]:
@@ -1040,7 +1044,7 @@ class UniHomeLinkServer:
         props: list[dict[str, Any]],
         events: list[dict[str, Any]] | None = None,
     ) -> None:
-        if not did or _is_offline():
+        if not self._fast_enabled or not did or _is_offline():
             return
         with self._lock:
             if not self._cfg["enabled"]:
@@ -1701,6 +1705,9 @@ _GLOBAL_SERVER: UniHomeLinkServer | None = None
 
 def server() -> UniHomeLinkServer:
     global _GLOBAL_SERVER
+    srv = _GLOBAL_SERVER
+    if srv is not None:
+        return srv
     with _SRV_LOCK:
         if _GLOBAL_SERVER is None:
             _GLOBAL_SERVER = UniHomeLinkServer()

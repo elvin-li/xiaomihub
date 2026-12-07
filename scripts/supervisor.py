@@ -568,7 +568,6 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
         pass
 
     import central_pack_runtime  # noqa: E402
-    import geek_ui  # noqa: E402
     import ha_mqtt  # noqa: E402
     import hubconf  # noqa: E402
     import lanplane  # noqa: E402
@@ -592,11 +591,11 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
 
     closers: list = [
         luci_shim.close,
-        geek_ui.close,
         ha_mqtt.close,
         unihome_link.close,
     ]
     threads: list[threading.Thread] = []
+    started_threads: list[threading.Thread] = []
     miio_proc_box: list = [None]
     mesh_server = None
 
@@ -640,10 +639,15 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
     try:
         # 1. OT plane (real aarch64 miio_client + helper + spec responder, or mock_ot)
         if ot_run.vendor_ot_wanted():
+            import ble_config  # noqa: E402
             import helper_client  # noqa: E402
 
             closers.append(helper_client.close)
-            miio_proc_box[0] = ot_run._start_miio_client()
+            if not ble_config.load_config().get("offline_mode"):
+                miio_proc_box[0] = ot_run._start_miio_client()
+            else:
+                miio_proc_box[0] = None
+                log("offline_mode enabled; keeping miio_client stopped")
             threads.append(
                 threading.Thread(
                     target=ot_run.supervise_miio_client,
@@ -742,8 +746,10 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
                         daemon=True,
                     )
                 )
-                start_mqtt_thread(stop)
-                start_apinfo_thread(stop)
+                mqtt_th = start_mqtt_thread(stop)
+                if mqtt_th is not None:
+                    started_threads.append(mqtt_th)
+                started_threads.append(start_apinfo_thread(stop))
                 log(f"mesh RE plane started (tbus {mesh_server.bind_host}:{mesh_server.port} + mqtt_whc)")
             except Exception as exc:  # noqa: BLE001
                 log(f"mesh RE plane skipped: {type(exc).__name__}: {exc}")
@@ -763,7 +769,13 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
             )
             log("linux_mdns started (in-process mDNS auto-negotiator)")
 
-        pack_active = ot_run.vendor_ot_wanted() and central_pack_runtime.is_available()
+        import ble_config as _ble_cfg  # noqa: E402
+
+        _bcfg = _ble_cfg.load_config()
+        _off_pri = bool(_bcfg.get("offline_mode") and _bcfg.get("offline_standalone_primary"))
+        pack_active = (ot_run.vendor_ot_wanted() or _off_pri) and central_pack_runtime.is_available(
+            allow_offline_primary=_off_pri
+        )
         if pack_active:
             import dnssd_bridge  # noqa: E402  (only a running pack needs it)
 
@@ -873,6 +885,9 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
 
         # 7. Native Geek UI + /centrallinkws/ HTTP server (zero nginx process)
         if geek_port > 0:
+            import geek_ui  # noqa: E402
+
+            closers.append(geek_ui.close)
             threads.append(
                 threading.Thread(
                     target=_run_worker,
@@ -935,7 +950,7 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
                 mesh_server.close()
             except Exception:
                 pass
-        for t in threads:
+        for t in (*threads, *started_threads):
             if t.ident is not None:  # a start-up failure leaves some never started
                 t.join(timeout=2.0)
         ot_run._stop_proc(miio_proc_box[0])

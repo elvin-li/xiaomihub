@@ -1554,6 +1554,81 @@ class GatewayBatchRegressionTests(unittest.TestCase):
                         t.join(timeout=3.0)
                     self.assertFalse(t.is_alive())
 
+    def test_obj_delta_exceeds_multibyte_little_endian(self) -> None:
+        self.assertFalse(bg._obj_delta_exceeds(bytes.fromhex("f400"), bytes.fromhex("f800"), 20))
+        self.assertTrue(bg._obj_delta_exceeds(bytes.fromhex("f400"), bytes.fromhex("0c01"), 20))
+
+    def test_uprule_intvl_and_delta_both_enforced(self) -> None:
+        st = bg.BleGatewayState()
+        st.enabled = True
+        mac = "02:00:00:00:00:CC"
+        pdid = 1371
+        f0 = bg.parse_mibeacon(
+            _build_mibeacon_v5(mac=mac, pdid=pdid, frame_cnt=1, obj_plain=struct.pack("<HB", 0x1004, 2) + bytes.fromhex("f400")),
+            rssi=-60,
+        )
+        assert f0 is not None
+        self.assertEqual(st.ingest_frame(f0, now=10.0, wall_ts=1700000010), [])
+        auth_q = st.tick(now=15.0, wall_ts=1700000015)
+        q_id = [m for m in auth_q if m["method"] == "_sync.ble_query_dev_list"][0]["id"]
+        st.handle_downlink(
+            {
+                "id": q_id,
+                "result": {
+                    "authed_devs": [
+                        {
+                            "mac": mac,
+                            "did": "blt.3.synthetic002",
+                            "pdid": pdid,
+                            "beaconkey": "00112233445566778899aabbccddeeff",
+                            "ttl": 1800,
+                            "spec_supported": 0,
+                        }
+                    ]
+                },
+            },
+            now=16.0,
+            wall_ts=1700000016,
+        )
+        st.prods[pdid] = bg.ProdRules(
+            pdid=pdid,
+            expires_at=9999.0,
+            rssi_thr=-95,
+            obj_rules={0x1004: (60, 20)},
+        )
+
+        # Frame 1 (244): baseline emits immediately
+        f1 = bg.parse_mibeacon(
+            _build_mibeacon_v5(mac=mac, pdid=pdid, frame_cnt=2, obj_plain=struct.pack("<HB", 0x1004, 2) + bytes.fromhex("f400")),
+            rssi=-60,
+        )
+        assert f1 is not None
+        self.assertEqual([r["method"] for r in st.ingest_frame(f1, now=100.0, wall_ts=1700000100)], ["_async.ble_event"])
+
+        # Frame 2 (304, +60 >= 20, dt=20s < 60s intvl): suppressed
+        f2 = bg.parse_mibeacon(
+            _build_mibeacon_v5(mac=mac, pdid=pdid, frame_cnt=3, obj_plain=struct.pack("<HB", 0x1004, 2) + bytes.fromhex("3001")),
+            rssi=-60,
+        )
+        assert f2 is not None
+        self.assertEqual(st.ingest_frame(f2, now=120.0, wall_ts=1700000120), [])
+
+        # Frame 3 (248, +4 < 20, dt=70s >= 60s intvl): suppressed by delta
+        f3 = bg.parse_mibeacon(
+            _build_mibeacon_v5(mac=mac, pdid=pdid, frame_cnt=4, obj_plain=struct.pack("<HB", 0x1004, 2) + bytes.fromhex("f800")),
+            rssi=-60,
+        )
+        assert f3 is not None
+        self.assertEqual(st.ingest_frame(f3, now=170.0, wall_ts=1700000170), [])
+
+        # Frame 4 (268, +24 >= 20, dt=71s >= 60s intvl): passes both gates
+        f4 = bg.parse_mibeacon(
+            _build_mibeacon_v5(mac=mac, pdid=pdid, frame_cnt=5, obj_plain=struct.pack("<HB", 0x1004, 2) + bytes.fromhex("0c01")),
+            rssi=-60,
+        )
+        assert f4 is not None
+        self.assertEqual([r["method"] for r in st.ingest_frame(f4, now=171.0, wall_ts=1700000171)], ["_async.ble_event"])
+
 
 if __name__ == "__main__":
     unittest.main()

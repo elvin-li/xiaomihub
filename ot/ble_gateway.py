@@ -56,6 +56,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
 for _p in (ROOT / "lib", ROOT / "ot", ROOT):
@@ -67,6 +68,7 @@ import ble_mesh_provision as bmprov  # noqa: E402
 import ble_mesh_proxy as bmp  # noqa: E402
 import ha_mqtt  # noqa: E402
 import mips_bt_bridge  # noqa: E402
+from offline import store as offline_store  # noqa: E402
 import safeio  # noqa: E402
 from net import tcp_splice  # noqa: E402
 import unihome_link  # noqa: E402
@@ -117,13 +119,27 @@ _MAC_RE = bmp._MAC_RE
 _SHUTDOWN = threading.Event()
 _WAKE_LOCK = threading.Lock()
 _ACTIVE_WAKE_W: socket.socket | None = None
+_RELOAD_EVT = threading.Event()
+
+
+def reload_offline_keys() -> None:
+    """Wake running BLE gateway loop to hot-reload offline config and key bundle."""
+    _RELOAD_EVT.set()
+    with _WAKE_LOCK:
+        ww = _ACTIVE_WAKE_W
+    if ww is not None:
+        try:
+            ww.send(b"\x01")
+        except OSError:
+            pass
 
 
 def log(msg: str) -> None:
     write_line(sys.stderr, f"[ble-gw] {msg}\n")
 
 
-_evt_log = RateLimitedLog(log, burst=20, window=60.0)
+_evt_log = RateLimitedLog(log, burst=5, window=60.0)
+_ka_err_log = RateLimitedLog(lambda m: log(m), burst=2, window=300.0)
 # Messages dropped because a handler could not digest them (see _guarded()).
 _drop_log = RateLimitedLog(log, burst=3, window=60.0)
 # "connected miio_client" once a minute however fast miio_client flaps; the
@@ -239,7 +255,17 @@ def _offline_env() -> str | None:
     return None
 
 
-@dataclass(frozen=True)
+_DC_SLOTS = {"slots": True} if sys.version_info >= (3, 10) else {}
+_HEX_UPPER = tuple(f"{i:02X}" for i in range(256))
+_STRUCT_FCTRL = struct.Struct("<HHB")
+_STRUCT_U16LE = struct.Struct("<H")
+_STRUCT_TLV = struct.Struct("<HB")
+_STRUCT_NONCE4 = struct.Struct("<HB")
+_STRUCT_NONCE2 = struct.Struct("<HHB")
+_CLOUD_OFFLINE_CODES = frozenset({-30011, -30013})
+
+
+@dataclass(frozen=True, **_DC_SLOTS)
 class MiBeaconFrame:
     """Parsed 0xFE95 MiBeacon service-data frame."""
 
@@ -262,15 +288,14 @@ class MiBeaconFrame:
     is_unprov: bool = False
 
 
-@dataclass(frozen=True)
-class MiBeaconObject:
+class MiBeaconObject(NamedTuple):
     """One decoded MiBeacon TLV object `(eid, edata)`."""
 
     eid: int
     edata: bytes
 
 
-@dataclass
+@dataclass(**_DC_SLOTS)
 class AuthedDevice:
     mac: str
     did: str
@@ -291,7 +316,7 @@ class AuthedDevice:
     _aesccm_obj: object | None = field(default=None, repr=False)
 
 
-@dataclass
+@dataclass(**_DC_SLOTS)
 class ProdRules:
     pdid: int
     expires_at: float
@@ -304,7 +329,7 @@ def parse_mibeacon(raw: bytes, rssi: int = -70, fallback_mac: str = "") -> MiBea
     """Parse raw Xiaomi 0xFE95 service data bytes into a `MiBeaconFrame`."""
     if not raw or len(raw) < 5 or len(raw) > 256:
         return None
-    fctrl, pdid, frame_cnt = struct.unpack_from("<HHB", raw, 0)
+    fctrl, pdid, frame_cnt = _STRUCT_FCTRL.unpack_from(raw, 0)
     version = (fctrl >> 12) & 0x0F
     is_encrypted = bool(fctrl & 0x0008)
     has_mac = bool(fctrl & 0x0010)
@@ -319,7 +344,8 @@ def parse_mibeacon(raw: bytes, rssi: int = -70, fallback_mac: str = "") -> MiBea
         if pos + 6 > len(raw):
             return None
         mac_le = raw[pos : pos + 6]
-        mac = ":".join(f"{b:02X}" for b in mac_le[::-1])
+        b5, b4, b3, b2, b1, b0 = mac_le
+        mac = f"{_HEX_UPPER[b0]}:{_HEX_UPPER[b1]}:{_HEX_UPPER[b2]}:{_HEX_UPPER[b3]}:{_HEX_UPPER[b4]}:{_HEX_UPPER[b5]}"
         pos += 6
     elif fallback_mac and _MAC_RE.fullmatch(fallback_mac):
         mac = fallback_mac.upper()
@@ -352,7 +378,7 @@ def parse_mibeacon(raw: bytes, rssi: int = -70, fallback_mac: str = "") -> MiBea
     is_unprov = False
     if version == 5 and is_mesh and (end - pos) >= 2:
         # MiBeacon v5 Mesh trailing 2-byte mesh_info (verified from miio_bt 0x459d2c / 0x43483c)
-        mesh_info = struct.unpack_from("<H", raw, end - 2)[0]
+        mesh_info = _STRUCT_U16LE.unpack_from(raw, end - 2)[0]
         end -= 2
         pb_type = mesh_info & 0x0003
         mesh_ver = (mesh_info >> 4) & 0x000F
@@ -415,7 +441,7 @@ def decrypt_mibeacon(
         ext_cnt = payload[-7:-4]
         mic = payload[-4:]
         full_cnt = frame.frame_cnt | (ext_cnt[0] << 8) | (ext_cnt[1] << 16) | (ext_cnt[2] << 24)
-        nonce = frame.mac_le + struct.pack("<HB", frame.pdid, frame.frame_cnt) + ext_cnt
+        nonce = frame.mac_le + _STRUCT_NONCE4.pack(frame.pdid, frame.frame_cnt) + ext_cnt
         try:
             ccm = _cipher if _cipher is not None else aesccm(beaconkey, tag_length=4)
             plain = ccm.decrypt(nonce, ciphertext + mic, b"\x11")
@@ -429,7 +455,7 @@ def decrypt_mibeacon(
     key16 = beaconkey[:6] + b"\x8d\x3d\x3c\x97" + beaconkey[6:12] if len(beaconkey) == 12 else beaconkey
     try:
         c4, ext4, mic4 = payload[:-7], payload[-7:-4], payload[-4:]
-        n4 = struct.pack("<HHB", frame.frame_ctrl, frame.pdid, frame.frame_cnt) + ext4 + frame.mac_le[:-1]
+        n4 = _STRUCT_NONCE2.pack(frame.frame_ctrl, frame.pdid, frame.frame_cnt) + ext4 + frame.mac_le[:-1]
         fc4 = frame.frame_cnt | (ext4[0] << 8) | (ext4[1] << 16) | (ext4[2] << 24)
         ccm = _cipher if _cipher is not None else aesccm(key16, tag_length=4)
         return ccm.decrypt(n4, c4 + mic4, b"\x11"), fc4
@@ -442,12 +468,13 @@ def parse_mibeacon_objects(plaintext: bytes) -> list[MiBeaconObject]:
     out: list[MiBeaconObject] = []
     pos = 0
     n = len(plaintext)
+    unpack_tlv = _STRUCT_TLV.unpack_from
     while pos + 3 <= n:
-        eid, elen = struct.unpack_from("<HB", plaintext, pos)
+        eid, elen = unpack_tlv(plaintext, pos)
         pos += 3
         if pos + elen > n:
             break
-        out.append(MiBeaconObject(eid=eid, edata=plaintext[pos : pos + elen]))
+        out.append(MiBeaconObject(eid, plaintext[pos : pos + elen]))
         pos += elen
     return out
 
@@ -455,10 +482,14 @@ def parse_mibeacon_objects(plaintext: bytes) -> list[MiBeaconObject]:
 def _obj_delta_exceeds(old: bytes, new: bytes, delta: int) -> bool:
     if old == new:
         return False
-    if delta <= 0 or len(old) != len(new) or len(old) not in (1, 2, 4):
+    n = len(old)
+    if delta <= 0 or n != len(new):
         return True
-    fmt = {1: "<B", 2: "<H", 4: "<I"}[len(old)]
-    return abs(struct.unpack(fmt, new)[0] - struct.unpack(fmt, old)[0]) >= delta
+    if n <= 4:
+        return abs(int.from_bytes(new, "little") - int.from_bytes(old, "little")) >= delta
+    if old[:-4] != new[:-4]:
+        return True
+    return abs(int.from_bytes(new[-4:], "little") - int.from_bytes(old[-4:], "little")) >= delta
 
 
 def _guarded(label: str, fn, *args, **kwargs):
@@ -593,7 +624,10 @@ class BleGatewayState:
         self.keepalive_s: float = float(ble_config.DEFAULT_KEEPALIVE_S)
         self._cloud_keepalive_s: float = 0.0
         self._cloud_mesh_keepalive_s: float = 0.0
+        self._cloud_backoff_until: float = 0.0
         self.offline_s: float = float(ble_config.DEFAULT_OFFLINE_S)
+        self.offline_mode: bool = False
+        self.mesh_keys_source: str = ""
         self.mesh_enabled: bool = False
         self.mesh_prov_enabled: bool = False
         self.mesh_proxy_rssi_min: int = ble_config.DEFAULT_MESH_PROXY_RSSI_MIN
@@ -637,6 +671,7 @@ class BleGatewayState:
         self.last_event_ts: int = 0
         self._preload_cache: bool = False
         self._bt_rpc_db_sig: tuple[int, int] | None = None
+        self._offline_sig: tuple | None = None
         self.pending_proxy_tx: list[bytes] = []
         self.pending_scanner_ops: list[dict] = []
         self.seq_watermark_path: Path | None = None
@@ -694,6 +729,8 @@ class BleGatewayState:
         self._pending_mesh_rpcs.clear()
         self._pending_get_props.clear()
         self._bt_rpc_db_sig = None
+        self._offline_sig = None
+        self.mesh_keys_source = ""
         self._last_mesh_ctl_req = -999.0
 
     def apply_config(self, cfg: dict) -> tuple[bool, bool]:
@@ -701,7 +738,9 @@ class BleGatewayState:
         prev_ble = self.enabled
         prev_mesh = self.mesh_enabled
         prev_prov = self.mesh_prov_enabled
+        prev_offline = self.offline_mode
         self.enabled = bool(cfg.get("enabled", ble_config.DEFAULT_ENABLED))
+        self.offline_mode = bool(cfg.get("offline_mode", ble_config.DEFAULT_OFFLINE_MODE))
         self.rssi_min = int(cfg.get("rssi_min", ble_config.DEFAULT_RSSI_MIN))
         self.keepalive_s = float(cfg.get("keepalive_s", ble_config.DEFAULT_KEEPALIVE_S))
         self.offline_s = float(cfg.get("offline_s", ble_config.DEFAULT_OFFLINE_S))
@@ -728,6 +767,17 @@ class BleGatewayState:
             if not self.mesh_prov_enabled:
                 self.prov.clear()
                 self.pending_scanner_ops.clear()
+        if prev_offline and not self.offline_mode:
+            for dev in self.authed.values():
+                if math.isinf(dev.expires_at):
+                    dev.expires_at = 0.0
+                    dev.last_keepalive = 0.0
+            for prod in self.prods.values():
+                if math.isinf(prod.expires_at):
+                    prod.expires_at = 0.0
+            if self.mesh_enabled and self.mesh_keys_source != "cloud":
+                self.ctl_info_acked = False
+                self._last_mesh_ctl_req = -999.0
         return self.enabled != prev_ble, (self.mesh_enabled != prev_mesh or self.mesh_prov_enabled != prev_prov)
 
     def _sync_mesh_unihome_link(self) -> None:
@@ -742,43 +792,45 @@ class BleGatewayState:
         except Exception:  # noqa: BLE001
             pass
 
-    def _refresh_mesh_cache_if_updated(self, now: float) -> None:
-        """Reload newly cached Mesh devices from bt_service_rpc.db when file stat changes."""
-        if not self.mesh_enabled or not self._preload_cache:
-            return
-        path = ha_mqtt.bt_service_rpc_db_path()
-        if path is None:
-            return
-        try:
-            st = os.lstat(path)
-        except OSError:
-            return
-        sig = (int(st.st_mtime_ns), int(st.st_size))
-        if sig == self._bt_rpc_db_sig:
-            return
-        self._bt_rpc_db_sig = sig
-        self.preload_mesh_cache(now, db_path=path)
+    def _combined_offline_sig(self, db_path: Path | None = None, bundle_path: Path | None = None) -> tuple:
+        eff_db = offline_store.bt_rpc_db_path(db_path)
+        return (
+            offline_store._stat_sig(eff_db),
+            offline_store.bundle_stat_sig(bundle_path),
+        )
 
-    def preload_mesh_cache(self, now: float, *, db_path: Path | None = None) -> int:
-        """Seed all cached BLE Mesh nodes & format rules from bt_service_rpc.db."""
+    def _refresh_mesh_cache_if_updated(self, now: float) -> None:
+        """Reload cached BLE/Mesh keys & nodes when bt_service_rpc.db or offline-keys.json changes."""
+        if (not self.enabled and not self.mesh_enabled) or not self._preload_cache:
+            return
+        sig = self._combined_offline_sig()
+        if sig == self._offline_sig:
+            return
+        self._offline_sig = sig
+        if self.offline_mode:
+            self.preload_offline_state(now)
+        elif self.mesh_enabled:
+            self.preload_mesh_cache(now)
+
+    def _mark_mesh_rules_fetched(self, pdid: int) -> None:
+        self._mesh_rules_fetched.add(pdid)
+        if len(self._mesh_rules_fetched) > 256:
+            valid = set(self.mesh.rules_by_pdid)
+            self._mesh_rules_fetched.intersection_update(valid)
+            while len(self._mesh_rules_fetched) > 256:
+                self._mesh_rules_fetched.discard(next(iter(self._mesh_rules_fetched)))
+
+    def _preload_mesh_nodes_and_rules(self, now: float, merged: dict) -> int:
         if not self.mesh_enabled:
             return 0
-        eff_path = db_path if db_path is not None else ha_mqtt.bt_service_rpc_db_path()
-        if eff_path is not None:
-            try:
-                st = os.lstat(eff_path)
-                self._bt_rpc_db_sig = (int(st.st_mtime_ns), int(st.st_size))
-            except OSError:
-                pass
-        mesh_devs, fmt_rules = ha_mqtt.load_bt_mesh_cache(db_path)
-        for rule in fmt_rules:
+        for rule in merged["mesh_rules"]:
             pdid = rule.get("pdid")
             loaded, total = self.mesh.load_format_rules(rule)
             if isinstance(pdid, int) and not isinstance(pdid, bool) and total > 0 and loaded >= total:
-                self._mesh_rules_fetched.add(pdid)
-        added = 0
+                self._mark_mesh_rules_fetched(pdid)
+        mesh_added = 0
         new_devs: list[bmp.MeshDevice] = []
-        for doc in mesh_devs:
+        for doc in merged["mesh_devices"]:
             did = str(doc.get("did") or "").strip()
             if not did or did in self.mesh.devices_by_did:
                 continue
@@ -786,7 +838,7 @@ class BleGatewayState:
             if dev is None:
                 continue
             new_devs.append(dev)
-            added += 1
+            mesh_added += 1
         self._sync_mesh_unihome_link()
         if new_devs:
             try:
@@ -796,17 +848,121 @@ class BleGatewayState:
             try:
                 srv = unihome_link.server()
                 for dev in new_devs:
-                    srv.publish_mesh_props(
-                        did=dev.did,
-                        pdid=dev.pdid,
-                        rssi=dev.last_rssi,
-                        props=[],
-                    )
+                    srv.publish_mesh_props(did=dev.did, pdid=dev.pdid, rssi=dev.last_rssi, props=[])
             except Exception:  # noqa: BLE001
                 pass
-        if added > 0:
-            log(f"preloaded {added} cached BLE Mesh node(s) from bt_service_rpc.db")
-        return added
+        return mesh_added
+
+    def preload_offline_state(
+        self,
+        now: float,
+        *,
+        db_path: Path | None = None,
+        bundle_path: Path | None = None,
+    ) -> tuple[int, int]:
+        """Seed BLE beaconkeys, prods, Mesh CTL keys, nodes & format rules when offline."""
+        if not self.offline_mode:
+            mesh_only = self.preload_mesh_cache(now, db_path=db_path, bundle_path=bundle_path)
+            return 0, mesh_only
+        self._offline_sig = self._combined_offline_sig(db_path, bundle_path)
+        eff_db = offline_store.bt_rpc_db_path(db_path)
+        if eff_db is not None:
+            sig = offline_store._stat_sig(eff_db)
+            if sig is not None and sig[0] != -1:
+                self._bt_rpc_db_sig = (sig[1], sig[2])
+
+        merged = offline_store.load_merged_offline_state(db_path=db_path, bundle_path=bundle_path)
+        for p in merged["ble_prods"]:
+            pdid = int(p["pdid"])
+            rules: dict[int, tuple[int, int]] = {}
+            for item in p.get("upRule") or []:
+                rules[int(item["eid"])] = (int(item.get("intvl", 0)), int(item.get("delta", 0)))
+            self.prods[pdid] = ProdRules(
+                pdid=pdid,
+                expires_at=float("inf"),
+                rssi_thr=int(p.get("thr", 0)),
+                obj_rules=rules,
+            )
+
+        ble_added = 0
+        if self.enabled:
+            for item in merged["ble_devices"]:
+                mac = str(item["mac"])
+                did = str(item["did"])
+                pdid = int(item["pdid"])
+                try:
+                    bkey = bytes.fromhex(str(item["beaconkey"]))
+                except ValueError:
+                    continue
+                if len(bkey) not in (12, 16):
+                    continue
+                spec_sup = bool(item.get("spec_supported", 1))
+                prev = self.authed.get(mac)
+                if prev is not None:
+                    prev.did = did
+                    if pdid > 0:
+                        prev.pdid = pdid
+                    prev.beaconkey = bkey
+                    prev.spec_supported = spec_sup
+                    prev.expires_at = float("inf")
+                    prev.last_keepalive = max(prev.last_keepalive, now)
+                else:
+                    if len(self.authed) >= _MAX_CACHED_DEVS:
+                        oldest = min(self.authed, key=lambda k: self.authed[k].last_seen)
+                        self.authed.pop(oldest, None)
+                    self.authed[mac] = AuthedDevice(
+                        mac=mac,
+                        did=did,
+                        pdid=pdid,
+                        beaconkey=bkey,
+                        spec_supported=spec_sup,
+                        expires_at=float("inf"),
+                        last_rssi=-75,
+                        last_ka_rssi=-75,
+                        last_seen=now,
+                        last_keepalive=now,
+                    )
+                    ble_added += 1
+                    try:
+                        unihome_link.server().register_ble_device(did=did, pdid=pdid, rssi=-75)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        if self.mesh_enabled:
+            ctl = merged["mesh_ctl"]
+            src = str(merged["mesh_keys_source"])
+            if ctl and (not self.mesh.keys_ready or (src == "offline-keys" and self.mesh_keys_source != "offline-keys")):
+                if self.mesh.load_ctl_info(ctl, watermark=self._load_seq_watermark()):
+                    self.ctl_uni_address = self.mesh.uni_address
+                    self.ctl_info_acked = True
+                    self.mesh_keys_source = src
+                    self._save_seq_watermark(force=True)
+        mesh_added = self._preload_mesh_nodes_and_rules(now, merged)
+        if ble_added > 0 or mesh_added > 0:
+            log(f"preloaded offline state (ble={ble_added} mesh={mesh_added} src={self.mesh_keys_source or 'none'})")
+        return ble_added, mesh_added
+
+    def preload_mesh_cache(
+        self,
+        now: float,
+        *,
+        db_path: Path | None = None,
+        bundle_path: Path | None = None,
+    ) -> int:
+        """Seed all cached BLE Mesh nodes & format rules from local cache."""
+        if not self.mesh_enabled:
+            return 0
+        self._offline_sig = self._combined_offline_sig(db_path, bundle_path)
+        eff_path = offline_store.bt_rpc_db_path(db_path)
+        if eff_path is not None:
+            sig = offline_store._stat_sig(eff_path)
+            if sig is not None and sig[0] != -1:
+                self._bt_rpc_db_sig = (sig[1], sig[2])
+        merged = offline_store.load_merged_offline_state(db_path=db_path, bundle_path=bundle_path)
+        mesh_added = self._preload_mesh_nodes_and_rules(now, merged)
+        if mesh_added > 0:
+            log(f"preloaded {mesh_added} cached BLE Mesh node(s) from bt_service_rpc.db")
+        return mesh_added
 
     def _trim_inflight(self) -> None:
         """Keep at most _MAX_INFLIGHT unanswered requests by forgetting the oldest.
@@ -993,8 +1149,12 @@ class BleGatewayState:
         )
 
     def _deny_mesh_key(self, key: tuple[str, object], now: float) -> None:
-        if len(self._mesh_denied) >= _MAX_CACHED_DEVS * 4:
-            self._mesh_denied.clear()
+        cap = _MAX_CACHED_DEVS * 4
+        if len(self._mesh_denied) >= cap:
+            for k in [k for k, exp in self._mesh_denied.items() if exp <= now]:
+                self._mesh_denied.pop(k, None)
+            while len(self._mesh_denied) >= cap:
+                self._mesh_denied.pop(next(iter(self._mesh_denied)), None)
         self._mesh_denied[f"{key[0]}:{key[1]}"] = now + _DENIED_TTL_S
 
     def _emit_rpc_reply(
@@ -1170,7 +1330,7 @@ class BleGatewayState:
                     chunks = self.mesh.build_set_property_tx(did, siid, piid, val, ack=True, mtu=self.proxy_mtu)
                     if chunks:
                         self.pending_proxy_tx.extend(chunks)
-                        self.mesh.devices_by_did[did].last_values[(siid, piid)] = val
+                        bmp.BleMeshProxyState.record_last_value(self.mesh.devices_by_did[did], siid, piid, val)
                         res_items.append({"did": did, "siid": siid, "piid": piid, "code": 0})
                         ok_cnt += 1
                     else:
@@ -1322,6 +1482,8 @@ class BleGatewayState:
         if method is None and isinstance(req_id, int) and req_id in self._inflight:
             kind, meta = self._inflight.pop(req_id)
             result = msg.get("result")
+            if not isinstance(msg.get("error"), dict):
+                self._cloud_backoff_until = 0.0
             if kind == "props":
                 if result is not None and not isinstance(msg.get("error"), dict):
                     was_acked = self.props_acked
@@ -1369,14 +1531,17 @@ class BleGatewayState:
                     _ka_ack_log.event(
                         f"keepalive ack count={meta} intvl={intvl} demoted={flt_n}",
                         meta if isinstance(meta, int) else 1,
-                        key=intvl,
-                        urgent=bool(flt_n),
+                        key=(intvl, flt_n),
+                        urgent=False,
                     )
                 elif isinstance(msg.get("error"), dict):
                     for ka_log in _ka_logs:
                         ka_log.rearm()
                     err = msg["error"]
-                    log(f"keepalive error code={err.get('code')} msg={err.get('message')}")
+                    code = err.get("code")
+                    if isinstance(code, int) and not isinstance(code, bool) and code in _CLOUD_OFFLINE_CODES:
+                        self._cloud_backoff_until = max(self._cloud_backoff_until, now + 15.0)
+                    _ka_err_log(f"keepalive error code={code} msg={err.get('message')}")
             elif kind == "mesh_ctl_info" and isinstance(result, dict):
                 uni_addr = result.get("uni_address")
                 if isinstance(uni_addr, int) and not isinstance(uni_addr, bool) and uni_addr > 0:
@@ -1391,8 +1556,14 @@ class BleGatewayState:
                         seq_seed=max(1, wall_ts),
                         watermark=self._load_seq_watermark(),
                     ):
+                        self.mesh_keys_source = "cloud"
                         self._save_seq_watermark(force=True)
                         log("Mesh 1.0/2.0 keys loaded in RAM (NetworkID verified; GATT Proxy ready)")
+                        if self.seq_watermark_path is not None:
+                            try:
+                                offline_store.persist_learned_mesh_ctl(result)
+                            except OSError:
+                                pass
                         if self._preload_cache:
                             self.preload_mesh_cache(now)
                         self._sync_mesh_unihome_link()
@@ -1424,6 +1595,11 @@ class BleGatewayState:
                     except Exception:  # noqa: BLE001
                         pass
                     self._sync_mesh_unihome_link()
+                    if self.seq_watermark_path is not None and isinstance(result, dict):
+                        try:
+                            offline_store.persist_learned_mesh_devs([result])
+                        except OSError:
+                            pass
                     if dev.last_keepalive <= 0.0 and wall_ts > 0:
                         dev.last_keepalive = now
                         rid = self.next_id()
@@ -1451,8 +1627,13 @@ class BleGatewayState:
                     self._request_mesh_format_rules(pdid, loaded, out)
                 else:
                     self._mesh_rules_inflight.discard(pdid)
-                    self._mesh_rules_fetched.add(pdid)
+                    self._mark_mesh_rules_fetched(pdid)
                     log(f"loaded Mesh format rules pdid={pdid} rules={loaded}")
+                    if self.seq_watermark_path is not None and isinstance(result, dict):
+                        try:
+                            offline_store.persist_learned_mesh_rules(result)
+                        except OSError:
+                            pass
                     self._flush_ready_mesh_rpcs(now, wall_ts, out)
             elif kind == "mesh_keep_alive":
                 if isinstance(result, dict):
@@ -1466,7 +1647,10 @@ class BleGatewayState:
                     for ka_log in _ka_logs:
                         ka_log.rearm()
                     err = msg["error"]
-                    log(f"mesh keepalive error code={err.get('code')} msg={err.get('message')}")
+                    code = err.get("code")
+                    if isinstance(code, int) and not isinstance(code, bool) and code in _CLOUD_OFFLINE_CODES:
+                        self._cloud_backoff_until = max(self._cloud_backoff_until, now + 15.0)
+                    _ka_err_log(f"mesh keepalive error code={code} msg={err.get('message')}")
             elif kind == "prov_dev_auth" and self.mesh_enabled and self.mesh_prov_enabled:
                 s_ops, c_rpcs = self.prov.on_cloud_auth_result(
                     result if isinstance(result, dict) else None,
@@ -1828,6 +2012,11 @@ class BleGatewayState:
             self._inflight[rid] = ("keep_alive", len(first_ka_items))
             out.append({"id": rid, "method": "_sync.ble_keep_alive", "uptype": 1, "params": first_ka_items})
             _evt_log(f"keepalive(first,uptype=1) count={len(first_ka_items)}")
+        if self.seq_watermark_path is not None and isinstance(authed_list, list) and authed_list:
+            try:
+                offline_store.persist_learned_ble_devs(authed_list)
+            except OSError:
+                pass
 
         denied_list = result.get("denied_devs")
         if isinstance(denied_list, list):
@@ -1838,8 +2027,12 @@ class BleGatewayState:
                 self._pending_rssi.pop(mac, None)
                 if _MAC_RE.fullmatch(mac):
                     self.authed.pop(mac, None)
-                    if len(self.denied) >= _MAX_CACHED_DEVS * 4:
-                        self.denied.clear()
+                    den_cap = _MAX_CACHED_DEVS * 4
+                    if len(self.denied) >= den_cap:
+                        for k in [k for k, exp in self.denied.items() if exp <= now]:
+                            self.denied.pop(k, None)
+                        while len(self.denied) >= den_cap:
+                            self.denied.pop(next(iter(self.denied)), None)
                     self.denied[mac] = now + _DENIED_TTL_S
 
     def _on_prod_result(self, pdid: int, result: dict, now: float) -> None:
@@ -1858,11 +2051,18 @@ class BleGatewayState:
                 delta = item.get("delta", 0)
                 if isinstance(eid, int):
                     rules[eid] = (_rule_int(intvl), _rule_int(delta))
-        if len(self.prods) >= _MAX_CACHED_PRODS and pdid not in self.prods:
+        prev_prod = self.prods.get(pdid)
+        if len(self.prods) >= _MAX_CACHED_PRODS and prev_prod is None:
             oldest = min(self.prods, key=lambda k: self.prods[k].expires_at)
             self.prods.pop(oldest, None)
         self.prods[pdid] = ProdRules(pdid=pdid, expires_at=now + ttl_s, rssi_thr=rssi_thr, obj_rules=rules)
-        log(f"loaded prod rules pdid={pdid} rules={len(rules)}")
+        if prev_prod is None or prev_prod.rssi_thr != rssi_thr or prev_prod.obj_rules != rules:
+            log(f"loaded prod rules pdid={pdid} rules={len(rules)}")
+        if self.seq_watermark_path is not None and isinstance(result, dict):
+            try:
+                offline_store.persist_learned_ble_prod({"pdid": pdid, **result})
+            except OSError:
+                pass
 
     def ingest_frame(self, frame: MiBeaconFrame, now: float, wall_ts: int) -> list[dict]:
         """Process one scanned MiBeacon frame and return outbound cloud RPCs."""
@@ -1894,7 +2094,7 @@ class BleGatewayState:
                 if mdev is not None:
                     mdev.last_seen = now
                     mdev.last_rssi = frame.rssi
-                    if mdev.last_keepalive <= 0.0 and wall_ts > 0:
+                    if not self.offline_mode and mdev.last_keepalive <= 0.0 and wall_ts > 0:
                         mdev.last_keepalive = now
                         rid = self.next_id()
                         self._inflight[rid] = ("mesh_keep_alive", 1)
@@ -1906,7 +2106,7 @@ class BleGatewayState:
                                 "params": [{"did": mdev.did, "rssi": mdev.last_rssi, "hops": 0, "ts": wall_ts}],
                             }
                         )
-                else:
+                elif not self.offline_mode:
                     self._queue_mesh_query(
                         ("mac", mac),
                         {"mac": mac, "pdid": frame.pdid, "_rssi": frame.rssi},
@@ -1920,6 +2120,8 @@ class BleGatewayState:
 
         dev = self.authed.get(mac)
         if dev is None:
+            if self.offline_mode:
+                return out
             # Negative-cached neighbor/unbound device
             den_exp = self.denied.get(mac)
             if den_exp is not None and den_exp > now:
@@ -1930,6 +2132,8 @@ class BleGatewayState:
 
         dev.last_seen = now
         dev.last_rssi = frame.rssi
+        if dev.pdid == 0 and frame.pdid > 0:
+            dev.pdid = frame.pdid
 
         # Official miio_bt (0x420130..0x420158): clear multi-gateway demotion early
         # if RSSI shifts by >= 20 dBm relative to the last keepalive RSSI.
@@ -1939,12 +2143,12 @@ class BleGatewayState:
 
         # Non-blocking auth TTL refresh: keep updating last_seen & processing frames
         # while refreshing beaconkey/TTL in the background.
-        if dev.expires_at <= now:
+        if not self.offline_mode and dev.expires_at <= now:
             if mac not in self._pending_auth and len(self._pending_auth) < 32:
                 self._pending_auth[mac] = (frame.pdid, frame.rssi, now)
 
         # First-time keepalive (uptype=1, matches miio_bt 0x41fd70 & hardware gateways)
-        if dev.last_keepalive <= 0.0:
+        if not self.offline_mode and dev.last_keepalive <= 0.0:
             dev.last_keepalive = now
             dev.last_ka_rssi = dev.last_rssi
             self.keepalives_sent += 1
@@ -1998,23 +2202,22 @@ class BleGatewayState:
             return out
 
         # Local <5ms direct push to Home Assistant (unthrottled by cloud prod rules / demote).
-        mibeacon_objs = [(o.eid, o.edata) for o in objs]
         ha_mqtt.bridge().publish_mibeacon(
             did=dev.did,
             pdid=dev.pdid,
             rssi=dev.last_rssi,
-            objs=mibeacon_objs,
+            objs=objs,
         )
         unihome_link.server().publish_mibeacon(
             did=dev.did,
             pdid=dev.pdid,
             rssi=dev.last_rssi,
-            objs=mibeacon_objs,
+            objs=objs,
         )
 
         # Official miio_bt (0x42111c): while demoted by multi-gateway filter, suppress
         # duplicate cloud _async.ble_event uplinks while staying bound via periodic keepalives.
-        if dev.filter_until > now:
+        if self.offline_mode or dev.filter_until > now:
             return out
 
         prod = self.prods.get(dev.pdid)
@@ -2027,8 +2230,10 @@ class BleGatewayState:
                 intvl_s, delta = rule
                 prev_ts = dev.last_event_ts.get(obj.eid, 0.0)
                 prev_val = dev.last_event_val.get(obj.eid)
-                if prev_val is not None and intvl_s > 0 and (now - prev_ts) < intvl_s:
-                    if not _obj_delta_exceeds(prev_val, obj.edata, delta):
+                if prev_val is not None:
+                    if intvl_s > 0 and (now - prev_ts) < intvl_s:
+                        continue
+                    if delta > 0 and not _obj_delta_exceeds(prev_val, obj.edata, delta):
                         continue
             if obj.eid not in dev.last_event_ts and len(dev.last_event_ts) >= 64:
                 oldest_eid = next(iter(dev.last_event_ts))
@@ -2214,6 +2419,10 @@ class BleGatewayState:
             log(f"Mesh GATT Proxy stable again after {self._proxy_short} short-lived connection(s)")
             self._proxy_short = 0
         self.mesh.prune_unprov(now)
+        if self.offline_mode:
+            self.pending_cloud_rpcs.clear()
+            self._save_seq_watermark()
+            return out
         if self.pending_cloud_rpcs:
             out.extend(self.pending_cloud_rpcs)
             self.pending_cloud_rpcs.clear()
@@ -2273,7 +2482,7 @@ class BleGatewayState:
                     if (now - mdev.last_seen) >= self.offline_s:
                         m_off.append({"did": mdev.did, "rssi": mdev.last_rssi, "ts": wall_ts})
                         drop_dids.append(did)
-                    elif (now - mdev.last_keepalive) >= eff_mesh_ka:
+                    elif now >= self._cloud_backoff_until and (now - mdev.last_keepalive) >= eff_mesh_ka:
                         mdev.last_keepalive = now
                         m_ka.append({"did": mdev.did, "rssi": mdev.last_rssi, "hops": 0, "ts": wall_ts})
                 for did in drop_dids:
@@ -2332,7 +2541,7 @@ class BleGatewayState:
             if (now - dev.last_seen) >= dev_off:
                 off_items.append({"did": dev.did, "rssi": dev.last_rssi, "ts": wall_ts})
                 drop_macs.append(mac)
-            elif (now - dev.last_keepalive) >= eff_ka:
+            elif now >= self._cloud_backoff_until and (now - dev.last_keepalive) >= eff_ka:
                 dev.last_keepalive = now
                 dev.last_ka_rssi = dev.last_rssi
                 ka_items.append({"did": dev.did, "rssi": dev.last_rssi, "ts": wall_ts})
@@ -2432,6 +2641,8 @@ def _publish_status(state: BleGatewayState | None, *, running: bool, connected: 
         mesh_tx_pdus=m.tx_pdus if m is not None else 0,
         mesh_events_sent=m.events_sent if m is not None else 0,
         mesh_error=m.last_error if m is not None else "",
+        offline_mode=bool(state is not None and state.offline_mode),
+        mesh_keys_source=state.mesh_keys_source if state is not None else "",
     )
 
 
@@ -2543,7 +2754,11 @@ def serve_forever(
     unihome_link.server().set_mesh_command_handler(_enqueue_ha_mesh_cmd)
     unihome_link.server().reload_config()
     _sync_mesh_writable(force=True)
-    if state.mesh_enabled:
+    if state.offline_mode and (state.enabled or state.mesh_enabled):
+        state.preload_offline_state(started_mono)
+        _maybe_sync_mesh_unihome_link(force=True)
+        _sync_mesh_writable(force=True)
+    elif state.mesh_enabled:
         state.preload_mesh_cache(started_mono)
         _maybe_sync_mesh_unihome_link(force=True)
         _sync_mesh_writable(force=True)
@@ -2645,6 +2860,8 @@ def serve_forever(
             len(state.mesh.unprov_devs),
             state.prov.provisioned_count,
             state.prov.active_stage,
+            state.offline_mode,
+            state.mesh_keys_source,
         )
 
     short_links = 0
@@ -2692,43 +2909,51 @@ def serve_forever(
         _publish_status(state, running=bool(state.enabled or state.mesh_enabled), connected=False)
         while not stop.is_set():
             loop_now = time.monotonic()
-            if tcp_sock is None and loop_now >= next_tcp_try:
+            if state.offline_mode:
+                if tcp_sock is not None:
+                    _drop_tcp(loop_now)
+                _sync_local_sockets()
+            elif tcp_sock is None and loop_now >= next_tcp_try:
                 cfg = ble_config.load_config()
                 state.apply_config(cfg)
                 if not state.local_did:
                     state.local_did = _read_local_did()
                 _sync_local_sockets()
-                try:
-                    cand = socket.create_connection((miio_host, miio_port), timeout=0.5)
-                    tcp_splice.tune_socket(cand, keepalive=True, nodelay=True)
-                    cand.setblocking(False)
-                    tcp_sock = cand
-                    _conn_log(
-                        f"connected miio_client {miio_host}:{miio_port} "
-                        f"(ble={int(state.enabled)} mesh={int(state.mesh_enabled)} prov={int(state.mesh_prov_enabled)})"
-                    )
-                    connected_at = time.monotonic()
-                    link_started = connected_at
-                    state.props_acked = False
-                    state.ctl_info_acked = False
-                    state.bt_role_acked = 0
-                    state._inflight.clear()
-                    state._prod_query_inflight.clear()
-                    state._mesh_queries_inflight.clear()
-                    state._mesh_rules_inflight.clear()
-                    state._pending_rssi.clear()
-                    mips_bt_bridge.send_all_nb(tcp_sock, _encode(state.build_props_rpc()))
-                    last_cfg_check = connected_at
-                    last_status_flush = connected_at
-                    last_cache_check = connected_at
-                    last_tick_at = connected_at
-                    last_props_sent = connected_at
-                    last_snap = _status_snap()
-                    buf = b""
-                    tcp_udec = codecs.getincrementaldecoder("utf-8")("replace")
-                    _publish_status(state, running=bool(state.enabled or state.mesh_enabled), connected=True)
-                except OSError:
-                    _drop_tcp(time.monotonic())
+                if state.offline_mode:
+                    next_tcp_try = loop_now + _RECONNECT_SLEEP_S
+                else:
+                    try:
+                        cand = socket.create_connection((miio_host, miio_port), timeout=0.5)
+                        tcp_splice.tune_socket(cand, keepalive=True, nodelay=True)
+                        cand.setblocking(False)
+                        tcp_sock = cand
+                        _conn_log(
+                            f"connected miio_client {miio_host}:{miio_port} "
+                            f"(ble={int(state.enabled)} mesh={int(state.mesh_enabled)} prov={int(state.mesh_prov_enabled)})"
+                        )
+                        connected_at = time.monotonic()
+                        link_started = connected_at
+                        state.props_acked = False
+                        state.ctl_info_acked = False
+                        state.bt_role_acked = 0
+                        state._cloud_backoff_until = 0.0
+                        state._inflight.clear()
+                        state._prod_query_inflight.clear()
+                        state._mesh_queries_inflight.clear()
+                        state._mesh_rules_inflight.clear()
+                        state._pending_rssi.clear()
+                        mips_bt_bridge.send_all_nb(tcp_sock, _encode(state.build_props_rpc()))
+                        last_cfg_check = connected_at
+                        last_status_flush = connected_at
+                        last_cache_check = connected_at
+                        last_tick_at = connected_at
+                        last_props_sent = connected_at
+                        last_snap = _status_snap()
+                        buf = b""
+                        tcp_udec = codecs.getincrementaldecoder("utf-8")("replace")
+                        _publish_status(state, running=bool(state.enabled or state.mesh_enabled), connected=True)
+                    except OSError:
+                        _drop_tcp(time.monotonic())
             elif tcp_sock is None:
                 _sync_local_sockets()
 
@@ -2784,17 +3009,24 @@ def serve_forever(
                     for rep in reps:
                         if isinstance(rep, dict) and "method" in rep:
                             out_msgs.append(rep)
-            if (now - last_cfg_check) >= _CONFIG_POLL_S:
+            if (now - last_cfg_check) >= _CONFIG_POLL_S or _RELOAD_EVT.is_set():
+                reloaded = _RELOAD_EVT.is_set()
+                _RELOAD_EVT.clear()
                 last_cfg_check = now
                 cfg = ble_config.load_config()
                 ble_chg, mesh_chg = state.apply_config(cfg)
+                if state.offline_mode and tcp_sock is not None:
+                    _drop_tcp(now)
                 if not state.local_did:
                     state.local_did = _read_local_did()
                 if state.local_did and not mips_bridge.local_did:
                     mips_bridge.local_did = state.local_did
                 _sync_local_sockets()
-                if mesh_chg and state.mesh_enabled and state._preload_cache:
-                    state.preload_mesh_cache(now)
+                if (reloaded or mesh_chg or ble_chg) and state._preload_cache:
+                    if state.offline_mode and (state.enabled or state.mesh_enabled):
+                        state.preload_offline_state(now)
+                    elif state.mesh_enabled:
+                        state.preload_mesh_cache(now)
                 _maybe_sync_mesh_unihome_link()
                 if ble_chg or mesh_chg:
                     state.props_acked = False
@@ -2913,7 +3145,8 @@ def serve_forever(
                         if mpos:
                             del mesh_buf[:mpos]
 
-            if ready or state.pending_cloud_rpcs or state.pending_mips_replies or (now - last_tick_at) >= 0.5:
+            only_udp = udp_sock is not None and len(ready) == 1 and ready[0] is udp_sock
+            if (ready and not only_udp) or state.pending_cloud_rpcs or state.pending_mips_replies or (now - last_tick_at) >= 0.5:
                 last_tick_at = now
                 out_msgs.extend(_guarded("gateway tick", state.tick, now, wall_ts) or ())
                 out_msgs.extend(_guarded("MIPS tick", mips_bridge.tick, now, wall_ts) or ())

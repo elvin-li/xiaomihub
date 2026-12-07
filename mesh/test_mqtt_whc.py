@@ -43,6 +43,7 @@ from mesh.mqtt_whc import (
     encode_publish,
     load_creds,
     load_optional_bound,
+    load_optional_dinfo,
     load_optional_sn,
     main,
     mqtt_reconnect_s,
@@ -989,6 +990,15 @@ class ApinfoFromMainTests(unittest.TestCase):
         self.assertIsInstance(captured["session_stop"], threading.Event)
         self.assertNotIn(FAKE_SECRET, err.getvalue())
         self.assertNotIn(FAKE_USER, err.getvalue())
+
+    def test_load_optional_dinfo_honors_identity_dir(self):
+        with TemporaryDirectory() as td:
+            (Path(td) / "dinfo.json").write_text(
+                json.dumps({"sn": "50422/TESTSN01", "bound": True, "did": "200000099"}),
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"IDENTITY_DIR": td}, clear=False):
+                self.assertEqual(load_optional_dinfo(), ("50422/TESTSN01", True, "200000099"))
 
 
 if __name__ == "__main__":

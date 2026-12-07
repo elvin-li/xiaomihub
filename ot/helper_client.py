@@ -32,6 +32,7 @@ import signal
 import socket
 import sys
 import threading
+import time
 from pathlib import Path
 
 LOOPBACK = "127.0.0.1"
@@ -469,7 +470,10 @@ class HelperSession:
         if method in ("_internal.hello", "local.info"):
             body: dict = {"method": method, "result": "ok"}
         elif method == "local.status":
-            if _status_text(req) == "cloud_connected":
+            status_val = _status_text(req)
+            if status_val:
+                _record_cloud_status(status_val)
+            if status_val == "cloud_connected":
                 self._cloud_connected = True
                 self._maybe_bind()
             body = {"method": "local.status", "result": "ok"}
@@ -743,6 +747,27 @@ def handle_connection(
 
 
 _SHUTDOWN = threading.Event()
+_WAKE_LOCK = threading.Lock()
+_ACTIVE_WAKE: wake_loop.WakePipe | None = None
+_CLOUD_STATUS_LOCK = threading.Lock()
+_LAST_CLOUD_STATUS: str = ""
+_LAST_CLOUD_MONO: float = 0.0
+
+
+def _record_cloud_status(status: str) -> None:
+    global _LAST_CLOUD_STATUS, _LAST_CLOUD_MONO
+    with _CLOUD_STATUS_LOCK:
+        _LAST_CLOUD_STATUS = status
+        _LAST_CLOUD_MONO = time.monotonic()
+
+
+def recent_cloud_status(max_age_s: float = 15.0) -> str | None:
+    """Return last ``local.status`` string seen within ``max_age_s``, else None."""
+    with _CLOUD_STATUS_LOCK:
+        st, ts = _LAST_CLOUD_STATUS, _LAST_CLOUD_MONO
+    if st and ts > 0.0 and (time.monotonic() - ts) <= max_age_s:
+        return st
+    return None
 
 
 def close() -> None:
@@ -753,6 +778,10 @@ def close() -> None:
     and central_link and left helper_client connecting until process death.
     """
     _SHUTDOWN.set()
+    with _WAKE_LOCK:
+        wake = _ACTIVE_WAKE
+    if wake is not None:
+        wake.poke()
 
 
 def _request_shutdown(signum: int, _frame=None) -> None:
@@ -801,13 +830,17 @@ def serve_forever(
     idle_rounds = 0
     logged = False
     need_ready = False
+    global _ACTIVE_WAKE
     wake = wake_loop.WakePipe()
+    with _WAKE_LOCK:
+        _ACTIVE_WAKE = wake
 
-    def _wake_on_stop() -> None:
-        stop.wait()
-        wake.poke()
+    if stop is not _SHUTDOWN or threading.current_thread() is threading.main_thread():
+        def _wake_on_stop() -> None:
+            stop.wait()
+            wake.poke()
 
-    threading.Thread(target=_wake_on_stop, name="helper-stop-wake", daemon=True).start()
+        threading.Thread(target=_wake_on_stop, name="helper-stop-wake", daemon=True).start()
     _WAKE_TLS.wake = wake
     try:
         try:
@@ -864,6 +897,9 @@ def serve_forever(
                 log(f"send_line failed: {type(exc).__name__}", store)
                 stop.wait(_RECONNECT_SLEEP)
     finally:
+        with _WAKE_LOCK:
+            if _ACTIVE_WAKE is wake:
+                _ACTIVE_WAKE = None
         _WAKE_TLS.wake = None
         wake.close()
 

@@ -107,6 +107,12 @@ class SpecSessionTests(unittest.TestCase):
         self.assertEqual([o["id"] for o in objs], [1, 2])
         self.assertEqual(rem, b'{"id":3')
 
+    def test_extract_objects_recovers_after_malformed_line(self):
+        buf = b'{not-json\n{"id":2,"method":"get_properties"}\n'
+        objs, rem = mod._extract_objects(buf)
+        self.assertEqual(objs, [{"id": 2, "method": "get_properties"}])
+        self.assertEqual(rem, b"")
+
     def test_read_central_pack_version(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "os-release"

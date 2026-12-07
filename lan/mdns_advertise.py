@@ -1224,6 +1224,8 @@ def is_production_response(data: bytes, peer) -> bool:
     ip = _unicast_ip(peer_ip)
     if not ip or central_is_self(ip) or ip != production_ip():
         return False
+    if b"profile=" not in data:
+        return False
     did = production_did()
     if did is None:
         return False
@@ -1356,13 +1358,16 @@ def observe_production() -> None:
 
         next_query = 0.0
         last_heartbeat = 0.0
+        gate_checked_at = 0.0
         while not _CLOSED.is_set():
             refresh_role_lease()
-            if not observer_enabled():
-                _clear_production_seen()
-                log("production observer gate closed; stopping mDNS observation")
-                return
             now = time.monotonic()
+            if (now - gate_checked_at) >= 1.0:
+                gate_checked_at = now
+                if not observer_enabled():
+                    _clear_production_seen()
+                    log("production observer gate closed; stopping mDNS observation")
+                    return
             if now >= next_query:
                 query = production_query()
                 dests = [(GROUP, MPORT)]
@@ -1399,6 +1404,7 @@ def observe_production() -> None:
     finally:
         _register(None)
         _close_reflect()
+        flush_all()
         # Keep the seen file: the 45-second TTL in gw_runlevel handles
         # staleness, and clearing here caused the watcher to revert to
         # bind during observer restarts.
@@ -1727,6 +1733,8 @@ def reply_for(query: bytes, table: dict[tuple[str, int], bytes],
         return b""
     # Bound the questions we walk; a 4 KiB datagram cannot hold more anyway.
     qdcount = min(struct.unpack(">H", query[4:6])[0], 64)
+    if qdcount == 0:
+        return b""
     flags = struct.unpack(">H", query[2:4])[0]
     if flags & 0x8000:  # a response, not a question
         return b""
@@ -2015,10 +2023,9 @@ def _main_claimed() -> int:
     # they are served only while production.host is a visible primary and this
     # box is an accepted `secondary`. The MiWiFi A is not part of that.
     miot_set = miot_keys(table)
+    miwifi_only = {k: v for k, v in table.items() if k not in miot_set} if miot_set else table
     def served() -> dict[tuple[str, int], bytes]:
-        if not miot_set or gate_open:
-            return table
-        return {k: v for k, v in table.items() if k not in miot_set}
+        return table if (not miot_set or gate_open) else miwifi_only
     gate_open = False
     if miot_set:
         why_closed = central_gate_why()
@@ -2077,8 +2084,8 @@ def _main_claimed() -> int:
                 log(f"multicast join {membership} failed: {fallback_exc}")
                 raise SystemExit(1) from fallback_exc
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
-        # A 1 s receive timeout so the gate is re-read on a quiet LAN too.
-        sock.settimeout(1.0)
+        # Wake at 1s when gating _miot-central._tcp, else 5s on MiWiFi-only hosts.
+        sock.settimeout(1.0 if miot_set else 5.0)
         limiter = RecordRateLimit()
         if gate_open:
             _arm_goodbye(goodbye({k: v for k, v in table.items() if k in miot_set}))
@@ -2204,6 +2211,8 @@ def _main_claimed() -> int:
                 if refresh_txt(table) and gate_open and _announce_txt(sock, table, limiter):
                     query_log("identity changed; re-announced TXT")
             _maybe_reflect(data, peer, sock)
+            if len(data) < 12 or (data[2] & 0x80):
+                continue
             out = reply_for(data, served(), limiter)
             if not out:
                 continue

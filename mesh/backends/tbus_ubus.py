@@ -346,15 +346,18 @@ def encode_invoke_data(
     return encode_msg(MSG_DATA, seq, peer, inner)
 
 
-def recvn(sock, n: int, *, deadline: float | None = None) -> bytes:
+def recvn(sock, n: int, *, deadline: float | None = None, budget: float | None = None) -> bytes:
     buf = bytearray()
+    cur_deadline = deadline
     while len(buf) < n:
-        if deadline is not None and time.monotonic() > deadline:
+        if cur_deadline is not None and time.monotonic() > cur_deadline:
             raise TimeoutError("ubus message deadline exceeded")
         chunk = sock.recv(n - len(buf))
         if not chunk:
             return bytes(buf)
         buf += chunk
+        if cur_deadline is None and budget is not None and budget > 0:
+            cur_deadline = time.monotonic() + budget
     return bytes(buf)
 
 
@@ -368,8 +371,8 @@ def read_message(sock, max_blob: int = MAX_BLOB, *, timeout: float | None = None
                 eff_t = get_to()
             except OSError:
                 eff_t = None
-    deadline = (time.monotonic() + eff_t) if (eff_t is not None and eff_t > 0) else None
-    head = recvn(sock, HDR_LEN + BLOB_HDR_LEN, deadline=deadline)
+    budget = eff_t if (eff_t is not None and eff_t > 0) else None
+    head = recvn(sock, HDR_LEN + BLOB_HDR_LEN, budget=budget)
     if not head:
         return None
     if len(head) < HDR_LEN:
@@ -383,6 +386,7 @@ def read_message(sock, max_blob: int = MAX_BLOB, *, timeout: float | None = None
     need = length - BLOB_HDR_LEN
     pad = _pad4(length)
     body_len = need + pad
+    deadline = (time.monotonic() + budget) if budget is not None else None
     raw_rest = recvn(sock, body_len, deadline=deadline) if body_len else b""
     if len(raw_rest) < need:
         raise ValueError("truncated blob")

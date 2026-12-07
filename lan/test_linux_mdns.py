@@ -5,6 +5,7 @@ import base64
 import socket
 import struct
 import sys
+import tempfile
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -306,6 +307,48 @@ class MdnsWireAndFamilyMidTests(unittest.TestCase):
         self.assertIsNotNone(primary)
         assert primary is not None
         self.assertEqual(primary.did, 100000001)
+
+    def test_failover_grace_and_write_negotiated_prod_host(self) -> None:
+        grace = linux_mdns.apple_hostd._FailoverGrace(grace_s=12.0, startup_s=30.0, now=100.0)
+        self.assertTrue(grace.in_startup_hold(110.0))
+        grace.note_winner()
+        self.assertFalse(grace.in_startup_hold(110.0))
+        self.assertFalse(grace.should_flush_empty(120.0, had_winner=True))
+        self.assertTrue(grace.should_flush_empty(133.0, had_winner=True))
+
+        peer_other = linux_mdns.apple_hostd.PeerHub(
+            instance="other-hub",
+            host="other.local",
+            ip="192.0.2.20",
+            port=18883,
+            role_byte=0x14,
+            did=200000003,
+            mid=b"\x01" * 8,
+            priority=(209, 0, 0),
+        )
+        peer_prod = linux_mdns.apple_hostd.PeerHub(
+            instance="prod-hub",
+            host="prod.local",
+            ip="192.0.2.10",
+            port=18883,
+            role_byte=0x14,
+            did=100000001,
+            mid=b"\x01" * 8,
+            priority=(209, 0, 0),
+        )
+        seen_calls: list[str] = []
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "data" / "local").mkdir(parents=True, exist_ok=True)
+            with unittest.mock.patch.object(
+                linux_mdns.mdns_advertise,
+                "_write_production_seen",
+                side_effect=lambda ip: seen_calls.append(ip),
+            ):
+                linux_mdns._write_negotiated(root, peer_other, "192.0.2.10")
+                self.assertEqual(seen_calls, [])
+                linux_mdns._write_negotiated(root, peer_prod, "192.0.2.10")
+                self.assertEqual(seen_calls, ["192.0.2.10"])
 
 
 if __name__ == "__main__":

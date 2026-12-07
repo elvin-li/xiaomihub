@@ -335,7 +335,9 @@ def _clean(value, limit: int) -> str:
     """
     if isinstance(value, (dict, list, tuple, set, frozenset)):
         return ""
-    return _FIELD_CTRL_RE.sub("", str(value)).strip()[:limit]
+    s = str(value)
+    s = s.strip() if s.isprintable() else _FIELD_CTRL_RE.sub("", s).strip()
+    return s[:limit]
 
 
 def _label(value) -> str:

@@ -845,5 +845,35 @@ class LogServerTests(unittest.TestCase):
             self.assertEqual(fh.read(), "keep")
 
 
+class TeeBufferAndTruncateTests(unittest.TestCase):
+    def test_tee_buffer_write_feeds_ring_and_disk(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "test.log")
+            ring = LineRing()
+            stream = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+            tee = Tee(stream, path, ring)
+            self.addCleanup(tee._disk._close_fd)
+            n = tee.buffer.write(b"[err] error boom\n")
+            tee.buffer.flush()
+            self.assertEqual(n, len(b"[err] error boom\n"))
+            self.assertIn("[err] error boom\n", ring.snapshot())
+            with open(path, encoding="utf-8") as fh:
+                self.assertIn("[err] error boom\n", fh.read())
+
+    def test_disk_log_reopens_after_external_truncation_without_nul_hole(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "rot.log")
+            disk = loglines._DiskLog(path, check_s=0.0)
+            self.addCleanup(disk._close_fd)
+            disk.write("[a] error first line\n")
+            with open(path, "wb"):
+                pass
+            disk.write("[b] error second line\n")
+            with open(path, "rb") as fh:
+                raw = fh.read()
+            self.assertNotIn(b"\x00", raw)
+            self.assertEqual(raw, b"[b] error second line\n")
+
+
 if __name__ == "__main__":
     unittest.main()

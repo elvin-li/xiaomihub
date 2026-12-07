@@ -32,7 +32,11 @@ import hmac
 import math
 import re
 import struct
+import sys
 from dataclasses import dataclass, field
+
+_DC_SLOTS = {"slots": True} if sys.version_info >= (3, 10) else {}
+_MAX_DEV_PROPS = 128
 
 PROXY_MSG_NETWORK = 0x00
 PROXY_MSG_BEACON = 0x01
@@ -287,7 +291,7 @@ def encrypt_network_pdu(
     return bytes([ivi_nid]) + obf6 + enc_payload
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, **_DC_SLOTS)
 class DecryptedNetworkPdu:
     iv_index: int
     nid: int
@@ -430,7 +434,7 @@ def decrypt_access_payload(
         return None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, **_DC_SLOTS)
 class MeshSpecRule:
     """One per-product MIoT-Spec <-> Mesh opcode rule from `_sync.ble_mesh_format_rules`."""
 
@@ -443,7 +447,7 @@ class MeshSpecRule:
     notify: str = "C5"  # uppercase hex: 8204, 824E, 8260, 8266, 8208, C5
 
 
-@dataclass
+@dataclass(**_DC_SLOTS)
 class MeshDevice:
     """In-memory Mesh 1.0/2.0 child device mapping (`did <-> pri_address`)."""
 
@@ -459,7 +463,7 @@ class MeshDevice:
     last_values: dict[tuple[int, int], object] = field(default_factory=dict)
 
 
-@dataclass
+@dataclass(**_DC_SLOTS)
 class UnprovMeshDevice:
     """In-memory passively discovered unprovisioned `0xFE95` Mesh device."""
 
@@ -751,7 +755,7 @@ def decode_access_message(src: int, dst: int, access: bytes) -> dict | None:
     }
 
 
-@dataclass
+@dataclass(**_DC_SLOTS)
 class _SegBuffer:
     src: int
     dst: int
@@ -811,6 +815,13 @@ class BleMeshProxyState:
         self._enc_ccm8 = None
         self._app_ccm4 = None
         self._app_ccm8 = None
+
+    @staticmethod
+    def record_last_value(dev: MeshDevice, siid: int, piid: int, val: object) -> None:
+        key = (siid, piid)
+        if key not in dev.last_values and len(dev.last_values) >= _MAX_DEV_PROPS:
+            dev.last_values.pop(next(iter(dev.last_values)), None)
+        dev.last_values[key] = val
 
     def _next_seq(self) -> int:
         val = self.seq & 0xFFFFFF
@@ -1117,14 +1128,14 @@ class BleMeshProxyState:
                 rule = self.get_rule(dev.pdid, siid, piid)
                 val = decode_miot_value(rule.fmt if rule else "", raw)
                 if val is not None:
-                    dev.last_values[(siid, piid)] = val
+                    self.record_last_value(dev, siid, piid, val)
                     props.append({"did": dev.did, "siid": siid, "piid": piid, "value": val})
         elif kind == "gen_onoff_status":
             rule = self.rules_by_notify.get((dev.pdid, elem_idx, "8204"))
             siid = rule.siid if rule is not None else (2 + elem_idx)
             piid = rule.piid if rule is not None else 1
             val = bool(evt.get("present_onoff"))
-            dev.last_values[(siid, piid)] = val
+            self.record_last_value(dev, siid, piid, val)
             props.append({"did": dev.did, "siid": siid, "piid": piid, "value": val})
         elif kind == "lightness_status":
             rule = self.rules_by_notify.get((dev.pdid, elem_idx, "824E"))
@@ -1132,14 +1143,14 @@ class BleMeshProxyState:
             piid = rule.piid if rule is not None else 2
             raw_u16 = int(evt.get("present_lightness") or 0)
             val = _lightness_to_spec(raw_u16, rule.fmt if rule is not None else "uint8")
-            dev.last_values[(siid, piid)] = val
+            self.record_last_value(dev, siid, piid, val)
             props.append({"did": dev.did, "siid": siid, "piid": piid, "value": val})
         elif kind == "ctl_temp_status":
             rule = self.rules_by_notify.get((dev.pdid, elem_idx, "8266"))
             siid = rule.siid if rule is not None else (2 + elem_idx)
             piid = rule.piid if rule is not None else 3
             val = int(evt.get("present_temperature") or 0)
-            dev.last_values[(siid, piid)] = val
+            self.record_last_value(dev, siid, piid, val)
             props.append({"did": dev.did, "siid": siid, "piid": piid, "value": val})
         elif kind == "ctl_status":
             r_l = self.rules_by_notify.get((dev.pdid, elem_idx, "824E"))
@@ -1148,17 +1159,17 @@ class BleMeshProxyState:
             )
             if r_l is not None:
                 lv = _lightness_to_spec(int(evt.get("present_lightness") or 0), r_l.fmt)
-                dev.last_values[(r_l.siid, r_l.piid)] = lv
+                self.record_last_value(dev, r_l.siid, r_l.piid, lv)
                 props.append({"did": dev.did, "siid": r_l.siid, "piid": r_l.piid, "value": lv})
             if r_t is not None:
                 tv = int(evt.get("present_temperature") or 0)
-                dev.last_values[(r_t.siid, r_t.piid)] = tv
+                self.record_last_value(dev, r_t.siid, r_t.piid, tv)
                 props.append({"did": dev.did, "siid": r_t.siid, "piid": r_t.piid, "value": tv})
         elif kind == "gen_level_status":
             rule = self.rules_by_notify.get((dev.pdid, elem_idx, "8208"))
             if rule is not None:
                 lv = int(evt.get("present_level") or 0)
-                dev.last_values[(rule.siid, rule.piid)] = lv
+                self.record_last_value(dev, rule.siid, rule.piid, lv)
                 props.append({"did": dev.did, "siid": rule.siid, "piid": rule.piid, "value": lv})
         elif kind == "miot_event":
             siid = evt.get("siid")
@@ -1438,7 +1449,7 @@ class BleMeshProxyState:
         buf = self._segs.get(key)
         if buf is None:
             if len(self._segs) >= _MAX_SEG_SESSIONS:
-                self._segs.clear()
+                self._segs.pop(next(iter(self._segs)), None)
             seq_auth = (dec.seq & ~0x1FFF) | seq_zero
             if seq_auth > dec.seq:
                 seq_auth = max(0, seq_auth - 0x2000)
