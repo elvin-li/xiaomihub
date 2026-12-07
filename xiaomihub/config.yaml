@@ -1,5 +1,5 @@
 name: "XiaomiHub (小米中枢备网关)"
-version: "0.4.0"
+version: "0.4.1"
 slug: "xiaomihub"
 description: "小米中枢备网关（纯原生侧车约 27MB / 完整去壳中枢约 95MB）：主备实时同步、故障接管、BLE/Mesh 2.0 与 HA MQTT 发现"
 url: "https://github.com/elvin-li/xiaomihub"

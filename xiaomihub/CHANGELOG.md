@@ -2,6 +2,18 @@
 
 记录本仓库面向用户的核心功能演进与修复摘要；加载项版本号对应 `xiaomihub/config.yaml` 中的 `version`。
 
+## 0.4.1 - 2026-12-07
+
+### Added
+
+- **ESP32 分布式蓝牙/Mesh 从网关池（`lan/esphome/`）**：原生支持接入最多 16 台 ESPHome Bluetooth Proxy（`:6053` Plaintext 与 `Noise_NNpsk0_25519_ChaChaPoly_SHA256` 加密握手），并发聚合 v2 `0xFE95` MiBeacon 广播、自动择优建立 `0x1828` Mesh 1.0/2.0 GATT Proxy 与 `0xFE95` 配网连接、支持 `xiaomi_mesh_adv` 广播发送及消息 `126` 扫描态冲突检测；无宿主机蓝牙或未安装 `bleak` 的容器亦可纯靠 ESP32 代理提供完整蓝牙与 Mesh 能力。
+- **蓝牙从网关三态模式切换（`auto` / `central_slave` / `parallel`）**：默认 `auto` 自动感知局域网主中枢在线角色（`role == 2` 时作为小米中枢分布式从网关协同工作，主中枢不存在或离线时自动切换为平行网关直接服务本地 UniHome Link / HA MQTT）；支持手动锁定 `central_slave` 或 `parallel`（切至 `parallel` 时主动向主中枢上报 `gateway_flag: 0` 退网），并在纯原生侧车模式下支持经 `:18883` `central_secondary` 受限中继接入 MIPS 蓝牙总线。
+- **`:18088/identity` 面板热配置与实时状态**：蓝牙网关卡片新增工作模式选择、本机蓝牙适配器开关、ESP32 分布式蓝牙代理开关与节点列表（PSK 以 `***` 脱敏回显与保底保留），实时展示当前生效模式与 ESP32 在线/配置台数。
+
+### Fixed
+
+- 补充 `lib/test_checked_in_config.py` 对 `lib/offline/xiaomi_cloud.py` `_epoch_minutes()` 日历时间戳的登记，并增强 `ot/mips_bt_bridge.py` 对 `lan.central_secondary` 的模块导入兼容。
+
 ## 0.4.0 - 2026-12-07
 
 ### Added

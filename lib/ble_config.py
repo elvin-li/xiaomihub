@@ -26,6 +26,7 @@ Security & privacy invariants:
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -51,6 +52,8 @@ _INT_RE = re.compile(r"^-?[0-9]{1,6}$")
 _MAX_FILE_BYTES = 16 * 1024
 _MAX_ERR_LEN = 160
 _MAX_FILTER_LEN = 64
+MAX_ESPHOME_PROXIES = 16
+GATEWAY_MODES = ("auto", "central_slave", "parallel")
 
 DEFAULT_ENABLED = True
 DEFAULT_RSSI_MIN = -95
@@ -78,6 +81,10 @@ MAX_MESH_RECONNECT_S = 300
 DEFAULT_OFFLINE_MODE = False
 DEFAULT_OFFLINE_STANDALONE_PRIMARY = False
 DEFAULT_GEEK_AUTO_LOGIN = False
+DEFAULT_GATEWAY_MODE = "auto"
+DEFAULT_LOCAL_BLE_ENABLED = True
+DEFAULT_ESPHOME_ENABLED = True
+_SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9.\-:\[\]]{1,253}$")
 
 
 def repo_root() -> Path:
@@ -124,7 +131,7 @@ def _stat_sig(path: Path) -> tuple[int, int, int] | None:
     return (st.st_ino, st.st_mtime_ns, st.st_size)
 
 
-def _atomic_write_json(path: Path, payload: dict, *, sync: bool = True) -> None:
+def _atomic_write_json(path: Path, payload: dict, *, sync: bool = True, mode: int | None = None) -> None:
     if path.is_symlink():
         raise OSError(f"refusing to write symlink: {path.name}")
     data = (json.dumps(payload, separators=(",", ":"), sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
@@ -135,7 +142,7 @@ def _atomic_write_json(path: Path, payload: dict, *, sync: bool = True) -> None:
             prev = _LAST_STATUS_BYTES.get(key)
             if sig is not None and prev is not None and prev[0] == sig and prev[1] == data:
                 return
-    safeio.atomic_write_bytes(path, data, sync=sync)
+    safeio.atomic_write_bytes(path, data, mode=mode, sync=sync)
     if not sync:
         new_sig = _stat_sig(path)
         if new_sig is not None:
@@ -172,6 +179,126 @@ def _clean_text(text: object, max_len: int) -> str:
     return _CTRL_RE.sub("", text).strip()[:max_len]
 
 
+def _normalize_gateway_mode(val: object) -> str | None:
+    if not isinstance(val, str):
+        return None
+    mode = _CTRL_RE.sub("", val).strip().lower()
+    return mode if mode in GATEWAY_MODES else None
+
+
+def _validate_noise_psk(raw: object) -> str:
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError("invalid noise_psk: expected string")
+    text = _CTRL_RE.sub("", raw).strip()
+    if not text:
+        return ""
+    if text == "***":
+        return "***"
+    try:
+        dec = base64.b64decode(text, validate=True)
+    except Exception as exc:
+        raise ValueError("invalid noise_psk: must be 32-byte base64") from exc
+    if len(dec) != 32:
+        raise ValueError("invalid noise_psk: must decode to 32 bytes")
+    return text
+
+
+def _normalize_proxy_entry(item: dict, prev_psks: dict[tuple[str, int], str]) -> dict | None:
+    host = _CTRL_RE.sub("", str(item.get("host") or "")).strip()
+    if not host or not _SAFE_HOST_RE.fullmatch(host) or host == "0.0.0.0":
+        raise ValueError("invalid esphome proxy host")
+    raw_port = item.get("port", 6053)
+    port = _parse_int_in_range(raw_port if raw_port not in ("", None) else 6053, 1, 65535)
+    if port is None:
+        raise ValueError("invalid esphome proxy port: expected 1..65535")
+    psk = _validate_noise_psk(item.get("noise_psk", ""))
+    if psk == "***":
+        psk = prev_psks.get((host, port), "")
+    name = _clean_text(item.get("name", ""), 64) or f"{host}:{port}"
+    return {"host": host, "port": port, "noise_psk": psk, "name": name}
+
+
+def _parse_esphome_proxies_text(text: object, prev_psks: dict[tuple[str, int], str]) -> list[dict]:
+    if text is None:
+        return []
+    if not isinstance(text, str):
+        raise ValueError("invalid esphome_proxies_text: expected string")
+    if len(text) > 4096:
+        raise ValueError("invalid esphome_proxies_text: max 4096 chars")
+    out: list[dict] = []
+    seen: set[tuple[str, int]] = set()
+    for raw_line in text.splitlines():
+        line = _CTRL_RE.sub("", raw_line).strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [p.strip() for p in line.split(",", 2)]
+        host_port = parts[0]
+        psk_part = parts[1] if len(parts) > 1 else ""
+        name_part = parts[2] if len(parts) > 2 else ""
+        host = host_port
+        port = 6053
+        if ":" in host_port and not host_port.startswith("["):
+            h_s, p_s = host_port.rsplit(":", 1)
+            host = h_s.strip()
+            p_val = _parse_int_in_range(p_s, 1, 65535)
+            if p_val is None:
+                raise ValueError("invalid esphome proxy port in text")
+            port = p_val
+        entry = _normalize_proxy_entry({"host": host, "port": port, "noise_psk": psk_part, "name": name_part}, prev_psks)
+        assert entry is not None
+        key = (entry["host"], entry["port"])
+        if key not in seen:
+            seen.add(key)
+            out.append(entry)
+            if len(out) >= MAX_ESPHOME_PROXIES:
+                break
+    return out
+
+
+def _coerce_stored_proxies(raw: object) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    seen: set[tuple[str, int]] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        try:
+            entry = _normalize_proxy_entry(item, {})
+        except ValueError:
+            continue
+        if entry is None or entry["noise_psk"] == "***":
+            continue
+        key = (entry["host"], entry["port"])
+        if key not in seen:
+            seen.add(key)
+            out.append(entry)
+            if len(out) >= MAX_ESPHOME_PROXIES:
+                break
+    return out
+
+
+def _format_masked_proxies_text(proxies: list[dict]) -> str:
+    lines: list[str] = []
+    for item in proxies:
+        host = str(item.get("host") or "").strip()
+        port = int(item.get("port") or 6053)
+        name = str(item.get("name") or "").strip()
+        has_psk = bool(item.get("noise_psk") or item.get("has_psk"))
+        hp = f"{host}:{port}" if port != 6053 else host
+        if has_psk and name and name != f"{host}:{port}":
+            lines.append(f"{hp},***,{name}")
+        elif has_psk:
+            lines.append(f"{hp},***")
+        elif name and name != f"{host}:{port}":
+            lines.append(f"{hp},,{name}")
+        else:
+            lines.append(hp)
+    return "\n".join(lines)
+
+
 def default_config(mesh_gate: bool | None = None) -> dict:
     """Default config: standard BLE enabled (True), Mesh 2.0 disabled (False)."""
     if mesh_gate is None:
@@ -189,6 +316,10 @@ def default_config(mesh_gate: bool | None = None) -> dict:
         "offline_mode": DEFAULT_OFFLINE_MODE,
         "offline_standalone_primary": DEFAULT_OFFLINE_STANDALONE_PRIMARY,
         "geek_auto_login": DEFAULT_GEEK_AUTO_LOGIN,
+        "gateway_mode": DEFAULT_GATEWAY_MODE,
+        "local_ble_enabled": DEFAULT_LOCAL_BLE_ENABLED,
+        "esphome_enabled": DEFAULT_ESPHOME_ENABLED,
+        "esphome_proxies": [],
         "source": "hub.yaml" if mesh_gate else "default",
     }
 
@@ -228,6 +359,10 @@ def load_config() -> dict:
     offline_mode = _parse_bool(raw.get("offline_mode"))
     offline_primary = _parse_bool(raw.get("offline_standalone_primary"))
     geek_auto = _parse_bool(raw.get("geek_auto_login"))
+    gateway_mode = _normalize_gateway_mode(raw.get("gateway_mode"))
+    local_ble_en = _parse_bool(raw.get("local_ble_enabled"))
+    esphome_en = _parse_bool(raw.get("esphome_enabled"))
+    proxies = _coerce_stored_proxies(raw.get("esphome_proxies"))
     ka = keepalive_s if keepalive_s is not None else DEFAULT_KEEPALIVE_S
     off = offline_s if offline_s is not None else DEFAULT_OFFLINE_S
     if off < ka:
@@ -247,6 +382,10 @@ def load_config() -> dict:
             DEFAULT_OFFLINE_STANDALONE_PRIMARY if offline_primary is None else offline_primary
         ),
         "geek_auto_login": DEFAULT_GEEK_AUTO_LOGIN if geek_auto is None else geek_auto,
+        "gateway_mode": DEFAULT_GATEWAY_MODE if gateway_mode is None else gateway_mode,
+        "local_ble_enabled": DEFAULT_LOCAL_BLE_ENABLED if local_ble_en is None else local_ble_en,
+        "esphome_enabled": DEFAULT_ESPHOME_ENABLED if esphome_en is None else esphome_en,
+        "esphome_proxies": proxies,
         "source": "file",
     }
     if sig is not None and sig[0] != -1 and _stat_sig(cpath) == sig:
@@ -275,6 +414,10 @@ def validate_config(body: dict, *, base: dict | None = None) -> dict:
             cur.get("offline_standalone_primary", DEFAULT_OFFLINE_STANDALONE_PRIMARY)
         ),
         "geek_auto_login": bool(cur.get("geek_auto_login", DEFAULT_GEEK_AUTO_LOGIN)),
+        "gateway_mode": _normalize_gateway_mode(cur.get("gateway_mode")) or DEFAULT_GATEWAY_MODE,
+        "local_ble_enabled": bool(cur.get("local_ble_enabled", DEFAULT_LOCAL_BLE_ENABLED)),
+        "esphome_enabled": bool(cur.get("esphome_enabled", DEFAULT_ESPHOME_ENABLED)),
+        "esphome_proxies": _coerce_stored_proxies(cur.get("esphome_proxies")),
     }
     if "enabled" in body:
         parsed_en = _parse_bool(body["enabled"])
@@ -340,12 +483,48 @@ def validate_config(body: dict, *, base: dict | None = None) -> dict:
                 f"{MIN_MESH_RECONNECT_S}..{MAX_MESH_RECONNECT_S}"
             )
         out["mesh_reconnect_s"] = parsed_rec
-    for opt_key in ("offline_mode", "offline_standalone_primary", "geek_auto_login"):
+    for opt_key in (
+        "offline_mode",
+        "offline_standalone_primary",
+        "geek_auto_login",
+        "local_ble_enabled",
+        "esphome_enabled",
+    ):
         if opt_key in body:
             parsed_flag = _parse_bool(body[opt_key])
             if parsed_flag is None:
                 raise ValueError(f"invalid {opt_key}: expected boolean")
             out[opt_key] = parsed_flag
+    if "gateway_mode" in body:
+        parsed_gm = _normalize_gateway_mode(body["gateway_mode"])
+        if parsed_gm is None:
+            raise ValueError(f"invalid gateway_mode: expected one of {GATEWAY_MODES}")
+        out["gateway_mode"] = parsed_gm
+    prev_psks = {
+        (str(p.get("host") or ""), int(p.get("port") or 6053)): str(p.get("noise_psk") or "")
+        for p in out["esphome_proxies"]
+        if isinstance(p, dict)
+    }
+    if "esphome_proxies_text" in body:
+        out["esphome_proxies"] = _parse_esphome_proxies_text(body["esphome_proxies_text"], prev_psks)
+    elif "esphome_proxies" in body:
+        raw_list = body["esphome_proxies"]
+        if not isinstance(raw_list, list):
+            raise ValueError("invalid esphome_proxies: expected list")
+        if len(raw_list) > MAX_ESPHOME_PROXIES:
+            raise ValueError(f"invalid esphome_proxies: max {MAX_ESPHOME_PROXIES} entries")
+        parsed_list: list[dict] = []
+        seen_keys: set[tuple[str, int]] = set()
+        for item in raw_list:
+            if not isinstance(item, dict):
+                raise ValueError("invalid esphome_proxies entry: expected object")
+            norm = _normalize_proxy_entry(item, prev_psks)
+            assert norm is not None
+            key = (norm["host"], norm["port"])
+            if key not in seen_keys:
+                seen_keys.add(key)
+                parsed_list.append(norm)
+        out["esphome_proxies"] = parsed_list
     return out
 
 
@@ -354,7 +533,7 @@ def save_config(body: dict) -> dict:
     global _CFG_CACHE
     with _CFG_WRITE_LOCK:
         clean = validate_config(body, base=load_config())
-        _atomic_write_json(config_path(), clean)
+        _atomic_write_json(config_path(), clean, mode=0o600)
         with _CACHE_LOCK:
             _CFG_CACHE = None
         return load_config()
@@ -399,8 +578,13 @@ def write_gateway_status(
     mesh_error: str = "",
     offline_mode: bool = False,
     mesh_keys_source: str = "",
+    gateway_mode_effective: str = "parallel",
+    central_bt_connected: bool = False,
+    central_bt_role: int = 0,
 ) -> None:
     """Persist sanitized BLE + Mesh 1.0/2.0 gateway counters (no MACs, DIDs, or keys)."""
+    eff_mode = _normalize_gateway_mode(gateway_mode_effective) or "parallel"
+    role_val = int(central_bt_role) if not isinstance(central_bt_role, bool) and central_bt_role in (0, 1, 2) else 0
     payload = {
         "running": bool(running),
         "connected": bool(connected),
@@ -427,6 +611,9 @@ def write_gateway_status(
         "mesh_error": _clean_text(mesh_error, _MAX_ERR_LEN),
         "offline_mode": bool(offline_mode),
         "mesh_keys_source": _clean_text(mesh_keys_source, 32),
+        "gateway_mode_effective": eff_mode,
+        "central_bt_connected": bool(central_bt_connected),
+        "central_bt_role": role_val,
     }
     global _MEM_GW_STATUS
     gpath = gateway_status_path()
@@ -449,6 +636,10 @@ def write_scanner_status(
     proxy_connected: bool = False,
     proxy_count: int = 0,
     proxy_rssi: int = 0,
+    esphome_configured: int = 0,
+    esphome_connected: int = 0,
+    esphome_conflict: int = 0,
+    esphome_adv_tx: int = 0,
 ) -> None:
     """Persist sanitized BLE scanner + GATT Proxy state (no MACs or keys)."""
     payload = {
@@ -459,6 +650,10 @@ def write_scanner_status(
         "proxy_connected": bool(proxy_connected),
         "proxy_count": _safe_nonneg_int(proxy_count),
         "proxy_rssi": _safe_rssi(proxy_rssi),
+        "esphome_configured": _safe_nonneg_int(esphome_configured),
+        "esphome_connected": _safe_nonneg_int(esphome_connected),
+        "esphome_conflict": _safe_nonneg_int(esphome_conflict),
+        "esphome_adv_tx": _safe_nonneg_int(esphome_adv_tx),
     }
     try:
         _atomic_write_json(scanner_status_path(), payload, sync=False)
@@ -526,10 +721,21 @@ def read_status() -> dict:
         "mesh_error": _clean_text(gw.get("mesh_error", ""), _MAX_ERR_LEN),
         "offline_mode": bool(gw.get("offline_mode", False)),
         "mesh_keys_source": _clean_text(gw.get("mesh_keys_source", ""), 32),
+        "gateway_mode_effective": _normalize_gateway_mode(gw.get("gateway_mode_effective")) or "parallel",
+        "central_bt_connected": bool(gw.get("central_bt_connected", False)),
+        "central_bt_role": (
+            int(gw["central_bt_role"])
+            if not isinstance(gw.get("central_bt_role"), bool) and gw.get("central_bt_role") in (0, 1, 2)
+            else 0
+        ),
         "scanner_active": bool(sc.get("scanning", False)),
         "bleak_available": sc.get("bleak_available") if isinstance(sc.get("bleak_available"), bool) else None,
         "scanner_frames_tx": _safe_nonneg_int(sc.get("frames_tx", 0)),
         "scanner_error": _clean_text(sc.get("error", ""), _MAX_ERR_LEN),
+        "esphome_configured": _safe_nonneg_int(sc.get("esphome_configured", 0)),
+        "esphome_connected": _safe_nonneg_int(sc.get("esphome_connected", 0)),
+        "esphome_conflict": _safe_nonneg_int(sc.get("esphome_conflict", 0)),
+        "esphome_adv_tx": _safe_nonneg_int(sc.get("esphome_adv_tx", 0)),
     }
     if (
         (gw_sig is None or gw_sig[0] != -1)
@@ -543,7 +749,20 @@ def read_status() -> dict:
 
 
 def public_payload() -> dict:
-    """Full JSON response body for `GET /api/ble-gateway` and `POST /api/ble-gateway`."""
+    """Full JSON response body for `GET /api/ble-gateway` and `POST /api/ble-gateway` (PSK redacted)."""
     cfg = load_config()
+    raw_proxies = cfg.get("esphome_proxies") or []
+    masked_list = [
+        {
+            "host": p["host"],
+            "port": p["port"],
+            "name": p["name"],
+            "has_psk": bool(p.get("noise_psk")),
+        }
+        for p in raw_proxies
+        if isinstance(p, dict)
+    ]
+    cfg["esphome_proxies"] = masked_list
+    cfg["esphome_proxies_text"] = _format_masked_proxies_text(masked_list)
     cfg["status"] = read_status()
     return cfg

@@ -301,5 +301,34 @@ class GetOrWakeTests(unittest.TestCase):
         self.assertEqual(asyncio.run(go()), ("a", None, "b", 0))
 
 
+class EspHomeWithoutBleakTests(unittest.TestCase):
+    def test_serve_forever_runs_esphome_when_bleak_missing(self) -> None:
+        stop = threading.Event()
+        called = {"scan": 0}
+
+        async def _fake_scan(_stop, _target, _mesh_target):
+            called["scan"] += 1
+            stop.set()
+
+        with (
+            mock.patch.object(bs.importlib.util, "find_spec", return_value=None),
+            mock.patch.object(
+                bs.ble_config,
+                "load_config",
+                return_value={
+                    "enabled": True,
+                    "mesh_enabled": False,
+                    "local_ble_enabled": False,
+                    "esphome_enabled": True,
+                    "esphome_proxies": [{"host": "10.0.0.51", "port": 6053, "noise_psk": "", "name": "esp1"}],
+                },
+            ),
+            mock.patch.object(bs.ble_config, "write_scanner_status"),
+            mock.patch.object(bs, "_scan_once", side_effect=_fake_scan),
+        ):
+            self.assertEqual(bs.serve_forever(stop), 0)
+        self.assertEqual(called["scan"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -627,6 +627,10 @@ class BleGatewayState:
         self._cloud_backoff_until: float = 0.0
         self.offline_s: float = float(ble_config.DEFAULT_OFFLINE_S)
         self.offline_mode: bool = False
+        self.gateway_mode: str = ble_config.DEFAULT_GATEWAY_MODE
+        self.gateway_mode_effective: str = "parallel"
+        self.central_bt_connected: bool = False
+        self.central_bt_role: int = 0
         self.mesh_keys_source: str = ""
         self.mesh_enabled: bool = False
         self.mesh_prov_enabled: bool = False
@@ -741,6 +745,8 @@ class BleGatewayState:
         prev_offline = self.offline_mode
         self.enabled = bool(cfg.get("enabled", ble_config.DEFAULT_ENABLED))
         self.offline_mode = bool(cfg.get("offline_mode", ble_config.DEFAULT_OFFLINE_MODE))
+        gm = str(cfg.get("gateway_mode") or ble_config.DEFAULT_GATEWAY_MODE).strip().lower()
+        self.gateway_mode = gm if gm in ble_config.GATEWAY_MODES else ble_config.DEFAULT_GATEWAY_MODE
         self.rssi_min = int(cfg.get("rssi_min", ble_config.DEFAULT_RSSI_MIN))
         self.keepalive_s = float(cfg.get("keepalive_s", ble_config.DEFAULT_KEEPALIVE_S))
         self.offline_s = float(cfg.get("offline_s", ble_config.DEFAULT_OFFLINE_S))
@@ -2643,6 +2649,9 @@ def _publish_status(state: BleGatewayState | None, *, running: bool, connected: 
         mesh_error=m.last_error if m is not None else "",
         offline_mode=bool(state is not None and state.offline_mode),
         mesh_keys_source=state.mesh_keys_source if state is not None else "",
+        gateway_mode_effective=state.gateway_mode_effective if state is not None else "parallel",
+        central_bt_connected=bool(state is not None and state.central_bt_connected),
+        central_bt_role=int(state.central_bt_role) if state is not None else 0,
     )
 
 
@@ -2692,8 +2701,22 @@ def serve_forever(
         global _ACTIVE_WAKE_W
         _ACTIVE_WAKE_W = ha_wake_w
 
+    def _effective_gateway_mode() -> str:
+        if state.offline_mode or state.gateway_mode == "parallel":
+            return "parallel"
+        if state.gateway_mode == "central_slave":
+            return "central_slave"
+        live_sec = bool(getattr(mips_bridge, "connected", False) and getattr(mips_bridge, "role", 0) == 2)
+        return "central_slave" if live_sec else "parallel"
+
     def _mips_owns_mesh_tx() -> bool:
-        return bool(getattr(mips_bridge, "connected", False) and getattr(mips_bridge, "role", 0) == 2)
+        return _effective_gateway_mode() == "central_slave"
+
+    mips_bridge.set_enabled(
+        state.gateway_mode != "parallel" and not state.offline_mode,
+        started_mono,
+        int(time.time()),
+    )
 
     def _can_mesh_tx() -> bool:
         return bool(
@@ -2843,12 +2866,18 @@ def serve_forever(
             _drop_mesh_client("scanner bridge disconnected")
             return False
 
+    def _sync_mode_status() -> None:
+        state.gateway_mode_effective = _effective_gateway_mode()
+        state.central_bt_connected = bool(getattr(mips_bridge, "connected", False))
+        state.central_bt_role = int(getattr(mips_bridge, "role", 0) or 0)
+
     def _status_snap() -> tuple:
         # State only. The event / keep-alive / PDU counters are in the status file
         # too but not in this tuple: they change on nearly every pass of a busy
         # loop and rewrote ble-gateway-status.json each time. They ride the
         # _STATUS_FLUSH_S flush below (its only reader, luci_shim via
         # ble_config.public_payload(), shows them and does not look at mtime).
+        _sync_mode_status()
         return (
             state.enabled,
             len(state.authed),
@@ -2862,6 +2891,10 @@ def serve_forever(
             state.prov.active_stage,
             state.offline_mode,
             state.mesh_keys_source,
+            state.gateway_mode,
+            state.gateway_mode_effective,
+            state.central_bt_connected,
+            state.central_bt_role,
         )
 
     short_links = 0
@@ -2903,10 +2936,20 @@ def serve_forever(
             short_links += 1
         link_started = None
         next_tcp_try = now_ts + _RECONNECT_SLEEP_S
-        _publish_status(state, running=bool(state.enabled or state.mesh_enabled), connected=False)
+        _sync_mode_status()
+        _publish_status(
+            state,
+            running=bool(state.enabled or state.mesh_enabled),
+            connected=False,
+        )
 
     try:
-        _publish_status(state, running=bool(state.enabled or state.mesh_enabled), connected=False)
+        _sync_mode_status()
+        _publish_status(
+            state,
+            running=bool(state.enabled or state.mesh_enabled),
+            connected=False,
+        )
         while not stop.is_set():
             loop_now = time.monotonic()
             if state.offline_mode:
@@ -2951,7 +2994,12 @@ def serve_forever(
                         last_snap = _status_snap()
                         buf = b""
                         tcp_udec = codecs.getincrementaldecoder("utf-8")("replace")
-                        _publish_status(state, running=bool(state.enabled or state.mesh_enabled), connected=True)
+                        _sync_mode_status()
+                        _publish_status(
+                            state,
+                            running=bool(state.enabled or state.mesh_enabled),
+                            connected=True,
+                        )
                     except OSError:
                         _drop_tcp(time.monotonic())
             elif tcp_sock is None:
@@ -3015,6 +3063,11 @@ def serve_forever(
                 last_cfg_check = now
                 cfg = ble_config.load_config()
                 ble_chg, mesh_chg = state.apply_config(cfg)
+                mips_bridge.set_enabled(
+                    state.gateway_mode != "parallel" and not state.offline_mode,
+                    now,
+                    wall_ts,
+                )
                 if state.offline_mode and tcp_sock is not None:
                     _drop_tcp(now)
                 if not state.local_did:

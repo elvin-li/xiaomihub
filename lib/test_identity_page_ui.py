@@ -53,6 +53,8 @@ ALLOWED_NEW_IDS = frozenset({
     "off-passcode-btn", "off-promote", "off-qr-box", "off-qr-btn",
     "off-qr-canvas", "off-region", "off-reload", "off-save", "off-status",
     "off-uni", "sec-offline",
+    "ble-gw-mode", "ble-gw-mode-hint", "ble-local-en", "esp-enabled",
+    "esp-proxies", "esp-proxies-hint",
 })
 
 FORMS = {
@@ -78,6 +80,8 @@ CONTROLS = {
     ("f", "luci_password"): {"type": "password", "autocomplete": "new-password"},
     ("f", "bound"): {"type": "checkbox"},
     ("ble-form", "enabled"): {"type": "checkbox", "checked": "", "switch": ""},
+    ("ble-form", "local_ble_enabled"): {"type": "checkbox", "checked": "", "switch": ""},
+    ("ble-form", "esphome_enabled"): {"type": "checkbox", "switch": "", "checked": ""},
     ("ble-form", "rssi_min"): {"type": "number", "required": "", "inputmode": "numeric", "min": "-120", "max": "-30", "step": "1", "value": "-95"},
     ("ble-form", "keepalive_s"): {"type": "number", "required": "", "inputmode": "numeric", "min": "30", "max": "600", "step": "1", "value": "60"},
     ("ble-form", "offline_s"): {"type": "number", "required": "", "inputmode": "numeric", "min": "300", "max": "7200", "step": "1", "value": "7200"},
@@ -137,8 +141,9 @@ BUTTONS = {
 # makes and every response field it reads.
 SELECTORS = frozenset({
     "#auth-box", "#auth-btn", "#auth-form", "#auth-msg", "#auth-pwd",
-    "#ble-enabled", "#ble-form", "#ble-ka", "#ble-msg", "#ble-off",
-    "#ble-reload", "#ble-rssi", "#ble-save", "#ble-status", "#f", "#flags",
+    "#ble-enabled", "#ble-form", "#ble-gw-mode", "#ble-ka", "#ble-local-en",
+    "#ble-msg", "#ble-off", "#ble-reload", "#ble-rssi", "#ble-save",
+    "#ble-status", "#esp-enabled", "#esp-proxies", "#f", "#flags",
     "#ha-disc", "#ha-enabled", "#ha-form", "#ha-host", "#ha-msg", "#ha-pass",
     "#ha-port", "#ha-reload", "#ha-save", "#ha-status", "#ha-tls", "#ha-topic",
     "#ha-user", "#id-save", "#link-clear-key", "#link-enabled", "#link-form",
@@ -188,11 +193,15 @@ FETCH_CALLS = (
 )
 RESPONSE_FIELDS = frozenset({
     "authed_count", "ble_key_count", "bleak_available", "bound", "cap_detected",
-    "catalog_count", "clients", "code", "commands_rx", "connected", "db_present",
+    "catalog_count", "central_bt_connected", "clients", "code", "commands_rx", "connected", "db_present",
     "devices", "discovery_prefix", "enabled", "entities_discovered", "error",
-    "events_sent", "frames_tx", "geek_auto_login", "geek_cached_count",
+    "esphome_adv_tx", "esphome_configured", "esphome_conflict",
+    "esphome_connected", "esphome_enabled", "esphome_proxies_text",
+    "events_sent", "frames_tx", "gateway_mode", "gateway_mode_effective",
+    "geek_auto_login", "geek_cached_count",
     "has_key", "has_luci_password", "has_mesh_keys", "has_password",
     "has_token", "host", "join_gate", "keepalive_s", "keepalives_sent",
+    "local_ble_enabled",
     "mesh_cmds_sent", "mesh_dev_count", "mesh_enabled", "mesh_error",
     "mesh_events_sent", "mesh_keys_ready", "mesh_keys_source",
     "mesh_prov_count", "mesh_prov_enabled", "mesh_prov_error",
@@ -208,7 +217,9 @@ RESPONSE_FIELDS = frozenset({
 })
 # The four POST payload objects the script builds, key by key, in order.
 PAYLOAD_KEYS = (
-    "enabled", "rssi_min", "keepalive_s", "offline_s", "mesh_enabled",
+    "enabled", "gateway_mode", "local_ble_enabled", "esphome_enabled",
+    "esphome_proxies_text", "rssi_min", "keepalive_s", "offline_s",
+    "mesh_enabled",
     "mesh_prov_enabled", "mesh_proxy_rssi_min", "mesh_reconnect_s",
     "mesh_proxy_filter",
     "enabled", "host", "port", "username", "password", "tls",

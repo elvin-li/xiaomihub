@@ -2396,10 +2396,11 @@ IDENTITY_HTML = """<!DOCTYPE html>
   .field { display: grid; gap: 4px; align-content: start; min-width: 0; font-size: 13px; }
   .field-hint { color: var(--muted); font-size: 12px; }
   label { font-size: 13px; font-weight: 500; }
-  input[type=text], input[type=password], input[type=number] { font: inherit; font-size: max(1rem, 1em); width: 100%; min-height: 42px; padding: 8px 10px; border: 1px solid var(--edge); border-radius: 8px; background: var(--card); color: var(--text); }
-  input::placeholder { color: var(--muted); opacity: 1; }
-  input:hover { border-color: var(--text); }
-  :is(input, button, a):focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+  input[type=text], input[type=password], input[type=number], select, textarea { font: inherit; font-size: max(1rem, 1em); width: 100%; min-height: 42px; padding: 8px 10px; border: 1px solid var(--edge); border-radius: 8px; background: var(--card); color: var(--text); }
+  textarea { resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+  input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
+  input:hover, select:hover, textarea:hover { border-color: var(--text); }
+  :is(input, select, textarea, button, a):focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
   input:user-invalid { border-color: var(--err); }
   input[type=checkbox] { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); cursor: pointer; flex: none; }
   input[switch] { appearance: none; -webkit-appearance: none; width: 42px; height: 24px; border-radius: 12px; background: var(--track); position: relative; transition: background .15s; }
@@ -2513,6 +2514,31 @@ IDENTITY_HTML = """<!DOCTYPE html>
       <input id="ble-enabled" name="enabled" type="checkbox" switch checked>
       <label for="ble-enabled">启用普通蓝牙广播网关（MiBeacon 传感器补盲，默认开启）</label>
     </div>
+    <fieldset>
+      <legend>运行角色与分布式蓝牙源（本机蓝牙 + ESP32 代理池）</legend>
+      <div class="field">
+        <label for="ble-gw-mode">运行模式（中枢从网关 / 平行直连）</label>
+        <select id="ble-gw-mode" name="gateway_mode" aria-describedby="ble-gw-mode-hint">
+          <option value="auto">自动协同（检测到小米中枢即作从网关，离线自动切平行直连）</option>
+          <option value="central_slave">强制中枢从网关（由主中枢统一调度 Mesh 与上报米家）</option>
+          <option value="parallel">强制平行直连（独立运行，直接服务 HA / UniHome）</option>
+        </select>
+        <span id="ble-gw-mode-hint" class="field-hint">自动模式下连上主中枢 :18883 时会将所有本机与 ESP32 探头收到的事件同步至主中枢；主中枢离线自动交由本地 HA/UniHome 直控。</span>
+      </div>
+      <div class="switch-row">
+        <input id="ble-local-en" name="local_ble_enabled" type="checkbox" switch checked>
+        <label for="ble-local-en">使用本机 / 盒子自带蓝牙</label>
+      </div>
+      <div class="switch-row">
+        <input id="esp-enabled" name="esphome_enabled" type="checkbox" switch checked>
+        <label for="esp-enabled">接入 ESPHome ESP32 蓝牙代理池（扩展全屋从网关触角）</label>
+      </div>
+      <div class="field">
+        <label for="esp-proxies">ESP32 蓝牙代理列表（每行一个：host[:port][,noise_psk[,名称]]）</label>
+        <textarea id="esp-proxies" name="esphome_proxies_text" rows="3" maxlength="4096" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="esp-proxies-hint" placeholder="10.0.0.51:6053,base64psk==,客厅探头"></textarea>
+        <span id="esp-proxies-hint" class="field-hint">支持多个 ESP32 bluetooth_proxy 节点；无密或留空 PSK 则明文连接，已保存 PSK 显示为 ***（留 *** 保持不变）。</span>
+      </div>
+    </fieldset>
     <fieldset>
       <legend>普通蓝牙（MiBeacon）参数</legend>
       <div class="grid-2 g3">
@@ -2833,12 +2859,21 @@ function meshLine(s) {
 
 function renderBleStatus(b) {
   const st = b.status || {};
+  const modeLabel = st.gateway_mode_effective === 'central_slave'
+    ? ('中枢从网关' + (st.central_bt_connected ? '（已连主中枢）' : '（等待主中枢）'))
+    : '平行直连（HA/本地优先）';
+  const espPart = (st.esphome_configured || 0) > 0
+    ? (' · ESP32 探头 ' + (st.esphome_connected || 0) + '/' + st.esphome_configured + ' 在线' +
+       ((st.esphome_conflict || 0) > 0 ? (' [冲突 ' + st.esphome_conflict + ']') : '') +
+       ((st.esphome_adv_tx || 0) > 0 ? (' [ADV TX ' + st.esphome_adv_tx + ']') : ''))
+    : '';
   const bleText = b.enabled
     ? ('普通蓝牙: ' + (st.running ? (st.connected ? '运行中（已连 miio_client）' : (st.offline_mode ? '运行中（纯本地离线模式）' : '运行中（等待 miio_client）')) : '启动中') +
+       ' · 模式: ' + modeLabel +
        ' · 已授权 ' + (st.authed_count || 0) + ' 个子设备 · 事件 ' + (st.events_sent || 0) +
        ' · 心跳 ' + (st.keepalives_sent || 0) +
        ' · 扫描器 ' + (st.scanner_active ? ('在线 (转发 ' + (st.scanner_frames_tx || 0) + ' 帧)') :
-         (st.bleak_available === false ? '未安装 bleak' : '待机')))
+         (st.bleak_available === false ? '待机/未安装 bleak' : '待机')) + espPart)
     : '普通蓝牙: 已关闭';
   $('#ble-status').textContent = bleText + (st.scanner_error ? (' · 扫描提示: ' + st.scanner_error) : '');
 
@@ -2878,6 +2913,10 @@ async function load() {
 async function loadBle() {
   const b = await (await fetch('/api/ble-gateway')).json();
   $('#ble-enabled').checked = !!b.enabled;
+  $('#ble-gw-mode').value = b.gateway_mode || 'auto';
+  $('#ble-local-en').checked = b.local_ble_enabled !== false;
+  $('#esp-enabled').checked = b.esphome_enabled !== false;
+  $('#esp-proxies').value = b.esphome_proxies_text || '';
   $('#ble-rssi').value = b.rssi_min ?? -95;
   $('#ble-ka').value = b.keepalive_s ?? 60;
   $('#ble-off').value = b.offline_s ?? 7200;
@@ -3001,6 +3040,10 @@ $('#ble-form').addEventListener('submit', async (ev) => {
   const btn = $('#ble-save');
   const payload = {
     enabled: $('#ble-enabled').checked,
+    gateway_mode: $('#ble-gw-mode').value,
+    local_ble_enabled: $('#ble-local-en').checked,
+    esphome_enabled: $('#esp-enabled').checked,
+    esphome_proxies_text: $('#esp-proxies').value,
     rssi_min: Number($('#ble-rssi').value),
     keepalive_s: Number($('#ble-ka').value),
     offline_s: Number($('#ble-off').value),

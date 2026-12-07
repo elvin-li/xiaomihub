@@ -1072,6 +1072,9 @@ class WallClockDurationTests(unittest.TestCase):
         "lib/central_host.py": {
             "seen_fresh": "age of that heartbeat, written by mdns_advertise",
         },
+        "lib/offline/xiaomi_cloud.py": {
+            "_epoch_minutes": "UTC epoch minute stamp in Xiaomi Cloud MIoT API nonce",
+        },
         "ot/centralctl_peer.py": {
             "write_request": "ts in the request file ota_apply consumes",
         },

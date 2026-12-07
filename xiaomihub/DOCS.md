@@ -39,7 +39,7 @@ XiaomiHub 是运行在 Home Assistant OS 上的小米中枢**备网关、容灾�
 
 1. **身份**：导入或更新备用路由器身份信息，密钥以 `0600` 权限落盘且绝不回显。
 2. **Mesh**：展示当前协商角色与 Mesh 状态，支持一键重置。
-3. **蓝牙网关**：开启/关闭 `0xFE95` MiBeacon 被动扫描并设置 RSSI、保活与离线阈值。
+3. **蓝牙网关**：开启/关闭 `0xFE95` MiBeacon 被动扫描，配置本机蓝牙、ESP32 分布式蓝牙代理（ESPHome `:6053`）以及 `auto / central_slave / parallel` 工作模式与 RSSI/保活/离线阈值。
 4. **Mesh 2.0**：开启/关闭 BLE Mesh 1.0/2.0 GATT Proxy（`0x1828`），配置信号阈值、过滤规则与重连间隔。
 5. **UniHome Link（`link-tcp` / Unix Socket）**：开启后 UniHome / Home Assistant 可通过 `127.0.0.1:18089` 或 `/tmp/xiaomihub/link.sock` 亚毫秒级接收 BLE/Mesh 状态与下发控制（自动融合 `devInfo.db` / `bt_service_rpc.db` 设备名与房间信息；当 GATT Proxy 断开或处于备蓝牙网关 `mips_bridge.role == 2` 时自动置只读并返回 `ERR_READONLY`，让 UniHome 无缝回退主中枢/云端；关闭 Mesh 时自动移除 Mesh 设备并保留 BLE 设备）。
 6. **离线模式与本地密钥**：可选开启纯本地离线模式（停止 `miio_client` 与云端上报，并与在线模式严格隔离、支持随时热切回在线），支持**米家扫码一次性拉取蓝牙 `beaconkey` 与 Mesh 网络密钥**（用后即焚不留云端 Token）或粘贴 JSON / ESPHome YAML 离线导入、**极客版免输 6 位连接码自动登录**，以及从 `/data/` 或 `/share/xiaomihub/` 一键触发本地固件包更新（在线云端 OTA 同样完整保留）。

@@ -22,6 +22,7 @@ Safety invariants:
 """
 from __future__ import annotations
 
+import errno
 import ipaddress
 import json
 import os
@@ -44,6 +45,7 @@ import hubconf  # noqa: E402
 import identity_store  # noqa: E402
 import lanplane  # noqa: E402
 from loglimit import write_line  # noqa: E402
+from wire import mips as mips_wire  # noqa: E402
 from wire import mqtt as mqtt_wire  # noqa: E402
 import safeio  # noqa: E402
 from net import tcp_splice, wake_loop  # noqa: E402
@@ -66,7 +68,152 @@ _MAX_CERT_BYTES = 16 * 1024
 _MAX_PACKET_BYTES = 64 * 1024
 _CERT_UID_RE = re.compile(rb"mips\.(\d+)\.[0-9a-fA-F]{40}\.\d+")
 
+_RELAY_LOCK = threading.Lock()
+_ACTIVE_RELAY: "_MipsSessionRelay | None" = None
+_MIPS_FWD_PREFIXES = ("local/bt/", "local/btGw/", "local/app", "local/central/")
 _STOP = threading.Event()
+
+
+class _MipsSessionRelay:
+    """Optional in-process MQTT <-> Primary `:18883` relay for pure-native BT secondary mode."""
+
+    def __init__(self, did: str, wake: wake_loop.WakePipe | None) -> None:
+        self.did = did
+        self._wake = wake
+        self._lock = threading.Lock()
+        self.sock: socket.socket | None = None
+        self._sel_sock: socket.socket | None = None
+        self.rx_buf = bytearray()
+
+    def attach_pair(self) -> socket.socket:
+        s_local, s_relay = socket.socketpair()
+        s_relay.setblocking(False)
+        old: socket.socket | None
+        with self._lock:
+            old = self.sock
+            self.sock = s_relay
+            self.rx_buf.clear()
+        tcp_splice.close_sock(old)
+        if self._wake is not None:
+            self._wake.poke()
+        return s_local
+
+    def close_sock(self, sel: selectors.BaseSelector | None = None) -> None:
+        with self._lock:
+            s = self.sock
+            self.sock = None
+            self.rx_buf.clear()
+        if s is not None:
+            if sel is not None and self._sel_sock is s:
+                try:
+                    sel.unregister(s)
+                except Exception:
+                    pass
+                self._sel_sock = None
+            tcp_splice.close_sock(s)
+
+    def sync_sel(self, sel: selectors.BaseSelector) -> None:
+        with self._lock:
+            cur = self.sock
+        if cur is self._sel_sock:
+            return
+        if self._sel_sock is not None:
+            try:
+                sel.unregister(self._sel_sock)
+            except Exception:
+                pass
+            self._sel_sock = None
+        if cur is not None:
+            try:
+                sel.register(cur, selectors.EVENT_READ, data="mips_relay")
+                self._sel_sock = cur
+            except Exception:
+                self.close_sock(sel)
+
+    def send_local(self, pkt: bytes, sel: selectors.BaseSelector | None = None) -> None:
+        with self._lock:
+            s = self.sock
+        if s is None:
+            return
+        try:
+            tcp_splice.send_all_nb(s, pkt)
+        except OSError:
+            self.close_sock(sel)
+
+
+def open_mips_relay_sock() -> socket.socket | None:
+    """Attach a local socketpair to the active Primary `:18883` session, if online."""
+    with _RELAY_LOCK:
+        relay = _ACTIVE_RELAY
+    if relay is None:
+        return None
+    try:
+        return relay.attach_pair()
+    except OSError:
+        return None
+
+
+def _handle_mips_relay_readable(
+    relay: _MipsSessionRelay,
+    primary_sock: socket.socket,
+    sel: selectors.BaseSelector,
+) -> None:
+    with relay._lock:
+        rs = relay.sock
+    if rs is None:
+        return
+    try:
+        chunk = rs.recv(8192)
+    except OSError as exc:
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+            return
+        chunk = b""
+    if not chunk:
+        relay.close_sock(sel)
+        return
+    relay.rx_buf.extend(chunk)
+    for ptype, flags, body in mqtt_wire.drain_packets(relay.rx_buf, max_packet=_MAX_PACKET_BYTES):
+        if ptype == 1:  # CONNECT
+            relay.send_local(b"\x20\x02\x00\x00", sel)
+        elif ptype == 12:  # PINGREQ
+            relay.send_local(b"\xd0\x00", sel)
+        elif ptype == 8:  # SUBSCRIBE
+            if len(body) >= 2:
+                relay.send_local(b"\x90\x03" + body[:2] + b"\x00", sel)
+        elif ptype == 3:  # PUBLISH
+            parsed = mqtt_wire.parse_publish_body(flags | 0x30, body)
+            if parsed is None:
+                continue
+            topic, _pid, payload = parsed
+            msg = mips_wire.unpack_mips_message(payload)
+            if msg is None:
+                continue
+            if topic == "local/baseGw/getGwInfo":
+                if msg.reply_topic:
+                    rep = json.dumps({"result": {"did": relay.did}}, separators=(",", ":")).encode("utf-8")
+                    wire = mips_wire.pack_mips_message(msg.msg_id, rep, version="local")
+                    relay.send_local(mqtt_wire.build_publish(msg.reply_topic, wire), sel)
+                continue
+            if topic == "local/central/getRole":
+                if msg.reply_topic:
+                    rep = json.dumps({"result": 2}, separators=(",", ":")).encode("utf-8")
+                    wire = mips_wire.pack_mips_message(msg.msg_id, rep, version="local")
+                    relay.send_local(mqtt_wire.build_publish(msg.reply_topic, wire), sel)
+                continue
+            if topic == "master/bt/rpcReq":
+                rt = msg.reply_topic
+                if isinstance(rt, str) and rt.startswith("local/") and len(rt) > 6:
+                    rt_out: str | None = f"{relay.did}/{rt[6:]}"
+                else:
+                    rt_out = None
+                wire = mips_wire.pack_mips_message(msg.msg_id, msg.payload, reply_topic=rt_out, version=relay.did)
+                primary_sock.sendall(mqtt_wire.build_publish("local/bt/rpcReq", wire))
+            elif topic.startswith(("local/bt/", "local/btGw/", "local/app")):
+                # Replies / local BT updates to Primary downlinks: enforce version=did
+                wire = mips_wire.pack_mips_message(
+                    msg.msg_id, msg.payload, reply_topic=msg.reply_topic, version=relay.did
+                )
+                primary_sock.sendall(mqtt_wire.build_publish(topic, wire))
 
 
 def log(msg: str) -> None:
@@ -351,6 +498,7 @@ def run_session(
         use_sel = tcp_splice.usable_fileno(sock)
         sel = None
         wake: wake_loop.WakePipe | None = None
+        relay: _MipsSessionRelay | None = None
         if use_sel:
             wake = wake_loop.WakePipe()
             if stop is not _STOP or threading.current_thread() is threading.main_thread():
@@ -363,12 +511,18 @@ def run_session(
             sel.register(sock, selectors.EVENT_READ, data="sock")
             if wake.r is not None:
                 sel.register(wake.r, selectors.EVENT_READ, data="wake")
+            relay = _MipsSessionRelay(did=did, wake=wake)
+            with _RELAY_LOCK:
+                global _ACTIVE_RELAY
+                _ACTIVE_RELAY = relay
         else:
             sock.settimeout(_POLL_TIMEOUT_S)
         pending_fn = getattr(sock, "pending", None)
         try:
             while not stop.is_set():
                 now = time.monotonic()
+                if sel is not None and relay is not None:
+                    relay.sync_sel(sel)
                 if (now - last_stat_check) >= 5.0:
                     last_stat_check = now
                     cur_stat = _endpoint_stat(root)
@@ -399,10 +553,14 @@ def run_session(
                         for key, _mask in events:
                             if key.data == "wake" and wake is not None:
                                 wake.drain()
+                            elif key.data == "mips_relay" and relay is not None and sel is not None:
+                                _handle_mips_relay_readable(relay, sock, sel)
                             elif key.data == "sock":
                                 sock_ready = True
                         if stop.is_set():
                             break
+                        if relay is not None and sel is not None:
+                            relay.sync_sel(sel)
                         if not sock_ready:
                             continue
 
@@ -418,9 +576,23 @@ def run_session(
                         if pid is not None:
                             sock.sendall(build_puback_packet(pid))
                             last_tx = last_rx
+                        if relay is not None:
+                            parsed = mqtt_wire.parse_publish_body(pkt_hdr, pkt_body)
+                            if parsed is not None:
+                                in_topic, _ip, in_payload = parsed
+                                prefix = f"{did}/"
+                                if in_topic.startswith(prefix) and len(in_topic) > len(prefix):
+                                    fwd_topic = "local/" + in_topic[len(prefix) :]
+                                    if fwd_topic.startswith(_MIPS_FWD_PREFIXES):
+                                        relay.send_local(mqtt_wire.build_publish(fwd_topic, in_payload), sel)
                     elif ptype == 0xD0:
                         continue
         finally:
+            if relay is not None:
+                with _RELAY_LOCK:
+                    if _ACTIVE_RELAY is relay:
+                        _ACTIVE_RELAY = None
+                relay.close_sock(sel)
             if sel is not None:
                 try:
                     sel.close()

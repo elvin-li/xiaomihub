@@ -231,6 +231,7 @@ class MipsBtBridge:
         self.pdid = pdid
         self.local_did = state.local_did
         self.role: int = 0  # 0=unknown, 1=primary, 2=secondary
+        self.enabled: bool = True
         self.master_registered: bool = False
         self._magic_num: int = (int.from_bytes(os.urandom(4), "little") & 0x7FFFFFFF) or 1
         self._started_at: float = started_at
@@ -291,6 +292,26 @@ class MipsBtBridge:
         self._init_inflight.clear()
         self._master_inflight.clear()
         self.master_registered = False
+        self.role = 0
+
+    def set_enabled(self, enabled: bool, now: float, wall_ts: int) -> None:
+        """Enable or cleanly detach secondary MIPS BT slave link (used by parallel mode)."""
+        del wall_ts
+        want = bool(enabled)
+        if want == self.enabled:
+            return
+        self.enabled = want
+        if not want:
+            if self._mqtt_ready and self.role == 2:
+                # Best-effort offline report so Primary immediately clears active flag
+                params = self._gateway_info_params(now)
+                params["gateway_flag"] = 0
+                self._publish_mips(
+                    _TOPIC_MASTER_REQ,
+                    {"id": self.state.next_id(), "method": "local.gateway_info_report", "params": params},
+                    reply_topic=_TOPIC_MASTER_ACK,
+                )
+            self.close()
 
     def shutdown(self) -> None:
         """close() for the end of the worker: also report what _drop_log suppressed."""
@@ -332,6 +353,8 @@ class MipsBtBridge:
         return 0
 
     def _try_connect(self, now: float) -> bool:
+        if not self.enabled:
+            return False
         if self._sock is not None:
             return True
         if (now - self._last_attempt_at) < _RECONNECT_BACKOFF_S:
@@ -347,7 +370,16 @@ class MipsBtBridge:
                 sock = socket.create_connection(self.tcp_endpoint, timeout=2.0)
                 tcp_splice.tune_socket(sock, keepalive=False, nodelay=True)
             else:
-                return False
+                try:
+                    import central_secondary  # noqa: E402
+                except ImportError:
+                    try:
+                        from lan import central_secondary  # noqa: E402
+                    except ImportError:
+                        return False
+                sock = central_secondary.open_mips_relay_sock()
+                if sock is None:
+                    return False
             cid = f"bt-gw-{os.getpid() & 0xFFFF}-{os.urandom(3).hex()}"
             sock.sendall(_mqtt_connect_pkt(cid, keepalive=_MQTT_KEEPALIVE_S))
             sock.setblocking(False)
@@ -638,6 +670,8 @@ class MipsBtBridge:
     def tick(self, now: float, wall_ts: int) -> list[dict]:
         """Maintain MIPS broker connection, keepalive PINGREQ, role discovery, and periodic re-report."""
         self._sweep_remote_devs(int(now))
+        if not self.enabled:
+            return []
         if self._sock is None:
             self._try_connect(now)
             return []

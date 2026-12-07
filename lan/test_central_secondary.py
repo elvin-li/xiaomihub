@@ -8,6 +8,7 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -219,6 +220,124 @@ class CentralSecondaryTests(unittest.TestCase):
                 cs.serve_forever(stop, root=root)
             self.assertEqual(calls["n"], 2)
             self.assertEqual(wait_args, [])
+
+    def test_native_mips_relay_forwards_bt_rpc_and_drops_control_topics(self):
+        from wire import mips as mips_wire
+        from wire import mqtt as mqtt_wire
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(1)
+
+        stop = threading.Event()
+        primary_rx: list[tuple[str, bytes]] = []
+        relay_ready = threading.Event()
+
+        def broker():
+            conn, _ = srv.accept()
+            conn.settimeout(3.0)
+            try:
+                cs.read_mqtt_packet(conn)
+                conn.sendall(b"\x20\x02\x00\x00")
+                cs.read_mqtt_packet(conn)
+                conn.sendall(b"\x90\x03\x00\x01\x01")
+                relay_ready.set()
+                buf = bytearray()
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and len(primary_rx) < 1:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    for pt, fl, body in mqtt_wire.drain_packets(buf):
+                        if pt == 3:
+                            p = mqtt_wire.parse_publish_body(fl | 0x30, body)
+                            if p:
+                                primary_rx.append((p[0], p[2]))
+                # Inject downlink to Secondary on <did>/btGw/rpcReq
+                dl_wire = mips_wire.pack_mips_message(55, b'{"method":"bt_gateway_status"}', version="100000001")
+                conn.sendall(mqtt_wire.build_publish("200000002/btGw/rpcReq", dl_wire))
+                # Wait for Secondary to cleanly send DISCONNECT after client driver reads downlink
+                cs.read_mqtt_packet(conn)
+            finally:
+                conn.close()
+                srv.close()
+
+        t = threading.Thread(target=broker, daemon=True)
+        t.start()
+
+        relay_results: dict = {}
+
+        def _client_driver():
+            relay_ready.wait(3.0)
+            # Wait briefly for run_session to register _ACTIVE_RELAY
+            s_cli = None
+            for _ in range(40):
+                s_cli = cs.open_mips_relay_sock()
+                if s_cli is not None:
+                    break
+                time.sleep(0.02)
+            assert s_cli is not None
+            s_cli.settimeout(3.0)
+            try:
+                s_cli.sendall(mqtt_wire.build_connect("bt-gw-test"))
+                hdr, _ = cs.read_mqtt_packet(s_cli)
+                relay_results["connack"] = hdr
+                # Query role locally
+                w_role = mips_wire.pack_mips_message(11, b'{"did":"200000002"}', reply_topic="local/bt/initAck")
+                s_cli.sendall(mqtt_wire.build_publish("local/central/getRole", w_role))
+                _rh, rb = cs.read_mqtt_packet(s_cli)
+                _rt, _rp, rpl = mqtt_wire.parse_publish_body(0x30, rb)
+                relay_results["role_msg"] = mips_wire.unpack_mips_message(rpl)
+                # Disallowed topics must be dropped (never reach primary_rx)
+                for bad in ("master/central/challenge", "master/fileSync/test", "master/hotDataSync/k"):
+                    s_cli.sendall(mqtt_wire.build_publish(bad, mips_wire.pack_mips_message(12, b"{}")))
+                # Allowed BT RPC must forward to Primary with version=did
+                s_cli.sendall(
+                    mqtt_wire.build_publish(
+                        "master/bt/rpcReq",
+                        mips_wire.pack_mips_message(13, b'{"method":"local.gateway_info_report"}', reply_topic="local/bt/rpcAckGw"),
+                    )
+                )
+                # Wait for downlink from Primary <did>/btGw/rpcReq -> local/btGw/rpcReq
+                dh, db = cs.read_mqtt_packet(s_cli)
+                if (dh & 0xF0) == 0x30:
+                    relay_results["downlink"] = mqtt_wire.parse_publish_body(dh, db)
+                stop.set()
+            finally:
+                s_cli.close()
+
+        drv = threading.Thread(target=_client_driver, daemon=True)
+        drv.start()
+        with tempfile.TemporaryDirectory() as td:
+            class _RealTlsShim:
+                def __init__(self, s: socket.socket) -> None:
+                    self._s = s
+
+                def __getattr__(self, name: str):
+                    return getattr(self._s, name)
+
+                def version(self) -> str:
+                    return "TLSv1.3"
+
+            class _PlainRealCtx:
+                def wrap_socket(self, sock_obj, server_hostname=None):
+                    return _RealTlsShim(sock_obj)
+
+            cs.run_session("127.0.0.1", port, "200000002", _PlainRealCtx(), stop, root=Path(td))
+        t.join(timeout=3.0)
+        drv.join(timeout=3.0)
+
+        self.assertEqual(relay_results.get("connack"), 0x20)
+        self.assertEqual(json.loads(relay_results["role_msg"].payload)["result"], 2)
+        self.assertEqual(len(primary_rx), 1)
+        self.assertEqual(primary_rx[0][0], "local/bt/rpcReq")
+        fwd = mips_wire.unpack_mips_message(primary_rx[0][1])
+        self.assertEqual(fwd.version, "200000002")
+        self.assertEqual(fwd.reply_topic, "200000002/bt/rpcAckGw")
+        self.assertEqual(relay_results["downlink"][0], "local/btGw/rpcReq")
 
 
 if __name__ == "__main__":

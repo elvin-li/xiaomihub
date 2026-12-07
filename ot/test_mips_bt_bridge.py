@@ -8,9 +8,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-for _p in (ROOT / "lib", ROOT / "ot", ROOT):
+for _p in (ROOT / "lib", ROOT / "lan", ROOT / "ot", ROOT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
@@ -667,6 +668,38 @@ class MipsRemoteDeviceBoundsTests(unittest.TestCase):
             self.assertEqual(ack603[0][0], 93)
             self.assertEqual(ack603[0][1]["id"], 603)
             self.assertEqual(ack603[0][1]["result"][0]["value"], True)
+        finally:
+            hk.close()
+
+
+class ModeDetachAndRelayTests(unittest.TestCase):
+    def test_set_enabled_false_unregisters_with_gateway_flag_zero_and_uses_relay_fallback(self) -> None:
+        hk = _SocketPairBroker(bg.BleGatewayState(local_did="300000003"))
+        try:
+            hk.complete_handshake()
+            br = hk.bridge
+            br._apply_role(2, 11.0, 1700000011)
+            hk.drain_client()
+            br.set_enabled(False, 12.0, 1700000012)
+            pkts = hk.drain_client()
+            reqs = [json.loads(m.payload) for _, t, m in pkts if t == "master/bt/rpcReq" and m]
+            self.assertTrue(any(r.get("method") == "local.gateway_info_report" and r["params"]["gateway_flag"] == 0 for r in reqs))
+            self.assertEqual(br.role, 0)
+            self.assertFalse(br.connected)
+            self.assertEqual(br.tick(13.0, 1700000013), [])
+
+            # Relay fallback used when unix socket is absent
+            br.set_enabled(True, 14.0, 1700000014)
+            s_a, s_b = socket.socketpair()
+            try:
+                with mock.patch("central_secondary.open_mips_relay_sock", return_value=s_a):
+                    br.unix_sock = Path("/nonexistent/mosquitto.sock")
+                    br._last_attempt_at = -999.0
+                    self.assertTrue(br._try_connect(15.0))
+                    self.assertIsNotNone(br.fileno_sock())
+            finally:
+                br.close()
+                s_b.close()
         finally:
             hk.close()
 

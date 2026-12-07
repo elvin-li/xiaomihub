@@ -200,6 +200,50 @@ class BleConfigTests(unittest.TestCase):
                 self.assertEqual(c2["rssi_min"], -81)
                 self.assertLessEqual(m_read.call_count, 1)
 
+    def test_gateway_mode_and_esphome_psk_masking(self):
+        import base64
+
+        psk = base64.b64encode(b"\x11" * 32).decode("ascii")
+        with mock.patch.object(ble_config.lanplane, "open_gate", return_value=False):
+            saved = ble_config.save_config(
+                {
+                    "gateway_mode": "central_slave",
+                    "local_ble_enabled": False,
+                    "esphome_enabled": True,
+                    "esphome_proxies_text": f"# comment\n10.0.0.51:6053,{psk},客厅探头\n10.0.0.52\n",
+                }
+            )
+            self.assertEqual(saved["gateway_mode"], "central_slave")
+            self.assertFalse(saved["local_ble_enabled"])
+            self.assertEqual(len(saved["esphome_proxies"]), 2)
+            self.assertEqual(saved["esphome_proxies"][0]["noise_psk"], psk)
+
+            # public_payload masks noise_psk and never leaks raw PSK
+            pub = ble_config.public_payload()
+            self.assertNotIn(psk, json.dumps(pub))
+            self.assertEqual(pub["esphome_proxies"][0]["has_psk"], True)
+            self.assertNotIn("noise_psk", pub["esphome_proxies"][0])
+            self.assertIn("10.0.0.51,***,客厅探头", pub["esphome_proxies_text"])
+
+            # Editing name with "***" preserves existing PSK
+            saved2 = ble_config.save_config(
+                {"esphome_proxies_text": "10.0.0.51:6053,***,主卧探头"}
+            )
+            self.assertEqual(saved2["esphome_proxies"][0]["noise_psk"], psk)
+            self.assertEqual(saved2["esphome_proxies"][0]["name"], "主卧探头")
+
+            for bad in (
+                {"gateway_mode": "invalid_mode"},
+                {"esphome_proxies_text": "10.0.0.51,not_base64"},
+                {"esphome_proxies_text": "0.0.0.0:6053"},
+                {"esphome_proxies_text": "10.0.0.51:99999"},
+            ):
+                with self.assertRaises(ValueError):
+                    ble_config.validate_config(bad)
+
+            mode_stat = os.stat(self.cfg_path).st_mode & 0o777
+            self.assertEqual(mode_stat, 0o600)
+
 
 if __name__ == "__main__":
     unittest.main()
