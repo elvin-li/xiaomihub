@@ -489,9 +489,12 @@ class BleMeshControlPlaneTests(unittest.TestCase):
         # 2.3 -> SIG Light CTL Temp Set (8264) 4000K (0x0FA0 LE = a00f0000)
         self.assertEqual(decoded_at_node[2]["opcode"], "8264")
         self.assertTrue(decoded_at_node[2]["data_hex"].startswith("a00f0000"))
-        # 3.1 -> Xiaomi 0x038F MIoT Set (c38f03) siid=3 piid=1 val=3
+        # 3.1 -> Xiaomi 0x038F MIoT Set (c38f03) siid=3 piid=1 val=3 (8B miot_payload_t: 4B LE + tid + type)
         self.assertEqual(decoded_at_node[3]["opcode"], "c38f03")
-        self.assertTrue(decoded_at_node[3]["data_hex"].startswith("030103"))
+        raw_c3 = bytes.fromhex(decoded_at_node[3]["data_hex"])
+        self.assertEqual(len(raw_c3), 8)
+        self.assertEqual(raw_c3[:6], bytes([3, 1, 3, 0, 0, 0]))
+        self.assertEqual(raw_c3[7], bmp.MIOT_TYPE_NUMBER)
         # 4.1 -> element index 1 -> dst = 0x00A5, OnOff=0
         self.assertEqual(decoded_at_node[4]["opcode"], "8202")
         self.assertEqual(decoded_at_node[4]["dst"], 0x00A5)
@@ -501,7 +504,13 @@ class BleMeshControlPlaneTests(unittest.TestCase):
         tx_chunks: list[bytes] = []
         tx_chunks.extend(node.build_mesh_access_tx(0x0001, bmp.OP_GEN_ONOFF_STATUS + b"\x01", mtu=69))
         tx_chunks.extend(node.build_mesh_access_tx(0x0001, bmp.OP_LIGHTNESS_STATUS + struct.pack("<H", 32768), mtu=69))
-        tx_chunks.extend(node.build_mesh_access_tx(0x0001, bmp.OP_MIOT_STATUS + bytes([3, 1, 3]), mtu=69))
+        tx_chunks.extend(
+            node.build_mesh_access_tx(
+                0x0001,
+                bmp.OP_MIOT_STATUS + bytes([3, 1, 3, 0, 0, 0, 12, bmp.MIOT_TYPE_NUMBER]),
+                mtu=69,
+            )
+        )
         tx_chunks.extend(node.build_mesh_access_tx(0x0001, bmp.OP_MIOT_EVENT + bytes([5, 1]), mtu=69))
         for c in tx_chunks:
             gw.handle_scanner_proxy_msg({"op": "proxy_rx", "chunk": c.hex()}, now=17.0, wall_ts=1700000017)

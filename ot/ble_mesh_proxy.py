@@ -56,6 +56,14 @@ OP_MIOT_ACTION_ACK = b"\xc6\x8f\x03"
 OP_MIOT_EVENT = b"\xc8\x8f\x03"
 OP_MIOT_ACTION = b"\xca\x8f\x03"
 OP_MIOT_EVENT_IND = b"\xcb\x8f\x03"
+OP_MIOT_INDICATION = b"\xce\x8f\x03"
+OP_MIOT_INDICATION_ACK = b"\xcf\x8f\x03"
+
+# Vendor Model miot_payload_t type field (vendor_mesh_state_t.type)
+MIOT_TYPE_NUMBER = 0
+MIOT_TYPE_BOOL = 1
+MIOT_TYPE_FLOAT = 2
+MIOT_TYPE_STRING = 3
 
 # Standard SIG Mesh 2-byte big-endian opcodes (Mesh 1.0 & Mesh 2.0)
 OP_GEN_ONOFF_GET = b"\x82\x01"
@@ -522,6 +530,49 @@ def encode_miot_value(fmt: str, value: object) -> bytes | None:
     return None
 
 
+def encode_miot_typed_value(fmt: str, value: object) -> tuple[bytes, int] | None:
+    """Encode a MIoT-Spec property value as `(4B+ LE wire bytes, miot_type)` for `miot_payload_t`."""
+    f = (fmt or "").strip().lower()
+    if not f:
+        if isinstance(value, bool):
+            f = "bool"
+        elif isinstance(value, int):
+            f = "int32" if value < 0 else "uint32"
+        elif isinstance(value, float):
+            f = "float"
+        elif isinstance(value, str):
+            f = "string"
+    try:
+        if f == "bool":
+            return (b"\x01\x00\x00\x00" if bool(value) else b"\x00\x00\x00\x00"), MIOT_TYPE_BOOL
+        if f == "uint8":
+            return struct.pack("<I", max(0, min(255, int(value)))), MIOT_TYPE_NUMBER  # type: ignore[arg-type]
+        if f == "int8":
+            return struct.pack("<i", max(-128, min(127, int(value)))), MIOT_TYPE_NUMBER  # type: ignore[arg-type]
+        if f == "uint16":
+            return struct.pack("<I", max(0, min(65535, int(value)))), MIOT_TYPE_NUMBER  # type: ignore[arg-type]
+        if f == "int16":
+            return struct.pack("<i", max(-32768, min(32767, int(value)))), MIOT_TYPE_NUMBER  # type: ignore[arg-type]
+        if f == "uint32":
+            return struct.pack("<I", max(0, min(0xFFFFFFFF, int(value)))), MIOT_TYPE_NUMBER  # type: ignore[arg-type]
+        if f == "int32":
+            return struct.pack("<i", max(-0x80000000, min(0x7FFFFFFF, int(value)))), MIOT_TYPE_NUMBER  # type: ignore[arg-type]
+        if f == "float":
+            fv = float(value)  # type: ignore[arg-type]
+            if not math.isfinite(fv):
+                return None
+            return struct.pack("<f", fv), MIOT_TYPE_FLOAT
+        if f == "string":
+            raw = str(value).encode("utf-8")[:64]
+            return (raw.ljust(4, b"\x00") if len(raw) < 4 else raw), MIOT_TYPE_STRING
+        if f == "hex":
+            raw = bytes.fromhex(str(value).strip())[:64]
+            return (raw.ljust(4, b"\x00") if len(raw) < 4 else raw), MIOT_TYPE_STRING
+    except (TypeError, ValueError, OverflowError, struct.error):
+        return None
+    return None
+
+
 def decode_miot_value(fmt: str, raw: bytes) -> object | None:
     """Decode little-endian Xiaomi MIoT wire bytes into a typed JSON value."""
     f = (fmt or "").strip().lower()
@@ -578,14 +629,27 @@ def encode_miot_get_property(siid: int, piid: int) -> bytes:
     return OP_MIOT_GET + bytes([siid & 0xFF, piid & 0xFF])
 
 
-def encode_miot_set_property(siid: int, piid: int, value: bytes, *, ack: bool = True, tid: int | None = None) -> bytes:
+def encode_miot_set_property(
+    siid: int,
+    piid: int,
+    value: bytes,
+    *,
+    ack: bool = True,
+    tid: int | None = None,
+    miot_type: int = MIOT_TYPE_NUMBER,
+) -> bytes:
+    """Encode Xiaomi `0x038F` Vendor Model `set_property` (`[siid, piid, value[4], tid, type]`)."""
     op = OP_MIOT_SET if ack else OP_MIOT_SET_UNACK
-    tail = bytes([tid & 0xFF]) if tid is not None else b""
-    return op + bytes([siid & 0xFF, piid & 0xFF]) + value + tail
+    val4 = value.ljust(4, b"\x00") if len(value) < 4 else value
+    if tid is None and len(val4) == 4:
+        return op + bytes([siid & 0xFF, piid & 0xFF]) + val4
+    t = 0 if tid is None else (tid & 0xFF)
+    return op + bytes([siid & 0xFF, piid & 0xFF]) + val4 + bytes([t, miot_type & 0x03])
 
 
 def encode_miot_action(siid: int, aiid: int, tid: int, in_bytes: bytes = b"") -> bytes:
-    return OP_MIOT_ACTION + bytes([siid & 0xFF, aiid & 0xFF]) + in_bytes + bytes([tid & 0xFF])
+    """Encode Xiaomi `0x038F` Vendor Model `action` (`[siid, aiid, tid, ...]`)."""
+    return OP_MIOT_ACTION + bytes([siid & 0xFF, aiid & 0xFF, tid & 0xFF]) + in_bytes
 
 
 def encode_property_get(rule: MeshSpecRule | None, siid: int, piid: int) -> bytes:
@@ -640,10 +704,11 @@ def encode_property_set(
     except (TypeError, ValueError, OverflowError, struct.error):
         return None
 
-    val_bytes = encode_miot_value(fmt, value)
-    if val_bytes is None:
+    encoded = encode_miot_typed_value(fmt, value)
+    if encoded is None:
         return None
-    return encode_miot_set_property(siid, piid, val_bytes, ack=ack, tid=t)
+    val_bytes, miot_type = encoded
+    return encode_miot_set_property(siid, piid, val_bytes, ack=ack, tid=t, miot_type=miot_type)
 
 
 def decode_access_message(src: int, dst: int, access: bytes) -> dict | None:
@@ -656,16 +721,28 @@ def decode_access_message(src: int, dst: int, access: bytes) -> dict | None:
         op3 = access[:3]
         params = access[3:]
         if op3[1:3] == XIAOMI_COMPANY_LE:
-            if op3 == OP_MIOT_STATUS and len(params) >= 2:
-                return {
+            if op3 in (OP_MIOT_STATUS, OP_MIOT_INDICATION) and len(params) >= 2:
+                if len(params) == 8 and params[7] in (MIOT_TYPE_NUMBER, MIOT_TYPE_BOOL, MIOT_TYPE_FLOAT):
+                    raw_val = params[2:6]
+                    extra_fields: dict[str, object] = {"tid": params[6], "miot_type": params[7]}
+                else:
+                    raw_val = params[2:]
+                    extra_fields = {}
+                out_msg: dict[str, object] = {
                     "kind": "miot_status",
                     "notify": "C5",
                     "src": src,
                     "dst": dst,
                     "siid": params[0],
                     "piid": params[1],
-                    "data_hex": params[2:].hex(),
+                    "data_hex": raw_val.hex(),
                 }
+                if extra_fields:
+                    out_msg.update(extra_fields)
+                if op3 == OP_MIOT_INDICATION:
+                    out_msg["indication"] = True
+                    out_msg["_raw_params"] = bytes(params[:8])
+                return out_msg
             if op3 in (OP_MIOT_EVENT, OP_MIOT_EVENT_IND) and len(params) >= 2:
                 return {
                     "kind": "miot_event",
@@ -1096,7 +1173,7 @@ class BleMeshProxyState:
                         enc = encode_miot_value(rule.fmt if rule else "", item["value"])
                         if enc is not None:
                             in_buf.append(piid & 0xFF)
-                            in_buf.extend(enc)
+                            in_buf.extend(enc.ljust(4, b"\x00") if len(enc) < 4 else enc)
         access = encode_miot_action(siid, aiid, self.next_tid(), bytes(in_buf))
         chunks = self.build_mesh_access_tx(dev.pri_address, access, mtu=mtu)
         if chunks:
@@ -1126,7 +1203,16 @@ class BleMeshProxyState:
                 raw = b""
             if isinstance(siid, int) and isinstance(piid, int):
                 rule = self.get_rule(dev.pdid, siid, piid)
-                val = decode_miot_value(rule.fmt if rule else "", raw)
+                fmt = rule.fmt if rule is not None else ""
+                if not fmt:
+                    m_type = evt.get("miot_type")
+                    if m_type == MIOT_TYPE_BOOL:
+                        fmt = "bool"
+                    elif m_type == MIOT_TYPE_FLOAT:
+                        fmt = "float"
+                    elif m_type == MIOT_TYPE_NUMBER and len(raw) == 4:
+                        fmt = "int32" if (raw[3] & 0x80) and raw != b"\xff\xff\xff\xff" else "uint32"
+                val = decode_miot_value(fmt, raw)
                 if val is not None:
                     self.record_last_value(dev, siid, piid, val)
                     props.append({"did": dev.did, "siid": siid, "piid": piid, "value": val})

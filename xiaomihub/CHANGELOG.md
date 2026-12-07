@@ -2,6 +2,12 @@
 
 记录本仓库面向用户的核心功能演进与修复摘要；加载项版本号对应 `xiaomihub/config.yaml` 中的 `version`。
 
+## 0.4.2 - 2026-12-07
+
+### Fixed
+
+- **小米 `0x038F` 厂商模型 BLE Mesh 写属性帧对齐**：修正 `ot/ble_mesh_proxy.py` 中 `OP_MIOT_SET`（`0xC3`）与 `OP_MIOT_SET_UNACK`（`0xC4`）的参数格式为官方 8 字节 `miot_payload_t`（`[siid][piid][value 4B LE][tid][type]`，整包 11 字节单帧不拆包，支持 `MIOT_TYPE_NUMBER` / `MIOT_TYPE_BOOL` / `MIOT_TYPE_FLOAT`），同步兼容 8 字节 `0xC5`/`0xCE` 状态回包解析、`0xCF` Indication 确认及动作输入参数 4 字节对齐，解决纯厂商模型 Mesh 插座/开关「能读状态但控制无反应」问题。
+
 ## 0.4.1 - 2026-12-07
 
 ### Added
