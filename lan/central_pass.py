@@ -359,10 +359,6 @@ def main(argv: list[str] | None = None) -> int:
         log(f"bind {bind}:{MQTT_PORT} failed: {type(exc).__name__}: {exc}")
         return 1
     log(f"listen {server.bind_host}:{server.port} -> {server.dial_host}:{server.dial_port}")
-    try:
-        threading.stack_size(256 * 1024)
-    except (ValueError, RuntimeError):
-        pass
     stop = server._stop
 
     def _handler(signum, _frame) -> None:

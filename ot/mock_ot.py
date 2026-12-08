@@ -859,10 +859,6 @@ def _identity_line() -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    try:
-        threading.stack_size(256 * 1024)
-    except (ValueError, RuntimeError):
-        pass
     status = argless(argv, "mock_ot.py", USAGE)
     if status is not None:
         return status

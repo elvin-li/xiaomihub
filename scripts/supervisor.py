@@ -551,8 +551,6 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
     os.environ.setdefault("LUCI_BIND", "0.0.0.0")
     os.environ.setdefault("XH_TBUS_BIND", "0.0.0.0")
     os.environ.setdefault("XH_TBUS_PORT", "784")
-    with contextlib.suppress(ValueError, RuntimeError):
-        threading.stack_size(256 * 1024)
 
     import hubconf
     import lanplane

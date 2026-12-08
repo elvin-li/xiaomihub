@@ -383,10 +383,6 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     for port, dial_port in zip(server.ports, (server._dial_for[s] for s in server._listen), strict=True):
         log(f"listen {server.bind_host}:{port} -> {server.dial_host}:{dial_port}")
-    try:
-        threading.stack_size(256 * 1024)
-    except (ValueError, RuntimeError):
-        pass
     stop = server._stop
 
     def _handler(signum, _frame) -> None:

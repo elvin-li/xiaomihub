@@ -455,10 +455,6 @@ def main(argv: list[str] | None = None) -> int:
         if extra.is_dir() and path not in sys.path:
             sys.path.insert(0, path)
     try:
-        threading.stack_size(256 * 1024)
-    except (ValueError, RuntimeError):
-        pass
-    try:
         import central_link
         import centralctl_peer
     except Exception as exc:  # PID 1 must not exit with a traceback

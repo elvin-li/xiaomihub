@@ -2,6 +2,12 @@
 
 记录本仓库面向用户的核心功能演进与修复摘要；加载项版本号对应 `xiaomihub/config.yaml` 中的 `version`。
 
+## 0.4.5 - 2026-12-09
+
+### Fixed
+
+- **Linux Python 3.12 工作线程 C 栈溢出（`SIGSEGV`）修复**：移除 `ot/mock_ot.py`、`ot/run.py`、`scripts/supervisor.py`、`lan/apple_hostd.py`、`lan/central_pass.py` 与 `lan/prod_splice.py` 中的 `threading.stack_size(256 * 1024)` 覆盖，保持平台默认按需分页线程栈容量（物理 RSS 零额外开销），确保深层嵌套 JSON 解析等 C 扩展递归在 CPython 3.12（`Py_C_RECURSION_LIMIT = 10000`）下正常抛出可捕获的 `RecursionError` 而非触发进程级 `SIGSEGV`。
+
 ## 0.4.4 - 2026-12-09
 
 ### Changed & Optimized (全仓深度重构、性能与瘦身优化)

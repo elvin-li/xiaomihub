@@ -1450,10 +1450,6 @@ def main(argv: list[str] | None = None) -> int:
         _write_line(sys.stderr, USAGE + "\n")
         return 2
 
-    try:
-        threading.stack_size(256 * 1024)
-    except (ValueError, RuntimeError):
-        pass
     if argv is None:
         _install_ramlog(safeio.repo_root(ROOT))
 
