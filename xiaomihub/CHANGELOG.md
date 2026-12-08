@@ -2,6 +2,18 @@
 
 记录本仓库面向用户的核心功能演进与修复摘要；加载项版本号对应 `xiaomihub/config.yaml` 中的 `version`。
 
+## 0.4.4 - 2026-12-09
+
+### Changed & Optimized (全仓深度重构、性能与瘦身优化)
+
+- **全仓架构精简与公共逻辑收口（107 个生产文件净减 12,564 行 / -733 KB / -24.9%）**：扩展 `lib/safeio.py`（`repo_root`、`data_dir`、`env_flag`、`is_offline_env`、`local_config_path`）、`lan/mdns_common.py`、`ot/ota_common.py` 与 `scripts/lib.sh` 公共辅助并统一复用，并在 `luci/luci_shim.py` 合并统一配置写入路由；清理多模块未使用的死函数、僵尸变量、冗余封装与无效导入；全仓注释与文档字符串统一重写为精炼准确的现时态说明。
+- **Web 控制台常驻内存释放与渲染性能优化**：`luci/luci_shim.py` 初始化后即释放未压缩的 `IDENTITY_HTML` 与字节副本，仅常驻 `~16 KB` Gzip 压缩体并通过 `__getattr__` 按需解压（释放约 105 KB 常驻内存）；首屏下方分区启用 `content-visibility: auto` 隔离重排，前端 `$()` 升级为 O(1) DOM 查找缓存；`lan/geek_ui.py` 免码自动登录由高频定时轮询升级为 `MutationObserver` + `visibilitychange` + `document.hidden` 按需触发，后台页签零无效唤醒。
+- **核心热路径加速与容器镜像瘦身**：`ot/ble_gateway.py` 与 `ot/ble_mesh_proxy.py` 预编译 `struct.Struct` 格式与 MIoT/SIG 编解码查找表，`ot/mock_ot.py` 与 `ot/miio_spec_responder.py` 增加 ASCII 快速路径与单包响应直出；`Dockerfile`、`Containerfile.apple` 与 `.dockerignore` 对齐 `PYTHONOPTIMIZE=2` / `MALLOC_ARENA_MAX=2` 并进一步裁剪运行期无关标准库（`xmlrpc`、`curses`、`pydoc`、`doctest`）及构建上下文；容器全进程总 PSS 降至 `~100.8 MB`（`PID 1` 常驻线程由 24 降至 17）。
+
+### Fixed
+
+- 修正 `lib/ha_mqtt.py` `load_devinfo_catalog` 在显式符号链接拒绝与空离线目录边界下的返回签名，并完善 `lan/mdns_common.py` 正则命名与单调时钟对齐以适配全平台 CI 门禁检查。
+
 ## 0.4.3 - 2026-12-08
 
 ### Fixed (重大 Bug 修复)
