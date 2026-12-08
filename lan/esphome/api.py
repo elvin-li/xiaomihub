@@ -11,7 +11,6 @@ import base64
 import contextlib
 import hashlib
 import hmac
-import os
 import socket
 import struct
 import sys
@@ -28,11 +27,11 @@ _LIB_DIR = str(Path(__file__).resolve().parents[2] / "lib")
 if _LIB_DIR not in sys.path:
     sys.path.insert(0, _LIB_DIR)
 
-from loglimit import write_line  # noqa: E402
+import safeio
+from loglimit import write_line
 
 _T = TypeVar("_T")
 _DC_SLOTS = {"slots": True} if sys.version_info >= (3, 10) else {}
-_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
 _OFFLINE_ENVS = ("XH_OFFLINE", "XH_BLE_GATEWAY_OFFLINE")
 
 MSG_HELLO_REQ = 1
@@ -89,6 +88,7 @@ _PING_TIMEOUT_S = 8.0
 _RTT_EWMA_ALPHA = 0.3
 _SUB_WATCHDOG_DELAYS = (10.0, 30.0, 60.0)
 _RELEVANT_SVC_UUIDS = frozenset((0xFE95, 0x1828, 0x1827))
+_MESH_SVC_UUIDS = frozenset((0x1828, 0x1827))
 
 _SINGLE_BYTE_VARINTS = tuple(bytes([i]) for i in range(128))
 _ST_U16_LE = struct.Struct("<H")
@@ -103,10 +103,7 @@ def _log(msg: str) -> None:
 
 
 def _offline_env() -> str | None:
-    for name in _OFFLINE_ENVS:
-        if (os.environ.get(name) or "").strip().lower() in _TRUE_FLAGS:
-            return name
-    return None
+    return next((name for name in _OFFLINE_ENVS if safeio.env_flag(name)), None)
 
 
 def _retrieve_cleanup(fut: asyncio.Future[object]) -> None:
@@ -193,7 +190,7 @@ def _has_relevant_ble_ad(mv: memoryview) -> bool:
                 return True
         elif ad_type in (0x02, 0x03) and val_len >= 2:
             for off in range(0, val_len - 1, 2):
-                if _ST_U16_LE.unpack_from(mv, val_start + off)[0] in (0x1828, 0x1827):
+                if _ST_U16_LE.unpack_from(mv, val_start + off)[0] in _MESH_SVC_UUIDS:
                     return True
     return False
 
@@ -270,23 +267,25 @@ def pb_encode_varint(val: int) -> bytes:
 
 
 def pb_decode_varint(buf: bytes | memoryview, pos: int) -> tuple[int, int]:
-    result = 0
-    shift = 0
     n = len(buf)
+    if pos >= n:
+        raise ValueError("truncated protobuf varint")
+    b = buf[pos]
+    pos += 1
+    if b < 0x80:
+        return b, pos
+    result = b & 0x7F
+    shift = 7
     while pos < n:
         b = buf[pos]
         pos += 1
         result |= (b & 0x7F) << shift
-        if (b & 0x80) == 0:
+        if b < 0x80:
             return result, pos
         shift += 7
         if shift > 63:
             raise ValueError("protobuf varint overflow")
     raise ValueError("truncated protobuf varint")
-
-
-def pb_zigzag_decode(val: int) -> int:
-    return (val >> 1) ^ -(val & 1)
 
 
 def pb_tag(field_num: int, wire_type: int) -> bytes:
@@ -320,11 +319,23 @@ def _pb_iter_views(data: bytes | memoryview) -> Iterator[tuple[int, int, int | m
     pos = 0
     n = len(mv)
     while pos < n:
-        tag, pos = pb_decode_varint(mv, pos)
+        b = mv[pos]
+        if b < 0x80:
+            tag = b
+            pos += 1
+        else:
+            tag, pos = pb_decode_varint(mv, pos)
         fnum = tag >> 3
         wtype = tag & 0x07
         if wtype == 0:
-            val, pos = pb_decode_varint(mv, pos)
+            if pos >= n:
+                raise ValueError("truncated protobuf varint")
+            b = mv[pos]
+            if b < 0x80:
+                val = b
+                pos += 1
+            else:
+                val, pos = pb_decode_varint(mv, pos)
             yield fnum, wtype, val
         elif wtype == 1:
             if pos + 8 > n:
@@ -332,7 +343,14 @@ def _pb_iter_views(data: bytes | memoryview) -> Iterator[tuple[int, int, int | m
             yield fnum, wtype, mv[pos : pos + 8]
             pos += 8
         elif wtype == 2:
-            length, pos = pb_decode_varint(mv, pos)
+            if pos >= n:
+                raise ValueError("truncated protobuf varint")
+            b = mv[pos]
+            if b < 0x80:
+                length = b
+                pos += 1
+            else:
+                length, pos = pb_decode_varint(mv, pos)
             if pos + length > n:
                 break
             yield fnum, wtype, mv[pos : pos + length]
@@ -344,13 +362,6 @@ def _pb_iter_views(data: bytes | memoryview) -> Iterator[tuple[int, int, int | m
             pos += 4
         else:
             break
-
-
-def pb_iter_fields(data: bytes | memoryview) -> list[tuple[int, int, object]]:
-    return [
-        (fnum, wtype, val if wtype == 0 else bytes(val))  # type: ignore[arg-type]
-        for fnum, wtype, val in _pb_iter_views(data)
-    ]
 
 
 # ---------------------------------------------------------------------------
@@ -647,48 +658,23 @@ def _parse_raw_adv_msg(raw: bytes | memoryview) -> tuple[bool, ParsedBleAdv | No
     pos = 0
     n = len(mv)
     while pos < n:
-        # Inline varint tag decode
         b = mv[pos]
-        pos += 1
         if b < 0x80:
             tag = b
+            pos += 1
         else:
-            tag = b & 0x7F
-            shift = 7
-            while pos < n:
-                b = mv[pos]
-                pos += 1
-                tag |= (b & 0x7F) << shift
-                if b < 0x80:
-                    break
-                shift += 7
-                if shift > 63:
-                    raise ValueError("protobuf varint overflow")
-            else:
-                raise ValueError("truncated protobuf varint")
+            tag, pos = pb_decode_varint(mv, pos)
         fnum = tag >> 3
         wtype = tag & 0x07
         if wtype == 0:
-            b = mv[pos] if pos < n else -1
-            if b < 0:
+            if pos >= n:
                 raise ValueError("truncated protobuf varint")
-            pos += 1
+            b = mv[pos]
             if b < 0x80:
                 val = b
+                pos += 1
             else:
-                val = b & 0x7F
-                shift = 7
-                while pos < n:
-                    b = mv[pos]
-                    pos += 1
-                    val |= (b & 0x7F) << shift
-                    if b < 0x80:
-                        break
-                    shift += 7
-                    if shift > 63:
-                        raise ValueError("protobuf varint overflow")
-                else:
-                    raise ValueError("truncated protobuf varint")
+                val, pos = pb_decode_varint(mv, pos)
             if fnum == 1:
                 addr = val
             elif fnum == 2:
@@ -700,7 +686,14 @@ def _parse_raw_adv_msg(raw: bytes | memoryview) -> tuple[bool, ParsedBleAdv | No
                 break
             pos += 8
         elif wtype == 2:
-            length, pos = pb_decode_varint(mv, pos)
+            if pos >= n:
+                raise ValueError("truncated protobuf varint")
+            b = mv[pos]
+            if b < 0x80:
+                length = b
+                pos += 1
+            else:
+                length, pos = pb_decode_varint(mv, pos)
             if pos + length > n:
                 break
             if fnum == 4:
@@ -1472,6 +1465,31 @@ class EspHomeProxyClient:
             pb = pb_field_varint(1, address) + pb_field_varint(2, handle) + pb_field_varint(3, 0)
             await self._send_msg(MSG_BLE_GATT_NOTIFY_REQ, pb)
 
+    async def send_mesh_adv_pdus(
+        self,
+        net_pdus: list[bytes],
+        *,
+        repeat: int = 3,
+        duration_ms: int = 120,
+    ) -> int:
+        svc = self.services.get("send_mesh_pdu")
+        if svc is None or not self._connected or not net_pdus:
+            return 0
+        key_prefix = pb_field_fixed32(1, svc.key, force=True)
+        args_tail = (
+            pb_field_bytes(2, pb_field_str(1, "repeat") + pb_field_varint(3, repeat, force=True))
+            + pb_field_bytes(2, pb_field_str(1, "duration_ms") + pb_field_varint(3, duration_ms, force=True))
+        )
+        msgs = [
+            (
+                MSG_EXECUTE_SERVICE_REQ,
+                key_prefix + pb_field_bytes(2, pb_field_str(1, "pdu_hex") + pb_field_str(4, pdu.hex())) + args_tail,
+            )
+            for pdu in net_pdus
+        ]
+        await self._write_and_drain(msgs)
+        return len(msgs)
+
     async def send_mesh_adv_pdu(
         self,
         net_pdu: bytes,
@@ -1479,20 +1497,7 @@ class EspHomeProxyClient:
         repeat: int = 3,
         duration_ms: int = 120,
     ) -> bool:
-        svc = self.services.get("send_mesh_pdu")
-        if svc is None or not self._connected:
-            return False
-        arg1 = pb_field_str(1, "pdu_hex") + pb_field_str(4, net_pdu.hex())
-        arg2 = pb_field_str(1, "repeat") + pb_field_varint(3, repeat, force=True)
-        arg3 = pb_field_str(1, "duration_ms") + pb_field_varint(3, duration_ms, force=True)
-        req = (
-            pb_field_fixed32(1, svc.key, force=True)
-            + pb_field_bytes(2, arg1)
-            + pb_field_bytes(2, arg2)
-            + pb_field_bytes(2, arg3)
-        )
-        await self._send_msg(MSG_EXECUTE_SERVICE_REQ, req)
-        return True
+        return bool(await self.send_mesh_adv_pdus([net_pdu], repeat=repeat, duration_ms=duration_ms))
 
     async def close(self) -> None:
         if self._closing:

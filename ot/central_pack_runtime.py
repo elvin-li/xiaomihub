@@ -1,26 +1,15 @@
 #!/usr/bin/env python3
 """De-shelled (`去壳`) official `central_software_pack` runtime supervisor.
 
-Gives XiaomiHub 100% functional parity with a hardware Xiaomi central hub router
-(RD08 / RP02) while cutting container RAM in half (~42+ MiB PSS saved):
-  1. Replaces `perpd` + `sissylog` + `monitor_service` with direct Python
-     `RunlevelSupervisor` process-group management driven by `/data/local/gw_role`.
-  2. Replaces 32-bit `qemu-arm` `http_service` (`~18.8 MiB`) with native 64-bit
-     in-process `mips_http_service.MipsHttpService` (`0 MiB` extra process).
-  3. Replaces 32-bit `qemu-arm` `stunnel` (`~9.3 MiB`) + persistent `rsync`
-     (`~4.7 MiB`) in `secondary` mode with native 64-bit `/usr/bin/stunnel` on
-     `:18873` spawning `/usr/bin/rsync --daemon` on demand (`0 MiB` idle `rsync`!).
-  4. Replaces 32-bit `qemu-arm` `syslogd` (`~3.4 MiB`) with native 64-bit
-     BusyBox `/sbin/syslogd` sharing `/dev/log` across host and chroot.
-  5. Keeps 100% of Xiaomi's closed-source Secondary sync + Primary failover
-     daemons (`property_service`, `ot_service`, `basegw_service`,
-     `centralCtl_service`, `othook_service`, `central_service`, `bridge_service`,
-     `proxy_service`, `file_sync_*`, `hotdatasync_*`, `automation_service`,
-     `autoLocal_service`, `autoWebConfig_service`, `mosquitto` `:18883`, etc.).
+Manages `central_software_pack` Secondary sync and Primary failover daemons
+directly in Python driven by `/data/local/gw_role`, using in-process
+`mips_http_service.MipsHttpService`, native `/usr/bin/stunnel` + on-demand
+`/usr/bin/rsync`, and native `/sbin/syslogd` alongside the vendor chroot.
 """
 from __future__ import annotations
 
 import base64
+import contextlib
 import importlib.util
 import os
 import re
@@ -38,18 +27,18 @@ for _p in (ROOT / "lib", ROOT / "lan", ROOT / "ot", ROOT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import ble_config  # noqa: E402
-import hubconf  # noqa: E402
-import lanplane  # noqa: E402
-from loglimit import KeyedRateLimiter, write_line  # noqa: E402
-import safeio  # noqa: E402
+import ble_config
+import hubconf
+import lanplane
+from loglimit import KeyedRateLimiter, write_line
+import safeio
 
 _LIVE_PRIMARY_CACHE: tuple[tuple[int, int, int] | None, str] = (None, "")
 
 
 def __getattr__(name: str):
     if name == "central_secondary":
-        import central_secondary  # noqa: E402
+        import central_secondary
 
         globals()["central_secondary"] = central_secondary
         return central_secondary
@@ -69,8 +58,6 @@ def _write_if_changed(path: Path, data: bytes, mode: int = 0o644) -> None:
 USAGE = """usage: central_pack_runtime.py   (takes no arguments)
 Supervises official central_software_pack Secondary sync and Primary failover."""
 _HELP_WORDS = ("-h", "--help", "help")
-_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
-_FALSE_FLAGS = frozenset({"0", "false", "no", "off"})
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
 _PRIO_RE = re.compile(r"^\d{1,3}\.\d{1,3}\.\d{1,3}$")
@@ -117,10 +104,8 @@ RUNLEVEL_SERVICES: dict[str, tuple[str, ...]] = {
 
 
 def _mips_http_service():
-    """Import the native MIPS http service on first use: the supervisor imports this
-    module only to ask `is_available()`, and the service pulls in ssl, http.client
-    and concurrent.futures (about 2 MiB of RSS) that a pack-off container never needs."""
-    import mips_http_service  # noqa: E402
+    """Import native MIPS http service lazily so `is_available()` keeps RSS minimal."""
+    import mips_http_service
 
     return mips_http_service
 
@@ -132,7 +117,6 @@ def log(msg: str) -> None:
 
 _LOG_EVERY_S = 30.0
 _log_rl = KeyedRateLimiter(lambda msg: log(msg), max_keys=256)
-_log_last = _log_rl._last
 
 
 def log_limited(key: str, msg: str, every: float = _LOG_EVERY_S) -> None:
@@ -182,14 +166,6 @@ class RestartBackoff:
 def _rootfs_dir() -> Path:
     raw = (os.environ.get("XH_MIOT_ROOTFS") or "").strip()
     return Path(raw) if raw else Path("/opt/miot_rootfs")
-
-
-def _data_dir() -> Path:
-    raw = (os.environ.get("XH_DATA_DIR") or "").strip()
-    if raw:
-        return Path(raw)
-    base = Path((os.environ.get("XIAOMIHUB_ROOT") or "").strip() or ROOT)
-    return base / "data"
 
 
 def _read_bytes_nofollow(path: Path, limit: int = 65536) -> bytes:
@@ -272,7 +248,7 @@ def ensure_offline_certs(data_dir: Path, did: str = "800000001") -> bool:
         )
         _atomic_write_bytes(dev_crt, dev_cert.public_bytes(serialization.Encoding.PEM), 0o644)
         return ca_crt.is_file() and dev_crt.is_file() and dev_key.is_file()
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
     openssl = shutil.which("openssl")
     if not openssl:
@@ -289,20 +265,18 @@ def ensure_offline_certs(data_dir: Path, did: str = "800000001") -> bool:
             r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10.0, check=False)
             if r.returncode != 0:
                 return False
-        for p in (ca_key, dev_key):
-            try:
-                os.chmod(p, 0o644 if p is dev_key else 0o600)
-            except OSError:
-                pass
+        with contextlib.suppress(OSError):
+            os.chmod(ca_key, 0o600)
+        with contextlib.suppress(OSError):
+            os.chmod(dev_key, 0o644)
         return ca_crt.is_file() and dev_crt.is_file() and dev_key.is_file()
     except (OSError, subprocess.SubprocessError):
         return False
     finally:
-        for tmp in (csr, cert_dir / "ca.srl"):
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
+        with contextlib.suppress(OSError):
+            csr.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            (cert_dir / "ca.srl").unlink(missing_ok=True)
 
 
 def is_available(
@@ -312,10 +286,7 @@ def is_available(
     allow_offline_primary: bool = False,
 ) -> bool:
     """Return True when full `central_software_pack` runtime should run."""
-    flag = (os.environ.get("XH_ENABLE_CENTRAL_PACK") or "1").strip().lower()
-    if flag in _FALSE_FLAGS:
-        return False
-    if (os.environ.get("XH_OFFLINE") or "").strip().lower() in _TRUE_FLAGS:
+    if not safeio.env_flag("XH_ENABLE_CENTRAL_PACK", default=True) or safeio.is_offline_env():
         return False
     if not allow_offline_primary and not lanplane.open_gate("allow_secondary"):
         return False
@@ -561,7 +532,7 @@ def _patch_mosq_plugin_if_present(rootfs: Path, data_dir: Path) -> None:
         rc = mod.main(["patch-mosq-plugin.py", str(so_path), str(so_path)])
         if rc == 0:
             log("verified/patched libmosq_central_plugin.so for self-signed lab App MQTT")
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log(f"libmosq_central_plugin patch skipped: {type(exc).__name__}")
 
 
@@ -714,6 +685,22 @@ def _wait_tcp_listen(port: int, stop: threading.Event, timeout_s: float = 2.5) -
         stop.wait(0.08)
 
 
+_SIMPLE_CHROOT_CMDS: dict[str, tuple[str, ...]] = {
+    "ot_service": ("/usr/bin/ot_service",),
+    "basegw_service": ("/usr/bin/basegw_service",),
+    "centralctl_service": ("/usr/bin/centralCtl_service", "-l", "/tmp/external/centralCtl.sock"),
+    "othook_service": ("/usr/bin/othook_service", "-f", "/etc/othook_config.json"),
+    "bridge_service": ("/usr/bin/bridge_service", "-l", "/tmp/external/bridge_service.sock"),
+    "proxy_service": ("/usr/bin/proxy_service",),
+    "devinfo_service": ("/usr/bin/devinfo_service",),
+    "lan_service": ("/usr/bin/lan_service",),
+    "appmsg_service": ("/usr/bin/appMsg_service", "--defaultDB", "/etc/appMsgDictionary.db"),
+    "automation_service": ("/usr/bin/automation_service",),
+    "lightgroup_service": ("/usr/bin/lightGroup_service",),
+    "autowebconfig_service": ("/usr/bin/autoWebConfig_service",),
+}
+
+
 class RunlevelSupervisor:
     """Direct process-group manager replacing `perpd` + `sissylog`."""
 
@@ -729,21 +716,12 @@ class RunlevelSupervisor:
 
     def _spawn_service(self, name: str, stop: threading.Event) -> subprocess.Popen | None:
         rfs = self.rootfs
-        if name == "ot_service":
-            cmd = _chroot_cmd(rfs, "/usr/bin/ot_service")
-        elif name == "basegw_service":
-            cmd = _chroot_cmd(rfs, "/usr/bin/basegw_service")
-        elif name == "centralctl_service":
-            cmd = _chroot_cmd(rfs, "/usr/bin/centralCtl_service", "-l", "/tmp/external/centralCtl.sock")
-        elif name == "othook_service":
-            cmd = _chroot_cmd(rfs, "/usr/bin/othook_service", "-f", "/etc/othook_config.json")
+        simple = _SIMPLE_CHROOT_CMDS.get(name)
+        if simple is not None:
+            cmd = _chroot_cmd(rfs, *simple)
         elif name == "central_service":
             (self.data_dir / "local" / "central_service").mkdir(parents=True, exist_ok=True)
             cmd = _chroot_cmd(rfs, "/usr/bin/central_service", "-p", str(MQTT_PORT))
-        elif name == "bridge_service":
-            cmd = _chroot_cmd(rfs, "/usr/bin/bridge_service", "-l", "/tmp/external/bridge_service.sock")
-        elif name == "proxy_service":
-            cmd = _chroot_cmd(rfs, "/usr/bin/proxy_service")
         elif name == "stunnel_server":
             stunnel_conf, _ = prepare_native_filesync(rfs, self.data_dir, self.did, STUNNEL_PORT)
             if Path("/usr/bin/stunnel").is_file() and Path("/usr/bin/rsync").is_file():
@@ -753,47 +731,30 @@ class RunlevelSupervisor:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
-                _wait_tcp_listen(STUNNEL_PORT, stop, 2.5)
-                return proc
-            # Fallback if native stunnel/rsync packages are absent
-            proc = subprocess.Popen(
-                _chroot_cmd(rfs, "/usr/bin/stunnel", "/etc/file_sync/stunnel_server.conf"),
-                env=self.chroot_env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            else:
+                # Fallback if native stunnel/rsync packages are absent
+                proc = subprocess.Popen(
+                    _chroot_cmd(rfs, "/usr/bin/stunnel", "/etc/file_sync/stunnel_server.conf"),
+                    env=self.chroot_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
             _wait_tcp_listen(STUNNEL_PORT, stop, 2.5)
             return proc
-        elif name == "filesync_secondary":
+        elif name in ("filesync_secondary", "filesync_primary"):
             (self.data_dir / "share" / "custom").mkdir(parents=True, exist_ok=True)
             (self.data_dir / "share" / "default").mkdir(parents=True, exist_ok=True)
-            cmd = _chroot_cmd(rfs, "/usr/bin/file_sync_secondary")
-        elif name == "hotdatasync_secondary":
+            bin_name = "file_sync_secondary" if name == "filesync_secondary" else "file_sync_primary"
+            cmd = _chroot_cmd(rfs, f"/usr/bin/{bin_name}")
+        elif name in ("hotdatasync_secondary", "hotdatasync_primary"):
             shutil.rmtree(self.data_dir / "local" / "hot_data", ignore_errors=True)
             (self.data_dir / "local" / "hotdatasync").mkdir(parents=True, exist_ok=True)
-            cmd = _chroot_cmd(rfs, "/usr/bin/hotdatasync_secondary", "-d", "/data/local/hotdatasync")
+            bin_name = "hotdatasync_secondary" if name == "hotdatasync_secondary" else "hotdatasync_primary"
+            cmd = _chroot_cmd(rfs, f"/usr/bin/{bin_name}", "-d", "/data/local/hotdatasync")
         elif name == "mosquitto":
             prepare_primary_mosquitto_conf(rfs, MQTT_PORT)
             cmd = _chroot_cmd(rfs, "/usr/sbin/mosquitto", "-c", "/tmp/mqtt_server_service/mosquitto.conf")
-        elif name == "devinfo_service":
-            cmd = _chroot_cmd(rfs, "/usr/bin/devinfo_service")
-        elif name == "lan_service":
-            cmd = _chroot_cmd(rfs, "/usr/bin/lan_service")
-        elif name == "appmsg_service":
-            cmd = _chroot_cmd(rfs, "/usr/bin/appMsg_service", "--defaultDB", "/etc/appMsgDictionary.db")
-        elif name == "hotdatasync_primary":
-            shutil.rmtree(self.data_dir / "local" / "hot_data", ignore_errors=True)
-            (self.data_dir / "local" / "hotdatasync").mkdir(parents=True, exist_ok=True)
-            cmd = _chroot_cmd(rfs, "/usr/bin/hotdatasync_primary", "-d", "/data/local/hotdatasync")
-        elif name == "filesync_primary":
-            (self.data_dir / "share" / "custom").mkdir(parents=True, exist_ok=True)
-            (self.data_dir / "share" / "default").mkdir(parents=True, exist_ok=True)
-            cmd = _chroot_cmd(rfs, "/usr/bin/file_sync_primary")
-        elif name == "automation_service":
-            cmd = _chroot_cmd(rfs, "/usr/bin/automation_service")
-        elif name == "lightgroup_service":
-            cmd = _chroot_cmd(rfs, "/usr/bin/lightGroup_service")
         elif name == "autolocal_service":
             try:
                 subprocess.run(
@@ -808,8 +769,6 @@ class RunlevelSupervisor:
                 log_limited("autolocal-upgrader", f"autolocal_upgrader.sh did not finish: {exc!r}; starting autoLocal_service anyway")
             (rfs / "tmp" / "autoLocal" / "log").mkdir(parents=True, exist_ok=True)
             cmd = _chroot_cmd(rfs, "/usr/bin/autoLocal_service", "--logPath", "/tmp/autoLocal/log")
-        elif name == "autowebconfig_service":
-            cmd = _chroot_cmd(rfs, "/usr/bin/autoWebConfig_service")
         elif name == "fds_backup_service":
             if not (rfs / "usr" / "bin" / "fds_backup_service").is_file():
                 return None
@@ -844,7 +803,7 @@ class RunlevelSupervisor:
         """`_spawn_service` that never raises: a failed start is logged and retried with backoff."""
         try:
             return self._spawn_service(name, stop)
-        except Exception as exc:  # noqa: BLE001 - one service must not stop the pack
+        except Exception as exc:
             log_limited(f"spawn:{name}", f"starting {name} failed: {exc!r}")
             return None
 
@@ -1058,7 +1017,7 @@ def _run_pack(evt: threading.Event, rootfs: Path, data_dir: Path, did: str, lan_
             log(f"{label} exited; restarting (next retry gate {delay:g}s)")
             try:
                 return start()
-            except Exception as exc:  # noqa: BLE001 - keep the loop alive, retry behind the gate
+            except Exception as exc:
                 log_limited(f"restart:{key}", f"restarting {label} failed: {exc!r}")
                 return proc
 
@@ -1067,8 +1026,21 @@ def _run_pack(evt: threading.Event, rootfs: Path, data_dir: Path, did: str, lan_
             _chmod_mips_sock(sock_file)
             return new
 
+        def _prune_autolocal_logs() -> None:
+            log_dir = rootfs / "tmp" / "autoLocal" / "log"
+            if not log_dir.is_dir() or log_dir.is_symlink():
+                return
+            with contextlib.suppress(OSError):
+                with os.scandir(log_dir) as it:
+                    for ent in it:
+                        with contextlib.suppress(OSError):
+                            if ent.is_file(follow_symlinks=False) and ent.stat(follow_symlinks=False).st_size > 262144:
+                                os.unlink(ent.path)
+
         last_role_sig: tuple[int, int, int] | None = None
-        while not evt.wait(3.0):
+
+        def _tick_pack() -> None:
+            nonlocal offline_promoted, last_role_sig, mips_proc, syslog_proc, prop_proc
             try:
                 want_off_pri = _want_offline_primary(data_dir, lan_ip)
                 if want_off_pri and sup.current_level != "primary":
@@ -1104,20 +1076,12 @@ def _run_pack(evt: threading.Event, rootfs: Path, data_dir: Path, did: str, lan_
                 )
                 sup.reap_and_restart(evt)
                 if int(time.monotonic()) % 120 < 3:
-                    log_dir = rootfs / "tmp" / "autoLocal" / "log"
-                    if log_dir.is_dir() and not log_dir.is_symlink():
-                        try:
-                            with os.scandir(log_dir) as it:
-                                for ent in it:
-                                    try:
-                                        if ent.is_file(follow_symlinks=False) and ent.stat(follow_symlinks=False).st_size > 262144:
-                                            os.unlink(ent.path)
-                                    except OSError:
-                                        pass
-                        except OSError:
-                            pass
-            except Exception as exc:  # noqa: BLE001 - one bad iteration must not stop the pack
+                    _prune_autolocal_logs()
+            except Exception as exc:
                 log_limited("pack-loop", f"pack loop iteration failed: {exc!r}")
+
+        while not evt.wait(3.0):
+            _tick_pack()
     finally:
         http_stop.set()
         if "http_svc" in locals() and http_svc is not None:
@@ -1135,7 +1099,7 @@ def _run_pack(evt: threading.Event, rootfs: Path, data_dir: Path, did: str, lan_
 def serve_forever(stop: threading.Event | None = None) -> int:
     evt = stop if stop is not None else threading.Event()
     rootfs = _rootfs_dir()
-    data_dir = _data_dir()
+    data_dir = safeio.data_dir(ROOT)
     off_mode, off_pri = ble_config.load_offline_flags()
     allow_off_pri = bool(off_mode and off_pri)
     if not is_available(rootfs, ROOT, allow_offline_primary=allow_off_pri):
@@ -1159,7 +1123,7 @@ def serve_forever(stop: threading.Event | None = None) -> int:
                 prepared = True
             _run_pack(evt, rootfs, data_dir, did, lan_ip)
             break
-        except Exception as exc:  # noqa: BLE001 - a start failure is retried, never fatal
+        except Exception as exc:
             if time.monotonic() - began >= _START_BACKOFF_CAP_S:
                 delay = _START_BACKOFF_FIRST_S
             log_limited("pack-start", f"central pack failed: {exc!r}; restarting in {delay:g}s")

@@ -1,28 +1,22 @@
 """Runtime configuration and sanitized status store for BLE + BLE Mesh 2.0 Gateway.
 
-Stores UI-managed settings under `<data_root>/local/ble-gateway.json` so the
-`:18088/identity` panel can configure both layers live without ever rewriting
-`hub.yaml` (read-only single source of truth) and without restarting the
-container:
+Stores UI-managed settings under ``<data_root>/local/ble-gateway.json`` so the
+``:18088/identity`` panel can configure both layers live without modifying ``hub.yaml``:
 
-  1. Standard MiBeacon BLE Broadcast Gateway (`enabled`, default **True**):
+  1. Standard MiBeacon BLE Broadcast Gateway (``enabled``, default True):
      Passive 0xFE95 sensor broadcast coverage with zero GATT connections.
-  2. Experimental BLE Mesh 2.0 GATT Proxy Bridge (`mesh_enabled`, default **False**):
-     Optional SIG GATT Proxy (0x1828) relay verified by `k3(NetKey)`, disabled
-     by default so it never occupies a hardware node's single GATT slot unless
-     explicitly enabled by the operator on `:18088/identity`.
+  2. Experimental BLE Mesh 2.0 GATT Proxy Bridge (``mesh_enabled``, default False):
+     Optional SIG GATT Proxy (0x1828) relay verified by ``k3(NetKey)``.
 
 Precedence:
-  1. Explicit `ble-gateway.json` saved from `:18088/identity` (or operator).
-  2. Otherwise `enabled=True`, and `mesh_enabled=lanplane.open_gate("ble_mesh")`
-     (`False` in public `hub.yaml`).
+  1. Explicit ``ble-gateway.json`` saved from ``:18088/identity`` (or operator).
+  2. Otherwise ``enabled=True``, and ``mesh_enabled=lanplane.open_gate("ble_mesh")``.
 
 Security & privacy invariants:
-  - Bounded `O_NOFOLLOW` reads only (never unbounded `.read_text()` / `json.load()`).
-  - Atomic writes (`mkstemp` + `fsync` + `os.replace`); refuses symlink targets.
-  - Status snapshots carry only sanitized integer/boolean counters and short
-    control-char-stripped diagnostic text; NEVER NetKey, AppKey, beaconkey,
-    MACs, or DIDs.
+  - Bounded ``O_NOFOLLOW`` reads only (never unbounded ``.read_text()`` / ``json.load()``).
+  - Atomic writes (``mkstemp`` + ``fsync`` + ``os.replace``); refuses symlink targets.
+  - Status snapshots carry only sanitized counters, flags, and short control-char-stripped
+    diagnostic text; never NetKey, AppKey, beaconkey, MACs, or DIDs.
 """
 from __future__ import annotations
 
@@ -41,11 +35,9 @@ for _p in (_FILE_ROOT, _LIB):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import lanplane  # noqa: E402
-import safeio  # noqa: E402
+import lanplane
+import safeio
 
-_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
-_FALSE_FLAGS = frozenset({"0", "false", "no", "off"})
 _CTRL_RE = re.compile(r'[\x00-\x1f\x7f-\x9f\u2028\u2029]')
 _INT_RE = re.compile(r"^-?[0-9]{1,6}$")
 
@@ -86,12 +78,27 @@ DEFAULT_LOCAL_BLE_ENABLED = True
 DEFAULT_ESPHOME_ENABLED = True
 _SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9.\-:\[\]]{1,253}$")
 
+_BOOL_DEFAULTS = (
+    ("enabled", DEFAULT_ENABLED),
+    ("mesh_prov_enabled", DEFAULT_MESH_PROV_ENABLED),
+    ("offline_mode", DEFAULT_OFFLINE_MODE),
+    ("offline_standalone_primary", DEFAULT_OFFLINE_STANDALONE_PRIMARY),
+    ("geek_auto_login", DEFAULT_GEEK_AUTO_LOGIN),
+    ("local_ble_enabled", DEFAULT_LOCAL_BLE_ENABLED),
+    ("esphome_enabled", DEFAULT_ESPHOME_ENABLED),
+)
+
+_INT_BOUNDS = (
+    ("rssi_min", DEFAULT_RSSI_MIN, MIN_RSSI_MIN, MAX_RSSI_MIN),
+    ("keepalive_s", DEFAULT_KEEPALIVE_S, MIN_KEEPALIVE_S, MAX_KEEPALIVE_S),
+    ("offline_s", DEFAULT_OFFLINE_S, MIN_OFFLINE_S, MAX_OFFLINE_S),
+    ("mesh_proxy_rssi_min", DEFAULT_MESH_PROXY_RSSI_MIN, MIN_MESH_PROXY_RSSI_MIN, MAX_MESH_PROXY_RSSI_MIN),
+    ("mesh_reconnect_s", DEFAULT_MESH_RECONNECT_S, MIN_MESH_RECONNECT_S, MAX_MESH_RECONNECT_S),
+)
+
 
 def repo_root() -> Path:
-    raw = (os.environ.get("XIAOMIHUB_ROOT") or "").strip()
-    if raw:
-        return Path(raw)
-    return _FILE_ROOT
+    return safeio.repo_root(_FILE_ROOT)
 
 
 def config_path() -> Path:
@@ -115,7 +122,7 @@ def _read_json_capped(path: Path, max_bytes: int = _MAX_FILE_BYTES) -> dict | No
 
 _CACHE_LOCK = threading.Lock()
 _CFG_WRITE_LOCK = threading.Lock()
-_CFG_CACHE: tuple[tuple, dict] | None = None
+_CFG_CACHE: tuple[str, tuple[int, int, int] | None, bool, bool, dict] | None = None
 _STATUS_CACHE: tuple[tuple, dict] | None = None
 _MEM_GW_STATUS: tuple[str, tuple[int, int, int] | None, dict] | None = None
 _LAST_STATUS_BYTES: dict[str, tuple[tuple[int, int, int], bytes]] = {}
@@ -131,35 +138,27 @@ def _stat_sig(path: Path) -> tuple[int, int, int] | None:
     return (st.st_ino, st.st_mtime_ns, st.st_size)
 
 
-def _sweep_stale_tmp(parent: Path) -> None:
-    safeio.sweep_stale_tmp(parent, ".", suffix=".tmp", max_age_s=3600.0)
-
-
 def _atomic_write_json(path: Path, payload: dict, *, sync: bool = True, mode: int | None = None) -> None:
     if path.is_symlink():
         raise OSError(f"refusing to write symlink: {path.name}")
     data = (json.dumps(payload, separators=(",", ":"), sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+    key = str(path)
     if not sync:
-        key = str(path)
         sig = _stat_sig(path)
         with _CACHE_LOCK:
             prev = _LAST_STATUS_BYTES.get(key)
             if sig is not None and prev is not None and prev[0] == sig and prev[1] == data:
                 return
     else:
-        _sweep_stale_tmp(path.parent)
-    safeio.atomic_write_bytes(path, data, mode=mode, sync=sync)
+        safeio.sweep_stale_tmp(path.parent, ".", suffix=".tmp", max_age_s=safeio.STALE_TMP_AGE_S)
+    safeio.atomic_write_bytes(path, data, mode=mode, sync=sync, refuse_symlink=False)
     if not sync:
         new_sig = _stat_sig(path)
         if new_sig is not None:
             with _CACHE_LOCK:
-                if len(_LAST_STATUS_BYTES) >= 16 and str(path) not in _LAST_STATUS_BYTES:
+                if len(_LAST_STATUS_BYTES) >= 16 and key not in _LAST_STATUS_BYTES:
                     _LAST_STATUS_BYTES.clear()
-                _LAST_STATUS_BYTES[str(path)] = (new_sig, data)
-
-
-def _parse_bool(val: object) -> bool | None:
-    return safeio.parse_bool(val, true_flags=_TRUE_FLAGS, false_flags=_FALSE_FLAGS)
+                _LAST_STATUS_BYTES[key] = (new_sig, data)
 
 
 def _parse_int_in_range(val: object, lo: int, hi: int) -> int | None:
@@ -174,9 +173,7 @@ def _parse_int_in_range(val: object, lo: int, hi: int) -> int | None:
         num = int(text)
     else:
         return None
-    if lo <= num <= hi:
-        return num
-    return None
+    return num if lo <= num <= hi else None
 
 
 def _clean_text(text: object, max_len: int) -> str:
@@ -198,10 +195,8 @@ def _validate_noise_psk(raw: object) -> str:
     if not isinstance(raw, str):
         raise ValueError("invalid noise_psk: expected string")
     text = _CTRL_RE.sub("", raw).strip()
-    if not text:
-        return ""
-    if text == "***":
-        return "***"
+    if not text or text == "***":
+        return text
     try:
         dec = base64.b64decode(text, validate=True)
     except Exception as exc:
@@ -211,7 +206,7 @@ def _validate_noise_psk(raw: object) -> str:
     return text
 
 
-def _normalize_proxy_entry(item: dict, prev_psks: dict[tuple[str, int], str]) -> dict | None:
+def _normalize_proxy_entry(item: dict, prev_psks: dict[tuple[str, int], str]) -> dict:
     host = _CTRL_RE.sub("", str(item.get("host") or "")).strip()
     if not host or not _SAFE_HOST_RE.fullmatch(host) or host == "0.0.0.0":
         raise ValueError("invalid esphome proxy host")
@@ -253,7 +248,6 @@ def _parse_esphome_proxies_text(text: object, prev_psks: dict[tuple[str, int], s
                 raise ValueError("invalid esphome proxy port in text")
             port = p_val
         entry = _normalize_proxy_entry({"host": host, "port": port, "noise_psk": psk_part, "name": name_part}, prev_psks)
-        assert entry is not None
         key = (entry["host"], entry["port"])
         if key not in seen:
             seen.add(key)
@@ -275,7 +269,7 @@ def _coerce_stored_proxies(raw: object) -> list[dict]:
             entry = _normalize_proxy_entry(item, {})
         except ValueError:
             continue
-        if entry is None or entry["noise_psk"] == "***":
+        if entry["noise_psk"] == "***":
             continue
         key = (entry["host"], entry["port"])
         if key not in seen:
@@ -306,7 +300,7 @@ def _format_masked_proxies_text(proxies: list[dict]) -> str:
 
 
 def default_config(mesh_gate: bool | None = None) -> dict:
-    """Default config: standard BLE enabled (True), Mesh 2.0 disabled (False)."""
+    """Default config: standard BLE enabled (True), Mesh 2.0 gated by ``hub.yaml``."""
     if mesh_gate is None:
         mesh_gate = bool(lanplane.open_gate("ble_mesh"))
     return {
@@ -340,75 +334,52 @@ def load_config() -> dict:
     """Return effective BLE + Mesh 2.0 config (explicit file > defaults, stat-cached)."""
     global _CFG_CACHE
     cpath = config_path()
+    cpath_str = str(cpath)
     sig = _stat_sig(cpath)
+    with _CACHE_LOCK:
+        cached = _CFG_CACHE
     if sig is None or sig[0] == -1:
         mesh_gate = bool(lanplane.open_gate("ble_mesh"))
-        with _CACHE_LOCK:
-            cached = _CFG_CACHE
-        if cached is not None and cached[0] == str(cpath) and cached[1] is None and cached[3] == mesh_gate:
+        if cached is not None and cached[0] == cpath_str and cached[1] is None and cached[3] == mesh_gate:
             return dict(cached[4])
         out = default_config(mesh_gate=mesh_gate)
         with _CACHE_LOCK:
-            _CFG_CACHE = (str(cpath), None, False, mesh_gate, dict(out))
+            _CFG_CACHE = (cpath_str, None, False, mesh_gate, dict(out))
         return out
-    with _CACHE_LOCK:
-        cached = _CFG_CACHE
-    if cached is not None and cached[0] == str(cpath) and cached[1] == sig:
-        _path, _sig, has_explicit_mesh, mesh_gate_used, out_copy = cached
-        if has_explicit_mesh or bool(lanplane.open_gate("ble_mesh")) == mesh_gate_used:
-            return dict(out_copy)
+    if (
+        cached is not None
+        and cached[0] == cpath_str
+        and cached[1] == sig
+        and (cached[2] or bool(lanplane.open_gate("ble_mesh")) == cached[3])
+    ):
+        return dict(cached[4])
     raw = _read_json_capped(cpath)
     if raw is None:
         return default_config()
-    enabled = _parse_bool(raw.get("enabled"))
-    rssi_min = _parse_int_in_range(raw.get("rssi_min"), MIN_RSSI_MIN, MAX_RSSI_MIN)
-    keepalive_s = _parse_int_in_range(raw.get("keepalive_s"), MIN_KEEPALIVE_S, MAX_KEEPALIVE_S)
-    offline_s = _parse_int_in_range(raw.get("offline_s"), MIN_OFFLINE_S, MAX_OFFLINE_S)
-    mesh_enabled = _parse_bool(raw.get("mesh_enabled"))
+    mesh_enabled = safeio.parse_bool(raw.get("mesh_enabled"))
     mesh_gate = False if mesh_enabled is not None else bool(lanplane.open_gate("ble_mesh"))
-    mesh_prov_enabled = _parse_bool(raw.get("mesh_prov_enabled"))
-    mesh_rssi = _parse_int_in_range(
-        raw.get("mesh_proxy_rssi_min"), MIN_MESH_PROXY_RSSI_MIN, MAX_MESH_PROXY_RSSI_MIN
-    )
-    mesh_filter = _clean_text(raw.get("mesh_proxy_filter", ""), _MAX_FILTER_LEN)
-    mesh_reconn = _parse_int_in_range(
-        raw.get("mesh_reconnect_s"), MIN_MESH_RECONNECT_S, MAX_MESH_RECONNECT_S
-    )
-    offline_mode = _parse_bool(raw.get("offline_mode"))
-    offline_primary = _parse_bool(raw.get("offline_standalone_primary"))
-    geek_auto = _parse_bool(raw.get("geek_auto_login"))
+    out = default_config(mesh_gate=mesh_gate)
+    for key, _default in _BOOL_DEFAULTS:
+        parsed_b = safeio.parse_bool(raw.get(key))
+        if parsed_b is not None:
+            out[key] = parsed_b
+    for key, _default, lo, hi in _INT_BOUNDS:
+        parsed_i = _parse_int_in_range(raw.get(key), lo, hi)
+        if parsed_i is not None:
+            out[key] = parsed_i
+    if mesh_enabled is not None:
+        out["mesh_enabled"] = mesh_enabled
+    if out["offline_s"] < out["keepalive_s"]:
+        out["offline_s"] = max(out["keepalive_s"], DEFAULT_OFFLINE_S)
+    out["mesh_proxy_filter"] = _clean_text(raw.get("mesh_proxy_filter", ""), _MAX_FILTER_LEN)
     gateway_mode = _normalize_gateway_mode(raw.get("gateway_mode"))
-    local_ble_en = _parse_bool(raw.get("local_ble_enabled"))
-    esphome_en = _parse_bool(raw.get("esphome_enabled"))
-    proxies = _coerce_stored_proxies(raw.get("esphome_proxies"))
-    ka = keepalive_s if keepalive_s is not None else DEFAULT_KEEPALIVE_S
-    off = offline_s if offline_s is not None else DEFAULT_OFFLINE_S
-    if off < ka:
-        off = max(ka, DEFAULT_OFFLINE_S)
-    out = {
-        "enabled": DEFAULT_ENABLED if enabled is None else enabled,
-        "rssi_min": DEFAULT_RSSI_MIN if rssi_min is None else rssi_min,
-        "keepalive_s": ka,
-        "offline_s": off,
-        "mesh_enabled": mesh_gate if mesh_enabled is None else mesh_enabled,
-        "mesh_prov_enabled": DEFAULT_MESH_PROV_ENABLED if mesh_prov_enabled is None else mesh_prov_enabled,
-        "mesh_proxy_rssi_min": DEFAULT_MESH_PROXY_RSSI_MIN if mesh_rssi is None else mesh_rssi,
-        "mesh_proxy_filter": mesh_filter,
-        "mesh_reconnect_s": DEFAULT_MESH_RECONNECT_S if mesh_reconn is None else mesh_reconn,
-        "offline_mode": DEFAULT_OFFLINE_MODE if offline_mode is None else offline_mode,
-        "offline_standalone_primary": (
-            DEFAULT_OFFLINE_STANDALONE_PRIMARY if offline_primary is None else offline_primary
-        ),
-        "geek_auto_login": DEFAULT_GEEK_AUTO_LOGIN if geek_auto is None else geek_auto,
-        "gateway_mode": DEFAULT_GATEWAY_MODE if gateway_mode is None else gateway_mode,
-        "local_ble_enabled": DEFAULT_LOCAL_BLE_ENABLED if local_ble_en is None else local_ble_en,
-        "esphome_enabled": DEFAULT_ESPHOME_ENABLED if esphome_en is None else esphome_en,
-        "esphome_proxies": proxies,
-        "source": "file",
-    }
-    if sig is not None and sig[0] != -1 and _stat_sig(cpath) == sig:
+    if gateway_mode is not None:
+        out["gateway_mode"] = gateway_mode
+    out["esphome_proxies"] = _coerce_stored_proxies(raw.get("esphome_proxies"))
+    out["source"] = "file"
+    if _stat_sig(cpath) == sig:
         with _CACHE_LOCK:
-            _CFG_CACHE = (str(cpath), sig, mesh_enabled is not None, mesh_gate, dict(out))
+            _CFG_CACHE = (cpath_str, sig, mesh_enabled is not None, mesh_gate, dict(out))
     return out
 
 
@@ -417,69 +388,28 @@ def validate_config(body: dict, *, base: dict | None = None) -> dict:
     if not isinstance(body, dict):
         raise ValueError("invalid payload: expected JSON object")
     cur = dict(base) if base is not None else load_config()
-    out = {
-        "enabled": bool(cur.get("enabled", DEFAULT_ENABLED)),
-        "rssi_min": int(cur.get("rssi_min", DEFAULT_RSSI_MIN)),
-        "keepalive_s": int(cur.get("keepalive_s", DEFAULT_KEEPALIVE_S)),
-        "offline_s": int(cur.get("offline_s", DEFAULT_OFFLINE_S)),
+    out: dict = {
+        **{key: bool(cur.get(key, default)) for key, default in _BOOL_DEFAULTS},
+        **{key: int(cur.get(key, default)) for key, default, _lo, _hi in _INT_BOUNDS},
         "mesh_enabled": bool(cur.get("mesh_enabled", DEFAULT_MESH_ENABLED)),
-        "mesh_prov_enabled": bool(cur.get("mesh_prov_enabled", DEFAULT_MESH_PROV_ENABLED)),
-        "mesh_proxy_rssi_min": int(cur.get("mesh_proxy_rssi_min", DEFAULT_MESH_PROXY_RSSI_MIN)),
         "mesh_proxy_filter": _clean_text(cur.get("mesh_proxy_filter", ""), _MAX_FILTER_LEN),
-        "mesh_reconnect_s": int(cur.get("mesh_reconnect_s", DEFAULT_MESH_RECONNECT_S)),
-        "offline_mode": bool(cur.get("offline_mode", DEFAULT_OFFLINE_MODE)),
-        "offline_standalone_primary": bool(
-            cur.get("offline_standalone_primary", DEFAULT_OFFLINE_STANDALONE_PRIMARY)
-        ),
-        "geek_auto_login": bool(cur.get("geek_auto_login", DEFAULT_GEEK_AUTO_LOGIN)),
         "gateway_mode": _normalize_gateway_mode(cur.get("gateway_mode")) or DEFAULT_GATEWAY_MODE,
-        "local_ble_enabled": bool(cur.get("local_ble_enabled", DEFAULT_LOCAL_BLE_ENABLED)),
-        "esphome_enabled": bool(cur.get("esphome_enabled", DEFAULT_ESPHOME_ENABLED)),
         "esphome_proxies": _coerce_stored_proxies(cur.get("esphome_proxies")),
     }
-    if "enabled" in body:
-        parsed_en = _parse_bool(body["enabled"])
-        if parsed_en is None:
-            raise ValueError("invalid enabled: expected boolean")
-        out["enabled"] = parsed_en
-    if "rssi_min" in body:
-        parsed_rssi = _parse_int_in_range(body["rssi_min"], MIN_RSSI_MIN, MAX_RSSI_MIN)
-        if parsed_rssi is None:
-            raise ValueError(f"invalid rssi_min: expected integer in {MIN_RSSI_MIN}..{MAX_RSSI_MIN}")
-        out["rssi_min"] = parsed_rssi
-    if "keepalive_s" in body:
-        parsed_ka = _parse_int_in_range(body["keepalive_s"], MIN_KEEPALIVE_S, MAX_KEEPALIVE_S)
-        if parsed_ka is None:
-            raise ValueError(f"invalid keepalive_s: expected integer in {MIN_KEEPALIVE_S}..{MAX_KEEPALIVE_S}")
-        out["keepalive_s"] = parsed_ka
-    if "offline_s" in body:
-        parsed_off = _parse_int_in_range(body["offline_s"], MIN_OFFLINE_S, MAX_OFFLINE_S)
-        if parsed_off is None:
-            raise ValueError(f"invalid offline_s: expected integer in {MIN_OFFLINE_S}..{MAX_OFFLINE_S}")
-        out["offline_s"] = parsed_off
+    for key, _default in (*_BOOL_DEFAULTS, ("mesh_enabled", DEFAULT_MESH_ENABLED)):
+        if key in body:
+            parsed_flag = safeio.parse_bool(body[key])
+            if parsed_flag is None:
+                raise ValueError(f"invalid {key}: expected boolean")
+            out[key] = parsed_flag
+    for key, _default, lo, hi in _INT_BOUNDS:
+        if key in body:
+            parsed_num = _parse_int_in_range(body[key], lo, hi)
+            if parsed_num is None:
+                raise ValueError(f"invalid {key}: expected integer in {lo}..{hi}")
+            out[key] = parsed_num
     if out["offline_s"] < out["keepalive_s"]:
         raise ValueError("invalid offline_s: must be >= keepalive_s")
-
-    if "mesh_enabled" in body:
-        parsed_mesh = _parse_bool(body["mesh_enabled"])
-        if parsed_mesh is None:
-            raise ValueError("invalid mesh_enabled: expected boolean")
-        out["mesh_enabled"] = parsed_mesh
-    if "mesh_prov_enabled" in body:
-        parsed_prov = _parse_bool(body["mesh_prov_enabled"])
-        if parsed_prov is None:
-            raise ValueError("invalid mesh_prov_enabled: expected boolean")
-        out["mesh_prov_enabled"] = parsed_prov
-    if "mesh_proxy_rssi_min" in body:
-        parsed_mr = _parse_int_in_range(
-            body["mesh_proxy_rssi_min"], MIN_MESH_PROXY_RSSI_MIN, MAX_MESH_PROXY_RSSI_MIN
-        )
-        if parsed_mr is None:
-            raise ValueError(
-                f"invalid mesh_proxy_rssi_min: expected integer in "
-                f"{MIN_MESH_PROXY_RSSI_MIN}..{MAX_MESH_PROXY_RSSI_MIN}"
-            )
-        out["mesh_proxy_rssi_min"] = parsed_mr
     if "mesh_proxy_filter" in body:
         val = body["mesh_proxy_filter"]
         if val is None:
@@ -491,28 +421,6 @@ def validate_config(body: dict, *, base: dict | None = None) -> dict:
             out["mesh_proxy_filter"] = cleaned
         else:
             raise ValueError("invalid mesh_proxy_filter: expected string")
-    if "mesh_reconnect_s" in body:
-        parsed_rec = _parse_int_in_range(
-            body["mesh_reconnect_s"], MIN_MESH_RECONNECT_S, MAX_MESH_RECONNECT_S
-        )
-        if parsed_rec is None:
-            raise ValueError(
-                f"invalid mesh_reconnect_s: expected integer in "
-                f"{MIN_MESH_RECONNECT_S}..{MAX_MESH_RECONNECT_S}"
-            )
-        out["mesh_reconnect_s"] = parsed_rec
-    for opt_key in (
-        "offline_mode",
-        "offline_standalone_primary",
-        "geek_auto_login",
-        "local_ble_enabled",
-        "esphome_enabled",
-    ):
-        if opt_key in body:
-            parsed_flag = _parse_bool(body[opt_key])
-            if parsed_flag is None:
-                raise ValueError(f"invalid {opt_key}: expected boolean")
-            out[opt_key] = parsed_flag
     if "gateway_mode" in body:
         parsed_gm = _normalize_gateway_mode(body["gateway_mode"])
         if parsed_gm is None:
@@ -537,7 +445,6 @@ def validate_config(body: dict, *, base: dict | None = None) -> dict:
             if not isinstance(item, dict):
                 raise ValueError("invalid esphome_proxies entry: expected object")
             norm = _normalize_proxy_entry(item, prev_psks)
-            assert norm is not None
             key = (norm["host"], norm["port"])
             if key not in seen_keys:
                 seen_keys.add(key)
@@ -547,27 +454,24 @@ def validate_config(body: dict, *, base: dict | None = None) -> dict:
 
 
 def save_config(body: dict) -> dict:
-    """Validate and atomically persist BLE + Mesh 2.0 config to `ble-gateway.json`."""
+    """Validate and atomically persist BLE + Mesh 2.0 config to ``ble-gateway.json``."""
     global _CFG_CACHE
     with _CFG_WRITE_LOCK:
         cpath = config_path()
         cur = load_config()
         clean = validate_config(body, base=cur)
-        if cur.get("source") == "file":
-            same = all(clean.get(k) == cur.get(k) for k in clean)
-            if same and cpath.is_file():
-                return cur
+        if cur.get("source") == "file" and all(clean.get(k) == cur.get(k) for k in clean) and cpath.is_file():
+            return cur
         _atomic_write_json(cpath, clean, mode=0o600)
         sig = _stat_sig(cpath)
-        clean_out = dict(clean)
-        clean_out["source"] = "file"
+        clean_out = {**clean, "source": "file"}
         mesh_gate = bool(clean_out.get("mesh_enabled", False))
-        if sig is not None and sig[0] != -1:
-            with _CACHE_LOCK:
-                _CFG_CACHE = (str(cpath), sig, "mesh_enabled" in clean, mesh_gate, dict(clean_out))
-        else:
-            with _CACHE_LOCK:
-                _CFG_CACHE = None
+        with _CACHE_LOCK:
+            _CFG_CACHE = (
+                (str(cpath), sig, "mesh_enabled" in clean, mesh_gate, dict(clean_out))
+                if sig is not None and sig[0] != -1
+                else None
+            )
         return clean_out
 
 
@@ -581,6 +485,10 @@ def _safe_rssi(val: object) -> int:
     if isinstance(val, bool) or not isinstance(val, int):
         return 0
     return max(-127, min(0, val))
+
+
+def _safe_bt_role(val: object) -> int:
+    return int(val) if not isinstance(val, bool) and val in (0, 1, 2) else 0
 
 
 def write_gateway_status(
@@ -615,8 +523,7 @@ def write_gateway_status(
     central_bt_role: int = 0,
 ) -> None:
     """Persist sanitized BLE + Mesh 1.0/2.0 gateway counters (no MACs, DIDs, or keys)."""
-    eff_mode = _normalize_gateway_mode(gateway_mode_effective) or "parallel"
-    role_val = int(central_bt_role) if not isinstance(central_bt_role, bool) and central_bt_role in (0, 1, 2) else 0
+    global _MEM_GW_STATUS
     payload = {
         "running": bool(running),
         "connected": bool(connected),
@@ -643,11 +550,10 @@ def write_gateway_status(
         "mesh_error": _clean_text(mesh_error, _MAX_ERR_LEN),
         "offline_mode": bool(offline_mode),
         "mesh_keys_source": _clean_text(mesh_keys_source, 32),
-        "gateway_mode_effective": eff_mode,
+        "gateway_mode_effective": _normalize_gateway_mode(gateway_mode_effective) or "parallel",
         "central_bt_connected": bool(central_bt_connected),
-        "central_bt_role": role_val,
+        "central_bt_role": _safe_bt_role(central_bt_role),
     }
-    global _MEM_GW_STATUS
     gpath = gateway_status_path()
     try:
         _atomic_write_json(gpath, payload, sync=False)
@@ -700,17 +606,18 @@ def read_status() -> dict:
     sc_path = scanner_status_path()
     gw_sig = _stat_sig(gw_path)
     sc_sig = _stat_sig(sc_path)
-    skey = (str(gw_path), gw_sig, str(sc_path), sc_sig)
-    if (gw_sig is None or gw_sig[0] != -1) and (sc_sig is None or sc_sig[0] != -1):
-        with _CACHE_LOCK:
-            if _STATUS_CACHE is not None and _STATUS_CACHE[0] == skey:
-                return dict(_STATUS_CACHE[1])
+    gw_path_str = str(gw_path)
+    skey = (gw_path_str, gw_sig, str(sc_path), sc_sig)
+    cacheable = (gw_sig is None or gw_sig[0] != -1) and (sc_sig is None or sc_sig[0] != -1)
+    with _CACHE_LOCK:
+        status_cached = _STATUS_CACHE
+        mem_gw = _MEM_GW_STATUS
+    if cacheable and status_cached is not None and status_cached[0] == skey:
+        return dict(status_cached[1])
 
     gw = None
     if gw_sig is not None and gw_sig[0] != -1:
-        with _CACHE_LOCK:
-            mem_gw = _MEM_GW_STATUS
-        if mem_gw is not None and mem_gw[0] == str(gw_path) and mem_gw[1] == gw_sig:
+        if mem_gw is not None and mem_gw[0] == gw_path_str and mem_gw[1] == gw_sig:
             gw = mem_gw[2]
         else:
             gw = _read_json_capped(gw_path)
@@ -719,10 +626,7 @@ def read_status() -> dict:
     mesh_active = bool(gw.get("mesh_active", False))
     proxy_conn = mesh_active and bool(gw.get("mesh_proxy_connected", False) or sc.get("proxy_connected", False))
     proxy_cnt = (
-        max(
-            _safe_nonneg_int(gw.get("mesh_proxy_count", 0)),
-            _safe_nonneg_int(sc.get("proxy_count", 0)),
-        )
+        max(_safe_nonneg_int(gw.get("mesh_proxy_count", 0)), _safe_nonneg_int(sc.get("proxy_count", 0)))
         if mesh_active
         else 0
     )
@@ -755,11 +659,7 @@ def read_status() -> dict:
         "mesh_keys_source": _clean_text(gw.get("mesh_keys_source", ""), 32),
         "gateway_mode_effective": _normalize_gateway_mode(gw.get("gateway_mode_effective")) or "parallel",
         "central_bt_connected": bool(gw.get("central_bt_connected", False)),
-        "central_bt_role": (
-            int(gw["central_bt_role"])
-            if not isinstance(gw.get("central_bt_role"), bool) and gw.get("central_bt_role") in (0, 1, 2)
-            else 0
-        ),
+        "central_bt_role": _safe_bt_role(gw.get("central_bt_role")),
         "scanner_active": bool(sc.get("scanning", False)),
         "bleak_available": sc.get("bleak_available") if isinstance(sc.get("bleak_available"), bool) else None,
         "scanner_frames_tx": _safe_nonneg_int(sc.get("frames_tx", 0)),
@@ -769,19 +669,14 @@ def read_status() -> dict:
         "esphome_conflict": _safe_nonneg_int(sc.get("esphome_conflict", 0)),
         "esphome_adv_tx": _safe_nonneg_int(sc.get("esphome_adv_tx", 0)),
     }
-    if (
-        (gw_sig is None or gw_sig[0] != -1)
-        and (sc_sig is None or sc_sig[0] != -1)
-        and _stat_sig(gw_path) == gw_sig
-        and _stat_sig(sc_path) == sc_sig
-    ):
+    if cacheable and _stat_sig(gw_path) == gw_sig and _stat_sig(sc_path) == sc_sig:
         with _CACHE_LOCK:
             _STATUS_CACHE = (skey, dict(out))
     return out
 
 
 def public_payload() -> dict:
-    """Full JSON response body for `GET /api/ble-gateway` and `POST /api/ble-gateway` (PSK redacted)."""
+    """Full JSON response body for ``GET/POST /api/ble-gateway`` (PSK redacted)."""
     cfg = load_config()
     raw_proxies = cfg.get("esphome_proxies") or []
     masked_list = [

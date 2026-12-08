@@ -1,88 +1,30 @@
 #!/usr/bin/env python3
-"""Minimal Xiaoqiang LuCI shim: just enough for app / central-hub handshake.
+"""Minimal Xiaoqiang LuCI shim for app and central-hub handshake.
 
-Mirrors 192.168.1.202's /cgi-bin/luci surface (see luci/xqluci-surface.yaml):
-  GET  api/xqsystem/init_info      no auth, the endpoint discovery reads
-  GET  api/xqsystem/fac_info       no auth
-  GET  api/misystem/topo_graph     no auth; CapMode local root, ReMode self (show=0)
+Mirrors the /cgi-bin/luci surface from identity/current (never 202):
+  GET  api/xqsystem/init_info, fac_info, api/misystem/topo_graph (no auth)
   POST api/xqsystem/login          SHA256(nonce + SHA256(pwd + key)) -> stok
-  GET  ;stok=<t>/api/xqsystem/get_miot_did
-  GET  ;stok=<t>/api/misystem/status
-  GET  ;stok=<t>/api/misystem/devicelist
-  GET  ;stok=<t>/api/xqnetwork/wifi_connect_devices
-  GET  ;stok=<t>/api/xqnetwork/scan_mesh_node
-  GET  ;stok=<t>/api/xqnetwork/mesh_node_list
-  GET  ;stok=<t>/api/xqnetwork/get_mesh_info
-  POST ;stok=<t>/api/xqnetwork/add_mesh_node   403 mesh join disabled
-  GET  ;stok=<t>/api/xqsystem/miio_ot      local extension: handshake state
-  POST ;stok=<t>/api/xqsystem/miio_ot      local extension: write identity
-  GET  /identity                           填写身份 + 重置 Mesh + 蓝牙/Mesh 2.0 配置
-  POST /identity                           write identity (loopback or stok)
-  GET  /api/state                          identity + mesh public state
-  POST /api/save                           write identity (loopback or stok)
-  POST /api/mesh-reset                     reset Mesh role, keep DID
-  GET  /api/ble-gateway                    BLE + Mesh 2.0 gateway config & sanitized status
-  POST /api/ble-gateway                    save BLE + Mesh 2.0 gateway config (loopback or stok)
+  GET  ;stok=<t>/api/xqsystem/{get_miot_did,miio_ot}
+  GET  ;stok=<t>/api/misystem/{status,newstatus,devicelist}
+  GET  ;stok=<t>/api/xqnetwork/{wifi_connect_devices,wifi_detail_all,scan_mesh_node,mesh_node_list,get_mesh_info}
+  POST ;stok=<t>/api/xqnetwork/add_mesh_node (403), miio_ot (write identity)
+  GET  /identity, /api/{state,ble-gateway,ha-bridge,unihome-link,offline-keys}
+  POST /identity, /api/{save,mesh-reset,ble-gateway,ha-bridge,unihome-link,ha-mesh-cmd,offline-keys,offline-qr,geek-passcode,offline-ota}
 
-Values come from identity/current (lib/identity_store.py), never from 202.
-Mesh GETs (scan_mesh_node / get_mesh_info) stay router-only via mesh_view.
-devicelist / wifi_connect_devices are the LAN 设备清单 via device_list.
-No Xiaomi cloud calls. Loopback by default; LUCI_BIND=0.0.0.0 is opt-in, and
-every other spelling of LUCI_BIND goes through _bind_host() first — a blank
-one is the wildcard to socket.bind(), not the default.
-
-Hardening: request paths are normalized before route matching (no dot
-segments / control chars), POST bodies are capped at MAX_BODY_BYTES and
-malformed JSON is rejected, stok values are redacted from logs, identity
-writes from loopback require an absent Origin/Referer or one naming this
-server's own loopback address and port (never one taken from Host, which
-the peer writes and DNS rebinding turns into a same-origin claim),
-the identity panel escapes every dynamic value it echoes, and failed logins
-from non-loopback peers (only possible with a non-loopback LUCI_BIND) are
-globally rate-limited (LoginThrottle); loopback keeps the fixed 0.5s sleep.
-Concurrent connections are capped (BoundedHTTPServer) with a reserve that
-only 127.0.0.1 may spend, so a flood cannot take the panel away from the
-operator by exhausting the thread pool, and the live device-list refresh
-runs one at a time behind a cooldown (RefreshGate) instead of once per
-devicelist GET. Reading a request is bounded by one deadline for the whole
-of it (REQUEST_READ_BUDGET / _RequestReader) rather than by Handler.timeout
-per recv, so a connection cannot be held open by trickling bytes; writing
-the reply is bounded the same way (REPLY_WRITE_BUDGET / _ReplyWriter), so a
-peer that stops reading cannot hold one either; and
-SIGTERM closes the listener and then gives requests already in flight a
-bounded grace (BoundedHTTPServer.drain) instead of dropping them wherever
-the daemon threads happened to be.
-
-Repeated work on the request path is cached against the files it comes from
-rather than a clock: hub.yaml (lib/hubconf.py), platform.conf,
-luci_profile.json, inventory.json, luci_password, mesh_role.json
-(current_mesh_role) and the identity store (store_dinfo). All seven sit on
-routes that need no stok, so without this an anonymous peer decides how
-often this process reads a file — and for the identity store, how often it
-takes a lock the LAN responder and `xh mesh sync` also wait on.
-
-Nothing on the request path may end in a traceback: the handler has sent
-nothing at that point, so the peer gets a dropped connection with no reply
-and stderr gets a stack trace that does not go through the bounded access
-log. identity/current is mounted read-only in some units and its store
-takes a cross-process flock, so a read raises TimeoutError and a write
-raises OSError at any moment. Reads degrade to the last identity that was
-readable (store_dinfo) or to a profile that is not on disk (profile,
-password); writes answer 503 with a reason. Encoding the reply is the same
-rule one step later: the values a payload carries come from the store, from
-inventory.json, from a gateway body and from POST bodies, and JSON can hold
-several that utf-8 or a conforming parser cannot, so reply_bytes() retries
-and then answers 500 instead of raising. What still gets out — a peer
-that hangs up mid-body, or a defect here — lands in BoundedHTTPServer's
-handle_error and becomes one bounded line instead of socketserver's stack.
-
-Offline: XH_OFFLINE=1 (or the shim-scoped XH_LUCI_OFFLINE=1, or any switch
-device_list / mesh_view read) stops every live fetch on the request path —
-no CAP topo/devicelist HTTP, no miio hello — and the mesh and devicelist
-GETs are served from the store plus inventory.json. See offline_mode().
+Security & stability:
+- Loopback by default; LUCI_BIND=0.0.0.0 is opt-in and non-loopback paths pass _bind_host().
+- Normalized request paths, capped POST bodies (MAX_BODY_BYTES), redacted stok logs,
+  loopback Origin/Referer CSRF checks, global/per-source LoginThrottle, BoundedHTTPServer
+  connection caps with loopback reserve, RefreshGate cooldown, and single-deadline
+  _RequestReader/_ReplyWriter with bounded drain on SIGTERM.
+- Stat-fingerprinted caches for hub.yaml, platform.conf, luci_profile.json, inventory.json,
+  luci_password, mesh_role.json, and identity/current.
+- Errors degrade gracefully without tracebacks; XH_OFFLINE=1 / XH_LUCI_OFFLINE=1 keep
+  requests strictly offline using the store and inventory.json.
 """
 from __future__ import annotations
 
+import contextlib
 import gzip
 import hashlib
 import hmac
@@ -105,58 +47,22 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+
 def _env_dir(name: str) -> str:
-    """One path-valued environment variable, or "" when it names nothing.
-
-    `os.environ.get(name, default)` does not fall back for a set-but-blank
-    value, and Path("") is Path("."): `XIAOMIHUB_ROOT=` — an env file written
-    without a value, a compose interpolation of an unset variable, a `${VAR-}`
-    where `${VAR:-}` was meant — put the cwd here. ROOT/lib was then a
-    relative "lib", so this entrypoint died on ModuleNotFoundError from any
-    directory but the checkout, which under compose is a container
-    crash-looping on a traceback. Where the import did survive it was worse:
-    CURRENT and PLATFORM silently moved to the cwd, so the panel wrote an
-    identity nothing else reads.
-
-    Same "empty is not unset" reading as the blank LUCI_BIND that bound every
-    interface and the blank XIAOMIHUB_LIB that put the cwd on sys.path.
-    Whitespace goes too, for the reason xh_offline in scripts/lib.sh strips
-    it — a value pasted with a trailing space, or read out of a file — and so
-    a padded but usable path still names the directory it meant to.
-    lib/mesh_role.py repo_root() already reads XIAOMIHUB_ROOT this way.
-    """
+    """Return trimmed path-valued environment variable, or "" when unset/blank."""
     return (os.environ.get(name) or "").strip()
 
 
+def _shown(value: object) -> str:
+    """Return a bounded, ASCII-escaped representation for logs and error replies."""
+    text = str(value)
+    return ascii(text[:64]) + ("..." if len(text) > 64 else "")
+
+
 def _startup_warn(msg: str) -> None:
-    """One line about the configuration, before log() exists further down.
-
-    log() is defined below because it depends on the redaction regexes, and it
-    is for the request path: nothing here carries request data. Values reach
-    this through ascii(), so the line is printable under LC_ALL=C — which is
-    the locale a bad value is most likely to have come in under.
-
-    Absorbed for log()'s reason, and this is the worse place to have missed it.
-    Every call to this runs at *import*: `CURRENT = _identity_root(...)` below
-    is module-level, so a stderr whose reader has gone away — compose's log
-    driver, a supervisor that merges both streams and stops reading, `2>&1 |
-    head -1` — turned reporting a bad IDENTITY_DIR or LUCI_PORT into a
-    BrokenPipeError out of the module body. That is the container failing to
-    import, in a restart loop, at exactly the moment the log is being read to
-    find out which value was wrong.
-
-    Its own guard rather than loglimit.emit(), which is what log() uses,
-    because loglimit is imported thirty lines below this and by a sys.path
-    that this function is what reports a bad value in. Nothing that reaches
-    here is on a daemon thread yet, so the serialisation emit() adds has
-    nothing to serialise against; the stream is left for whichever of emit()
-    or close_logging() next touches it to silence.
-    """
+    """Write one startup diagnostic line to stderr without raising on closed pipes."""
     stream = sys.stderr
     if not hasattr(stream, "write"):
-        # None, which is what sys.stderr is when fd 2 was closed before the
-        # interpreter started; `2>&-` from an init script or a supervisor that
-        # discards the stream. emit() answers that case the same way.
         return
     try:
         stream.write(f"[luci-shim] {msg}\n")
@@ -166,17 +72,13 @@ def _startup_warn(msg: str) -> None:
 
 
 ROOT = Path(_env_dir("XIAOMIHUB_ROOT") or Path(__file__).resolve().parents[1])
-# XIAOMIHUB_LIB wins when set, with ROOT/lib behind it, so a stale value in the
-# environment is not a bare ImportError. Same chain, and the same reason, as
-# lan/miio_lan.py: this is a compose entrypoint, and an ImportError at import
-# time is a container crash-looping on a traceback rather than a shim that
-# came up.
+# XIAOMIHUB_LIB wins when set, with ROOT/lib behind it.
 for _lib in (ROOT / "lib", _env_dir("XIAOMIHUB_LIB")):
     if _lib and str(_lib) not in sys.path:
         sys.path.insert(0, str(_lib))
-from hubconf import get  # noqa: E402
-from net import wake_loop  # noqa: E402
-from identity_store import (  # noqa: E402
+from hubconf import get
+from net import wake_loop
+from identity_store import (
     PUBLIC as _PUBLIC_KEYS,
     SECRET_KEYS as _SECRET_KEYS,
     IdentityStore,
@@ -188,15 +90,15 @@ from identity_store import (  # noqa: E402
     write_json,
     write_private,
 )
-from loglimit import (  # noqa: E402
+from loglimit import (
     RateLimitedLog,
     close_logging,
     emit,
     flush_all,
     write_line,
 )
-from miio_info import advertise_ip  # noqa: E402
-from device_list import (  # noqa: E402
+from miio_info import advertise_ip
+from device_list import (
     OFFLINE_ENV_VARS as _DEVICE_LIST_OFFLINE_ENV,
     as_luci_devicelist,
     build as build_device_list,
@@ -204,46 +106,30 @@ from device_list import (  # noqa: E402
     refresh as refresh_device_list,
     save as save_device_list,
 )
-from mesh_view import (  # noqa: E402
+from mesh_view import (
     OFFLINE_ENV_VARS as _MESH_VIEW_OFFLINE_ENV,
     as_mesh_info,
     as_scan_mesh_node,
     live_devices,
     snapshot,
 )
-import ble_config  # noqa: E402
-import ha_mqtt  # noqa: E402
-import mesh_role  # noqa: E402
-import offline  # noqa: E402
-import unihome_link  # noqa: E402
+import ble_config
+import ha_mqtt
+import mesh_role
+import offline
+import unihome_link
+
 
 def _identity_root(default: Path) -> Path:
-    """$IDENTITY_DIR, or `default` when the store refuses to open it.
-
-    IdentityStore pins its root at construction and *raises* for one it will
-    not take. This module builds the store in its body, so a refused value was
-    a ValueError traceback out of the import — a crash-looping container with
-    no line naming the value — rather than a refusal an operator can read. The
-    reachable spelling is a ".." component:
-    `IDENTITY_DIR=/work/identity/../current` out of a hand-edited compose file,
-    or a relative `../identity/current` from a wrapper that cd'd first.
-
-    Falling back is what a blank value already does, to the same in-repo
-    directory, and it is _port()'s and _bind_host()'s policy for the other two
-    values this module reads at import: refuse towards the documented default
-    and say so. See identity_store.usable_root().
-    """
+    """Resolve $IDENTITY_DIR if usable, else log and fall back to `default`."""
     raw = _env_dir("IDENTITY_DIR")
     if not raw:
         return default
     root = usable_root(raw)
     if root is not None:
         return root
-    # Bounded, for the reason _port() gives: the value is hand-edited and this
-    # line goes to the container log.
-    shown = ascii(raw[:64]) + ("..." if len(raw) > 64 else "")
     _startup_warn(
-        f"IDENTITY_DIR is not a usable identity store root: {shown}; "
+        f"IDENTITY_DIR is not a usable identity store root: {_shown(raw)}; "
         f"using {default}"
     )
     return default
@@ -253,95 +139,26 @@ CURRENT = _identity_root(ROOT / "identity" / "current")
 STORE = IdentityStore(CURRENT)
 PROFILE_PATH = CURRENT / "luci_profile.json"
 PASSWORD_PATH = CURRENT / "luci_password"
-# Factory LuCI admin password (米家「路由器管理密码」). Same string as
-# hub.yaml identity.default_admin_password. Used when that key is blank
-# and identity/current/luci_password is not on disk. Not 202's password.
-# Never logged or returned.
+# Factory LuCI admin password (never logged or returned).
 FACTORY_ADMIN_PASSWORD = "XiaomiHub"
 
 DEFAULT_BIND = "127.0.0.1"
-# The line terminators platform.conf actually has. Same regex and same reason
-# as lib/hubconf.py _LINE_RE; see platform_props().
 _LINE_RE = re.compile(r"\r\n|\r|\n")
-# The one address in 0.0.0.0/8 bind() can use: every interface. Named because
-# it is the exception _bind_host() makes, and the rest of that block is not.
 _WILDCARD_BIND = "0.0.0.0"
 DEFAULT_PORT = 18088
-# 65535 is five characters. See _port() for why the count, and not just the
-# alphabet, has to be checked before int().
 MAX_PORT_DIGITS = 5
-# IPv4 loopback aliases resolved directly so AF_INET binding never fails in
-# getaddrinfo on IPv6 spellings such as "::1".
 _BIND_LOOPBACK_NAMES = frozenset({"localhost", "::1", "[::1]", "::ffff:127.0.0.1"})
-# The ROM version reported on init_info / fac_info / misystem/status. Grammar
-# and default are lib/miio_info.py's _FW_VER_RE and DEFAULT_FW_VER, character
-# for character: it is the same fact about this box, read from the environment
-# on the other protocol, and it is echoed to the App either way.
 DEFAULT_ROMVERSION = "1.1.96"
-# Matched with fullmatch() for the reason spelled out at _FW_VER_RE, which is
-# this pattern: `$` also matches just before a trailing newline, so `.match()`
-# reported a ROM version of "1.1.96\n" into init_info, fac_info and
-# misystem/status, two of which need no stok.
+# Matched with fullmatch() so trailing newlines are rejected.
 _ROMVERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+\-]{0,31}$")
-# The OT ports reported on miio_ot / misystem/status. Same two ports, same
-# spelling and the same last resort as ot/mock_ot.py DEFAULT_PORTS: this is
-# what that sidecar binds when hub.yaml names nothing usable, so it is what
-# this shim has to report then. docker-compose.yml no longer spells them —
-# MOCK_OT_PORTS is blank there so hub.yaml local.ot_ports is what ot_host
-# binds, which is the key this route reports.
 DEFAULT_OT_PORTS = "54322,54323"
 
 
 def _port(raw: object, source: str) -> int:
-    """A TCP port for the listener, or DEFAULT_PORT plus a line saying why.
-
-    `int(os.environ.get("LUCI_PORT") or get("local.luci_port", "18088"))` was
-    three failures in one expression, all of them at import time:
-
-      * LUCI_PORT=abc, or a typo in hub.yaml's local.luci_port, raised
-        ValueError before the server object existed. Under compose that is a
-        container crash-looping on a traceback, with no line naming the value
-        that caused it;
-      * a port outside 0-65535 reached socket.bind(), which raises
-        OverflowError — not an OSError, so the bind handler below was never
-        going to catch it either;
-      * int() also accepts a leading "+", PEP 515 underscores and non-ascii
-        decimal digits, so "+18088", "1_8088" and "１８０８８" each bound
-        18088 silently. That is a port nobody wrote in hub.yaml, and the same
-        fold scripts/status.sh and scripts/peers.py refuse by name.
-
-    Falling back rather than exiting matches the three shell entrypoints that
-    surface this port: scripts/luci-shim.sh, scripts/identity-panel.sh and
-    scripts/status.sh all reduce a malformed local.luci_port to 18088. They are
-    what prints the URL an operator then opens, so the listener has to be where
-    they say it is — a crash-looping shim was the one outcome that guaranteed
-    it was not.
-
-    0 stays legal here: it means "let the kernel pick", which is how the shim
-    is started under test, and server_address reports the port it actually
-    got. It is legal for LUCI_PORT only — see _hub_yaml_port(), which is the
-    reader hub.yaml goes through.
-
-    Same grammar as scripts/peers.py _port(), scripts/status.sh,
-    ot/mock_ot.py _parse_ports(), lan/miio_lan.py _port() and
-    mesh/meshctl.py _numeric_port(): ascii decimal digits, at most five of
-    them, in range.
-
-    The length bound is the third failure again, not tidiness. isdigit()
-    bounds the alphabet and says nothing about how many characters there are,
-    and python refuses to convert a digit string longer than
-    sys.int_info.str_digits_check_threshold: `LUCI_PORT=$(printf '9%.0s'
-    $(seq 5000))` raised ValueError on the int() below — at import time,
-    inside the guard written to keep exactly that off this line. A port is
-    five digits, so the run is refused before int() ever sees it.
-    """
+    """Parse ASCII decimal TCP port in 0..65535, else warn and return DEFAULT_PORT."""
     text = str(raw if raw is not None else "").strip()
     if not (text.isascii() and text.isdigit()) or len(text) > MAX_PORT_DIGITS:
-        # Bounded before it is printed: the values this branch exists for are
-        # the long ones, and 5000 characters of hub.yaml must not become 5000
-        # characters of container log.
-        shown = ascii(text[:64]) + ("..." if len(text) > 64 else "")
-        _startup_warn(f"{source} is not a port number: {shown}; using {DEFAULT_PORT}")
+        _startup_warn(f"{source} is not a port number: {_shown(text)}; using {DEFAULT_PORT}")
         return DEFAULT_PORT
     value = int(text)
     if not 0 <= value <= 65535:
@@ -353,31 +170,7 @@ def _port(raw: object, source: str) -> int:
 
 
 def _hub_yaml_port(raw: object) -> int:
-    """local.luci_port, where 0 is not "let the kernel pick".
-
-    LUCI_PORT and local.luci_port name the same socket, but they are not the
-    same kind of value. LUCI_PORT is this process's own argument — the test
-    harness and lib/test_luci_shim.py set it to 0 precisely so nothing races
-    for a fixed port — and whoever set it reads server_address afterwards.
-    local.luci_port is the checked-in file four other readers resolve
-    *without* this process: miio_discover._luci_ports() probes it,
-    scripts/luci-shim.sh and scripts/identity-panel.sh print a URL on it and
-    scripts/status.sh both prints and probes it. None of them can be told
-    which port the kernel picked.
-
-    So `luci_port: 0` was the one value where the sentence _port() is written
-    around — "the listener has to be where they say it is" — came out false.
-    xh_port refuses 0 (its range is 1-65535, and scripts/lib.sh states in as
-    many words that it and this reader "accept and reject the same strings"),
-    so all four of those readers fell back to 18088 and said so, while this
-    module bound an ephemeral port and served /identity there. The operator
-    was told to open a port nothing held, and the discovery probe knocked on
-    it too.
-
-    ot/mock_ot.py _parse_ports() and lan/miio_lan.py _port() already refuse 0
-    out of hub.yaml for the same reason: a port in that file is a port some
-    other reader has to be able to name. This is the last binder that did not.
-    """
+    """Parse hub.yaml local.luci_port; 0 (ephemeral) falls back to DEFAULT_PORT."""
     value = _port(raw, "hub.yaml local.luci_port")
     if value == 0:
         _startup_warn(
@@ -389,48 +182,7 @@ def _hub_yaml_port(raw: object) -> int:
 
 
 def _bind_host(raw: object, source: str) -> str:
-    """The address to listen on, or DEFAULT_BIND plus a line saying why.
-
-    `os.environ.get("LUCI_BIND", "127.0.0.1")` was the port's three failures
-    over again on the other half of the same socket, and this half is the one
-    that decides who can reach the identity panel:
-
-      * an empty value is not the default, it is the wildcard.
-        socket.bind(("", 18088)) is INADDR_ANY, so `LUCI_BIND= xh luci start`,
-        or the far more ordinary `LUCI_BIND="$SOME_UNSET_VAR"`, put /identity
-        — which writes identity/current — and the login route on every
-        interface of this box, with the whole of hub.yaml lan_plane.* still
-        false and nothing said about it beyond a startup line that reads
-        "bound to :18088". docker-compose.yml spells the same variable
-        `${LUCI_BIND:-127.0.0.1}`, and `:-` falls back for an empty value as
-        well as an unset one, so compose and this module disagreed about what
-        a blank LUCI_BIND means — in the direction that opens the LAN;
-      * "0", "127.1" and "0x7f.1" are addresses to inet_aton() and to nothing
-        else. The first is 0.0.0.0, i.e. the wildcard again out of a value
-        that does not look like one; the other two are the loopback the
-        operator meant, arriving through a spelling bind_is_loopback() (and
-        so the LAN warning at startup) does not recognise. One spelling per
-        address is the rule xh_ipv4, miio_lan._bindable and mock_ot's
-        _dotted_quad already keep for exactly this reason;
-      * "127.0.0.1 " — a trailing space out of an env file, a CI variable or
-        a `read` — is a gaierror, which is an OSError, which main() reports
-        as a failed bind: under compose, a container crash-looping over one
-        character. The same stray space in LUCI_PASSWORD and in XH_OFFLINE
-        was worth stripping here too.
-
-    Falling back rather than exiting is _port()'s policy, and for the same
-    reason: scripts/luci-shim.sh, scripts/identity-panel.sh and
-    scripts/status.sh all print a loopback URL for this shim, so a shim that
-    comes up on loopback is the outcome that agrees with them. It is also the
-    fail-closed direction — every value refused here is refused *towards*
-    127.0.0.1, never away from it.
-
-    0.0.0.0 stays legal: docker-compose.yml documents it as the opt-in for
-    the LAN App, and it is the one wildcard somebody typed on purpose. A
-    name other than the loopback ones does not: an address that names which
-    NIC serves the identity panel must be an address, not a DNS lookup — the
-    same line scripts/lib.sh xh_ipv4 draws for local.host.
-    """
+    """Validate canonical IPv4 listen address (or 0.0.0.0), else DEFAULT_BIND."""
     text = str(raw if raw is not None else "").strip()
     if not text:
         _startup_warn(
@@ -440,29 +192,15 @@ def _bind_host(raw: object, source: str) -> str:
         return DEFAULT_BIND
     if text.lower() in _BIND_LOOPBACK_NAMES:
         return DEFAULT_BIND
-    # Bounded before it is printed, for the reason _port() gives: the value is
-    # hand-edited and this line goes to the container log.
-    shown = ascii(text[:64]) + ("..." if len(text) > 64 else "")
     try:
         addr = ipaddress.IPv4Address(text)
     except ValueError:  # AddressValueError is a subclass
         _startup_warn(
-            f"{source} is not a canonical IPv4 address: {shown}; "
+            f"{source} is not a canonical IPv4 address: {_shown(text)}; "
             f"using {DEFAULT_BIND}"
         )
         return DEFAULT_BIND
     if addr.packed[0] >= 224 or (addr.packed[0] == 0 and str(addr) != _WILDCARD_BIND):
-        # Multicast, reserved and 255.255.255.255: not an address this box
-        # holds, so bind() would fail and the shim would not come up at all.
-        #
-        # And the rest of 0.0.0.0/8 with them, which this check read as unicast.
-        # 0.0.0.0 is the wildcard the docstring above keeps legal; 0.0.0.1 is
-        # "this network", which no interface holds, so bind() answers it with
-        # EADDRNOTAVAIL just like 224.0.0.1 — the failure this branch exists to
-        # prevent, out of a value one keystroke from the documented opt-in.
-        # Under compose that is a container crash-looping on one character,
-        # which is what _bind_host() was written to stop happening for a
-        # trailing space.
         _startup_warn(
             f"{source} {addr} is not a unicast address on this box; "
             f"using {DEFAULT_BIND}"
@@ -470,8 +208,6 @@ def _bind_host(raw: object, source: str) -> str:
         return DEFAULT_BIND
     text_addr = str(addr)
     if is_production_host(text_addr):
-        # 192.168.1.202 is the live CAP. Binding the identity panel there
-        # would contest 主 (and is EADDRNOTAVAIL on this box).
         _startup_warn(
             f"{source} {addr} is the production CAP; using {DEFAULT_BIND}"
         )
@@ -480,29 +216,12 @@ def _bind_host(raw: object, source: str) -> str:
 
 
 def _romversion(raw: object, source: str) -> str:
-    """The ROM version to report, or DEFAULT_ROMVERSION plus a line saying why.
-
-    `os.environ.get("LUCI_ROMVERSION", "1.1.96")` had neither of the two
-    checks its twin next door has. lib/miio_info.firmware_ver() reads
-    MIIO_FW_VER — the same fact about this box, on the miio side — through
-    _FW_VER_RE and falls back to the same 1.1.96; this reader took whatever
-    was in the environment and echoed it into init_info, fac_info and
-    misystem/status, two of which need no stok.
-
-    So `LUCI_ROMVERSION=` reported this router's ROM version as the empty
-    string: the third of the three values this module reads at import where a
-    set-but-blank value was read as the default rather than as itself, after
-    the blank LUCI_BIND that bound every interface and the blank
-    XIAOMIHUB_LIB that put the cwd on sys.path. Same shape, same fallback and
-    the same bounded startup line as _port() and _bind_host(): refuse towards
-    the documented default and say which value was refused.
-    """
+    """Validate ROM version string against _ROMVERSION_RE, else DEFAULT_ROMVERSION."""
     text = str(raw if raw is not None else "").strip()
     if _ROMVERSION_RE.fullmatch(text):
         return text
-    shown = ascii(text[:64]) + ("..." if len(text) > 64 else "")
     _startup_warn(
-        f"{source} is not a version string: {shown}; using {DEFAULT_ROMVERSION}"
+        f"{source} is not a version string: {_shown(text)}; using {DEFAULT_ROMVERSION}"
     )
     return DEFAULT_ROMVERSION
 
@@ -524,82 +243,25 @@ ROMVERSION = (
     else _romversion(_env_rom, "LUCI_ROMVERSION")
 )
 STOK_TTL = 7200
-# Bound the session store: repeated logins must not grow memory forever.
+# Budget and concurrency ceilings.
 MAX_STOKS = 128
-# Identity payloads are tiny; anything bigger is abuse, not a request.
 MAX_BODY_BYTES = 64 * 1024
-# 64 KiB is five digits. Twelve leaves room for a client that pads, and
-# keeps the value well clear of the digit-run length int() refuses to
-# convert — see _content_length().
 MAX_LENGTH_DIGITS = 12
-# The identity form posts nine fields. parse_qs builds one list per field
-# name, so without a ceiling a body of MAX_BODY_BYTES ampersands is 64k
-# empty lists built on an unauthenticated route.
 MAX_FORM_FIELDS = 128
-# One access-log line. The arguments are the peer's request line, and
-# BaseHTTPRequestHandler accepts 64 KiB of that: the rate limiter caps how
-# many lines a peer can buy, this caps how large one of them is.
 MAX_LOG_LINE = 512
-# Ceiling on concurrent connections. Handler.timeout lets each idle socket
-# wait up to 30s, so capping accepts prevents connection floods from allocating
-# unbounded threads. LOOPBACK_RESERVED slots stay reserved for 127.0.0.1 so a
-# LAN flood (when LUCI_BIND is non-loopback) cannot lock out local access.
 MAX_CONNECTIONS = 64
 LOOPBACK_RESERVED = 8
-# Wall clock one connection may spend being read — request line, headers and
-# body together. Handler.timeout is the per-operation ceiling socketserver
-# arms on the socket, and that is all it is: every recv a request costs gets
-# the full 30s again, so a peer sending a byte at a time held a thread for 30s
-# per byte. See _RequestReader, which spends this once for the whole request.
 REQUEST_READ_BUDGET = 30.0
-# Wall clock one reply may spend being written — the header block and the body
-# together. The same per-operation reading of Handler.timeout on the other half
-# of the socket: sendall() takes the timeout per call, and a reply is two of
-# them, so a peer that stops reading collected 30s for the headers and 30s more
-# for the body on top of whatever the read budget had already spent. See
-# _ReplyWriter, which spends this once per reply.
 REPLY_WRITE_BUDGET = 30.0
-# Longest server_close() waits for requests already in flight before the
-# process lets go of them. See BoundedHTTPServer.drain(). Well inside the stop
-# grace this service gets: docker-compose.yml names no stop_grace_period for
-# luci_shim, so it is docker's default 10s between SIGTERM and SIGKILL, and a
-# shutdown that overran it would be the abrupt one this is here to avoid.
 DRAIN_GRACE = 3.0
-# Ceiling on any grace, whatever a caller asks drain() for. Past the
-# supervisor's own stop grace — the 10s above — waiting buys nothing: SIGKILL
-# arrives on that schedule whether or not the drain is still hoping. See
-# _grace_seconds().
 MAX_DRAIN_GRACE = 10.0
 
-# The production identity this shim names, read through identity_store rather
-# than out of hub.yaml directly. These two values are not configuration this
-# module acts on — they are reported, on api/xqsystem/miio_ot and /api/state,
-# and the identity panel prints the DID as the one this box refuses by
-# default. So they have to be the same two strings the refusal is made of.
-#
-# `get(dotted, default)` is not, because hubconf.get() returns the caller
-# default only when the *key is absent*. `production.did:` or
-# `production.host:` written with no value came back as the empty string, and
-# empty is not "the documented default": it is "there is no production
-# identity". Every reader that acts on these keys closes that gap already —
-# identity_store._hub_get ("an unset value here would disable
-# refuse_if_production"), scripts/up.sh refuse_target() for the role-policy
-# the router init reads, and load_policy() in scripts/gw_runlevel.local ("a
-# key present but empty is a policy that forgot to name the production DID,
-# not a policy that permits it") — so one blank line in hub.yaml had this
-# shim tell the App and the panel that there is no production DID or host
-# while IdentityStore went on refusing 100000001 and 192.168.1.202, and
-# _has_cap_ip_row() below went on looking for the CAP at the address it had
-# just reported as empty.
+# Production identity read via identity_store so empty hub.yaml keys keep defaults.
 PROD_DID = production_did()
 PROD_HOST = production_host()
 
 _TRUE = frozenset({"1", "true", "yes", "on"})
 
-# Offline switches the request path honours: the repo-wide XH_OFFLINE, a
-# shim-scoped one, and every switch the two helpers that can reach the LAN
-# read. A device_list / mesh_view pinned offline has no live data to give,
-# so asking it for some is only a way to spend the timeout.
 OFFLINE_ENV_VARS = tuple(
     dict.fromkeys(
         ("XH_OFFLINE", "XH_LUCI_OFFLINE")
@@ -614,116 +276,46 @@ def _env_flag(name: str) -> bool:
 
 
 def offline_mode(explicit: bool | None = None) -> bool:
-    """True when this shim must not fetch anything live off the LAN.
-
-    Read per request, not at import, so a supervisor can restart the
-    sidecar into offline mode without the module cache lying about it.
-    XH_LUCI_OFFLINE=1 pins the shim alone; the others are shared with
-    device_list / mesh_view and are checked here as well so their floor
-    holds one call earlier — we skip the fetch instead of making a helper
-    refuse it. Like those modules they are a floor: `explicit=False`
-    cannot re-enable a fetch while one of them is set.
-    """
+    """Return True when live LAN fetches are disabled via env or `explicit`."""
     if any(_env_flag(name) for name in OFFLINE_ENV_VARS):
         return True
     return bool(explicit)
 
 
-# Session tokens; guarded by _stok_lock (handlers run on ThreadingHTTPServer).
-# The stamp is time.monotonic(), like every other window in this file, and not
-# the wall clock -- see new_stok().
+# Session tokens stamped with time.monotonic() and guarded by _stok_lock.
 _stok: dict[str, float] = {}
 _stok_lock = threading.Lock()
-
-# First-request initialization (profile/password files) must not race.
 _init_lock = threading.Lock()
 
-# platform.conf / luci_profile.json, cached against their stat(). Both are
-# read on the *unauthenticated* init_info route, so without a cache a peer
-# that can reach the shim decides how often it opens, reads and parses two
-# files — and profile() does it while holding _init_lock, which serializes
-# every other request behind the slowest disk read. hub.yaml already had
-# this treatment in lib/hubconf.py; these were the two that did not.
-# st_ino is part of the key because both files are replaced by rename, so a
-# new inode is the reliable signal even inside one mtime tick.
+# Stat-fingerprinted caches for unauthenticated read paths.
 _platform_lock = threading.Lock()
 _platform_key: tuple | None = None
 _platform_val: dict[str, str] = {}
 _profile_key: tuple | None = None
 _profile_val: dict = {}
-# A profile minted while identity/current could not be written. Kept so this
-# box answers with one routerId/SN for the life of the process instead of a
-# fresh pair per request; see profile(). Same shape and the same reason as
-# _password_unsaved below.
 _profile_unsaved: dict = {}
-# inventory.json gets the same treatment for the same reason: it is read and
-# parsed on the devicelist route, which the app polls, and it was read whole
-# with no size limit at all. mesh_view already refuses one over 1 MiB; the
-# shim read the same file in the same request and did not.
 _inventory_lock = threading.Lock()
 _inventory_key: tuple | None = None
 _inventory_val: dict | None = None
-# platform.conf is a few dozen `key=value` lines.
 MAX_PLATFORM_BYTES = 256 * 1024
-# Matches mesh_view._INVENTORY_MAX_BYTES: the same file, the same request.
 MAX_INVENTORY_BYTES = 1 << 20
-# luci_password holds one line: LUCI_PASSWORD, else the file, else
-# hub.yaml identity.default_admin_password / FACTORY_ADMIN_PASSWORD.
-# Cached against its stat() for the reason the four above are: it is
-# read on api/xqsystem/login, which needs no stok, and it was read while
-# holding _init_lock — the lock profile() takes — so every failed guess
-# opened a file and serialized every other request in flight behind that
-# read. The value never leaves this module and never reaches a log line.
 MAX_PASSWORD_BYTES = 4096
 _password_lock = threading.Lock()
 _password_key: tuple | None = None
 _password_val: str = ""
-# A password resolved while identity/current could not be written. Kept so
-# the shim answers with one stable credential for the life of the process
-# instead of a different one per login attempt; see password().
 _password_unsaved: str = ""
 
 
-def _stat_key(path: Path) -> tuple | None:
+def _stat_key(path: Path | str) -> tuple | None:
     try:
-        st = path.stat()
+        st = os.stat(path)
     except OSError:
         return None
     return (st.st_mtime_ns, st.st_size, st.st_ino)
 
 
 def _read_capped(path: Path, cap: int) -> bytes | None:
-    """At most `cap` bytes of a regular file, or None. Never raises.
-
-    The bound goes on the read, not on the number stat() handed back before it.
-    platform_props() and _inventory_payload() both checked
-    `_stat_key(path)[1] <= cap` and then called read_text(), which reads
-    whatever is there when it runs -- so what bounded the bytes entering this
-    process was a size taken earlier. For a regular file that size is usually
-    right, and in two cases it is not: a procfs entry is S_ISREG, reports
-    st_size 0 and yields content, and a file rewritten in place can be statted
-    short and read long. Neither of these two files is written by this repo --
-    docker-compose mounts them off the host -- so whether they are replaced
-    atomically is not this module's choice, and both are read on routes that
-    need no stok: platform.conf on init_info, fac_info and misystem/status,
-    inventory.json on devicelist, which the App polls.
-
-    O_NONBLOCK and the S_ISREG check are the other half of it. _stat_key() does
-    not ask what kind of file it stat()ed, so a FIFO left at either name
-    stat()s fine, reports st_size 0, passes the cap, and parked the handler
-    thread in read_text() until something wrote to it -- one of
-    MAX_CONNECTIONS threads gone, with no read deadline anywhere on that path.
-    O_NONBLOCK is a no-op on a regular file and stops the open itself from
-    waiting for a writer; the fstat is on the descriptor that came back rather
-    than on the name, because between a stat and an open the name can come to
-    hold something else.
-
-    lib/mesh_view.py _read_inventory() and lib/identity_store.py
-    _load_store_json() read their files exactly this way, and
-    lib/device_list.py _read_json_file() reads this same inventory.json this
-    way. These two were the readers still expressing the bound as the other
-    kind.
-    """
+    """Read up to `cap` bytes from a regular file with O_NONBLOCK; return None on error or oversize."""
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     except (OSError, TypeError, ValueError, UnicodeError):
@@ -747,55 +339,32 @@ def _read_capped(path: Path, cap: int) -> bytes | None:
     return None if total > cap else b"".join(chunks)
 
 
-# identity/current, cached against both store files' stat(). Same shape and
-# the same reason as lan/miio_lan.py's identity(): STORE.dinfo() takes the
-# cross-process flock and parses dinfo.json and secrets.json, and it sits on
-# init_info, fac_info, api/state and topo_graph — none of which need a stok.
-# So an anonymous peer decided how often this process took a lock that
-# `xh mesh sync`, mock_ot and the LAN responder also wait on, and one
-# devicelist GET could pay for it several times over.
 _ident_lock = threading.Lock()
 _ident_key: tuple | None = None
 _ident_val: dict = {}
 
-# data/local/mesh_role.json, cached against its stat() for the same reason:
-# /api/state and api/misystem/topo_graph both read the mesh role and neither
-# needs a stok. See current_mesh_role().
 _mesh_role_lock = threading.Lock()
 _mesh_role_key: tuple | None = None
 _mesh_role_val: dict = {}
 
 
 def _store_key() -> tuple | None:
-    """stat() fingerprint of both store files, or None when unknowable.
-
-    None means "do not cache": STORE is a stand-in without paths (tests), so
-    the caller reads through exactly as this module did before.
-    """
+    """Stat fingerprint of both store files, or None when STORE has no paths."""
     try:
-        paths = (STORE.dinfo_path, STORE.secrets_path)
+        return (_stat_key(STORE.dinfo_path), _stat_key(STORE.secrets_path))
     except AttributeError:
         return None
-    key = []
-    for path in paths:
-        try:
-            st = os.stat(path)
-        except OSError:
-            key.append(None)  # absent is a state too, and a stable one
-        else:
-            key.append((st.st_mtime_ns, st.st_size, st.st_ino))
-    return tuple(key)
 
 
 def invalidate_identity() -> None:
-    """Drop the cached identity. For writers in this process, and tests."""
+    """Drop cached identity."""
     global _ident_key
     with _ident_lock:
         _ident_key = None
 
 
 def invalidate_password() -> None:
-    """Drop the cached admin password. For writers in this process, and tests."""
+    """Drop cached admin password."""
     global _password_key, _password_val, _password_unsaved
     with _password_lock:
         _password_key = None
@@ -804,30 +373,7 @@ def invalidate_password() -> None:
 
 
 def store_dinfo() -> dict:
-    """STORE.dinfo(), read at most once per change to the store files.
-
-    Writers go through write_private, which lands by os.replace, so the new
-    inode is what tells the next reader to look again. A copy is returned:
-    every caller here builds a response dict out of it.
-
-    A store error is not fatal, for the reason lan/miio_lan.py _read_dinfo()
-    and lan/mdns_advertise.py _dinfo() already give and this module never
-    got: dinfo() takes a cross-process flock, so it raises TimeoutError
-    while `xh mesh sync`, mock_ot or the LAN responder holds it, and OSError
-    when the lock file itself cannot be opened — identity/current is mounted
-    read-only in more than one unit. Every route here reads through this
-    call and init_info, fac_info, api/state and topo_graph need no stok, so
-    one slow write elsewhere answered an anonymous request with a dropped
-    connection and a traceback that does not go through the bounded access
-    log. _local_mesh_row() already caught it for the mesh GETs; these were
-    the routes that did not.
-
-    The last identity that was read wins over {}: an empty dict is not "the
-    store is busy for a moment", it is "this box has no identity", which is
-    what init_info would then report as inited: 0 and the panel as an unset
-    DID. The store's own errors name only the lock file, never a stored
-    value, so the line cannot leak one.
-    """
+    """Return STORE.dinfo(), cached per stat fingerprint and degrading to last readable value."""
     global _ident_key, _ident_val
     key = _store_key()
     if key is not None:
@@ -836,7 +382,7 @@ def store_dinfo() -> dict:
                 return dict(_ident_val)
     try:
         info = STORE.dinfo()
-    except Exception as exc:  # noqa: BLE001 - see the docstring
+    except Exception as exc:
         with _ident_lock:
             last = dict(_ident_val)
         access_log(f"identity read failed ({exc}); "
@@ -844,24 +390,13 @@ def store_dinfo() -> dict:
         return last
     if not isinstance(info, dict):
         return {}
-    # Re-stat: if the files moved while we were reading, the fingerprint we
-    # started with does not describe what we read, so cache nothing.
     if key is not None and _store_key() == key:
         with _ident_lock:
             _ident_key, _ident_val = key, dict(info)
     return info
 
-# stok values appear in request lines (";stok=<t>" or "%3Bstok=<t>"): never
-# let them reach the log. Control chars are stripped against log injection.
-#
-# \x00-\x1f\x7f was not the whole set. Python — and most log readers after
-# it — ends a line at \x85, \u2028 and \u2029 as well, and the request line
-# reaches log_message() as latin-1, so a raw 0x85 byte in it arrived here as
-# U+0085 and came out the other side as a second line indistinguishable from
-# one of ours. No stok, no valid request, no percent-encoding needed. The C1
-# block goes with it: nothing legitimate on this path is in \x80-\x9f, and
-# leaving the rest of it in would only invite the next reader that treats
-# one of them as a break.
+
+# Redact stok values and strip C0/C1/line-separator control characters from logs.
 _LOG_STOK_RE = re.compile(
     r"(?i)(?:;|%3b)(?:s|%73)(?:t|%74)(?:o|%6f)(?:k|%6b)(?:=|%3d)[^\s/&\"]+"
 )
@@ -874,15 +409,6 @@ def redact_log(msg: str) -> str:
 
 
 def log(msg: str) -> None:
-    # Through loglimit.emit(), for both of the things this write can do to a
-    # process whose stream it does not own: every handler thread this server
-    # runs is a daemon, and one of them inside this write when the interpreter
-    # finalises is a SIGABRT rather than an exit status -- while a sink whose
-    # reader has gone away is a BrokenPipeError out of a log line, which used
-    # to end this shim at exit 120, from startup or from a handler, with the
-    # App handshake it serves going with it. sys.stderr is passed so a failed
-    # write can take it out of the interpreter's final flush.
-    # See loglimit.emit().
     def _write() -> None:
         sys.stderr.write(f"[luci-shim] {redact_log(msg)}\n")
         sys.stderr.flush()
@@ -890,47 +416,13 @@ def log(msg: str) -> None:
     emit(_write, sys.stderr)
 
 
-# The access log: one line per request, and the requests are somebody
-# else's to make. Bounded so a peer cannot decide how big this container's
-# log gets, while the first lines of each window — what an operator
-# actually reads — still go through, and what was dropped is counted.
-# Startup, shutdown and gate messages keep the plain log(): they are ours,
-# and losing one to a flood would be worse.
 access_log = RateLimitedLog(log)
-
-# Anything that reached socketserver's error handler. Its own budget rather
-# than access_log's, in both directions: a peer hanging up mid-request is
-# routine and must not crowd out the line that reports a real defect, and a
-# real defect on a hot route must not be lost behind a flood of hangups.
-# Small, because each line already carries where it happened.
 crash_log = RateLimitedLog(log, burst=5)
-
-# Failed logins. api/xqsystem/login needs no stok, so this line is one an
-# anonymous peer schedules, and it was the last one on that route still
-# going to the unbounded log(): LoginThrottle caps a single attempt's sleep
-# at MAX_DELAY, and MAX_CONNECTIONS of them in parallel is a steady several
-# lines a second for as long as the peer keeps guessing.
-#
-# Its own budget rather than access_log's, the way lan/miio_lan.py gives the
-# production-identity refusal one: a brute force is what an operator most
-# needs to see, and sharing a window with the request log means the flood
-# doing the guessing is also what hides it. Small, and the limiter's own
-# "N further log lines suppressed" is the more useful number anyway — it is
-# the size of the attack rather than one line per guess.
 login_log = RateLimitedLog(log, burst=5)
 
 
 def platform_props() -> dict:
-    """`ro.*` properties from platform.conf, reparsed only when it changes.
-
-    Lines are split on real terminators only, the same as lib/hubconf.py
-    _parse() and for the same reason: `str.splitlines()` also splits on \\v,
-    \\f, \\x1c-\\x1e, \\x85, \\u2028 and \\u2029, none of which ends a line in
-    this file. One of them in a value truncated that value and injected the
-    remainder as a second property. Flat `key=value` with no sections, so there
-    was no header for a value to synthesize the way there is in hub.yaml, but
-    it is the same misreading of the same class of file.
-    """
+    """Parse `key=value` entries from platform.conf, cached by stat fingerprint."""
     global _platform_key, _platform_val
     key = _stat_key(PLATFORM)
     with _platform_lock:
@@ -938,8 +430,6 @@ def platform_props() -> dict:
             return dict(_platform_val)
         props: dict[str, str] = {}
         if key is not None and key[1] <= MAX_PLATFORM_BYTES:
-            # The stat above only skips opening a file already known to be too
-            # big; _read_capped() is what bounds the bytes. See it.
             blob = _read_capped(PLATFORM, MAX_PLATFORM_BYTES)
             text = "" if blob is None else blob.decode("utf-8", "replace")
             for entry in _LINE_RE.split(text):
@@ -952,59 +442,20 @@ def platform_props() -> dict:
 
 
 def profile() -> dict:
-    """Stable fake SN / routerId / UUID for this sidecar. Never 202's.
-
-    Locked so two concurrent first requests do not each mint (and hand out)
-    a different routerId/SN before one write wins. Cached against the file's
-    stat() so the steady state — every request after the first — is a stat()
-    rather than a read, a JSON parse and a turn through _init_lock.
-
-    "Stable" had one gap, and it is the state the OSError branch below exists
-    for: identity/current is mounted read-only in more than one unit, so the
-    write of a freshly minted profile is refused, and the refusal returned
-    early without caching anything. The next request read the same empty file,
-    minted a *second* uuid4 and a second `50422/LOCAL...`, and was refused
-    again. init_info needs no stok and the App polls it, so this box reported
-    a different routerId and a different SN on every request — from the two
-    fields the App uses to tell one router from another — while
-    misystem/status reported the same SN churning underneath it. Each of those
-    requests also spent a mkstemp/fsync cycle on a directory that had already
-    said no, which is the work password() refuses to repeat for exactly this
-    reason.
-
-    So a refused write pins what it could not store: _profile_unsaved is this
-    process's answer from then on, the way _password_unsaved is for the
-    credential minted beside it. A restart is what tries the write again — and
-    a profile that appears on disk in the meantime (another process, a
-    remounted store) still wins, because the file is read first.
-
-    Only a write that *raised* pins. A write that returned and then left
-    nothing to stat() keeps the older policy of minting again next time (see
-    the end of this function): there the store said yes, so what went wrong is
-    unknown and may not still be true, while an OSError is the store saying no
-    to this process about this directory.
-    """
+    """Return stable local SN / routerId / routername, pinning in memory if store is read-only."""
     global _profile_key, _profile_val, _profile_unsaved
     key = _stat_key(PROFILE_PATH)
     if key is not None and key == _profile_key and _profile_val:
         return dict(_profile_val)
     if key is None and _profile_unsaved:
-        # The store refused the write once and the file is still not there:
-        # no read, no lock and no second write attempt.
         return dict(_profile_unsaved)
     with _init_lock:
-        # Re-read the key inside the lock: another thread may have minted
-        # (and so replaced) the file between the stat above and here.
         key = _stat_key(PROFILE_PATH)
         if key is not None and key == _profile_key and _profile_val:
             return dict(_profile_val)
         data = read_json(PROFILE_PATH)
         if _profile_unsaved and not all(
                 data.get(field) for field in ("routerId", "id", "routername")):
-            # A file that is there but does not carry a whole profile — empty,
-            # truncated, hand-edited — is the same case as no file at all: it
-            # would have us mint again over a write that has already been
-            # refused.
             return dict(_profile_unsaved)
         changed = False
         if not data.get("routerId"):
@@ -1020,29 +471,18 @@ def profile() -> dict:
             try:
                 write_json(PROFILE_PATH, data)
             except OSError as exc:
-                # Non-writable identity/current falls back to pinning the
-                # in-memory profile for the lifetime of this process (matching
-                # _local_mesh_row()) rather than dropping the response or
-                # logging a traceback.
                 _profile_unsaved = dict(data)
                 access_log(f"cannot write {PROFILE_PATH.name} ({exc}); "
                            f"serving a profile that exists only in memory — "
                            f"one routerId/SN for the life of this process")
                 return dict(data)
             key = _stat_key(PROFILE_PATH)
-        # No key means the write returned and left nothing to stat(); mint
-        # again next time rather than serve a profile that is not on disk.
-        # Distinct from the refusal above, which is the store saying no.
         _profile_key, _profile_val = key, (dict(data) if key is not None else {})
         return dict(data)
 
 
 def _default_admin_password() -> str:
-    """hub.yaml identity.default_admin_password, or FACTORY_ADMIN_PASSWORD.
-
-    Used only when LUCI_PASSWORD is unset and luci_password is missing.
-    The value is never logged.
-    """
+    """Return hub.yaml identity.default_admin_password or FACTORY_ADMIN_PASSWORD (never logged)."""
     raw = get("identity.default_admin_password", "")
     pw = str(raw or "").strip()
     if len(pw) > MAX_PASSWORD_BYTES:
@@ -1051,7 +491,7 @@ def _default_admin_password() -> str:
 
 
 def _has_luci_password() -> bool:
-    """True when identity/current/luci_password is a file. Not the value."""
+    """True when identity/current/luci_password is a file."""
     try:
         return PASSWORD_PATH.is_file()
     except OSError:
@@ -1059,11 +499,7 @@ def _has_luci_password() -> bool:
 
 
 def _incoming_luci_password(body: dict) -> str:
-    """Non-empty luci_password from a write body, or "" to keep the file.
-
-    Empty / omitted is not a wipe. Refusals name only the field — never the
-    value — because this is the admin password.
-    """
+    """Return non-empty luci_password from write body, or "" to keep existing."""
     if not isinstance(body, dict) or "luci_password" not in body:
         return ""
     value = body.get("luci_password")
@@ -1086,26 +522,7 @@ def _incoming_luci_password(body: dict) -> str:
 
 
 def password() -> str:
-    """The admin password, read at most once per change to the file.
-
-    api/xqsystem/login needs no stok, so the read on it is one an anonymous
-    peer schedules. It opened identity/current/luci_password on every
-    attempt — and did it while holding _init_lock, which profile() also
-    takes, so a login flood serialized init_info, topo_graph and
-    misystem/status behind a disk read as well. Same stat() fingerprint,
-    same reason, as hub.yaml, platform.conf, luci_profile.json,
-    inventory.json and the identity store; this was the last file on an
-    unauthenticated route without it. An operator who rotates the file gets
-    a new inode, so the next attempt reads it.
-
-    Resolution: env LUCI_PASSWORD (strip) wins; else the file's first
-    non-empty line (capped); else hub.yaml identity.default_admin_password
-    (strip, same cap); else FACTORY_ADMIN_PASSWORD. A missing file is
-    filled with the resolved default so the operator can find it on disk.
-    Nothing here logs the value, and it is never returned into a response:
-    _login() compares against it with hmac.compare_digest and reports only
-    the throttle delay.
-    """
+    """Resolve admin password (LUCI_PASSWORD > luci_password file > default), cached by stat."""
     global _password_key, _password_val, _password_unsaved
     pw = os.environ.get("LUCI_PASSWORD", "").strip()
     if pw:
@@ -1115,10 +532,6 @@ def password() -> str:
         if key is not None and key == _password_key and _password_val:
             return _password_val
         if key is None and _password_unsaved:
-            # The store refused the write once and the file is still not
-            # there. Retrying per login attempt would let an anonymous peer
-            # schedule a mkstemp/fsync cycle against a directory that has
-            # already said no; a restart is what tries again.
             return _password_unsaved
     with _init_lock:
         key = _stat_key(PASSWORD_PATH)
@@ -1163,17 +576,11 @@ def password() -> str:
                 except OSError:
                     pass
         if stored:
-            # Re-stat: a file that moved while we read it is not the one the
-            # fingerprint describes, so cache nothing rather than pin a
-            # password that was never on disk.
             if key is not None and _stat_key(PASSWORD_PATH) == key:
                 with _password_lock:
                     _password_key, _password_val = key, stored
             return stored
         with _password_lock:
-            # The same value on every retry, so a store that becomes
-            # writable later persists the password this process has been
-            # accepting.
             pw = _password_unsaved or _default_admin_password()
         if unreadable and not file_missing:
             with _password_lock:
@@ -1182,9 +589,6 @@ def password() -> str:
         try:
             write_private(PASSWORD_PATH, pw + "\n")
         except OSError as exc:
-            # Non-writable identity/current keeps a single ephemeral password in
-            # memory for this process rather than dropping login or rolling per
-            # request (value stays redacted from logs).
             with _password_lock:
                 _password_unsaved = pw
             access_log(f"cannot write {PASSWORD_PATH.name} ({exc}); "
@@ -1200,21 +604,7 @@ def password() -> str:
 
 
 def _utf8(text: str) -> bytes:
-    """`text` as bytes, for any str the request body or the environment holds.
-
-    str.encode() is not total. json.loads() returns a lone surrogate for
-    "\\ud800" — legal JSON — and encoding one raises UnicodeEncodeError; so
-    does a LUCI_PASSWORD carrying bytes that are not UTF-8, which
-    os.environ hands back through surrogateescape. Both landed on
-    api/xqsystem/login, which needs no stok, and the handler had sent
-    nothing yet: the peer got a dropped connection with no reply and stderr
-    got a traceback that does not go through the bounded access log.
-
-    Uses `errors="replace"` because encoding is total here: valid UTF-8 values
-    produce identical bytes, while lone surrogates (from JSON `\\ud800` or
-    surrogateescape env vars) fail password matching cleanly instead of dropping
-    unauthenticated login connections with UnicodeEncodeError.
-    """
+    """Encode `text` as UTF-8 with `replace` so lone surrogates fail safely."""
     return text.encode("utf-8", "replace")
 
 
@@ -1225,35 +615,7 @@ def hash_password(nonce: str, pwd: str, mode: int = 1) -> str:
 
 
 def new_stok() -> str:
-    """A fresh session token, stamped on the monotonic clock.
-
-    STOK_TTL is a duration, so it is measured against time.monotonic() and not
-    time.time(). Every other bounded window in this file already does that --
-    LoginThrottle, _RequestReader's read budget, _ReplyWriter's, the refusal-log
-    cooldown, drain()'s grace -- and this one was the exception. A wall clock
-    steps, and all three things the stamp is used for went wrong when it did:
-
-      * The expiry failed open. `now - born` is 5000 smaller after the clock
-        walks back 5000s, so the token outlived its TTL by exactly the size of
-        the step: measured, a token with a 7200s TTL stayed valid for 12240s of
-        real time. That is the direction that matters, because the stok is what
-        stands between an unauthenticated peer and every route that needs one.
-      * The expiry also failed shut. This is a sidecar to a router; a box with
-        no RTC boots near the epoch and the first NTP sync steps the clock
-        forward by decades. Every live session died at that instant, with no
-        real time elapsed.
-      * The eviction picked the wrong victim. `min(_stok, key=...)` is only the
-        oldest token if the stamps rise with age, and after a backward step the
-        newest token holds the smallest one: with the table full, a token issued
-        a second ago was evicted while 127 older ones were kept.
-
-    None of that needs a hostile peer -- ntpd steps rather than slews an offset
-    over 128ms, systemd-timesyncd steps on first sync, and a suspended VM's
-    clock is corrected on resume. monotonic() cannot step, so the stamp measures
-    the elapsed seconds the TTL is written in and the ordering the eviction
-    assumes. Nothing persists these stamps or compares them to a wall-clock
-    value, so the change is confined to this pair of functions.
-    """
+    """Mint a session token stamped on time.monotonic() and evict expired/excess entries."""
     now = time.monotonic()
     tok = secrets.token_hex(16)
     with _stok_lock:
@@ -1288,31 +650,20 @@ def bind_is_loopback(bind: str | None = None) -> bool:
 
 
 class LoginThrottle:
-    """Global brake on failed logins, for non-loopback binds.
+    """Global and per-source exponential backoff on failed logins for non-loopback binds.
 
-    The per-request sleep alone does not limit aggregate guess throughput:
-    ThreadingHTTPServer sleeps each connection on its own thread, so a
-    parallel brute force over the LAN pays 0.5s once per *connection*, not
-    per guess overall. Fix: every failure lands in one sliding window
-    shared across all sources, plus a per-source counter. Once the free
-    budget is spent, non-loopback peers get an exponentially growing sleep
-    capped at MAX_DELAY. Loopback peers always get the historical fixed
-    BASE_DELAY, so curl / headless clients on this box behave as before.
-
-    A successful login resets only its own source; the shared window ages
-    out on its own, so a distributed attack cannot launder the global
-    budget through one valid login. All state is bounded (MAX_TRACKED) and
-    time/sleep are injectable for offline tests. Sleeps happen outside the
-    lock. Nothing here logs passwords, hashes or tokens.
+    Loopback peers receive a fixed BASE_DELAY; non-loopback peers throttle after
+    GLOBAL_FREE / SOURCE_FREE failures in WINDOW up to MAX_DELAY. State is bounded
+    by MAX_TRACKED, time/sleep are injectable, and sleeps occur outside the lock.
     """
 
-    WINDOW = 60.0        # seconds of failure history that count
-    GLOBAL_FREE = 5      # window-wide failures before everyone slows down
-    SOURCE_FREE = 3      # per-source failures before that source slows down
-    BASE_DELAY = 0.5     # historical fixed sleep; loopback never exceeds it
+    WINDOW = 60.0
+    GLOBAL_FREE = 5
+    SOURCE_FREE = 3
+    BASE_DELAY = 0.5
     MAX_DELAY = 8.0
-    MAX_TRACKED = 256    # bound for the window deque and the source map
-    _MAX_SHIFT = 16      # keep 2**over in sane float range before min()
+    MAX_TRACKED = 256
+    _MAX_SHIFT = 16
 
     def __init__(self, time_fn=time.monotonic, sleep_fn=time.sleep):
         self._time = time_fn
@@ -1361,8 +712,6 @@ LOGIN_THROTTLE = LoginThrottle()
 FEATURES = {
     "netmode": {"elink": "0", "net2.5G": "1"},
     "hardware": {"disk": "0", "usb": "0", "usb_deploy": "0"},
-    # Live RP03 ReMode answers wifi24/50=1 even on a wired satellite. wifi_ap=0
-    # plus these zeros made the App treat 206 as a non-router.
     "wifi": {"wifi24": "1", "wifi50": "1", "wifimerge": "1", "wifiguest": "1",
              "mlo": "1", "iot_dev": "1", "wifi_access_ctl": "1", "aimesh": "1"},
     "apps": {"upnp": "0", "qos": "0", "firewall": "0", "download": "0",
@@ -1372,7 +721,6 @@ FEATURES = {
                "rtc": "1", "multiwan": "0"},
 }
 
-# Official product names (RP03 / RD08) are well under this; longer is not a name.
 _DISPLAY_NAME_MAX = 64
 
 
@@ -1408,20 +756,14 @@ def init_info() -> dict:
     model = info.get("model") or props.get("ro.sys.model") or "xiaomi.router.rd08"
     hardware = model.rsplit(".", 1)[-1].upper()
     did = info.get("did") or ""
-    # Mesh RE is a WHC fact. 米家 中枢 uses this bound bit: forcing 0
-    # because mesh_role.json is "re" made a bound DID look unbound (盲).
     role = ""
     try:
         state = current_mesh_role()
         if isinstance(state, dict):
             role = state.get("role") or ""
-    except Exception:  # noqa: BLE001 - init_info must still answer
+    except Exception:
         role = ""
     bound = 1 if info.get("bound") else 0
-    # Live RP03 ReMode init_info has no top-level netmode (not whc_re).
-    # features.netmode is a capability map; do not invent a role spelling.
-    # wifi_ap is 1 on that same RP03, including as a wired satellite. 0 here
-    # made the App skip 206 as a mesh router.
     payload = {
         "code": 0,
         "inited": 1 if did else 0,
@@ -1523,37 +865,7 @@ def wifi_detail_all() -> dict:
 
 
 def ot_ports() -> str:
-    """hub.yaml local.ot_ports as ot_host reads it, or the documented default.
-
-    This string is App-visible: it goes out on miio_ot and inside
-    misystem/status as the OT ports this box has, and `xh luci login` prints
-    it. It was `get("local.ot_ports", "54322,54323")` — the raw line out of
-    hub.yaml, with no grammar at all — while ot/mock_ot.py, the process that
-    actually binds those ports, reads the same key through `_parse_ports()`
-    and refuses what it cannot use. So the two disagreed about one line:
-
-      * `local.ot_ports: "54322, 70000, ８０, abc"` had ot_host log three
-        refusals and listen on 54322 alone, while this route told the App the
-        box had four ports, two of which are not ports (`abc`, and the
-        fullwidth `８０` that int() folds onto 80);
-      * `local.ot_ports:` written with no value reported this router's OT
-        ports as the empty string, while ot_host fell back to 54322,54323 and
-        bound them. The blank-is-not-the-default reading is the one _port(),
-        _bind_host() and _romversion() above each had to be given.
-
-    Same grammar as ot/mock_ot.py `_parse_ports()` — ascii decimal digits, at
-    most five, in range, duplicates dropped, order kept — and a deliberate
-    local copy of it for the reason that module gives for its own copy of
-    `_dotted_quad`: the two run in separate containers and neither imports
-    the other. MOCK_OT_PORTS is not consulted here: it is an environment
-    value on the ot_host service, and this shim is a different container that
-    is handed hub.yaml and not that variable.
-
-    Falling back rather than reporting nothing is _port()'s policy: ot_host
-    is up on 54322,54323 in that case, and a field that says otherwise is the
-    one answer guaranteed to be wrong. Through access_log because this is a
-    request path, so a peer must not decide how big the container's log gets.
-    """
+    """Parse hub.yaml local.ot_ports as ASCII port list, or DEFAULT_OT_PORTS."""
     raw = str(get("local.ot_ports", DEFAULT_OT_PORTS) or "")
     ports: list[str] = []
     for token in raw.split(","):
@@ -1567,11 +879,8 @@ def ot_ports() -> str:
             ports.append(text)
     if ports:
         return ",".join(ports)
-    # Bounded before it is printed, for the reason _port() gives: the value is
-    # hand-edited and this line goes to the container log.
-    shown = ascii(raw.strip()[:64]) + ("..." if len(raw.strip()) > 64 else "")
     access_log(
-        f"hub.yaml local.ot_ports names no usable port: {shown}; "
+        f"hub.yaml local.ot_ports names no usable port: {_shown(raw.strip())}; "
         f"reporting {DEFAULT_OT_PORTS}"
     )
     return DEFAULT_OT_PORTS
@@ -1597,32 +906,7 @@ def miio_ot_state() -> dict:
 
 
 def save_identity(body: dict, *, allow_production: bool = False) -> dict:
-    """STORE.save_public plus the cache drop every reader here depends on.
-
-    save_public lands by os.replace, so the stat fingerprint changes on its
-    own; this covers the case where it raised part-way — a refused body can
-    still have quarantined a corrupt dinfo.json, and the snapshot in memory
-    describes neither the old file nor the new one.
-
-    A store that cannot be written raises OSError — a read-only or full
-    identity/current, or (as TimeoutError, which is an OSError) another
-    process holding the flock. That is not a ValueError, so none of the
-    three callers that turn a refused body into a 403 caught it: the
-    handler had sent nothing yet, so a write into a busy store answered
-    with a dropped connection and a traceback instead of a reason, and the
-    identity panel showed a fetch error with nothing in it. Each caller now
-    answers it; see _store_error(). The store's own messages name only the
-    lock file, never a stored value, so none of them can carry a secret
-    into a response.
-
-    allow_production is for tests of the store helper. HTTP handlers must
-    not pass True from the request: hub.yaml lan_plane.allow_production_identity
-    is the only switch that may write 202's DID.
-    """
-    # luci_password is not a store key (PUBLIC / SECRET_KEYS stay as they
-    # are). Validate before the identity write so a refused password does
-    # not leave a half-updated dinfo; write the file only after the store
-    # accepts the rest. Empty / omitted keeps identity/current/luci_password.
+    """Validate password and save public identity fields, then invalidate caches."""
     pw = _incoming_luci_password(body)
     try:
         out = STORE.save_public(body, allow_production=allow_production)
@@ -1645,34 +929,19 @@ def _unset_mesh_role() -> dict:
 
 
 def invalidate_mesh_role() -> None:
-    """Drop the cached mesh role. For writers in this process, and tests."""
+    """Drop cached mesh role."""
     global _mesh_role_key
     with _mesh_role_lock:
         _mesh_role_key = None
 
 
 def current_mesh_role() -> dict:
-    """mesh_role.load(), read at most once per change to the state file.
-
-    The seventh file on this request path to be cached against its own
-    stat() rather than a clock, and the reason is the one the module
-    docstring gives for the other six: /api/state and topo_graph need no
-    stok, so without it an anonymous peer decides how often this process
-    opens, reads and parses data/local/mesh_role.json. This was the last
-    file on an unauthenticated route here without it.
-
-    The path is part of the key because MESH_ROLE_PATH decides it, and the
-    fingerprint of a file that is not there is a state too — an absent
-    mesh_role.json is the checked-in default, so it has to be the case that
-    caches rather than the one that never does. Writers land the file by
-    os.replace (mesh_role.save(), which `xh mesh sync` and mesh_reset() both
-    go through), so a new inode is what tells the next reader to look again.
-    """
+    """Load mesh_role.json, cached per path and stat fingerprint."""
     global _mesh_role_key, _mesh_role_val
     try:
         path = mesh_role.state_path()
         key = (str(path), _stat_key(path))
-    except Exception:  # noqa: BLE001 - a reader must answer, see the docstring
+    except Exception:
         path, key = None, None
     if key is not None:
         with _mesh_role_lock:
@@ -1680,13 +949,10 @@ def current_mesh_role() -> dict:
                 return dict(_mesh_role_val)
     try:
         state = mesh_role.load()
-    except Exception:  # noqa: BLE001 - see the docstring
+    except Exception:
         return _unset_mesh_role()
     if not isinstance(state, dict):
         return _unset_mesh_role()
-    # Re-stat: a file that moved while we were reading it is not the one the
-    # fingerprint describes, so cache nothing rather than pin a role that
-    # was never on disk. Same check as store_dinfo() and password().
     if key is not None and (str(path), _stat_key(path)) == key:
         with _mesh_role_lock:
             _mesh_role_key, _mesh_role_val = key, dict(state)
@@ -1694,10 +960,6 @@ def current_mesh_role() -> dict:
 
 
 def mesh_public(st: dict | None = None) -> dict:
-    # current_mesh_role() and not mesh_role.load(): this is the reader on
-    # /api/state, which needs no stok, and it had neither that call's guard
-    # nor its cache while topo_graph — the other unauthenticated route
-    # reading the same fact — had both.
     data = st if isinstance(st, dict) else current_mesh_role()
     return {
         "mesh_role": data.get("role") or "alone",
@@ -1727,17 +989,11 @@ def public_state(mesh: dict | None = None) -> dict:
 
 
 def mesh_reset() -> dict:
-    """Mesh/role only. Does not wipe identity/DID."""
+    """Reset mesh role (keeping DID) and return updated public_state."""
     try:
         st = mesh_role.reset()
     finally:
-        # reset() lands by os.replace, so the fingerprint changes on its own;
-        # this covers the case where it raised part-way, leaving the snapshot
-        # in memory describing neither the old file nor the new one. Same
-        # reason save_identity() drops the identity cache in a finally.
         invalidate_mesh_role()
-    # Hand the state we just wrote straight through: public_state() would
-    # otherwise read mesh_role.json back off disk only to overwrite it.
     return public_state(st)
 
 
@@ -1813,9 +1069,11 @@ def topo_graph() -> dict:
     leafs: list[dict] = []
     try:
         snap = mesh_snapshot()
-        for row in snap.get("rows") or []:
-            if isinstance(row, dict):
-                leafs.append(_topo_leaf(row))
+        leafs = [
+            _topo_leaf(row)
+            for row in (snap.get("rows") or [])
+            if isinstance(row, dict)
+        ]
     except Exception:
         leafs = []
     seen = {str(leaf.get("did") or "").strip() for leaf in leafs}
@@ -1927,11 +1185,7 @@ def mesh_snapshot() -> dict:
             inventory_path=str(inv),
         )
     except Exception:
-        # A corrupt inventory.json must degrade to "just this box", not
-        # take down every mesh GET with a stack trace and a dead socket.
-        # Through the bounded logger: topo_graph reaches here and needs no
-        # stok, and the condition holds until the file is fixed, so one
-        # line per request was a log an anonymous peer sized.
+        # Degrade corrupt inventory.json to the local row only via bounded access_log.
         access_log("mesh snapshot failed; serving the local row only")
         return {"local": local, "rows": []}
 
@@ -1944,10 +1198,6 @@ def _devices_of(payload: object) -> list:
 
 
 def _has_cap_ip_row(devices: list) -> bool:
-    # No inline `or "192.168.1.202"`: PROD_HOST is already the fallback, so
-    # this compare and the reported production_host name one host. The `or`
-    # here was the only place in this module that read a blank
-    # `production.host:` as the documented default.
     cap = PROD_HOST.strip()
     for row in devices or []:
         if not isinstance(row, dict):
@@ -1959,12 +1209,7 @@ def _has_cap_ip_row(devices: list) -> bool:
 
 
 def _inventory_payload() -> dict | None:
-    """inventory.json, parsed once per change and refused when oversized.
-
-    On the devicelist route, which the app polls. It was read whole with no
-    size limit and re-parsed per request, while mesh_view — reading the same
-    file in the same request — has refused anything over 1 MiB all along.
-    """
+    """Parse inventory.json under MAX_INVENTORY_BYTES, cached by stat fingerprint."""
     global _inventory_key, _inventory_val
     path = ROOT / "inventory.json"
     key = _stat_key(path)
@@ -1973,8 +1218,6 @@ def _inventory_payload() -> dict | None:
             return dict(_inventory_val) if _inventory_val is not None else None
         data: dict | None = None
         if key is not None and key[1] <= MAX_INVENTORY_BYTES:
-            # As in platform_props(): the stat only skips an open, the read is
-            # what carries the bound. _read_capped() swallows the OSError.
             blob = _read_capped(path, MAX_INVENTORY_BYTES)
             try:
                 parsed = None if blob is None else json.loads(
@@ -2011,40 +1254,13 @@ def _mesh_rows_as_miio(snap: dict) -> list[dict]:
 
 
 class RefreshGate:
-    """One live device-list refresh at a time, and not on every request.
-
-    The refresh is two HTTP attempts against PROD_HOST, each up to
-    device_list's timeout. It runs whenever the stored list has no CAP row
-    — which is the steady state on a box with no CAP on the LAN, i.e. the
-    checked-in default — and the app polls devicelist. Gating prevents each poll
-    from spawning concurrent upstream fetches racing to write the same file.
-
-    Skipping is not a degradation: the caller already has the stored list
-    and the inventory-plus-mesh fallback below, both of which answer the
-    request. Only the live re-fetch waits for the next window.
-
-    The offline path is not gated: it opens no socket, so there is nothing
-    to be thrifty with, and `xh devices refresh` does not come through
-    here at all.
-    """
+    """Serialize live device-list refreshes behind a monotonic cooldown."""
 
     COOLDOWN = 30.0
 
     def __init__(self, time_fn=time.monotonic):
         self._time = time_fn
         self._lock = threading.Lock()
-        # None, not 0.0: `if self._last` was doing two jobs, and 0.0 is a legal
-        # reading of the clock this gate is given. time.monotonic() is uptime on
-        # Linux, so its zero is the boot, and a refresh that completed there was
-        # recorded and then read back as "none has ever run" -- the cooldown
-        # skipped for the whole first window, which is the per-request pair of
-        # connection attempts to PROD_HOST this class exists to stop. Not
-        # reachable with the default clock, where the interpreter cannot start
-        # and answer a request inside one tick of zero; reachable at once
-        # through the `time_fn` this constructor takes, which is how the
-        # cooldown is tested and would be how a caller injected a clock of its
-        # own. lib/loglimit.py carries this note on _window_start for the same
-        # reason and in the same words.
         self._last: float | None = None
         self._busy = False
 
@@ -2227,20 +1443,7 @@ HOME_HTML = (
 # GET / and luci web shells (no stok). Tiny page, not 202's UI.
 _UI_API = {"", "web", "web/home"}
 
-# [0-9] and not \d: \d is the whole Nd category, so the fullwidth and
-# Arabic-Indic spellings passed, and those are exactly the ones int() folds
-# onto a number. /api/state and init_info echo the stored string while
-# response_dinfo() and lan/miio_lan._did_bytes() int() it, so "１２３" was one
-# box with two identities depending on which protocol you asked.
-#
-# Both matched with fullmatch(), never match(): Python's `$` also matches just
-# before a newline that ends the string, so `.match()` accepted "123\n" as a
-# did and passed it to identity_store, whose _uci_safe() is the one place in
-# the tree where exactly that admitted a newline into a single-quoted uci
-# value. validate_identity() strips first, so the two guards were never the
-# only thing standing there — but a did is digits and a mac is hex and colons,
-# and a charset that names neither \n must not be checked in a way that takes
-# one.
+# ASCII digits/hex only; always matched via .fullmatch() to reject trailing newlines.
 _DID_RE = re.compile(r"^[0-9]{1,20}$")
 _MAC_RE = re.compile(r"^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$")
 
@@ -2252,37 +1455,8 @@ def _flag(body: dict, key: str) -> bool:
     return str(val or "").strip().lower() in _TRUE
 
 
-def _shown(value: object) -> str:
-    """A refused value, bounded and printable, for one message.
-
-    The request-path twin of the bound _port(), _bind_host(), _romversion()
-    and ot_ports() put on a refused hub.yaml or environment value, and here
-    it is load-bearing rather than tidiness: this value came out of a POST
-    body, so its length is MAX_BODY_BYTES and its alphabet is anything JSON
-    or a form can spell.
-
-    ascii() and not repr() for the reason the startup ones use it: the value
-    is echoed, and a refusal an operator has to read must be printable and
-    free of anything a log or a terminal would act on. A did refused for
-    being written in fullwidth digits also reads as what it is that way.
-    """
-    text = str(value)
-    return ascii(text[:64]) + ("..." if len(text) > 64 else "")
-
-
 def validate_identity(body: dict) -> None:
-    """Boundary checks for identity writes. Empty values pass through;
-    only non-empty malformed did/mac are rejected.
-
-    The refused value is quoted back bounded. Both messages are a reply —
-    the JSON `error`/`msg` on /api/save and miio_ot, and the line the
-    identity panel echoes into its page — so quoting the value whole let a
-    peer choose the size of the answer to its own request, and on the panel
-    route that answer is an HTML document. identity_store's own refusals
-    have never named a stored value for the neighbouring reason; a did is
-    twenty digits and a mac is seventeen characters, so nothing legitimate
-    is lost by showing at most 64.
-    """
+    """Validate non-empty did/mac fields; empty values pass through."""
     did = str(body.get("did") or "").strip()
     if did and not _DID_RE.fullmatch(did):
         raise ValueError(f"invalid did {_shown(did)}: expected decimal digits")
@@ -2295,7 +1469,7 @@ def ble_gateway_state() -> dict:
     """Public BLE + experimental Mesh 2.0 gateway config and sanitized status."""
     try:
         return ble_config.public_payload()
-    except Exception:  # noqa: BLE001
+    except Exception:
         cfg = ble_config.default_config()
         cfg["status"] = {}
         return cfg
@@ -2311,7 +1485,7 @@ def ha_bridge_state() -> dict:
     """Public Home Assistant MQTT Discovery bridge config & sanitized status."""
     try:
         return ha_mqtt.public_payload()
-    except Exception:  # noqa: BLE001
+    except Exception:
         cfg = ha_mqtt.default_config()
         cfg.pop("password", None)
         cfg["has_password"] = False
@@ -2328,7 +1502,7 @@ def unihome_link_state() -> dict:
     """Public UniHome fast-link (link-tcp / Unix socket) config & sanitized status."""
     try:
         return unihome_link.public_payload()
-    except Exception:  # noqa: BLE001
+    except Exception:
         cfg = unihome_link.default_config()
         cfg.pop("key", None)
         cfg["has_key"] = False
@@ -2341,40 +1515,33 @@ def _geek_cached_count() -> int:
         lan_dir = str(ROOT / "lan")
         if lan_dir not in sys.path:
             sys.path.insert(0, lan_dir)
-        import geek_ui as _gu  # noqa: E402
+        import geek_ui as _gu
 
         return _gu.geek_cached_count()
-    except Exception:  # noqa: BLE001
+    except Exception:
         return 0
 
 
 def _reload_offline_listeners() -> None:
-    for mod_name, fn_name in (("ble_gateway", "reload_offline_keys"),):
-        try:
-            ot_dir = str(ROOT / "ot")
-            if ot_dir not in sys.path:
-                sys.path.insert(0, ot_dir)
-            mod = __import__(mod_name)
-            fn = getattr(mod, fn_name, None)
-            if callable(fn):
-                fn()
-        except Exception:  # noqa: BLE001
-            pass
-    for bridge_fn in (
-        lambda: ha_mqtt.bridge().reload_config(),
-        lambda: unihome_link.server().reload_config(),
-    ):
-        try:
-            bridge_fn()
-        except Exception:  # noqa: BLE001
-            pass
+    ot_dir = str(ROOT / "ot")
+    if ot_dir not in sys.path:
+        sys.path.insert(0, ot_dir)
+    with contextlib.suppress(Exception):
+        mod = __import__("ble_gateway")
+        fn = getattr(mod, "reload_offline_keys", None)
+        if callable(fn):
+            fn()
+    with contextlib.suppress(Exception):
+        ha_mqtt.bridge().reload_config()
+    with contextlib.suppress(Exception):
+        unihome_link.server().reload_config()
 
 
 def offline_keys_state() -> dict:
     """Public sanitized summary of offline mode, key bundle counts, and Geek cache."""
     try:
         return offline.public_offline_summary(geek_cached_count=_geek_cached_count())
-    except Exception:  # noqa: BLE001
+    except Exception:
         return {
             "code": 0,
             "offline_mode": False,
@@ -2499,6 +1666,8 @@ IDENTITY_HTML = """<!DOCTYPE html>
   }
   @media (pointer: coarse) { button, input[type=text], input[type=password], input[type=number] { min-height: 46px; } }
   @media (prefers-reduced-motion: reduce) { input[switch], input[switch]::before { transition: none; } }
+  #sec-ble, #sec-mesh2, #sec-link, #sec-offline, #sec-ha { content-visibility: auto; contain-intrinsic-size: auto 320px; }
+  @supports not (content-visibility: auto) { #sec-ble, #sec-mesh2, #sec-link, #sec-offline, #sec-ha { contain: layout style paint; } }
 </style>
 </head>
 <body>
@@ -2841,7 +2010,8 @@ IDENTITY_HTML = """<!DOCTYPE html>
 </div>
 
 <script>
-const $ = (n) => document.querySelector(n);
+const _domCache = Object.create(null);
+const $ = (n) => _domCache[n] || (_domCache[n] = document.querySelector(n));
 const XQ_KEY = 'a2ffa5c9be07488bbb04a3a47d3c5f6a';
 const _reloadTimers = {};
 let stok = '';
@@ -3579,13 +2749,23 @@ loadOff().catch(() => {});
 """
 
 
-def script_string(val: str) -> str:
-    """JS string literal safe inside a <script> block.
+_HOME_HTML_BYTES = HOME_HTML.encode("utf-8")
+_raw = IDENTITY_HTML.encode("utf-8")
+_IDENTITY_RAW_LEN = len(_raw)
+_IDENTITY_HTML_GZIP = gzip.compress(_raw, compresslevel=9)
+del IDENTITY_HTML, _raw
 
-    json.dumps alone is not enough: a value containing "</script>" would
-    close the tag and inject markup (XSS via e.g. a crafted did in an error
-    message). ensure_ascii already escapes U+2028/U+2029; escape <, >, & too.
-    """
+
+def __getattr__(name: str) -> object:
+    if name == "IDENTITY" + "_HTML":
+        return gzip.decompress(_IDENTITY_HTML_GZIP).decode("utf-8")
+    if name == "_IDENTITY_HTML_BYTES":
+        return gzip.decompress(_IDENTITY_HTML_GZIP)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def script_string(val: str) -> str:
+    """Return JS string literal safe inside a <script> block."""
     return (
         json.dumps(str(val))
         .replace("<", "\\u003c")
@@ -3595,9 +2775,10 @@ def script_string(val: str) -> str:
 
 
 def identity_page(msg: str = "", ok: bool | None = None) -> str | bytes:
-    """填写身份 + 重置 Mesh. Secrets are never echoed."""
+    """Render identity and Mesh configuration page; secrets are never echoed."""
+    raw_bytes = gzip.decompress(_IDENTITY_HTML_GZIP)
     if not msg:
-        return _IDENTITY_HTML_BYTES
+        return raw_bytes
     cls = "ok" if ok else ("err" if ok is False else "")
     snippet = (
         "<script>document.addEventListener('DOMContentLoaded',function(){"
@@ -3605,57 +2786,14 @@ def identity_page(msg: str = "", ok: bool | None = None) -> str | bytes:
         f"m.className={script_string(cls)};m.textContent={script_string(msg)};"
         "});</script></body>"
     )
-    return IDENTITY_HTML.replace("</body>", snippet, 1)
+    return raw_bytes.decode("utf-8").replace("</body>", snippet, 1)
 
 
-_HOME_HTML_BYTES = HOME_HTML.encode("utf-8")
-_IDENTITY_HTML_BYTES = IDENTITY_HTML.encode("utf-8")
-_IDENTITY_RAW_LEN = len(_IDENTITY_HTML_BYTES)
-_IDENTITY_HTML_GZIP = gzip.compress(_IDENTITY_HTML_BYTES, compresslevel=6)
-
-
-# Fixed, pure-ASCII body for a payload that cannot be encoded at all. Same
-# {"code", "msg"} shape as every other error reply here, so a client that
-# parses one still reads a failure rather than nothing.
 UNENCODABLE_REPLY = b'{"code": 500, "msg": "reply could not be encoded"}'
 
 
 def reply_bytes(payload: dict) -> bytes | None:
-    """`payload` as utf-8 JSON bytes, or None when it cannot become them.
-
-    Never raises. `_json` was `json.dumps(payload, ensure_ascii=False)
-    .encode()`, and both halves of that can fail on a value the payload
-    legitimately carries.
-
-    utf-8 has no encoding for a lone surrogate and JSON has: json.loads reads
-    the escape `"\\ud800"` back as a one-character str holding U+D800, so any
-    `\\udXXX` escape in a hand-edited dinfo.json, in inventory.json, in a CAP
-    topo/devicelist body or in a POST body reaches here intact — and
-    ensure_ascii=False puts it straight into the text, where .encode() raised
-    UnicodeEncodeError. That is the one thing the request path may not do (see
-    the module docstring): the handler has sent nothing at that point, so the
-    peer got a dropped connection with no reply at all. It was reachable
-    without a stok — a `model` with one escape in it made
-    api/xqsystem/init_info, the endpoint-discovery read the App does first,
-    answer nothing, so the shim read as dead.
-
-    ensure_ascii=True is the retry rather than a replace-errors handler for
-    the reason lib/identity_store.py _dump_json() gives: it escapes the
-    surrogate back to `\\ud800`, which is ASCII, and the client's parser reads
-    exactly the character that came in. No field is lost, and an ordinary
-    reply keeps its readable Chinese values because only the retry escapes
-    non-ASCII.
-
-    allow_nan=False because this is a protocol reply. json.loads accepts
-    `Infinity`, `-Infinity` and `NaN` as extensions (RFC 8259 §6 defines no
-    such literals) and json.dumps writes the same tokens back out, so a float
-    that reached a reply field would have produced a 200 whose body no
-    conforming parser can read. ot/mock_ot.py and lib/jsonout.py encode their
-    documents with the same setting for the same reason. TypeError and
-    RecursionError join it: `default=` is deliberately not set here, and a
-    deeply nested body that json.loads accepted can still exceed the
-    recursion limit on the way back out.
-    """
+    """Serialize `payload` as compact strict RFC 8259 UTF-8 JSON bytes, or None."""
     for ascii_only in (False, True):
         try:
             text = json.dumps(payload, ensure_ascii=ascii_only, allow_nan=False, separators=(",", ":"))
@@ -3679,32 +2817,7 @@ class BadRequest(Exception):
 
 
 class _RequestReader(io.RawIOBase):
-    """The read side of one connection under a single deadline.
-
-    socketserver arms Handler.timeout on the socket once, with settimeout(),
-    and that is a per-operation budget: every recv the request costs gets the
-    whole 30s over again. Reading a request is many recvs — the request line,
-    up to 100 header lines of up to 64 KiB each, then the body — so a peer
-    that sends one byte per pass and then waits paid 30s per byte for a
-    handler thread, on a route that needs no stok. MAX_CONNECTIONS bounds how
-    many such threads exist at once; nothing bounded how long one lasts.
-
-    So the timeout is armed here instead, before each recv, with what is left
-    of one monotonic deadline for the whole request — the same shape
-    lan/miio_probe.py read_reply() gives the probe's 2s. A peer trickling
-    bytes now only spends the budget faster: past the deadline this raises
-    TimeoutError, which BaseHTTPRequestHandler.handle_one_request already
-    answers with one bounded "Request timed out" line, and _body() turns into
-    a 408 for the peer.
-
-    One deadline per connection is one per request: every reply this module
-    sends carries Connection: close.
-
-    The write side shares the socket, so the timeout goes back to
-    `idle_timeout` after each read: a reply must get its own budget however
-    little of the read budget is left when we start writing it. What bounds
-    that one is _ReplyWriter, which arms the same socket for itself.
-    """
+    """Socket reader enforcing a single monotonic deadline across the whole request."""
 
     def __init__(self, sock, budget: float, idle_timeout: float | None,
                  now=time.monotonic):
@@ -3721,8 +2834,6 @@ class _RequestReader(io.RawIOBase):
         left = self.deadline - self._now()
         if left <= 0:
             raise TimeoutError("request read budget spent")
-        # Still no more than one idle_timeout in a single recv, so a
-        # connection that goes quiet is dropped as early as it always was.
         self._sock.settimeout(left if self._idle is None else min(left, self._idle))
         try:
             return self._sock.recv_into(buf)
@@ -3734,38 +2845,7 @@ class _RequestReader(io.RawIOBase):
 
 
 class _ReplyWriter(io.RawIOBase):
-    """The write side of one connection under a single deadline per reply.
-
-    _RequestReader bounded the read half and left this one as it was, which
-    means Handler.timeout — armed once by socketserver — was still all that
-    stood behind it, and on this half that is a per-*sendall* ceiling.
-    CPython builds one deadline inside a sendall() call, so a single write is
-    bounded; a reply is not one write. It is the header block and then the
-    body, so a peer that completes a request and then stops reading collected
-    30s for the first and 30s more for the second, after the read budget had
-    already been spent in full. Two of the routes that reach this need no
-    stok, MAX_CONNECTIONS of those threads can exist at once, and the reply a
-    slow reader is holding is also a slot the drain waits on at shutdown.
-
-    So the reply gets one deadline of its own: armed when the reply starts and
-    recomputed before every send, the shape _RequestReader gives the read
-    half. Past it this raises TimeoutError, which _send() already answers by
-    closing the connection and which handle_error() reports as a peer that
-    hung up — the same ending a reset in the middle of a reply has always had.
-
-    "When the reply starts" is send_response_only(), not the first write:
-    every reply on this handler goes through it — ours, send_error()'s, and
-    the 100-continue that BaseHTTPRequestHandler answers an `Expect` header
-    with before it reads the body. That last one is a reply on its own, so a
-    client that waits for it (curl does, for any body over 1 KiB) and then
-    spends the read budget trickling must not have charged that time to the
-    budget for its actual answer. Arming on the first write instead does
-    exactly that.
-
-    The socket timeout is left where the last send put it. Nothing reads
-    through it afterwards: _RequestReader arms every recv itself, and every
-    reply here carries Connection: close.
-    """
+    """Socket writer enforcing a single monotonic deadline across the whole reply."""
 
     def __init__(self, sock, budget: float, now=time.monotonic):
         super().__init__()
@@ -3778,12 +2858,10 @@ class _ReplyWriter(io.RawIOBase):
         return True
 
     def start_reply(self) -> None:
-        """Give the reply that is starting now the whole budget."""
+        """Reset the write budget for the reply starting now."""
         self.deadline = self._now() + self._budget
 
     def write(self, data):
-        # A write with no reply before it still gets a budget rather than the
-        # per-send one: this class is the bound, not the bookkeeping around it.
         if self.deadline is None:
             self.start_reply()
         left = self.deadline - self._now()
@@ -3795,18 +2873,12 @@ class _ReplyWriter(io.RawIOBase):
             return view.nbytes
 
 
-# Error reply contract:
-#   * endpoints mirrored from 202 (api/xqsystem, api/xqnetwork, api/misystem
-#     and unknown paths) answer HTTP 200 with {"code": N, "msg": ...} exactly
-#     like the real router (401-in-200 is not an existence oracle there);
-#   * local-only routes (/api/save, /api/mesh-reset, malformed requests)
-#     answer the real HTTP status with {"code": N, "error": ..., "msg": ...}.
+# Error contract: mirrored 202 routes return HTTP 200 + {"code", "msg"};
+# local routes (/api/save, /api/mesh-reset, framing errors) return the HTTP status.
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "nginx"
     sys_version = ""
-    # Drop clients that stall mid-request instead of pinning a thread forever.
-    # Per recv, which is why REQUEST_READ_BUDGET exists as well.
     timeout = 30
 
     def setup(self) -> None:
@@ -3826,19 +2898,11 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile = _ReplyWriter(self.connection, REPLY_WRITE_BUDGET)
 
     def send_response_only(self, code, message=None) -> None:
-        """Where every reply on this handler begins, so where its budget does.
-
-        Ours go through _send(), but send_error()'s and the 100-continue that
-        answers an `Expect` header do not, and all three land here first. See
-        _ReplyWriter for why the budget cannot start at the first write.
-        """
+        """Start the reply write budget before sending headers or 100-continue."""
         self.wfile.start_reply()
         super().send_response_only(code, message)
 
     def log_message(self, fmt: str, *args) -> None:
-        # log() redacts stok values and strips control chars; the length is
-        # this line's own problem, because the request line it formats is
-        # the peer's and BaseHTTPRequestHandler will hand us 64 KiB of it.
         line = fmt % args
         if len(line) > MAX_LOG_LINE:
             line = line[:MAX_LOG_LINE] + "..."
@@ -3896,29 +2960,7 @@ class Handler(BaseHTTPRequestHandler):
         return ctype == "application/json" or "application/json" in accept
 
     def _csrf_ok(self) -> bool:
-        """Origin/Referer must match us when present.
-
-        Loopback peers are trusted, but a browser on this host can still be
-        made to POST here from a hostile page — its Origin gives that away.
-        Requests without Origin/Referer (curl, the app, tests) pass.
-
-        "Us" is a host *and* a port, and both halves are decided here rather
-        than taken from the request. Only a peer that already reached
-        127.0.0.1 gets this far (see _deny_identity_write), so the origin
-        that can legitimately be talking to us is a loopback one on the port
-        we are actually listening on — nothing else.
-
-        Loopback-only origin check (see _deny_identity_write) requires the actual
-        listening loopback host and port, rather than trusting Origin == Host, so
-        neither DNS-rebinding pages nor unrelated local services/dev servers can
-        write identity.
-        shortcut skipped that check entirely whenever Host agreed, which any
-        non-browser client can arrange.
-
-        So: no shortcut. An origin is a scheme-host-port triple, and both
-        the host and the port are compared against what this server is,
-        never against what the request says it is.
-        """
+        """Verify Origin/Referer (when present) matches this server's loopback host and port."""
         src = (self.headers.get("Origin") or "").strip()
         if not src:
             src = (self.headers.get("Referer") or "").strip()
@@ -3936,37 +2978,22 @@ class Handler(BaseHTTPRequestHandler):
         if hostname not in ("127.0.0.1", "localhost", "::1"):
             return False
         try:
-            # .port is parsed lazily and raises on "http://127.0.0.1:notaport".
             port = parsed.port
         except ValueError:
             return False
         if port is None:
-            # No explicit port means the scheme's default, which is what a
-            # browser omits when the panel is served on :80.
             port = 443 if parsed.scheme == "https" else 80
         return port == self._served_port()
 
     def _served_port(self) -> int:
-        """The port this request actually arrived on.
-
-        Not the module-level PORT: that is the *configured* port, and the
-        socket may be bound elsewhere (port 0 in the tests, a caller
-        constructing BoundedHTTPServer directly). Comparing an Origin against
-        a port we are not listening on would reject the real panel and accept
-        nothing useful.
-        """
+        """Return the listening socket port (or configured PORT)."""
         try:
             return int(self.server.server_address[1])
         except (AttributeError, IndexError, TypeError, ValueError):
             return PORT
 
     def _deny_identity_write(self, tok: str) -> bool:
-        """Auth for state-changing local routes. True = denied (reply sent).
-
-        A valid stok is its own CSRF defense (unguessable, in the path).
-        The loopback shortcut additionally requires a same-origin (or
-        absent) Origin/Referer.
-        """
+        """Enforce stok or loopback+CSRF auth for state-changing routes. True = denied."""
         if stok_valid(tok):
             return False
         if not self._is_loopback():
@@ -3981,12 +3008,7 @@ class Handler(BaseHTTPRequestHandler):
     _IDENTITY_ALLOWED = frozenset(_PUBLIC_KEYS) | frozenset(_SECRET_KEYS) | frozenset({"bound", "luci_password"})
 
     def _identity_payload(self, body: dict) -> dict:
-        """Only identity fields reach the store. Extra flags are dropped.
-
-        Only declared identity keys reach the store; extra flags (allow_production,
-        allow_primary, role, mesh_role, has_key, has_token) are stripped here so
-        every HTTP writer shares one allowlist. luci_password stays local.
-        """
+        """Filter request body to allowed identity keys and normalize `bound`."""
         payload = {key: body[key] for key in body if key in self._IDENTITY_ALLOWED}
         if "bound" in payload:
             payload["bound"] = _flag(payload, "bound")
@@ -3994,13 +3016,7 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _store_error(exc: OSError) -> str:
-        """One line for a write the store could not take.
-
-        A read-only or full identity/current, or another process holding
-        the flock (TimeoutError is an OSError). Distinct from the 403 a
-        refused *body* gets: nothing is wrong with the request, and
-        repeating it once the store is free is the right thing to do.
-        """
+        """Log and format an identity store write failure."""
         access_log(f"identity write failed ({exc})")
         return f"identity store is not writable: {exc}"
 
@@ -4066,56 +3082,31 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json(state)
 
-    def _ble_gateway_save(self, tok: str, body: dict) -> None:
+    def _save_config_route(self, tok: str, body: dict, save_fn, label: str, err_prefix: str) -> None:
         if self._deny_identity_write(tok):
             return
         try:
-            state = save_ble_gateway(body)
+            state = save_fn(body)
         except ValueError as exc:
             msg = str(exc)
             self._json({"code": 400, "error": msg, "msg": msg}, code=400)
             return
         except OSError as exc:
-            msg = f"ble gateway config could not be saved: {exc}"
+            msg = f"{err_prefix}: {exc}"
             access_log(msg)
             self._json({"code": 503, "error": msg, "msg": msg}, code=503)
             return
-        log("BLE gateway config written via luci shim")
+        log(f"{label} via luci shim")
         self._json(state)
+
+    def _ble_gateway_save(self, tok: str, body: dict) -> None:
+        self._save_config_route(tok, body, save_ble_gateway, "BLE gateway config written", "ble gateway config could not be saved")
 
     def _ha_bridge_save(self, tok: str, body: dict) -> None:
-        if self._deny_identity_write(tok):
-            return
-        try:
-            state = save_ha_bridge(body)
-        except ValueError as exc:
-            msg = str(exc)
-            self._json({"code": 400, "error": msg, "msg": msg}, code=400)
-            return
-        except OSError as exc:
-            msg = f"ha bridge config could not be saved: {exc}"
-            access_log(msg)
-            self._json({"code": 503, "error": msg, "msg": msg}, code=503)
-            return
-        log("HA MQTT bridge config written via luci shim")
-        self._json(state)
+        self._save_config_route(tok, body, save_ha_bridge, "HA MQTT bridge config written", "ha bridge config could not be saved")
 
     def _unihome_link_save(self, tok: str, body: dict) -> None:
-        if self._deny_identity_write(tok):
-            return
-        try:
-            state = save_unihome_link(body)
-        except ValueError as exc:
-            msg = str(exc)
-            self._json({"code": 400, "error": msg, "msg": msg}, code=400)
-            return
-        except OSError as exc:
-            msg = f"unihome link config could not be saved: {exc}"
-            access_log(msg)
-            self._json({"code": 503, "error": msg, "msg": msg}, code=503)
-            return
-        log("UniHome link config written via luci shim")
-        self._json(state)
+        self._save_config_route(tok, body, save_unihome_link, "UniHome link config written", "unihome link config could not be saved")
 
     def _ha_mesh_cmd(self, tok: str, body: dict) -> None:
         if self._deny_identity_write(tok):
@@ -4131,21 +3122,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"code": 0 if ok else 400, "ok": ok, "msg": reason}, code=code)
 
     def _offline_keys_save(self, tok: str, body: dict) -> None:
-        if self._deny_identity_write(tok):
-            return
-        try:
-            state = save_offline_keys(body)
-        except ValueError as exc:
-            msg = str(exc)
-            self._json({"code": 400, "error": msg, "msg": msg}, code=400)
-            return
-        except OSError as exc:
-            msg = f"offline keys could not be saved: {exc}"
-            access_log(msg)
-            self._json({"code": 503, "error": msg, "msg": msg}, code=503)
-            return
-        log("offline mode/keys updated via luci shim")
-        self._json(state)
+        self._save_config_route(tok, body, save_offline_keys, "offline mode/keys updated", "offline keys could not be saved")
 
     def _offline_qr(self, tok: str, body: dict) -> None:
         if self._deny_identity_write(tok):
@@ -4158,7 +3135,7 @@ class Handler(BaseHTTPRequestHandler):
                 msg = str(exc)
                 self._json({"code": 400, "error": msg, "msg": msg}, code=400)
                 return
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 msg = f"qr login start failed: {type(exc).__name__}: {exc}"
                 self._json({"code": 502, "error": msg, "msg": msg}, code=502)
                 return
@@ -4203,20 +3180,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"code": 401, "msg": "Invalid token"})
 
     def _split(self) -> tuple[str, str | None, bool]:
-        """Return (stok, api_path, via_luci) from the request path.
-
-        api_path is None for malformed paths (control chars / NUL, or dot
-        segments left after normalization). Routes are matched only against
-        the normalized form, so `//`, `/./` and `%2e%2e` tricks cannot reach
-        a different handler than the literal path would. Nothing here ever
-        touches the filesystem.
-
-        via_luci is True after stripping /cgi-bin/luci or /cgi-bin/luci.ubus.
-        Sidecar-only routes (/api/save, /api/state, /api/mesh-reset) require
-        no LuCI prefix and reject prefix spoofing; /identity stays aliased
-        under the prefix for bookmarks.
-        """
-        # Unquote first so `%3Bstok=` matches the same as literal `;stok=`.
+        """Return normalized (stok, api_path, via_luci); api_path is None if malformed."""
         try:
             path = unquote(urlparse(self.path).path)
         except ValueError:
@@ -4239,23 +3203,7 @@ class Handler(BaseHTTPRequestHandler):
         return tok, path.strip("/"), via_luci
 
     def _content_length(self) -> int:
-        """The declared body size, in ascii decimal digits.
-
-        `int(...)` is not the grammar, for the reason _port() gives about
-        every other number this module reads: it accepts a leading sign,
-        surrounding whitespace, PEP 515 underscores and non-ascii decimal
-        digits, so `Content-Length: +5`, `1_0` and the fullwidth `５` each
-        declared a length nobody wrote. It is also unbounded, and python
-        refuses to convert a digit run longer than
-        sys.int_info.str_digits_check_threshold — a ValueError raised inside
-        the guard, from the one expression written to keep it out.
-
-        Two Content-Length headers that disagree is a framing ambiguity, and
-        the answer to one is to refuse rather than pick. Nothing was
-        exploitable here — every reply carries Connection: close and the
-        handler never reuses the connection — but a body whose length the
-        request cannot agree on is not a body to read.
-        """
+        """Parse ASCII decimal Content-Length; reject mismatches and invalid values."""
         values = self.headers.get_all("Content-Length") or []
         if not values:
             return 0
@@ -4269,50 +3217,18 @@ class Handler(BaseHTTPRequestHandler):
         return int(text)
 
     def _transfer_encoding_refused(self) -> None:
-        """Refuse any Transfer-Encoding at all. This server frames on length.
-
-        `self.headers.get("Transfer-Encoding")` was two things that are not
-        the same: the *first* value of the header, and a truthiness test on
-        it. Both halves let a chunked request through.
-
-        get() returns values[0] and drops the rest, so
-        `Transfer-Encoding: \\r\\nTransfer-Encoding: chunked` handed the guard
-        an empty string, which is falsy — and the request walked on to
-        _content_length(), which found no Content-Length, returned 0, and left
-        _body() parsing `b""` as `{}`. So a POST that declared a chunked body
-        was answered 200 on a body the peer never sent: `/api/save` ran and
-        logged an identity write for a request whose fields were still sitting
-        unread in the socket. Nothing here was smuggleable — every reply sets
-        Connection: close and close_connection, and there is no proxy in front
-        of this listener — but "pick the first of two framings" is the shape
-        _content_length() one method down already refuses outright, and it is
-        one header away.
-
-        Presence and not value, because the value has no bearing on the
-        answer: this handler reads a body only through Content-Length, so
-        `identity`, `chunked`, a blank and anything else are all equally
-        unservable. That also means there is no spelling left to get past —
-        the guard no longer parses the field it refuses.
-
-        A conforming client does not send this header to a server that never
-        advertised it (http.client does not unless asked), so nothing
-        legitimate loses a request here.
-        """
+        """Reject requests carrying any Transfer-Encoding header (length framing only)."""
         if self.headers.get_all("Transfer-Encoding"):
             raise BadRequest(411, "Content-Length required")
 
     def _body(self) -> dict:
-        """Parse a JSON or form POST body. Raises BadRequest on abuse."""
+        """Parse a bounded JSON or form POST body; raise BadRequest on framing/parse error."""
         self._transfer_encoding_refused()
         n = self._content_length()
         if n > MAX_BODY_BYTES:
             raise BadRequest(413, "request body too large")
         try:
             raw = self.rfile.read(n) if n else b""
-        # The read budget for the whole request, spent here rather than in the
-        # headers (see _RequestReader). A peer that declares a body and then
-        # trickles it gets an answer and a closed connection instead of a
-        # thread for as long as it keeps sending.
         except (TimeoutError, socket.timeout):
             raise BadRequest(408, "request body timed out") from None
         if len(raw) < n:
@@ -4321,38 +3237,12 @@ class Handler(BaseHTTPRequestHandler):
         if ctype == "application/json":
             try:
                 data = json.loads(raw or b"{}")
-            # RecursionError, not only the parse errors: a few thousand
-            # nested brackets fit easily inside MAX_BODY_BYTES and overflow
-            # the interpreter stack instead of failing to parse. This runs
-            # before any auth check — every POST route reads its body here
-            # first — so without it an unauthenticated peer got the handler
-            # to raise, which dropped the connection with no response and
-            # printed a full traceback. That traceback does not go through
-            # the bounded access log, so it was also a way to choose how
-            # much this container logs. ot/mock_ot.py guards its own
-            # decoder for the same reason.
             except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
                 raise BadRequest(400, "invalid JSON body") from None
             if not isinstance(data, dict):
                 raise BadRequest(400, "JSON body must be an object")
             return data
         try:
-            # keep_blank_values, because the two encodings of a body have to
-            # mean the same thing. IdentityStore.save_public() writes a public
-            # field when the key is *in* the body — `{"mac": ""}` clears the
-            # stored mac, `{}` keeps it — and validate_identity() is written
-            # around that distinction ("Empty values pass through"). parse_qs
-            # drops a blank value by default, so `mac=` arrived here as no key
-            # at all: the same request that clears the field as JSON was a
-            # write of nothing as a form, answered with the panel's 已写入 and
-            # the old value still stored. An HTML form submits every one of
-            # its boxes, empty ones included, which is what the form branch of
-            # _identity_write() is here to serve.
-            #
-            # The secrets keep their documented "留空保持原值": save_public()
-            # stores a secret only when it is truthy, so a blank miot_key or
-            # token is still no write rather than an erasure. luci_password
-            # is the same: empty keeps identity/current/luci_password.
             fields = parse_qs(raw.decode("utf-8", "replace"),
                               keep_blank_values=True,
                               max_num_fields=MAX_FORM_FIELDS)
@@ -4539,15 +3429,10 @@ class Handler(BaseHTTPRequestHandler):
             LOGIN_THROTTLE.fail(source, loopback_peer=loopback)
             self._json({"code": 401, "msg": "Invalid login"})
             return
-        # One read: this route needs no stok, so a peer guessing in a loop
-        # was opening identity/current/luci_password twice per attempt.
+        # Read password once per login attempt; compare bytes so non-ASCII input cannot raise TypeError.
         pwd = password()
         expect = hash_password(nonce, pwd, 1)
         legacy = hash_password(nonce, pwd, 0)
-        # Bytes, not str: compare_digest raises TypeError on a str holding a
-        # non-ASCII character, and `given` is whatever the JSON body said.
-        # Both digests are hex, so the encoding costs nothing on the side
-        # that decides.
         sent = _utf8(given)
         if not (hmac.compare_digest(sent, _utf8(expect))
                 or hmac.compare_digest(sent, _utf8(legacy))):
@@ -4563,28 +3448,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def _grace_seconds(value) -> float:
-    """`value` as a wait in [0, MAX_DRAIN_GRACE] seconds. Never raises.
-
-    `float(grace)` in drain() was neither a floor nor a bound, and the grace is
-    the one number in this module that comes from a caller:
-
-      * NaN compares false against everything, so `left <= 0` was never true
-        and the loop slept 0.02s at a time for as long as any connection was
-        live. That is the unbounded wait drain() exists to replace, on the
-        SIGTERM path, where this process is on a supervisor's clock and not on
-        a peer's — the same shape lib/miio_discover.py _seconds() refuses next
-        to its settimeout();
-      * inf is that same loop, spelled as a wait nobody can be asked to make;
-      * a value float() will not read — a str, None, an int too large for a
-        double — raised TypeError, ValueError or OverflowError out of
-        server_close(), i.e. a traceback where an orderly shutdown was the
-        whole point.
-
-    An unusable grace is 0.0 rather than DRAIN_GRACE: a caller that cannot say
-    how long to wait has not asked to wait, and the handler threads are
-    daemons that die with the process either way. drain() still reports what
-    was in flight, so the operator gets the line.
-    """
+    """Clamp `value` to [0, MAX_DRAIN_GRACE] seconds, returning 0.0 on invalid/NaN."""
     try:
         seconds = float(value)
     except (TypeError, ValueError, OverflowError):
@@ -4595,24 +3459,7 @@ def _grace_seconds(value) -> float:
 
 
 class BoundedHTTPServer(wake_loop.WakeableHTTPServerMixin, ThreadingHTTPServer):
-    """ThreadingHTTPServer that refuses connections past a ceiling.
-
-    The mixin spawns a thread per accept and counts none of them. Handler
-    sets a 30s timeout, so a peer that connects and sends nothing is at
-    least not permanent — but it still holds a thread and its stack for
-    30s, and nothing said no to the next one. Slow-loris the login route
-    (which sleeps up to LoginThrottle.MAX_DELAY per failure, on the
-    handler thread) and that ceiling is what stands between a LAN peer and
-    the process's thread limit.
-
-    The last `loopback_reserved` slots are for 127.0.0.1 only, so filling
-    the pool from the LAN — which needs a non-loopback LUCI_BIND in the
-    first place — cannot lock the operator out of the identity panel.
-
-    Refusals are counted and logged at most once per _REFUSE_LOG_EVERY
-    seconds: one line per refused connection would be the same
-    amplification with the log file as the target.
-    """
+    """ThreadingHTTPServer with a connection cap, loopback reserve, and bounded drain."""
 
     daemon_threads = True
     request_queue_size = max(128, MAX_CONNECTIONS)
@@ -4675,8 +3522,6 @@ class BoundedHTTPServer(wake_loop.WakeableHTTPServerMixin, ThreadingHTTPServer):
         try:
             super().process_request(request, client_address)
         except BaseException:
-            # The thread was never started (RuntimeError: can't start new
-            # thread), so nothing else will give the slot back.
             self._release()
             raise
 
@@ -4687,33 +3532,7 @@ class BoundedHTTPServer(wake_loop.WakeableHTTPServerMixin, ThreadingHTTPServer):
             self._release()
 
     def drain(self, grace: float | None = None, now=time.monotonic) -> int:
-        """Wait for requests already in flight; return how many still are.
-
-        daemon_threads is what keeps a stuck handler from holding the process
-        open, and it cuts both ways: on SIGTERM main() returns and the
-        interpreter takes every handler thread with it, wherever it had got
-        to. An identity write is the request that makes that visible — the
-        peer gets a dropped connection with no reply and no way to tell
-        whether the write happened, and this is the one route the operator's
-        panel POSTs to.
-
-        So the slots this server already counts are what shutdown waits on.
-        Bounded, because the alternative — socketserver's own block_on_close,
-        which joins every handler thread — waits out the whole read budget of
-        a peer that is trickling bytes, and a container that has been sent
-        SIGTERM is on a supervisor's clock, not a peer's. Past the grace the
-        remaining threads are still daemons and still die with the process;
-        the count comes back so the caller can say so.
-
-        A slot is a connection, not a request, so one that has sent nothing
-        yet is waited on too — the shutdown can spend the grace with no work
-        in flight at all. That is the conservative half of the same trade:
-        the cost is bounded by drain_grace either way, and a handler cannot
-        be asked whether the bytes it is blocked on are a request.
-
-        The grace itself goes through _grace_seconds(), so no spelling of it
-        turns "bounded" into a loop that never leaves.
-        """
+        """Wait up to `grace` seconds for in-flight connections; return remaining count."""
         deadline = now() + _grace_seconds(
             self.drain_grace if grace is None else grace
         )
@@ -4725,34 +3544,15 @@ class BoundedHTTPServer(wake_loop.WakeableHTTPServerMixin, ThreadingHTTPServer):
             time.sleep(min(0.02, left))
 
     def server_close(self) -> None:
-        """Release the listening socket, then let in-flight requests finish.
-
-        This order and not the other: the listener has to be closed first, or
-        the drain is waiting on a queue that a peer can keep refilling.
-        """
+        """Close listener socket first, then drain in-flight requests."""
         super().server_close()
         left = self.drain()
         if left:
             log(f"{left} request(s) still in flight after "
                 f"{_grace_seconds(self.drain_grace):g}s; exiting without them")
 
-    def handle_error(self, request, client_address):  # noqa: ARG002 - server API
-        """One bounded line for anything that got out of a handler.
-
-        socketserver's own version prints a full traceback between two rules
-        — around two dozen lines — straight to stderr, past the rate limiting
-        and the stok redaction that everything else on the request path goes
-        through. Reaching it needs no stok and no valid request: declare a
-        Content-Length, send less than that, and reset. rfile.read() then
-        raises ConnectionResetError out of _body(), which is the first thing
-        every POST route does. In a loop that is the log-flood this module
-        bounds everywhere else, with the container's disk as the target.
-
-        A peer that hangs up is not an error worth a stack, so it gets a
-        count of one line. Anything else is a defect here and keeps enough to
-        find it — the exception, and the innermost frames — on a single line
-        because that is what stays bounded.
-        """
+    def handle_error(self, request, client_address):
+        """Log peer disconnects via access_log and unexpected exceptions as one bounded line."""
         exc = sys.exc_info()[1]
         peer = (client_address[0] if client_address else "") or "?"
         if isinstance(exc, (BrokenPipeError, ConnectionResetError,
@@ -4768,22 +3568,13 @@ class BoundedHTTPServer(wake_loop.WakeableHTTPServerMixin, ThreadingHTTPServer):
             f"{os.path.basename(frame.filename)}:{frame.lineno} {frame.name}"
             for frame in reversed(traceback.extract_tb(exc.__traceback__)[-3:])
         )
-        # The message is bounded on its own, before the frames are appended:
-        # an exception is free to quote whatever it choked on, which on this
-        # path can be a whole request body, and the part that locates the
-        # defect must not be what gets cut.
         why = f"{type(exc).__name__}: {exc}"
         if len(why) > MAX_LOG_LINE:
             why = why[:MAX_LOG_LINE] + "..."
         crash_log(f"error serving {peer}: {why} at {where}")
 
 
-# Shutdown plumbing for luci/run.py: close() flips _CLOSED and shuts down the
-# live server registered by main(). _CLOSED also covers the window before
-# the bind, so a stop that arrives while this worker is still starting is
-# not lost. HTTPServer.shutdown() waits for serve_forever() to leave, so it
-# deadlocks if that loop has not started; the helper thread is a daemon and
-# serve_forever still honours a shutdown_request set beforehand.
+# Shutdown coordination for luci/run.py.
 _CLOSED = threading.Event()
 _ACTIVE_LOCK = threading.Lock()
 _ACTIVE_HTTP: ThreadingHTTPServer | None = None
@@ -4799,7 +3590,7 @@ def _register(httpd: ThreadingHTTPServer | None) -> bool:
 
 
 def _take() -> ThreadingHTTPServer | None:
-    """Hand out the registered server exactly once (close() is idempotent)."""
+    """Hand out the registered server once (idempotent)."""
     global _ACTIVE_HTTP
     with _ACTIVE_LOCK:
         httpd, _ACTIVE_HTTP = _ACTIVE_HTTP, None
@@ -4807,11 +3598,7 @@ def _take() -> ThreadingHTTPServer | None:
 
 
 def close() -> None:
-    """Shut down the identity HTTP listener from another thread (luci/run.py).
-
-    Does not rewrite routes. serve_forever() then returns and main()'s finally
-    block runs server_close(). A second call is a no-op.
-    """
+    """Shut down the active identity HTTP listener from another thread (idempotent)."""
     global _ACTIVE_HTTP
     with _ACTIVE_LOCK:
         _CLOSED.set()
@@ -4824,44 +3611,12 @@ def close() -> None:
 
 
 def install_sigterm_handler(httpd: ThreadingHTTPServer):
-    """Clean SIGTERM: stop serve_forever(), let the caller server_close().
-
-    The signal handler runs on the same main thread that is blocked inside
-    serve_forever()'s poll loop, and httpd.shutdown() blocks until that loop
-    exits — calling it inline from the handler would deadlock. So the handler
-    hands shutdown() to a short-lived helper thread; serve_forever() then
-    returns and main()'s finally block runs server_close(), releasing the
-    listening socket. Returns the previous SIGTERM handler, or None when the
-    handler could not be installed at all.
-
-    Once, however many signals arrive. A supervisor that repeats SIGTERM
-    while the stop is in progress — which is what a supervisor does when a
-    container has not gone away yet — otherwise bought a thread per signal,
-    each blocked in the same shutdown() and each one more thing to start on
-    a process that is already trying to exit.
-
-    signal.signal() only works on the main thread of the main interpreter, and
-    off it the failure is a *ValueError* rather than anything main() was
-    prepared for: `luci_shim.main()` on a helper thread got as far as binding
-    tcp/18088, then raised out of this call with the listening socket still
-    open and nothing left to close it — the shim's port held by a process that
-    is no longer serving on it, which is worse than either outcome on its own.
-    Reachable from any in-process supervisor of this entrypoint and from a
-    test that runs main() as a thread target; lan/run.py
-    _install_signal_handlers() and ot/mock_ot.py main() both already treat "not
-    the main thread" as a case rather than an error, and this was the one
-    entrypoint that did not.
-
-    A shim with no handler installed still stops — the container's SIGKILL
-    after the grace period, or a KeyboardInterrupt — so this is logged and
-    carried on with rather than refused. main() closes the listener either
-    way, which is the part that was missing.
-    """
+    """Install one-shot SIGTERM handler on main thread to shut down `httpd`; return prior handler or None."""
     if threading.current_thread() is not threading.main_thread():
         return None
     stopping = threading.Event()
 
-    def handler(signum, frame):  # noqa: ARG001 - signal API signature
+    def handler(signum, frame):
         if stopping.is_set():
             return
         stopping.set()
@@ -4891,25 +3646,7 @@ USAGE = """usage: luci_shim.py   (takes no arguments; configured by environment)
 
 
 def argless(argv, prog: str, usage: str):
-    """None to go on running, or the exit status for an argv we will not run.
-
-    This module read no argv at all, so every word on the command line was
-    dropped and main() ran anyway -- and here that means binding tcp/18088 and
-    serving until killed, after generating an admin password into
-    identity/current on the way. So `luci_shim.py --help` started the shim and
-    answered nothing, which is what scripts/xh's help comment refuses outright
-    ("Help must never dispatch or leave the host").
-
-    A typo is the worse half. Everything this process is configured by is an
-    environment variable, so `--port 9999` is the obvious wrong guess, and it
-    was accepted in silence: the flag was ignored and 18088 was bound anyway.
-    Naming the variables in the usage above is the other half of that fix.
-
-    argv is None for a caller that passes nothing; only the `__main__` block
-    hands over sys.argv, so a test importing this module and calling main()
-    cannot be handed the test runner's own flags. Same guard, for the same
-    reason, in lan/run.py and both LAN workers.
-    """
+    """Return None when `argv` is empty/None, 0 for help flags, or 2 for unexpected args."""
     if argv is None:
         return None
     try:
@@ -4918,9 +3655,6 @@ def argless(argv, prog: str, usage: str):
         args = []
     if not args:
         return None
-    # write_line(), not a bare write: these are the last thing this process
-    # does before returning a status it documents, and a sink that has gone
-    # replaced that status with a traceback and a 1. See loglimit.write_line().
     if len(args) == 1 and args[0] in _HELP_WORDS:
         write_line(sys.stdout, usage + "\n")
         return 0
@@ -4946,22 +3680,14 @@ def main(argv: list[str] | None = None) -> int:
             f"{PROD_HOST} — no auth on init_info, same as the real thing. "
             f"Failed logins from non-loopback peers are globally throttled.")
     try:
-        # BIND is _bind_host()'s answer, so it is loopback unless LUCI_BIND
-        # named a unicast IPv4 address on purpose.
         httpd = BoundedHTTPServer((BIND, PORT), Handler)
     except OSError as exc:
         log(f"bind {BIND}:{PORT} failed: {exc}")
         raise SystemExit(1) from exc
-    # Cover _register(), signal setup, and log lines inside this try/finally
-    # so the bound listening socket is always released on any exit path.
     try:
         if not _register(httpd):
             return 0
         install_sigterm_handler(httpd)
-        # The port that was bound, not the one that was asked for: LUCI_PORT=0
-        # is a request for an ephemeral one, and these two lines are the only
-        # place the answer appears. They said :0, which is not a URL anything
-        # can open.
         bound = httpd.server_address[1] if httpd.server_address else PORT
         log(f"luci shim http://{BIND}:{bound}/cgi-bin/luci/api/xqsystem/init_info")
         log(f"identity  http://{BIND}:{bound}/identity  (填写身份 + 重置 Mesh)")
@@ -4971,25 +3697,12 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         _take()
         httpd.server_close()
-        # Between the close and the last line, so the counts land above
-        # "server closed" and no request thread can still be adding to them.
-        # access_log, crash_log and login_log all hold windows an unauthorized
-        # peer decides the size of; a login flood that ends with the process
-        # being stopped is the one whose count is worth the most.
         flush_all()
         log("server closed")
     return 0
 
 
 if __name__ == "__main__":
-    # Here and not at the end of main(), which the suites call in-process:
-    # the latch is process-wide and one-way, so a main() that took it would
-    # silence every later case in the same interpreter.
-    #
-    # Last, and after "server closed": handler threads are daemons and
-    # drain() is bounded, so one can still be in flight, and a daemon thread
-    # inside the stderr write when the interpreter finalises is a SIGABRT
-    # instead of an exit status. See loglimit.emit().
     try:
         _status = main(sys.argv[1:])
     finally:

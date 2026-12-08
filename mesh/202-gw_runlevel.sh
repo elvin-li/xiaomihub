@@ -1,202 +1,75 @@
 #!/bin/sh
-# Read-only copy of production 192.168.1.202 miot_central /usr/bin/gw_runlevel
-# (overlay e3e53777bc2a..., 2026-08-30). Not executed here. Sidecar differences
-# live in scripts/gw_runlevel.local: bt/mosquitto stay gated, and bind waits
-# on a production heartbeat because this box is not on 202's br-lan /24.
+# Reference copy of production 192.168.1.202 miot_central /usr/bin/gw_runlevel
+# (overlay e3e53777bc2a...). Not executed here; sidecar differences live in
+# scripts/gw_runlevel.local.
 
 export PERP_BASE=/etc/perp
 
+_BASE_SVCS="ot_service basegw_service monitor_service centralctl_service"
+_ALL_OTHER_SVCS="othook_service bt_service http_service central_service miio_auto_ota bridge_service devinfo_service lan_service appmsg_service hotdatasync_primary hotdatasync_secondary filesync_primary filesync_secondary stunnel_server rsync_daemon automation_service lightgroup_service mosquitto autolocal_service autowebconfig_service autowebconfig_nginx autowebconfig_nginx_secondary proxy_service fds_backup_service"
+
+_chmod_svcs() {
+    mode="$1"
+    shift
+    for svc in "$@"; do
+        /bin/chmod "$mode" "$PERP_BASE/$svc"
+    done
+}
+
+_apply_level() {
+    /bin/logger "$1"
+    # shellcheck disable=SC2086  # intentional word splitting on service list
+    _chmod_svcs +t $2
+    # shellcheck disable=SC2086  # intentional word splitting on service list
+    _chmod_svcs -t $3
+    /usr/sbin/perphup
+}
 
 start_unbind_level()
 {
-    /bin/logger "start_unbind_level"
-    /bin/chmod +t $PERP_BASE/ot_service
-    /bin/chmod +t $PERP_BASE/basegw_service
-    /bin/chmod +t $PERP_BASE/monitor_service
-    /bin/chmod +t $PERP_BASE/centralctl_service
-
-    /bin/chmod -t $PERP_BASE/othook_service
-    /bin/chmod -t $PERP_BASE/bt_service
-    /bin/chmod -t $PERP_BASE/http_service
-    /bin/chmod -t $PERP_BASE/central_service
-    /bin/chmod -t $PERP_BASE/miio_auto_ota
-    /bin/chmod -t $PERP_BASE/bridge_service
-    /bin/chmod -t $PERP_BASE/devinfo_service
-    /bin/chmod -t $PERP_BASE/lan_service
-    /bin/chmod -t $PERP_BASE/appmsg_service
-    /bin/chmod -t $PERP_BASE/filesync_primary
-    /bin/chmod -t $PERP_BASE/filesync_secondary
-    /bin/chmod -t $PERP_BASE/hotdatasync_primary
-    /bin/chmod -t $PERP_BASE/hotdatasync_secondary
-    /bin/chmod -t $PERP_BASE/stunnel_server
-    /bin/chmod -t $PERP_BASE/rsync_daemon
-    /bin/chmod -t $PERP_BASE/automation_service
-    /bin/chmod -t $PERP_BASE/lightgroup_service
-    /bin/chmod -t $PERP_BASE/mosquitto
-    /bin/chmod -t $PERP_BASE/autolocal_service
-    /bin/chmod -t $PERP_BASE/autowebconfig_service
-    /bin/chmod -t $PERP_BASE/autowebconfig_nginx
-    /bin/chmod -t $PERP_BASE/autowebconfig_nginx_secondary
-    /bin/chmod -t $PERP_BASE/proxy_service
-    /bin/chmod -t $PERP_BASE/fds_backup_service
-    /usr/sbin/perphup
+    _apply_level "start_unbind_level" \
+        "$_BASE_SVCS" \
+        "$_ALL_OTHER_SVCS"
 }
 
 start_bind_level()
 {
-    /bin/logger "start_bind_level"
-    /bin/chmod +t $PERP_BASE/ot_service
-    /bin/chmod +t $PERP_BASE/basegw_service
-    /bin/chmod +t $PERP_BASE/monitor_service
-    /bin/chmod +t $PERP_BASE/centralctl_service
-
-    /bin/chmod +t $PERP_BASE/othook_service
-    /bin/chmod +t $PERP_BASE/bt_service
-    /bin/chmod +t $PERP_BASE/http_service
-    /bin/chmod +t $PERP_BASE/central_service
-    /bin/chmod +t $PERP_BASE/miio_auto_ota
-    /bin/chmod +t $PERP_BASE/bridge_service
-    /bin/chmod +t $PERP_BASE/proxy_service
-    /bin/chmod -t $PERP_BASE/devinfo_service
-    /bin/chmod -t $PERP_BASE/lan_service
-    /bin/chmod -t $PERP_BASE/appmsg_service
-    /bin/chmod -t $PERP_BASE/hotdatasync_primary
-    /bin/chmod -t $PERP_BASE/hotdatasync_secondary
-    /bin/chmod -t $PERP_BASE/filesync_primary
-    /bin/chmod -t $PERP_BASE/filesync_secondary
-    /bin/chmod -t $PERP_BASE/stunnel_server
-    /bin/chmod -t $PERP_BASE/rsync_daemon
-    /bin/chmod -t $PERP_BASE/automation_service
-    /bin/chmod -t $PERP_BASE/lightgroup_service
-    /bin/chmod -t $PERP_BASE/mosquitto
-    /bin/chmod -t $PERP_BASE/autolocal_service
-    /bin/chmod -t $PERP_BASE/autowebconfig_service
-    /bin/chmod -t $PERP_BASE/autowebconfig_nginx
-    /bin/chmod -t $PERP_BASE/autowebconfig_nginx_secondary
-    /bin/chmod -t $PERP_BASE/fds_backup_service
-    /usr/sbin/perphup
+    _apply_level "start_bind_level" \
+        "$_BASE_SVCS othook_service bt_service http_service central_service miio_auto_ota bridge_service proxy_service" \
+        "devinfo_service lan_service appmsg_service hotdatasync_primary hotdatasync_secondary filesync_primary filesync_secondary stunnel_server rsync_daemon automation_service lightgroup_service mosquitto autolocal_service autowebconfig_service autowebconfig_nginx autowebconfig_nginx_secondary fds_backup_service"
 }
 
 start_secondary_level()
 {
-    /bin/logger "start_secondary_level"
-    /bin/chmod +t $PERP_BASE/ot_service
-    /bin/chmod +t $PERP_BASE/basegw_service
-    /bin/chmod +t $PERP_BASE/monitor_service
-    /bin/chmod +t $PERP_BASE/centralctl_service
-
-    /bin/chmod +t $PERP_BASE/othook_service
-    /bin/chmod +t $PERP_BASE/bt_service
-    /bin/chmod +t $PERP_BASE/http_service
-    /bin/chmod +t $PERP_BASE/central_service
-    /bin/chmod +t $PERP_BASE/miio_auto_ota
-    /bin/chmod +t $PERP_BASE/bridge_service
-    /bin/chmod -t $PERP_BASE/devinfo_service
-    /bin/chmod -t $PERP_BASE/lan_service
-    /bin/chmod -t $PERP_BASE/appmsg_service
-    /bin/chmod -t $PERP_BASE/hotdatasync_primary
-    /bin/chmod +t $PERP_BASE/hotdatasync_secondary
-    /bin/chmod -t $PERP_BASE/filesync_primary
-    /bin/chmod +t $PERP_BASE/filesync_secondary
-    /bin/chmod +t $PERP_BASE/stunnel_server
-    /bin/chmod +t $PERP_BASE/rsync_daemon
-    /bin/chmod -t $PERP_BASE/automation_service
-    /bin/chmod -t $PERP_BASE/lightgroup_service
-    /bin/chmod -t $PERP_BASE/mosquitto
-    /bin/chmod -t $PERP_BASE/autolocal_service
-    /bin/chmod -t $PERP_BASE/autowebconfig_service
-    /bin/chmod -t $PERP_BASE/autowebconfig_nginx
-    /bin/chmod +t $PERP_BASE/autowebconfig_nginx_secondary
-    /bin/chmod +t $PERP_BASE/proxy_service
-    /bin/chmod -t $PERP_BASE/fds_backup_service
-    /usr/sbin/perphup
+    _apply_level "start_secondary_level" \
+        "$_BASE_SVCS othook_service bt_service http_service central_service miio_auto_ota bridge_service devinfo_service lan_service appmsg_service hotdatasync_primary hotdatasync_secondary stunnel_server rsync_daemon automation_service lightgroup_service mosquitto autolocal_service autowebconfig_service autowebconfig_nginx_secondary proxy_service" \
+        "filesync_primary filesync_secondary autowebconfig_nginx fds_backup_service"
 }
 
 start_primary_level()
 {
-    /bin/logger "start_primary_level"
-    /bin/chmod +t $PERP_BASE/ot_service
-    /bin/chmod +t $PERP_BASE/basegw_service
-    /bin/chmod +t $PERP_BASE/monitor_service
-    /bin/chmod +t $PERP_BASE/centralctl_service
-
-    /bin/chmod +t $PERP_BASE/othook_service
-    /bin/chmod +t $PERP_BASE/bt_service
-    /bin/chmod +t $PERP_BASE/http_service
-    /bin/chmod +t $PERP_BASE/central_service
-    /bin/chmod +t $PERP_BASE/miio_auto_ota
-    /bin/chmod +t $PERP_BASE/bridge_service
-    /bin/chmod +t $PERP_BASE/devinfo_service
-    /bin/chmod +t $PERP_BASE/lan_service
-    /bin/chmod +t $PERP_BASE/appmsg_service
-    /bin/chmod +t $PERP_BASE/hotdatasync_primary
-    /bin/chmod -t $PERP_BASE/hotdatasync_secondary
-    /bin/chmod +t $PERP_BASE/filesync_primary
-    /bin/chmod -t $PERP_BASE/filesync_secondary
-    /bin/chmod -t $PERP_BASE/stunnel_server
-    /bin/chmod -t $PERP_BASE/rsync_daemon
-    /bin/chmod +t $PERP_BASE/automation_service
-    /bin/chmod +t $PERP_BASE/lightgroup_service
-    /bin/chmod +t $PERP_BASE/mosquitto
-    /bin/chmod +t $PERP_BASE/autolocal_service
-    /bin/chmod +t $PERP_BASE/autowebconfig_service
-    /bin/chmod +t $PERP_BASE/autowebconfig_nginx
-    /bin/chmod -t $PERP_BASE/autowebconfig_nginx_secondary
-    /bin/chmod +t $PERP_BASE/proxy_service
-    /bin/chmod +t $PERP_BASE/fds_backup_service
-    /usr/sbin/perphup
+    _apply_level "start_primary_level" \
+        "$_BASE_SVCS othook_service bt_service http_service central_service miio_auto_ota bridge_service devinfo_service lan_service appmsg_service hotdatasync_primary filesync_primary stunnel_server rsync_daemon automation_service lightgroup_service mosquitto autolocal_service autowebconfig_service autowebconfig_nginx proxy_service fds_backup_service" \
+        "hotdatasync_secondary filesync_secondary autowebconfig_nginx_secondary"
 }
 
 start_none_level()
 {
-    /bin/logger "start_none_level"
-    /bin/chmod -t $PERP_BASE/ot_service
-    /bin/chmod -t $PERP_BASE/basegw_service
-    /bin/chmod -t $PERP_BASE/monitor_service
-    /bin/chmod -t $PERP_BASE/centralctl_service
-
-    /bin/chmod -t $PERP_BASE/othook_service
-    /bin/chmod -t $PERP_BASE/bt_service
-    /bin/chmod -t $PERP_BASE/http_service
-    /bin/chmod -t $PERP_BASE/central_service
-    /bin/chmod -t $PERP_BASE/miio_auto_ota
-    /bin/chmod -t $PERP_BASE/bridge_service
-    /bin/chmod -t $PERP_BASE/devinfo_service
-    /bin/chmod -t $PERP_BASE/lan_service
-    /bin/chmod -t $PERP_BASE/appmsg_service
-    /bin/chmod -t $PERP_BASE/hotdatasync_primary
-    /bin/chmod -t $PERP_BASE/hotdatasync_secondary
-    /bin/chmod -t $PERP_BASE/filesync_primary
-    /bin/chmod -t $PERP_BASE/filesync_secondary
-    /bin/chmod -t $PERP_BASE/stunnel_server
-    /bin/chmod -t $PERP_BASE/rsync_daemon
-    /bin/chmod -t $PERP_BASE/automation_service
-    /bin/chmod -t $PERP_BASE/lightgroup_service
-    /bin/chmod -t $PERP_BASE/mosquitto
-    /bin/chmod -t $PERP_BASE/autolocal_service
-    /bin/chmod -t $PERP_BASE/autowebconfig_service
-    /bin/chmod -t $PERP_BASE/autowebconfig_nginx
-    /bin/chmod -t $PERP_BASE/autowebconfig_nginx_secondary
-    /bin/chmod -t $PERP_BASE/proxy_service
-    /bin/chmod -t $PERP_BASE/fds_backup_service
-    /usr/sbin/perphup
+    _apply_level "start_none_level" \
+        "" \
+        "$_BASE_SVCS $_ALL_OTHER_SVCS"
 }
 
 start_level()
 {
-    if [ x"$1" = x"bind" ]; then
-        start_bind_level
-    elif [ x"$1" = x"unbind" ]; then
-        start_unbind_level
-    elif [ x"$1" = x"primary" ]; then
-        start_primary_level
-    elif [ x"$1" = x"secondary" ]; then
-        start_secondary_level
-    elif [ x"$1" = x"none" ]; then
-        start_none_level
-    else
-        /bin/echo "unknow gw_runlevel"
-    fi
+    case "$1" in
+        bind) start_bind_level ;;
+        unbind) start_unbind_level ;;
+        primary) start_primary_level ;;
+        secondary) start_secondary_level ;;
+        none) start_none_level ;;
+        *) /bin/echo "unknow gw_runlevel" ;;
+    esac
 }
 
 help() {

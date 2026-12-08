@@ -14,6 +14,7 @@ Never publishes _miot-central.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import selectors
 import signal
@@ -31,14 +32,14 @@ ROOT = Path(_env_dir("XIAOMIHUB_ROOT") or Path(__file__).resolve().parents[1])
 for _lib in (ROOT / "lib", _env_dir("XIAOMIHUB_LIB")):
     if _lib and str(_lib) not in sys.path:
         sys.path.insert(0, str(_lib))
-from central_host import (  # noqa: E402
+from central_host import (
     CentralRefused,
     is_self,
     resolve as resolve_central,
 )
-from loglimit import write_line  # noqa: E402
-import lanplane  # noqa: E402
-from net import tcp_splice, wake_loop  # noqa: E402
+from loglimit import write_line
+import lanplane
+from net import tcp_splice, wake_loop
 
 MQTT_PORT = 18883
 RSYNC_PORT = 873
@@ -101,11 +102,10 @@ def listen_host(override: object = None) -> str:
 
 
 def dial_target(override: object = None) -> tuple[str, str]:
-    """(IPv4 to dial, why it was chosen). Override skips the resolver.
+    """(IPv4 to dial, why it is chosen). Override skips the resolver.
 
-    The 中枢 is whatever resolve_central() returns (production.host unless
-    XH_CENTRAL_HOST overrides it). A self-address is the splice loop
-    that left Address already in use in central-pass.log.
+    The 中枢 is resolve_central() (production.host unless XH_CENTRAL_HOST
+    overrides it); self-addresses are rejected to prevent splice loops.
     """
     if override is not None:
         raw = override
@@ -153,10 +153,6 @@ def listen_ports(override: object = None) -> tuple[int, ...]:
     if not out:
         raise Refused("no listen ports")
     return tuple(out)
-
-
-def _close_sock(sock: socket.socket | None) -> None:
-    tcp_splice.close_sock(sock)
 
 
 def splice(
@@ -224,13 +220,13 @@ class ProdSplice:
                     if live == 8086:
                         raise Refused("refusing port 8086")
                 except Exception:
-                    _close_sock(sock)
+                    tcp_splice.close_sock(sock)
                     raise
                 listeners.append(sock)
                 bound.append(live)
         except Exception:
             for sock in listeners:
-                _close_sock(sock)
+                tcp_splice.close_sock(sock)
             raise
         self._listen = listeners
         self.ports = tuple(bound)
@@ -240,14 +236,14 @@ class ProdSplice:
             self._wake = wake_loop.WakePipe()
         except Exception:
             for sock in listeners:
-                _close_sock(sock)
+                tcp_splice.close_sock(sock)
             raise
 
     def close(self) -> None:
         self._stop.set()
         self._wake.poke()
         for sock in self._listen:
-            _close_sock(sock)
+            tcp_splice.close_sock(sock)
         if not self._serving:
             self._wake.close()
 
@@ -260,14 +256,14 @@ class ProdSplice:
                 )
                 upstream.settimeout(None)
             except OSError:
-                _close_sock(client)
+                tcp_splice.close_sock(client)
                 return
             splice(client, upstream, threading.Event())
             client = None
             upstream = None
         finally:
-            _close_sock(client)
-            _close_sock(upstream)
+            tcp_splice.close_sock(client)
+            tcp_splice.close_sock(upstream)
             with self._lock:
                 self._active = max(0, self._active - 1)
 
@@ -301,14 +297,14 @@ class ProdSplice:
                         continue
                     dial_port = self._dial_for.get(listener)
                     if dial_port is None:
-                        _close_sock(conn)
+                        tcp_splice.close_sock(conn)
                         continue
                     with self._lock:
                         busy = self._active >= MAX_WORKERS
                         if not busy:
                             self._active += 1
                     if busy:
-                        _close_sock(conn)
+                        tcp_splice.close_sock(conn)
                         continue
                     try:
                         threading.Thread(
@@ -320,22 +316,18 @@ class ProdSplice:
                     except BaseException:
                         with self._lock:
                             self._active = max(0, self._active - 1)
-                        _close_sock(conn)
+                        tcp_splice.close_sock(conn)
                         raise
         finally:
-            try:
+            with contextlib.suppress(Exception):
                 sel.close()
-            except Exception:
-                pass
             self._serving = False
             self.close()
 
 
 def _escalate(signum: int) -> None:
-    try:
+    with contextlib.suppress(ValueError, OSError):
         signal.signal(signum, signal.SIG_DFL)
-    except (ValueError, OSError):
-        pass
     os.kill(os.getpid(), signum)
 
 
@@ -344,14 +336,15 @@ Splice 192.168.139.3:{18883,10873} to the production central. Refuses to run
 while XH_OFFLINE / XH_MESH_OFFLINE is set."""
 _HELP_WORDS = ("-h", "--help", "help")
 _OFFLINE_ENV_VARS = ("XH_OFFLINE", "XH_MESH_OFFLINE")
-_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
 
 
 def offline_reason() -> str:
-    pinned = [n for n in _OFFLINE_ENV_VARS if _env_dir(n).lower() in _TRUE_FLAGS]
-    if not pinned:
-        return ""
-    return f"offline mode is pinned ({' / '.join(pinned)})"
+    return lanplane.offline_reason(_OFFLINE_ENV_VARS)
+
+
+def _install_signal(sig: int, handler) -> None:
+    with contextlib.suppress(ValueError, OSError):
+        signal.signal(sig, handler)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -404,11 +397,8 @@ def main(argv: list[str] | None = None) -> int:
         stop.set()
         server.close()
 
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        try:
-            signal.signal(sig, _handler)
-        except (ValueError, OSError):
-            pass
+    _install_signal(signal.SIGTERM, _handler)
+    _install_signal(signal.SIGINT, _handler)
     try:
         if stop.is_set():
             server.close()

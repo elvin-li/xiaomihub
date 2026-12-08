@@ -1,31 +1,11 @@
 #!/usr/bin/env python3
 """One ot_host process: OT on 54322/54323 + central_link (18765).
 
-Compose starts this unit with `network_mode: service:miot_central`, so
-listeners are in the hub netns. Default is mock_ot (tests / no vendor
-binary). `XH_VENDOR_OT=1` plus the musl miio_client replaces mock_ot so
-central_service `_sync.device_get_cert` hits Xiaomi cloud (official 备).
-central_link stays on 127.0.0.1:18765. Nothing here binds 8086 or 18883.
-
-Lifecycle: this is typically PID 1 in its container. PID 1 gets no default
-signal disposition, so without an explicit handler SIGTERM is ignored and
-`docker stop` blocks for the full grace period before SIGKILL. We install
-handlers that flip a stop event, so the supervisor loop returns promptly and
-the process exits 0 on a normal stop. On the way out we explicitly close each
-worker and join the threads (bounded wait) instead of relying on process
-teardown to reclaim the ports.
-
-Nothing here is allowed to end in a traceback. A worker that cannot even be
-imported (a stale XIAOMIHUB_LIB, a junk value in an env var it reads at import)
-or a thread that cannot be started is logged and becomes exit 1, and the
-shutdown path runs on every exit — including the failure ones, where the other
-worker is already holding a port. A second stop signal escalates: the stop path
-calls each worker's close() synchronously, so a closer that blocks is the one
-thing that could still outlast the container's grace period.
-
-mock_ot.main raises SystemExit on bind/config failures; running it inside
-a worker thread catches that and logs one line so the supervisor exits 1
-cleanly without printing a traceback.
+Compose runs this unit with `network_mode: service:miot_central` (default:
+`mock_ot`; `XH_VENDOR_OT=1` switches to musl `miio_client` + `helper_client`).
+As container PID 1, it installs SIGTERM/SIGINT handlers that flip a stop event,
+closes every worker explicitly, joins threads with a bounded timeout, and logs
+import or startup failures as exit 1 without tracebacks.
 """
 from __future__ import annotations
 
@@ -97,41 +77,33 @@ def _escalate(signum: int) -> None:
 
 
 def _install_signal_handlers(stop: threading.Event) -> None:
-    """Flip `stop` on SIGTERM/SIGINT. No-op off the main thread (e.g. tests).
-
-    A repeat of the same signal means the sender is still waiting on a stop we
-    already started, so it escalates instead of being swallowed.
-    """
+    """Set `stop` on SIGTERM/SIGINT, escalating on a repeat signal."""
     def _handler(signum, _frame):
         if stop.is_set():
             _escalate(signum)
             return
         stop.set()
 
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        try:
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, _handler)
-        except (ValueError, OSError):  # not the main thread; caller handles exit
-            pass
+    except (ValueError, OSError):  # not the main thread; caller handles exit
+        pass
 
 
 def _supervise(workers, stop: threading.Event, *, poll: float = 1.0) -> int:
-    """Run workers until one dies (exit 1) or a stop signal arrives (exit 0)."""
+    """Run workers until one exits (exit 1) or a stop signal arrives (exit 0)."""
     if stop.is_set():
-        # The signal landed between the handler being installed and here.
-        # Starting the workers now means binding 54322/54323 and 18765 only
-        # for the shutdown below to take them back, and both workers have to
-        # race their own close() to do it safely.
         log("stop signal arrived before startup; not starting the workers")
         return 0
-    for t in workers:
-        try:
-            t.start()
-        except RuntimeError as exc:  # out of threads / already started
-            log(f"cannot start {t.name}: {exc}")
-            return 1
-    # stop.wait returns True once a signal set the event; until then it blocks
-    # for `poll` seconds so a dead worker is noticed within one interval.
+    cur = None
+    try:
+        for cur in workers:
+            cur.start()
+    except RuntimeError as exc:  # out of threads / already started
+        name = cur.name if cur is not None else "worker"
+        log(f"cannot start {name}: {exc}")
+        return 1
     while not stop.wait(poll):
         for t in workers:
             if not t.is_alive():
@@ -141,21 +113,17 @@ def _supervise(workers, stop: threading.Event, *, poll: float = 1.0) -> int:
     return 0
 
 
-def _shutdown(workers, closers, *, timeout: float = 5.0) -> None:
-    """Release worker sockets explicitly, then join the threads (bounded).
+def _safe_close(close) -> None:
+    try:
+        close()
+    except Exception as exc:
+        log(f"close failed: {exc}")
 
-    The workers are daemon threads, so the process would exit regardless; the
-    explicit close() makes the TCP ports free deterministically and lets each
-    worker run its own cleanup path instead of being killed mid-accept. A worker
-    that still has not returned when the deadline passes is logged and left to
-    die with the process. Threads that were never started (due to startup
-    failures) are skipped because joining an unstarted thread raises.
-    """
+
+def _shutdown(workers, closers, *, timeout: float = 5.0) -> None:
+    """Invoke worker closers to release sockets, then join started threads up to `timeout`."""
     for close in closers:
-        try:
-            close()
-        except Exception as exc:
-            log(f"close failed: {exc}")
+        _safe_close(close)
     deadline = time.monotonic() + timeout
     for t in workers:
         if not t.is_alive():
@@ -189,14 +157,7 @@ def vendor_ot_wanted() -> bool:
 
 
 def _bindlocal_wanted() -> bool:
-    """True unless XH_MIIO_BINDLOCAL explicitly disables the 127.0.0.1 preload.
-
-    OrbStack/Docker host-network containers need libbindlocal54321.so so
-    miio_client does not steal host 0.0.0.0:54321. Isolated containers (such as
-    Apple container microVMs) can disable it with XH_MIIO_BINDLOCAL=0 so
-    miio_client's UDP socket can both send outbound OT packets and receive
-    published LAN :54321/udp traffic cleanly.
-    """
+    """True unless XH_MIIO_BINDLOCAL explicitly disables the 127.0.0.1 preload."""
     flag = (os.environ.get("XH_MIIO_BINDLOCAL") or "").strip().lower()
     return flag not in ("0", "false", "no", "off")
 
@@ -334,11 +295,7 @@ class _CloudOfflineWatchdog:
 
 
 def _watch_proc(proc, stop: threading.Event, name: str) -> None:
-    """Log when the child exits. Blocks in waitpid: no timer wake-ups.
-
-    A requested stop is not noticed here; both callers run _stop_proc() as
-    soon as they stop, which ends the child and so releases this wait.
-    """
+    """Block in waitpid and log unexpected exits; _stop_proc() unblocks on stop."""
     if stop.is_set():
         return
     try:
@@ -477,7 +434,7 @@ def _call(fn, name: str) -> None:
         code = exc.code
         if code not in (0, None):
             log(f"{name} exited {code}")
-    except Exception as exc:  # noqa: BLE001 - PID 1 must not exit with a traceback
+    except Exception as exc:  # PID 1 must not exit with a traceback
         log(f"{name} failed: {exc.__class__.__name__}: {exc}")
 
 
@@ -491,13 +448,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     stop = threading.Event()
     _install_signal_handlers(stop)
-    # Imported here (not at module top) so the socket-bound workers are only
-    # pulled in when actually running; keeps this module cheap to import/test.
-    # Their module bodies read the environment and hub.yaml, so an import can
-    # fail for reasons that have nothing to do with the code being missing.
-    #
-    # Compose mounts run.py + mock_ot.py + central_link.py in one directory
-    # (/app). Tests load this file from ot/, with central_link.py in lan/.
+    # Import workers lazily so importing ot/run.py stays cheap and test-safe.
     here = Path(__file__).resolve().parent
     for extra in (here, here.parent / "lan", here.parent / "lib"):
         path = str(extra)
@@ -510,7 +461,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         import central_link
         import centralctl_peer
-    except Exception as exc:  # noqa: BLE001 - PID 1 must not exit with a traceback
+    except Exception as exc:  # PID 1 must not exit with a traceback
         log(f"cannot start: worker import failed: {exc.__class__.__name__}: {exc}")
         return 1
 
@@ -525,7 +476,7 @@ def main(argv: list[str] | None = None) -> int:
     if vendor_ot_wanted():
         try:
             import helper_client
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             log(f"cannot start: helper_client import failed: {exc.__class__.__name__}: {exc}")
             return 1
         closers.insert(0, helper_client.close)
@@ -569,13 +520,13 @@ def main(argv: list[str] | None = None) -> int:
                         daemon=True,
                     )
                 )
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 log(f"miio_spec_responder skipped: {exc.__class__.__name__}: {exc}")
         workers = tuple(worker_list)
     else:
         try:
             import mock_ot
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             log(f"cannot start: mock_ot import failed: {exc.__class__.__name__}: {exc}")
             return 1
         log("starting mock_ot + central_link + centralctl_peer")
@@ -595,12 +546,10 @@ def main(argv: list[str] | None = None) -> int:
     rc = 1
     try:
         rc = _supervise(workers, stop)
-    except Exception as exc:  # noqa: BLE001 - see the import guard above
+    except Exception as exc:  # see the import guard above
         log(f"supervisor failed: {exc.__class__.__name__}: {exc}")
     finally:
         _stop_proc(miio_proc)
-        # Runs on the failure paths too: a worker that is still alive owns
-        # 54322/54323 or 18765 until it is closed.
         _shutdown(workers, tuple(closers))
     log(f"exit {rc}")
     return rc

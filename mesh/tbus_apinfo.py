@@ -13,8 +13,6 @@ Non-loopback CAP:784 requires `lan_plane.cab_meshd_join` like mqtt_whc.
 from __future__ import annotations
 
 import json
-import math
-import os
 import socket
 import sys
 import threading
@@ -26,7 +24,7 @@ for _p in (str(_ROOT), str(_ROOT / "lib")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from mesh.backends.tbus_ubus import (  # noqa: E402
+from mesh.backends.tbus_ubus import (
     MSG_HELLO,
     MSG_INVOKE,
     UBUS_ATTR_DATA,
@@ -41,27 +39,29 @@ from mesh.backends.tbus_ubus import (  # noqa: E402
     encode_msg,
     read_message,
 )
-from mesh.backends.xiaomi_cab import (  # noqa: E402
+from mesh.backends.xiaomi_cab import (
     offline_mode,
     safe_timeout,
 )
-from loglimit import RateLimitedLog, flush_all, write_line  # noqa: E402
-from net import tcp_splice  # noqa: E402
-import lanplane  # noqa: E402
+from loglimit import RateLimitedLog, flush_all, write_line
+from net import tcp_splice
+import lanplane
 
-from mesh.mqtt_whc import (  # noqa: E402
+from mesh.mqtt_whc import (
     CHANNEL,
     HARDWARE,
     VERSION,
     _ROUTER_NAME_PLAIN,
+    _clamped_float_env,
     load_optional_did as load_optional_did,
     load_optional_dinfo,
     report_did,
     validate_connect_target,
 )
-from mesh.tbus_netapi import (  # noqa: E402
+from mesh.tbus_netapi import (
     DEFAULT_PORT,
     NetapiIdentity,
+    _close_quietly,
     load_identity,
 )
 
@@ -101,21 +101,7 @@ def apinfo_timeout(value: object = None) -> float:
 
 def apinfo_period(value: object = None) -> float:
     """Repeat interval in [1, 60] seconds. Default 3. Env `XH_TBUS_APINFO_S`."""
-    if value is None:
-        raw = os.environ.get(_PERIOD_ENV, DEFAULT_PERIOD_S)
-    else:
-        raw = value
-    try:
-        seconds = float(raw)
-    except (TypeError, ValueError, OverflowError):
-        return DEFAULT_PERIOD_S
-    if not math.isfinite(seconds):
-        return DEFAULT_PERIOD_S
-    if seconds < MIN_PERIOD_S:
-        return MIN_PERIOD_S
-    if seconds > MAX_PERIOD_S:
-        return MAX_PERIOD_S
-    return seconds
+    return _clamped_float_env(value, _PERIOD_ENV, DEFAULT_PERIOD_S, MIN_PERIOD_S, MAX_PERIOD_S)
 
 
 def hw_mac(identity: NetapiIdentity) -> str:
@@ -224,6 +210,15 @@ def open_connection(
     return raw, True
 
 
+def _send_after_hello(conn, payload: bytes) -> None:
+    hello = read_message(conn)
+    if hello is None:
+        raise RuntimeError("tbus apinfo: no HELLO")
+    if hello.type != MSG_HELLO:
+        raise RuntimeError("tbus apinfo: expected HELLO")
+    conn.sendall(payload)
+
+
 def send_once(
     identity: NetapiIdentity,
     *,
@@ -243,18 +238,10 @@ def send_once(
         host=host, port=port, timeout=timeout, sock=sock, resolved_target=resolved_target
     )
     try:
-        hello = read_message(conn)
-        if hello is None:
-            raise RuntimeError("tbus apinfo: no HELLO")
-        if hello.type != MSG_HELLO:
-            raise RuntimeError("tbus apinfo: expected HELLO")
-        conn.sendall(payload)
+        _send_after_hello(conn, payload)
     finally:
         if owned:
-            try:
-                conn.close()
-            except OSError:
-                pass
+            _close_quietly(conn)
 
 
 def run_loop(
@@ -281,6 +268,7 @@ def run_loop(
         if did is None:
             did = d_did
     interval = apinfo_period(period)
+    budget = apinfo_timeout(timeout)
     frame = encode_trafficd_invoke(identity, sn=sn, bound=bound, did=did)
     injected = sock
     failures = 0
@@ -292,11 +280,7 @@ def run_loop(
     def _close_live() -> None:
         nonlocal live_conn, live_target
         c, live_conn, live_target = live_conn, None, None
-        if c is not None:
-            try:
-                c.close()
-            except OSError:
-                pass
+        _close_quietly(c)
 
     try:
         while not stop.is_set():
@@ -326,17 +310,9 @@ def run_loop(
                             host=host, port=port, timeout=timeout, resolved_target=cached_target
                         )
                         try:
-                            hello = read_message(conn)
-                            if hello is None:
-                                raise RuntimeError("tbus apinfo: no HELLO")
-                            if hello.type != MSG_HELLO:
-                                raise RuntimeError("tbus apinfo: expected HELLO")
-                            conn.sendall(frame)
+                            _send_after_hello(conn, frame)
                         except BaseException:
-                            try:
-                                conn.close()
-                            except OSError:
-                                pass
+                            _close_quietly(conn)
                             raise
                         live_conn = conn
                         live_target = cached_target
@@ -351,7 +327,7 @@ def run_loop(
                             pass
                         finally:
                             if live_conn is not None:
-                                live_conn.settimeout(float(timeout) if isinstance(timeout, (int, float)) and timeout > 0 else 5.0)
+                                live_conn.settimeout(budget)
                         live_conn.sendall(frame)
                 if failures >= 3:
                     log(f"CAP:784 succeeds again after {failures} failure(s)")

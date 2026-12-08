@@ -15,6 +15,7 @@ pure-native / ~95 MB PSS with full de-shelled central_software_pack, zero nginx)
 from __future__ import annotations
 
 import atexit
+import contextlib
 import errno
 import gc
 import os
@@ -31,13 +32,13 @@ for _p in (ROOT / "lib", ROOT / "ot", ROOT / "lan", ROOT / "luci", ROOT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from loglimit import LogFileCap as StderrLogCap, write_line as _write_line  # noqa: E402
-from net import tcp_splice, wake_loop  # noqa: E402
+from loglimit import LogFileCap as StderrLogCap, write_line as _write_line
+from net import tcp_splice, wake_loop
+import safeio
 
 USAGE = """usage: supervisor.py   (takes no arguments)
 Unified single-process supervisor for XiaomiHub."""
 _HELP_WORDS = ("-h", "--help", "help")
-_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
 _UDP_LISTEN_PORT = 15432
 _UDP_TARGET_PORT = 54321
 _UDP_IDLE_TTL_S = 30.0
@@ -105,10 +106,8 @@ class UdpLanRelay:
         entry = self._peers.pop(peer, None)
         if entry is not None:
             if sel is not None:
-                try:
+                with contextlib.suppress(Exception):
                     sel.unregister(entry[0])
-                except Exception:
-                    pass
             tcp_splice.close_sock(entry[0])
 
     def _prune(self, sel: selectors.BaseSelector, now: float) -> None:
@@ -117,15 +116,12 @@ class UdpLanRelay:
             self._drop_peer(sel, p)
 
     def close(self) -> None:
-        """Ask `serve` to stop. The serving thread closes the sockets itself: closing
-        the wake pipe from here would hide the wake byte from its select()."""
+        """Ask `serve` to stop; the serving thread closes the wake pipe and sockets."""
         with self._state:
             self._closing = True
             serving = self._serving
-        try:
+        with contextlib.suppress(OSError):
             self._wake_w.send(b"\x01")
-        except OSError:
-            pass
         if not serving:
             self._release()
 
@@ -186,10 +182,8 @@ class UdpLanRelay:
                                     oldest = min(self._peers, key=lambda k: self._peers[k][1])
                                     self._drop_peer(sel, oldest)
                                 us = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                                try:
+                                with contextlib.suppress(OSError):
                                     us.bind((self.sidecar_ip, 0))
-                                except OSError:
-                                    pass
                                 us.setblocking(False)
                                 try:
                                     sel.register(us, selectors.EVENT_READ, data=peer)
@@ -200,10 +194,8 @@ class UdpLanRelay:
                             else:
                                 us = entry[0]
                                 self._peers[peer] = (us, now)
-                            try:
+                            with contextlib.suppress(OSError):
                                 us.sendto(payload, (self.sidecar_ip, self.target_port))
-                            except OSError:
-                                pass
                     else:
                         owner = key.data
                         us = key.fileobj  # type: ignore[assignment]
@@ -218,19 +210,15 @@ class UdpLanRelay:
                                 break
                             if owner in self._peers:
                                 self._peers[owner] = (us, now)
-                                try:
+                                with contextlib.suppress(OSError):
                                     sock.sendto(payload, owner)
-                                except OSError:
-                                    pass
                 if self._peers and (now - last_prune >= 15.0):
                     self._prune(sel, now)
                     last_prune = now
         finally:
             if sel is not None:
-                try:
+                with contextlib.suppress(Exception):
                     sel.close()
-                except Exception:
-                    pass
             tcp_splice.close_sock(sock)
             with self._state:
                 self._serving = False
@@ -266,15 +254,12 @@ class CentralTcpSplice:
         self.listening = threading.Event()
 
     def close(self) -> None:
-        """Ask `serve` to stop. The serving thread closes the sockets itself: closing
-        the wake pipe from here would hide the wake byte from its select()."""
+        """Ask `serve` to stop; the serving thread closes the wake pipe and sockets."""
         with self._state:
             self._closing = True
             serving = self._serving
-        try:
+        with contextlib.suppress(OSError):
             self._wake_w.send(b"\x01")
-        except OSError:
-            pass
         if not serving:
             self._release()
 
@@ -382,10 +367,8 @@ class CentralTcpSplice:
                         raise
         finally:
             if sel is not None:
-                try:
+                with contextlib.suppress(Exception):
                     sel.close()
-                except Exception:
-                    pass
             tcp_splice.close_sock(srv)
             with self._state:
                 self._serving = False
@@ -432,17 +415,23 @@ class _OrphanZombieReaper:
                 current.add(pid)
         reaped = 0
         for pid in list(self._seen & current):
-            try:
-                wpid, _ = os.waitpid(pid, os.WNOHANG)
-                if wpid == pid:
-                    reaped += 1
-                    current.discard(pid)
-            except ChildProcessError:
-                current.discard(pid)
-            except OSError:
-                pass
+            reaped += self._reap_one(pid, current)
         self._seen = current
         return reaped
+
+    @staticmethod
+    def _reap_one(pid: int, current: set[int]) -> int:
+        try:
+            wpid, _ = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            current.discard(pid)
+            return 0
+        except OSError:
+            return 0
+        if wpid == pid:
+            current.discard(pid)
+            return 1
+        return 0
 
 
 def log_cap_for_stderr(environ, fd: int = 2) -> "StderrLogCap | None":
@@ -492,12 +481,12 @@ def install_ram_log(environ, fd: int = 1, paths=_RAM_LOG_PATHS):
     if cap is None:
         return None, None
     try:
-        import loglines  # noqa: E402
+        import loglines
 
         root_dir = (environ.get("XIAOMIHUB_ROOT") or "").strip()
         disk_log = os.path.join(root_dir, "data", "log", "apple-supervisor.log") if root_dir else None
         _ring, _server, uninstall = loglines.install(disk_log, ring_maxlen=0)
-    except Exception as exc:  # noqa: BLE001 - logging must never stop PID 1
+    except Exception as exc:  # logging must never stop PID 1
         _write_line(sys.stderr, f"[supervisor] ram log not installed: {type(exc).__name__}: {exc}\n")
         return cap, None
     try:
@@ -506,7 +495,7 @@ def install_ram_log(environ, fd: int = 1, paths=_RAM_LOG_PATHS):
             _CRASH_FILE = sys.stderr
             os.dup2(fd, 2)
             cap.alias_fds = (2,)
-    except Exception as exc:  # noqa: BLE001 - never raises: fd 2 stays on the disk log
+    except Exception as exc:  # never raises: fd 2 stays on the disk log
         _write_line(sys.stderr, f"[supervisor] crash log not redirected: {type(exc).__name__}: {exc}\n")
     return cap, uninstall
 
@@ -529,7 +518,7 @@ def _run_worker(
             if failed is not None:
                 failed.set()
             stop.set()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log(f"{name} failed: {type(exc).__name__}: {exc}")
         if fatal:
             if failed is not None:
@@ -562,17 +551,15 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
     os.environ.setdefault("LUCI_BIND", "0.0.0.0")
     os.environ.setdefault("XH_TBUS_BIND", "0.0.0.0")
     os.environ.setdefault("XH_TBUS_PORT", "784")
-    try:
+    with contextlib.suppress(ValueError, RuntimeError):
         threading.stack_size(256 * 1024)
-    except (ValueError, RuntimeError):
-        pass
 
-    import hubconf  # noqa: E402
-    import lanplane  # noqa: E402
-    import luci_shim  # noqa: E402
-    import ot.run as ot_run  # noqa: E402
+    import hubconf
+    import lanplane
+    import luci_shim
+    import ot.run as ot_run
 
-    linux_host_mode = (os.environ.get("XH_LINUX_HOST_MODE") or "").strip().lower() in _TRUE_FLAGS
+    linux_host_mode = safeio.env_flag("XH_LINUX_HOST_MODE")
 
     stop: threading.Event = wake_loop.WakeableEvent()
     failed = threading.Event()
@@ -581,10 +568,8 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
         stop.set()
 
     for sig in (signal.SIGTERM, signal.SIGINT):
-        try:
+        with contextlib.suppress(ValueError):
             signal.signal(sig, _on_sig)
-        except ValueError:
-            pass
 
     def _close_if_loaded(mod_name: str) -> None:
         mod = sys.modules.get(mod_name)
@@ -642,8 +627,8 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
     try:
         # 1. OT plane (real aarch64 miio_client + helper + spec responder, or mock_ot)
         if ot_run.vendor_ot_wanted():
-            import ble_config  # noqa: E402
-            import helper_client  # noqa: E402
+            import ble_config
+            import helper_client
 
             closers.append(helper_client.close)
             if not ble_config.load_config().get("offline_mode"):
@@ -669,7 +654,7 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
                 )
             )
             if ot_run._spec_responder_wanted():
-                import miio_spec_responder  # noqa: E402
+                import miio_spec_responder
 
                 closers.append(miio_spec_responder.close)
                 threads.append(
@@ -682,7 +667,7 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
                 )
             log("ot plane started (vendor miio_client + helper + spec_responder)")
         else:
-            import mock_ot  # noqa: E402
+            import mock_ot
 
             closers.append(mock_ot.close)
             threads.append(
@@ -698,7 +683,7 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
 
         # Only start standalone :18765 central_link when native Geek UI (:18086) is disabled.
         if geek_port <= 0:
-            import central_link  # noqa: E402
+            import central_link
 
             closers.append(central_link.close)
             threads.append(
@@ -709,8 +694,8 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
                     daemon=True,
                 )
             )
-        if (os.environ.get("XH_NATIVE_OTA_HANDLER") or "").strip().lower() not in _TRUE_FLAGS:
-            import centralctl_peer  # noqa: E402
+        if not safeio.env_flag("XH_NATIVE_OTA_HANDLER"):
+            import centralctl_peer
 
             closers.append(centralctl_peer.close)
             threads.append(
@@ -735,9 +720,9 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
 
         # 3. WHC Mesh RE plane (tbus :784 + MQTT WHC :8883 + tbus_apinfo)
         if lanplane.open_gate("cab_meshd_join"):
-            from mesh.mqtt_whc import start_mqtt_thread  # noqa: E402
-            from mesh.tbus_apinfo import start_apinfo_thread  # noqa: E402
-            from mesh.tbus_netapi import NetapiServer, load_identity  # noqa: E402
+            from mesh.mqtt_whc import start_mqtt_thread
+            from mesh.tbus_apinfo import start_apinfo_thread
+            from mesh.tbus_netapi import NetapiServer, load_identity
 
             try:
                 mesh_server = NetapiServer(identity=load_identity())
@@ -754,13 +739,13 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
                     started_threads.append(mqtt_th)
                 started_threads.append(start_apinfo_thread(stop))
                 log(f"mesh RE plane started (tbus {mesh_server.bind_host}:{mesh_server.port} + mqtt_whc)")
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 log(f"mesh RE plane skipped: {type(exc).__name__}: {exc}")
 
         # 4. Central hub plane: full official central_software_pack (Secondary sync + Primary failover)
         #    when vendor rootfs is available, else lightweight passive mTLS backup client.
         if linux_host_mode and lanplane.enabled():
-            import linux_mdns  # noqa: E402
+            import linux_mdns
 
             threads.append(
                 threading.Thread(
@@ -772,17 +757,17 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
             )
             log("linux_mdns started (in-process mDNS auto-negotiator)")
 
-        import ble_config as _ble_cfg  # noqa: E402
+        import ble_config as _ble_cfg
 
         _bcfg = _ble_cfg.load_config()
         _off_pri = bool(_bcfg.get("offline_mode") and _bcfg.get("offline_standalone_primary"))
         pack_active = False
         if ot_run.vendor_ot_wanted() or _off_pri:
-            import central_pack_runtime  # noqa: E402
+            import central_pack_runtime
 
             pack_active = central_pack_runtime.is_available(allow_offline_primary=_off_pri)
         if pack_active:
-            import dnssd_bridge  # noqa: E402  (only a running pack needs it)
+            import dnssd_bridge  # only a running pack needs it
 
             closers.append(dnssd_bridge.close)
             threads.append(
@@ -803,7 +788,7 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
             )
             log("central_pack_runtime started (official fileSync + hotDataSync + Primary failover)")
         elif lanplane.open_gate("allow_secondary") and not lanplane.open_gate("allow_primary") and not lanplane.flag("mosquitto_18883"):
-            import central_secondary  # noqa: E402
+            import central_secondary
 
             threads.append(
                 threading.Thread(
@@ -815,12 +800,11 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
             )
             log("central_secondary started (mTLS backup client)")
 
-        default_splice = "0" if pack_active else "1"
-        want_splice = (os.environ.get("XH_ENABLE_MQTT_SPLICE") or default_splice).strip().lower() in _TRUE_FLAGS
+        want_splice = safeio.env_flag("XH_ENABLE_MQTT_SPLICE", default=not pack_active)
         raw_mqtt_port = str(hubconf.get("local.mqtt_lan_port", "18883") or "18883").strip()
         mqtt_port = int(raw_mqtt_port) if raw_mqtt_port.isascii() and raw_mqtt_port.isdigit() else 18883
         if want_splice and not lanplane.flag("mosquitto_18883") and 1 <= mqtt_port <= 65535:
-            import central_secondary  # noqa: E402
+            import central_secondary
 
             splice = CentralTcpSplice(central_secondary.resolve_primary_endpoint, listen_port=mqtt_port)
             closers.append(splice.close)
@@ -842,7 +826,7 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
         if lanplane.open_gate("miio_udp_54321"):
             if linux_host_mode:
                 if not ot_run.vendor_ot_wanted():
-                    import miio_lan  # noqa: E402
+                    import miio_lan
 
                     closers.append(miio_lan.close)
                     threads.append(
@@ -867,7 +851,7 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
                 )
 
         # 6. In-container OTA rootfs swap watcher (Linux Docker / HAOS only; lazy-imports tarfile/ota on request)
-        want_ota = (os.environ.get("XH_OTA_APPLY") or "1").strip().lower() in _TRUE_FLAGS
+        want_ota = safeio.env_flag("XH_OTA_APPLY", default=True)
         if linux_host_mode and want_ota:
             data_dir = Path((os.environ.get("XH_DATA_DIR") or "/data").strip() or "/data")
             rootfs_dir = Path((os.environ.get("XH_MIOT_ROOTFS") or str(data_dir / "miot_rootfs")).strip())
@@ -878,7 +862,7 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
                 ota_req = ext_dir / "ota-apply.request"
                 while not stop.is_set():
                     if ota_req.exists() or ota_req.is_symlink():
-                        import linux_ota_apply  # noqa: E402
+                        import linux_ota_apply
 
                         linux_ota_apply.watch_forever(stop, data_dir, rootfs_dir, ext_dir)
                         return
@@ -895,7 +879,7 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
 
         # 7. Native Geek UI + /centrallinkws/ HTTP server (zero nginx process)
         if geek_port > 0:
-            import geek_ui  # noqa: E402
+            import geek_ui
 
             closers.append(geek_ui.close)
             threads.append(
@@ -908,12 +892,9 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
             )
 
         # 8. MiBeacon BLE broadcast gateway + experimental Mesh 2.0 GATT Proxy
-        ble_offline = any(
-            (os.environ.get(k) or "").strip().lower() in _TRUE_FLAGS
-            for k in ("XH_OFFLINE", "XH_BLE_GATEWAY_OFFLINE")
-        )
+        ble_offline = safeio.is_offline_env("XH_BLE_GATEWAY_OFFLINE")
         if not ble_offline:
-            import ble_gateway  # noqa: E402
+            import ble_gateway
 
             closers.append(ble_gateway.close)
             threads.append(
@@ -930,7 +911,7 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
                     while not stop.is_set():
                         cur = _ble_cfg.load_config()
                         if cur.get("enabled") or cur.get("mesh_enabled"):
-                            import ble_scanner  # noqa: E402
+                            import ble_scanner
 
                             return ble_scanner.serve_forever(stop)
                         stop.wait(5.0)
@@ -945,10 +926,8 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
                     )
                 )
 
-        try:
+        with contextlib.suppress(ValueError, AttributeError):
             gc.set_threshold(5000, 20, 20)
-        except (ValueError, AttributeError):
-            pass
         for t in threads:
             t.start()
         # Let worker threads finish binding & singleton setup before freezing permanent objects.
@@ -965,15 +944,11 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
         stop.set()
         ot_run._stop_proc(miio_proc_box[0])
         for fn in closers:
-            try:
+            with contextlib.suppress(Exception):
                 fn()
-            except Exception:
-                pass
         if mesh_server is not None:
-            try:
+            with contextlib.suppress(Exception):
                 mesh_server.close()
-            except Exception:
-                pass
         for t in (*threads, *started_threads):
             if t.ident is not None:  # a start-up failure leaves some never started
                 t.join(timeout=2.0)

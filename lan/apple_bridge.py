@@ -1,20 +1,16 @@
 #!/usr/bin/env python3
-"""Host-side LAN bridge for Apple `container` (192.168.1.206 <-> 127.0.0.1).
+"""Host-side LAN bridge for Apple ``container`` (192.168.1.206 <-> 127.0.0.1).
 
-Apple `container` v1.7.1 port publishing reliably forwards loopback
-(127.0.0.1:PORT) into the microVM, while non-loopback host bindings drop
-external packets. This small stdlib-only daemon binds the configured
-`local.host` IPv4 (192.168.1.206, never 0.0.0.0 or the production CAP) and
-forwards:
-  - UDP local.host:54321  <-> 127.0.0.1:54321  (when lan_plane.miio_udp_54321)
-  - TCP local.host:18883  <-> 127.0.0.1:18883  (when not lan_plane.mosquitto_18883)
-
-Binding local.host explicitly (rather than 0.0.0.0) also guarantees UDP
-replies carry source IP 192.168.1.206 on multi-homed macOS interfaces.
+Binds configured ``local.host`` IPv4 (never 0.0.0.0 or the production CAP)
+so Apple ``container`` port forwarding receives external traffic and UDP
+replies keep source IP ``local.host`` on multi-homed macOS interfaces:
+  - UDP local.host:54321 <-> 127.0.0.1:15432 (when lan_plane.miio_udp_54321)
+  - TCP local.host:18883 <-> 127.0.0.1:18884 (when not lan_plane.mosquitto_18883)
 Never logs payloads or secrets.
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import os
 import selectors
@@ -25,22 +21,21 @@ import threading
 import time
 from pathlib import Path
 
-
-def _env_dir(name: str) -> str:
-    return (os.environ.get(name) or "").strip()
-
-
-ROOT = Path(_env_dir("XIAOMIHUB_ROOT") or Path(__file__).resolve().parents[1])
-for _p in (ROOT / "lib", ROOT / "lan", ROOT):
+_BASE_ROOT = Path(__file__).resolve().parents[1]
+_INIT_ROOT = Path((os.environ.get("XIAOMIHUB_ROOT") or "").strip() or _BASE_ROOT)
+for _p in (_INIT_ROOT / "lib", _INIT_ROOT / "lan", _INIT_ROOT):
     s = str(_p)
     if s not in sys.path:
         sys.path.insert(0, s)
 
+import lanplane
+import safeio
 from hubconf import get
 from identity_store import is_production_host
 from loglimit import RateLimitedLog, flush_all, write_line
-import lanplane
-from net import tcp_splice, wake_loop  # noqa: E402
+from net import tcp_splice, wake_loop
+
+ROOT = safeio.repo_root(_BASE_ROOT)
 
 LOOPBACK = "127.0.0.1"
 DEFAULT_LAN_IP = "192.168.1.206"
@@ -86,7 +81,7 @@ def _valid_lan_ip(raw: object) -> str:
 
 def resolve_bind_ip(override: object = None) -> str:
     raw = override if override is not None else (
-        _env_dir("XH_APPLE_BRIDGE_BIND") or get("local.host", DEFAULT_LAN_IP)
+        (os.environ.get("XH_APPLE_BRIDGE_BIND") or "").strip() or get("local.host", DEFAULT_LAN_IP)
     )
     ip = _valid_lan_ip(raw)
     if not ip:
@@ -94,8 +89,7 @@ def resolve_bind_ip(override: object = None) -> str:
     return ip
 
 
-def _close_sock(sock: socket.socket | None) -> None:
-    tcp_splice.close_sock(sock)
+_close_sock = tcp_splice.close_sock
 
 
 class TcpBridge:
@@ -295,7 +289,7 @@ class UdpBridge:
             self._sock.bind((bind_ip, listen_port))
             self._sock.setblocking(False)
         except OSError:
-            self._sock.close()
+            _close_sock(self._sock)
             self._wake.close()
             raise
         self.port = int(self._sock.getsockname()[1])
@@ -310,14 +304,9 @@ class UdpBridge:
         if entry is None:
             return
         usock, _ = entry
-        try:
+        with contextlib.suppress(Exception):
             self._sel.unregister(usock)
-        except Exception:
-            pass
-        try:
-            usock.close()
-        except OSError:
-            pass
+        _close_sock(usock)
 
     def _prune(self, now: float) -> None:
         stale = [p for p, (_, ts) in self._clients.items() if now - ts > UDP_IDLE_S]
@@ -340,7 +329,7 @@ class UdpBridge:
             usock.setblocking(False)
             self._sel.register(usock, selectors.EVENT_READ, data=peer)
         except OSError:
-            usock.close()
+            _close_sock(usock)
             return None
         self._clients[peer] = [usock, now]
         return usock
@@ -350,18 +339,11 @@ class UdpBridge:
             self._drop_client(peer)
         for reg in (self._sock, self._wake.r):
             if reg is not None:
-                try:
+                with contextlib.suppress(Exception):
                     self._sel.unregister(reg)
-                except Exception:
-                    pass
-        try:
+        with contextlib.suppress(Exception):
             self._sel.close()
-        except Exception:
-            pass
-        try:
-            self._sock.close()
-        except OSError:
-            pass
+        _close_sock(self._sock)
         self._wake.close()
 
     def close(self) -> None:
@@ -439,11 +421,8 @@ class UdpBridge:
             self._release()
 
 
-_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
-
-
 def _target_port(env_name: str, default: int) -> int:
-    raw = _env_dir(env_name)
+    raw = (os.environ.get(env_name) or "").strip()
     if raw and raw.isascii() and raw.isdigit() and 1 <= int(raw) <= 65535:
         return int(raw)
     return default
@@ -463,8 +442,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     want_udp = lanplane.open_gate("miio_udp_54321")
-    tcp_env = (_env_dir("XH_APPLE_BRIDGE_TCP") or "1").strip().lower()
-    want_tcp = (not lanplane.flag("mosquitto_18883")) and (tcp_env in _TRUE_FLAGS)
+    want_tcp = (not lanplane.flag("mosquitto_18883")) and safeio.env_flag("XH_APPLE_BRIDGE_TCP", default=True)
     if not want_udp and not want_tcp:
         log("both bridges disabled by hub.yaml gates; exiting")
         return 0
@@ -479,10 +457,8 @@ def main(argv: list[str] | None = None) -> int:
         stop.set()
 
     for sig in (signal.SIGTERM, signal.SIGINT):
-        try:
+        with contextlib.suppress(ValueError, OSError):
             signal.signal(sig, _on_sig)
-        except (ValueError, OSError):
-            pass
 
     failed = threading.Event()
 

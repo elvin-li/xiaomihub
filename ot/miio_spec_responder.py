@@ -35,7 +35,6 @@ _STOP_CHECK = 1.0
 _RECONNECT_SLEEP = 2.0
 _MAX_LINE = 64 * 1024
 _MAX_OS_RELEASE = 4096
-_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _PROGRESS_RE = re.compile(r"download progress:\s*(\d+)/")
 _OTA_LOCK = threading.Lock()
@@ -56,15 +55,15 @@ for _cand in _LIB_CANDIDATES:
             sys.path.insert(0, _cand)
         break
 
-from identity_store import (  # noqa: E402
+from identity_store import (
     IdentityStore,
     is_production_did,
     usable_root,
 )
-from loglimit import RateLimitedLog, flush_all, write_line  # noqa: E402
-from miio_info import _advertisable, advertise_ip, firmware_ver, production_gateway  # noqa: E402
-import safeio  # noqa: E402
-from net import tcp_splice, wake_loop  # noqa: E402
+from loglimit import RateLimitedLog, flush_all, write_line
+from miio_info import _advertisable, advertise_ip, firmware_ver, production_gateway
+import safeio
+from net import tcp_splice, wake_loop
 
 _SHUTDOWN = threading.Event()
 _ACTIVE_WAKE_LOCK = threading.Lock()
@@ -172,33 +171,57 @@ class SpecSession:
         return self._did_cached
 
     def _get_prop(self, did: str, siid: int, piid: int) -> dict:
-        base: dict = {"did": did, "siid": siid, "piid": piid}
         if siid == 2:
             if piid in (1, 2):
-                return {**base, "value": 0, "code": 0}
+                return {"did": did, "siid": siid, "piid": piid, "value": 0, "code": 0}
             if piid == 3:
-                return {**base, "value": 1, "code": 0}
+                return {"did": did, "siid": siid, "piid": piid, "value": 1, "code": 0}
             if piid == 20:
-                return {**base, "value": "[]", "code": 0}
+                return {"did": did, "siid": siid, "piid": piid, "value": "[]", "code": 0}
             if piid == 24:
-                return {**base, "value": self._rate_cfg, "code": 0}
+                return {"did": did, "siid": siid, "piid": piid, "value": self._rate_cfg, "code": 0}
         elif siid == 5:
             if piid == 1:
-                return {**base, "value": bool(self._led_on), "code": 0}
-        elif siid == 8:
-            if piid == 1:
-                return {**base, "value": _local_session_token(did), "code": 0}
-        return {**base, "code": -4001}
+                return {"did": did, "siid": siid, "piid": piid, "value": bool(self._led_on), "code": 0}
+        elif siid == 8 and piid == 1:
+            return {"did": did, "siid": siid, "piid": piid, "value": _local_session_token(did), "code": 0}
+        return {"did": did, "siid": siid, "piid": piid, "code": -4001}
 
     def _set_prop(self, did: str, siid: int, piid: int, value: object) -> dict:
-        base: dict = {"did": did, "siid": siid, "piid": piid}
         if siid == 5 and piid == 1 and isinstance(value, bool):
             self._led_on = value
-            return {**base, "code": 0}
+            return {"did": did, "siid": siid, "piid": piid, "code": 0}
         if siid == 2 and piid == 24 and isinstance(value, str):
             self._rate_cfg = value[:256]
-            return {**base, "code": 0}
-        return {**base, "code": -4001}
+            return {"did": did, "siid": siid, "piid": piid, "code": 0}
+        return {"did": did, "siid": siid, "piid": piid, "code": -4001}
+
+    def _handle_properties(self, req_id, params: object, local_did: str, *, is_set: bool) -> dict | None:
+        if not isinstance(params, list) or not params:
+            return None
+        out = []
+        tags = []
+        for item in params:
+            if not isinstance(item, dict):
+                continue
+            did = str(item.get("did") or "").strip()
+            siid = item.get("siid")
+            piid = item.get("piid")
+            if did != local_did or not isinstance(siid, int) or not isinstance(piid, int):
+                return None
+            if siid == 7:
+                # siid 7 belongs to miot_central (etc/config/miio_spec ignore=1)
+                return None
+            tags.append(f"{siid}.{piid}")
+            if is_set:
+                out.append(self._set_prop(did, siid, piid, item.get("value")))
+            else:
+                out.append(self._get_prop(did, siid, piid))
+        if not out:
+            return None
+        kind = "set_properties" if is_set else "get_properties"
+        _rpc_log(f"rx {kind} id={_safe(req_id)} props={','.join(tags[:8])}")
+        return {"id": req_id, "result": out}
 
     def reply_for(self, req: dict) -> dict | None:
         if not isinstance(req, dict):
@@ -214,51 +237,10 @@ class SpecSession:
             return None
 
         if method == "get_properties":
-            params = req.get("params")
-            if not isinstance(params, list) or not params:
-                return None
-            out = []
-            tags = []
-            for item in params:
-                if not isinstance(item, dict):
-                    continue
-                did = str(item.get("did") or "").strip()
-                siid = item.get("siid")
-                piid = item.get("piid")
-                if did != local_did or not isinstance(siid, int) or not isinstance(piid, int):
-                    return None
-                if siid == 7:
-                    # siid 7 belongs to miot_central (etc/config/miio_spec ignore=1)
-                    return None
-                tags.append(f"{siid}.{piid}")
-                out.append(self._get_prop(did, siid, piid))
-            if not out:
-                return None
-            _rpc_log(f"rx get_properties id={_safe(req_id)} props={','.join(tags[:8])}")
-            return {"id": req_id, "result": out}
+            return self._handle_properties(req_id, req.get("params"), local_did, is_set=False)
 
         if method == "set_properties":
-            params = req.get("params")
-            if not isinstance(params, list) or not params:
-                return None
-            out = []
-            tags = []
-            for item in params:
-                if not isinstance(item, dict):
-                    continue
-                did = str(item.get("did") or "").strip()
-                siid = item.get("siid")
-                piid = item.get("piid")
-                if did != local_did or not isinstance(siid, int) or not isinstance(piid, int):
-                    return None
-                if siid == 7:
-                    return None
-                tags.append(f"{siid}.{piid}")
-                out.append(self._set_prop(did, siid, piid, item.get("value")))
-            if not out:
-                return None
-            _rpc_log(f"rx set_properties id={_safe(req_id)} props={','.join(tags[:8])}")
-            return {"id": req_id, "result": out}
+            return self._handle_properties(req_id, req.get("params"), local_did, is_set=True)
 
         if method == "miIO.info":
             info = self._cached_dinfo()
@@ -346,7 +328,7 @@ def _extract_objects(buf: bytes) -> tuple[list[dict], bytes]:
 
 
 def _native_ota_enabled() -> bool:
-    return _env_dir("XH_NATIVE_OTA_HANDLER").lower() in _TRUE_FLAGS
+    return safeio.env_flag("XH_NATIVE_OTA_HANDLER")
 
 
 def _miot_rootfs() -> Path:
@@ -387,35 +369,22 @@ def read_central_pack_version(os_release: Path | tuple[Path, ...] | None = None)
 
 def _send_ot_rpc(host: str, port: int, body: dict) -> None:
     try:
-        s = socket.create_connection((host, port), timeout=3.0)
-    except OSError:
-        return
-    try:
-        s.sendall(_encode(body))
+        with socket.create_connection((host, port), timeout=3.0) as sock:
+            sock.sendall(_encode(body))
     except OSError:
         pass
-    finally:
-        try:
-            s.close()
-        except OSError:
-            pass
 
 
 def _unix_sock_alive(path: Path) -> bool:
     if not path.exists():
         return False
-    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        probe.settimeout(0.5)
-        probe.connect(str(path))
-        return True
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.settimeout(0.5)
+            probe.connect(str(path))
+            return True
     except OSError:
         return False
-    finally:
-        try:
-            probe.close()
-        except OSError:
-            pass
 
 
 def _run_on_demand_ota(req: dict, host: str, port: int) -> None:
@@ -516,14 +485,14 @@ def _run_on_demand_ota(req: dict, host: str, port: int) -> None:
         rc = proc.wait(timeout=max(1.0, ota_deadline - time.monotonic()))
         if rc == 0:
             _send_ot_rpc(host, port, {"id": rpc_seq, "method": "props", "params": {"ota_state": "installing"}})
-            import centralctl_peer  # noqa: E402
+            import centralctl_peer
 
             dest = centralctl_peer.write_request("/data/ota_package.tar.xz")
             log(f"on-demand OTA verified; wrote {dest.name}")
         else:
             log(f"on-demand OTA failed rc={rc}")
             _send_ot_rpc(host, port, {"id": rpc_seq, "method": "props", "params": {"ota_state": "failed"}})
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log(f"on-demand OTA error: {type(exc).__name__}: {exc}")
         _send_ot_rpc(host, port, {"id": 92099, "method": "props", "params": {"ota_state": "failed"}})
     finally:
@@ -610,7 +579,8 @@ def serve_forever(
     with _ACTIVE_WAKE_LOCK:
         _ACTIVE_WAKE = wake
 
-    unbind_stop = lambda: None  # noqa: E731
+    def unbind_stop() -> None:
+        return None
     if stop is not _SHUTDOWN or threading.current_thread() is threading.main_thread():
         unbind_stop = wake_loop.bind_stop_wake(stop, wake.poke, name="miio-spec-stop")
     try:
@@ -665,7 +635,7 @@ def serve_forever(
                         break
                     if not chunk:
                         break
-                    buf += chunk
+                    buf = chunk if not buf else buf + chunk
                     if len(buf) > _MAX_LINE:
                         buf = b""
                         continue

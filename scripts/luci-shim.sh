@@ -6,49 +6,14 @@ ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib.sh"
 cd "$ROOT"
 
-# Resolve the shim port without requiring python3: a missing interpreter or a
-# broken hub.yaml falls back to the default instead of aborting under set -e.
-if command -v python3 >/dev/null 2>&1; then
-  PORT="$(xh_py local.luci_port 18088 2>/dev/null || echo 18088)"
-else
-  PORT=18088
-fi
-# The shim is loopback-only. A malformed port from hub.yaml could smuggle
-# another host into the URL (userinfo trick, e.g. "1@evil.com"), so anything
-# that is not a port falls back to the default and BASE stays 127.0.0.1.
-# `|| true` inside the substitution: the fallback is the value, not an error to
-# abort on under `set -e`.
-PORT="$(xh_port "$PORT" 18088 || true)"
+PORT="$(xh_luci_port)"
 BASE="http://127.0.0.1:$PORT/cgi-bin/luci"
 
 usage() {
   echo "usage: $0 start|stop|info|login"
 }
 
-# None of the four subcommands takes an argument, and only $1 was ever read, so
-# every word after it was dropped and the subcommand ran anyway:
-#
-#   * `luci-shim.sh stop --help` issued `docker compose stop sidecar` and
-#     printed "stopped" with exit 0 — the shim went down and the operator was
-#     answered as if they had asked for help;
-#   * `luci-shim.sh start typo` composed the shim up, and `login typo` went to
-#     the network with the admin password hash.
-#
-# scripts/xh refuses a second word before it dispatches here, but that guard
-# cannot see a direct call, and this script is one of the operator-facing
-# entrypoints the README documents by path. Same reason lan/miio_probe.py
-# re-checks the gate scripts/lan.sh has already checked: running the script
-# directly has to behave the same way.
-#
-# Same shape and same exit 2 as `argless` in scripts/lan.sh (added because
-# `xh lan stop --help` tore the LAN plane down), and still plain shell so help
-# answers on a box with no python3 or docker.
-#
-# The count, not `${1:-}`. That expansion reads a blank word as an absent
-# argument, so `scripts/luci-shim.sh start ""` still ran `docker compose up -d
-# sidecar` — and `xh luci start ""` is a usage error one layer up, so the two
-# readers of the same command line disagreed for exactly this spelling.
-argless() {  # $1 = subcommand name, rest = the args it was handed
+argless() {  # $1 = subcommand name, rest = args
   _sub="$1"
   shift
   if [ $# -eq 0 ]; then
@@ -62,11 +27,6 @@ argless() {  # $1 = subcommand name, rest = the args it was handed
   exit 2
 }
 
-# Check argument count rather than `${1:-start}` so an explicit empty string
-# `scripts/luci-shim.sh ""` is refused while zero arguments still defaults to start.
-#
-# An absent subcommand keeps meaning start, which is what the usage and the
-# README document. scripts/role.sh reads its slot this way for the same reason.
 if [ $# -eq 0 ]; then
   sub=start
 else
@@ -75,7 +35,6 @@ else
 fi
 
 case "$sub" in
-  # Help is plain shell: usage on stdout, exit 0, even without python3/docker.
   -h|--help|help) usage; exit 0 ;;
   start)
     argless start "$@"
@@ -93,47 +52,24 @@ case "$sub" in
     ;;
   stop)
     argless stop "$@"
-    # Without docker there is nothing to stop; keep it a clean no-op instead of
-    # tripping over "docker: command not found" under set -e.
     if ! command -v docker >/dev/null 2>&1; then
       echo "docker: not installed — nothing to stop (luci shim cannot be running)"
       exit 0
     fi
-    # Tolerate an already-gone container or a down daemon: stop is idempotent.
     docker compose stop sidecar 2>/dev/null || true
     echo "stopped"
     ;;
   info)
     argless info "$@"
-    # curl is what this subcommand *is*, and it was the one tool on this path
-    # with no preflight. Without it the substitution below failed with the
-    # shell's own "curl: not found" and the guard reported "luci shim not
-    # reachable at $BASE — start it with: $0 start" — a diagnosis of the wrong
-    # machine, and advice that cannot work: starting the shim does not install
-    # curl, so an operator who follows it watches `start` succeed and `info`
-    # keep failing.
-    #
-    # Exit 127 and the same shape as the two preflights beside it — `start`
-    # answers a missing docker with 127 and `login` a missing python3 with 127 —
-    # rather than the 1 this shared with a shim that really is down.
-    # scripts/status.sh splits the same two states for its own curl ("skipped
-    # (curl not installed)"), and up.sh, clean.sh and activate-identity.sh all
-    # separate "the tool is not installed" from "the thing is not running".
     if ! command -v curl >/dev/null 2>&1; then
       echo "curl not found — info needs it to reach the shim on 127.0.0.1:$PORT" >&2
       echo "install curl and retry; start/stop do not need it" >&2
       exit 127
     fi
-    # --noproxy '*' because curl routes 127.0.0.1 through an inherited
-    # http_proxy just as urllib does, so without it this loopback-only call
-    # went wherever that proxy points. Belt and braces on the URL too: no
-    # redirect is followed (-L is absent), so a 3xx cannot relocate it either.
     if ! BODY="$(curl -sS -m 4 --noproxy '*' "$BASE/api/xqsystem/init_info")"; then
       echo "luci shim not reachable at $BASE — start it with: $0 start" >&2
       exit 1
     fi
-    # Pretty-print when python3 is available; otherwise (or when the body is
-    # not JSON) print the raw response instead of dying in json.tool.
     if command -v python3 >/dev/null 2>&1; then
       printf '%s\n' "$BODY" | python3 -m json.tool 2>/dev/null || printf '%s\n' "$BODY"
     else
@@ -146,52 +82,18 @@ case "$sub" in
       echo "python3 not found — login needs it to hash the password" >&2
       exit 127
     fi
-    # Prints a stok using the same hash the app uses. BASE above is pinned to
-    # 127.0.0.1; the opener below is what makes that pin mean something.
-    #
-    # The password goes through the environment, not argv. /proc/<pid>/cmdline
-    # is mode 0444 — every local user could read the admin password out of the
-    # process listing for as long as this ran — while /proc/<pid>/environ is
-    # 0400 and readable only by the owner. Same reason scripts/lib.sh passes
-    # paths and identity values by environment rather than interpolating them.
-    #
-    # Passes raw env/path through so `password()` below uses the exact same
-    # stripping/fallback rules as `luci/luci_shim.py password()`.
-    #
-    #   * `LUCI_PASSWORD=$'secret '` — the shim strips, `$PW` did not;
-    #   * `LUCI_PASSWORD='   '` — `:-` only falls back when the value is
-    #     empty, so the spaces were the password here while the shim, which
-    #     strips first and finds nothing, used the file;
-    #   * a `luci_password` file whose line carries a trailing space, or that
-    #     has a second line at all — the shim reads one stripped line,
-    #     `$(cat ...)` read every line.
-    #
-    # `cat` was also the one unbounded read left on this path: the shim caps
-    # the same file at MAX_PASSWORD_BYTES, and this pulled all of it into a
-    # shell variable.
+    # Pass raw password/path via environment so it never leaks in /proc/<pid>/cmdline.
     XH_LUCI_BASE="$BASE" XH_LUCI_PW="${LUCI_PASSWORD-}" \
       XH_LUCI_PW_FILE="$ROOT/identity/current/luci_password" python3 - <<'PY'
 import hashlib, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
 from http.client import HTTPException
 
 base = os.environ["XH_LUCI_BASE"]
-
-# luci_shim.MAX_PASSWORD_BYTES, and the same readline: a hand-edited or
-# corrupt file is not read into memory whole on either side.
 MAX_PASSWORD_BYTES = 4096
 
 
 def password():
-    """The admin password, read the way luci_shim.password() reads it.
-
-    Environment first, stripped, and a value that is only whitespace is not
-    a password — it falls through to the file, exactly as the shim does.
-    Then the file's first line, stripped and capped. The shim's further
-    branch (hub.yaml identity.default_admin_password, then a factory
-    default, written to the file when missing) is deliberately absent:
-    this is the client, and a password it invented is one the shim has
-    never heard of. Start the shim once so the file exists.
-    """
+    """Return stripped password from env or first capped line of password file."""
     pw = os.environ.get("XH_LUCI_PW", "").strip()
     if pw:
         return pw
@@ -205,20 +107,8 @@ def password():
 
 pw = password()
 if not pw:
-    # Fail fast before dialing with the standard usage exit code 2.
     sys.stderr.write("no password yet: start the shim once\n")
     raise SystemExit(2)
-
-# ProxyHandler({}) for the same reason lib/device_list.py, lib/miio_discover.py
-# and scripts/peers.py all carry it: urllib does *not* bypass a proxy for
-# 127.0.0.1 (urllib.request.proxy_bypass("127.0.0.1") is False unless no_proxy
-# says so), so an inherited http_proxy sent the admin password hash, the nonce
-# and then the stok to whatever that proxy is. "Pinned to 127.0.0.1" has to
-# survive the environment to be worth writing down.
-#
-# The redirect refusal is the other half: the shim answering 302 would
-# otherwise move the *authenticated* second request, stok and all, to the
-# host it names.
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -227,10 +117,6 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
-
-# The shim's own replies are small JSON documents. read() with no bound is
-# still a way for a wedged or hostile listener on this port to hold the
-# terminal open forever, and the shim is not always what is listening on it.
 MAX_BODY = 1 << 20
 
 
@@ -247,63 +133,20 @@ def fetch(url, data=None):
         ) from None
 
 
-# lib/device_list.py _STOK_RE, character for character: an alnum session
-# token, at most 128 of them. luci_shim.new_stok() mints secrets.token_hex(16),
-# so every token the shim itself issues is 32 hex characters and passes.
 _STOK_RE = re.compile(r"^[A-Za-z0-9]{1,128}$")
 
 
 def clean_stok(value):
-    """The reply's token as a URL path segment, or "".
-
-    `token` is whatever answered on this port, and it goes into the path of
-    the *authenticated* second request. MAX_BODY and the HTTPException clause
-    around each fetch() already say out loud that the shim is not always what
-    is listening here; a reply that happens to be JSON is not a reason to stop
-    checking the one field out of it that is about to become a URL:
-
-      * a "?" in the token ends the path, so the rest of it —
-        "/api/xqsystem/miio_ot" — becomes a query string, and "/../" in it
-        moves the path. Either way the request is not the route this code
-        builds, and whatever the listener answers there is printed as
-        miio_ot;
-      * a non-ascii token is a UnicodeEncodeError out of http.client, and
-        that is a ValueError, not an OSError or an HTTPException, so it
-        walked straight past the handler on the fetch below — a traceback
-        out of the one command whose stated job there is to print a message
-        instead.
-
-    lib/device_list.py builds the same ";stok={stok}/api/..." URL against a
-    gateway and refuses this value through _clean_stok(); this is the caller
-    it was never propagated to. Same _str() treatment as there, so a token
-    that arrives padded or as a JSON number is read the same way by both.
-    """
     text = "" if value is None else str(value).strip()
     return text if _STOK_RE.fullmatch(text) else ""
 
 
 def shown(value, limit=64):
-    """A refused token, bounded and printable, for one message.
-
-    ascii() because the refusal has to reach a terminal whose codec may be
-    ascii, and a token this command cannot encode is one of the reasons it
-    is being refused. Bounded because MAX_BODY lets the value be a megabyte.
-    """
     text = "" if value is None else str(value)
     return ascii(text[:limit]) + ("..." if len(text) > limit else "")
 
 
 def login_ok(reply):
-    """False when the reply says the login failed.
-
-    The shim answers a wrong password with HTTP 200 and {"code": 401} in the
-    body, so the HTTPError clause below never sees it: this command printed
-    "Invalid login", skipped miio_ot and exited 0, and anything chaining on
-    that exit code carried on as though it held a stok.
-
-    A reply with no "code" at all is not read as a refusal — nothing claimed
-    failure there, and the token check further down already covers it.
-    """
     code = reply.get("code") if isinstance(reply, dict) else None
     if code is None:
         return True
@@ -314,22 +157,6 @@ def login_ok(reply):
 
 
 def emit(payload, indent=None):
-    """utf-8 on stdout, not the locale's codec. See lib/jsonout.py.
-
-    ensure_ascii=False keeps Chinese device/router names readable, which is
-    exactly what made print() raise UnicodeEncodeError under LC_ALL=C.
-
-    It also reintroduced one, because this payload is the *shim's* reply and
-    not ours. utf-8 cannot encode a lone surrogate and JSON can carry one:
-    json.loads reads `"\\ud800"` back as U+D800, so one such escape anywhere
-    in the body — a device name, a model out of a hand-edited dinfo.json —
-    made .encode() raise UnicodeEncodeError. It was raised outside the try
-    below, so it was a traceback out of `xh luci login` rather than the exit
-    status the write errors there already become. ensure_ascii=True is the
-    retry for the reason lib/identity_store.py _dump_json() gives: it escapes
-    the surrogate back to ASCII and a parser reading this stdout gets the
-    character that came in, while an ordinary reply keeps its Chinese.
-    """
     try:
         text = json.dumps(payload, ensure_ascii=False, indent=indent) + "\n"
         data = text.encode("utf-8")
@@ -353,12 +180,6 @@ try:
     out = fetch(base + "/api/xqsystem/login", body.encode())
 except urllib.error.HTTPError as exc:
     raise SystemExit(f"luci-shim: login refused with HTTP {exc.code}") from None
-# HTTPException (BadStatusLine, LineTooLong, IncompleteRead, …) is neither an
-# OSError nor a ValueError. MAX_BODY above already allows that "the shim is
-# not always what is listening on this port"; without this the same case —
-# an ssh banner, a TLS listener, a captive portal, anything holding the port
-# while the shim is down — came back as a traceback rather than as the
-# message right here that says which address failed.
 except (urllib.error.URLError, TimeoutError, OSError, HTTPException) as exc:
     raise SystemExit(f"luci-shim: cannot reach the shim at {base} ({exc})") from None
 emit(out)
@@ -387,8 +208,6 @@ if tok:
 PY
     ;;
   *)
-    # Named, like scripts/identity-panel.sh and scripts/role.sh: bare usage says
-    # nothing at all about a subcommand that is a blank word.
     echo "unknown subcommand '$sub'" >&2
     usage >&2
     exit 2

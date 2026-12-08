@@ -1,10 +1,12 @@
 """Local MIPS IPC helper to retrieve the live Geek UI 6-digit passcode."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import socket
+import stat
 import sys
 import time
 from pathlib import Path
@@ -15,12 +17,20 @@ for _p in (_FILE_ROOT, _LIB):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from wire import mqtt as mqtt_wire  # noqa: E402
-from wire.mips import pack_mips_message, unpack_mips_message  # noqa: E402
+from wire import mqtt as mqtt_wire
+from wire.mips import pack_mips_message, unpack_mips_message
 
 _PASSCODE_RE = re.compile(r"^\d{6}$")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _NOT_READY_MSG = "极客版服务未就绪（需加载官方中枢包并处于主中枢角色）"
+
+
+def _is_real_path(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return not stat.S_ISLNK(st.st_mode)
 
 
 def _resolve_mosquitto_sock(rootfs: Path | str | None) -> Path | None:
@@ -32,11 +42,8 @@ def _resolve_mosquitto_sock(rootfs: Path | str | None) -> Path | None:
         cands.append(Path(env_r) / "tmp" / "mosquitto.sock")
     cands.append(Path("/opt/miot_rootfs/tmp/mosquitto.sock"))
     for p in cands:
-        try:
-            if not p.is_symlink() and p.exists():
-                return p
-        except OSError:
-            continue
+        if _is_real_path(p):
+            return p
     return None
 
 
@@ -81,9 +88,9 @@ def request_geek_passcode(
     req1 = int(time.monotonic() * 1000) & 0x7FFFFFFF or 1001
     req2 = (req1 + 1) & 0x7FFFFFFF or 1002
     sock = None
+    to = max(0.3, float(timeout))
     try:
-        sock = _connect_broker(rootfs, tcp_endpoint, max(0.3, float(timeout)))
-        sock.settimeout(max(0.3, float(timeout)))
+        sock = _connect_broker(rootfs, tcp_endpoint, to)
         sock.sendall(mqtt_wire.build_connect(cid, keepalive=15))
 
         buf = bytearray()
@@ -94,15 +101,14 @@ def request_geek_passcode(
 
         # 2) SUBSCRIBE to unique reply_topic and wait for SUBACK (pkt_type == 9)
         sock.sendall(mqtt_wire.build_subscribe(1, reply_topic, qos=0))
-        deadline = time.monotonic() + max(0.3, float(timeout))
-        sub_ok = False
-        while time.monotonic() < deadline and not sub_ok:
+        deadline = time.monotonic() + to
+        while time.monotonic() < deadline:
             rem = max(0.1, deadline - time.monotonic())
             sock.settimeout(rem)
             pkt = mqtt_wire.read_packet_buffered(sock, buf, timeout=rem)
             if pkt and ((pkt[0] >> 4) & 0x0F) == 9:
-                sub_ok = True
-        if not sub_ok:
+                break
+        else:
             return {"code": 503, "error": _NOT_READY_MSG}
 
         # 3) Query native autoWebConfig local topic + fallback OT rpcDown topic
@@ -144,11 +150,7 @@ def request_geek_passcode(
         return {"code": 503, "error": _NOT_READY_MSG}
     finally:
         if sock is not None:
-            try:
+            with contextlib.suppress(OSError):
                 sock.sendall(mqtt_wire.encode_disconnect())
-            except OSError:
-                pass
-            try:
+            with contextlib.suppress(OSError):
                 sock.close()
-            except OSError:
-                pass

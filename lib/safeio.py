@@ -4,6 +4,7 @@ Stdlib-only and safe to import early from any container or host module.
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import os
@@ -16,17 +17,37 @@ _FALSE_FLAGS = frozenset({"0", "false", "no", "off"})
 STALE_TMP_AGE_S = 3600.0
 
 
+def repo_root(default_root: Path) -> Path:
+    """Resolve repository root from ``XIAOMIHUB_ROOT`` or fall back to ``default_root``."""
+    raw = (os.environ.get("XIAOMIHUB_ROOT") or "").strip()
+    return Path(raw) if raw else default_root
+
+
+def data_dir(default_root: Path) -> Path:
+    """Resolve persistent data directory from ``XH_DATA_DIR`` or ``repo_root/data``."""
+    raw = (os.environ.get("XH_DATA_DIR") or "").strip()
+    return Path(raw) if raw else repo_root(default_root) / "data"
+
+
+def env_flag(name: str, *, default: bool = False) -> bool:
+    """Read an environment boolean using canonical truth/false token sets."""
+    parsed = parse_bool(os.environ.get(name))
+    return default if parsed is None else parsed
+
+
+def is_offline_env(*extra_vars: str) -> bool:
+    """Return True when ``XH_OFFLINE`` or any override variable in ``extra_vars`` is enabled."""
+    if env_flag("XH_OFFLINE"):
+        return True
+    return any(env_flag(var) for var in extra_vars)
+
+
 def local_config_path(env_override: str, filename: str, default_root: Path) -> Path:
     """Resolve config path from override env, ``XH_DATA_DIR``, or ``default_root/data/local``."""
     override = (os.environ.get(env_override) or "").strip()
     if override:
         return Path(override)
-    data_dir = (os.environ.get("XH_DATA_DIR") or "").strip()
-    if data_dir:
-        return Path(data_dir) / "local" / filename
-    root_raw = (os.environ.get("XIAOMIHUB_ROOT") or "").strip()
-    root = Path(root_raw) if root_raw else default_root
-    return root / "data" / "local" / filename
+    return data_dir(default_root) / "local" / filename
 
 
 def read_bytes_capped(
@@ -68,14 +89,17 @@ def read_bytes_capped(
     except OSError:
         return None
     finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        _close_quietly(fd)
     raw = b"".join(chunks)
     if not truncate and len(raw) > max_bytes:
         return None
     return raw
+
+
+def _close_quietly(fd: int) -> None:
+    if fd >= 0:
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 def read_json_capped(
@@ -115,10 +139,7 @@ def fsync_dir(path: Path) -> None:
     except OSError:
         pass
     finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        _close_quietly(fd)
 
 
 def sweep_stale_tmp(
@@ -242,15 +263,9 @@ def atomic_write_bytes(
         fd = -1
         os.replace(tmp, path)
     except BaseException:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        try:
+        _close_quietly(fd)
+        with contextlib.suppress(OSError):
             os.unlink(tmp)
-        except OSError:
-            pass
         raise
     if fsync_parent:
         fsync_dir(path.parent)
@@ -346,37 +361,13 @@ def atomic_copy_file(
             out_fd = -1
             os.replace(tmp_name, dst)
         except BaseException:
-            if out_fd >= 0:
-                try:
-                    os.close(out_fd)
-                except OSError:
-                    pass
-            try:
+            _close_quietly(out_fd)
+            with contextlib.suppress(OSError):
                 os.unlink(tmp_name)
-            except OSError:
-                pass
             raise
     finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        _close_quietly(fd)
     return True
-
-
-def write_private_text(path: Path, text: str) -> None:
-    """Atomically and durably write UTF-8 text with ``0600`` permissions from creation."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    sweep_stale_tmp(path.parent, f".{path.name}.")
-    atomic_write_text(
-        path,
-        text,
-        mode=0o600,
-        sync=True,
-        fsync_parent=True,
-        refuse_symlink=False,
-    )
 
 
 def parse_bool(

@@ -1,18 +1,14 @@
-"""Zero-dependency Home Assistant MQTT Auto-Discovery & local BLE/Mesh control bridge.
+"""Zero-dependency Home Assistant MQTT Auto-Discovery & local BLE/Mesh bridge.
 
-Delivers <5 ms pure-LAN sensor/button events from decrypted Xiaomi MiBeacon
-frames and BLE Mesh 1.0/2.0 notifications directly to Home Assistant, and
-accepts local BLE Mesh `set_properties` / `action` commands back from Home
-Assistant without cloud round-trips.
+Pushes MiBeacon sensor/button events and BLE Mesh 1.0/2.0 notifications to
+Home Assistant over stdlib MQTT v3.1.1 (TCP/TLS) and dispatches local
+`set_properties` / `action` commands back without cloud round-trips.
 
-Design & safety invariants:
-  - Zero third-party packages (pure Python 3 stdlib MQTT v3.1.1 over TCP/TLS).
-  - Zero idle threads or sockets while `enabled: false` (default).
-  - Bounded `O_NOFOLLOW` file reads (`_read_json_capped`), atomic `0600` config
-    writes (`save_config`), password never echoed in public state or logs.
-  - Never logs passwords, tokens, raw MACs, or raw DIDs (uses `xh_<sha1(did)[:10]>`
-    node identifiers).
-  - Respects `XH_OFFLINE` and `XH_HA_MQTT_OFFLINE`.
+Invariants:
+  - Zero idle threads or sockets when `enabled: false`.
+  - Bounded `O_NOFOLLOW` reads, atomic `0600` config writes, password redacted.
+  - Anonymizes DIDs as `xh_<sha1(did)[:10]>`; never logs secrets or raw MAC/DID.
+  - Honors `XH_OFFLINE` and `XH_HA_MQTT_OFFLINE`.
 """
 from __future__ import annotations
 
@@ -37,14 +33,11 @@ for _p in (_FILE_ROOT, _LIB):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from loglimit import RateLimitedLog, flush_all, write_line  # noqa: E402
-from wire import mqtt as mqtt_wire  # noqa: E402
-import safeio  # noqa: E402
-from net import tcp_splice, wake_loop  # noqa: E402
+from loglimit import RateLimitedLog, flush_all, write_line
+from wire import mqtt as mqtt_wire
+import safeio
+from net import tcp_splice, wake_loop
 
-_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
-_FALSE_FLAGS = frozenset({"0", "false", "no", "off"})
-_OFFLINE_ENVS = ("XH_OFFLINE", "XH_HA_MQTT_OFFLINE")
 _CTRL_RE = re.compile(r'[\x00-\x1f\x7f-\x9f\u2028\u2029]')
 _TOPIC_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _HOST_RE = re.compile(r"^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9._-]{1,253})$")
@@ -74,15 +67,11 @@ _bridge_log = RateLimitedLog(log, burst=12, window=60.0)
 
 
 def _is_offline() -> bool:
-    for name in _OFFLINE_ENVS:
-        if (os.environ.get(name) or "").strip().lower() in _TRUE_FLAGS:
-            return True
-    return False
+    return safeio.is_offline_env("XH_HA_MQTT_OFFLINE")
 
 
 def repo_root() -> Path:
-    raw = (os.environ.get("XIAOMIHUB_ROOT") or "").strip()
-    return Path(raw) if raw else _FILE_ROOT
+    return safeio.repo_root(_FILE_ROOT)
 
 
 def config_path() -> Path:
@@ -94,38 +83,28 @@ _DEVINFO_CACHE_KEY: tuple | None = None
 _DEVINFO_CACHE_DATA: dict[str, dict[str, object]] = {}
 _DEVINFO_LAST_STAT_AT: float = 0.0
 _DEVINFO_STAT_TTL_S = 5.0
-_BT_CACHE_LOCK = threading.Lock()
-_BT_CACHE_KEY: tuple | None = None
-_BT_CACHE_DATA: tuple[list[dict[str, object]], list[dict[str, object]]] = ([], [])
 _SHARED_TLS_CTX = None
 
 
-def devinfo_db_path(override: str | Path | None = None) -> Path | None:
+def _share_db_path(
+    env_name: str, sub: str, filename: str, override: str | Path | None = None
+) -> Path | None:
     if override is not None:
         raw = str(override).strip()
         return Path(raw) if raw else None
-    env_db = os.environ.get("XH_DEVINFO_DB_PATH")
+    env_db = os.environ.get(env_name)
     if env_db is not None:
         raw = env_db.strip()
         return Path(raw) if raw else None
-    data_dir = (os.environ.get("XH_DATA_DIR") or "").strip()
-    if data_dir:
-        return Path(data_dir) / "share" / "custom" / "devInfo" / "devInfo.db"
-    return repo_root() / "data" / "share" / "custom" / "devInfo" / "devInfo.db"
+    return safeio.data_dir(_FILE_ROOT) / "share" / "custom" / sub / filename
+
+
+def devinfo_db_path(override: str | Path | None = None) -> Path | None:
+    return _share_db_path("XH_DEVINFO_DB_PATH", "devInfo", "devInfo.db", override)
 
 
 def bt_service_rpc_db_path(override: str | Path | None = None) -> Path | None:
-    if override is not None:
-        raw = str(override).strip()
-        return Path(raw) if raw else None
-    env_db = os.environ.get("XH_BT_RPC_DB_PATH")
-    if env_db is not None:
-        raw = env_db.strip()
-        return Path(raw) if raw else None
-    data_dir = (os.environ.get("XH_DATA_DIR") or "").strip()
-    if data_dir:
-        return Path(data_dir) / "share" / "custom" / "bt_service" / "bt_service_rpc.db"
-    return repo_root() / "data" / "share" / "custom" / "bt_service" / "bt_service_rpc.db"
+    return _share_db_path("XH_BT_RPC_DB_PATH", "bt_service", "bt_service_rpc.db", override)
 
 
 def _shared_tls_context():
@@ -137,74 +116,6 @@ def _shared_tls_context():
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         _SHARED_TLS_CTX = ctx
     return ctx
-
-
-def load_bt_mesh_cache(
-    db_path: Path | None = None,
-) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
-    """Read cached BLE Mesh nodes and format rules from bt_service_rpc.db (read-only)."""
-    global _BT_CACHE_KEY, _BT_CACHE_DATA
-    path = db_path if db_path is not None else bt_service_rpc_db_path()
-    if path is None:
-        return [], []
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return [], []
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        return [], []
-    try:
-        wst = os.lstat(f"{path}-wal")
-        wal_sig = (int(wst.st_mtime_ns), int(wst.st_size)) if stat.S_ISREG(wst.st_mode) else None
-    except OSError:
-        wal_sig = None
-    ckey = (str(path), int(st.st_ino), int(st.st_mtime_ns), int(st.st_size), wal_sig)
-    with _BT_CACHE_LOCK:
-        if _BT_CACHE_KEY == ckey:
-            return list(_BT_CACHE_DATA[0]), list(_BT_CACHE_DATA[1])
-    try:
-        import sqlite3
-        import urllib.parse
-    except ImportError:
-        return [], []
-
-    def _parse_rows(rows: list[tuple[object]]) -> list[dict[str, object]]:
-        out: list[dict[str, object]] = []
-        for (raw,) in rows:
-            if not isinstance(raw, (str, bytes)):
-                continue
-            try:
-                doc = json.loads(raw)
-            except (ValueError, UnicodeDecodeError):
-                continue
-            res = doc.get("result") if isinstance(doc, dict) else None
-            if isinstance(res, dict):
-                out.append(res)
-        return out
-
-    uri = f"file:{urllib.parse.quote(str(path))}?mode=ro"
-    mesh_devs: list[dict[str, object]] = []
-    fmt_rules: list[dict[str, object]] = []
-    try:
-        conn = sqlite3.connect(uri, uri=True, timeout=0.5)
-        try:
-            for tbl, dst in (
-                ("_sync_ble_mesh_query_dev", mesh_devs),
-                ("_sync_ble_mesh_format_rules", fmt_rules),
-            ):
-                try:
-                    rows = conn.execute(f"SELECT ack FROM {tbl} LIMIT 512").fetchall()
-                except sqlite3.Error:
-                    continue
-                dst.extend(_parse_rows(rows))
-        finally:
-            conn.close()
-    except sqlite3.Error:
-        return [], []
-    with _BT_CACHE_LOCK:
-        _BT_CACHE_KEY = ckey
-        _BT_CACHE_DATA = (mesh_devs, fmt_rules)
-    return list(mesh_devs), list(fmt_rules)
 
 
 def _unquote_devinfo(val: object, max_len: int = 128) -> str:
@@ -228,7 +139,7 @@ def _load_devinfo_catalog_ref(
     sqlite_timeout: float = 0.5,
 ) -> tuple[tuple[int, int] | None, dict[str, dict[str, object]]]:
     global _DEVINFO_CACHE_KEY, _DEVINFO_CACHE_DATA, _DEVINFO_LAST_STAT_AT
-    from offline import store as offline_store  # noqa: E402
+    from offline import store as offline_store
 
     path = db_path if db_path is not None else devinfo_db_path()
     path_str = str(path or "")
@@ -240,31 +151,26 @@ def _load_devinfo_catalog_ref(
                 and _DEVINFO_CACHE_KEY[0] == path_str
                 and (now - _DEVINFO_LAST_STAT_AT) < _DEVINFO_STAT_TTL_S
             ):
-                cached_db_sig = _DEVINFO_CACHE_KEY[1]
-                cached_off_sig = _DEVINFO_CACHE_KEY[2]
-                eff = (
-                    cached_db_sig
-                    if cached_db_sig is not None
-                    else ((cached_off_sig[1], cached_off_sig[2]) if cached_off_sig is not None else None)
-                )
+                eff = _DEVINFO_CACHE_KEY[3] if len(_DEVINFO_CACHE_KEY) > 3 else _DEVINFO_CACHE_KEY[1]
                 return eff, _DEVINFO_CACHE_DATA
 
-    off_sig = offline_store.bundle_stat_sig()
     db_sig: tuple[int, int] | None = None
     if path is not None:
         try:
             st = os.lstat(path)
-            if not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode):
+            if stat.S_ISLNK(st.st_mode):
+                return None, {}
+            if stat.S_ISREG(st.st_mode):
                 db_sig = (int(st.st_mtime_ns), int(st.st_size))
         except OSError:
             db_sig = None
 
+    off_sig = offline_store.bundle_stat_sig()
     cache_key = (path_str, db_sig, off_sig)
-    eff_sig = db_sig if db_sig is not None else ((off_sig[1], off_sig[2]) if off_sig is not None else None)
     with _DEVINFO_CACHE_LOCK:
-        if _DEVINFO_CACHE_KEY == cache_key:
+        if _DEVINFO_CACHE_KEY is not None and _DEVINFO_CACHE_KEY[:3] == cache_key:
             _DEVINFO_LAST_STAT_AT = now
-            return eff_sig, _DEVINFO_CACHE_DATA
+            return _DEVINFO_CACHE_KEY[3], _DEVINFO_CACHE_DATA
 
     out: dict[str, dict[str, object]] = {}
     db_locked = False
@@ -299,7 +205,6 @@ def _load_devinfo_catalog_ref(
                 pdid_s = _unquote_devinfo(row[4], 16)
                 ct_s = _unquote_devinfo(row[6], 8)
                 onl_s = _unquote_devinfo(row[7], 8).lower()
-                online: bool | None = True if onl_s in _TRUE_FLAGS else (False if onl_s in _FALSE_FLAGS else None)
                 out[did] = {
                     "did": did,
                     "name": _unquote_devinfo(row[1], 128),
@@ -308,7 +213,7 @@ def _load_devinfo_catalog_ref(
                     "pdid": int(pdid_s) if pdid_s.isdigit() else 0,
                     "urn": _unquote_devinfo(row[5], 128),
                     "connect_type": int(ct_s) if ct_s.isdigit() else -1,
-                    "online": online,
+                    "online": safeio.parse_bool(onl_s),
                 }
 
     off_cat = offline_store.load_offline_catalog()
@@ -326,6 +231,11 @@ def _load_devinfo_catalog_ref(
             "online": True,
         }
 
+    eff_sig = (
+        db_sig
+        if db_sig is not None
+        else ((off_sig[1], off_sig[2]) if (off_sig is not None and off_cat) else None)
+    )
     if db_locked:
         with _DEVINFO_CACHE_LOCK:
             if _DEVINFO_CACHE_DATA:
@@ -333,7 +243,7 @@ def _load_devinfo_catalog_ref(
         return None, out
 
     with _DEVINFO_CACHE_LOCK:
-        _DEVINFO_CACHE_KEY = cache_key
+        _DEVINFO_CACHE_KEY = (path_str, db_sig, off_sig, eff_sig)
         _DEVINFO_CACHE_DATA = out
         _DEVINFO_LAST_STAT_AT = now
     return eff_sig, out
@@ -359,14 +269,6 @@ def _clean_text(val: object, max_len: int) -> str:
     if not isinstance(val, str):
         return ""
     return _CTRL_RE.sub("", val).strip()[:max_len]
-
-
-def _parse_bool(val: object) -> bool | None:
-    return safeio.parse_bool(val, true_flags=_TRUE_FLAGS, false_flags=_FALSE_FLAGS)
-
-
-def _read_json_capped(path: Path, max_bytes: int = _MAX_FILE_BYTES) -> dict | None:
-    return safeio.read_json_capped(path, max_bytes=max_bytes)
 
 
 def _atomic_write_0600(path: Path, payload: dict) -> None:
@@ -407,13 +309,13 @@ def load_raw_config() -> dict:
         if _RAW_CFG_CACHE is not None and _RAW_CFG_CACHE[0] == ckey and _RAW_CFG_CACHE[1] == sig:
             return dict(_RAW_CFG_CACHE[2])
     base = default_config()
-    raw = _read_json_capped(cpath)
+    raw = safeio.read_json_capped(cpath, max_bytes=_MAX_FILE_BYTES)
     if raw is None:
         with _RAW_CFG_LOCK:
             _RAW_CFG_CACHE = (ckey, sig, base)
         return dict(base)
-    en = _parse_bool(raw.get("enabled"))
-    tls = _parse_bool(raw.get("tls"))
+    en = safeio.parse_bool(raw.get("enabled"))
+    tls = safeio.parse_bool(raw.get("tls"))
     host = _clean_text(raw.get("host", ""), 253)
     if host and not _HOST_RE.fullmatch(host):
         host = ""
@@ -454,12 +356,12 @@ def validate_and_merge(body: dict, *, cur: dict | None = None) -> dict:
         raise ValueError("invalid payload: expected JSON object")
     out = dict(cur if cur is not None else load_raw_config())
     if "enabled" in body:
-        en = _parse_bool(body["enabled"])
+        en = safeio.parse_bool(body["enabled"])
         if en is None:
             raise ValueError("invalid enabled: expected boolean")
         out["enabled"] = en
     if "tls" in body:
-        tls = _parse_bool(body["tls"])
+        tls = safeio.parse_bool(body["tls"])
         if tls is None:
             raise ValueError("invalid tls: expected boolean")
         out["tls"] = tls
@@ -535,14 +437,16 @@ _DID_NODE_CACHE: dict[str, str] = {}
 
 
 def node_id_for_did(did: str) -> str:
-    """Deterministic anonymized Home Assistant node ID (`xh_<10-hex>`) from DID."""
+    """Return anonymized Home Assistant node ID (`xh_<10-hex>`) for DID."""
     cleaned = did.strip()
     cached = _DID_NODE_CACHE.get(cleaned)
     if cached is not None:
         return cached
-    digest = hashlib.sha1(cleaned.encode("utf-8")).hexdigest()[:10]
-    nid = f"xh_{digest}"
+    nid = f"xh_{hashlib.sha1(cleaned.encode('utf-8')).hexdigest()[:10]}"
     with _DID_NODE_LOCK:
+        existing = _DID_NODE_CACHE.get(cleaned)
+        if existing is not None:
+            return existing
         if len(_DID_NODE_CACHE) >= 512:
             _DID_NODE_CACHE.pop(next(iter(_DID_NODE_CACHE)), None)
         _DID_NODE_CACHE[cleaned] = nid
@@ -762,12 +666,6 @@ class HaMqttBridge:
             self._thread = t
             t.start()
 
-    def _wake(self) -> None:
-        with self._lock:
-            wake = self._wake_pipe
-        if wake is not None:
-            wake.poke()
-
     def stop_worker(self) -> None:
         with self._lock:
             self._worker_gen += 1
@@ -789,18 +687,61 @@ class HaMqttBridge:
         if t is not None and t is not threading.current_thread():
             t.join(timeout=2.5)
 
-    def _enqueue(self, topic: str, payload: dict | str, *, retain: bool = False, wake: bool = True) -> None:
-        raw = (
-            payload.encode("utf-8")
-            if isinstance(payload, str)
-            else json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    @staticmethod
+    def _build_dev_doc(node_id: str, pdid: int, did: str) -> dict[str, object]:
+        info = get_devinfo_entry(did) if did else None
+        dev_model = (str(info.get("model") or "") if info else "") or (
+            f"MIoT BLE/Mesh (PDID {pdid})" if pdid else "MIoT Subdevice"
         )
-        with self._lock:
-            was_empty = not self._queue
-            self._queue.append((topic, raw, retain))
-            wake_pipe = self._wake_pipe if (wake and was_empty) else None
-        if wake_pipe is not None:
-            wake_pipe.poke()
+        dev_name = (str(info.get("name") or "") if info else "") or f"Xiaomi {pdid or node_id[-4:]} ({node_id[-4:]})"
+        dev_doc: dict[str, object] = {
+            "identifiers": [node_id],
+            "manufacturer": "Xiaomi",
+            "model": dev_model,
+            "name": dev_name,
+            "via_device": "xiaomihub_bridge",
+        }
+        if pdid:
+            dev_doc["hw_version"] = f"PDID {pdid}"
+        if info and info.get("room"):
+            dev_doc["suggested_area"] = str(info["room"])
+        return dev_doc
+
+    @staticmethod
+    def _encode_discovery_msg(
+        *,
+        cfg: dict,
+        node_id: str,
+        key: str,
+        component: str,
+        meta: dict,
+        dev_doc: dict[str, object],
+        cmd_topic: str = "",
+    ) -> tuple[str, bytes, bool]:
+        top_prefix = cfg["topic_prefix"]
+        doc: dict[str, object] = {
+            "name": key.replace("_", " ").title(),
+            "unique_id": f"{node_id}_{key}",
+            "state_topic": f"{top_prefix}/{node_id}/state",
+            "value_template": f"{{{{ value_json.{key} }}}}",
+            "availability_topic": f"{top_prefix}/bridge/availability",
+            "device": dev_doc,
+        }
+        if cmd_topic:
+            doc["command_topic"] = cmd_topic
+        if meta:
+            doc.update(meta)
+        disc_topic = f"{cfg['discovery_prefix']}/{component}/{node_id}/{key}/config"
+        raw = json.dumps(doc, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        return disc_topic, raw, True
+
+    def _remember_discovered_locked(self, pair: tuple[str, str]) -> bool:
+        if pair in self._discovered:
+            return False
+        if len(self._discovered) >= 4096:
+            self._discovered.pop(next(iter(self._discovered)), None)
+        self._discovered[pair] = None
+        return True
 
     def _ensure_discovery(
         self,
@@ -817,53 +758,85 @@ class HaMqttBridge:
     ) -> bool:
         pair = (node_id, key)
         with self._lock:
-            if pair in self._discovered:
+            if not self._remember_discovered_locked(pair):
                 return False
-            if len(self._discovered) >= 4096:
-                self._discovered.pop(next(iter(self._discovered)), None)
-            self._discovered[pair] = None
-
-        disc_prefix = cfg["discovery_prefix"]
-        top_prefix = cfg["topic_prefix"]
-        avail_topic = f"{top_prefix}/bridge/availability"
-        state_topic = f"{top_prefix}/{node_id}/state"
-        uid = f"{node_id}_{key}"
-        disc_topic = f"{disc_prefix}/{component}/{node_id}/{key}/config"
-        info = get_devinfo_entry(did) if did else None
-        dev_model = (
-            str(info.get("model") or "")
-            if info
-            else ""
-        ) or (f"MIoT BLE/Mesh (PDID {pdid})" if pdid else "MIoT Subdevice")
-        dev_name = (
-            str(info.get("name") or "")
-            if info
-            else ""
-        ) or f"Xiaomi {pdid or node_id[-4:]} ({node_id[-4:]})"
-        dev_doc: dict[str, object] = {
-            "identifiers": [node_id],
-            "manufacturer": "Xiaomi",
-            "model": dev_model,
-            "name": dev_name,
-            "via_device": "xiaomihub_bridge",
-        }
-        if pdid:
-            dev_doc["hw_version"] = f"PDID {pdid}"
-        if info and info.get("room"):
-            dev_doc["suggested_area"] = str(info["room"])
-        doc: dict[str, object] = {
-            "name": key.replace("_", " ").title(),
-            "unique_id": uid,
-            "state_topic": state_topic,
-            "value_template": f"{{{{ value_json.{key} }}}}",
-            "availability_topic": avail_topic,
-            "device": dev_doc,
-        }
-        if cmd_topic:
-            doc["command_topic"] = cmd_topic
-        doc.update(meta)
-        self._enqueue(disc_topic, doc, retain=True, wake=wake)
+        dev_doc = self._build_dev_doc(node_id, pdid, did)
+        disc_topic, raw, retain = self._encode_discovery_msg(
+            cfg=cfg,
+            node_id=node_id,
+            key=key,
+            component=component,
+            meta=meta,
+            dev_doc=dev_doc,
+            cmd_topic=cmd_topic,
+        )
+        with self._lock:
+            was_empty = not self._queue
+            self._queue.append((disc_topic, raw, retain))
+            wake_pipe = self._wake_pipe if (wake and was_empty) else None
+        if wake_pipe is not None:
+            wake_pipe.poke()
         return True
+
+    def _publish_batch(
+        self,
+        *,
+        cfg: dict,
+        nid: str,
+        pdid: int,
+        did: str,
+        specs: list[tuple[str, str, dict, str]],
+        state_doc: dict[str, object],
+        send_state: bool,
+    ) -> None:
+        state_bytes = (
+            json.dumps(state_doc, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            if send_state
+            else b""
+        )
+        state_topic = f"{cfg['topic_prefix']}/{nid}/state"
+        with self._lock:
+            self._remember_node_did_locked(nid, did)
+            missing = [spec for spec in specs if (nid, spec[0]) not in self._discovered]
+            if not missing:
+                if not send_state:
+                    return
+                was_empty = not self._queue
+                self._queue.append((state_topic, state_bytes, False))
+                wake_pipe = self._wake_pipe if was_empty else None
+                if wake_pipe is not None:
+                    wake_pipe.poke()
+                return
+
+        dev_doc = self._build_dev_doc(nid, pdid, did)
+        disc_msgs = [
+            (
+                key,
+                self._encode_discovery_msg(
+                    cfg=cfg,
+                    node_id=nid,
+                    key=key,
+                    component=comp,
+                    meta=meta,
+                    dev_doc=dev_doc,
+                    cmd_topic=cmd_topic,
+                ),
+            )
+            for key, comp, meta, cmd_topic in missing
+        ]
+        enqueued = False
+        with self._lock:
+            was_empty = not self._queue
+            for key, item in disc_msgs:
+                if self._remember_discovered_locked((nid, key)):
+                    self._queue.append(item)
+                    enqueued = True
+            if send_state:
+                self._queue.append((state_topic, state_bytes, False))
+                enqueued = True
+            wake_pipe = self._wake_pipe if (enqueued and was_empty) else None
+        if wake_pipe is not None:
+            wake_pipe.poke()
 
     def publish_mibeacon(
         self,
@@ -873,7 +846,7 @@ class HaMqttBridge:
         rssi: int,
         objs: list[tuple[int, bytes]],
     ) -> None:
-        """Decode and immediately push decrypted MiBeacon sensor/button objects to HA."""
+        """Decode and push decrypted MiBeacon sensor/button objects to HA."""
         if not self._fast_enabled or not did or not objs or _is_offline():
             return
         with self._lock:
@@ -883,30 +856,17 @@ class HaMqttBridge:
             return
         self._ensure_worker()
         nid = node_id_for_did(did)
-        with self._lock:
-            self._remember_node_did_locked(nid, did)
-
         state_doc: dict[str, object] = {"rssi": int(rssi)}
+        specs: list[tuple[str, str, dict, str]] = []
         for eid, edata in objs:
             state_doc[f"eid_{eid:04x}"] = edata.hex()
             for key, val, comp, meta in decode_mibeacon_eid(eid, edata):
                 state_doc[key] = val
-                self._ensure_discovery(
-                    cfg=cfg, node_id=nid, pdid=pdid, key=key, component=comp, meta=meta, did=did, wake=False
-                )
-
-        self._ensure_discovery(
-            cfg=cfg,
-            node_id=nid,
-            pdid=pdid,
-            key="rssi",
-            component="sensor",
-            meta=_META_RSSI,
-            did=did,
-            wake=False,
+                specs.append((key, comp, meta, ""))
+        specs.append(("rssi", "sensor", _META_RSSI, ""))
+        self._publish_batch(
+            cfg=cfg, nid=nid, pdid=pdid, did=did, specs=specs, state_doc=state_doc, send_state=True
         )
-        self._enqueue(f"{cfg['topic_prefix']}/{nid}/state", state_doc, retain=False, wake=False)
-        self._wake()
 
     def publish_mesh_props(
         self,
@@ -927,13 +887,10 @@ class HaMqttBridge:
             return
         self._ensure_worker()
         nid = node_id_for_did(did)
-        with self._lock:
-            self._remember_node_did_locked(nid, did)
-
         top_prefix = cfg["topic_prefix"]
         cmd_topic = f"{top_prefix}/mesh/{nid}/set"
         state_doc: dict[str, object] = {"rssi": int(rssi)}
-        dirty = False
+        specs: list[tuple[str, str, dict, str]] = []
         for p in props:
             siid = p.get("siid")
             piid = p.get("piid")
@@ -942,27 +899,9 @@ class HaMqttBridge:
                 key = f"s{siid}_p{piid}"
                 if isinstance(val, bool) and siid == 2 and piid == 1:
                     state_doc["switch"] = "ON" if val else "OFF"
-                    dirty = (
-                        self._ensure_discovery(
-                            cfg=cfg,
-                            node_id=nid,
-                            pdid=pdid,
-                            key="switch",
-                            component="switch",
-                            meta=_META_SWITCH,
-                            cmd_topic=cmd_topic,
-                            did=did,
-                            wake=False,
-                        )
-                        or dirty
-                    )
+                    specs.append(("switch", "switch", _META_SWITCH, cmd_topic))
                 state_doc[key] = val
-                dirty = (
-                    self._ensure_discovery(
-                        cfg=cfg, node_id=nid, pdid=pdid, key=key, component="sensor", meta={}, did=did, wake=False
-                    )
-                    or dirty
-                )
+                specs.append((key, "sensor", {}, ""))
         parsed_events: list[dict[str, object]] = []
         for ev in events or ():
             siid = ev.get("siid")
@@ -976,40 +915,16 @@ class HaMqttBridge:
                 else:
                     state_doc.pop("event_args", None)
                 parsed_events.append({"siid": siid, "eiid": eiid, "arguments": ev_args})
-                dirty = (
-                    self._ensure_discovery(
-                        cfg=cfg,
-                        node_id=nid,
-                        pdid=pdid,
-                        key="event",
-                        component="sensor",
-                        meta=_META_EVENT,
-                        did=did,
-                        wake=False,
-                    )
-                    or dirty
-                )
+                specs.append(("event", "sensor", _META_EVENT, ""))
         if parsed_events:
             state_doc["events"] = parsed_events
         if props or parsed_events:
-            dirty = (
-                self._ensure_discovery(
-                    cfg=cfg,
-                    node_id=nid,
-                    pdid=pdid,
-                    key="rssi",
-                    component="sensor",
-                    meta=_META_RSSI,
-                    did=did,
-                    wake=False,
-                )
-                or dirty
+            specs.append(("rssi", "sensor", _META_RSSI, ""))
+        send_state = len(state_doc) > 1
+        if specs or send_state:
+            self._publish_batch(
+                cfg=cfg, nid=nid, pdid=pdid, did=did, specs=specs, state_doc=state_doc, send_state=send_state
             )
-        if len(state_doc) > 1:
-            self._enqueue(f"{top_prefix}/{nid}/state", state_doc, retain=False, wake=False)
-            dirty = True
-        if dirty:
-            self._wake()
 
     def dispatch_mesh_command(self, cmd: dict) -> tuple[bool, str]:
         """Dispatch a local Home Assistant BLE Mesh control request (`set_properties` / `action`)."""
@@ -1071,7 +986,7 @@ class HaMqttBridge:
         node_id = topic[len(prefix) : -len("/set")].strip("/")
         text = payload.decode("utf-8", "replace").strip()
         if text in ("ON", "OFF", "on", "off", "true", "false", "1", "0"):
-            on_val = text.lower() in _TRUE_FLAGS
+            on_val = bool(safeio.parse_bool(text))
             ok, why = self.dispatch_mesh_command({"node_id": node_id, "siid": 2, "piid": 1, "value": on_val})
             if not ok:
                 _bridge_log(f"ignored MQTT command ({why})")
@@ -1085,6 +1000,21 @@ class HaMqttBridge:
             ok, why = self.dispatch_mesh_command(obj)
             if not ok:
                 _bridge_log(f"ignored MQTT command ({why})")
+
+    def _dispatch_publishes(
+        self, pkts: list[tuple[int, int, bytes]], top_prefix: str, *, log_errors: bool
+    ) -> None:
+        for ptype, _pflags, pbody in pkts:
+            if ptype == 3 and len(pbody) >= 2:  # PUBLISH (QoS 0)
+                tlen = struct.unpack_from(">H", pbody, 0)[0]
+                if 2 + tlen <= len(pbody):
+                    in_topic = pbody[2 : 2 + tlen].decode("utf-8", "replace")
+                    in_data = pbody[2 + tlen :]
+                    try:
+                        self._handle_incoming_publish(in_topic, in_data, top_prefix)
+                    except Exception as exc:  # isolate malformed command from bridge thread
+                        if log_errors:
+                            _bridge_log(f"dropped one incoming MQTT command ({type(exc).__name__})")
 
     def _worker_loop(
         self,
@@ -1183,25 +1113,15 @@ class HaMqttBridge:
                     log(f"connected Home Assistant MQTT broker {cfg['host']}:{cfg['port']} (tls={int(cfg['tls'])})")
                     backoff = _RECONNECT_S
 
-                    for ptype, _pflags, pbody in pkts[1:]:
-                        if ptype == 3 and len(pbody) >= 2:
-                            tlen = struct.unpack_from(">H", pbody, 0)[0]
-                            if 2 + tlen <= len(pbody):
-                                in_topic = pbody[2 : 2 + tlen].decode("utf-8", "replace")
-                                in_data = pbody[2 + tlen :]
-                                try:
-                                    self._handle_incoming_publish(in_topic, in_data, cfg["topic_prefix"])
-                                except Exception:
-                                    pass
+                    self._dispatch_publishes(pkts[1:], cfg["topic_prefix"], log_errors=False)
 
                     last_ping = time.monotonic()
                     last_rx = last_ping
                     while _active():
                         # Drain all queued outbound publishes in one syscall batch
-                        batch_items: list[tuple[str, bytes, bool]] = []
                         with self._lock:
-                            while self._queue:
-                                batch_items.append(self._queue.popleft())
+                            batch_items = list(self._queue)
+                            self._queue.clear()
                         if batch_items:
                             wire = b"".join(build_mqtt_publish(t_str, p_bytes, retain=ret) for t_str, p_bytes, ret in batch_items)
                             sock.setblocking(True)
@@ -1233,16 +1153,9 @@ class HaMqttBridge:
                                         break
                                     if not (ssl_sock_type is not None and isinstance(sock, ssl_sock_type) and sock.pending() > 0):
                                         break
-                                for ptype, _pflags, pbody in _parse_mqtt_packets(rbuf):
-                                    if ptype == 3 and len(pbody) >= 2:  # PUBLISH (QoS 0)
-                                        tlen = struct.unpack_from(">H", pbody, 0)[0]
-                                        if 2 + tlen <= len(pbody):
-                                            in_topic = pbody[2 : 2 + tlen].decode("utf-8", "replace")
-                                            in_data = pbody[2 + tlen :]
-                                            try:
-                                                self._handle_incoming_publish(in_topic, in_data, cfg["topic_prefix"])
-                                            except Exception as exc:  # one bad command must not end the bridge thread
-                                                _bridge_log(f"dropped one incoming MQTT command ({type(exc).__name__})")
+                                self._dispatch_publishes(
+                                    _parse_mqtt_packets(rbuf), cfg["topic_prefix"], log_errors=True
+                                )
 
                         now = time.monotonic()
                         if (now - last_rx) > (_KEEPALIVE_S * 1.5):

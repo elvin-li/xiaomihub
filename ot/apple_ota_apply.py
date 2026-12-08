@@ -30,10 +30,10 @@ for _p in (ROOT / "ot", ROOT / "lib", ROOT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import ota_apply  # noqa: E402
-import ota_common  # noqa: E402
-import safeio  # noqa: E402
-from loglimit import write_line as _write_line  # noqa: E402
+import ota_apply
+import ota_common
+import safeio
+from loglimit import write_line as _write_line
 
 _POLL_S = 15.0
 _FAIL_BACKOFF_S = 15.0
@@ -41,8 +41,8 @@ _MAX_ATTEMPTS = 5
 _REJECTED_NAME = "ota-apply.rejected"
 _MAX_META_BYTES = 1024 * 1024
 _MAX_LAYERS = 32
-_MAX_LAYER_BYTES = 512 * 1024 * 1024
-_MAX_TAR_MEMBERS = 50_000
+_MAX_LAYER_BYTES = ota_common.MAX_TAR_BYTES
+_MAX_TAR_MEMBERS = ota_common.MAX_TAR_MEMBERS
 _COPY_CHUNK = 64 * 1024
 _HELP_WORDS = ("-h", "--help", "help")
 USAGE = """usage: apple_ota_apply.py   (takes no arguments)
@@ -53,10 +53,6 @@ _STOP = threading.Event()
 
 def log(msg: str) -> None:
     _write_line(sys.stderr, f"[apple-ota] {msg}\n")
-
-
-def _safe_member_path(name: str) -> str:
-    return ota_common.safe_member_path(name)
 
 
 def _read_member_capped(tf: tarfile.TarFile, member_name: str, max_bytes: int = _MAX_META_BYTES) -> bytes:
@@ -76,20 +72,15 @@ def _read_member_capped(tf: tarfile.TarFile, member_name: str, max_bytes: int = 
 
 
 def _find_member(tf: tarfile.TarFile, name: str, *, kind: str = "layer") -> tarfile.TarInfo:
-    clean = _safe_member_path(name)
+    clean = ota_common.safe_member_path(name)
+    names = set(tf.getnames())
     for cand in (name, clean, "./" + clean):
-        try:
+        if cand in names:
             info = tf.getmember(cand)
             if not info.isfile():
                 raise ValueError(f"{kind} {name} is not a regular file")
             return info
-        except KeyError:
-            continue
     raise ValueError(f"archive missing {kind} {name}" if kind != "archive entry" else f"archive missing {name}")
-
-
-def _open_tar_nofollow(path: Path):
-    return ota_common.open_regular_nofollow(path)
 
 
 def _copy_layer_to_file(tf: tarfile.TarFile, info: tarfile.TarInfo, dest_path: Path, max_bytes: int = _MAX_LAYER_BYTES) -> int:
@@ -122,17 +113,17 @@ def _merge_layers(layer_paths: list[Path], out_tar: Path) -> None:
     total_bytes = 0
     with tarfile.open(out_tar, "w") as out:
         for lp in layer_paths:
-            with _open_tar_nofollow(lp) as lfp, tarfile.open(fileobj=lfp, mode="r:*") as ltf:
+            with ota_common.open_regular_nofollow(lp) as lfp, tarfile.open(fileobj=lfp, mode="r:*") as ltf:
                 for member in ltf:
-                    member_count += 1
-                    if member_count > _MAX_TAR_MEMBERS:
-                        raise ValueError(f"merged layers exceed {_MAX_TAR_MEMBERS} members")
-                    if member.size < 0:
-                        raise ValueError(f"invalid member size in layer: {member.name!r}")
+                    member_count, total_bytes = ota_common.account_tar_member(
+                        member,
+                        member_count,
+                        total_bytes,
+                        max_members=_MAX_TAR_MEMBERS,
+                        max_bytes=_MAX_LAYER_BYTES,
+                        label="merged layers",
+                    )
                     if member.isfile():
-                        total_bytes += int(member.size)
-                        if total_bytes > _MAX_LAYER_BYTES:
-                            raise ValueError(f"merged layers exceed {_MAX_LAYER_BYTES} bytes")
                         fp = ltf.extractfile(member)
                         try:
                             out.addfile(member, fp)
@@ -143,19 +134,13 @@ def _merge_layers(layer_paths: list[Path], out_tar: Path) -> None:
                         out.addfile(member)
 
 
-def _atomic_backup_copy(src: Path, dst: Path) -> None:
-    if src.is_symlink() or dst.is_symlink():
-        return
-    safeio.atomic_copy_file(src, dst, mode=0o600, follow_symlinks=False)
-
-
 def extract_rootfs_tar(package: Path, dest_tar: Path) -> tuple[str, str]:
     """Extract OCI tar/tar.xz rootfs layer(s) into `dest_tar` atomically.
 
     Returns `(repo_tag, arch)`.
     """
     dest_tar.parent.mkdir(parents=True, exist_ok=True)
-    with _open_tar_nofollow(package) as pfp, tarfile.open(fileobj=pfp, mode="r:*") as tf:
+    with ota_common.open_regular_nofollow(package) as pfp, tarfile.open(fileobj=pfp, mode="r:*") as tf:
         manifest_raw = _read_member_capped(tf, "manifest.json")
         manifest = json.loads(manifest_raw.decode("utf-8"))
         if not isinstance(manifest, list) or not manifest or not isinstance(manifest[0], dict):
@@ -199,10 +184,11 @@ def extract_rootfs_tar(package: Path, dest_tar: Path) -> tuple[str, str]:
 
             if dest_tar.is_file() and not dest_tar.is_symlink():
                 backup = dest_tar.with_suffix(".tar.prev")
-                try:
-                    _atomic_backup_copy(dest_tar, backup)
-                except OSError:
-                    pass
+                if not backup.is_symlink():
+                    try:
+                        safeio.atomic_copy_file(dest_tar, backup, mode=0o600, follow_symlinks=False)
+                    except OSError:
+                        pass
             os.replace(tmp_path, dest_tar)
         except BaseException:
             try:
@@ -224,7 +210,7 @@ def apply_package(package: str, root: Path, *, run=subprocess.run) -> bool:
     dest_tar = root / "image" / "armv7_image.tar"
     try:
         tag, arch = extract_rootfs_tar(host_pkg, dest_tar)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log(f"failed to unpack {host_pkg}: {exc}")
         return False
 
@@ -285,21 +271,6 @@ def process_once(root: Path | None = None, *, run=subprocess.run) -> str:
                 pass
         return "applied"
     return "failed"
-
-
-def _payload_key(path: Path) -> str:
-    return ota_common.payload_key(ota_apply.read_request(path))
-
-
-def _reject_request(req: Path, key: str) -> bool:
-    return ota_common.reject_request_file(
-        req,
-        key,
-        ota_apply.read_request,
-        rejected_name=_REJECTED_NAME,
-        max_attempts=_MAX_ATTEMPTS,
-        log_fn=log,
-    )
 
 
 def _handle_signal(_signum, _frame) -> None:

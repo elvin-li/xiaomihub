@@ -29,13 +29,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "lib") not in sys.path:
     sys.path.insert(0, str(ROOT / "lib"))
 
-from loglimit import write_line  # noqa: E402
-import safeio  # noqa: E402
+from loglimit import write_line
+import safeio
 
 USAGE = """usage: docker_config.py   (takes no arguments)
 Generate /data/hub.yaml from HAOS options.json or Docker XH_* environment."""
 _HELP_WORDS = ("-h", "--help", "help")
-_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
 _MAX_OPTIONS_BYTES = 64 * 1024
 _HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,62}$")
 _DID_RE = re.compile(r"^[0-9]{4,16}$")
@@ -92,18 +91,8 @@ def _valid_port(raw: object, default: int, *, allow_zero: bool = False) -> int:
 
 
 def _valid_bool(raw: object, default: bool) -> bool:
-    if isinstance(raw, bool):
-        return raw
-    if raw is None:
-        return default
-    text = str(raw).strip().lower()
-    if not text:
-        return default
-    if text in _TRUE_FLAGS:
-        return True
-    if text in ("0", "false", "no", "off"):
-        return False
-    return default
+    parsed = safeio.parse_bool(raw)
+    return default if parsed is None else parsed
 
 
 def _valid_hostname(raw: object, default: str = "MiWiFi-RD08-0000") -> str:
@@ -298,7 +287,7 @@ def ensure_runtime_config(
     opts_path = data_dir / "options.json"
     hub_path = data_dir / "hub.yaml"
     opts = _read_json_capped(opts_path)
-    regen = (e.get("XH_REGEN_CONFIG") or "").strip().lower() in _TRUE_FLAGS
+    regen = safeio.parse_bool(e.get("XH_REGEN_CONFIG")) is True
     cfg = build_config_dict(options=opts, env=e)
 
     # HAOS options.json always owns /data/hub.yaml; generic Docker preserves a
@@ -325,7 +314,7 @@ def main(argv: list[str] | None = None) -> int:
     data_dir = Path((os.environ.get("XH_DATA_DIR") or "/data").strip() or "/data")
     share_dir = Path((os.environ.get("XH_SHARE_DIR") or "/share/xiaomihub").strip() or "/share/xiaomihub")
     cfg = ensure_runtime_config(data_dir, share_dir)
-    import hubconf  # noqa: E402
+    import hubconf
 
     os.environ["XIAOMIHUB_CONFIG"] = str(data_dir / "hub.yaml")
     hubconf.invalidate_cache()

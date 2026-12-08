@@ -1,29 +1,10 @@
 #!/usr/bin/env python3
-"""One LAN-plane process: miio UDP 54321 + mDNS + CAP mesh-topo icons (:80).
+"""Unified LAN-plane supervisor: miio UDP 54321 + mDNS + CAP mesh-topo icons (:80).
 
-luci/run.py starts this as a child after `xh lan start` (arm flag +
-lan_plane.enabled). There is no compose profile `lan`. Each child still
-honors hub.yaml lan_plane gates (loopback / idle when closed). mesh_icons binds
-:80 only while lan_plane.cab_meshd_join is open and XH_OFFLINE is unset;
-a bind failure there is idle, not a dead worker.
-
-Lifecycle: this is typically PID 1 in its container. PID 1 gets no default
-signal disposition, so without an explicit handler SIGTERM is ignored and
-`docker stop` blocks for the full grace period before SIGKILL. We install
-handlers that flip a stop event, so the supervisor loop returns promptly and
-the process exits 0 on a normal stop. They go in before the worker imports,
-which are ~130ms of file I/O during which a signal would otherwise get its
-default disposition. On the way out we explicitly close each
-worker's UDP socket and join the threads (bounded wait) instead of relying on
-process teardown to reclaim the ports.
-
-Nothing here is allowed to end in a traceback. A worker that cannot even be
-imported (a stale XIAOMIHUB_LIB, a junk value in an env var it reads at import)
-or a thread that cannot be started is logged and becomes exit 1, and the
-shutdown path runs on every exit — including the failure ones, where the other
-worker is already holding a port. A second stop signal escalates: the stop path
-calls each worker's close() synchronously, so a closer that blocks is the one
-thing that could still outlast the container's grace period.
+Started by luci/run.py when both the arm flag and hub.yaml lan_plane.enabled
+are true. Each worker honors hub.yaml lan_plane gates and stays on loopback or
+idle when closed. Installs SIGTERM/SIGINT handlers before worker imports so
+PID 1 stops cleanly, and explicitly closes worker sockets on every exit path.
 """
 from __future__ import annotations
 
@@ -36,21 +17,12 @@ from pathlib import Path
 
 
 def _write_line(stream, text: str) -> bool:
-    """One line on `stream`. A sink that has gone must not end PID 1.
-
-    Routes all writes safely through loglimit.write_line() (or an inline guard
-    when loglimit is not yet on sys.path) so broken pipe readers or closed
-    stderr fds at startup never raise exceptions or exit 120 out of PID 1.
-    main() adds ROOT/lib to sys.path only when loading workers, while
-    argless() and early log() calls run before that.
-    """
-    # None when the fd was closed before exec. loglimit.emit() checks the same
-    # thing, and this is the branch that does not reach it.
+    """Write one line to `stream`, guarding against closed/broken streams."""
     if not hasattr(stream, "write"):
         return False
     try:
         from loglimit import write_line
-    except Exception:  # noqa: BLE001 - see the module docstring
+    except Exception:
         try:
             stream.write(text)
             stream.flush()
@@ -61,56 +33,46 @@ def _write_line(stream, text: str) -> bool:
 
 
 def log(msg: str) -> None:
-    """One supervisor line on stderr. See _write_line()."""
+    """Log one supervisor line to stderr."""
     _write_line(sys.stderr, f"[lan-plane] {msg}\n")
 
 
 def _escalate(signum: int) -> None:
-    """Second stop signal: restore the default disposition and take it now."""
+    """Restore default disposition and re-raise on a repeated stop signal."""
     log(f"second signal {signum}; exiting immediately")
     try:
         signal.signal(signum, signal.SIG_DFL)
-    except (ValueError, OSError):  # pragma: no cover - main thread only
+    except (ValueError, OSError):
         pass
     os.kill(os.getpid(), signum)
 
 
 def _install_signal_handlers(stop: threading.Event) -> None:
-    """Flip `stop` on SIGTERM/SIGINT. No-op off the main thread (e.g. tests).
-
-    A repeat of the same signal means the sender is still waiting on a stop we
-    already started, so it escalates instead of being swallowed.
-    """
+    """Set `stop` on SIGTERM/SIGINT; escalate on repeat. No-op off main thread."""
     def _handler(signum, _frame):
         if stop.is_set():
             _escalate(signum)
             return
         stop.set()
 
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        try:
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, _handler)
-        except (ValueError, OSError):  # not the main thread; caller handles exit
-            pass
+    except (ValueError, OSError):
+        pass
 
 
 def _supervise(workers, stop: threading.Event, *, poll: float = 1.0) -> int:
-    """Run workers until one dies (exit 1) or a stop signal arrives (exit 0)."""
+    """Run workers until one exits (1) or `stop` is set (0)."""
     if stop.is_set():
-        # The signal landed between the handler being installed and here.
-        # Starting the workers now means binding udp/54321 and joining
-        # 224.0.0.251 only for the shutdown below to take them back, and
-        # both workers have to race their own close() to do it safely.
         log("stop signal arrived before startup; not starting the workers")
         return 0
-    for t in workers:
-        try:
+    try:
+        for t in workers:
             t.start()
-        except RuntimeError as exc:  # out of threads / already started
-            log(f"cannot start {t.name}: {exc}")
-            return 1
-    # stop.wait returns True once a signal set the event; until then it blocks
-    # for `poll` seconds so a dead worker is noticed within one interval.
+    except RuntimeError as exc:
+        log(f"cannot start {t.name}: {exc}")
+        return 1
     while not stop.wait(poll):
         for t in workers:
             if not t.is_alive():
@@ -120,21 +82,17 @@ def _supervise(workers, stop: threading.Event, *, poll: float = 1.0) -> int:
     return 0
 
 
-def _shutdown(workers, closers, *, timeout: float = 5.0) -> None:
-    """Release worker sockets explicitly, then join the threads (bounded).
+def _close_worker(close) -> None:
+    try:
+        close()
+    except Exception as exc:
+        log(f"close failed: {exc}")
 
-    The workers are daemon threads, so the process would exit regardless; the
-    explicit close() makes the UDP ports free deterministically and lets each
-    worker run its own cleanup path instead of being killed mid-recv. A worker
-    that still has not returned when the deadline passes is logged and left to
-    die with the process. Threads that were never started (due to startup
-    failure or early abort) are skipped because joining an unstarted thread raises.
-    """
+
+def _shutdown(workers, closers, *, timeout: float = 5.0) -> None:
+    """Close worker sockets explicitly, then join live worker threads within `timeout`."""
     for close in closers:
-        try:
-            close()
-        except Exception as exc:
-            log(f"close failed: {exc}")
+        _close_worker(close)
     deadline = time.monotonic() + timeout
     for t in workers:
         if not t.is_alive():
@@ -154,17 +112,7 @@ USAGE = """usage: run.py   (takes no arguments)
 
 
 def argless(argv):
-    """None to go on running, or the exit status for an argv we will not run.
-
-    This unit read no arguments at all, so `python3 lan/run.py --help` started
-    both workers — which means binding udp/54321 and joining 224.0.0.251 — and
-    ran until it was signalled, having answered nothing. A typo did the same.
-    The two workers grew the same guard; this is the entry point compose
-    actually uses, so it is the spelling an operator is most likely to try.
-
-    argv is None for a caller that passes nothing (the tests); only the
-    `__main__` block hands over sys.argv.
-    """
+    """Return None to run, 0 for help, or 2 for unexpected arguments."""
     if argv is None:
         return None
     try:
@@ -177,8 +125,6 @@ def argless(argv):
         _write_line(sys.stdout, USAGE + "\n")
         return 0
     log(f"unexpected argument {args[0]!r} (this takes none)")
-    # Through the guard, so a gone stderr is still exit 2 and not exit 1 with
-    # a traceback: the status is the only thing a caller can observe here.
     _write_line(sys.stderr, USAGE + "\n")
     return 2
 
@@ -187,27 +133,17 @@ def main(argv: list[str] | None = None) -> int:
     status = argless(argv)
     if status is not None:
         return status
-    # Install signal handlers before worker imports because importing those
-    # modules reads hub.yaml and the identity store (~130 ms of file I/O).
-    # Without handlers in place early, SIGTERM/SIGINT during import would take
-    # the default disposition (or be ignored in PID 1 until docker SIGKILL)
-    # instead of triggering clean _shutdown() and exit 0.
-    # Installing first costs nothing: the handler only sets an event, and a
-    # signal that lands during the import is picked up by _supervise()'s
-    # already-stopped check, which declines to bind udp/54321 at all.
+    # Install handlers before worker imports (which read config/identity files).
     stop = threading.Event()
     _install_signal_handlers(stop)
-    # Imported here (not at module top) so the socket-bound workers are only
-    # pulled in when actually running; keeps this module cheap to import/test.
-    # Their module bodies read the environment and hub.yaml, so an import can
-    # fail for reasons that have nothing to do with the code being missing.
-    if str(Path(__file__).resolve().parent) not in sys.path:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
+    lan_dir = str(Path(__file__).resolve().parent)
+    if lan_dir not in sys.path:
+        sys.path.insert(0, lan_dir)
     try:
         import mdns_advertise
         import mesh_icons
         import miio_lan
-    except Exception as exc:  # noqa: BLE001 - PID 1 must not exit with a traceback
+    except Exception as exc:
         log(f"cannot start: worker import failed: {exc.__class__.__name__}: {exc}")
         return 1
 
@@ -220,33 +156,20 @@ def main(argv: list[str] | None = None) -> int:
     rc = 1
     try:
         rc = _supervise(workers, stop)
-    except Exception as exc:  # noqa: BLE001 - see the import guard above
+    except Exception as exc:
         log(f"supervisor failed: {exc.__class__.__name__}: {exc}")
     finally:
-        # Runs on the failure paths too: a worker that is still alive owns
-        # udp/54321, the multicast membership, or :80 until it is closed.
         _shutdown(workers, (miio_lan.close, mdns_advertise.close, mesh_icons.close))
     log(f"exit {rc}")
     return rc
 
 
 if __name__ == "__main__":
-    # Here rather than in main(), which the suites call in-process: the latch
-    # is process-wide and one-way, so a main() that took it would silence
-    # every later case in the same interpreter.
-    #
-    # And here rather than in either worker, for the same reason one step
-    # further: both run as daemon threads of this process, _shutdown()'s join
-    # is bounded, and a worker still inside its stderr write when the
-    # interpreter finalises is a SIGABRT instead of an exit status. See
-    # loglimit.emit().
+    # Latch logging only at real process exit so in-process test callers keep logging.
     _status = main(sys.argv[1:])
     try:
-        # Importable by now: the workers put ROOT/lib on sys.path for
-        # themselves. Not importable means they never loaded, so no worker
-        # thread exists and there is nothing to keep out of the stream.
         from loglimit import close_logging
-    except Exception:  # noqa: BLE001 - PID 1 must not exit with a traceback
+    except Exception:
         pass
     else:
         close_logging()

@@ -20,6 +20,7 @@ Not a docker child: OrbStack VM TCP to 192.168.1.202 times out.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import selectors
 import signal
@@ -37,22 +38,21 @@ ROOT = Path(_env_dir("XIAOMIHUB_ROOT") or Path(__file__).resolve().parents[1])
 for _lib in (ROOT / "lib", _env_dir("XIAOMIHUB_LIB")):
     if _lib and str(_lib) not in sys.path:
         sys.path.insert(0, str(_lib))
-from hubconf import get  # noqa: E402
-from central_host import (  # noqa: E402
+from hubconf import get
+from central_host import (
     CentralRefused,
     is_self,
     resolve as resolve_central,
 )
-from loglimit import write_line  # noqa: E402
-import lanplane  # noqa: E402
-from net import tcp_splice, wake_loop  # noqa: E402
+from loglimit import write_line
+import lanplane
+from net import tcp_splice, wake_loop
 
 MQTT_PORT = 18883
 DEFAULT_LISTEN_HOST = "192.168.1.206"
 DEFAULT_DIAL_HOST = "192.168.1.202"
 BROKER_GATE = "mosquitto_18883"
 OFFLINE_ENV_VARS = ("XH_OFFLINE", "XH_MESH_OFFLINE")
-_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
 _HELP_WORDS = ("-h", "--help", "help")
 USAGE = """usage: central_pass.py   (takes no arguments)
 TCP splice from local.host:18883 to the production central:18883.
@@ -77,11 +77,6 @@ def log(msg: str) -> None:
 
 def _shown(value: object) -> str:
     return lanplane.shown_text(value, MAX_SHOWN)
-
-
-def _ipv4(value: object) -> str:
-    """Canonical dotted-quad, or ""."""
-    return lanplane.ipv4(value)
 
 
 def unicast_ipv4(value: object) -> str:
@@ -147,8 +142,7 @@ def dial_target(override: object = None) -> tuple[str, str]:
     """(IPv4 to dial, why). Override skips the resolver.
 
     The 中枢 is resolve_central() (production.host unless XH_CENTRAL_HOST
-    overrides it). A self-address is the splice loop that left Address already in use in
-    central-pass.log.
+    overrides it); self-addresses are rejected to prevent splice loops.
     """
     if override is not None:
         return _configured_ipv4("production.central_host", DEFAULT_DIAL_HOST, override), "override"
@@ -167,10 +161,6 @@ def dial_target(override: object = None) -> tuple[str, str]:
 def dial_host(override: object = None) -> str:
     """IPv4 this process may dial (resolved 中枢, not the WHC CAP)."""
     return dial_target(override)[0]
-
-
-def _close_sock(sock: socket.socket | None) -> None:
-    tcp_splice.close_sock(sock)
 
 
 def splice(
@@ -232,7 +222,7 @@ class CentralPass:
             sock.bind((host, bport))
             sock.listen(MAX_WORKERS)
         except OSError:
-            _close_sock(sock)
+            tcp_splice.close_sock(sock)
             raise
         self._listen = sock
         self.port = int(sock.getsockname()[1])
@@ -240,13 +230,13 @@ class CentralPass:
         try:
             self._wake = wake_loop.WakePipe()
         except Exception:
-            _close_sock(sock)
+            tcp_splice.close_sock(sock)
             raise
 
     def close(self) -> None:
         self._stop.set()
         self._wake.poke()
-        _close_sock(self._listen)
+        tcp_splice.close_sock(self._listen)
         if not self._serving:
             self._wake.close()
 
@@ -259,15 +249,15 @@ class CentralPass:
                 )
                 upstream.settimeout(None)
             except OSError:
-                _close_sock(client)
+                tcp_splice.close_sock(client)
                 return
             # Per-connection Event stops only this splice pair on peer EOF.
             splice(client, upstream, threading.Event())
             client = None
             upstream = None
         finally:
-            _close_sock(client)
-            _close_sock(upstream)
+            tcp_splice.close_sock(client)
+            tcp_splice.close_sock(upstream)
             with self._lock:
                 self._active = max(0, self._active - 1)
 
@@ -306,7 +296,7 @@ class CentralPass:
                     if not busy:
                         self._active += 1
                 if busy:
-                    _close_sock(conn)
+                    tcp_splice.close_sock(conn)
                     continue
                 try:
                     threading.Thread(
@@ -318,7 +308,7 @@ class CentralPass:
                 except BaseException:
                     with self._lock:
                         self._active = max(0, self._active - 1)
-                    _close_sock(conn)
+                    tcp_splice.close_sock(conn)
                     raise
         finally:
             try:
@@ -335,6 +325,11 @@ def _escalate(signum: int) -> None:
     except (ValueError, OSError):
         pass
     os.kill(os.getpid(), signum)
+
+
+def _install_signal(sig: int, handler) -> None:
+    with contextlib.suppress(ValueError, OSError):
+        signal.signal(sig, handler)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -378,11 +373,8 @@ def main(argv: list[str] | None = None) -> int:
         stop.set()
         server.close()
 
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        try:
-            signal.signal(sig, _handler)
-        except (ValueError, OSError):
-            pass
+    _install_signal(signal.SIGTERM, _handler)
+    _install_signal(signal.SIGINT, _handler)
     try:
         if stop.is_set():
             server.close()

@@ -1,9 +1,6 @@
 #!/bin/sh
 # Mac-side mesh RE supervisor. Daemonizes `python3 -m lan.mac_run all`
-# (one parent for tbus + WHC MQTT, the 18883 splice, mDNS, miio relay,
-# prod splice, and the production heartbeat). `xh mesh up` outlives the
-# caller. Explicit re-join is `python3 -m mesh.meshctl join`.
-# Not OrbStack host-network docker: that netns cannot TCP to 192.168.1.202.
+# (`xh mesh up` outlives the caller; explicit re-join is `python3 -m mesh.meshctl join`).
 set -eu
 ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
 # shellcheck source=lib.sh
@@ -12,8 +9,6 @@ cd "$ROOT"
 
 PIDFILE="$ROOT/data/local/xh-mac.pid"
 LOGFILE="$ROOT/data/log/xh-mac.log"
-# Legacy per-worker pidfiles reaped on stop so upgrades leave nothing holding
-# :5353 / :54321 / :18883; ota-apply is outside mac_run and reaped alongside.
 MESH_UP_PIDFILE="$ROOT/data/local/mesh-up.pid"
 PASS_PIDFILE="$ROOT/data/local/central-pass.pid"
 MDNS_PIDFILE="$ROOT/data/local/mdns-advertise.pid"
@@ -56,23 +51,6 @@ argless() {
   bad_usage "$_sub" "unexpected argument '$1'"
 }
 
-# One line of digits from the pidfile, or empty. A symlink at the path is
-# not a pid we wrote — drop it rather than follow it (same reading as
-# S99local-overrides stop_watch).
-read_pid() {  # $1 = pidfile
-  xh_read_pidfile "$1"
-  printf '%s\n' "$xh_pid"
-}
-
-pid_live() {  # $1 = pid
-  [ -n "${1:-}" ] || return 1
-  kill -0 "$1" 2>/dev/null
-}
-
-stop_pidfile() {  # $1 = pidfile
-  xh_stop_pidfile "$1"
-}
-
 reap_legacy() {
   for _pf in \
     "$MESH_UP_PIDFILE" \
@@ -91,7 +69,7 @@ start_supervisor() {  # $1 = all|observe
   _mode="$1"
   mkdir -p "$ROOT/data/local" "$ROOT/data/log"
   xh_read_pidfile "$PIDFILE"
-  if [ -n "$xh_pid" ] && pid_live "$xh_pid"; then
+  if [ -n "$xh_pid" ] && kill -0 "$xh_pid" 2>/dev/null; then
     echo "xh-mac: already running (pid $xh_pid); stop first to switch modes" >&2
     echo "log: $LOGFILE" >&2
     return 1
@@ -106,8 +84,6 @@ start_supervisor() {  # $1 = all|observe
   fi
   _child=$!
   printf '%s\n' "$_child" >"$PIDFILE"
-  # Give the child one scheduling turn, then verify that exec/import did not
-  # fail immediately before reporting a successful daemon start.
   sleep 0.5
   if ! kill -0 "$_child" 2>/dev/null; then
     rm -f "$PIDFILE"
@@ -159,7 +135,7 @@ case "$sub" in
     ;;
   stop)
     argless stop "$@"
-    stop_pidfile "$PIDFILE"
+    xh_stop_pidfile "$PIDFILE"
     reap_legacy
     echo "stopped"
     ;;

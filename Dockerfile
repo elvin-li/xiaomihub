@@ -26,7 +26,10 @@ RUN apk add --no-cache \
     && rm -rf /usr/lib/python3*/test /usr/lib/python3*/unittest /usr/lib/python3*/pydoc_data \
               /usr/lib/python3*/idlelib /usr/lib/python3*/tkinter /usr/lib/python3*/turtledemo \
               /usr/lib/python3*/ensurepip /usr/lib/python3*/lib2to3 \
+              /usr/lib/python3*/xmlrpc /usr/lib/python3*/curses \
+              /usr/lib/python3*/pydoc.py /usr/lib/python3*/doctest.py \
               /usr/share/man /usr/share/doc /usr/share/info \
+              /var/cache/apk/* /tmp/* \
     && PYTHONDONTWRITEBYTECODE= python3 -OO -m compileall -q -f /usr/lib/python3* \
     && mkdir -p /app /data /.tools
 

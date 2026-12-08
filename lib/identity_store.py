@@ -1,54 +1,14 @@
-"""Persist miio_ot token the way Xiaoqiang helper does.
+"""Local sidecar identity store (equivalent of Xiaoqiang ``miio_client_helper_nomqtt.sh``).
 
-On 202, miio_client_helper_nomqtt.sh:
-  request_ot_config: if uci token empty, write params.ntoken; else keep
-  update_dtoken: overwrite uci token
-  request_dinfo: did + factory miot_key + mac + model + sc_type[1]
-
-This store is the local sidecar equivalent. Tokens are never logged, and no
-exception raised here carries a stored value: errors name the field, the lock
-file or the production identity only.
-
-Production DID/host/MAC are refused unless allow_production=True. The refusal
-normalizes a DID exactly the way response_dinfo() emits it (int(), so "+",
-PEP 515 underscores and non-ASCII decimal digits all fold in alongside
-leading zeros), a host through inet_aton's full grammar (port suffix,
-brackets, trailing root dot, hex/octal/short-form octets, IPv6, and the
-IPv4-mapped / IPv4-compatible IPv6 literals that *are* a v4 address), and a
-MAC through NFKC + hex-compact (colons, dashes, dots, no separators, case,
-fullwidth hex), so no alternate spelling of 100000001, 192.168.1.202, or
-02:00:00:00:02:02 can be smuggled past it.
-
-All writes are atomic 0600 files under the store root, fsynced before and
-after the rename so a crash cannot leave the new name pointing at unwritten
-bytes. Stale temp files from interrupted writes are swept; corrupt JSON is
-quarantined (*.corrupt, forced to 0600) instead of being silently
-overwritten. The store's own files are opened O_NOFOLLOW and size-capped, so
-a symlink or a huge file dropped in place of dinfo.json/secrets.json is
-treated as corrupt rather than read (or renamed) outside the root. The root
-itself is pinned at construction: $IDENTITY_DIR is made absolute and refused
-if it contains "..". Constructing a store with a refused root raises, so the
-four entrypoints that build one at import time ask usable_root() first and
-fall back to their documented default. Values read back off disk are re-typed
-to bounded strings before they reach a miio reply or a uci line.
-
-Every read-modify-write cycle (dinfo + secrets + uci together) is guarded by
-an fcntl.flock file lock, so independent processes holding their own
-IdentityStore on the same root (shim, mock_ot, lan daemons) cannot interleave
-writes or lose updates. Public read paths (dinfo/secrets/response_dinfo) take
-the same lock in shared mode (fcntl LOCK_SH) for the brief duration of the
-file reads, so a reader always sees one coherent write cycle across
-dinfo.json and secrets.json instead of a transient split while a writer is
-mid-cycle; concurrent readers do not block each other. Lock acquisition has a
-timeout (shared with the write lock); on timeout a TimeoutError is raised
-whose message names only the lock file, never any stored value. The kernel
-drops flock locks automatically when the holder dies, so a crashed writer can
-never wedge the store. The lock file itself is opened O_NOFOLLOW and must be a
-regular file: a symlink or fifo planted at that name would otherwise redirect
-both the chmod and the flock to another inode, which reads as a working lock
-while excluding nothing. Shared readers open an existing lock O_RDONLY
-without O_CREAT, so a read-only root still locks; exclusive writers use
-O_RDWR|O_CREAT. A missing lock on a shared read is not created.
+Manages ``dinfo.json``, ``secrets.json``, and ``uci-miio_ot`` under a pinned root:
+  - Production DID, host, MAC, and hostname are refused unless ``allow_production=True``
+    or ``lanplane.open_gate("allow_production_identity")`` is open.
+  - Tokens and stored values are never logged or embedded in exception messages.
+  - Writes are atomic ``0600`` files with data + parent directory ``fsync`` and stale
+    temp cleanup; corrupt store files are quarantined to ``*.corrupt`` (``0600``).
+  - Reads/writes are serialized via ``threading.RLock`` + ``fcntl.flock`` on an
+    ``O_NOFOLLOW`` regular lock file (``LOCK_SH`` for reads without ``O_CREAT``,
+    ``LOCK_EX`` for read-modify-write cycles).
 """
 from __future__ import annotations
 
@@ -60,11 +20,10 @@ import math
 import os
 import re
 import stat
-import tempfile
 import threading
 import time
 import unicodedata
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 try:
@@ -75,113 +34,29 @@ except ImportError:
 PUBLIC = ("did", "model", "vendor", "mac", "source_host", "displayName", "routername")
 SECRET_KEYS = ("miot_key", "token", "bind_key", "partner_id", "country")
 
-# Longest public value we keep (also the cap _check_public_value enforces).
-# _norm_did/_norm_host refuse to do numeric work above it so a megabyte of
-# digits cannot burn CPU in int() before the length check rejects it.
+# Cap public fields early so oversized inputs cannot burn CPU in numeric normalizers.
 MAX_PUBLIC = 256
 MAX_SECRET = 1024
 
-# A store file larger than this is not identity data; treat it as corrupt
-# rather than reading it into memory.
 MAX_STORE_BYTES = 1 << 20
-# More nested dict/list containers than this is not identity data either.
-#
-# The size cap does not bound nesting, and RecursionError in the decode clauses
-# below only covers the depth json.loads itself refuses -- which is *deeper*
-# than the depth _dump_json() can write back. json.dumps() uses the C encoder
-# only when indent is None; _dump_json passes indent=2, so it takes the pure
-# Python one and recurses in interpreter frames. Measured on this tree: 2000
-# levels of `{"a":` load fine and then raise RecursionError out of set_bound()
-# and save_public(), through _dump_json, past every `except OSError` on the way
-# -- so a hand-edited or restored dinfo.json in that band was readable, made
-# the store unwritable, and skipped _CORRUPT, which is the one thing that would
-# have quarantined it and let the store recover by itself.
-#
-# Bounded here, at the two readers, rather than at the writer: a file this deep
-# is not store data at any depth the writer could be taught to survive, and
-# refusing it on the way in is what makes it _CORRUPT and therefore
-# quarantinable. Well above any real store (the deepest value this store keeps
-# is a flat string) and well below where either json half gives out.
+# Bounded below json.dumps(indent=2) recursion limit so accepted documents remain writable.
 MAX_JSON_DEPTH = 64
 
-# token / bind_key end up single-quoted in the uci file; keep them to a set
-# that cannot break out of the quoting (no quotes, whitespace or controls).
-#
-# Matched with fullmatch(), never match(): `$` in Python also matches just
-# before a newline at the end of the string, so `re.match` accepted
-# "TOKEN123\n" against this pattern — see _uci_safe().
+# Allowed characters for single-quoted UCI values (matched via fullmatch()).
 _UCI_SAFE_RE = re.compile(r"^[A-Za-z0-9+/=:_.\-]{1,256}$")
-# Every character that ends a line for python, not only the C0 block. A
-# submitted value lands in dinfo.json, in a miio reply and in the log lines
-# the readers of this store print, and \x85, \u2028 and \u2029 forge a line
-# there just as well as \n does — a model of "rd08\x85refused production DID"
-# is one submit away from a log that reads like a second event. The rest of C1
-# goes with them; nothing legitimate in an identity value is in \x80-\x9f.
-# Same set as luci/luci_shim.py _LOG_CTRL_RE and lan/miio_lan.py _CTRL_RE.
+# C0, DEL, C1, and Unicode line/paragraph separators (matches luci_shim and miio_lan).
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
-# Interrupted writes can leave .<name>.<rand> temp files behind; anything
-# older than this is garbage from a dead writer and is removed.
 _STALE_TMP_AGE = 3600.0
 
-# Cross-process lock file (kept alongside the store files, never deleted:
-# unlinking a lock file races with concurrent lockers). flock is advisory,
-# per open-file-description, and released by the kernel on process death.
 LOCK_FILE = "identity.lock"
 DEFAULT_LOCK_TIMEOUT = 5.0
-# Ceiling on a lock wait. Same number and the same purpose as
-# mesh/backends/xiaomi_cab.py MAX_TIMEOUT: a wait longer than this is not a
-# timeout, and every holder of this lock is inside a request — the LuCI shim's
-# handler thread, mock_ot's helper path, either LAN daemon. See
-# _safe_lock_timeout().
 MAX_LOCK_TIMEOUT = 300.0
 _LOCK_POLL = 0.01
 
 
 def _safe_lock_timeout(value: object) -> float:
-    """`value` as a lock wait in [0, MAX_LOCK_TIMEOUT], else the default.
-
-    One number feeds two different waits: `self._lock.acquire(timeout=...)` for
-    the threads sharing this instance, and the deadline
-    _flock_with_deadline() polls against for the other processes. They disagree
-    about what an odd value means, and the only failure _locked()'s docstring
-    promises is TimeoutError. Measured, not assumed:
-
-      * `float("nan")` is `ValueError: Invalid value NaN` and `float("inf")` is
-        `OverflowError: timestamp out of range` — both out of the in-process
-        acquire, neither a TimeoutError, and neither caught by anything holding
-        this store. What the acquire raises is also the *only* thing that ends
-        the call, because the deadline those two produce never expires: every
-        comparison against NaN is false, so `remaining <= 0` never holds, and
-        `min(_LOCK_POLL, nan)` returns _LOCK_POLL. With the flock held
-        elsewhere, _flock_with_deadline() on such a deadline was still polling
-        after four seconds and would have gone on doing it, in a thread holding
-        a LuCI request or an OT handshake. So the ceiling was removed and an
-        unrelated exception type was standing in for it.
-      * `-1` is how threading spells "block forever", so the in-process wait
-        became unbounded, while the deadline it produced was already in the
-        past — an immediate `TimeoutError ... after -1.0s` if it ever got that
-        far. The two halves of one wait pointed opposite ways. Below -1 it is
-        `ValueError: timeout value must be positive`, and a non-number is a
-        TypeError.
-      * a large finite value needs no error to be the same problem: `1e9`
-        raises nothing at either wait and is not a timeout by any reading. It
-        is capped rather than refused, because a caller did choose it.
-
-    NaN and infinity fall back to the default instead of the cap, for the
-    reason mesh/backends/xiaomi_cab.py safe_timeout() gives about the same two
-    values: they are not numbers a caller chose, so the documented default is a
-    better answer than the ceiling. lib/mesh_view.py _clamp_timeout() is the
-    third instance of this clamp; this is the one on the lock rather than on a
-    socket.
-
-    0 is kept rather than refused, unlike safe_timeout(): here it is coherent
-    and useful — acquire(timeout=0) plus one LOCK_NB attempt is "tell me now
-    whether the store is busy" — and it cannot mean "block forever" the way it
-    does to settimeout(). A non-number falls back to the default rather than
-    raising, because a store that cannot be constructed is an import-time
-    failure in the four entrypoints that build one.
-    """
+    """Clamp ``value`` to ``[0, MAX_LOCK_TIMEOUT]``, returning ``DEFAULT_LOCK_TIMEOUT`` otherwise."""
     try:
         seconds = float(value)
     except (TypeError, ValueError, OverflowError):
@@ -192,26 +67,7 @@ def _safe_lock_timeout(value: object) -> float:
 
 
 def _encodable(val: str) -> bool:
-    """True when `val` can be written to a store file as utf-8.
-
-    A lone surrogate cannot: `json.loads('"\\ud800"')` is a one-character str
-    holding U+D800, so a submitted body carrying that escape produced a value
-    that passed every check here — it is not a control character, it is one
-    character long, it is a str — and then raised UnicodeEncodeError inside
-    write_private().
-
-    That was not just a failed request. save_public() validates everything
-    before taking the lock precisely so "a body that is going to be refused
-    must not leave a half-updated store behind", and this refusal happened
-    *during* the write cycle instead: dinfo.json had already been written with
-    the new did and `has_key: true` when the secrets.json write raised, so the
-    store was left claiming a key that was never stored and the uci file was
-    never rewritten. A value the store cannot persist has to be refused in the
-    same place as a control character, before any of that.
-
-    _dump_json() covers the other direction — a surrogate that is already on
-    disk in a hand-edited file, which no submit-path check can catch.
-    """
+    """Return True when ``val`` encodes cleanly as UTF-8 (rejects lone surrogates)."""
     try:
         val.encode("utf-8")
     except UnicodeEncodeError:
@@ -220,28 +76,7 @@ def _encodable(val: str) -> bool:
 
 
 def _uci_safe(val: str) -> bool:
-    """True when `val` can be the whole of a single-quoted uci option value.
-
-    `_UCI_SAFE_RE.match(val)` was not that test. Python's `$` matches at the
-    end of the string *or just before a newline that ends it*, so a token of
-    "TOKEN123\\n" matched a pattern whose whole purpose is to keep a value on
-    one line, and _write_uci() emitted
-
-        \toption token 'TOKEN123
-        '
-
-    — an unterminated quote. uci does not parse that file at all, so the
-    failure is not "the token is wrong": the whole miio_ot package is gone,
-    including `option bound`, and the router reads as unbound. That is the
-    exact break-out of the quoting this charset exists to prevent.
-
-    _write_uci() calls this on values it reads back off disk, and that is the
-    case where it matters. The submit path strips its input and refuses control
-    characters before anything is stored, so a value shaped like this reaches
-    the writer from a hand-edited secrets.json, a file restored from a backup,
-    or an `echo >>` — the "even if a bad value reached secrets.json" the
-    writer's comment already claimed to cover. fullmatch() is what covers it.
-    """
+    """Return True when ``val`` is safe as a single-quoted UCI option value."""
     return bool(isinstance(val, str) and _UCI_SAFE_RE.fullmatch(val))
 
 
@@ -254,9 +89,7 @@ def _hub_get(dotted: str, default: str = "") -> str:
         value = get(dotted, default)
     except Exception:
         return default
-    # A hub.yaml that is missing, empty or non-scalar at this key must fall
-    # back to the built-in production identity, never to "no identity to
-    # refuse": an unset value here would disable refuse_if_production.
+    # Missing, blank, or non-scalar hub.yaml values fall back to built-in production defaults.
     return str(value) if isinstance(value, (str, int)) and str(value).strip() else default
 
 
@@ -277,11 +110,7 @@ def production_hostname() -> str:
 
 
 def _gate_allows_production() -> bool:
-    """hub.yaml lan_plane.allow_production_identity replaces the old invariant.
-
-    Anything that goes wrong reading the gate closes it: the caller must never
-    be able to turn a broken hub.yaml into permission to write 202's identity.
-    """
+    """Return True only when ``allow_production_identity`` is explicitly open in ``hub.yaml``."""
     try:
         import lanplane
 
@@ -291,33 +120,18 @@ def _gate_allows_production() -> bool:
 
 
 def _norm_did(did: str) -> str:
-    """Canonical form for DID comparison: exactly what response_dinfo emits.
-
-    response_dinfo() sends numeric DIDs as int(str(did)), so the refusal check
-    has to accept every spelling int() does, not the narrower str.isdigit()
-    set. int() also takes a leading "+", PEP 515 underscores and non-ASCII
-    decimal digits, so "+100000001" and "100_000_001" both reach miio as
-    exactly the production DID 100000001 and must normalize to it here.
-    Deliberately identical to the emitter: anything int() rejects (and would
-    therefore leave as an opaque string) is compared as a string.
-    """
+    """Normalize DID identically to ``response_dinfo()`` so int()-parseable spellings match."""
     did = str(did or "").strip()
     if not did or len(did) > MAX_PUBLIC:
         return did
     try:
         return str(int(did))
     except ValueError:
-        # str.isdigit() is true for superscripts and other digits int()
-        # refuses; those are not numeric DIDs, so compare them literally.
         return did
 
 
 def _octet(part: str, base_hint: bool = True) -> int | None:
-    """One inet_aton-style numeric field, or None if it is not one.
-
-    Parsed by hand rather than with int(part, 0): int() would also accept "+",
-    "_" and non-ASCII digits, which no resolver does.
-    """
+    """Parse one ASCII ``inet_aton``-style numeric field (decimal, 0-octal, or 0x-hex)."""
     if not part or not part.isascii():
         return None
     digits, base = part, 10
@@ -332,19 +146,10 @@ def _octet(part: str, base_hint: bool = True) -> int | None:
 
 
 def _dotted_quad(host: str) -> str:
-    """Canonical a.b.c.d for any inet_aton spelling of an IPv4 address, else "".
+    """Return canonical ``a.b.c.d`` for any ``inet_aton`` IPv4 spelling, else ``""``.
 
-    inet_aton (what a C resolver and most of the stack actually use) accepts
-    hex and octal fields and lets a short form pack the remaining bytes into
-    the last one, so "0xc0.0xa8.0x1.0xca", "0300.0250.01.0312", "192.168.458"
-    and "3232235978" all name 192.168.1.202.
-
-    The three-field spelling is 458 and not 462: 458 is 0x01ca, and 462 is
-    0x01ce, which is 192.168.1.206 — this repo's *other* host. The examples
-    here are what a reader checks the fold against, so an off-by-four in one
-    of them reads as a hole in a guard that has none;
-    lib/test_identity_store.py keeps them honest and has 462 in its
-    near-misses.
+    Examples for 192.168.1.202: "0xc0.0xa8.0x1.0xca", "0300.0250.01.0312",
+    "192.168.458", and "3232235978".
     """
     parts = host.split(".")
     if not 1 <= len(parts) <= 4:
@@ -356,9 +161,7 @@ def _dotted_quad(host: str) -> str:
             return ""
         values.append(value)
     *head, tail = values
-    if any(v > 0xFF for v in head):
-        return ""
-    if tail >= 1 << (8 * (4 - len(head))):
+    if any(v > 0xFF for v in head) or tail >= 1 << (8 * (4 - len(head))):
         return ""
     packed = tail
     for i, value in enumerate(head):
@@ -367,35 +170,7 @@ def _dotted_quad(host: str) -> str:
 
 
 def _embedded_ipv4(addr: ipaddress.IPv6Address) -> str:
-    """The IPv4 address an IPv6 literal *is*, or "".
-
-    Two of the IPv6 forms do not name a second host — they name the same v4
-    host through a v6-shaped literal, and the stack dials the v4 address:
-
-      * IPv4-mapped, `::ffff:192.168.1.202` (RFC 4291 §2.5.5.2). This is not
-        an exotic spelling: it is how a dual-stack AF_INET6 listener reports
-        a v4 peer, so it is what an operator copies out of `ss`, a log line
-        or the shim's own access log — and lib/test_luci_shim.py already
-        keeps `::ffff:127.0.0.1` in its list of loopback spellings for
-        exactly that reason. `source_host` on the identity panel and
-        `XH_HOST` for ingest are both hand-typed fields, and this one was
-        the spelling of 192.168.1.202 that walked past refuse_if_production:
-        `str()` on the parsed address gives `::ffff:c0a8:1ca`, which equals
-        no spelling of the production host, so the production identity was
-        accepted and written.
-      * IPv4-compatible, `::192.168.1.202` (RFC 4291 §2.5.5.1). Deprecated
-        as a transition mechanism, still parsed, and still the v4 host to
-        anything that resolves it.
-
-    Only these two. 6to4 (`2002:c0a8:1ca::`) and Teredo embed a v4 address
-    without being it — they route to a relay — so folding them would refuse
-    a host that is not the production gateway.
-
-    A zero first octet is what separates the compatible form from `::` and
-    `::1`, neither of which is 0.0.0.0/8 in any useful sense: `::1` is
-    loopback, and reading it as 0.0.0.1 would be a second wrong answer
-    rather than a fold.
-    """
+    """Return the underlying IPv4 address for IPv4-mapped or IPv4-compatible IPv6 literals."""
     mapped = addr.ipv4_mapped
     if mapped is not None:
         return str(mapped)
@@ -405,59 +180,12 @@ def _embedded_ipv4(addr: ipaddress.IPv6Address) -> str:
     return ""
 
 
-# The characters IDNA reads as a label separator besides "." itself
-# (RFC 3490 §3.1, UTS #46 §4.1). See _resolver_fold().
+# IDNA label separators beyond ASCII "." (RFC 3490 §3.1, UTS #46 §4.1).
 _IDNA_DOTS = str.maketrans({"\u3002": ".", "\uff0e": ".", "\uff61": "."})
 
 
 def _resolver_fold(host: str) -> str:
-    """`host` as the resolver will read it, before it is parsed as an address.
-
-    Two things happen to this string on its way to getaddrinfo that the
-    comparison below did not account for, and each of them was a spelling of
-    the production host that `refuse_production` accepted and wrote down.
-
-    NUL truncation. The value reaches the resolver as a C string, so
-    everything from the first NUL on is not there: getaddrinfo resolves
-    "192.168.1.202\\x00anything" to 192.168.1.202. Cutting at the first NUL is
-    the same rule, and it keeps the prefix rather than refusing outright
-    because that prefix is what would actually be dialled —
-    "10.0.0.1\\x00192.168.1.202" resolves to 10.0.0.1 and is not the production
-    host.
-
-    Unicode folding. getaddrinfo runs the name through IDNA first, and IDNA's
-    mapping step (UTS #46) is NFKC-based, so the fullwidth digits U+FF10..U+FF19
-    become 0-9 and U+3002/U+FF0E become "." — `getaddrinfo` really does resolve
-    "\uff11\uff19\uff12.\uff11\uff16\uff18.\uff11.\uff12\uff10\uff12" to
-    192.168.1.202. Neither ipaddress.ip_address nor inet_aton accepts those
-    characters, so the address parsers below never saw an address at all, the
-    value compared equal to no spelling of the production host, and
-    save_public() stored a production identity this store is configured to
-    refuse. The control-character check in _check_public_value() happens to
-    stop the NUL form on that one path; nothing stopped this one, and
-    is_production_host() is public — lib.sh xh_refuse_production is a separate
-    caller with no such check in front of it.
-
-    NFKC does not cover the label separators on its own, and they are the other
-    half of the same spelling: IDNA treats U+3002 IDEOGRAPHIC FULL STOP,
-    U+FF0E FULLWIDTH FULL STOP and U+FF61 HALFWIDTH IDEOGRAPHIC FULL STOP as
-    dots (RFC 3490 §3.1, UTS #46 §4.1), so "192\u3002168\u30021\u3002202" resolves to the
-    production host as surely as the dotted form. NFKC maps U+FF0E to "." and
-    U+FF61 to U+3002 but leaves U+3002 alone, so the ideographic spelling was
-    still getting through after the folding above — mapping the whole set here
-    is what closes it.
-
-    This is the class of bug lib/device_list.py _tcp_port() already documents
-    from the other direction: "`\\d` in a python str pattern is the whole Nd
-    category, not 0-9 ... which is why every other port reader in this repo
-    pairs isdigit() with isascii()". The host comparison is the same question
-    about the same characters.
-
-    NFKC and this mapping are both identity on ASCII, so no host that is
-    already refused or already allowed changes. They can only fold more
-    spellings onto the production host — and only the ones the resolver folds
-    the same way, which is the point.
-    """
+    """Apply C-string NUL truncation and IDNA/NFKC dot folding matching ``getaddrinfo``."""
     text = str(host or "")
     nul = text.find("\x00")
     if nul >= 0:
@@ -465,27 +193,16 @@ def _resolver_fold(host: str) -> str:
     try:
         text = unicodedata.normalize("NFKC", text)
     except (TypeError, ValueError):
-        # A lone surrogate is not a host any resolver will accept; leave it as
-        # it came rather than losing the comparison entirely.
         pass
     return text.translate(_IDNA_DOTS)
 
 
 def _norm_host(host: str) -> str:
-    """Canonical form for host comparison.
-
-    Folded the way the resolver folds it (see _resolver_fold); then lowercase;
-    brackets and any :port suffix removed; then trailing root dots
-    (order matters — "192.168.1.202.:80" keeps its dot if the port goes last);
-    then IPv4 in any inet_aton spelling and IPv6 are reduced to one canonical
-    text form so no numeric alias of the production host slips through. An
-    IPv6 literal that is really an IPv4 address folds onto the dotted quad —
-    see _embedded_ipv4 — so the two spellings of one host compare equal.
-    """
+    """Normalize host/IP literal (brackets, ``:port``, trailing dots, ``inet_aton``, IPv6)."""
     host = _resolver_fold(host).strip().lower()
-    if host.startswith("[") and "]" in host:  # [::1]:port
+    if host.startswith("[") and "]" in host:
         host = host[1:host.index("]")]
-    elif host.count(":") == 1:  # host:port (not bare IPv6)
+    elif host.count(":") == 1:
         host = host.split(":", 1)[0]
     host = host.rstrip(".")
     if not host or len(host) > MAX_PUBLIC:
@@ -503,42 +220,19 @@ def _norm_host(host: str) -> str:
 
 
 def is_production_did(did) -> bool:
-    """True when `did` is the production DID in any spelling int() accepts.
-
-    Public because the guard is not only reachable through this class:
-    scripts/activate-identity.sh promotes identity/incoming with `cp`, so
-    its shell-side check (lib.sh xh_refuse_production) is the only thing
-    standing between a hand-edited incoming dinfo.json and a
-    identity/current that answers as 202. A plain string compare there let
-    "+100000001", "0100000001" and "100_000_001" through, all of which
-    response_dinfo() puts on the wire as exactly 100000001.
-    """
+    """Return True when ``did`` matches ``production_did()`` in any ``int()`` spelling."""
     did = _norm_did(_text(did) if not isinstance(did, str) else did)
     return bool(did) and did == _norm_did(production_did())
 
 
 def is_production_host(host) -> bool:
-    """True when `host` is the production host in any inet_aton spelling.
-
-    Same reason as is_production_did: "192.168.001.202",
-    "0xc0.0xa8.0x1.0xca", "3232235978", "192.168.1.202." and
-    "::ffff:192.168.1.202" all resolve to the production gateway.
-    """
+    """Return True when ``host`` resolves to ``production_host()``."""
     host = _norm_host(_text(host) if not isinstance(host, str) else host)
     return bool(host) and host == _norm_host(production_host())
 
 
 def _norm_mac(mac: str) -> str:
-    """Canonical `xx:xx:xx:xx:xx:xx` for production MAC comparison.
-
-    `mac` is a PUBLIC identity field: luci /api/save writes it, activate
-    promotes it with `cp`, and response_dinfo() emits it. 202's LAN MAC
-    (hub.yaml production.lan_mac, 02:00:00:00:02:02) with a spare DID is
-    still 202's identity on the wire — WHC topo_info uplink, App CAP match.
-    Colons, dashes, dots, no separators, case, and NFKC-folded fullwidth hex
-    all name the same six octets. A value that is not 12 hex digits after
-    that fold is not a MAC and is not production.
-    """
+    """Normalize a 6-octet MAC address to lowercase ``xx:xx:xx:xx:xx:xx``."""
     text = str(mac or "").strip()
     if not text or len(text) > MAX_PUBLIC:
         return ""
@@ -553,18 +247,13 @@ def _norm_mac(mac: str) -> str:
 
 
 def is_production_mac(mac) -> bool:
-    """True when `mac` is production.lan_mac in any 6-octet spelling."""
+    """Return True when ``mac`` matches ``production_mac()`` in any 6-octet spelling."""
     mac = _norm_mac(_text(mac) if not isinstance(mac, str) else mac)
     return bool(mac) and mac == _norm_mac(production_mac())
 
 
 def _norm_hostname(name: str) -> str:
-    """Casefold NFKC form of a display/router name for production compare.
-
-    init_info displayName for a mesh RE is identity displayName, else
-    routername. XiaoQiang is production.mdns_host — 202's mDNS hostname.
-    Writing it here makes the App show the live CAP's name on this box.
-    """
+    """Normalize display/router name via NFKC + casefold."""
     text = str(name or "").strip()
     if not text or len(text) > MAX_PUBLIC:
         return ""
@@ -576,7 +265,7 @@ def _norm_hostname(name: str) -> str:
 
 
 def is_production_hostname(name) -> bool:
-    """True when `name` is production.mdns_host (XiaoQiang) in any case."""
+    """Return True when ``name`` matches ``production_hostname()`` case-insensitively."""
     name = _norm_hostname(_text(name) if not isinstance(name, str) else name)
     return bool(name) and name == _norm_hostname(production_hostname())
 
@@ -594,115 +283,21 @@ def empty_dinfo() -> dict:
 
 
 def read_json(path: Path) -> dict:
-    """Parse a JSON object, or {} for anything unusable.
-
-    Always utf-8 (write_private writes utf-8; read_text() would otherwise use
-    the process locale) and size-capped, so an oversized file cannot be pulled
-    into memory just because it sits where a config file is expected.
-
-    RecursionError for the same reason _load_store_json() catches it: it is what
-    json.loads raises for a document nested past the interpreter's limit, and
-    the size cap does not bound nesting. "Anything unusable" has to include it,
-    or the one thing this function promises never to do is what it does.
-
-    The is_file() is inside the try, and that is the whole of the second fix
-    here. Path.is_file() only swallows ENOENT, ENOTDIR, EBADF and ELOOP; every
-    other stat error comes back out of it, and the two that matter are ordinary:
-
-      * EACCES, when a directory on the way to the file cannot be searched.
-        identity/current is not this repo's directory at runtime —
-        docker-compose mounts it off the host — so its mode belongs to whoever
-        provisioned it, and a store directory this uid cannot search is what a
-        `--user` that does not match the host owner looks like;
-      * ENAMETOOLONG, for a path out of $IDENTITY_DIR, which is hand-edited.
-
-    Neither is readable, so both return `{}` instead of leaking PermissionError
-    or OSError out of profile()/init_info; an unreadable profile reads as
-    absent so profile() can mint one and write failures follow the standard
-    error path.
-
-    ValueError and UnicodeError alongside OSError, because a NUL byte and a
-    lone surrogate in the path are the two non-OSError spellings of the same
-    "there is no such file" — the set lib/mesh_role.py load(),
-    lib/device_list.py _read_json_file() and lib/mesh_view.py _stat_key() all
-    catch around this same call. This was the one reader of the family that
-    could raise on a path.
-    """
-    path = Path(path)
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(path, flags)
-    except (OSError, ValueError):
-        return {}
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return {}
-        chunks: list[bytes] = []
-        total = 0
-        limit = MAX_STORE_BYTES + 1
-        while total < limit:
-            chunk = os.read(fd, min(16384, limit - total))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-    except (OSError, ValueError):
-        return {}
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-    raw = b"".join(chunks)
-    if len(raw) > MAX_STORE_BYTES:
-        return {}
-    try:
-        data = json.loads(raw.decode("utf-8"))
-    except (json.JSONDecodeError, UnicodeError, RecursionError):
-        return {}
+    """Read a bounded UTF-8 JSON object up to ``MAX_STORE_BYTES`` and ``MAX_JSON_DEPTH``, else ``{}``."""
+    data = safeio.read_json_capped(Path(path), MAX_STORE_BYTES, follow_symlinks=True)
     if not isinstance(data, dict) or _json_too_deep(data):
         return {}
     return data
 
 
-# _load_store_json result for "the file is there but is not store data", as
-# distinct from None ("not there"). Only the first is worth quarantining.
 _CORRUPT = object()
 
 
 def _load_store_json(path: Path):
-    """Read one of the store's own files: dict, None (absent), or _CORRUPT.
-
-    O_NOFOLLOW is the point: dinfo.json/secrets.json are fixed leaf names, so
-    a symlink dropped in place of one is an attempt to make the store read —
-    and then rename, when it quarantines — a file outside its root. Such a
-    file is reported corrupt and never followed.     O_NONBLOCK goes with it: it
-    is a no-op for a regular file, but without it opening a fifo left in the
-    store would block the reader until someone wrote to it (O_NOFOLLOW does
-    not help — the fifo is not a symlink). Non-regular files and oversized
-    files are corrupt for the same reason.
-
-    RecursionError is in the decode clause because json.loads raises it, not a
-    JSONDecodeError, for a document nested past the interpreter's limit — and
-    `[` a hundred thousand times is 200 KB, so MAX_STORE_BYTES above is nowhere
-    near it. Without it that error was not "this file is corrupt": it came out
-    of dinfo(), secrets(), response_dinfo(), res_ot_config(), save_public() and
-    set_bound() alike, so every read *and* every write of the store failed. The
-    part that made it permanent is that it skipped _CORRUPT, and _CORRUPT is
-    what _read_for_update() quarantines on — the mechanism that exists so a
-    hand-edited or restored dinfo.json is moved aside and the store recovers
-    by itself. A file that could not be parsed and could not be quarantined
-    stayed exactly where it was, failing the next cycle the same way.
-
-    lib/device_list.py load(), lib/mesh_role.py load() and lib/mesh_view.py
-    _index_inventory() all already read this error as an unusable file; this
-    store was the one reader in the repo that did not.
-    """
+    """Read a store file with ``O_NOFOLLOW | O_NONBLOCK``: ``dict``, ``None`` (absent), or ``_CORRUPT``."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as exc:
-        # ELOOP: the leaf is a symlink. ENXIO: a fifo with no writer. Anything
-        # else (absent, no permission) is not something we should rename aside.
         return _CORRUPT if exc.errno in (errno.ELOOP, errno.ENXIO) else None
     try:
         st = os.fstat(fd)
@@ -734,18 +329,7 @@ def _load_store_json(path: Path):
 
 
 def _json_too_deep(data: object, max_depth: int = MAX_JSON_DEPTH) -> bool:
-    """True when `data` nests more than `max_depth` containers deep.
-
-    Containers, not leaves: a container is what json.dumps has to recurse
-    into, and counting leaves instead made `[[[...]]]` and `{"a":{...}}` of
-    the same nesting answer differently, because only one of the two has a
-    scalar at the bottom.
-
-    Iterative, with its own explicit stack, so the check cannot be the thing
-    that raises RecursionError on the document it was called to refuse. Never
-    raises: only dict/list/tuple are walked, and every other value is a leaf
-    whatever its type.
-    """
+    """Iteratively return True when ``data`` nests more than ``max_depth`` containers deep."""
     stack: list[tuple[object, int]] = [(data, 0)]
     while stack:
         cur, depth = stack.pop()
@@ -758,60 +342,28 @@ def _json_too_deep(data: object, max_depth: int = MAX_JSON_DEPTH) -> bool:
         if depth >= max_depth:
             return True
         deeper = depth + 1
-        for value in nxt:
-            stack.append((value, deeper))
+        stack.extend((value, deeper) for value in nxt)
     return False
 
 
 def _read_store(path: Path) -> dict:
-    """Plain read of a store file: never rewrites or renames anything."""
+    """Read a store file without modifying or quarantining on disk."""
     data = _load_store_json(path)
     return data if isinstance(data, dict) else {}
 
 
-def _sweep_stale_tmp(parent: Path, name: str, max_age: float = _STALE_TMP_AGE) -> None:
-    """Remove leftover mkstemp files older than ``max_age`` seconds."""
-    safeio.sweep_stale_tmp(parent, f".{name}.", max_age_s=max_age)
-
-
-def _fsync_dir(path: Path) -> None:
-    """Fsync parent directory after an atomic rename, ignoring unsupported filesystems."""
-    safeio.fsync_dir(path)
-
-
 def write_private(path: Path, text: str) -> None:
-    """Atomic, durable write with 0600 from creation (no world-readable window).
-
-    os.replace makes the swap atomic, but without the fsync the rename can
-    reach disk before the bytes do: a crash then leaves a zero-length
-    dinfo.json/secrets.json, which the next read cycle quarantines as corrupt
-    and the stored token is gone. fsync the data first, then the directory
-    entry.
-    """
+    """Atomically write UTF-8 text with ``0600`` mode, data fsync, and parent dir fsync."""
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _sweep_stale_tmp(path.parent, path.name)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fd = -1
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, path)
-    except BaseException:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-    _fsync_dir(path.parent)
+    safeio.sweep_stale_tmp(path.parent, f".{path.name}.", max_age_s=_STALE_TMP_AGE)
+    safeio.atomic_write_text(
+        path,
+        text,
+        mode=0o600,
+        sync=True,
+        fsync_parent=True,
+        refuse_symlink=False,
+    )
 
 
 def _dump_json(data: dict) -> str:
@@ -824,11 +376,7 @@ def write_json(path: Path, data: dict) -> None:
 
 
 def _quarantine_corrupt(path: Path) -> None:
-    """Move an unparseable file aside instead of silently overwriting it.
-
-    The quarantined copy may hold whatever secrets.json held, so it is forced
-    back to 0600 (a hand-dropped file can arrive world-readable).
-    """
+    """Rename a corrupt store file to ``*.corrupt`` and enforce ``0600`` mode."""
     corrupt = path.with_name(path.name + ".corrupt")
     try:
         os.replace(path, corrupt)
@@ -845,14 +393,12 @@ def _quarantine_corrupt(path: Path) -> None:
     except OSError:
         pass
     finally:
-        try:
+        with suppress(OSError):
             os.close(fd)
-        except OSError:
-            pass
 
 
 def _read_for_update(path: Path) -> dict:
-    """_read_store, but quarantine corrupt files before we rewrite them."""
+    """Read a store file for mutation, quarantining corrupt content first."""
     data = _load_store_json(path)
     if data is _CORRUPT:
         _quarantine_corrupt(path)
@@ -861,12 +407,7 @@ def _read_for_update(path: Path) -> dict:
 
 
 def _text(value) -> str:
-    """A stored value as text, or "" for anything that is not a scalar.
-
-    dinfo.json/secrets.json can be hand-edited or restored from a backup, so
-    every value read back is arbitrary JSON. Without this a list or dict on
-    disk would flow straight into a miio reply or a uci line.
-    """
+    """Convert scalar string/int values to ``str``, returning ``""`` for booleans/containers."""
     if isinstance(value, str):
         return value
     if isinstance(value, int) and not isinstance(value, bool):
@@ -874,46 +415,21 @@ def _text(value) -> str:
     return ""
 
 
-# Same alphabet luci/luci_shim.py _TRUE uses for the identity panel checkbox.
-_BOUND_TRUE = frozenset({"1", "true", "yes", "on"})
-
-
 def _as_bound(value) -> bool:
-    """Normalize JSON/form `bound` using the explicit truthy flag set."""
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value == 1
-    return _text(value).strip().lower() in _BOUND_TRUE
+    """Normalize JSON/form ``bound`` using canonical truthy flags."""
+    return bool(safeio.parse_bool(value))
 
 
 def _uid_from_partner_id(raw) -> int | None:
-    """Account uid as a JSON int, or None.
-
-    miio_client 4.5.8 logs `uid not int` unless res_ot_config carries a
-    number. partner_id is the same uid already sent as a string on
-    `_internal.info`. Non-digit values stay off the wire.
-    """
+    """Return ASCII digit ``partner_id`` as an int, or ``None``."""
     text = _text(raw).strip()
-    if not text or not text.isascii() or not text.isdigit():
-        return None
-    if len(text) > 32:
+    if not text or not text.isascii() or not text.isdigit() or len(text) > 32:
         return None
     return int(text)
 
 
 def normalize_root(root) -> Path:
-    """Pin a store root, or raise for one this store will not open.
-
-    The root comes from $IDENTITY_DIR, so it is the one attacker-reachable
-    path in the store. A ".." component is a traversal attempt, not a
-    legitimate config value, and is refused outright rather than collapsed
-    (collapsing would silently accept the escape). A NUL byte is refused
-    because os.open would raise deep inside a write cycle instead. The
-    result is absolute so a later os.chdir cannot move the store, and
-    os.path.normpath keeps "a//b/./c" from producing three spellings of
-    one root.
-    """
+    """Return absolute normalized store root, refusing empty, NUL, or ``..`` paths."""
     try:
         text = os.fspath(root)
     except TypeError:
@@ -925,33 +441,13 @@ def normalize_root(root) -> Path:
     if "\x00" in text:
         raise ValueError("identity store root must not contain NUL")
     resolved = Path(os.path.normpath(os.path.abspath(text)))
-    # normpath already collapsed "a/../b"; a ".." left over escaped the
-    # root it was written against, and ".." in the original is a traversal
-    # attempt either way.
     if os.pardir in Path(text).parts or os.pardir in resolved.parts:
         raise ValueError("identity store root must not contain '..'")
     return resolved
 
 
 def usable_root(root) -> Path | None:
-    """normalize_root(root), or None for a root this store refuses to open.
-
-    The refusal above is right and stays. What was wrong is where it landed:
-    luci/luci_shim.py, lan/miio_lan.py, lan/mdns_advertise.py and
-    ot/mock_ot.py all build an IdentityStore in their *module body* out of
-    $IDENTITY_DIR, so a refused value was never a message anybody could read.
-    It was a ValueError traceback out of an import, before any of the module's
-    own code ran — under compose, a container crash-looping on it, which is
-    the one outcome none of the other guards can do anything about. And the
-    reachable spelling is ordinary: `IDENTITY_DIR=/work/identity/../current`,
-    or a relative `../identity/current` from a wrapper that cd'd first.
-
-    So the entrypoints ask here and fall back to their own in-repo default —
-    the same directory a blank value already falls back to, and the same
-    direction luci_shim's _port() and _bind_host() refuse towards for the two
-    other halves of the same configuration. In-process callers that want the
-    refusal as an error keep constructing the store directly.
-    """
+    """Return ``normalize_root(root)``, or ``None`` when ``root`` is refused."""
     try:
         return normalize_root(root)
     except (TypeError, ValueError):
@@ -959,8 +455,6 @@ def usable_root(root) -> Path | None:
 
 
 class IdentityStore:
-    # Fixed leaf names: nothing derived from request data ever becomes a path,
-    # so every write stays inside self.root.
     FILES = ("dinfo.json", "secrets.json", "uci-miio_ot")
 
     def __init__(self, root: Path, lock_timeout: float = DEFAULT_LOCK_TIMEOUT):
@@ -970,14 +464,6 @@ class IdentityStore:
         self.uci_path = self._child("uci-miio_ot")
         self.lock_path = self.root / LOCK_FILE
         self.lock_timeout = _safe_lock_timeout(lock_timeout)
-        # Two-level serialization of read-modify-write cycles across
-        # dinfo/secrets/uci:
-        #  - threading.RLock for threads sharing this instance (also makes
-        #    the flock bookkeeping below thread-safe and re-entrant);
-        #  - fcntl.flock on lock_path for other processes holding their own
-        #    IdentityStore on the same root (shim vs mock_ot vs lan).
-        # Individual file writes are already atomic; the locks keep the
-        # three files mutually consistent within one write cycle.
         self._lock = threading.RLock()
         self._flock_fd = -1
         self._flock_depth = 0
@@ -987,121 +473,61 @@ class IdentityStore:
         if name not in self.FILES or os.sep in name or "/" in name:
             raise ValueError(f"identity store file {name!r} not allowed")
         child = self.root / name
-        # Belt and braces: FILES is a fixed allowlist, so this can only fail
-        # if someone adds a name with a separator to it.
         if child.parent != self.root:
             raise ValueError(f"identity store file {name!r} not allowed")
         return child
 
     def _open_lock_file(self, *, shared: bool = False) -> int:
-        """Open the flock file. Raises rather than return a bad fd.
+        """Open ``identity.lock`` with ``O_NOFOLLOW | O_NONBLOCK`` and verify regular file.
 
-        O_NOFOLLOW for the same reason _load_store_json() carries it, and with
-        more at stake. identity.lock is a fixed leaf name under a root an
-        attacker may be able to write to, and this open was the one place in
-        the store that followed a symlink there. Two things came of that:
-
-          * os.fchmod() below then applied 0600 to the *target*. Any file this
-            uid owns could be made owner-only by dropping a symlink to it in
-            the store — a quiet denial of service against whatever else reads
-            it, and not obviously the store's doing afterwards.
-          * flock() then ran on the target's inode. A process whose store root
-            holds the symlink and one whose root holds the real file lock two
-            different inodes, so they do not exclude each other at all: the
-            shim, mock_ot and the lan daemons would interleave read-modify-write
-            cycles over dinfo/secrets/uci while both believed they held the
-            lock. That is the failure the flock exists to prevent, arrived at
-            by making the lock look like it was working.
-
-        O_NONBLOCK pairs with it exactly as it does for the data files: it is a
-        no-op on a regular file, and it stops a fifo left at this path from
-        parking the opener. S_ISREG then refuses the fifo (and a device, and a
-        socket) outright, because flock on one of those is not the mutual
-        exclusion the caller was promised.
-
-        shared=True opens an existing lock O_RDONLY and never O_CREAT, so a
-        read-only root (EROFS) can still take LOCK_SH. Exclusive writers
-        create with O_RDWR|O_CREAT. A missing lock on a shared read raises
-        FileNotFoundError (ENOENT); the caller must not turn that into a
-        create.
-
-        Failure propagates. Every exclusive caller is a read-modify-write
-        cycle that is only safe under the lock, so "the lock file is not
-        what it should be" has to stop the cycle, not be swallowed the way
-        the fchmod below is.
+        Shared readers open ``O_RDONLY`` without ``O_CREAT`` (raising ``ENOENT`` if absent);
+        exclusive writers create with ``O_RDWR | O_CREAT`` and enforce ``0600``.
         """
         flags = os.O_NOFOLLOW | os.O_NONBLOCK
         if shared:
             fd = os.open(self.lock_path, flags | os.O_RDONLY)
         else:
             self.root.mkdir(parents=True, exist_ok=True)
-            # O_CREAT without O_EXCL: the file is meant to persist between cycles.
-            # A symlink sitting at the path fails here with ELOOP rather than
-            # being followed, which is the whole point.
-            fd = os.open(
-                self.lock_path,
-                flags | os.O_RDWR | os.O_CREAT,
-                0o600,
-            )
+            fd = os.open(self.lock_path, flags | os.O_RDWR | os.O_CREAT, 0o600)
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise ValueError(
-                    "identity store lock file is not a regular file:"
-                    f" {LOCK_FILE}"
-                )
+                raise ValueError(f"identity store lock file is not a regular file: {LOCK_FILE}")
             if not shared:
-                try:
-                    os.fchmod(fd, 0o600)  # pre-existing file / permissive umask
-                except OSError:
-                    # Not fatal: a lock file we cannot re-chmod still locks. The
-                    # mode only matters because the path is inside a store that
-                    # is otherwise 0600 throughout.
-                    pass
+                with suppress(OSError):
+                    os.fchmod(fd, 0o600)
         except BaseException:
             os.close(fd)
             raise
         return fd
 
+    @staticmethod
+    def _try_flock(fd: int, op: int) -> bool:
+        try:
+            fcntl.flock(fd, op | fcntl.LOCK_NB)
+            return True
+        except (BlockingIOError, InterruptedError, PermissionError):
+            return False
+
     def _flock_with_deadline(self, fd: int, deadline: float, op: int = fcntl.LOCK_EX) -> None:
         sleep_s = _LOCK_POLL
-        while True:
-            try:
-                fcntl.flock(fd, op | fcntl.LOCK_NB)
-                return
-            except (BlockingIOError, InterruptedError, PermissionError):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    # Message names only the lock file: never a stored value.
-                    raise TimeoutError(
-                        f"identity store lock timeout after {self.lock_timeout:.1f}s"
-                        f" waiting on {self.lock_path.name} (held by another process)"
-                    ) from None
-                time.sleep(min(sleep_s, remaining))
-                sleep_s = min(0.05, sleep_s * 1.5)
+        while not self._try_flock(fd, op):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"identity store lock timeout after {self.lock_timeout:.1f}s"
+                    f" waiting on {self.lock_path.name} (held by another process)"
+                ) from None
+            time.sleep(min(sleep_s, remaining))
+            sleep_s = min(0.05, sleep_s * 1.5)
 
     @contextmanager
     def _locked(self, timeout: float | None = None, shared: bool = False):
-        """Hold the in-process lock plus the cross-process flock.
-
-        shared=False takes the exclusive write lock; shared=True takes
-        fcntl LOCK_SH so concurrent readers in other processes do not block
-        each other while still excluding a mid-cycle writer. Re-entrant
-        within a thread: a shared request nested inside a held exclusive
-        lock reuses it (the write lock already covers the read), but a
-        shared holder can never upgrade to exclusive. Both modes share the
-        same timeout; on expiry a TimeoutError is raised whose message
-        never contains a stored value.
-        """
-        # Clamped here too, not only in __init__: this argument is a second way
-        # into the same deadline, and `float(timeout)` let a NaN straight into
-        # it. See _safe_lock_timeout().
-        timeout = (self.lock_timeout if timeout is None
-                   else _safe_lock_timeout(timeout))
+        """Acquire thread RLock and cross-process ``flock`` (shared or exclusive, re-entrant)."""
+        timeout = self.lock_timeout if timeout is None else _safe_lock_timeout(timeout)
         deadline = time.monotonic() + timeout
         if not self._lock.acquire(timeout=timeout):
             raise TimeoutError(
-                f"identity store lock timeout after {timeout:.1f}s"
-                " waiting on in-process writers"
+                f"identity store lock timeout after {timeout:.1f}s waiting on in-process writers"
             )
         try:
             if self._flock_depth == 0:
@@ -1109,8 +535,6 @@ class IdentityStore:
                 try:
                     fd = self._open_lock_file(shared=shared)
                 except OSError as exc:
-                    # Shared readers must not O_CREAT. A missing lock (including
-                    # on a read-only root) is ENOENT, not EROFS-from-create.
                     if not (shared and exc.errno == errno.ENOENT):
                         raise
                 if fd is not None:
@@ -1126,11 +550,7 @@ class IdentityStore:
                     self._flock_fd = -1
                 self._flock_shared = shared
             elif self._flock_shared and not shared:
-                # A reader must never silently proceed as a writer.
-                raise RuntimeError(
-                    "identity store lock: cannot upgrade shared read lock"
-                    " to exclusive"
-                )
+                raise RuntimeError("identity store lock: cannot upgrade shared read lock to exclusive")
             self._flock_depth += 1
             try:
                 yield
@@ -1150,9 +570,6 @@ class IdentityStore:
     @staticmethod
     def _format_dinfo(stored: dict, sec: dict) -> dict:
         info = empty_dinfo()
-        # Public fields are re-typed on the way out, not trusted as stored:
-        # a hand-edited {"did": ["100000001"]} must not reach a caller as a
-        # list it will str() into junk later.
         for key in PUBLIC:
             if key in stored:
                 info[key] = _text(stored[key])[:MAX_PUBLIC]
@@ -1171,8 +588,6 @@ class IdentityStore:
         return out
 
     def dinfo(self) -> dict:
-        # Shared lock only around the file reads: dinfo.json and secrets.json
-        # come from the same write cycle (no transient cross-file split).
         with self._locked(shared=True):
             stored = _read_store(self.dinfo_path)
             sec = _read_store(self.secrets_path)
@@ -1181,8 +596,6 @@ class IdentityStore:
     def secrets(self) -> dict:
         with self._locked(shared=True):
             sec = _read_store(self.secrets_path)
-        # Same re-typing as dinfo(): callers put these straight into replies,
-        # so every value that survives is a bounded string.
         return self._format_secrets(sec)
 
     def refuse_if_production(
@@ -1204,18 +617,11 @@ class IdentityStore:
         if is_production_mac(mac):
             raise ValueError(f"refusing production MAC {production_mac()}")
         if is_production_hostname(display_name) or is_production_hostname(routername):
-            raise ValueError(
-                f"refusing production hostname {production_hostname()}"
-            )
+            raise ValueError(f"refusing production hostname {production_hostname()}")
 
     @staticmethod
     def _incoming(key: str, value) -> str:
-        """A submitted value as text, or a refusal naming only the field.
-
-        str() on a list would store "['100000001']" — a value that survives
-        the production check as a string and then means something else again
-        downstream. Non-scalars are refused instead of stringified.
-        """
+        """Convert incoming scalar field to stripped text; reject containers/booleans."""
         if value is None:
             return ""
         if isinstance(value, str):
@@ -1225,24 +631,22 @@ class IdentityStore:
         raise ValueError(f"invalid {key}: expected a string")
 
     @staticmethod
-    def _check_public_value(key: str, val: str) -> str:
+    def _check_value(key: str, val: str, max_len: int) -> str:
         if _CTRL_RE.search(val):
             raise ValueError(f"invalid {key}: control characters not allowed")
         if not _encodable(val):
             raise ValueError(f"invalid {key}: not encodable as utf-8")
-        if len(val) > MAX_PUBLIC:
+        if len(val) > max_len:
             raise ValueError(f"invalid {key}: too long")
         return val
 
-    @staticmethod
-    def _check_secret_value(key: str, val: str) -> str:
-        # Never echo the value itself: it may be a key or token.
-        if _CTRL_RE.search(val):
-            raise ValueError(f"invalid {key}: control characters not allowed")
-        if not _encodable(val):
-            raise ValueError(f"invalid {key}: not encodable as utf-8")
-        if len(val) > MAX_SECRET:
-            raise ValueError(f"invalid {key}: too long")
+    @classmethod
+    def _check_public_value(cls, key: str, val: str) -> str:
+        return cls._check_value(key, val, MAX_PUBLIC)
+
+    @classmethod
+    def _check_secret_value(cls, key: str, val: str) -> str:
+        cls._check_value(key, val, MAX_SECRET)
         if key in ("token", "bind_key") and not _uci_safe(val):
             raise ValueError(f"invalid {key}: unsupported characters")
         return val
@@ -1250,9 +654,7 @@ class IdentityStore:
     def save_public(self, body: dict, allow_production: bool = False) -> dict:
         if not isinstance(body, dict):
             raise ValueError("identity body must be an object")
-        # Validate everything before taking the lock and before touching a
-        # file: a body that is going to be refused must not leave a
-        # half-updated store (or a quarantined dinfo.json) behind.
+        # Validate all fields before acquiring the lock or modifying disk.
         public = {
             key: self._check_public_value(key, self._incoming(key, body.get(key)))
             for key in PUBLIC
@@ -1305,26 +707,15 @@ class IdentityStore:
             token = ""
         sec = _read_for_update(self.secrets_path)
         current = _text(sec.get("token")).strip()
-        if overwrite or not current:
-            if token and token != current:
-                sec["token"] = token
-                write_json(self.secrets_path, sec)
-                # _read_for_update, not a plain read: the uci file is
-                # rewritten from this dinfo, so a corrupt dinfo.json has
-                # to be quarantined here too. Reading it silently as {}
-                # would clear "option bound" while dinfo.json on disk
-                # still claimed bound, leaving the two disagreeing.
-                self._write_uci(_read_for_update(self.dinfo_path), sec)
-                current = token
+        if (overwrite or not current) and token and token != current:
+            sec["token"] = token
+            write_json(self.secrets_path, sec)
+            self._write_uci(_read_for_update(self.dinfo_path), sec)
+            current = token
         return current, sec
 
     def accept_ntoken(self, ntoken: str, overwrite: bool = False) -> str:
-        """Match helper request_ot_config (overwrite=False) / update_dtoken (True).
-
-        Malformed tokens (quotes, whitespace, controls — anything that could
-        break the single-quoted uci value) are ignored, keeping the current
-        token, so a hostile peer cannot corrupt uci-miio_ot.
-        """
+        """Store ``ntoken`` when empty (``overwrite=False``) or unconditionally (``True``)."""
         with self._locked():
             current, _sec = self._accept_ntoken_locked(ntoken, overwrite=overwrite)
             return current
@@ -1337,20 +728,14 @@ class IdentityStore:
             info = raw_info or empty_dinfo()
             info["bound"] = bool(bound)
             write_json(self.dinfo_path, info)
-            # Same reason as accept_ntoken: a corrupt secrets.json must not
-            # quietly drop the token line from a uci file we are rewriting.
             self._write_uci(info, _read_for_update(self.secrets_path))
 
     def response_dinfo(self) -> dict:
-        # One shared-lock snapshot across both reads: did and key always
-        # belong to the same write cycle.
         with self._locked(shared=True):
             stored = _read_store(self.dinfo_path)
             sec_raw = _read_store(self.secrets_path)
         info = self._format_dinfo(stored, sec_raw)
         sec = self._format_secrets(sec_raw)
-        # _format_dinfo()/_format_secrets() already re-typed everything to
-        # bounded strings, so nothing here can put a list or a dict on the wire.
         params: dict = {
             "vendor": info.get("vendor") or "xiaomi",
             "model": info.get("model") or "xiaomi.router.rd08",
@@ -1371,8 +756,6 @@ class IdentityStore:
         return {"method": "_internal.response_dinfo", "params": params}
 
     def res_ot_config(self, ntoken: str = "") -> dict:
-        # accept_ntoken may write; hold one exclusive cycle so the returned
-        # token, uid and country come from the same snapshot.
         with self._locked():
             token, sec_raw = self._accept_ntoken_locked(ntoken, overwrite=False)
         sec = self._format_secrets(sec_raw)
@@ -1386,7 +769,6 @@ class IdentityStore:
         if country:
             params["country"] = country
         elif uid is not None:
-            # This account is CN; do not invent a country when there is no uid.
             params["country"] = "cn"
         return {"method": "_internal.res_ot_config", "params": params}
 
@@ -1404,10 +786,6 @@ class IdentityStore:
             f"\toption bound '{bound}'",
             "\toption unbind '0'",
         ]
-        # Defense in depth: even if a bad value reached secrets.json, never
-        # emit a line that escapes the single-quoted uci value. _uci_safe(),
-        # not _UCI_SAFE_RE.match() — see _uci_safe() for the trailing newline
-        # that walked through this check and broke the file it protects.
         for key in ("token", "bind_key"):
             val = _text(sec.get(key))
             if val and _uci_safe(val):

@@ -50,10 +50,6 @@ MiWiFi-{HW}-srv presence (git already has miwifi_discovery true):
 EOF
 }
 
-# Help for python-backed commands is answered directly in shell so `-h`/help
-# work without python3 on PATH and never dispatch network calls (such as
-# device_list.py probing production.host). `devices` keeps its front-line check
-# in lan.sh; device_list.py also validates argv if invoked directly.
 usage_detect() {
   cat <<'EOF'
 usage: xh detect [--backend xiaomi_cab|openwrt_11s]
@@ -74,36 +70,6 @@ exit codes:
 EOF
 }
 
-# The four commands below dispatch straight to python3, and this dispatcher had
-# no preflight for it — so the shell answered for them:
-#
-#   xh peers   ->  scripts/xh: 187: exec: python3: not found
-#
-# A line number and a binary. It names neither the command nor, for the two that
-# matter, the only thing a caller wants to know from a failed run: whether
-# anything left the box. `xh detect` and `xh peers` dial production.host, and
-# `xh mesh join` mutates the live WHC mesh — "not found" says nothing about
-# which side of the socket the run died on.
-#
-# Every other entry point in this repo answers this by name and with 127:
-# scripts/status.sh ("nothing was probed"), scripts/role.sh ("'$sub' needs
-# it"), scripts/lan-ip.sh ("nothing was changed"), scripts/luci-shim.sh login,
-# scripts/miio_bind_local.sh and scripts/activate-identity.sh ("nothing was
-# activated"). This is the same refusal for the commands that reach python
-# from here.
-#
-# Kept out of scripts/lib.sh: the wording is per-command on purpose (what did
-# *not* happen differs), which is how the six scripts above spell it too.
-# Called at the dispatch site rather than at the top of the file, so `xh -h`,
-# `xh peers --help` and a usage error still answer on a box with no python3 —
-# the property the help block below is written for.
-need_python3() {  # $1 = "xh peers"-style prefix, $2 = what did not happen
-  command -v python3 >/dev/null 2>&1 && return 0
-  echo "$1: python3 not found on PATH" >&2
-  echo "$1: $2" >&2
-  exit 127
-}
-
 usage_peers() {
   cat <<'EOF'
 usage: xh peers [--host HOST] [--offline]
@@ -122,13 +88,13 @@ exit codes:
 EOF
 }
 
-# Counted, not `${1:-}`: that expansion cannot tell a blank word from no word
-# at all, so `xh ""` printed the no-command usage on stdout and exited 0 — the
-# answer for "you did not say what to do", given to an argv that did say
-# something. scripts/role.sh reads its own slot by count and answers
-# "unknown subcommand ''" with exit 2, and this dispatcher is the layer above
-# it; a wrapper whose `$1` never got set has to hear the same thing from both.
-# A *missing* command still prints usage on stdout and exits 0.
+mesh_reject_arg() {  # $1=subcommand, $2=unexpected arg
+  echo "xh mesh $1: unexpected argument '$2' ($1 takes none)" >&2
+  echo "usage: xh mesh [detect|join|serve|up|stop|observe|mqtt]" >&2
+  exit 2
+}
+
+# Count arguments so a blank word (`xh ""`) fails as unknown command rather than no-arg usage.
 if [ $# -eq 0 ]; then
   usage
   exit 0
@@ -141,20 +107,11 @@ case "$cmd" in
   clean) exec "$ROOT/scripts/clean.sh" "$@" ;;
   detect)
     case "${1:-}" in -h|--help|help) usage_detect; exit 0 ;; esac
-    need_python3 "xh detect" "the cab_meshd probe needs it; nothing was probed"
+    xh_need_python3 "xh detect" "the cab_meshd probe needs it; nothing was probed"
     cd "$ROOT" && exec python3 -m mesh.meshctl detect "$@"
     ;;
   ingest) exec "$ROOT/scripts/ingest-identity.sh" "$@" ;;
   activate) exec "$ROOT/scripts/activate-identity.sh" "$@" ;;
-  # Both take a single subcommand. Only $1 was forwarded, so a trailing word
-  # would be dropped in silence and the default (start) would run instead.
-  #
-  # "$@" and not `"${1:-start}"`: at this point $# is 0 or 1, so the whole
-  # argument list is exactly what those scripts should see — and that expansion
-  # read a blank word as an absent one, so `xh identity ""` and `xh luci ""`
-  # arrived there spelled `start` and composed the shim up. The blank word is
-  # refused by the script that owns the grammar, which is also the answer a
-  # direct call gets; the default for a *missing* subcommand stays theirs.
   identity)
     [ $# -le 1 ] || { echo "xh identity: unexpected argument '$2'" >&2; usage >&2; exit 2; }
     exec "$ROOT/scripts/identity-panel.sh" "$@"
@@ -168,13 +125,6 @@ case "$cmd" in
   devices) exec "$ROOT/scripts/lan.sh" devices "$@" ;;
   role) exec "$ROOT/scripts/role.sh" "$@" ;;
   mesh)
-    # Counted, not `${1:-detect}`. That expansion reads a blank word as no word
-    # at all, so `xh mesh ""` ran a real `meshctl detect` — a cab_meshd TLS
-    # probe of production.host, the one thing in this branch that leaves the
-    # box — out of the single spelling of "the subcommand I meant to pass is
-    # missing". The same slot in scripts/luci-shim.sh and
-    # scripts/identity-panel.sh was counted for the same reason. An *absent*
-    # subcommand still means detect.
     if [ $# -eq 0 ]; then
       sub=detect
     else
@@ -183,22 +133,11 @@ case "$cmd" in
     fi
     case "$sub" in
       detect)
-        need_python3 "xh mesh detect" \
+        xh_need_python3 "xh mesh detect" \
           "the cab_meshd probe needs it; nothing was probed"
         cd "$ROOT" && exec python3 -m mesh.meshctl detect "$@"
         ;;
       join)
-        # mesh_role.py reads only its first word and ignores the rest, so
-        # `xh mesh join --help` asked for a real (gated) join instead of help,
-        # and a typo would have ridden along into one unnoticed.
-        #
-        # Counted, not `${1:-}` with a `"") ;;` arm: that arm let the blank word
-        # through to the join path, and the join path is the one command in this
-        # file that mutates the live WHC mesh. `python3 lib/mesh_role.py join ""`
-        # answers "unexpected argument '' after 'join' (commands take none); join
-        # was not attempted", so the two readers of one command line disagreed
-        # for exactly this spelling — and the guard below is the only one that
-        # sees it, because the word is stripped off argv before mesh_role.py runs.
         if [ $# -gt 0 ]; then
           case "$1" in
             -h|--help|help)
@@ -207,15 +146,9 @@ case "$cmd" in
               exit 0
               ;;
           esac
-          echo "xh mesh join: unexpected argument '$1' (join takes none)" >&2
-          echo "usage: xh mesh [detect|join|serve|up|stop|observe|mqtt]" >&2
-          exit 2
+          mesh_reject_arg join "$1"
         fi
-        # The one command in this file that mutates the live WHC mesh, so the
-        # refusal has to say the join did not run: lib/mesh_role.py join()
-        # spells its own refusals "join was not attempted" for exactly this
-        # reason, and the shell's "not found" replaced that with silence.
-        need_python3 "xh mesh join" \
+        xh_need_python3 "xh mesh join" \
           "lib/mesh_role.py needs it; join was not attempted and no state was written"
         export PYTHONPATH="$ROOT/lib:$ROOT${PYTHONPATH:+:$PYTHONPATH}"
         cd "$ROOT" && exec python3 "$ROOT/lib/mesh_role.py" join
@@ -231,9 +164,7 @@ case "$cmd" in
               exit 0
               ;;
           esac
-          echo "xh mesh serve: unexpected argument '$1' (serve takes none)" >&2
-          echo "usage: xh mesh [detect|join|serve|up|stop|observe|mqtt]" >&2
-          exit 2
+          mesh_reject_arg serve "$1"
         fi
         cd "$ROOT" && exec python3 -m mesh.tbus_netapi
         ;;
@@ -259,9 +190,7 @@ case "$cmd" in
               exit 0
               ;;
           esac
-          echo "xh mesh up: unexpected argument '$1' (up takes none)" >&2
-          echo "usage: xh mesh [detect|join|serve|up|stop|observe|mqtt]" >&2
-          exit 2
+          mesh_reject_arg up "$1"
         fi
         exec "$ROOT/scripts/mesh-up.sh" up
         ;;
@@ -277,9 +206,7 @@ case "$cmd" in
               exit 0
               ;;
           esac
-          echo "xh mesh observe: unexpected argument '$1' (observe takes none)" >&2
-          echo "usage: xh mesh [detect|join|serve|up|stop|observe|mqtt]" >&2
-          exit 2
+          mesh_reject_arg observe "$1"
         fi
         exec "$ROOT/scripts/mesh-up.sh" observe
         ;;
@@ -295,9 +222,7 @@ case "$cmd" in
               exit 0
               ;;
           esac
-          echo "xh mesh stop: unexpected argument '$1' (stop takes none)" >&2
-          echo "usage: xh mesh [detect|join|serve|up|stop|observe|mqtt]" >&2
-          exit 2
+          mesh_reject_arg stop "$1"
         fi
         exec "$ROOT/scripts/mesh-up.sh" stop
         ;;
@@ -312,9 +237,7 @@ case "$cmd" in
               exit 0
               ;;
           esac
-          echo "xh mesh mqtt: unexpected argument '$1' (mqtt takes none)" >&2
-          echo "usage: xh mesh [detect|join|serve|up|stop|observe|mqtt]" >&2
-          exit 2
+          mesh_reject_arg mqtt "$1"
         fi
         export PYTHONPATH="$ROOT/lib:$ROOT${PYTHONPATH:+:$PYTHONPATH}"
         cd "$ROOT" && exec python3 -m mesh.mqtt_whc
@@ -341,8 +264,6 @@ case "$cmd" in
         exit 0
         ;;
       *)
-        # Named, like scripts/luci-shim.sh and scripts/role.sh: bare usage says
-        # nothing at all about a subcommand that is a blank word.
         echo "xh mesh: unknown subcommand '$sub'" >&2
         echo "usage: xh mesh [detect|join|serve|up|stop|observe|mqtt]" >&2
         exit 2
@@ -351,7 +272,7 @@ case "$cmd" in
     ;;
   peers)
     case "${1:-}" in -h|--help|help) usage_peers; exit 0 ;; esac
-    need_python3 "xh peers" \
+    xh_need_python3 "xh peers" \
       "scripts/peers.py needs it; no check was run and nothing was probed"
     exec python3 "$ROOT/scripts/peers.py" "$@"
     ;;

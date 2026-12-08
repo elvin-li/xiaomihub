@@ -51,7 +51,6 @@ python_image() {
 }
 
 # In-container supervisor: miio_client (musl aarch64) + helper_client.
-# PID 1 stays the shell so SIGTERM stops both. Never host-network.
 inside() {
   mkdir -p /tmp/miio_ot
   _client="/.tools/miio/miio_client"
@@ -136,8 +135,6 @@ case "$sub" in
       exit 2
     fi
     docker rm -f "$NAME" >/dev/null 2>&1 || true
-    # leftover docker-run name would collide with compose container_name.
-    # --pull never + inspect: never docker pull. Bridge/NAT, not host.
     XIAOMIHUB_PYTHON_IMAGE="$IMAGE" \
       docker compose -f "$ROOT/docker-compose.yml" --project-directory "$ROOT" \
         --profile cloud_ot up -d --pull never cloud_ot

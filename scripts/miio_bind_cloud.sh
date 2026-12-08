@@ -78,18 +78,42 @@ if [ -z "$DID" ]; then
 fi
 xh_refuse_production "$DID" "" 0 || exit 3
 
-# Optional CAP SSH for uid + bindKey. Parse JSON on this box; never echo them.
+_fetch_cap_field() {  # $1 = matool params path, $2 = data JSON key
+  # shellcheck disable=SC2086
+  sshpass -e ssh $SSH_OPTS "root@${_host}" \
+    "export PATH=/data/docker:/usr/sbin:/usr/bin:/sbin:/bin; matool --method api_call --params $1 'data={}'" \
+    >"$_json" 2>/dev/null || return 1
+  XH_JSON_PATH="$_json" python3 - "$2" <<'PY'
+import json, os, sys
+try:
+    with open(os.environ["XH_JSON_PATH"], encoding="utf-8") as fh:
+        raw = fh.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ValueError("oversized")
+    doc = json.loads(raw)
+except Exception:
+    raise SystemExit(1)
+key = sys.argv[1]
+data = doc.get("data") if isinstance(doc, dict) else None
+val = data.get(key) if isinstance(data, dict) else None
+if key == "admin" and isinstance(val, int) and not isinstance(val, bool):
+    text = str(val)
+elif isinstance(val, str) and val.strip():
+    text = val.strip()
+else:
+    raise SystemExit(1)
+sys.stdout.buffer.write(text.encode("utf-8"))
+PY
+}
+
+# Optional CAP SSH for uid + bindKey; parse JSON locally and never echo secrets.
 _fetch_cap() {
   [ "${XH_CAP_SSH:-}" = 1 ] || return 1
   [ -f /tmp/.xh_ssh_env ] && [ ! -h /tmp/.xh_ssh_env ] || return 1
   [ ! -h /tmp/xiaomi202.known ] || return 1
   command -v sshpass >/dev/null 2>&1 || return 1
   command -v ssh >/dev/null 2>&1 || return 1
-  # File is raw password bytes, not SSHPASS=...; sourcing it would execute the secret.
-  # Assigned, then exported. `export SSHPASS=$(cat ...)` is SC2155: export's own
-  # status replaces cat's, and cat's is the one that says the secret file could
-  # not be read -- which under `set -e` has to be caught here rather than left
-  # to the emptiness check, since an unreadable file and an empty one differ.
+  # Raw password bytes (never source); assign before export to preserve read exit status.
   SSHPASS="$(head -c 4096 /tmp/.xh_ssh_env)" || return 1
   export SSHPASS
   [ -n "$SSHPASS" ] || return 1
@@ -102,58 +126,8 @@ _fetch_cap() {
   trap 'rm -f "$_json"; exit 130' INT
   trap 'rm -f "$_json"; exit 131' QUIT
   trap 'rm -f "$_json"; exit 143' TERM
-  # shellcheck disable=SC2086
-  if ! sshpass -e ssh $SSH_OPTS "root@${_host}" \
-      "export PATH=/data/docker:/usr/sbin:/usr/bin:/sbin:/bin; matool --method api_call --params /device/miot/get_bind_key 'data={}'" \
-      >"$_json" 2>/dev/null; then
-    rm -f "$_json"
-    return 1
-  fi
-  _key=$(XH_JSON_PATH="$_json" python3 - <<'PY'
-import json, os, sys
-try:
-    with open(os.environ["XH_JSON_PATH"], encoding="utf-8") as fh:
-        raw = fh.read(1024 * 1024 + 1)
-    if len(raw) > 1024 * 1024:
-        raise ValueError("oversized")
-    doc = json.loads(raw)
-except Exception:
-    raise SystemExit(1)
-data = doc.get("data") if isinstance(doc, dict) else None
-key = data.get("bindKey") if isinstance(data, dict) else None
-if not isinstance(key, str) or not key.strip():
-    raise SystemExit(1)
-sys.stdout.buffer.write(key.strip().encode("utf-8"))
-PY
-) || { rm -f "$_json"; return 1; }
-  # shellcheck disable=SC2086
-  if ! sshpass -e ssh $SSH_OPTS "root@${_host}" \
-      "export PATH=/data/docker:/usr/sbin:/usr/bin:/sbin:/bin; matool --method api_call --params /device/minet_get_bindinfo 'data={}'" \
-      >"$_json" 2>/dev/null; then
-    rm -f "$_json"
-    return 1
-  fi
-  _uid=$(XH_JSON_PATH="$_json" python3 - <<'PY'
-import json, os, sys
-try:
-    with open(os.environ["XH_JSON_PATH"], encoding="utf-8") as fh:
-        raw = fh.read(1024 * 1024 + 1)
-    if len(raw) > 1024 * 1024:
-        raise ValueError("oversized")
-    doc = json.loads(raw)
-except Exception:
-    raise SystemExit(1)
-data = doc.get("data") if isinstance(doc, dict) else None
-admin = data.get("admin") if isinstance(data, dict) else None
-if isinstance(admin, int) and not isinstance(admin, bool):
-    text = str(admin)
-elif isinstance(admin, str) and admin.strip():
-    text = admin.strip()
-else:
-    raise SystemExit(1)
-sys.stdout.buffer.write(text.encode("utf-8"))
-PY
-) || { rm -f "$_json"; return 1; }
+  _key="$(_fetch_cap_field /device/miot/get_bind_key bindKey)" || { rm -f "$_json"; return 1; }
+  _uid="$(_fetch_cap_field /device/minet_get_bindinfo admin)" || { rm -f "$_json"; return 1; }
   rm -f "$_json"
   BKEY="$_key"
   UID_IN="$_uid"

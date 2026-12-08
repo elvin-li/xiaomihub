@@ -2,7 +2,7 @@
 # Idempotent LaunchAgent entrypoint for xiaomihub (container + apple_hostd).
 # Exits silently when both components are already healthy; otherwise ensures
 # Apple `container` and a non-loopback LAN IP are up, then starts only what
-# stopped via scripts/apple-up.sh.
+# is not running via scripts/apple-up.sh.
 set -eu
 
 PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"

@@ -8,23 +8,6 @@ usage() {
     echo "Usage: $0 {start|stop|restart}"
 }
 
-# None of the three subcommands takes an argument, and only $1 was ever read,
-# so every word after it was dropped and the subcommand ran anyway:
-#
-#   * `S98property-service start --help` created /data/local/miio_prop and
-#     launched property_service against /etc/platform.conf, then exited 0 with
-#     no usage anywhere in the output;
-#   * `S98property-service stop --help` killall'd property_service.
-#
-# scripts/gw_runlevel.local, beside this file, grew the same guard (a word
-# getopts discarded left every service as it found it) and its comment says
-# this script "already answers a missing/unknown word with usage and a
-# non-zero status" — true of a word in $1, never of one after it. Same shape
-# as `argless` in scripts/lan.sh and the check in scripts/lan-ip.sh: parse the
-# subcommand, then refuse the rest, before anything runs.
-#
-# Exit 1 and not the 2 those use: it is the status this script already answers
-# every usage error with, and one script should not have two of them.
 case "${1:-}" in
     start | stop | restart) ;;
     *)
@@ -39,28 +22,11 @@ if [ $# -gt 1 ]; then
 fi
 
 do_start() {
-    # $LOG is a fixed name in world-writable /tmp, so the path is not ours
-    # even though the file is: `>` follows a symlink planted there and
-    # truncates its target, and this runs as root from the init sequence.
-    # Exactly the hole scripts/S99local-overrides had on its pidfile beside
-    # this file, one redirect instead of a pid read.
-    #
-    # Unlinked rather than refused: a symlink at our log path is a state to
-    # clear, not a value to honour. A regular file there is left alone when
-    # this is a no-op (no property_service) — the previous log is the
-    # caller's. When we actually open the log, unlink + noclobber (O_EXCL)
-    # recreates it: `>` after only `[ -h ]` still followed a symlink planted
-    # in that window, which is the hole S99 closed with `set -C`.
+    # Refuse logging through a symlink in /tmp; recreate with noclobber (O_EXCL).
     if [ -h "$LOG" ]; then
         echo "S98property-service: $LOG is a symlink; removing it instead of logging through it" >&2
         rm -f "$LOG"
     fi
-    # The data directory moved inside the -x test. It exists for
-    # property_service to write into, so creating it on a box that has no
-    # property_service bought nothing, and it was the one thing that kept
-    # `start` from being a no-op there — which is what lets the symlink
-    # refusal above be exercised at all. On the 202 the binary is present,
-    # so nothing about this ordering is visible.
     if [ -x /usr/bin/property_service ]; then
         mkdir -p /data/local/miio_prop
         rm -f "$LOG"
@@ -79,15 +45,7 @@ do_stop() {
     killall property_service 2>/dev/null || true
 }
 
-# `restart` invokes `do_stop; do_start` directly instead of re-execing `"$0"`
-# so `sh S98property-service restart` works even without the execute bit.
-#   * `$0` with no slash in it (the script found through PATH) sent both
-#     halves back through a PATH lookup, so an earlier directory on PATH
-#     decided what "restart" actually ran.
-#
-# Calling the two functions is what the subcommand always meant, and it needs
-# neither the execute bit nor a resolvable $0.
-
+# Call functions directly rather than re-execing "$0" so non-executable invocations work.
 case "$1" in
     start) do_start ;;
     stop) do_stop ;;

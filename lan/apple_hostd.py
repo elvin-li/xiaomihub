@@ -1,39 +1,23 @@
 #!/usr/bin/env python3
-"""Unified event-driven macOS host daemon for xiaomihub on Apple `container`.
+"""Unified event-driven macOS host daemon for xiaomihub on Apple ``container``.
 
-Replaces three separate host processes (scripts/apple-mdns.sh + periodic
-python3/dns-sd fork storms, standalone lan/apple_bridge.py, and standalone
-ot/apple_ota_apply.py) with one lightweight Python process:
-
-1. Event-driven mDNS auto-negotiator:
-   - Keeps one persistent `/usr/bin/dns-sd -B _miot-central._tcp local.` stream
-     (zero 20s polling fork storms).
-   - Decodes every peer's 23-byte Xiaomi `profile=` TXT blob (role byte 0x14
-     primary vs 0x04 backup, DID u32be, 8-byte family mid, 3-byte priority).
-   - Keeps every peer while mDNS lists it (goes on Rmv; a failed TCP check
-     only asks mDNSResponder to reconfirm the records) and selects the
-     highest-priority 0x14 primary of our family (`mid` match, then priority
-     tuple, then DID; never self or loopback). Backups never win.
-   - Atomically writes `data/local/live-primary.json` and `live-primary.ip` on
-     changes and refreshes `data/local/production-central.seen` in-process via
-     `mdns_advertise._write_production_seen` without spawning subprocesses.
-   - Publishes `_miwifi._tcp` for `MiWiFi-RD08-0206.local.` (never
-     `XiaoQiang.local.`, never `xiaomi-gateway-hub1-0001`), and the vendor's
-     own `_miot-central._tcp` registration exactly while the vendor holds it
-     (it registers as primary; the official election decides).
-   - Cleans up every child `dns-sd` process deterministically on exit.
-2. In-process LAN bridge (`apple_bridge.UdpBridge` for `local.host:54321/udp`,
-   and `TcpBridge` for `:18883/tcp` only while gw_role is primary).
-3. In-process Apple container OTA watcher (`apple_ota_apply.process_once`)
-   unless `XH_OTA_APPLY=0`.
+Combines three host services in one Python process:
+1. Event-driven mDNS auto-negotiator via one persistent ``dns-sd -B`` stream,
+   decoding 23-byte Xiaomi ``profile=`` TXT blobs, reconfirming failing
+   primaries over mDNSResponder without premature eviction, and publishing
+   ``_miwifi._tcp`` and active vendor ``_miot-central._tcp`` registrations.
+2. In-process LAN bridges (``apple_bridge.UdpBridge`` / ``TcpBridge`` +
+   ``PrimaryBrokerListener`` for ``:18883`` while ``gw_role`` is primary).
+3. In-process Apple container OTA watcher (``apple_ota_apply.process_once``)
+   unless ``XH_OTA_APPLY=0``.
 """
 from __future__ import annotations
 
 import atexit
 import base64
+import contextlib
 import errno
 import ipaddress
-import json
 import os
 import pty
 import re
@@ -41,7 +25,6 @@ import select
 import selectors
 import signal
 import socket
-import stat
 import struct
 import subprocess
 import sys
@@ -54,69 +37,67 @@ for _p in (ROOT / "lib", ROOT / "lan", ROOT / "ot", ROOT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import apple_bridge  # noqa: E402
-import hubconf  # noqa: E402
-import lanplane  # noqa: E402
-from loglimit import write_line as _write_line  # noqa: E402
-import mdns_advertise  # noqa: E402
-from mdns_common import (  # noqa: E402
+import apple_bridge
+import hubconf
+import lanplane
+import mdns_advertise
+import safeio
+from loglimit import write_line as _write_line
+from mdns_common import (
+    _DIAG_CAP,
+    _DIAG_LOCK,
     _FAILOVER_GRACE_S,
     _LIVENESS_FAIL_LIMIT,
     _LIVENESS_POLL_S,
+    _PROBE_ERRORS,
     _RECONFIRM_REPEAT_S,
+    _RESOLVE_FAIL,
     _SEEN_REFRESH_S,
     _STARTUP_HOLD_S,
     _TCP_PROBE_TIMEOUT_S,
     PeerHub,
     _FailoverGrace,
     _clear_negotiated,
+    _probe_reason,
     _read_local_gw_role,
-    _read_small_nofollow,
+    _remember,
     _valid_lan_ip,
     _write_negotiated as _mdns_write_negotiated,
+    file_sig,
+    last_probe_error,
+    last_resolve_failure,
     learn_family_mid,
+    miwifi_hostname,
+    offline_env as _offline_env,
     parse_profile_blob,
+    prod_config,
     read_central_register,
+    record_probe_errno,
     select_primary,
+    tcp_reachable,
+    udp_send,
     write_live_peers,
 )
-from net import wake_loop  # noqa: E402
+from net import wake_loop
+from net.tcp_splice import close_sock
 
 USAGE = """usage: apple_hostd.py   (takes no arguments)
 Unified event-driven macOS host daemon (mDNS auto-negotiator + LAN bridge + OTA applier)."""
 _HELP_WORDS = ("-h", "--help", "help")
-_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
-_OFFLINE_ENVS = ("XH_OFFLINE", "XH_MDNS_ADVERTISE_OFFLINE")
 
 _DNSSD = "/usr/bin/dns-sd"
 _LOOKUP_TIMEOUT_S = 2.0
 _REVIVE_POLL_S = 20.0
-# After a (re)start, how long an empty or primary-less peer set is kept off
-# disk while the first browse/resolve round has not found a primary yet.
-# A failed TCP check of a primary only asks mDNSResponder to reconfirm its
-# records (DNSServiceReconfirmRecord); asked again at most this often while
-# the check keeps failing (the API asks callers to use it conservatively).
-# Backstop when a reconfirm does not take (an error code, no interface known,
-# no matching cache record): while a primary keeps failing its TCP check it is
-# re-resolved at most this often, and `dns-sd -L` finding no SRV for it (the
-# cached record expired and nobody answered the query) counts as its Rmv.
 _RERESOLVE_FAILING_S = 60.0
 _NO_SRV_PREFIX = "dns-sd -L found no SRV"
-# One -L miss is not evidence: a 2 s window can be lost to host load, a
-# dropped multicast packet or a busy mDNSResponder while the hub is up. Only
-# this many misses in a row (each re-resolve at least _RERESOLVE_FAILING_S
-# apart, no SRV found and no TCP success in between) count as its Rmv.
+# Require consecutive -L misses before treating an unreachable primary as Rmv.
 _NO_SRV_LIMIT = 3
-# After a `dns-sd -B` restart, an instance it has not listed again within
-# this long is treated as removed (the old browse may have missed its Rmv).
+# Drop peers missing after a `dns-sd -B` restart once this window elapses.
 _RELIST_S = 5.0
 _SERVICE_FQDN = "_miot-central._tcp.local."
 _DNS_TYPE_A = 1
 _DNS_TYPE_PTR = 12
 _DNS_CLASS_IN = 1
-# Probe diagnostics: a failed check is logged once per peer and reason,
-# again at most this often while it lasts; a dormant instance whose revive
-# failed this many times gets one line naming the step that failed.
 _PROBE_LOG_REPEAT_S = 600.0
 _REVIVE_LOG_AFTER = 3
 _PROBE_MEANING = {
@@ -139,7 +120,7 @@ BEACON_MAGIC = b"\x01\x00\x1d\x10\x17"
 _BEACON_SYNC_S = 1.5
 _PRIMARY_BEACON_S = 60.0
 
-_LOCAL_BROKER_PORT = 18884  # the container's :18883 (the vendor's primary broker), published on loopback
+_LOCAL_BROKER_PORT = 18884  # container :18883 primary broker on loopback
 _ROLE_POLL_S = 3.0
 
 _STOP: threading.Event = wake_loop.WakeableEvent()
@@ -156,15 +137,7 @@ _CRASH_FILE = None  # keeps the faulthandler file object alive
 
 
 def _keep_crash_output_on_disk(disk_path: str):
-    """Point faulthandler at the disk log, then silence fd 2.
-
-    scripts/apple-up.sh starts hostd with stderr appended to data/log/apple-hostd.log,
-    so anything written before the Tee exists (an import error, a syntax error)
-    reaches disk. Once the Tee is installed, fd 2 would only repeat every routine
-    line there, so it goes to /dev/null, and a Python crash dump (faulthandler
-    writes straight to a descriptor) keeps a dup of the disk file. Only done when
-    fd 2 really is that file; a terminal or a pipe is left alone. Never raises.
-    """
+    """Keep crash dumps on ``disk_path`` and redirect fd 2 to ``/dev/null``."""
     global _CRASH_FILE
     try:
         a, b = os.fstat(2), os.stat(disk_path)
@@ -179,48 +152,26 @@ def _keep_crash_output_on_disk(disk_path: str):
             os.close(null)
         _CRASH_FILE = sys.stderr
         return sys.stderr
-    except Exception:  # noqa: BLE001 - fd 2 stays on the disk log
+    except Exception:
         return None
 
 
 def _install_ramlog(root: Path):
-    """Routine log lines live in RAM, important ones go to data/log/apple-hostd.log.
-
-    scripts/apple-up.sh starts hostd with stdout on /dev/null and stderr appended
-    to that log. The RAM ring is served on data/local/apple-hostd.log.sock
-    (`dump` / `follow`, see lib/loglines.py and `apple-up.sh hostd-log`). If the
-    Tee cannot be installed, fd 2 stays on the disk log and every line reaches it
-    as before. Never raises; returns the uninstall function or None.
-    """
+    """Install RAM ring log tee; fall back to disk fd 2 on failure."""
     try:
-        import loglines  # noqa: E402
+        import loglines
 
         disk_path = str(root / "data" / "log" / "apple-hostd.log")
         _ring, _server, uninstall = loglines.install(
             disk_path,
             str(root / "data" / "local" / LOG_SOCKET_NAME),
         )
-    except Exception as exc:  # noqa: BLE001 - logging must never stop the daemon
+    except Exception as exc:
         _write_line(sys.stderr, f"[apple-hostd] ram log not installed: {type(exc).__name__}: {exc}\n")
         return None
     _keep_crash_output_on_disk(disk_path)
     atexit.register(uninstall)
     return uninstall
-
-
-def _offline_env() -> str | None:
-    for name in _OFFLINE_ENVS:
-        val = (os.environ.get(name) or "").strip().lower()
-        if val in _TRUE_FLAGS:
-            return name
-    return None
-
-
-def _repo_root() -> Path:
-    raw = (os.environ.get("XIAOMIHUB_ROOT") or "").strip()
-    if raw:
-        return Path(raw).resolve()
-    return ROOT
 
 
 def _run_dnssd_brief(
@@ -276,71 +227,10 @@ def _run_dnssd_brief(
                         break
                     deadline = min(deadline, time.monotonic() + settle)
     finally:
-        try:
+        with contextlib.suppress(OSError):
             os.close(master_fd)
-        except OSError:
-            pass
         _terminate_proc(proc)
     return b"".join(chunks).decode("utf-8", "replace")
-
-
-_DIAG_LOCK = threading.Lock()
-_PROBE_ERRORS: dict[tuple[str, int], str] = {}
-_RESOLVE_FAIL: dict[str, str] = {}
-_DIAG_CAP = 64
-
-
-def _probe_reason(exc: BaseException) -> str:
-    if isinstance(exc, socket.timeout):
-        return "timeout"
-    code = getattr(exc, "errno", None)
-    if isinstance(code, int):
-        return errno.errorcode.get(code, f"errno {code}")
-    return type(exc).__name__
-
-
-def _remember(table: dict, key, value: str) -> None:
-    if key not in table and len(table) >= _DIAG_CAP:
-        table.clear()
-    table[key] = value
-
-
-def last_probe_error(ip: str, port: int) -> str:
-    """Why the last `tcp_reachable(ip, port)` failed ("" after a success or none yet)."""
-    with _DIAG_LOCK:
-        return _PROBE_ERRORS.get((ip, port), "")
-
-
-def last_resolve_failure(inst: str) -> str:
-    """The step at which the last `resolve_peer(inst)` failed ("" after a success)."""
-    with _DIAG_LOCK:
-        return _RESOLVE_FAIL.get(inst, "")
-
-
-def tcp_reachable(ip: str, port: int, timeout: float = _TCP_PROBE_TIMEOUT_S) -> bool:
-    """Return True if `(ip, port)` accepts a TCP connection within `timeout` seconds.
-
-    The reason of a failure (errno name, or "timeout") is kept for
-    `last_probe_error()`.
-    """
-    if not ip or not (1 <= port <= 65535):
-        return False
-    sock: socket.socket | None = None
-    try:
-        sock = socket.create_connection((ip, port), timeout=timeout)
-        with _DIAG_LOCK:
-            _PROBE_ERRORS.pop((ip, port), None)
-        return True
-    except OSError as exc:
-        with _DIAG_LOCK:
-            _remember(_PROBE_ERRORS, (ip, port), _probe_reason(exc))
-        return False
-    finally:
-        if sock is not None:
-            try:
-                sock.close()
-            except OSError:
-                pass
 
 
 def _probe_many_tcp(ips: list[str], port: int, timeout: float = _TCP_PROBE_TIMEOUT_S) -> list[str]:
@@ -359,21 +249,19 @@ def _probe_many_tcp(ips: list[str], port: int, timeout: float = _TCP_PROBE_TIMEO
                 sock.setblocking(False)
                 err = sock.connect_ex((ip, port))
                 if err == 0:
-                    _PROBE_ERRORS.pop((ip, port), None)
+                    record_probe_errno((ip, port), 0)
                     reachable.add(ip)
-                    sock.close()
+                    close_sock(sock)
                 elif err in (errno.EINPROGRESS, errno.EALREADY, errno.EWOULDBLOCK):
                     sel.register(sock, selectors.EVENT_WRITE, data=ip)
                     pending[sock] = ip
                 else:
-                    _remember(_PROBE_ERRORS, (ip, port), _probe_reason(OSError(err, os.strerror(err))))
-                    sock.close()
+                    record_probe_errno((ip, port), err)
+                    close_sock(sock)
             except OSError as exc:
-                _remember(_PROBE_ERRORS, (ip, port), _probe_reason(exc))
-                try:
-                    sock.close()
-                except OSError:
-                    pass
+                with _DIAG_LOCK:
+                    _remember(_PROBE_ERRORS, (ip, port), _probe_reason(exc))
+                close_sock(sock)
         deadline = time.monotonic() + timeout
         while pending:
             rem = deadline - time.monotonic()
@@ -386,36 +274,25 @@ def _probe_many_tcp(ips: list[str], port: int, timeout: float = _TCP_PROBE_TIMEO
                 sock = key.fileobj  # type: ignore[assignment]
                 ip = key.data
                 pending.pop(sock, None)
-                try:
+                with contextlib.suppress(Exception):
                     sel.unregister(sock)
-                except Exception:
-                    pass
                 err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
                 if err == 0:
-                    _PROBE_ERRORS.pop((ip, port), None)
+                    record_probe_errno((ip, port), 0)
                     reachable.add(ip)
                 else:
-                    _remember(_PROBE_ERRORS, (ip, port), _probe_reason(OSError(err, os.strerror(err))))
-                try:
-                    sock.close()
-                except OSError:
-                    pass
+                    record_probe_errno((ip, port), err)
+                close_sock(sock)
         for sock, ip in list(pending.items()):
-            _remember(_PROBE_ERRORS, (ip, port), "timeout")
-            try:
+            with _DIAG_LOCK:
+                _remember(_PROBE_ERRORS, (ip, port), "timeout")
+            with contextlib.suppress(Exception):
                 sel.unregister(sock)
-            except Exception:
-                pass
-            try:
-                sock.close()
-            except OSError:
-                pass
+            close_sock(sock)
         return [ip for ip in ips if ip in reachable]
     finally:
-        try:
+        with contextlib.suppress(Exception):
             sel.close()
-        except Exception:
-            pass
 
 
 def _pick_peer_ip(
@@ -427,9 +304,9 @@ def _pick_peer_ip(
     prod_did: int = 0,
     prod_host: str = "",
     claimed_ips: set[str] | None = None,
-    probe_fn=tcp_reachable,
+    probe_fn=None,
 ) -> str:
-    """Choose the best IPv4 for a peer when multiple routers share `XiaoQiang.local.`."""
+    """Choose best IPv4 for a peer when multiple routers share ``XiaoQiang.local.``."""
     unique: list[str] = []
     for ip in ips:
         if ip and ip not in unique:
@@ -437,6 +314,8 @@ def _pick_peer_ip(
     if not unique:
         return ""
     claimed = claimed_ips or set()
+    if probe_fn is None:
+        probe_fn = tcp_reachable
 
     if role_byte == 0x14 and len(unique) > 1:
         reachable = (
@@ -450,7 +329,6 @@ def _pick_peer_ip(
             unclaimed = [ip for ip in reachable if ip not in claimed]
             return unclaimed[0] if unclaimed else reachable[0]
 
-    # Backup hubs (role_byte == 0x04) do not listen on :18883; prefer matching prod_host or unclaimed IP.
     if prod_did and did == prod_did and prod_host in unique:
         return prod_host
     unclaimed = [ip for ip in unique if ip not in claimed]
@@ -464,7 +342,7 @@ def resolve_peer(
     prod_did: int = 0,
     prod_host: str = "",
     claimed_ips: set[str] | None = None,
-    probe_fn=tcp_reachable,
+    probe_fn=None,
 ) -> PeerHub | None:
     """Resolve one `_miot-central._tcp` instance's SRV, TXT profile, and verified IPv4."""
     lookup = _run_dnssd_brief(
@@ -627,7 +505,7 @@ def reconfirm_peer(peer: PeerHub, ifaces) -> int:
         for fullname, rrtype, rdata in records:
             try:
                 rc = fn(0, ifi, fullname, rrtype, _DNS_CLASS_IN, len(rdata), rdata)
-            except Exception:  # noqa: BLE001 - ctypes.ArgumentError and friends
+            except Exception:
                 continue
             if rc == 0:
                 asked += 1
@@ -677,10 +555,8 @@ def _mdns_negotiator_loop(
     central_pub_proc: subprocess.Popen | None = None
     active_central_reg: tuple[str, int, str] | None = None
     last_reg_sig: tuple[int, int] | None = None
-    # A 0x14 registration file that is already there when hostd starts may
-    # be left by a container that was killed (P1d F7): publish it only once
-    # the local broker it advertises answers. A registration written while
-    # hostd runs is the vendor's own event and is published at once.
+    # Pre-existing 0x14 registration may be stale; publish once local broker answers.
+    # Registrations written at runtime publish immediately.
     start_reg_sig: tuple[int, int] | None = None
     start_reg_checked = False
     start_reg_probe_ts = -1e9
@@ -707,7 +583,6 @@ def _mdns_negotiator_loop(
     recover_log: dict[str, float] = {}  # inst -> when the last recovery line was logged
     last_fail_reason: dict[str, str] = {}
     revive_fails: dict[str, int] = {}
-    _DIAG_CAP = 64
     _DORMANT_CAP = 16
     relist_until: float | None = None
     browse_started = False
@@ -719,8 +594,7 @@ def _mdns_negotiator_loop(
     last_liveness_ts = 0.0
     grace = _FailoverGrace(_FAILOVER_GRACE_S, startup_s=_STARTUP_HOLD_S)
     reg_file = root / "data" / "local" / "central-register.json"
-    raw_prod_did = str(hubconf.get("production.did", "") or "").strip()
-    prod_did = int(raw_prod_did) if raw_prod_did.isdigit() else 0
+    _, prod_did = prod_config()
     backup_refresh_next_at = 0.0
     backup_refresh_backoff = _LIVENESS_POLL_S
 
@@ -845,9 +719,7 @@ def _mdns_negotiator_loop(
         if (winner is None and unfollowed and not placeholder_logged
                 and family_mid == mdns_advertise.DEFAULT_PROFILE_MID
                 and not any(prod_did and p.did == prod_did for p in peers.values())):
-            # Every 0x14 is "other family" only because the mid is the public
-            # placeholder and the production hub (whose mid would be learned)
-            # was not seen: no live primary is written until one of them changes.
+            # Every 0x14 looks foreign when mid is placeholder and production hub is unseen.
             placeholder_logged = True
             log(
                 "no live primary: the family mid is the placeholder and production.did was not seen; "
@@ -1038,7 +910,7 @@ def _mdns_negotiator_loop(
                 backup_refresh_next_at = now + backup_refresh_backoff
                 backup_refresh_backoff = min(60.0, max(_LIVENESS_POLL_S, backup_refresh_backoff * 2.0))
 
-        # Periodically re-probe dormant instances (in case an unplugged hub returns while macOS still cached its PTR)
+        # Re-probe dormant peers periodically in case an unplugged hub returns.
         if _revive_dormant(now, force=False):
             changed = True
 
@@ -1048,11 +920,7 @@ def _mdns_negotiator_loop(
     def _sync_central_pub() -> None:
         nonlocal central_pub_proc, active_central_reg, last_reg_sig
         nonlocal start_reg_sig, start_reg_checked, start_reg_probe_ts, start_reg_logged
-        try:
-            st = reg_file.stat()
-            sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
-        except OSError:
-            sig = None
+        sig = file_sig(reg_file)
         if not start_reg_checked:
             start_reg_checked = True
             start_reg_sig = sig
@@ -1115,7 +983,7 @@ def _mdns_negotiator_loop(
         # file on disk is what the container follows. The startup hold above
         # decides when an empty set may replace it.
         log("backup auto-negotiator started (event-driven dns-sd -B + dynamic failover advertisement)")
-        unbind_mdns_stop = lambda: None  # noqa: E731
+        unbind_mdns_stop = lambda: None
         if owned_wake:
             wake = wake_loop.WakePipe()
             unbind_mdns_stop = wake_loop.bind_stop_wake(stop, wake.poke, name="hostd-mdns-stop")
@@ -1123,8 +991,7 @@ def _mdns_negotiator_loop(
         while not stop.is_set():
             browse_ifs.clear()
             if browse_started:
-                # A new browse lists every present instance again. One that
-                # vanished while the old browse was down never gets its Rmv.
+                # A restarted browse re-lists every live instance; missing ones lack Rmv.
                 relist_pending = set(peers) | set(dormant_insts)
                 relist_until = time.monotonic() + _RELIST_S if relist_pending else None
             browse_started = True
@@ -1367,35 +1234,26 @@ class BeaconBridge:
             self._close_sockets()
             raise
 
-        self._lan_sock: socket.socket | None = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._lan_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             self._lan_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             if hasattr(socket, "SO_REUSEPORT"):
-                try:
+                with contextlib.suppress(OSError):
                     self._lan_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-                except OSError:
-                    pass
             self._lan_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
             self._lan_sock.bind((lan_bind, lan_port))
             self._lan_sock.setblocking(False)
             self.lan_port = int(self._lan_sock.getsockname()[1])
         except OSError as exc:
             log(f"beacon UDP :{lan_port} bind skipped ({exc}); using live-peers relay")
-            try:
-                self._lan_sock.close()
-            except OSError:
-                pass
+            close_sock(self._lan_sock)
             self._lan_sock = None
             self.lan_port = lan_port
 
     def _close_sockets(self) -> None:
         self._wake.close()
         for s in (self._lan_sock, self._tx_sock, self._vm_sock):
-            if s is not None:
-                try:
-                    s.close()
-                except OSError:
-                    pass
+            close_sock(s)
 
     def close(self) -> None:
         with self._state:
@@ -1412,52 +1270,34 @@ class BeaconBridge:
             role = _read_local_gw_role(self.root)
         if role != "secondary":
             peers_file = self.root / "data" / "local" / "live-peers.json"
-            try:
-                pst = os.lstat(peers_file)
-                psig: tuple[int, int] | None = (
-                    (int(pst.st_mtime_ns), int(pst.st_size)) if stat.S_ISREG(pst.st_mode) else None
-                )
-            except OSError:
-                psig = None
+            psig = file_sig(peers_file, follow_symlinks=False)
             if psig != self._peers_stat:
                 self._peers_stat = psig
                 pkts: list[bytes] = []
                 if psig is not None:
-                    raw = _read_small_nofollow(peers_file, 32768)
-                    if raw:
-                        try:
-                            doc = json.loads(raw.decode("utf-8"))
-                        except Exception:
-                            doc = None
-                        if isinstance(doc, dict) and isinstance(doc.get("peers"), list):
-                            for item in doc["peers"]:
-                                if not isinstance(item, dict):
-                                    continue
-                                ip = str(item.get("ip") or "").strip()
-                                if not ip or ip == self.bind_ip or ip.startswith("127."):
-                                    continue
-                                prof = str(item.get("profile") or "").strip()
-                                port = item.get("port", 18883)
-                                pkt = encode_ot_beacon(prof, port if isinstance(port, int) else 18883)
-                                if pkt is not None:
-                                    pkts.append(pkt)
+                    doc = safeio.read_json_capped(peers_file, 32768)
+                    if isinstance(doc, dict) and isinstance(doc.get("peers"), list):
+                        for item in doc["peers"]:
+                            if not isinstance(item, dict):
+                                continue
+                            ip = str(item.get("ip") or "").strip()
+                            if not ip or ip == self.bind_ip or ip.startswith("127."):
+                                continue
+                            prof = str(item.get("profile") or "").strip()
+                            port = item.get("port", 18883)
+                            pkt = encode_ot_beacon(prof, port if isinstance(port, int) else 18883)
+                            if pkt is not None:
+                                pkts.append(pkt)
                 self._peers_pkts = pkts
             for pkt in self._peers_pkts:
-                try:
-                    self._vm_sock.sendto(pkt, ("127.0.0.1", self.vm_port))
-                except OSError:
-                    pass
+                udp_send(self._vm_sock, pkt, ("127.0.0.1", self.vm_port))
 
         if role == "primary" and (now - self._last_pri_bcast) >= _PRIMARY_BEACON_S:
             reg = read_central_register(self.root)
             if reg is not None:
                 pkt = encode_ot_beacon(reg[2], reg[1])
-                if pkt is not None:
-                    try:
-                        self._tx_sock.sendto(pkt, ("255.255.255.255", self.lan_port))
-                        self._last_pri_bcast = now
-                    except OSError:
-                        pass
+                if pkt is not None and udp_send(self._tx_sock, pkt, ("255.255.255.255", self.lan_port)):
+                    self._last_pri_bcast = now
 
     def _on_lan_packet(self) -> None:
         if self._lan_sock is None:
@@ -1471,10 +1311,7 @@ class BeaconBridge:
         if len(pkt) < 32 or pkt[:5] != BEACON_MAGIC:
             return
         frame = pkt[:32]
-        try:
-            self._vm_sock.sendto(frame, ("127.0.0.1", self.vm_port))
-        except OSError:
-            pass
+        udp_send(self._vm_sock, frame, ("127.0.0.1", self.vm_port))
         role_nibble = (frame[25] >> 4) & 0x0F
         if role_nibble == 0:
             self._last_voter_ip = src_ip
@@ -1483,10 +1320,7 @@ class BeaconBridge:
                 if reg is not None:
                     reply = encode_ot_beacon(reg[2], reg[1])
                     if reply is not None:
-                        try:
-                            self._tx_sock.sendto(reply, (src_ip, self.lan_port))
-                        except OSError:
-                            pass
+                        udp_send(self._tx_sock, reply, (src_ip, self.lan_port))
 
     def _on_vm_packet(self) -> None:
         try:
@@ -1499,10 +1333,7 @@ class BeaconBridge:
         role_nibble = (frame[25] >> 4) & 0x0F
         dst_ip = "255.255.255.255" if role_nibble == 0 else self._last_voter_ip
         if dst_ip:
-            try:
-                self._tx_sock.sendto(frame, (dst_ip, self.lan_port))
-            except OSError:
-                pass
+            udp_send(self._tx_sock, frame, (dst_ip, self.lan_port))
 
     def serve(self, stop: threading.Event) -> None:
         with self._state:
@@ -1548,15 +1379,7 @@ class BeaconBridge:
 
 
 class PrimaryBrokerListener:
-    """LAN `:18883` that listens only while the vendor stack here is primary.
-
-    A factory primary's broker accepts on :18883; a factory backup's :18883
-    refuses connections (P1d section 5 E3: a hub that stepped down stopped
-    accepting :18883, and hostd's own probe uses "backup opens :18883" as the
-    sign of a promotion). The old router accepted every connection in every
-    role and closed it at once unless gw_role was primary. Now the listening
-    socket exists only while gw_role is primary, spliced to the local broker.
-    """
+    """Bind LAN ``:18883`` only while local ``gw_role`` is primary."""
 
     def __init__(self, root: Path, bind_ip: str, port: int, *, factory=None, poll_s: float = _ROLE_POLL_S) -> None:
         self.root = root
@@ -1593,7 +1416,7 @@ class PrimaryBrokerListener:
                 ev.set()
             try:
                 bridge.close()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
             if th is not None:
                 th.join(timeout=2.0)
@@ -1632,7 +1455,7 @@ def main(argv: list[str] | None = None) -> int:
     except (ValueError, RuntimeError):
         pass
     if argv is None:
-        _install_ramlog(_repo_root())
+        _install_ramlog(safeio.repo_root(ROOT))
 
     offline = _offline_env()
     if offline:
@@ -1652,11 +1475,9 @@ def main(argv: list[str] | None = None) -> int:
         pass
 
     log(f"started pid={os.getpid()}")
-    root = _repo_root()
-    prod_host = str(hubconf.get("production.host", "192.168.1.202") or "192.168.1.202").strip()
-    miwifi_host = str(hubconf.get("lan_plane.miwifi_hostname", "MiWiFi-RD08-0206") or "MiWiFi-RD08-0206").strip()
-    if miwifi_host.lower().startswith("xiaoqiang"):
-        miwifi_host = "MiWiFi-RD08-0206"
+    root = safeio.repo_root(ROOT)
+    prod_host, _ = prod_config()
+    miwifi_host = miwifi_hostname("MiWiFi-RD08-0206")
     own_inst = mdns_advertise.instance_name()
     own_mid = mdns_advertise.profile_mid()
 
@@ -1664,8 +1485,8 @@ def main(argv: list[str] | None = None) -> int:
     want_mqtt_tcp = not lanplane.flag("mosquitto_18883")
     want_miwifi = lanplane.open_gate("miwifi_discovery")
     want_sec = lanplane.open_gate("allow_secondary")
-    ble_offline = (os.environ.get("XH_BLE_GATEWAY_OFFLINE") or "").strip().lower() in _TRUE_FLAGS
-    want_ota = (os.environ.get("XH_OTA_APPLY") or "1").strip().lower() in _TRUE_FLAGS
+    ble_offline = safeio.env_flag("XH_BLE_GATEWAY_OFFLINE")
+    want_ota = safeio.env_flag("XH_OTA_APPLY", default=True)
 
     def _cfg_port(key: str, default: int) -> int:
         raw = str(hubconf.get(key, default) or default).strip()
@@ -1683,7 +1504,7 @@ def main(argv: list[str] | None = None) -> int:
     def _run_hostd_worker(target, *args) -> None:
         try:
             target(*args)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             log(f"worker crashed: {type(exc).__name__}: {exc}")
         finally:
             if not _STOP.is_set():
@@ -1713,8 +1534,7 @@ def main(argv: list[str] | None = None) -> int:
         tcp_forwards: list[tuple[str, str, int, int]] = [
             ("geek-ui", bind_ip, geek_port, geek_port),
             ("luci", bind_ip, luci_port, luci_port),
-            # Bind 0.0.0.0:18873 -> 127.0.0.1:28873 so Primary filesync_primary reaches our
-            # stunnel_server whether vmnet NAT showed the primary NIC IP or alias IP.
+            # Bind 0.0.0.0:18873 so filesync reaches stunnel regardless of vmnet NAT IP.
             ("filesync", "0.0.0.0", 18873, 28873),
         ]
         for label, listen_ip, lan_port, target_port in tcp_forwards:
@@ -1745,7 +1565,7 @@ def main(argv: list[str] | None = None) -> int:
         )
 
         if not ble_offline:
-            import ble_scanner  # noqa: E402
+            import ble_scanner
 
             _add_thread(ble_scanner.serve_forever, (_STOP,), "hostd-ble")
             log("CoreBluetooth BLE/Mesh2 scanner watcher active (standard BLE default ON; Mesh 2.0 configurable on :18088)")
@@ -1771,9 +1591,9 @@ def main(argv: list[str] | None = None) -> int:
                 ota_status = "none"
                 if ota_req.exists() or ota_req.is_symlink():
                     if ota_aoa is None:
-                        import apple_ota_apply as _aoa  # noqa: E402
-                        import ota_apply as _oa  # noqa: E402
-                        import ota_common as _oc  # noqa: E402
+                        import apple_ota_apply as _aoa
+                        import ota_apply as _oa
+                        import ota_common as _oc
 
                         ota_aoa = _aoa
                         ota_oa = _oa
@@ -1784,7 +1604,7 @@ def main(argv: list[str] | None = None) -> int:
                     if not skip:
                         try:
                             ota_status = ota_aoa.process_once(root)
-                        except Exception as exc:  # noqa: BLE001
+                        except Exception as exc:
                             log(f"ota check failed: {type(exc).__name__}: {exc}")
                             ota_status = "failed"
                         if ota_status == "applied":

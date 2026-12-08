@@ -25,7 +25,7 @@ for _p in (_FILE_ROOT, _LIB):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import safeio  # noqa: E402
+import safeio
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _HEX12_RE = re.compile(r"^[0-9a-fA-F]{12}$")
@@ -93,15 +93,11 @@ def _flock_bundle(bpath: Path):
 
 
 def _repo_root() -> Path:
-    raw = (os.environ.get("XIAOMIHUB_ROOT") or "").strip()
-    return Path(raw) if raw else _FILE_ROOT
+    return safeio.repo_root(_FILE_ROOT)
 
 
 def data_dir() -> Path:
-    raw = (os.environ.get("XH_DATA_DIR") or "").strip()
-    if raw:
-        return Path(raw)
-    return _repo_root() / "data"
+    return safeio.data_dir(_FILE_ROOT)
 
 
 def bundle_path(override: Path | str | None = None) -> Path:
@@ -146,7 +142,7 @@ def bundle_stat_sig(path: Path | None = None) -> tuple[int, int, int] | None:
 
 
 def _clean_text(val: object, max_len: int = 128) -> str:
-    if not isinstance(val, str):
+    if not isinstance(val, str) or not val:
         return ""
     return _CTRL_RE.sub("", val).strip()[:max_len]
 
@@ -355,48 +351,37 @@ def _sanitize_catalog_entry(did: str, raw: object) -> dict | None:
     }
 
 
+def _collect_sanitized(items, sanitize_fn, key_field: str, limit: int) -> list[dict]:
+    seen: dict[object, dict] = {}
+    for item in items:
+        clean = sanitize_fn(item)
+        if clean is not None:
+            k = clean[key_field]
+            if k in seen or len(seen) < limit:
+                seen[k] = clean
+    return list(seen.values())
+
+
 def _normalize_bundle(raw: object) -> dict:
     out = _empty_bundle()
     if not isinstance(raw, dict):
         return out
     out["mesh_ctl"] = _sanitize_ctl_info(raw.get("mesh_ctl"))
-    seen_mac: dict[str, dict] = {}
-    for item in (raw.get("ble_devices") or []):
-        d = _sanitize_ble_dev(item)
-        if d is not None:
-            seen_mac[d["mac"]] = d
-    out["ble_devices"] = list(seen_mac.values())[:_MAX_BLE_DEVS]
-
-    seen_prod: dict[int, dict] = {}
-    for item in (raw.get("ble_prods") or []):
-        p = _sanitize_ble_prod(item)
-        if p is not None:
-            seen_prod[p["pdid"]] = p
-    out["ble_prods"] = list(seen_prod.values())[:_MAX_BLE_PRODS]
-
-    seen_mesh: dict[str, dict] = {}
-    for item in (raw.get("mesh_devices") or []):
-        m = _sanitize_mesh_dev(item)
-        if m is not None:
-            seen_mesh[m["did"]] = m
-    out["mesh_devices"] = list(seen_mesh.values())[:_MAX_MESH_DEVS]
-
-    seen_rules: dict[int, dict] = {}
-    for item in (raw.get("mesh_rules") or []):
-        r = _sanitize_mesh_rule(item)
-        if r is not None:
-            seen_rules[r["pdid"]] = r
-    out["mesh_rules"] = list(seen_rules.values())[:_MAX_MESH_RULES]
+    out["ble_devices"] = _collect_sanitized(raw.get("ble_devices") or (), _sanitize_ble_dev, "mac", _MAX_BLE_DEVS)
+    out["ble_prods"] = _collect_sanitized(raw.get("ble_prods") or (), _sanitize_ble_prod, "pdid", _MAX_BLE_PRODS)
+    out["mesh_devices"] = _collect_sanitized(raw.get("mesh_devices") or (), _sanitize_mesh_dev, "did", _MAX_MESH_DEVS)
+    out["mesh_rules"] = _collect_sanitized(raw.get("mesh_rules") or (), _sanitize_mesh_rule, "pdid", _MAX_MESH_RULES)
 
     cat_in = raw.get("catalog")
     if isinstance(cat_in, dict):
+        cat_out = out["catalog"]
         for did, entry in cat_in.items():
-            if len(out["catalog"]) >= _MAX_CATALOG:
+            if len(cat_out) >= _MAX_CATALOG:
                 break
             if isinstance(did, str):
                 clean = _sanitize_catalog_entry(did, entry)
                 if clean is not None:
-                    out["catalog"][clean["did"]] = clean
+                    cat_out[clean["did"]] = clean
     return out
 
 
@@ -474,7 +459,7 @@ def clear_offline_bundle(*, path: Path | None = None) -> None:
 
 
 _INLINE_KV_RE = re.compile(
-    r"(?:mac(?:_address)?|bind_?key|ble[_ ]?key|beaconkey|did|name)\s*:\s*['\"]?([^\s,'\"]{4,64})['\"]?",
+    r"(mac(?:_address)?|bind_?key|ble[_ ]?key|beaconkey|did|name)\s*:\s*['\"]?([^\s,'\"]{4,64})['\"]?",
     re.I,
 )
 
@@ -525,8 +510,8 @@ def _parse_text_key_blocks(text: str) -> list[dict]:
     # Fallback when newlines were collapsed (e.g., pasted into a single-line text input)
     flat_cur: dict[str, object] = {}
     for m in _INLINE_KV_RE.finditer(text):
-        key = m.group(0).split(":", 1)[0].strip().lower().replace(" ", "_")
-        val = m.group(1).strip().strip("\"'")
+        key = m.group(1).strip().lower().replace(" ", "_")
+        val = m.group(2).strip().strip("\"'")
         if key in ("mac", "mac_address"):
             if flat_cur.get("mac") and flat_cur.get("beaconkey"):
                 blocks.append(dict(flat_cur))
@@ -547,6 +532,22 @@ def _parse_text_key_blocks(text: str) -> list[dict]:
     return blocks
 
 
+_BLE_PRESERVE_FIELDS = ("did", "name", "room", "model")
+_MESH_PRESERVE_FIELDS = ("mac", "name", "room", "model")
+_CAT_PRESERVE_FIELDS = ("name", "room", "model", "mac")
+
+
+def _preserve_fields(prev: dict | None, new_obj: dict, fields: tuple[str, ...]) -> dict:
+    if not prev:
+        return new_obj
+    for field in fields:
+        if not new_obj[field] and prev.get(field):
+            new_obj[field] = prev[field]
+    if new_obj["pdid"] <= 0 and prev.get("pdid", 0) > 0:
+        new_obj["pdid"] = prev["pdid"]
+    return new_obj
+
+
 def _merge_device_record(
     target: dict,
     item: dict,
@@ -557,13 +558,7 @@ def _merge_device_record(
     bdev = _sanitize_ble_dev(item)
     if bdev is not None:
         by_mac = ble_by_mac if ble_by_mac is not None else {x["mac"]: x for x in target["ble_devices"]}
-        prev = by_mac.get(bdev["mac"])
-        if prev is not None:
-            for field in ("did", "name", "room", "model"):
-                if not bdev[field] and prev.get(field):
-                    bdev[field] = prev[field]
-            if bdev["pdid"] <= 0 and prev.get("pdid", 0) > 0:
-                bdev["pdid"] = prev["pdid"]
+        bdev = _preserve_fields(by_mac.get(bdev["mac"]), bdev, _BLE_PRESERVE_FIELDS)
         by_mac[bdev["mac"]] = bdev
         if ble_by_mac is None:
             target["ble_devices"] = list(by_mac.values())[:_MAX_BLE_DEVS]
@@ -571,13 +566,7 @@ def _merge_device_record(
     mdev = _sanitize_mesh_dev(item)
     if mdev is not None:
         by_did = mesh_by_did if mesh_by_did is not None else {x["did"]: x for x in target["mesh_devices"]}
-        prev_m = by_did.get(mdev["did"])
-        if prev_m is not None:
-            for field in ("mac", "name", "room", "model"):
-                if not mdev[field] and prev_m.get(field):
-                    mdev[field] = prev_m[field]
-            if mdev["pdid"] <= 0 and prev_m.get("pdid", 0) > 0:
-                mdev["pdid"] = prev_m["pdid"]
+        mdev = _preserve_fields(by_did.get(mdev["did"]), mdev, _MESH_PRESERVE_FIELDS)
         by_did[mdev["did"]] = mdev
         if mesh_by_did is None:
             target["mesh_devices"] = list(by_did.values())[:_MAX_MESH_DEVS]
@@ -587,14 +576,8 @@ def _merge_device_record(
         did = bdev["did"]
     if did:
         cat_entry = _sanitize_catalog_entry(did, item)
-        if cat_entry is not None and any(cat_entry.get(k) for k in ("name", "room", "model", "mac")):
-            prev_cat = target["catalog"].get(did, {})
-            for k in ("name", "room", "model", "mac"):
-                if not cat_entry[k] and prev_cat.get(k):
-                    cat_entry[k] = prev_cat[k]
-            if cat_entry["pdid"] <= 0 and prev_cat.get("pdid", 0) > 0:
-                cat_entry["pdid"] = prev_cat["pdid"]
-            target["catalog"][did] = cat_entry
+        if cat_entry is not None and any(cat_entry.get(k) for k in _CAT_PRESERVE_FIELDS):
+            target["catalog"][did] = _preserve_fields(target["catalog"].get(did), cat_entry, _CAT_PRESERVE_FIELDS)
 
 
 def import_key_payload(
@@ -655,11 +638,10 @@ def _import_key_payload_locked(
                     parsed = json.loads(s)
                 except ValueError as exc:
                     raise ValueError(f"import_json JSON 解析失败: {exc}") from exc
-                merged = import_key_payload(parsed, path=path, merge=True) if changed else None
-                if merged is not None:
-                    base = merged
-                else:
+                if not changed:
                     return _import_parsed_doc(base, parsed, path=path)
+                if _apply_parsed_doc_in_place(base, parsed):
+                    changed = True
             else:
                 blocks = _parse_text_key_blocks(s)
                 if not blocks:
@@ -679,23 +661,23 @@ def _import_key_payload_locked(
     return _bundle_stats(base)
 
 
-def _import_parsed_doc(
-    base: dict,
-    doc: object,
-    *,
-    path: Path | None = None,
-    already_changed: bool = False,
-) -> dict:
-    changed = already_changed
+def _apply_parsed_doc_in_place(base: dict, doc: object) -> bool:
+    changed = False
     ble_by_mac = {x["mac"]: x for x in base["ble_devices"]}
     mesh_by_did = {x["did"]: x for x in base["mesh_devices"]}
     rec_changed = False
+
+    def _merge_list(items: object) -> None:
+        nonlocal changed, rec_changed
+        if isinstance(items, list):
+            for entry in items:
+                if isinstance(entry, dict):
+                    _merge_device_record(base, entry, ble_by_mac=ble_by_mac, mesh_by_did=mesh_by_did)
+                    changed = True
+                    rec_changed = True
+
     if isinstance(doc, list):
-        for entry in doc:
-            if isinstance(entry, dict):
-                _merge_device_record(base, entry, ble_by_mac=ble_by_mac, mesh_by_did=mesh_by_did)
-                changed = True
-                rec_changed = True
+        _merge_list(doc)
     elif isinstance(doc, dict):
         if "primary_netkey" in doc and "ctl_appkey" in doc:
             ctl = _sanitize_ctl_info(doc)
@@ -707,23 +689,10 @@ def _import_parsed_doc(
             if ctl:
                 base["mesh_ctl"] = ctl
                 changed = True
-        if isinstance(doc.get("devices"), list):
-            for entry in doc["devices"]:
-                if isinstance(entry, dict):
-                    _merge_device_record(base, entry, ble_by_mac=ble_by_mac, mesh_by_did=mesh_by_did)
-                    changed = True
-                    rec_changed = True
-        if isinstance(doc.get("result"), dict) and isinstance(doc["result"].get("list"), list):
-            for entry in doc["result"]["list"]:
-                if isinstance(entry, dict):
-                    _merge_device_record(base, entry, ble_by_mac=ble_by_mac, mesh_by_did=mesh_by_did)
-                    changed = True
-                    rec_changed = True
-        for item in (doc.get("ble_devices") or []):
-            if isinstance(item, dict):
-                _merge_device_record(base, item, ble_by_mac=ble_by_mac, mesh_by_did=mesh_by_did)
-                changed = True
-                rec_changed = True
+        res_obj = doc.get("result")
+        _merge_list(doc.get("devices"))
+        _merge_list(res_obj.get("list") if isinstance(res_obj, dict) else None)
+        _merge_list(doc.get("ble_devices"))
         if isinstance(doc.get("ble_prods"), list):
             by_prod = {x["pdid"]: x for x in base["ble_prods"]}
             for item in doc["ble_prods"]:
@@ -732,11 +701,7 @@ def _import_parsed_doc(
                     by_prod[p["pdid"]] = p
                     changed = True
             base["ble_prods"] = list(by_prod.values())[:_MAX_BLE_PRODS]
-        for item in (doc.get("mesh_devices") or []):
-            if isinstance(item, dict):
-                _merge_device_record(base, item, ble_by_mac=ble_by_mac, mesh_by_did=mesh_by_did)
-                changed = True
-                rec_changed = True
+        _merge_list(doc.get("mesh_devices"))
         if isinstance(doc.get("mesh_rules"), list):
             by_rule = {x["pdid"]: x for x in base["mesh_rules"]}
             for item in doc["mesh_rules"]:
@@ -757,6 +722,17 @@ def _import_parsed_doc(
     if rec_changed:
         base["ble_devices"] = list(ble_by_mac.values())[:_MAX_BLE_DEVS]
         base["mesh_devices"] = list(mesh_by_did.values())[:_MAX_MESH_DEVS]
+    return changed
+
+
+def _import_parsed_doc(
+    base: dict,
+    doc: object,
+    *,
+    path: Path | None = None,
+    already_changed: bool = False,
+) -> dict:
+    changed = _apply_parsed_doc_in_place(base, doc) or already_changed
     if changed:
         saved = save_offline_bundle(base, path=path)
         return _bundle_stats(saved)
@@ -806,8 +782,7 @@ def _load_bt_rpc_db_ref(db_path: Path | None = None) -> dict:
     out = _empty_db_state()
     out["db_present"] = True
 
-    def _read_ack_docs(conn, table: str, limit: int = 512) -> list[dict]:
-        docs: list[dict] = []
+    def _iter_ack_docs(conn, table: str, limit: int = 512):
         try:
             cur = conn.execute(f"SELECT ack FROM {table} LIMIT ?", (limit,))
             for (raw,) in cur:
@@ -818,10 +793,9 @@ def _load_bt_rpc_db_ref(db_path: Path | None = None) -> dict:
                 except (ValueError, UnicodeDecodeError):
                     continue
                 if isinstance(doc, dict):
-                    docs.append(doc)
+                    yield doc
         except sqlite3.Error:
-            return docs
-        return docs
+            return
 
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=0.5)
@@ -833,7 +807,7 @@ def _load_bt_rpc_db_ref(db_path: Path | None = None) -> dict:
             except sqlite3.Error:
                 pass
             # 1) mesh ctl_info (or netkey_get + appkey_get fallback)
-            for doc in _read_ack_docs(conn, "_sync_ble_mesh_ctl_info", 8):
+            for doc in _iter_ack_docs(conn, "_sync_ble_mesh_ctl_info", 8):
                 ctl = _sanitize_ctl_info(doc.get("result"))
                 if ctl:
                     out["mesh_ctl"] = ctl
@@ -841,13 +815,15 @@ def _load_bt_rpc_db_ref(db_path: Path | None = None) -> dict:
             if not out["mesh_ctl"]:
                 nk = None
                 ak = None
-                for doc in _read_ack_docs(conn, "_sync_ble_mesh_ctl_netkey_get", 4):
-                    nlist = (doc.get("result") or {}).get("netkey_list") if isinstance(doc.get("result"), dict) else None
+                for doc in _iter_ack_docs(conn, "_sync_ble_mesh_ctl_netkey_get", 4):
+                    res = doc.get("result")
+                    nlist = res.get("netkey_list") if isinstance(res, dict) else None
                     if isinstance(nlist, list) and nlist and isinstance(nlist[0], dict):
                         nk = nlist[0]
                         break
-                for doc in _read_ack_docs(conn, "_sync_ble_mesh_ctl_appkey_get", 4):
-                    alist = (doc.get("result") or {}).get("appkey_list") if isinstance(doc.get("result"), dict) else None
+                for doc in _iter_ack_docs(conn, "_sync_ble_mesh_ctl_appkey_get", 4):
+                    res = doc.get("result")
+                    alist = res.get("appkey_list") if isinstance(res, dict) else None
                     if isinstance(alist, list) and alist and isinstance(alist[0], dict):
                         ak = alist[0]
                         break
@@ -858,42 +834,38 @@ def _load_bt_rpc_db_ref(db_path: Path | None = None) -> dict:
 
             # 2) ble_query_dev_list (supports both direct row dict and {"result": {"authed_devs": [...]}})
             ble_devs: dict[str, dict] = {}
-            for doc in _read_ack_docs(conn, "_sync_ble_query_dev_list", _MAX_BLE_DEVS):
+            for doc in _iter_ack_docs(conn, "_sync_ble_query_dev_list", _MAX_BLE_DEVS):
                 res = doc.get("result")
                 if isinstance(res, dict) and isinstance(res.get("authed_devs"), list):
                     for entry in res["authed_devs"]:
                         d = _sanitize_ble_dev(entry)
-                        if d is not None:
+                        if d is not None and (d["mac"] in ble_devs or len(ble_devs) < _MAX_BLE_DEVS):
                             ble_devs[d["mac"]] = d
                 else:
                     d = _sanitize_ble_dev(res if isinstance(res, dict) else doc)
-                    if d is not None:
+                    if d is not None and (d["mac"] in ble_devs or len(ble_devs) < _MAX_BLE_DEVS):
                         ble_devs[d["mac"]] = d
-            out["ble_devices"] = list(ble_devs.values())[:_MAX_BLE_DEVS]
+            out["ble_devices"] = list(ble_devs.values())
 
-            # 3) ble_query_prod
-            prods: dict[int, dict] = {}
-            for doc in _read_ack_docs(conn, "_sync_ble_query_prod", _MAX_BLE_PRODS):
-                p = _sanitize_ble_prod(doc.get("result"))
-                if p is not None:
-                    prods[p["pdid"]] = p
-            out["ble_prods"] = list(prods.values())[:_MAX_BLE_PRODS]
-
-            # 4) ble_mesh_query_dev
-            mesh_devs: dict[str, dict] = {}
-            for doc in _read_ack_docs(conn, "_sync_ble_mesh_query_dev", _MAX_MESH_DEVS):
-                m = _sanitize_mesh_dev(doc.get("result"))
-                if m is not None:
-                    mesh_devs[m["did"]] = m
-            out["mesh_devices"] = list(mesh_devs.values())[:_MAX_MESH_DEVS]
-
-            # 5) ble_mesh_format_rules
-            rules: dict[int, dict] = {}
-            for doc in _read_ack_docs(conn, "_sync_ble_mesh_format_rules", _MAX_MESH_RULES):
-                r = _sanitize_mesh_rule(doc.get("result"))
-                if r is not None:
-                    rules[r["pdid"]] = r
-            out["mesh_rules"] = list(rules.values())[:_MAX_MESH_RULES]
+            # 3-5) ble_query_prod, ble_mesh_query_dev, ble_mesh_format_rules
+            out["ble_prods"] = _collect_sanitized(
+                (d.get("result") for d in _iter_ack_docs(conn, "_sync_ble_query_prod", _MAX_BLE_PRODS)),
+                _sanitize_ble_prod,
+                "pdid",
+                _MAX_BLE_PRODS,
+            )
+            out["mesh_devices"] = _collect_sanitized(
+                (d.get("result") for d in _iter_ack_docs(conn, "_sync_ble_mesh_query_dev", _MAX_MESH_DEVS)),
+                _sanitize_mesh_dev,
+                "did",
+                _MAX_MESH_DEVS,
+            )
+            out["mesh_rules"] = _collect_sanitized(
+                (d.get("result") for d in _iter_ack_docs(conn, "_sync_ble_mesh_format_rules", _MAX_MESH_RULES)),
+                _sanitize_mesh_rule,
+                "pdid",
+                _MAX_MESH_RULES,
+            )
         finally:
             conn.close()
     except sqlite3.Error:
@@ -908,6 +880,17 @@ def _load_bt_rpc_db_ref(db_path: Path | None = None) -> dict:
 def load_bt_rpc_db_full(db_path: Path | None = None) -> dict:
     """Read all 5 BLE / Mesh cache tables from ``bt_service_rpc.db`` (read-only)."""
     return dict(_load_bt_rpc_db_ref(db_path))
+
+
+def _merge_by_key(db_items: list[dict], bnd_items: list[dict], key: str, limit: int) -> list[dict]:
+    if not bnd_items:
+        return list(db_items[:limit])
+    if not db_items:
+        return list(bnd_items[:limit])
+    merged = {x[key]: x for x in db_items}
+    for item in bnd_items:
+        merged[item[key]] = item
+    return list(merged.values())[:limit]
 
 
 def load_merged_offline_state(
@@ -927,29 +910,13 @@ def load_merged_offline_state(
         mesh_ctl = db["mesh_ctl"]
         mesh_src = "bt_service_rpc.db"
 
-    ble_by_mac = {x["mac"]: x for x in db["ble_devices"]}
-    for item in bnd["ble_devices"]:
-        ble_by_mac[item["mac"]] = item
-
-    prods_by_pdid = {x["pdid"]: x for x in db["ble_prods"]}
-    for item in bnd["ble_prods"]:
-        prods_by_pdid[item["pdid"]] = item
-
-    mesh_by_did = {x["did"]: x for x in db["mesh_devices"]}
-    for item in bnd["mesh_devices"]:
-        mesh_by_did[item["did"]] = item
-
-    rules_by_pdid = {x["pdid"]: x for x in db["mesh_rules"]}
-    for item in bnd["mesh_rules"]:
-        rules_by_pdid[item["pdid"]] = item
-
     return {
         "mesh_ctl": dict(mesh_ctl) if mesh_ctl else {},
         "mesh_keys_source": mesh_src,
-        "ble_devices": list(ble_by_mac.values())[:_MAX_BLE_DEVS],
-        "ble_prods": list(prods_by_pdid.values())[:_MAX_BLE_PRODS],
-        "mesh_devices": list(mesh_by_did.values())[:_MAX_MESH_DEVS],
-        "mesh_rules": list(rules_by_pdid.values())[:_MAX_MESH_RULES],
+        "ble_devices": _merge_by_key(db["ble_devices"], bnd["ble_devices"], "mac", _MAX_BLE_DEVS),
+        "ble_prods": _merge_by_key(db["ble_prods"], bnd["ble_prods"], "pdid", _MAX_BLE_PRODS),
+        "mesh_devices": _merge_by_key(db["mesh_devices"], bnd["mesh_devices"], "did", _MAX_MESH_DEVS),
+        "mesh_rules": _merge_by_key(db["mesh_rules"], bnd["mesh_rules"], "pdid", _MAX_MESH_RULES),
         "catalog": dict(bnd["catalog"]),
         "db_present": bool(db["db_present"]),
     }
@@ -963,16 +930,10 @@ def load_mesh_cache_only(
     db = _load_bt_rpc_db_ref(db_path)
     bnd = _load_offline_bundle_ref(bundle_path)
     mesh_ctl = bnd["mesh_ctl"] or db["mesh_ctl"]
-    mesh_by_did = {x["did"]: x for x in db["mesh_devices"]}
-    for item in bnd["mesh_devices"]:
-        mesh_by_did[item["did"]] = item
-    rules_by_pdid = {x["pdid"]: x for x in db["mesh_rules"]}
-    for item in bnd["mesh_rules"]:
-        rules_by_pdid[item["pdid"]] = item
     return {
         "mesh_ctl": dict(mesh_ctl) if mesh_ctl else {},
-        "mesh_devices": list(mesh_by_did.values())[:_MAX_MESH_DEVS],
-        "mesh_rules": list(rules_by_pdid.values())[:_MAX_MESH_RULES],
+        "mesh_devices": _merge_by_key(db["mesh_devices"], bnd["mesh_devices"], "did", _MAX_MESH_DEVS),
+        "mesh_rules": _merge_by_key(db["mesh_rules"], bnd["mesh_rules"], "pdid", _MAX_MESH_RULES),
     }
 
 
@@ -987,30 +948,6 @@ def _persist_allowed(explicit_path: Path | None) -> bool:
     if not ((os.environ.get("XH_DATA_DIR") or "").strip() or (os.environ.get("XIAOMIHUB_ROOT") or "").strip()):
         return False
     return (data_dir() / "local").is_dir()
-
-
-def _merge_ble_dev_preserving(prev: dict | None, new_dev: dict) -> dict:
-    if prev is None:
-        return new_dev
-    merged = dict(new_dev)
-    for field in ("did", "name", "room", "model"):
-        if not merged[field] and prev.get(field):
-            merged[field] = prev[field]
-    if merged["pdid"] <= 0 and prev.get("pdid", 0) > 0:
-        merged["pdid"] = prev["pdid"]
-    return merged
-
-
-def _merge_mesh_dev_preserving(prev: dict | None, new_dev: dict) -> dict:
-    if prev is None:
-        return new_dev
-    merged = dict(new_dev)
-    for field in ("mac", "name", "room", "model"):
-        if not merged[field] and prev.get(field):
-            merged[field] = prev[field]
-    if merged["pdid"] <= 0 and prev.get("pdid", 0) > 0:
-        merged["pdid"] = prev["pdid"]
-    return merged
 
 
 def _apply_learned_delta_in_place(
@@ -1037,7 +974,7 @@ def _apply_learned_delta_in_place(
             if d is None:
                 continue
             prev = by_mac.get(d["mac"])
-            merged = _merge_ble_dev_preserving(prev, d)
+            merged = _preserve_fields(prev, d, _BLE_PRESERVE_FIELDS)
             if prev != merged:
                 by_mac[merged["mac"]] = merged
                 changed = True
@@ -1057,7 +994,7 @@ def _apply_learned_delta_in_place(
             if m is None:
                 continue
             prev = by_did.get(m["did"])
-            merged = _merge_mesh_dev_preserving(prev, m)
+            merged = _preserve_fields(prev, m, _MESH_PRESERVE_FIELDS)
             if prev != merged:
                 by_did[merged["did"]] = merged
                 changed = True
@@ -1141,8 +1078,7 @@ def persist_learned_batch(
                     bundle["mesh_rules"] = list(by_rule.values())[:_MAX_MESH_RULES]
                     save_offline_bundle(bundle, path=path, sync=False)
             with _GROUP_COND:
-                for gen, c in per_gen:
-                    _DELTA_CHANGED[gen] = c
+                _DELTA_CHANGED.update(per_gen)
                 _DONE_DELTA_GEN[key] = max_gen
                 _GROUP_COND.notify_all()
                 if not _PENDING_DELTAS.get(key):
@@ -1185,8 +1121,8 @@ def public_offline_summary(
     geek_cached_count: int = 0,
 ) -> dict:
     """Return sanitized non-secret summary for `/api/offline-keys` and UI rendering."""
-    import ble_config  # noqa: E402
-    from offline import ota_helper  # noqa: E402
+    import ble_config
+    from offline import ota_helper
 
     cfg = ble_config.load_config()
     merged = load_merged_offline_state(db_path=db_path, bundle_path=bundle_path)

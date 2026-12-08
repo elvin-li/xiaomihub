@@ -1,25 +1,15 @@
 #!/usr/bin/env python3
 """In-container Apple `mDNSResponder` (`/var/run/mdnsd`) UDS bridge for `central_service`.
 
-Implements the exact `libdns_sd.so.1` IPC wire protocol (`VERSION = 1`, 28-byte
-big-endian `ipc_msg_hdr` + `SCM_RIGHTS` subordinate error-return sockets) so
-vendor `central_service` inside `chroot /opt/miot_rootfs` has 100% accurate
-visibility into real physical LAN `_miot-central._tcp` peers without running a
-separate `mdnsd` binary, `libifhide.so`, or multicast NAT hacks:
-
-  - Reads `<data_dir>/local/live-peers.json` maintained by host `apple_hostd`
-    (macOS) or `linux_mdns` (Linux/HAOS) and streams real-time `Add`/`Rmv`
-    `DNSServiceBrowse`, `DNSServiceResolve`, and `DNSServiceGetAddrInfo` events
-    with `eth0`'s real interface index (`ro.sys.phylist`).
-  - Persists `DNSServiceRegister` (`_miot-central._tcp`) to
-    `<data_dir>/local/central-register.json` when `central_service` promotes
-    this hub to Primary during full LAN failover, and removes it immediately on
-    `DNSServiceRefDeallocate` (`cancel_request = 63` or client disconnect) when
-    stepping back down to Secondary.
+Implements the `libdns_sd.so.1` IPC wire protocol (`VERSION = 1`, 28-byte
+`ipc_msg_hdr` + `SCM_RIGHTS` error sockets) so chroot `central_service` sees
+LAN `_miot-central._tcp` peers from `<data_dir>/local/live-peers.json` and
+persists `DNSServiceRegister` state to `<data_dir>/local/central-register.json`.
 """
 from __future__ import annotations
 
 import base64
+import contextlib
 import ipaddress
 import json
 import os
@@ -39,9 +29,9 @@ for _p in (ROOT / "lib", ROOT / "ot", ROOT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import hubconf  # noqa: E402
-from loglimit import KeyedRateLimiter, write_line  # noqa: E402
-import safeio  # noqa: E402
+import hubconf
+from loglimit import KeyedRateLimiter, write_line
+import safeio
 
 USAGE = """usage: dnssd_bridge.py   (takes no arguments)
 In-container /var/run/mdnsd IPC bridge for Xiaomi central_service."""
@@ -89,21 +79,13 @@ _log_rl_last = _log_rl._last
 log_rate_limited = _log_rl
 
 
-def _data_dir() -> Path:
-    raw = (os.environ.get("XH_DATA_DIR") or "").strip()
-    if raw:
-        return Path(raw)
-    base = Path((os.environ.get("XIAOMIHUB_ROOT") or "").strip() or ROOT)
-    return base / "data"
-
-
 def _default_uds_path() -> Path:
     env_p = (os.environ.get("XH_DNSSD_UDS_PATH") or "").strip()
     if env_p:
         return Path(env_p)
     rootfs = (os.environ.get("XH_MIOT_ROOTFS") or "").strip()
     base = Path(rootfs) if rootfs else Path("/opt/miot_rootfs")
-    # In central_software_pack, /var/run is a symlink to ../run
+    # /var/run inside central_software_pack symlinks to ../run
     return base / "run" / "mdnsd"
 
 
@@ -117,12 +99,10 @@ def _eth0_ifindex() -> int:
     return 2
 
 
-def _read_bytes_nofollow(path: Path, cap: int = 32768) -> bytes:
-    return safeio.read_bytes_capped(path, cap, truncate=True) or b""
-
-
-def _atomic_write_json(path: Path, obj: dict) -> None:
-    safeio.atomic_write_json(path, obj, mode=0o600, sync=False, refuse_symlink=True)
+def _close_fd(fd: int) -> None:
+    if fd >= 0:
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 _PEERS_CAP = 32768
@@ -140,22 +120,33 @@ def _valid_port(port: object) -> bool:
     return isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535
 
 
+def _peer_entry(item: dict, inst: str, ip: str, port: int) -> dict:
+    return {
+        "instance": inst,
+        "host": str(item.get("host") or f"{inst}.local.").replace("\x00", "").strip(),
+        "ip": ip,
+        "port": port,
+        "profile": str(item.get("profile") or "").strip(),
+        "did": item.get("did", 0),
+        "mid": str(item.get("mid") or "").strip(),
+        "priority": str(item.get("priority") or "192.0.0").strip(),
+        "role_byte": item.get("role_byte", 0x14),
+    }
+
+
 def load_live_peers(data_dir: Path) -> dict[str, dict]:
     """Load `live-peers.json` (with fallback to `live-primary.json`)."""
     return load_live_peers_checked(data_dir)[0]
 
 
 def load_live_peers_checked(data_dir: Path) -> tuple[dict[str, dict], str | None]:
-    """Like `load_live_peers`, plus why the input was rejected (None when it was read fine).
-
-    A rejected input never raises; the caller decides whether to keep its last good peers.
-    """
+    """Load peers plus any rejection reason (None when valid)."""
     bad: str | None = None
     peers: dict[str, dict] = {}
     peers_path = data_dir / "local" / "live-peers.json"
-    raw = _read_bytes_nofollow(peers_path, _PEERS_CAP + 1)
+    raw = safeio.read_bytes_capped(peers_path, _PEERS_CAP + 1, truncate=True) or b""
     if len(raw) > _PEERS_CAP:
-        # A cut-off document would parse as garbage and read as "no peers".
+        # Reject oversize files so a truncated document does not read as "no peers"
         raw = b""
         bad = f"live-peers.json is larger than {_PEERS_CAP} bytes"
     elif not raw and _is_nonempty_regular_file(peers_path):
@@ -179,23 +170,13 @@ def load_live_peers_checked(data_dir: Path) -> tuple[dict[str, dict], str | None
                     ipaddress.IPv4Address(ip)
                 except ValueError:
                     continue
-                peers[inst] = {
-                    "instance": inst,
-                    "host": str(item.get("host") or f"{inst}.local.").replace("\x00", "").strip(),
-                    "ip": ip,
-                    "port": port if _valid_port(port) else 18883,
-                    "profile": str(item.get("profile") or "").strip(),
-                    "did": item.get("did", 0),
-                    "mid": str(item.get("mid") or "").strip(),
-                    "priority": str(item.get("priority") or "192.0.0").strip(),
-                    "role_byte": item.get("role_byte", 0x14),
-                }
+                peers[inst] = _peer_entry(item, inst, ip, port if _valid_port(port) else 18883)
             return peers, bad
         if doc is not None and bad is None:
             bad = "live-peers.json has invalid structure"
 
     # Fallback if only live-primary.json exists before first live-peers flush
-    raw_pri = _read_bytes_nofollow(data_dir / "local" / "live-primary.json", 4096)
+    raw_pri = safeio.read_bytes_capped(data_dir / "local" / "live-primary.json", 4096, truncate=True) or b""
     if raw_pri:
         try:
             item = json.loads(raw_pri.decode("utf-8"))
@@ -210,17 +191,7 @@ def load_live_peers_checked(data_dir: Path) -> tuple[dict[str, dict], str | None
             if inst and ip and not _valid_port(port):
                 bad = "live-primary.json has an invalid port"
             elif inst and ip:
-                peers[inst] = {
-                    "instance": inst,
-                    "host": str(item.get("host") or f"{inst}.local.").replace("\x00", "").strip(),
-                    "ip": ip,
-                    "port": port,
-                    "profile": str(item.get("profile") or "").strip(),
-                    "did": item.get("did", 0),
-                    "mid": str(item.get("mid") or "").strip(),
-                    "priority": str(item.get("priority") or "192.0.0").strip(),
-                    "role_byte": item.get("role_byte", 0x14),
-                }
+                peers[inst] = _peer_entry(item, inst, ip, port)
         elif item is not None and bad is None:
             bad = "live-primary.json has invalid structure"
     return peers, bad
@@ -254,6 +225,9 @@ def _get_cstr(buf: bytes, pos: int) -> tuple[str, int]:
 
 def _put_cstr(text: str) -> bytes:
     return text.encode("utf-8") + b"\x00"
+
+
+_BROWSE_SUFFIX = _put_cstr("_miot-central._tcp.") + _put_cstr("local.")
 
 
 def _extract_txt_profile(txt: bytes) -> str:
@@ -311,7 +285,7 @@ class DnssdBridgeServer:
 
     def __init__(self, uds_path: Path | None = None, data_dir: Path | None = None) -> None:
         self.uds_path = uds_path if uds_path is not None else _default_uds_path()
-        self.data_dir = data_dir if data_dir is not None else _data_dir()
+        self.data_dir = data_dir if data_dir is not None else safeio.data_dir(ROOT)
         self.ifindex = _eth0_ifindex()
         self._srv: socket.socket | None = None
         self._wake_r, self._wake_w = socket.socketpair()
@@ -398,11 +372,7 @@ class DnssdBridgeServer:
         if not client.shared:
             return self._send_quiet(client, ack)
         if ipc_flags & IPC_FLAGS_NOREPLY:
-            if err_fd >= 0:
-                try:
-                    os.close(err_fd)
-                except OSError:
-                    pass
+            _close_fd(err_fd)
             return True
         if err_fd < 0:
             return False
@@ -411,10 +381,7 @@ class DnssdBridgeServer:
         except OSError:
             pass
         finally:
-            try:
-                os.close(err_fd)
-            except OSError:
-                pass
+            _close_fd(err_fd)
         return True
 
     def _clear_reg_if_owned(self, conn_id: int, ctx: bytes | None = None) -> None:
@@ -470,28 +437,25 @@ class DnssdBridgeServer:
         if "_miot-central._tcp" not in sub.regtype:
             return True
         cur_sigs = {inst: _peer_sig(peer) for inst, peer in self._peers.items()}
-        removed = {inst for inst in sub.known if inst not in cur_sigs}
-        changed = {inst for inst, sig in cur_sigs.items() if inst in sub.known and sub.known[inst] != sig}
-        added = {inst for inst in cur_sigs if inst not in sub.known}
-        # Emit Rmv then Add for peers whose IP/port/profile changed (e.g. backup 0x04 -> primary 0x14)
-        # so central_service re-resolves the updated TXT profile and IP instead of keeping stale state.
-        rmv_list = sorted(removed | changed)
-        add_list = sorted(added | changed)
-        frames = bytearray()
+        known = sub.known
+        rmv_list = sorted(inst for inst, sig in known.items() if cur_sigs.get(inst) != sig)
+        add_list = sorted(inst for inst, sig in cur_sigs.items() if known.get(inst) != sig)
         total = len(rmv_list) + len(add_list)
+        if not total:
+            return True
+        # Emit Rmv then Add for changed peers so central_service re-resolves updated TXT/IP
+        frames = bytearray()
         idx = 0
         for inst in rmv_list:
             idx += 1
             flags = FLAGS_MORE_COMING if idx < total else 0
-            body = _put_cstr(inst) + _put_cstr("_miot-central._tcp.") + _put_cstr("local.")
-            frames.extend(_build_reply(REPLY_BROWSE, sub.ctx, flags, self.ifindex, 0, body))
-            sub.known.pop(inst, None)
+            frames.extend(_build_reply(REPLY_BROWSE, sub.ctx, flags, self.ifindex, 0, _put_cstr(inst) + _BROWSE_SUFFIX))
+            known.pop(inst, None)
         for inst in add_list:
             idx += 1
             flags = FLAGS_ADD | (FLAGS_MORE_COMING if idx < total else 0)
-            body = _put_cstr(inst) + _put_cstr("_miot-central._tcp.") + _put_cstr("local.")
-            frames.extend(_build_reply(REPLY_BROWSE, sub.ctx, flags, self.ifindex, 0, body))
-            sub.known[inst] = cur_sigs[inst]
+            frames.extend(_build_reply(REPLY_BROWSE, sub.ctx, flags, self.ifindex, 0, _put_cstr(inst) + _BROWSE_SUFFIX))
+            known[inst] = cur_sigs[inst]
         return self._send_quiet(client, bytes(frames))
 
     def _primary_ip_hint(self) -> str:
@@ -503,7 +467,7 @@ class DnssdBridgeServer:
             sig = None
         if sig == self._pri_ip_sig:
             return self._pri_ip_cached
-        raw_pri = _read_bytes_nofollow(pri_path, 4096) if sig is not None else b""
+        raw_pri = (safeio.read_bytes_capped(pri_path, 4096, truncate=True) or b"") if sig is not None else b""
         pri_ip = ""
         if raw_pri:
             try:
@@ -524,11 +488,7 @@ class DnssdBridgeServer:
         err_fd: int = -1,
     ) -> bool:
         if op == OP_CONNECTION:
-            if err_fd >= 0:  # a repeated OP_CONNECTION on a shared client still carries an fd
-                try:
-                    os.close(err_fd)
-                except OSError:
-                    pass
+            _close_fd(err_fd)
             client.shared = True
             return self._send_quiet(client, b"\x00\x00\x00\x00")
 
@@ -541,11 +501,7 @@ class DnssdBridgeServer:
         if client.shared:
             nul = payload.find(b"\x00")
             if nul < 0:
-                if err_fd >= 0:
-                    try:
-                        os.close(err_fd)
-                    except OSError:
-                        pass
+                _close_fd(err_fd)
                 return False
             body = payload[nul + 1 :]
 
@@ -670,7 +626,7 @@ class DnssdBridgeServer:
                 and name != prod_inst
                 and 1 <= port <= 65535
             ):
-                _atomic_write_json(
+                safeio.atomic_write_json(
                     self.reg_file,
                     {
                         "instance": name,
@@ -678,6 +634,9 @@ class DnssdBridgeServer:
                         "port": port,
                         "profile": prof,
                     },
+                    mode=0o600,
+                    sync=False,
+                    refuse_symlink=True,
                 )
                 self._reg_owner = (client.conn_id, ctx)
                 log(f"registered local _miot-central._tcp inst={name} port={port}")
@@ -689,19 +648,24 @@ class DnssdBridgeServer:
 
         return True
 
+    def _recv_until(self, sel: selectors.BaseSelector, client: _ClientConn, needed: int) -> bool:
+        """Read until ``client.buf`` holds ``needed`` bytes; drop on EOF, return False if short."""
+        if len(client.buf) >= needed:
+            return True
+        chunk = client.sock.recv(needed - len(client.buf))
+        if not chunk:
+            self._drop_client(sel, client)
+            return False
+        client.buf.extend(chunk)
+        return len(client.buf) >= needed
+
     def _on_client_readable(self, sel: selectors.BaseSelector, client: _ClientConn) -> None:
-        # Read 28-byte header first; for shared requests, libdns_sd sends 28+datalen-1
-        # bytes via write() and the final 1 byte with SCM_RIGHTS via sendmsg().
+        # Read 28-byte header first; shared requests send 28+datalen-1 bytes via write()
+        # and the final 1 byte with SCM_RIGHTS via sendmsg().
         err_fd = -1
         try:
-            if len(client.buf) < HDR_LEN:
-                chunk = client.sock.recv(HDR_LEN - len(client.buf))
-                if not chunk:
-                    self._drop_client(sel, client)
-                    return
-                client.buf.extend(chunk)
-                if len(client.buf) < HDR_LEN:
-                    return
+            if not self._recv_until(sel, client, HDR_LEN):
+                return
             ver, datalen, ipc_flags, op, ctx, _reg_idx = struct.unpack_from(HDR_FMT, client.buf, 0)
             if ver != IPC_VERSION or datalen > _MAX_PAYLOAD:
                 self._drop_client(sel, client)
@@ -714,48 +678,30 @@ class DnssdBridgeServer:
             )
             if uses_scm_fd:
                 pre_len = HDR_LEN + datalen - 1
-                if len(client.buf) < pre_len:
-                    chunk = client.sock.recv(pre_len - len(client.buf))
-                    if not chunk:
-                        self._drop_client(sel, client)
-                        return
-                    client.buf.extend(chunk)
-                    if len(client.buf) < pre_len:
-                        return
+                if not self._recv_until(sel, client, pre_len):
+                    return
                 try:
                     last_byte, fds, _mflags, _maddr = socket.recv_fds(client.sock, 1, 1)
                 except BlockingIOError:
-                    if client.scm_since is None:  # the last byte is not here yet; the loop drops a client that never sends it
+                    if client.scm_since is None:
                         client.scm_since = time.monotonic()
                     return
                 client.scm_since = None
                 if not last_byte:
                     for xfd in fds:
-                        try:
-                            os.close(xfd)
-                        except OSError:
-                            pass
+                        _close_fd(xfd)
                     self._drop_client(sel, client)
                     return
                 if fds:
                     err_fd = fds[0]
                     for extra in fds[1:]:
-                        try:
-                            os.close(extra)
-                        except OSError:
-                            pass
+                        _close_fd(extra)
                 payload = bytes(client.buf[HDR_LEN:pre_len]) + last_byte
                 del client.buf[:pre_len]
             else:
                 needed = HDR_LEN + datalen
-                if len(client.buf) < needed:
-                    chunk = client.sock.recv(needed - len(client.buf))
-                    if not chunk:
-                        self._drop_client(sel, client)
-                        return
-                    client.buf.extend(chunk)
-                    if len(client.buf) < needed:
-                        return
+                if not self._recv_until(sel, client, needed):
+                    return
                 payload = bytes(client.buf[HDR_LEN:needed])
                 del client.buf[:needed]
         except BlockingIOError:
@@ -873,26 +819,16 @@ class DnssdBridgeServer:
             self._sel = None
             for c in list(self._clients.values()):
                 self._drop_client(sel, c)
-            try:
+            with contextlib.suppress(Exception):
                 sel.close()
-            except Exception:
-                pass
-            try:
+            with contextlib.suppress(OSError):
                 srv.close()
-            except OSError:
-                pass
-            try:
+            with contextlib.suppress(OSError):
                 self.uds_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            try:
+            with contextlib.suppress(OSError):
                 self._wake_r.close()
-            except OSError:
-                pass
-            try:
+            with contextlib.suppress(OSError):
                 self._wake_w.close()
-            except OSError:
-                pass
         return 0
 
 

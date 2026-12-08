@@ -1,27 +1,21 @@
 #!/usr/bin/env python3
 """Passive mTLS MQTT v3.1.1 backup-hub client for xiaomihub (备中枢).
 
-A real Xiaomi secondary central hub (`central_service` in secondary role)
-unregisters its own `_miot-central._tcp` mDNS service and connects outbound
-over mutual TLS to the live primary hub's `:18883` broker using its own
-cloud-signed `ca.crt` + `device.crt` + `device.key` with `client_id = <did>`.
-
-When the primary's `libmosq_central_plugin.so` accepts this mTLS connection,
-it emits `local/mqttServer/clientJoin`, looks up the device model
-(`xiaomi.router.rd08` -> role 2 in `acl.json`), and includes this DID in its
-`POST /hub/topology` report to Xiaomi Cloud so Mi Home displays it under
-`中枢 -> 备` instead of `盲网关`.
+Connects outbound over mutual TLS to the live primary hub's `:18883` broker
+using the spare DID's `ca.crt` + `device.crt` + `device.key` so the primary
+registers this DID as secondary in `POST /hub/topology`.
 
 Safety invariants:
 - Never connects using the production DID (100000001).
 - Never connects to self (`local.host`) or loopback (`127.0.0.0/8`).
-- Strictly passive: CONNECT + PINGREQ keepalive + QoS-1 PUBACK only. Never
-  publishes `master/central/challenge`, `master/fileSync/#`,
-  `master/hotDataSync/#`, or `/masterhub`.
+- Strictly passive: CONNECT + PINGREQ keepalive + QoS-1 PUBACK only (plus optional
+  local BT/app relay); never publishes `master/central/challenge`,
+  `master/fileSync/#`, `master/hotDataSync/#`, or `/masterhub`.
 - Respects `XH_OFFLINE` and `XH_CENTRAL_SECONDARY_OFFLINE`.
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import ipaddress
 import json
@@ -44,19 +38,18 @@ _LIB = ROOT / "lib"
 if str(_LIB) not in sys.path:
     sys.path.insert(0, str(_LIB))
 
-import hubconf  # noqa: E402
-import identity_store  # noqa: E402
-import lanplane  # noqa: E402
-from loglimit import write_line  # noqa: E402
-from wire import mips as mips_wire  # noqa: E402
-from wire import mqtt as mqtt_wire  # noqa: E402
-import safeio  # noqa: E402
-from net import tcp_splice, wake_loop  # noqa: E402
+import hubconf
+import identity_store
+import lanplane
+from loglimit import write_line
+from net import tcp_splice, wake_loop
+import safeio
+from wire import mips as mips_wire
+from wire import mqtt as mqtt_wire
 
 USAGE = """usage: central_secondary.py   (takes no arguments)
 Passive mTLS backup-hub client connecting the spare DID to the live primary :18883."""
 _HELP_WORDS = ("-h", "--help", "help")
-_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
 _OFFLINE_ENVS = ("XH_OFFLINE", "XH_CENTRAL_SECONDARY_OFFLINE")
 
 _DEFAULT_PORT = 18883
@@ -78,7 +71,7 @@ _STOP = wake_loop.WakeableEvent()
 
 
 class _MipsSessionRelay:
-    """Optional in-process MQTT <-> Primary `:18883` relay for pure-native BT secondary mode."""
+    """In-process MQTT <-> Primary `:18883` relay for native BT secondary mode."""
 
     def __init__(self, did: str, wake: wake_loop.WakePipe | None) -> None:
         self.did = did
@@ -91,7 +84,6 @@ class _MipsSessionRelay:
     def attach_pair(self) -> socket.socket:
         s_local, s_relay = socket.socketpair()
         s_relay.setblocking(False)
-        old: socket.socket | None
         with self._lock:
             old = self.sock
             self.sock = s_relay
@@ -108,10 +100,8 @@ class _MipsSessionRelay:
             self.rx_buf.clear()
         if s is not None:
             if sel is not None and self._sel_sock is s:
-                try:
+                with contextlib.suppress(Exception):
                     sel.unregister(s)
-                except Exception:
-                    pass
                 self._sel_sock = None
             tcp_splice.close_sock(s)
 
@@ -121,10 +111,8 @@ class _MipsSessionRelay:
         if cur is self._sel_sock:
             return
         if self._sel_sock is not None:
-            try:
+            with contextlib.suppress(Exception):
                 sel.unregister(self._sel_sock)
-            except Exception:
-                pass
             self._sel_sock = None
         if cur is not None:
             try:
@@ -194,28 +182,19 @@ def _handle_mips_relay_readable(
             msg = mips_wire.unpack_mips_message(payload)
             if msg is None:
                 continue
-            if topic == "local/baseGw/getGwInfo":
+            if topic in ("local/baseGw/getGwInfo", "local/central/getRole"):
                 if msg.reply_topic:
-                    rep = json.dumps({"result": {"did": relay.did}}, separators=(",", ":")).encode("utf-8")
-                    wire = mips_wire.pack_mips_message(msg.msg_id, rep, version="local")
-                    relay.send_local(mqtt_wire.build_publish(msg.reply_topic, wire), sel)
-                continue
-            if topic == "local/central/getRole":
-                if msg.reply_topic:
-                    rep = json.dumps({"result": 2}, separators=(",", ":")).encode("utf-8")
+                    res = {"did": relay.did} if topic == "local/baseGw/getGwInfo" else 2
+                    rep = json.dumps({"result": res}, separators=(",", ":")).encode("utf-8")
                     wire = mips_wire.pack_mips_message(msg.msg_id, rep, version="local")
                     relay.send_local(mqtt_wire.build_publish(msg.reply_topic, wire), sel)
                 continue
             if topic == "master/bt/rpcReq":
                 rt = msg.reply_topic
-                if isinstance(rt, str) and rt.startswith("local/") and len(rt) > 6:
-                    rt_out: str | None = f"{relay.did}/{rt[6:]}"
-                else:
-                    rt_out = None
+                rt_out = f"{relay.did}/{rt[6:]}" if isinstance(rt, str) and rt.startswith("local/") and len(rt) > 6 else None
                 wire = mips_wire.pack_mips_message(msg.msg_id, msg.payload, reply_topic=rt_out, version=relay.did)
                 primary_sock.sendall(mqtt_wire.build_publish("local/bt/rpcReq", wire))
             elif topic.startswith(("local/bt/", "local/btGw/", "local/app")):
-                # Replies / local BT updates to Primary downlinks: enforce version=did
                 wire = mips_wire.pack_mips_message(
                     msg.msg_id, msg.payload, reply_topic=msg.reply_topic, version=relay.did
                 )
@@ -228,17 +207,13 @@ def log(msg: str) -> None:
 
 def _offline_env() -> str | None:
     for name in _OFFLINE_ENVS:
-        val = (os.environ.get(name) or "").strip().lower()
-        if val in _TRUE_FLAGS:
+        if safeio.env_flag(name):
             return name
     return None
 
 
 def _repo_root() -> Path:
-    raw = (os.environ.get("XIAOMIHUB_ROOT") or "").strip()
-    if raw:
-        return Path(raw).resolve()
-    return ROOT
+    return safeio.repo_root(ROOT).resolve()
 
 
 def _read_bytes_capped(path: Path, max_bytes: int = _MAX_STATE_BYTES) -> bytes:
@@ -272,18 +247,13 @@ def resolve_primary_endpoint(root: Path | None = None) -> tuple[str, int]:
     self_ip = str(hubconf.get("local.host", "") or "").strip()
 
     live_json = base / "data" / "local" / "live-primary.json"
-    raw = _read_bytes_capped(live_json, _MAX_STATE_BYTES)
-    if raw:
-        try:
-            obj = json.loads(raw.decode("utf-8"))
-        except Exception:
-            obj = None
-        if isinstance(obj, dict):
-            ip = _valid_target_ip(str(obj.get("ip") or ""), self_ip)
-            raw_port = obj.get("port", _DEFAULT_PORT)
-            port = raw_port if isinstance(raw_port, int) and not isinstance(raw_port, bool) and 1 <= raw_port <= 65535 else _DEFAULT_PORT
-            if ip:
-                return ip, port
+    obj = safeio.read_json_capped(live_json, _MAX_STATE_BYTES)
+    if isinstance(obj, dict):
+        ip = _valid_target_ip(str(obj.get("ip") or ""), self_ip)
+        raw_port = obj.get("port", _DEFAULT_PORT)
+        port = raw_port if isinstance(raw_port, int) and not isinstance(raw_port, bool) and 1 <= raw_port <= 65535 else _DEFAULT_PORT
+        if ip:
+            return ip, port
 
     live_file = base / "data" / "local" / "live-primary.ip"
     ip = _valid_target_ip(_read_first_line_capped(live_file), self_ip)
@@ -300,7 +270,7 @@ def resolve_primary_endpoint(root: Path | None = None) -> tuple[str, int]:
 
 
 def resolve_primary_host(root: Path | None = None) -> str:
-    """Resolve live primary IP (compat helper)."""
+    """Resolve live primary IP."""
     return resolve_primary_endpoint(root)[0]
 
 
@@ -344,31 +314,36 @@ def _peer_cert_cn(sock) -> str:
     return ""
 
 
+def _stat_path(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
 def _endpoint_stat(root: Path | None) -> tuple[str, int, int, int] | None:
     if root is None:
         return None
+    local_dir = root / "data" / "local"
     for name in ("live-primary.json", "live-primary.ip"):
-        try:
-            st = (root / "data" / "local" / name).stat()
-            return (name, st.st_mtime_ns, st.st_size, st.st_ino)
-        except OSError:
-            continue
+        st = _stat_path(local_dir / name)
+        if st is not None:
+            return (name, *st)
     return None
 
 
 def resolve_did(root: Path | None = None) -> str:
-    """Return spare DID string, or '' if missing / equals production DID."""
+    """Return spare DID string, or '' if missing or equal to production DID."""
     base = root if root is not None else _repo_root()
     id_dir_env = (os.environ.get("IDENTITY_DIR") or "").strip()
     id_dir = Path(id_dir_env) if id_dir_env else (base / "identity" / "current")
-    store = identity_store.IdentityStore(id_dir)
-    info = store.dinfo()
+    info = identity_store.IdentityStore(id_dir).dinfo()
     raw_did = info.get("did") if isinstance(info, dict) else None
     did = str(raw_did).strip() if raw_did is not None else ""
     if not did or not did.isascii() or not did.isdigit():
         return ""
-    prod = identity_store.production_did()
-    if did == prod:
+    if did == identity_store.production_did():
         return ""
     return did
 
@@ -469,15 +444,12 @@ def run_session(
     try:
         sock = ssl_ctx.wrap_socket(raw, server_hostname=host)
     except BaseException:
-        try:
+        with contextlib.suppress(OSError):
             raw.close()
-        except OSError:
-            pass
         raise
     primary_moved = False
     try:
-        peer_cn = _peer_cert_cn(sock)
-        peer_uid = _extract_cn_uid(peer_cn)
+        peer_uid = _extract_cn_uid(_peer_cert_cn(sock))
         if expected_uid and peer_uid != expected_uid:
             raise ConnectionError(f"peer home UID mismatch ({peer_uid} != {expected_uid})")
 
@@ -487,12 +459,8 @@ def run_session(
         hdr, body = read_mqtt_packet(sock, buf=rbuf)
         if (hdr & 0xF0) != 0x20 or len(body) != 2:
             raise ConnectionError(f"unexpected MQTT response 0x{hdr:02x}")
-        rc = body[1]
-        if rc != 0:
-            raise ConnectionError(f"MQTT CONNACK refused rc={rc}")
-        # Match vendor central_service secondary_init: subscribe to "<did>/#"
-        # so the primary broker's plugin emits local/mqttServer/clientJoin and
-        # central_service adds this DID to getGwList and POST /hub/topology.
+        if body[1] != 0:
+            raise ConnectionError(f"MQTT CONNACK refused rc={body[1]}")
         sub_topic = f"{did}/#"
         sock.sendall(build_subscribe_packet(1, sub_topic, qos=1))
         shdr, sbody = read_mqtt_packet(sock, buf=rbuf)
@@ -503,12 +471,11 @@ def run_session(
         last_rx = last_tx
         last_stat_check = last_tx
         last_stat = _endpoint_stat(root)
-        use_sel = tcp_splice.usable_fileno(sock)
         sel = None
         wake: wake_loop.WakePipe | None = None
         relay: _MipsSessionRelay | None = None
-        unbind_stop = lambda: None  # noqa: E731
-        if use_sel:
+        unbind_stop = None
+        if tcp_splice.usable_fileno(sock):
             wake = wake_loop.WakePipe()
             if stop is not _STOP or threading.current_thread() is threading.main_thread():
                 unbind_stop = wake_loop.bind_stop_wake(stop, wake.poke, name="central-sec-wake")
@@ -523,6 +490,7 @@ def run_session(
         else:
             sock.settimeout(_POLL_TIMEOUT_S)
         pending_fn = getattr(sock, "pending", None)
+        did_prefix = f"{did}/"
         try:
             while not stop.is_set():
                 now = time.monotonic()
@@ -539,7 +507,7 @@ def run_session(
                             primary_moved = True
                             break
                 if now - last_tx >= ping_interval:
-                    sock.sendall(b"\xc0\x00")
+                    sock.sendall(mqtt_wire.encode_pingreq())
                     last_tx = now
                 if now - last_rx >= _KEEPALIVE_S * 2.5:
                     raise TimeoutError("MQTT keepalive expired")
@@ -558,13 +526,13 @@ def run_session(
                         for key, _mask in events:
                             if key.data == "wake" and wake is not None:
                                 wake.drain()
-                            elif key.data == "mips_relay" and relay is not None and sel is not None:
+                            elif key.data == "mips_relay" and relay is not None:
                                 _handle_mips_relay_readable(relay, sock, sel)
                             elif key.data == "sock":
                                 sock_ready = True
                         if stop.is_set():
                             break
-                        if relay is not None and sel is not None:
+                        if relay is not None:
                             relay.sync_sel(sel)
                         if not sock_ready:
                             continue
@@ -580,47 +548,39 @@ def run_session(
                         if relay is not None:
                             parsed = mqtt_wire.parse_publish_body(pkt_hdr, pkt_body)
                             pid = parsed[1] if parsed is not None else None
-                            if pid is not None:
-                                sock.sendall(build_puback_packet(pid))
-                                last_tx = last_rx
-                            if parsed is not None:
-                                in_topic, _ip, in_payload = parsed
-                                prefix = f"{did}/"
-                                if in_topic.startswith(prefix) and len(in_topic) > len(prefix):
-                                    fwd_topic = "local/" + in_topic[len(prefix) :]
-                                    if fwd_topic.startswith(_MIPS_FWD_PREFIXES):
-                                        relay.send_local(mqtt_wire.build_publish(fwd_topic, in_payload), sel)
                         else:
+                            parsed = None
                             pid = _parse_publish_packet_id(pkt_hdr, pkt_body)
-                            if pid is not None:
-                                sock.sendall(build_puback_packet(pid))
-                                last_tx = last_rx
+                        if pid is not None:
+                            sock.sendall(build_puback_packet(pid))
+                            last_tx = last_rx
+                        if parsed is not None and relay is not None:
+                            in_topic, _ip, in_payload = parsed
+                            if in_topic.startswith(did_prefix) and len(in_topic) > len(did_prefix):
+                                fwd_topic = "local/" + in_topic[len(did_prefix) :]
+                                if fwd_topic.startswith(_MIPS_FWD_PREFIXES):
+                                    relay.send_local(mqtt_wire.build_publish(fwd_topic, in_payload), sel)
                     elif ptype == 0xD0:
                         continue
         finally:
-            unbind_stop()
+            if unbind_stop is not None:
+                unbind_stop()
             if relay is not None:
                 with _RELAY_LOCK:
                     if _ACTIVE_RELAY is relay:
                         _ACTIVE_RELAY = None
                 relay.close_sock(sel)
             if sel is not None:
-                try:
+                with contextlib.suppress(Exception):
                     sel.close()
-                except Exception:
-                    pass
             if wake is not None:
                 wake.close()
-        try:
+        with contextlib.suppress(OSError):
             sock.settimeout(1.0)
-            sock.sendall(b"\xe0\x00")
-        except OSError:
-            pass
+            sock.sendall(mqtt_wire.encode_disconnect())
     finally:
-        try:
+        with contextlib.suppress(OSError):
             sock.close()
-        except OSError:
-            pass
     return primary_moved
 
 
@@ -641,36 +601,33 @@ def serve_forever(stop: threading.Event, root: Path | None = None) -> int:
     cert_cache_ctx = None
     cert_cache_uid: str = ""
     wait_reason = ""
+
+    def _wait_step(reason: str, msg: str) -> None:
+        nonlocal wait_reason, backoff_s
+        if wait_reason != reason:
+            log(msg)
+            wait_reason = reason
+        stop.wait(backoff_s)
+        backoff_s = min(_MAX_RECONNECT_S, backoff_s * 2.0)
+
     while not stop.is_set():
         if lanplane.open_gate("allow_primary") or lanplane.flag("mosquitto_18883"):
             log("allow_primary or mosquitto_18883 opened; stopping passive backup client")
             return 0
         did = resolve_did(base)
         if not did:
-            if wait_reason != "did":
-                log("no non-production spare DID ready; waiting")
-                wait_reason = "did"
-            stop.wait(backoff_s)
-            backoff_s = min(_MAX_RECONNECT_S, backoff_s * 2.0)
+            _wait_step("did", "no non-production spare DID ready; waiting")
             continue
         host, port = resolve_primary_endpoint(base)
         if not host:
-            if wait_reason != "host":
-                log("no primary host resolved; waiting")
-                wait_reason = "host"
-            stop.wait(backoff_s)
-            backoff_s = min(_MAX_RECONNECT_S, backoff_s * 2.0)
+            _wait_step("host", "no primary host resolved; waiting")
             continue
         if (host, port) != last_target:
             last_target = (host, port)
             backoff_s = _RECONNECT_S
         ca_crt, dev_crt, dev_key = cert_paths(base)
         if not (ca_crt.is_file() and dev_crt.is_file() and dev_key.is_file()):
-            if wait_reason != "certs":
-                log(f"central_service certs missing in {ca_crt.parent}; waiting")
-                wait_reason = "certs"
-            stop.wait(backoff_s)
-            backoff_s = min(_MAX_RECONNECT_S, backoff_s * 2.0)
+            _wait_step("certs", f"central_service certs missing in {ca_crt.parent}; waiting")
             continue
         wait_reason = ""
         started_at = time.monotonic()
@@ -689,7 +646,7 @@ def serve_forever(stop: threading.Event, root: Path | None = None) -> int:
             moved = bool(run_session(host, port, did, ctx, stop, root=base, expected_uid=own_uid))
             if (time.monotonic() - started_at) >= 10.0:
                 backoff_s = _RECONNECT_S
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             log(f"session to {host}:{port} ended ({type(exc).__name__}: {exc})")
             if (time.monotonic() - started_at) >= 30.0:
                 backoff_s = _RECONNECT_S

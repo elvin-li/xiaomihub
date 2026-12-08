@@ -1,24 +1,13 @@
 #!/usr/bin/env python3
 """JSON-RPC client for vendor centralCtl_service (host miotcentralctld).
 
-Connects to the unix socket the container exposes at
-/work/external/centralCtl.sock (compose: ./external:/work/external). Mac
-processes cannot: OrbStack virtiofs AF_UNIX from Darwin is Connection
-refused. This process runs inside ot_host.
-
-Live 202 payload is a NUL-terminated notification, no `id`:
-
-    {"method":"update","params":{"package":"/data/ota_package.tar.xz"}}\\x00
-
-On `update` with a string `params.package`, atomically write
-external/ota-apply.request as `{package, ts}` for the Mac-side watcher.
-Unknown methods (including UI `set_ui` / `setUIState`) are logged and
-ignored. `restore` / `reconfig` must not wipe /data.
-
-Reconnects on drop. Notifications do not get a reply.
+Connects to `/work/external/centralCtl.sock` inside `ot_host`, writes
+`external/ota-apply.request` as `{package, ts}` on `update` notifications, and
+logs/ignores destructive or UI-only commands (`restore`, `reconfig`, `set_ui`).
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import selectors
@@ -34,9 +23,9 @@ for _p in (ROOT / "lib", ROOT / "ot", ROOT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from loglimit import RateLimitedLog, flush_all, write_line  # noqa: E402
-import safeio  # noqa: E402
-from net import tcp_splice, wake_loop  # noqa: E402
+from loglimit import RateLimitedLog, flush_all, write_line
+import safeio
+from net import tcp_splice, wake_loop
 
 _DEFAULT_SOCK = "/work/external/centralCtl.sock"
 _REQUEST_NAME = "ota-apply.request"
@@ -59,10 +48,6 @@ _HELP_WORDS = ("-h", "--help", "help")
 USAGE = """usage: centralctl_peer.py   (takes no arguments)
 JSON-RPC client for vendor centralCtl_service (/work/external/centralCtl.sock).
 Writes external/ota-apply.request on update notifications; ignores destructive commands."""
-
-
-def _write_line(stream, text: str) -> None:
-    write_line(stream, text)
 
 
 def log(msg: str) -> None:
@@ -170,17 +155,7 @@ def close() -> None:
     """Unblock serve_forever from another thread (ot/run.py stop path)."""
     _SHUTDOWN.set()
     _wake_active()
-    sock = _take()
-    if sock is None:
-        return
-    try:
-        sock.shutdown(socket.SHUT_RDWR)
-    except OSError:
-        pass
-    try:
-        sock.close()
-    except OSError:
-        pass
+    tcp_splice.close_sock(_take())
 
 
 def _connect(path: str, timeout: float = _IO_TIMEOUT) -> socket.socket:
@@ -189,10 +164,8 @@ def _connect(path: str, timeout: float = _IO_TIMEOUT) -> socket.socket:
         sock.settimeout(timeout)
         sock.connect(path)
     except OSError:
-        try:
+        with contextlib.suppress(OSError):
             sock.close()
-        except OSError:
-            pass
         raise
     return sock
 
@@ -209,10 +182,6 @@ def _decode_frame(raw: bytes) -> dict | None:
     return msg if isinstance(msg, dict) else None
 
 
-def _usable_fileno(sock: object) -> bool:
-    return tcp_splice.usable_fileno(sock)
-
-
 def _session(
     sock: socket.socket,
     stop: threading.Event,
@@ -221,9 +190,8 @@ def _session(
 ) -> None:
     """Read NUL-terminated JSON until the peer drops or stop is set."""
     wr = wake.r if wake is not None else None
-    use_sel = wr is not None and _usable_fileno(sock)
     sel = None
-    if use_sel:
+    if wr is not None and tcp_splice.usable_fileno(sock):
         sock.settimeout(None)
         sel = selectors.DefaultSelector()
         sel.register(sock, selectors.EVENT_READ)
@@ -235,9 +203,8 @@ def _session(
     try:
         while not stop.is_set():
             if sel is not None:
-                events = sel.select(timeout=None)
                 sock_ready = False
-                for key, _mask in events:
+                for key, _mask in sel.select(timeout=None):
                     if key.fileobj is wr:
                         wake.drain()
                     else:
@@ -271,7 +238,7 @@ def _session(
                 if msg is not None:
                     try:
                         handle_message(msg)
-                    except Exception as exc:  # noqa: BLE001 - stay on the socket
+                    except Exception as exc:
                         log(f"handle failed: {type(exc).__name__}: {exc}")
             if len(buf) > _MAX_BUF:
                 log(f"frame over {_MAX_BUF} bytes; dropping buffer")
@@ -279,10 +246,8 @@ def _session(
                 discarding = True
     finally:
         if sel is not None:
-            try:
+            with contextlib.suppress(Exception):
                 sel.close()
-            except Exception:
-                pass
 
 
 def serve_forever(
@@ -301,7 +266,7 @@ def serve_forever(
     with _ACTIVE_LOCK:
         _ACTIVE_WAKE = wake
 
-    unbind_stop = lambda: None  # noqa: E731
+    unbind_stop = None
     if stop is not _SHUTDOWN or threading.current_thread() is threading.main_thread():
         unbind_stop = wake_loop.bind_stop_wake(stop, wake.poke, name="centralctl-stop-wake")
     try:
@@ -323,21 +288,14 @@ def serve_forever(
                 _session(sock, stop, wake=wake)
             finally:
                 held = _take()
-                if held is not None:
-                    try:
-                        held.close()
-                    except OSError:
-                        pass
-                elif sock is not None:
-                    try:
-                        sock.close()
-                    except OSError:
-                        pass
+                with contextlib.suppress(OSError):
+                    (held if held is not None else sock).close()
             if not stop.is_set():
                 log("peer dropped; reconnecting")
                 stop.wait(reconnect)
     finally:
-        unbind_stop()
+        if unbind_stop is not None:
+            unbind_stop()
         with _ACTIVE_LOCK:
             if _ACTIVE_WAKE is wake:
                 _ACTIVE_WAKE = None
@@ -348,9 +306,9 @@ def serve_forever(
 def main(argv: list[str] | None = None) -> int:
     if argv:
         if len(argv) == 1 and argv[0] in _HELP_WORDS:
-            _write_line(sys.stdout, USAGE + "\n")
+            write_line(sys.stdout, USAGE + "\n")
             return 0
-        _write_line(
+        write_line(
             sys.stderr,
             f"centralctl_peer.py: unexpected argument {str(argv[0])!r} (this takes none)\n{USAGE}\n",
         )

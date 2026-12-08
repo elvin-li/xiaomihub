@@ -1,32 +1,15 @@
 #!/usr/bin/env python3
 """Native 64-bit Python replacement for Xiaomi `central_software_pack` `http_service` (v0.0.8).
 
-Implements 100% wire-compatible `libmipssdk.so.1` MQTT v3.1.1 + MIPS binary TLV
-RPC & broadcast semantics on `/opt/miot_rootfs/tmp/mosquitto.sock` (or TCP
-`127.0.0.1:8884`), eliminating ~18.8 MiB of idle `qemu-arm` + 32-bit `libcurl`
-JIT memory while keeping zero-process overhead inside the unified supervisor:
-
-  - `service_server("http", "v0.0.8")`:
-      * `local/http/getServiceStatus` -> `{"version":"v0.0.8","resourceSynced":true}`
-      * `local/http/getServiceReady`  -> `{"result":true}`
-      * broadcasts `local/http/serviceReady` (`{}`) & `local/http/serviceStatusChange`
-  - Country & Cloud URL resolution:
-      * queries `local/ot/rpcReq` (`local.query_country`) and listens on
-        `local/ot/rpcDown/local.country` (`prc`/`cn` -> `product.smarthome.iot.mi.com`,
-        `p1`/`pv` -> `pv-product...`, `st` -> `st-product...`, `at` -> `at-product...`).
-  - Access Token lifecycle:
-      * caches token (`0600`) in `<data>/local/miio_prop/.xh_http_token.json`,
-        refreshes via `local/ot/rpcReq` (`_sync.get_access_token`) at 75% TTL or
-        immediately when Xiaomi Cloud responds with code `20002`, and clears on
-        `local/baseGw/restore`.
-  - All 5 official HTTP RPC endpoints:
-      * `local/http/get`, `local/http/post` (`/smarthome/product/gateway/hub/api/v1` + url)
-      * `local/http/get2`, `local/http/post2` (base_url + url)
-      * `local/http/request` (generic `https://` GET/POST returning `{"code":...,"body":...}`)
+Implements `libmipssdk.so.1` MQTT v3.1.1 + MIPS binary TLV RPC & broadcast
+semantics on `/opt/miot_rootfs/tmp/mosquitto.sock` (or `127.0.0.1:8884`),
+handling `local/http/{get,post,get2,post2,request}`, country URL resolution,
+and access-token caching/refresh.
 """
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import http.client
 import ipaddress
 import json
@@ -39,8 +22,8 @@ import subprocess
 import sys
 import threading
 import time
-import zlib
 import urllib.parse
+import zlib
 from pathlib import Path
 from typing import Callable
 
@@ -49,21 +32,20 @@ for _p in (ROOT / "lib", ROOT / "ot", ROOT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from loglimit import KeyedRateLimiter, write_line  # noqa: E402
-from net import tcp_splice, wake_loop  # noqa: E402
-import safeio  # noqa: E402
-from wire.mips import (  # noqa: E402
+from loglimit import KeyedRateLimiter, write_line
+from net import tcp_splice, wake_loop
+import safeio
+from wire.mips import (
     MipsMessage,
     format_mips_error,
     pack_mips_message,
     unpack_mips_message,
 )
-from wire import mqtt as mqtt_wire  # noqa: E402
+from wire import mqtt as mqtt_wire
 
 USAGE = """usage: mips_http_service.py   (takes no arguments)
 Native MIPS http_service (v0.0.8) over /opt/miot_rootfs/tmp/mosquitto.sock."""
 _HELP_WORDS = ("-h", "--help", "help")
-_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 SERVICE_NAME = "http"
@@ -135,14 +117,6 @@ def _same_cloud_origin(full_url: str, base_url: str) -> bool:
         return bool(host) and host == want.hostname
     except ValueError:
         return False
-
-
-def _read_bytes_nofollow(path: Path, limit: int = _CACHE_READ_LIMIT) -> bytes:
-    return safeio.read_bytes_capped(path, limit) or b""
-
-
-def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
-    safeio.atomic_write_bytes(path, data, mode=mode, sync=False)
 
 
 # --- Minimal stdlib MQTT v3.1.1 framing ---
@@ -454,41 +428,41 @@ def default_https_requester(
                 peer_ip=peer_ip,
             )
 
-        retried = False
-        while True:
+        try:
+            status, data, reusable = _exec(conn)
+        except (
+            http.client.RemoteDisconnected,
+            http.client.BadStatusLine,
+            BrokenPipeError,
+            ConnectionResetError,
+            OSError,
+        ):
+            _close_http_conn(conn)
+            if not (reused and not is_post):
+                raise
+            rem = max(0.5, deadline - time.monotonic())
+            if peer_ip is None:
+                peer_ip = _resolve_peer_ip()
+            conn = _PinnedHTTPSConnection(
+                host,
+                port=port,
+                timeout=min(connect_timeout, rem),
+                context=ssl_ctx,
+                peer_ip=peer_ip,
+            )
             try:
                 status, data, reusable = _exec(conn)
-                if reusable:
-                    _checkin(host, port, conn)
-                else:
-                    _close_http_conn(conn)
-                return status, data
-            except (
-                http.client.RemoteDisconnected,
-                http.client.BadStatusLine,
-                BrokenPipeError,
-                ConnectionResetError,
-                OSError,
-            ):
-                _close_http_conn(conn)
-                if reused and not is_post and not retried:
-                    retried = True
-                    reused = False
-                    rem = max(0.5, deadline - time.monotonic())
-                    if peer_ip is None:
-                        peer_ip = _resolve_peer_ip()
-                    conn = _PinnedHTTPSConnection(
-                        host,
-                        port=port,
-                        timeout=min(connect_timeout, rem),
-                        context=ssl_ctx,
-                        peer_ip=peer_ip,
-                    )
-                    continue
-                raise
             except Exception:
                 _close_http_conn(conn)
                 raise
+        except Exception:
+            _close_http_conn(conn)
+            raise
+        if reusable:
+            _checkin(host, port, conn)
+        else:
+            _close_http_conn(conn)
+        return status, data
 
     _do_req.sweep = _sweep_pool  # type: ignore[attr-defined]
     _do_req.close = _close_pool  # type: ignore[attr-defined]
@@ -514,9 +488,7 @@ class MipsHttpService:
         self.rootfs = rootfs if rootfs is not None else Path(
             (os.environ.get("XH_MIOT_ROOTFS") or "").strip() or "/opt/miot_rootfs"
         )
-        self.data_dir = data_dir if data_dir is not None else Path(
-            (os.environ.get("XH_DATA_DIR") or "").strip() or str(ROOT / "data")
-        )
+        self.data_dir = data_dir if data_dir is not None else safeio.data_dir(ROOT)
         self.unix_sock = unix_sock if unix_sock is not None else (self.rootfs / "tmp" / "mosquitto.sock")
         self.tcp_endpoint = tcp_endpoint
         if https_requester is not None:
@@ -579,7 +551,7 @@ class MipsHttpService:
 
     def _load_cached_token(self) -> None:
         now = _epoch_sec()
-        raw = _read_bytes_nofollow(self._token_cache_path, _CACHE_READ_LIMIT)
+        raw = safeio.read_bytes_capped(self._token_cache_path, _CACHE_READ_LIMIT) or b""
         if raw:
             try:
                 obj = json.loads(raw.decode("utf-8"))
@@ -647,7 +619,7 @@ class MipsHttpService:
                 },
                 separators=(",", ":"),
             ).encode("utf-8")
-            _atomic_write_bytes(self._token_cache_path, payload, 0o600)
+            safeio.atomic_write_bytes(self._token_cache_path, payload, mode=0o600, sync=False)
         except OSError:
             pass
         if not was_synced:
@@ -766,7 +738,7 @@ class MipsHttpService:
             with self._lock:
                 if not force and self._access_token and self._expire_time > now + 60 and now < self._refresh_at:
                     return True
-            if (os.environ.get("XH_OFFLINE") or "").strip().lower() in _TRUE_FLAGS:
+            if safeio.is_offline_env():
                 return False
             req_body = json.dumps(
                 {"id": self._alloc_rpc_id(), "method": "_sync.get_access_token", "params": {}},
@@ -794,7 +766,7 @@ class MipsHttpService:
             self._token_refresh_lock.release()
 
     def query_country_async(self) -> None:
-        if (os.environ.get("XH_OFFLINE") or "").strip().lower() in _TRUE_FLAGS:
+        if safeio.is_offline_env():
             return
         body = json.dumps(
             {"id": self._alloc_rpc_id(), "method": "local.query_country", "params": {}},
@@ -834,7 +806,7 @@ class MipsHttpService:
         is_post: bool,
         api_ver: int,
     ) -> None:
-        if (os.environ.get("XH_OFFLINE") or "").strip().lower() in _TRUE_FLAGS:
+        if safeio.is_offline_env():
             self._reply_error(req_msg, ERR_RESOURCE, "offline mode enabled")
             return
         try:
@@ -947,9 +919,23 @@ class MipsHttpService:
             self._executor.submit(self.refresh_access_token, True)
         self._reply(req_msg, resp_body)
 
+    _HTTP_ROUTES: dict[str, tuple[bool, bool, int]] = {
+        "local/http/get": (False, False, 1),
+        "local/http/post": (False, True, 1),
+        "local/http/get2": (False, False, 2),
+        "local/http/post2": (False, True, 2),
+        "local/http/request": (True, False, 1),
+    }
+
     def _dispatch_publish(self, topic: str, raw_payload: bytes) -> None:
         msg = unpack_mips_message(raw_payload)
         if msg is None:
+            return
+
+        route = self._HTTP_ROUTES.get(topic)
+        if route is not None:
+            is_generic, is_post, api_ver = route
+            self._submit_http(msg, is_generic=is_generic, is_post=is_post, api_ver=api_ver)
             return
 
         if topic == f"local/{SERVICE_NAME}/rpcReply":
@@ -984,18 +970,6 @@ class MipsHttpService:
 
         if topic == "local/baseGw/restore":
             self._clear_token()
-            return
-
-        if topic == "local/http/get":
-            self._submit_http(msg, is_generic=False, is_post=False, api_ver=1)
-        elif topic == "local/http/post":
-            self._submit_http(msg, is_generic=False, is_post=True, api_ver=1)
-        elif topic == "local/http/get2":
-            self._submit_http(msg, is_generic=False, is_post=False, api_ver=2)
-        elif topic == "local/http/post2":
-            self._submit_http(msg, is_generic=False, is_post=True, api_ver=2)
-        elif topic == "local/http/request":
-            self._submit_http(msg, is_generic=True, is_post=False, api_ver=1)
 
     def _submit_http(self, msg: MipsMessage, **kw: bool | int) -> None:
         """Queue one `local/http/*` job; past `_MAX_HTTP_JOBS` answer at once like a timeout."""
@@ -1079,25 +1053,18 @@ class MipsHttpService:
             f"local/{SERVICE_NAME}/rpcReply",
             f"local/{SERVICE_NAME}/getServiceStatus",
             f"local/{SERVICE_NAME}/getServiceReady",
-            "local/http/get",
-            "local/http/post",
-            "local/http/get2",
-            "local/http/post2",
-            "local/http/request",
+            *self._HTTP_ROUTES,
             "local/ot/rpcDown/local.country",
             "local/baseGw/restore",
         ]
-        # A stop request wakes the selector through this pair, so the loop can sleep until the
-        # next ping / token check instead of polling the stop event once a second.
+        # Wake the selector on stop so the loop sleeps until the next ping or token check.
         wake_r, wake_w = socket.socketpair()
         wake_r.setblocking(False)
-        unbind_stop = lambda: None  # noqa: E731
+        unbind_stop = None
         if not wake_via_close:
             def _poke_http_stop() -> None:
-                try:
+                with contextlib.suppress(OSError):
                     wake_w.send(b"x")
-                except OSError:
-                    pass
 
             unbind_stop = wake_loop.bind_stop_wake(evt, _poke_http_stop, name="xh-mips-http-stop")
         self._wake_w = wake_w
@@ -1160,12 +1127,17 @@ class MipsHttpService:
                         next_due = min(last_ping + _MQTT_PING_S, now_sel + token_wait)
                         events = sel.select(timeout=max(0.01, next_due - now_sel))
                         now_mono = time.monotonic()
-                        if any(key.fileobj is wake_r for key, _mask in events):
-                            try:
+                        wake_hit = False
+                        sock_hit = False
+                        for key, _mask in events:
+                            if key.fileobj is wake_r:
+                                wake_hit = True
+                            elif key.fileobj is sock:
+                                sock_hit = True
+                        if wake_hit:
+                            with contextlib.suppress(OSError):
                                 wake_r.recv(64)
-                            except OSError:
-                                pass
-                        if any(key.fileobj is sock for key, _mask in events):
+                        if sock_hit:
                             try:
                                 chunk = sock.recv(65536)
                             except BlockingIOError:
@@ -1257,18 +1229,18 @@ class MipsHttpService:
                     evt.wait(retry_s)
                     retry_s = min(15.0, retry_s * 2.0)
         finally:
-            unbind_stop()
+            if unbind_stop is not None:
+                unbind_stop()
             evt.set()
             self._wake_w = None
             close_fn = getattr(self._requester, "close", None)
             if callable(close_fn):
                 close_fn()
             self._executor.shutdown(wait=False, cancel_futures=True)
-            for _s in (wake_r, wake_w):
-                try:
-                    _s.close()
-                except OSError:
-                    pass
+            with contextlib.suppress(OSError):
+                wake_r.close()
+            with contextlib.suppress(OSError):
+                wake_w.close()
         return 0
 
 

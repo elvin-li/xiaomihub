@@ -1,18 +1,6 @@
 #!/bin/sh
 # Ensure data/local/central_service holds a matching ECDSA P-256 CA + device
-# cert for vendor mosquitto.
-#
-# The broker copies /etc/mqtt_server_service/mosquitto.conf on each start and
-# loads {device.crt,device.key,ca.crt} with
-# ciphers ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256. A
-# missing file, an RSA cert next to an ECDSA key, or a cert that does not
-# match the key makes SSL_CTX_check_private_key fail and 206:18883 never
-# stays up. This is a local bootstrap, not cloud PKI: CNs are
-# xiaomihub-local / xiaomihub-local-ca, never a production DID or instance.
-#
-# Skip when the existing three files already match. Replace (into a stage
-# directory first) when they do not. Never prints a private key; never writes
-# identity/. Override the destination with XH_CENTRAL_CERT_DIR for tests.
+# cert for vendor mosquitto (local bootstrap only; never touches identity/).
 set -eu
 ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
 
@@ -37,8 +25,6 @@ command -v openssl >/dev/null 2>&1 || {
 }
 
 DIR="${XH_CENTRAL_CERT_DIR:-$ROOT/data/local/central_service}"
-# Refuse before mkdir: creating identity/current would already be a write
-# into the slot this helper is forbidden from touching.
 case "$DIR" in
   */identity|*/identity/*|identity|identity/*)
     echo "ensure-central-certs: refusing to write certificates into identity/" >&2
@@ -51,10 +37,6 @@ mkdir -p "$DIR" || {
   exit 1
 }
 
-# True when mosquitto can load this dir: all three files exist, both certs and
-# the device key are ECDSA P-256, the key matches device.crt, and ca.crt
-# issued that cert. openssl -text on a *private* key is never used here —
-# the key is checked through its public half.
 _is_p256_text() {
   case "$1" in
     *"ASN1 OID: prime256v1"*|*"NIST CURVE: P-256"*) return 0 ;;
@@ -117,15 +99,11 @@ chmod 0700 "$STAGE" || {
   echo "ensure-central-certs: cannot secure $STAGE; dest left unchanged" >&2
   exit 1
 }
-# Same trap split as scripts/up.sh / ingest-identity.sh: EXIT does not run
-# on a signal under dash, and a signal trap that only cleans up then resumes.
 trap 'rm -rf "$STAGE"; exit 129' HUP
 trap 'rm -rf "$STAGE"; exit 130' INT
 trap 'rm -rf "$STAGE"; exit 143' TERM
 trap 'rm -rf "$STAGE"' EXIT
 
-# openssl diagnostics on failure; generation commands never dump a private
-# key on stderr. Do not cat a key file from here.
 run_ssl() {
   _what="$1"
   shift
@@ -149,8 +127,7 @@ run_ssl "device cert" x509 -req -in "$STAGE/device.csr" -CA "$STAGE/ca.crt" \
   -CAkey "$STAGE/ca.key" -CAcreateserial -days 3650 -sha256 \
   -out "$STAGE/device.crt"
 
-# 0644 not 0600: OrbStack bind-mount + qemu-arm mosquitto cannot load a
-# PKCS#8 key that is not world-readable ("Unable to load server key file").
+# 0644 so OrbStack bind-mount + qemu-arm mosquitto can read the PKCS#8 key.
 chmod 644 "$STAGE/ca.key" "$STAGE/device.key"
 chmod 644 "$STAGE/ca.crt" "$STAGE/device.crt"
 
@@ -159,7 +136,6 @@ if ! bundle_ok "$STAGE"; then
   exit 1
 fi
 
-# Named files only: leave CSR / serial behind in STAGE for the EXIT trap.
 mv -f "$STAGE/ca.crt" "$DIR/ca.crt"
 mv -f "$STAGE/ca.key" "$DIR/ca.key"
 mv -f "$STAGE/device.crt" "$DIR/device.crt"

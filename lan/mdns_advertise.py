@@ -1,78 +1,25 @@
 #!/usr/bin/env python3
 """Advertise this box over mDNS (stdlib only).
 
-Gated by hub.yaml lan_plane.{enabled,mdns_miot_central,miwifi_discovery}.
-While every relevant gate is closed the process answers nothing and joins no
-multicast group: it prints why and idles, so the unit can stay in compose
-without touching the LAN.
+Gated by ``hub.yaml`` ``lan_plane.{enabled,mdns_miot_central,miwifi_discovery}``.
+While every gate is closed (or ``XH_OFFLINE=1`` / ``XH_MDNS_ADVERTISE_OFFLINE=1``
+is set), the process answers nothing and joins no multicast group.
 
-_miot-central (lan_plane.mdns_miot_central; mesh RE does not suppress this):
+_miot-central (``lan_plane.mdns_miot_central``; mesh RE does not suppress this):
   PTR  _miot-central._tcp.local        -> <instance>._miot-central._tcp.local
-  SRV  <instance>._miot-central._tcp   -> live 中枢 hostname : mqtt_lan_port
-                                         (备: production.mdns_host / XiaoQiang;
-                                          主 only if lan_plane.allow_primary)
+  SRV  <instance>._miot-central._tcp   -> live central hostname : mqtt_lan_port
+                                         (backup: production.mdns_host / XiaoQiang;
+                                          primary only if lan_plane.allow_primary)
   TXT  one RFC 6763 string profile=<std base64 of a 23-byte vendor blob>
-  A    xiaomihub-local.local           -> advertise IP
-  never A for production.mdns_host (XiaoQiang): that A belongs to the 中枢;
-  publishing A XiaoQiang.local -> this box stole family MQTT.
+  A    xiaomihub-local.local           -> advertise IP (never production.mdns_host)
 
-The instance is the vendor spelling xiaomi-gateway-hub1-<last 4 DID digits>
-from identity/current (spare 200000002 -> xiaomi-gateway-hub1-0002). Env
-MDNS_INSTANCE still wins when it is a legal label that is not production's.
-hub.yaml lan_plane.mdns_instance and xiaomihub-local are fallbacks for a
-box with no publishable DID. Production DID 100000001 / instance
-xiaomi-gateway-hub1-0001 are never published.
-
-MiWiFi hostname (lan_plane.miwifi_discovery; not XiaoQiang.local):
+MiWiFi hostname (``lan_plane.miwifi_discovery``; not XiaoQiang.local):
   A    MiWiFi-{HW}-srv.local           -> advertise IP
-  HW token is the last dotted segment of the identity model
-  (xiaomi.router.rd08 -> RD08). Override: env MIWIFI_HOSTNAME or
-  lan_plane.miwifi_hostname. Local DID/MAC only — never production 202.
 
-The collision guard covers the instance label and not the host names, and
-that is a limit rather than a decision worth copying. instance_name() can
-refuse a candidate that folds onto the live CAP's _miot-central instance
-because hub.yaml names that instance (production.mdns_instance, with
-DEFAULT_PRODUCTION_INSTANCE behind it), so there is a value to compare
-against. There is no equivalent for a *host*: the three A-record owners here
-— host_name() from MDNS_HOST, miwifi_hostname() from MIWIFI_HOSTNAME or
-lan_plane.miwifi_hostname, and the MiWiFi-{HW}-srv default derived from the
-identity model — are compared against nothing, and hub.yaml holds no
-production hostname to compare them with (production.host is an address).
-
-So an operator who points MDNS_HOST or lan_plane.miwifi_hostname at a name
-the gateway already answers for publishes a second A record for it, and a
-client that resolves it gets whichever answer arrives first. That is the same
-shadowing instance_name() refuses, on a record type where this module cannot
-tell that it is happening. Writing the guard would mean inventing the
-production hostname in this repo — a value nobody here has measured — and a
-wrong one either refuses a legal name or blesses a colliding one, so it is
-recorded here instead of guessed at. MdnsCollisionGuardScopeTests in
-lib/test_mdns_advertise.py pins which of the two is guarded.
-
-Everything published here comes from the environment, hub.yaml or
-identity/current — all three are hand-editable — and lands either in a wire
-record or in socket.inet_aton(). So each input is validated at the point it is
-read instead of trusted: an address is a canonical unicast dotted quad or it is
-not published (no octal-ambiguous "192.168.001.206", which inet_aton() reads as
-a different host), a name is one sanitized DNS label, a port fits u16, and a TXT
-string is bounded and control-character free. A bad value degrades to the safe
-default and is logged; it never raises out of the advertiser.
-
-XH_OFFLINE=1 / XH_MDNS_ADVERTISE_OFFLINE=1 pin the process quiet the same way
-the gates do: no multicast join, no announcement, no answer.
-
-Answers are rate-limited per record (RFC 6762 §6, see RecordRateLimit) and
-the per-query log lines go through a bounded logger. Everything arriving on
-224.0.0.251 is unauthenticated, and an answer goes to the group rather than
-to the querier, so without the limit one peer looping queries costs every
-listener on the segment a packet each time — and costs this container a log
-line each time.
-
-The record table is built once, but the TXT record is not: the profile blob
-embeds DID and LAN MAC from identity/current, which changes under a running
-process — the identity panel writes a new DID. refresh_txt() re-reads it
-when the store's stat() moves and announces the change (RFC 6762 §8.4).
+Inputs from env, ``hub.yaml``, and ``identity/current`` are validated before
+reaching wire records or ``socket.inet_aton()``. Answers are rate-limited per
+record (RFC 6762 §6), query logs are rate-limited, and TXT refreshes on store
+stat() changes (RFC 6762 §8.4).
 """
 from __future__ import annotations
 
@@ -84,45 +31,22 @@ import re
 import signal
 import socket
 import stat
-
-_REAL_SOCKET_TYPE = socket.socket
 import struct
 import sys
 import threading
 import time
 from pathlib import Path
 
-def _env_dir(name: str) -> str:
-    """One path-valued environment variable, or "" when it names nothing.
+_REAL_SOCKET_TYPE = socket.socket
 
-    `.get(name, default)` does not fall back for a set-but-blank value, and
-    Path("") is Path("."), so `XIAOMIHUB_ROOT=` made ROOT/lib a relative
-    "lib" and this worker unimportable from any directory but the checkout.
-    lan/run.py imports both LAN workers in one try block, so that was the
-    whole LAN plane exiting 1 in a crash loop. See luci/luci_shim.py
-    _env_dir() for the rest, and lib/mesh_role.py repo_root() for the reading
-    this matches.
-    """
+
+def _env_dir(name: str) -> str:
+    """Return stripped path-valued env var, or ``""`` when unset or blank."""
     return (os.environ.get(name) or "").strip()
 
 
 def emit(write, stream=None):
-    """Stand-in for loglimit.emit(), replaced by the real one below.
-
-    This module has to be able to log before it can import anything: log() is
-    what the sys.path block underneath reports a bad XIAOMIHUB_LIB with, and
-    loglimit lives on the path that block is still assembling. So the name is
-    bound to a passthrough first and rebound by the `from loglimit import`
-    once there is a path to import it from.
-
-    Same signature and the same absorption as the real one, both directions:
-    the one line this version exists to carry is a startup failure being
-    reported, which is the worst possible line to lose to a second failure.
-    It differs only in the part that cannot matter yet -- nothing running
-    before that import is on a daemon thread, so there is no finalisation race
-    to serialise against, and no stream to silence for a flush that is a whole
-    startup away.
-    """
+    """Bootstrap stand-in for ``loglimit.emit()`` before ``lib/`` is on ``sys.path``."""
     if stream is not None and not hasattr(stream, "write"):
         return False
     try:
@@ -133,9 +57,6 @@ def emit(write, stream=None):
 
 
 def log(msg: str) -> None:
-    # Route through emit() so closed stderr pipes or interpreter-finalisation
-    # daemon-thread flushes do not abort the worker or fail _supervise().
-    # See loglimit.emit().
     def _write() -> None:
         sys.stderr.write(f"[mdns] {msg}\n")
         sys.stderr.flush()
@@ -144,29 +65,23 @@ def log(msg: str) -> None:
 
 
 ROOT = Path(_env_dir("XIAOMIHUB_ROOT") or Path(__file__).resolve().parents[1])
-# XIAOMIHUB_LIB wins when set, with ROOT/lib behind it, so a stale value in the
-# environment is not a bare ImportError. The other three workers in this
-# directory already read it this way; this one and luci/luci_shim.py did not,
-# and both are entrypoints where an import-time traceback is a crash loop.
 for _lib in (ROOT / "lib", _env_dir("XIAOMIHUB_LIB")):
     if _lib and str(_lib) not in sys.path:
         sys.path.insert(0, str(_lib))
-import lanplane  # noqa: E402
-from hubconf import get  # noqa: E402
-from central_host import (  # noqa: E402
-    is_self as central_is_self,
-    seen_fresh,
-)
-from identity_store import (  # noqa: E402
+
+import lanplane
+import safeio
+from central_host import is_self as central_is_self
+from central_host import seen_fresh
+from hubconf import get
+from identity_store import (
     IdentityStore,
     is_production_did,
     usable_root,
 )
-# F811 as well as E402: this rebinds the emit() passthrough defined above, and
-# the docstring there is why the module carries one at all.
-from loglimit import RateLimitedLog, emit, flush_all, write_line  # noqa: E402,F811
-from wire import mdns as mdns_wire  # noqa: E402
-from miio_info import _advertisable, advertise_ip  # noqa: E402
+from loglimit import RateLimitedLog, emit, flush_all, write_line  # noqa: F811
+from miio_info import _advertisable, advertise_ip
+from wire import mdns as mdns_wire
 
 GATE = "mdns_miot_central"
 MIWIFI_GATE = "miwifi_discovery"
@@ -178,13 +93,7 @@ DEFAULT_MODEL = "xiaomi.router.rd08"
 DEFAULT_TOKEN = "RD08"
 DEFAULT_INSTANCE = "xiaomihub-local"
 DEFAULT_HOSTNAME = "xiaomihub-local"
-# Vendor instance: last four decimal digits of the DID, zero-padded. Live 202
-# is xiaomi-gateway-hub1-0001 (DID 100000001); this box must never publish
-# that label. Spare 200000002 -> xiaomi-gateway-hub1-0002.
 VENDOR_INSTANCE_FMT = "xiaomi-gateway-hub1-%04d"
-# The live CAP's _miot-central instance, in the spelling hub.yaml documents.
-# Read through production_instance() and never through get() directly: this is
-# the value instance_name() refuses to publish, so losing it is a fail-open.
 DEFAULT_PRODUCTION_INSTANCE = "xiaomi-gateway-hub1-0001"
 OBSERVER_ENV = "XH_MDNS_OBSERVER_ONLY"
 PRODUCTION_SEEN_ENV = "XH_PRODUCTION_SEEN_FILE"
@@ -197,11 +106,7 @@ PRODUCTION_QUERY_INTERVAL = 15.0
 PRODUCTION_HEARTBEAT_INTERVAL = 15.0
 DEFAULT_SRV_PORT = 18883
 DEFAULT_VERSION = "160.0.0"
-# Live 中枢 TXT (RP02 …0003) is one string profile=<std base64 of 23 bytes>:
-#   04 00 00 00 00 | DID u32be | 8-byte mid | priority 3 | 10 00 02
-# Official 备 uses prefix 04, the same mid as 主, and SRV to the live
-# central hostname (XiaoQiang.local:18883) — not this box. Prefix 14 with
-# SRV to this box is competing 主; the family election never accepts it.
+# 23-byte profile blob: prefix(5) | DID u32be(4) | mid(8) | priority(3) | tail(3)
 _PROFILE_PREFIX_PRIMARY = b"\x14\x00\x00\x00\x00"
 _PROFILE_PREFIX_BACKUP = b"\x04\x00\x00\x00\x00"
 _PROFILE_TAIL = b"\x10\x00\x02"
@@ -209,21 +114,11 @@ DEFAULT_SRV_TARGET = "XiaoQiang"
 DEFAULT_PROFILE_MID = bytes.fromhex("0102030405060708")
 _PROFILE_BLOB_LEN = 23
 DEFAULT_PRIORITY_OCTETS = bytes((160, 0, 0))
-# Only reachable on this box, but it is a real address and never a second host:
-# what a client gets when no advertisable address can be resolved at all.
 FALLBACK_IP = "127.0.0.1"
 
 
 def _identity_root(default: Path) -> Path:
-    """$IDENTITY_DIR, or `default` when the store refuses to open it.
-
-    Same guard, same reason and same fallback as luci/luci_shim.py
-    _identity_root(). This worker is the one lan/run.py's docstring already
-    names: it imports mdns_advertise and miio_lan in one try, so a store root
-    IdentityStore refused here was the whole LAN plane exiting 1 — the same
-    "the worker without the guard took down the worker with it" the
-    XIAOMIHUB_LIB chain above exists to prevent.
-    """
+    """Return ``$IDENTITY_DIR`` if usable by ``IdentityStore``, else ``default``."""
     raw = _env_dir("IDENTITY_DIR")
     if not raw:
         return default
@@ -241,67 +136,41 @@ STORE = IdentityStore(CURRENT)
 TYPE_A, TYPE_PTR, TYPE_TXT, TYPE_SRV, TYPE_ANY = 1, 12, 16, 33, 255
 CLASS_IN = 1
 CACHE_FLUSH = 0x8000
+_ANY_TYPES = (TYPE_PTR, TYPE_SRV, TYPE_TXT, TYPE_A)
+_MIOT_TRIGGER_TYPES = (TYPE_PTR, TYPE_SRV, TYPE_TXT)
+_EXTRA_TYPES = (TYPE_SRV, TYPE_TXT, TYPE_A)
 
-# Env switches that pin this module offline. Shared spelling with
-# lib/device_list.py, lib/miio_discover.py and scripts/peers.py (XH_OFFLINE)
-# plus a module-scoped one for callers that only want the mDNS records to stop.
 OFFLINE_ENV_VARS = ("XH_OFFLINE", "XH_MDNS_ADVERTISE_OFFLINE")
 _TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
 
-# Wire limits. Exceeding one of the first three is not a malformed record but a
-# raise: bytes([n]) rejects n > 255 and struct.pack(">H", n) rejects n > 65535.
 _MAX_LABEL = 63          # RFC 1035 label
 _MAX_NAME = 255          # RFC 1035 name
 _MAX_TXT_STRING = 255    # one TXT character-string
-_MAX_RDATA = 0xFFFF      # the rdlength field is u16
-# Whole TXT rdata: one short profile= string, with room to spare, so the
-# announcement stays in one datagram no matter what identity/current holds.
+_MAX_RDATA = 0xFFFF      # u16 rdlength
 _MAX_TXT_RDATA = 1024
 _MAX_TXT_VALUE = 128     # per value, matching miio_info._MAX_FIELD
 _MAX_TOKEN = 32          # MiWiFi-{HW}-srv hardware token
-# Every file this module reads is one short line: a role word out of gw_role, a
-# pid, a "<ts> <pid>" lease. The bound goes on the read rather than on what
-# stat() reported, because st_size is not the length of every regular file and a
-# file rewritten in place can be statted short and read long.
 _MAX_STATE_LINE = 64
+_MAX_NAME_JUMPS = 16
+_MAX_NAME_LABELS = 128
 
-# Every character that ends a line for python, not only the C0 block: a TXT
-# value reaches a log line as well as the wire, and \x85, \u2028 and \u2029
-# break one the same way \n does. Same set as luci/luci_shim.py
-# _LOG_CTRL_RE and lan/miio_lan.py _CTRL_RE.
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
-# A label is published as-is and compared against the production instance, so
-# keep it to a charset that cannot add structure: no dots (extra labels), no
-# quoting or shell metacharacters, nothing non-ASCII.
 _LABEL_DROP_RE = re.compile(r"[^A-Za-z0-9 _-]")
 _TOKEN_DROP_RE = re.compile(r"[^A-Za-z0-9]")
 _SPACE_RE = re.compile(r"[ ]+")
+_NON_HEX_RE = re.compile(r"[^0-9a-f]")
 
+_TXT_SUFFIX = "." + SERVICE.lower()
+_PROFILE_EQ = b"profile="
 
-# Only for lines a received query can trigger. Everything on 224.0.0.251 is
-# unauthenticated and every Bonjour/Avahi speaker on the segment is a
-# source, so one line per answered query made the log size somebody else's
-# decision. Startup, shutdown and gate messages keep the plain log().
 query_log = RateLimitedLog(log)
 
-# RFC 6762 §6: a responder must not multicast a given record on an
-# interface more than once per second. It is also what keeps one peer
-# looping queries from turning this box into a flood source — an mDNS
-# answer goes to the group, not to the querier, so every listener on the
-# segment pays for it.
 RECORD_MIN_INTERVAL = 1.0
-# After the _miot-central records are withdrawn they stay off for a hold-down
-# window before they may be announced again: HOLDDOWN_MIN_S after the first
-# withdrawal, doubling on each further one up to HOLDDOWN_MAX_S. Without it a
-# gate that flips both ways (heartbeat lost for 45 s, then back) would
-# re-announce within a second, and if the backup record is what upsets the
-# primary the box would flap on a cycle of about a minute. A record that
-# stayed published for HOLDDOWN_RESET_S counts as stable and clears the count.
 HOLDDOWN_MIN_S = 300.0
 HOLDDOWN_MAX_S = 3600.0
 HOLDDOWN_RESET_S = 3600.0
-# RFC 6762 §8.3: announce at least twice, one second apart.
 REANNOUNCE_COUNT = 2
+GATE_ROLE_MAX_AGE_S = 45.0
 
 
 def _mono() -> float:
@@ -309,13 +178,7 @@ def _mono() -> float:
 
 
 class RecordRateLimit:
-    """Per-record multicast budget.
-
-    Keys come from the answer table, which is built once at startup and is
-    a handful of entries, so this cannot grow with traffic. Lock-guarded:
-    the receive loop and the startup announcements both mark records, and
-    run.py drives close() from another thread.
-    """
+    """Thread-safe per-record multicast budget (RFC 6762 §6)."""
 
     def __init__(self, interval: float = RECORD_MIN_INTERVAL, time_fn=time.monotonic):
         self.interval = float(interval)
@@ -325,14 +188,11 @@ class RecordRateLimit:
 
     @staticmethod
     def _key(key) -> tuple[str, int]:
-        # Names in the table keep the case they are published with; a query
-        # is matched case-insensitively, so the budget has to be too, or
-        # asking for MIWIFI-RD08-SRV would buy a second answer.
         name, rtype = key
         return str(name).lower(), rtype
 
     def allow(self, key) -> bool:
-        """True (and charge it) when this record may go out again now."""
+        """Return True and charge ``key`` when it may be multicast now."""
         key = self._key(key)
         now = self._time()
         with self._lock:
@@ -343,7 +203,7 @@ class RecordRateLimit:
             return True
 
     def mark(self, keys) -> None:
-        """Charge records we just multicast for another reason (announcements)."""
+        """Charge ``keys`` that were just multicast by an announcement."""
         now = self._time()
         with self._lock:
             for key in keys:
@@ -354,8 +214,6 @@ class RecordRateLimit:
             self._sent.clear()
 
 
-# Shutdown plumbing for run.py: close() flips _CLOSED (wakes the gated idle
-# loops) and releases the live multicast socket registered by main().
 _CLOSED = threading.Event()
 _ACTIVE_LOCK = threading.Lock()
 _ACTIVE_SOCK: socket.socket | None = None
@@ -371,11 +229,7 @@ def _register(sock: socket.socket | None) -> None:
 
 
 def _take() -> socket.socket | None:
-    """Hand out the registered socket exactly once (close() is idempotent).
-
-    Same shape as lan/miio_lan.py: consume _ACTIVE_SOCK atomically so repeated
-    stop signals close and poke the socket once without keeping a dead reference.
-    """
+    """Consume and return the registered socket once."""
     global _ACTIVE_SOCK
     with _ACTIVE_LOCK:
         sock, _ACTIVE_SOCK = _ACTIVE_SOCK, None
@@ -383,8 +237,7 @@ def _take() -> socket.socket | None:
 
 
 def _poke(host: str, port: int) -> None:
-    """Send one empty datagram so a recvfrom() blocked on the (just closed but
-    still kernel-referenced) socket returns instead of waiting for a query."""
+    """Send an empty datagram to wake a blocked ``recvfrom`` on close."""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.sendto(b"", (host, port))
@@ -393,7 +246,7 @@ def _poke(host: str, port: int) -> None:
 
 
 def close() -> None:
-    """Shut down the advertiser from another thread (run.py stop path)."""
+    """Shut down the advertiser or observer from another thread."""
     _CLOSED.set()
     _release_role()
     _close_reflect()
@@ -418,25 +271,12 @@ def _env_flag(name: str) -> bool:
 
 
 def offline_mode() -> bool:
-    """True when this process must not join the multicast group.
-
-    `XH_OFFLINE=1` (the repo-wide switch `xh devices` and `xh peers` honour) or
-    the narrower `XH_MDNS_ADVERTISE_OFFLINE=1` sets it. It is a floor, not a
-    default: it can only silence the advertiser, never arm it — hub.yaml still
-    decides that — so a CI job or a laptop off the LAN can pin the process
-    without editing gates.
-    """
+    """True when ``XH_OFFLINE`` or ``XH_MDNS_ADVERTISE_OFFLINE`` disables mDNS."""
     return any(_env_flag(name) for name in OFFLINE_ENV_VARS)
 
 
-def _clamp_utf8(text: str, limit: int) -> bytes:
-    """`text` as at most `limit` bytes of UTF-8, never a split character."""
-    raw = str(text).encode("utf-8", "replace")[:limit]
-    return raw.decode("utf-8", "ignore").encode("utf-8")
-
-
 def _strip_local(value) -> str:
-    """Drop a trailing "." / ".local" so either spelling may be configured."""
+    """Strip trailing ``.`` and ``.local`` from a configured name."""
     text = value.strip() if isinstance(value, str) else ""
     text = text.rstrip(".")
     if text.lower().endswith(".local"):
@@ -445,14 +285,7 @@ def _strip_local(value) -> str:
 
 
 def _label(value, *, spaces: bool = False) -> str:
-    """One DNS label from operator input, or "" when nothing usable is left.
-
-    Dots become "-": a name is joined into `<instance>._miot-central._tcp.local`
-    and into `<host>.local`, so a dot in the configured value would graft extra
-    labels onto the published name instead of naming this box. Everything
-    outside the label charset is dropped and the result is clamped to 63 bytes,
-    which is also what keeps `bytes([len(raw)])` in encode_name() from raising.
-    """
+    """Sanitize operator input into one DNS label (dots become ``-``, <= 63 chars)."""
     if not isinstance(value, str):
         return ""
     text = _LABEL_DROP_RE.sub("", value.replace(".", "-"))
@@ -461,7 +294,7 @@ def _label(value, *, spaces: bool = False) -> str:
 
 
 def _port(value) -> int:
-    """TCP port in 1..65535, or 0. struct.pack(">H", …) must not see junk."""
+    """Parse TCP port in 1..65535, or return 0."""
     if not isinstance(value, str):
         return 0
     text = value.strip()
@@ -472,20 +305,12 @@ def _port(value) -> int:
 
 
 def advertisable(value) -> str:
-    """Canonical unicast dotted quad `value` denotes, or "".
-
-    The same rule miio_info._advertisable applies, re-checked here because this
-    is the string that reaches socket.inet_aton(): ipaddress rejects the
-    octal-ambiguous "192.168.001.206" shape (inet_aton() would read it as
-    192.168.1.206's neighbour, not as the host an operator typed). 0.0.0.0/8,
-    everything from 224.0.0.0 up, and the OrbStack VM address are not an
-    address a client on the Mac LAN could dial back.
-    """
+    """Return canonical unicast dotted-quad IPv4 for ``value``, or ``""``."""
     if not isinstance(value, str):
         return ""
     try:
         addr = ipaddress.IPv4Address(value.strip())
-    except ValueError:  # AddressValueError is a subclass
+    except ValueError:
         return ""
     return _advertisable(str(addr))
 
@@ -496,23 +321,25 @@ _REFLECT_SOCK_DEST = ""
 
 
 def _unicast_ip(raw: str) -> str:
-    """IPv4 for reflector bind/dest. OrbStack 192.168.139.x is allowed here."""
+    """Validate IPv4 for reflector bind/dest (allows OrbStack 192.168.139.x)."""
     text = (raw or "").strip()
+    if not text:
+        return ""
     try:
         addr = ipaddress.IPv4Address(text)
     except ValueError:
         return ""
     if addr.is_unspecified or addr.is_multicast or addr.is_reserved:
         return ""
-    first = int(str(addr).split(".", 1)[0])
+    first = addr.packed[0]
     if first == 0 or first >= 224:
         return ""
     return str(addr)
 
 
 def _reflect_port() -> int:
-    """UDP dest port for VM inject. 5353 is filtered by OrbStack; 15353 + socat."""
-    raw = (_env_dir("MDNS_REFLECT_PORT") or "").strip()
+    """Return UDP destination port for VM mDNS reflection."""
+    raw = _env_dir("MDNS_REFLECT_PORT")
     if not (raw.isascii() and raw.isdigit()) or len(raw) > 5:
         return MPORT
     port = int(raw)
@@ -522,33 +349,19 @@ def _reflect_port() -> int:
 
 
 def _reflect_dest() -> str:
-    """Unicast mDNS inject target (hub netns). Empty = official LAN election.
-
-    Linux host-net leaves this unset. Docker-on-Mac sets MDNS_REFLECT_TO to
-    the VM address so vendor mdnsd sees _miot-central peers. Not published
-    to the App, so the OrbStack VM address is allowed here.
-    """
+    """Return unicast mDNS reflection target from ``MDNS_REFLECT_TO``."""
     return _unicast_ip(_env_dir("MDNS_REFLECT_TO"))
 
 
 def _reflect_bind_ip(dest: str) -> str:
-    """Local address that routes to dest, or MDNS_REFLECT_BIND.
-
-    The LAN :5353 socket is bound to 0.0.0.0 on en7 (192.168.1.206). sendto
-    192.168.139.2 from that fd can keep src=206, and Apple mdnsd then
-    rejects the packet (interface mismatch vs eth0 139.2/24). A dedicated
-    socket bound on the OrbStack bridge (192.168.139.3) is accepted.
-    """
+    """Return local IP routing to ``dest``, or ``MDNS_REFLECT_BIND``."""
     pinned = _unicast_ip(_env_dir("MDNS_REFLECT_BIND"))
     if pinned:
         return pinned
     try:
-        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
             probe.connect((dest, MPORT))
             return _unicast_ip(probe.getsockname()[0])
-        finally:
-            probe.close()
     except OSError:
         return ""
 
@@ -592,14 +405,9 @@ def _close_reflect() -> None:
 
 def _maybe_reflect(data: bytes, peer, _sock: socket.socket, *, force: bool = False) -> None:
     dest = _reflect_dest()
-    # Observer mode parses compressed DNS names and passes force=True only for
-    # a response from production.host. The advertiser keeps its cheaper legacy
-    # substring filter for unrelated traffic.
     if not dest or not data or (not force and b"_miot-central" not in data):
         return
-    peer_ip = ""
-    if isinstance(peer, tuple) and peer:
-        peer_ip = str(peer[0])
+    peer_ip = str(peer[0]) if isinstance(peer, tuple) and peer else ""
     if peer_ip in (dest, "") or peer_ip.startswith("127."):
         return
     rsock = _reflect_socket(dest)
@@ -610,66 +418,39 @@ def _maybe_reflect(data: bytes, peer, _sock: socket.socket, *, force: bool = Fal
         rsock.sendto(data, (dest, _reflect_port()))
     except OSError as exc:
         query_log(f"production reflect to {dest} failed: {exc}")
-        return
 
 
 def local_ip() -> str:
-    """Same source as miio: env MDNS_IP / MIIO_ADVERTISE_IP, then hub.yaml local.host."""
+    """Resolve advertisable local IP, falling back to ``127.0.0.1``."""
     return advertisable(advertise_ip()) or FALLBACK_IP
 
 
 def production_host() -> str:
-    """production.mdns_host (XiaoQiang). Never publish an A for this name."""
+    """Return ``production.mdns_host`` label (never published as our A record)."""
     value = get("production.mdns_host", DEFAULT_SRV_TARGET)
     name = _label(_strip_local(value if isinstance(value, str) else ""))
     return name or DEFAULT_SRV_TARGET
 
 
 def production_instance() -> str:
-    """production.mdns_instance, falling back to the documented default.
-
-    `get("production.mdns_instance")` was not that: hubconf.get() honours the
-    caller default only for an *absent* key, and it was called with no default
-    at all — so both `production:` without the key and `mdns_instance:` written
-    with no value arrived as the empty string. Empty is not "the live CAP has no
-    instance name"; it is the one answer that must never be inferred here,
-    because the only thing this value is used for is refusing to publish it.
-    With it blank, instance_name() compared every candidate against "" and
-    accepted them all, so `lan_plane.mdns_instance: xiaomi-gateway-hub1-0001`
-    published the live CAP's own instance from this box — the exact record the
-    guard exists to withhold.
-
-    Same reading, and for the same reason, as identity_store._hub_get for
-    production.did/host ("an unset value here would disable
-    refuse_if_production") and lib/mesh_role.py for production.cab_meshd_port.
-    """
+    """Return ``production.mdns_instance``, falling back to ``DEFAULT_PRODUCTION_INSTANCE``."""
     value = get("production.mdns_instance", DEFAULT_PRODUCTION_INSTANCE)
     return (value.strip() if isinstance(value, str) else "") or DEFAULT_PRODUCTION_INSTANCE
 
 
 def _vendor_instance(did: int) -> str:
-    """xiaomi-gateway-hub1-%04llu: last four decimal digits of `did`."""
+    """Format ``xiaomi-gateway-hub1-%04d`` from last four decimal digits of ``did``."""
     return VENDOR_INSTANCE_FMT % (did % 10000)
 
 
 def instance_name() -> str:
-    """Instance label for _miot-central.
-
-    Env MDNS_INSTANCE wins when it is a legal non-production label. Otherwise
-    the vendor spelling from the spare identity DID, then hub.yaml
-    lan_plane.mdns_instance, then DEFAULT_INSTANCE.
-
-    Never production.mdns_instance, in any spelling that sanitizes to it
-    (case, dots for dashes, a trailing .local): a second hub advertising the
-    live CAP's own instance name stops being a second choice for the App and
-    starts shadowing it. A DID whose last four digits fold onto that label is
-    skipped the same way. Returns "" — no _miot-central records at all — when
-    even the default would collide.
-    """
+    """Resolve ``_miot-central`` instance label, refusing any spelling of production."""
     production = _label(_strip_local(production_instance()), spaces=True).lower()
+    env_name = _label(_strip_local(os.environ.get("MDNS_INSTANCE")), spaces=True)
+    if env_name and env_name.lower() != production:
+        return env_name
     did = _publishable_did(_dinfo())
     for candidate in (
-        os.environ.get("MDNS_INSTANCE"),
         _vendor_instance(did) if did is not None else "",
         get("lan_plane.mdns_instance"),
         DEFAULT_INSTANCE,
@@ -681,20 +462,12 @@ def instance_name() -> str:
 
 
 def host_name() -> str:
-    """Local A owner, without the .local suffix. Env MDNS_HOST."""
+    """Local A-record owner label without ``.local`` (env ``MDNS_HOST``)."""
     return _label(_strip_local(os.environ.get("MDNS_HOST"))) or DEFAULT_HOSTNAME
 
 
 def srv_target() -> str:
-    """SRV hostname without .local.
-
-    Official 备 SRV names the live 中枢 (production.mdns_host / XiaoQiang
-    today). That box's IPv4 is what central_host.resolve() finds; the SRV
-    label is the hostname, not the IP and not this box. Homemade 206:18883
-    plus A XiaoQiang=206 stole family MQTT. answers() must not publish an
-    A for that hostname. 主 (only while lan_plane.allow_primary) and env
-    MDNS_SRV_TARGET still use this box's hostname.
-    """
+    """SRV target hostname without ``.local`` (backup points to ``production_host()``)."""
     env_name = _label(_strip_local(os.environ.get("MDNS_SRV_TARGET")))
     if env_name:
         return env_name
@@ -705,55 +478,12 @@ def srv_target() -> str:
 
 def _gw_role_path() -> Path:
     raw = _env_dir("GW_ROLEFILE")
-    if raw:
-        return Path(raw)
-    return ROOT / "data" / "local" / "gw_role"
+    return Path(raw) if raw else ROOT / "data" / "local" / "gw_role"
 
 
 def _first_line(path: Path, *, encoding: str = "utf-8") -> str:
-    """`path`'s first line stripped, or "" when there is no readable short one.
-
-    Reads _MAX_STATE_LINE + 1 rather than _MAX_STATE_LINE so that a file at
-    exactly the bound is still handed to the caller and refused on its own
-    terms -- len(line) > 20 for a pid, a two-field split for a lease -- while
-    one past it is simply too long to be state at all.
-
-    Opened with O_NOFOLLOW | O_NONBLOCK and verified S_ISREG so a symlink or
-    FIFO planted at a state path can neither redirect reads nor block the loop.
-    errors="replace" is deliberate: a byte that is not text becomes U+FFFD and
-    the caller's isascii() check is what refuses it, rather than a
-    UnicodeDecodeError escaping a function whose contract is "a line, or ''".
-    """
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-    )
-    try:
-        fd = os.open(path, flags)
-    except OSError:
-        return ""
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return ""
-        chunks: list[bytes] = []
-        remaining = _MAX_STATE_LINE + 1
-        while remaining > 0:
-            chunk = os.read(fd, remaining)
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-            if b"\n" in chunk or b"\r" in chunk:
-                break
-        raw = b"".join(chunks)
-    except OSError:
-        return ""
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+    """Return the first stripped line of regular file ``path``, or ``""``."""
+    raw = safeio.read_bytes_capped(path, _MAX_STATE_LINE + 1, truncate=True)
     if not raw:
         return ""
     line = raw.decode(encoding, errors="replace")
@@ -761,40 +491,23 @@ def _first_line(path: Path, *, encoding: str = "utf-8") -> str:
 
 
 def _gw_role() -> str:
-    """Live gw_role file from vendor election, or ""."""
+    """Return lowercased role word from ``gw_role``, or ``""``."""
     return _first_line(_gw_role_path()).lower()
 
 
 def profile_prefix() -> bytes:
-    """0x14 主, 0x04 备. Official RP02 0003 uses 04 while 0001 uses 14.
-
-    hub.yaml lan_plane.allow_primary is authoritative. MDNS_PROFILE_ROLE
-    and the gw_role file may only demote to 备; they must not promote to
-    主 while the gate is closed. That published competing 主 (prefix 0x14,
-    SRV this box) which the family election never accepts. blocked-primary
-    is not 主 — that mapping was the 盲网关 path. The fuse writes
-    blocked-primary when primary election is refused; opening allow_primary
-    later must not turn that fuse into prefix 0x14. unbind / none are the
-    other non-主 roles gw_runlevel writes. With the gate open the prefix is
-    0x14 only when the role is exactly `primary`.
-    """
+    """Return 5-byte profile prefix: ``0x14`` only when ``allow_primary`` is open and role is ``primary``."""
     if not lanplane.open_gate("allow_primary"):
         return _PROFILE_PREFIX_BACKUP
-    role = (_env_dir("MDNS_PROFILE_ROLE") or "").strip().lower() or _gw_role()
-    # 0x14 only at the primary level, the way the factory script publishes it;
-    # an empty, unknown or `bind` role is not a reason to claim 主.
-    if role == "primary":
-        return _PROFILE_PREFIX_PRIMARY
-    return _PROFILE_PREFIX_BACKUP
-def profile_mid() -> bytes:
-    """8-byte field shared with 主 TXT. Official 0003 copies 0001's mid.
+    role = _env_dir("MDNS_PROFILE_ROLE").lower() or _gw_role()
+    return _PROFILE_PREFIX_PRIMARY if role == "primary" else _PROFILE_PREFIX_BACKUP
 
-    Last night 0002 became 中枢 with this shared mid + 主 prefix + own SRV.
-    A unique mid made App treat 0002 as a hub with no family (盲).
-    """
+
+def profile_mid() -> bytes:
+    """Return 8-byte family mid shared with primary TXT."""
     raw = get("production.mdns_profile_mid", "")
     text = raw.strip() if isinstance(raw, str) else ""
-    compact = "".join(ch for ch in text.lower() if ch in "0123456789abcdef")
+    compact = _NON_HEX_RE.sub("", text.lower())
     if len(compact) == 16:
         try:
             blob = bytes.fromhex(compact)
@@ -806,7 +519,7 @@ def profile_mid() -> bytes:
 
 
 def srv_port() -> int:
-    """SRV port: env MDNS_SRV_PORT, then hub.yaml local.mqtt_lan_port."""
+    """Resolve SRV port from ``MDNS_SRV_PORT``, ``local.mqtt_lan_port``, or default."""
     for candidate in (os.environ.get("MDNS_SRV_PORT"), get("local.mqtt_lan_port")):
         port = _port(candidate)
         if port:
@@ -815,16 +528,12 @@ def srv_port() -> int:
 
 
 def encode_name(name: str) -> bytes:
-    """Wire form of `name`, always a name a resolver can parse."""
+    """Encode a dotted DNS name using bounded RFC 1035 label and total lengths."""
     return mdns_wire.encode_name(name, max_label=_MAX_LABEL, max_name=_MAX_NAME)
 
 
-_MAX_NAME_JUMPS = 16  # bound compression-pointer chases (loop -> DoS otherwise)
-_MAX_NAME_LABELS = 128
-
-
 def decode_name(data: bytes, off: int) -> tuple[str, int]:
-    """One name out of a received packet. Never longer than a DNS name is."""
+    """Decode a DNS wire name with pointer-loop and length bounds."""
     return mdns_wire.decode_name(
         data,
         off,
@@ -835,112 +544,102 @@ def decode_name(data: bytes, off: int) -> tuple[str, int]:
     )
 
 
-def packet_names(data: bytes) -> set[str]:
-    """Decode bounded owner/target names from a DNS packet.
-
-    Looking for a raw ``b"_miot-central"`` misses responses that use DNS
-    compression pointers. This parser follows the packet's section counts and
-    reuses decode_name(), including PTR and SRV targets, without trusting an
-    unbounded count or rdlength.
-    """
-    if len(data) < 12:
-        return set()
-    try:
-        qd, an, ns, ar = struct.unpack(">HHHH", data[4:12])
-    except struct.error:
-        return set()
-    names: set[str] = set()
+def _walk_questions(data: bytes, qd: int, names: set[str] | None = None) -> int:
     off = 12
+    data_len = len(data)
     for _ in range(min(qd, 64)):
         name, end = decode_name(data, off)
-        if end <= off or end + 4 > len(data):
-            return names
-        if name:
+        if end <= off or end + 4 > data_len:
+            return -1
+        if names is not None and name:
             names.add(name.lower().rstrip("."))
         off = end + 4
-    for _ in range(min(an + ns + ar, 256)):
+    return off
+
+
+def _iter_rrs(data: bytes, off: int, count: int):
+    data_len = len(data)
+    for _ in range(min(count, 256)):
         name, end = decode_name(data, off)
-        if end <= off or end + 10 > len(data):
-            return names
-        if name:
-            names.add(name.lower().rstrip("."))
-        try:
-            rtype, _rclass, _ttl, rdlen = struct.unpack(">HHIH", data[end:end + 10])
-        except struct.error:
-            return names
+        if end <= off or end + 10 > data_len:
+            return
+        rtype, _rclass, _ttl, rdlen = struct.unpack_from(">HHIH", data, end)
         start = end + 10
         finish = start + rdlen
-        if finish > len(data):
-            return names
+        if finish > data_len:
+            return
+        yield name, rtype, start, finish
+        off = finish
+
+
+def packet_names(data: bytes) -> set[str]:
+    """Decode bounded owner and PTR/SRV target names from a DNS packet."""
+    if len(data) < 12:
+        return set()
+    qd, an, ns, ar = struct.unpack_from(">HHHH", data, 4)
+    names: set[str] = set()
+    off = _walk_questions(data, qd, names)
+    if off < 0:
+        return names
+    for name, rtype, start, finish in _iter_rrs(data, off, an + ns + ar):
+        if name:
+            names.add(name.lower().rstrip("."))
+        rdlen = finish - start
         target_off = start if rtype == TYPE_PTR else start + 6 if rtype == TYPE_SRV and rdlen >= 6 else -1
         if target_off >= 0:
-            target, _target_end = decode_name(data, target_off)
+            target, _ = decode_name(data, target_off)
             if target:
                 names.add(target.lower().rstrip("."))
-        off = finish
     return names
 
 
 def txt_profiles(data: bytes) -> list[bytes]:
-    """Decoded ``profile=`` values of TXT records owned by ``*.SERVICE``.
-    Same section bounds as packet_names(). A value that is not strict base64
-    is skipped, so garbage and truncated records yield nothing rather than a
-    partial blob. At most 16 values, each at most _MAX_TXT_VALUE bytes decoded
-    input, are returned from one packet.
-    """
+    """Return up to 16 decoded ``profile=`` values from ``*.SERVICE`` TXT records."""
     if len(data) < 12:
         return []
-    try:
-        qd, an, ns, ar = struct.unpack(">HHHH", data[4:12])
-    except struct.error:
+    qd, an, ns, ar = struct.unpack_from(">HHHH", data, 4)
+    off = _walk_questions(data, qd)
+    if off < 0:
         return []
-    suffix = "." + SERVICE.lower()
     out: list[bytes] = []
-    off = 12
-    for _ in range(min(qd, 64)):
-        _name, end = decode_name(data, off)
-        if end <= off or end + 4 > len(data):
-            return out
-        off = end + 4
-    for _ in range(min(an + ns + ar, 256)):
-        name, end = decode_name(data, off)
-        if end <= off or end + 10 > len(data):
-            return out
-        try:
-            rtype, _rclass, _ttl, rdlen = struct.unpack(">HHIH", data[end:end + 10])
-        except struct.error:
-            return out
-        start = end + 10
-        finish = start + rdlen
-        if finish > len(data):
-            return out
-        owner = name.lower().rstrip(".")
-        if rtype == TYPE_TXT and owner.endswith(suffix) and rdlen <= _MAX_TXT_RDATA:
-            pos = start
-            while pos < finish:
-                size = data[pos]
-                piece = data[pos + 1:pos + 1 + size]
-                pos += 1 + size
-                if pos > finish:
-                    break
-                if not piece.startswith(b"profile=") or len(piece) > _MAX_TXT_STRING:
-                    continue
-                try:
-                    blob = base64.b64decode(piece[len(b"profile="):], validate=True)
-                except ValueError:
-                    continue
-                if len(out) < 16:
-                    out.append(blob)
-        off = finish
+    prefix_len = len(_PROFILE_EQ)
+    for name, rtype, start, finish in _iter_rrs(data, off, an + ns + ar):
+        if rtype != TYPE_TXT or finish - start > _MAX_TXT_RDATA:
+            continue
+        if not name.lower().rstrip(".").endswith(_TXT_SUFFIX):
+            continue
+        pos = start
+        while pos < finish:
+            size = data[pos]
+            val_start = pos + 1
+            end_str = val_start + size
+            if end_str > finish:
+                break
+            pos = end_str
+            if size < prefix_len or size > _MAX_TXT_STRING:
+                continue
+            if not data.startswith(_PROFILE_EQ, val_start):
+                continue
+            try:
+                blob = base64.b64decode(data[val_start + prefix_len:end_str], validate=True)
+            except ValueError:
+                continue
+            out.append(blob)
+            if len(out) >= 16:
+                return out
     return out
+
+
 def production_did() -> int | None:
-    """hub.yaml production.did as a u32, or None when it is not one."""
+    """Return ``production.did`` as a u32, or None."""
     raw = get("production.did", "100000001")
     text = str(raw if raw is not None else "").strip()
     if not text or not (text.isascii() and text.isdigit()) or len(text) > 10:
         return None
     n = int(text)
     return n if n <= 0xFFFFFFFF else None
+
+
 def production_ip() -> str:
     return _unicast_ip(str(get("production.host", "192.168.1.202") or ""))
 
@@ -955,9 +654,6 @@ def role_pidfile(observer: bool) -> Path:
 
 
 def _pid_live(pid: int) -> bool:
-    # 1 is init/launchd in the other pid namespace: a leftover container
-    # pidfile of "1" must not look like a live sibling on the Mac host.
-    # The lease is what detects a live compose observer.
     if pid <= 1 or pid == os.getpid():
         return False
     try:
@@ -968,11 +664,6 @@ def _pid_live(pid: int) -> bool:
 
 
 def _read_pidfile(path: Path) -> int:
-    try:
-        if path.is_symlink() or not path.is_file():
-            return 0
-    except OSError:
-        return 0
     line = _first_line(path, encoding="ascii")
     if not line or not line.isascii() or not line.isdigit() or len(line) > 20:
         return 0
@@ -984,18 +675,8 @@ def _lease_path(pidfile: Path) -> Path:
 
 
 def _lease_held_by_other(path: Path) -> bool:
-    """True when a sibling (possibly another pid namespace) refreshed recently.
-
-    kill -0 cannot see the compose observer from a Mac host process, so a
-    fresh lease is what stops the container and a host observer both running.
-    """
-    try:
-        if path.is_symlink() or not path.is_file():
-            return False
-    except OSError:
-        return False
-    line = _first_line(path, encoding="ascii")
-    parts = line.split(" ")
+    """True when another PID refreshed the role lease within ``ROLE_LEASE_TTL_S``."""
+    parts = _first_line(path, encoding="ascii").split(" ")
     if len(parts) != 2:
         return False
     ts_s, pid_s = parts
@@ -1023,21 +704,15 @@ def refresh_role_lease() -> None:
     if now - _ROLE_LEASE_AT < ROLE_LEASE_REFRESH_S:
         return
     _ROLE_LEASE_AT = now
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(tmp, flags, 0o644)
-        try:
-            os.write(fd, f"{int(time.time())} {os.getpid()}\n".encode("ascii"))
-        finally:
-            os.close(fd)
-        os.replace(tmp, path)
+        safeio.atomic_write_bytes(
+            path,
+            f"{int(time.time())} {os.getpid()}\n".encode("ascii"),
+            mode=0o644,
+            sync=False,
+        )
     except OSError:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
+        pass
 
 
 def _release_role() -> None:
@@ -1061,13 +736,7 @@ def _release_role() -> None:
 
 
 def claim_pidfile(path: Path, *, role: str, what: str = "") -> str:
-    """Empty on success. Non-empty message: this pidfile is already live.
-
-    A live pidfile in the same pid namespace, a held flock, or a fresh lease
-    from the other namespace (compose vs host) all refuse. One implementation
-    so mac_run and the advertiser cannot disagree about what "already running"
-    means. `what` is the refuse-message verb (the process a second copy is).
-    """
+    """Claim ``path`` with ``flock`` + lease; return ``""`` or an error message."""
     global _ROLE_LOCK, _ROLE_LEASE, _ROLE_LEASE_AT
     refuse = what or f"a second {role}"
     try:
@@ -1100,7 +769,7 @@ def claim_pidfile(path: Path, *, role: str, what: str = "") -> str:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             os.close(fd)
             return f"refusing non-regular pidfile {path}"
-        fh = os.fdopen(fd, "r+b")  # noqa: SIM115 - held until close()
+        fh = os.fdopen(fd, "r+b")
     except OSError as exc:
         try:
             os.close(fd)
@@ -1135,12 +804,7 @@ def claim_pidfile(path: Path, *, role: str, what: str = "") -> str:
 
 
 def claim_role(observer: bool) -> str:
-    """Empty on success. Non-empty message: this role is already running.
-
-    A live pidfile in the same pid namespace, a held flock, or a fresh lease
-    from the other namespace (compose observer vs host observer) all refuse.
-    Does not idle: the caller exits non-zero when invoked as __main__.
-    """
+    """Claim the advertiser or observer pidfile/lease; return ``""`` or refusal."""
     path = role_pidfile(observer)
     role = "observer" if observer else "advertiser"
     return claim_pidfile(
@@ -1150,9 +814,7 @@ def claim_role(observer: bool) -> str:
 
 def production_seen_path() -> Path:
     raw = _env_dir(PRODUCTION_SEEN_ENV)
-    if raw:
-        return Path(raw)
-    return ROOT / "data" / "local" / PRODUCTION_SEEN_NAME
+    return Path(raw) if raw else ROOT / "data" / "local" / PRODUCTION_SEEN_NAME
 
 
 def _clear_production_seen() -> None:
@@ -1163,9 +825,6 @@ def _clear_production_seen() -> None:
         log(f"cannot clear production heartbeat {path}: {exc}")
 
 
-# A refused heartbeat repeats for as long as the same peer keeps announcing
-# (every few seconds), so the refusal is logged once per distinct (peer,
-# production.host) pair per hour. The refusal itself is not rate limited.
 _IGNORED_LOG_S = 3600.0
 _IGNORED_LOG_MAX = 64
 _ignored_logged: dict[tuple[str, str], float] = {}
@@ -1180,7 +839,6 @@ def _log_ignored_heartbeat(peer: str, prod: str, msg: str, now: float | None = N
         if last is not None and 0.0 <= now - last < _IGNORED_LOG_S:
             return
         if key not in _ignored_logged and len(_ignored_logged) >= _IGNORED_LOG_MAX:
-            # Bounded: peers are LAN-supplied. Drop the entry logged longest ago.
             del _ignored_logged[min(_ignored_logged, key=_ignored_logged.__getitem__)]
         _ignored_logged[key] = now
     log(msg)
@@ -1193,26 +851,25 @@ def _write_production_seen(peer_ip: str) -> None:
         return
     prod = production_ip()
     if ip != prod:
-        _log_ignored_heartbeat(ip, prod, f"ignoring production heartbeat from {ip}: only production.host "
-                               f"({prod or 'unset'}) may write it")
+        _log_ignored_heartbeat(
+            ip, prod, f"ignoring production heartbeat from {ip}: only production.host ({prod or 'unset'}) may write it"
+        )
         return
     path = production_seen_path()
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(f"{int(time.time())} {ip}\n", encoding="ascii")
-        os.replace(tmp, path)
+        safeio.atomic_write_bytes(
+            path,
+            f"{int(time.time())} {ip}\n".encode("ascii"),
+            mode=0o644,
+            sync=False,
+        )
     except OSError as exc:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
         log(f"cannot write production heartbeat {path}: {exc}")
 
 
 def is_production_response(data: bytes, peer) -> bool:
-    """True only for production.host's own primary-profile response."""
-    if len(data) < 12 or not (struct.unpack(">H", data[2:4])[0] & 0x8000):
+    """True only for ``production.host`` responses carrying its primary profile."""
+    if len(data) < 12 or not (struct.unpack_from(">H", data, 2)[0] & 0x8000):
         return False
     if b"profile=" not in data:
         return False
@@ -1228,75 +885,65 @@ def is_production_response(data: bytes, peer) -> bool:
         if (
             len(blob) == _PROFILE_BLOB_LEN
             and blob[0] == _PROFILE_PREFIX_PRIMARY[0]
-            and struct.unpack(">I", blob[5:9])[0] == did
+            and struct.unpack_from(">I", blob, 5)[0] == did
             and blob[9:17] == mid
         ):
             return True
     return False
-def production_query() -> bytes:
-    """PTR of the service plus a direct TXT question for the production
-    instance, so production.host's reply carries the profile."""
-    return (struct.pack(">HHHHHH", 0, 0, 2, 0, 0, 0)
-            + encode_name(SERVICE) + struct.pack(">HH", TYPE_PTR, CLASS_IN)
-            + encode_name(f"{production_instance()}.{SERVICE}")
-            + struct.pack(">HH", TYPE_TXT, CLASS_IN))
-def observer_mode() -> bool:
-    """Whether this process only observes the production central.
 
-    Observer mode never builds or publishes local records. It is a separate
-    host-network Compose service so discovery continues while the LAN
-    advertiser is intentionally disabled.
-    """
+
+def production_query() -> bytes:
+    """Build PTR + production TXT mDNS query for ``production.host``."""
+    return (
+        struct.pack(">HHHHHH", 0, 0, 2, 0, 0, 0)
+        + encode_name(SERVICE)
+        + struct.pack(">HH", TYPE_PTR, CLASS_IN)
+        + encode_name(f"{production_instance()}.{SERVICE}")
+        + struct.pack(">HH", TYPE_TXT, CLASS_IN)
+    )
+
+
+def observer_mode() -> bool:
+    """True when running in observer-only mode (``XH_MDNS_OBSERVER_ONLY``)."""
     return _env_flag(OBSERVER_ENV)
 
 
 def observer_enabled() -> bool:
-    """The observer may touch mDNS only for an explicitly enabled backup."""
+    """True when observer mode may query mDNS (online and ``allow_secondary`` open)."""
     return not offline_mode() and lanplane.open_gate("allow_secondary")
 
 
 def _wait_for_bind_ip(target: str, timeout: float = 30.0) -> str:
-    """Wait until `target` is a local address, or return "" on timeout.
-
-    OrbStack's S99local-overrides adds 192.168.1.206 to eth0 after boot.
-    The observer container starts in parallel, so the address may not
-    exist yet.  Poll with a probe socket instead of parsing ip-addr so
-    this works regardless of whether `ip` is installed.
-    """
+    """Poll until ``target`` is bindable locally, or return ``""`` on timeout/close."""
     if not target:
         return ""
     deadline = time.monotonic() + timeout
     while not _CLOSED.is_set():
         try:
-            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
                 probe.bind((target, 0))
-                probe.close()
                 return target
-            except OSError:
-                probe.close()
         except OSError:
             pass
         if time.monotonic() >= deadline:
             return ""
         if _CLOSED.wait(1.0):
             return ""
+    return ""
+
+
+def _send_query_dest(sock: socket.socket, query: bytes, dest: tuple[str, int]) -> bool:
+    try:
+        sock.sendto(query, dest)
+    except OSError as exc:
+        if sock.fileno() < 0 or _CLOSED.is_set():
+            return False
+        query_log(f"production query {dest[0]} failed: {exc}")
+    return True
 
 
 def observe_production() -> None:
-    """Maintain a fail-closed production heartbeat and reflect its replies.
-
-    The vendor container lives in OrbStack's host netns and cannot reliably
-    see LAN multicast. This host-network listener asks for the production
-    instance, validates both the DNS names and source IP, records a short-lived
-    heartbeat, then unicasts that exact response into the vendor netns. It
-    never answers queries and never publishes this box.
-    """
-    # Do NOT clear the seen file here.  The 45-second TTL in
-    # gw_runlevel's production_seen() handles staleness.  Clearing on
-    # every restart created a window where the watcher saw "production
-    # not visible" and reverted to bind, even though the observer would
-    # find 202 again within seconds.
+    """Query production central, record heartbeat, and unicast-reflect primary replies."""
     if not observer_enabled():
         why = "offline switch is set" if offline_mode() else "allow_secondary gate is closed"
         log(f"production observer idle: {why}")
@@ -1316,18 +963,10 @@ def observe_production() -> None:
         if hasattr(socket, "SO_REUSEPORT"):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
         try:
-            # Do not bind :5353: on macOS mDNSResponder owns that port and
-            # swallows unicast replies. Official 202's mdnsd answers unicast
-            # to the querier's ephemeral port (verified from en7).
             lan = local_ip()
-            # Wait for the LAN IP to become available on a local interface.
-            # S99local-overrides adds 192.168.1.206 to eth0 in parallel;
-            # without the wait the bind fails and the process exits.
-            if lan:
-                ready = _wait_for_bind_ip(lan)
-                if not ready:
-                    log(f"production observer: {lan} not local after 30s; falling back to 0.0.0.0")
-                    lan = ""
+            if lan and not _wait_for_bind_ip(lan):
+                log(f"production observer: {lan} not local after 30s; falling back to 0.0.0.0")
+                lan = ""
             sock.bind((lan or "0.0.0.0", 0))
             membership = lan or "0.0.0.0"
             try:
@@ -1372,12 +1011,8 @@ def observe_production() -> None:
                 if ip and not central_is_self(ip):
                     dests.append((ip, MPORT))
                 for dest in dests:
-                    try:
-                        sock.sendto(query, dest)
-                    except OSError as exc:
-                        if sock.fileno() < 0 or _CLOSED.is_set():
-                            break
-                        query_log(f"production query {dest[0]} failed: {exc}")
+                    if not _send_query_dest(sock, query, dest):
+                        break
                 next_query = now + PRODUCTION_QUERY_INTERVAL
             try:
                 if use_obs_recv_into:
@@ -1406,41 +1041,28 @@ def observe_production() -> None:
         _register(None)
         _close_reflect()
         flush_all()
-        # Keep the seen file: the 45-second TTL in gw_runlevel handles
-        # staleness, and clearing here caused the watcher to revert to
-        # bind during observer restarts.
         sock.close()
 
 
 def record(name: str, rtype: int, rdata: bytes, flush: bool = True) -> bytes:
+    """Encode one DNS resource record with bounded ``rdlength``."""
     rclass = CLASS_IN | (CACHE_FLUSH if flush else 0)
-    blob = bytes(rdata)[:_MAX_RDATA]  # rdlength is u16
+    blob = rdata if isinstance(rdata, bytes) and len(rdata) <= _MAX_RDATA else bytes(rdata)[:_MAX_RDATA]
     return encode_name(name) + struct.pack(">HHIH", rtype, rclass, TTL, len(blob)) + blob
 
 
 def _dinfo() -> dict:
-    """identity/current dinfo, or {} — an unreadable store is not fatal here.
-
-    IdentityStore.dinfo() only returns PUBLIC fields (did/model/vendor/mac).
-    The vendor profile blob needs the LAN MAC, which lives on disk as
-    mac_lan and is dropped by that filter, so overlay it from the same file.
-    """
+    """Read public ``identity/current`` device fields, or ``{}`` on store error."""
     try:
         info = STORE.dinfo()
-    except Exception as exc:  # noqa: BLE001 - any store error must not stop the advertiser
+    except Exception as exc:
         log(f"identity read failed ({exc}); advertising without did/model")
         return {}
-    if not isinstance(info, dict):
-        return {}
-    return dict(info)
+    return dict(info) if isinstance(info, dict) else {}
 
 
 def _txt_value(value) -> str:
-    """One-line printable TXT value; non-scalars and control characters go.
-
-    Mirrors miio_info._field: did/model reach the App through miIO.info as well,
-    so a newline must not be legal in one reply and stripped from the other.
-    """
+    """Normalize a scalar TXT field: strip control chars and clamp to ``_MAX_TXT_VALUE``."""
     if isinstance(value, str):
         text = value
     elif isinstance(value, int) and not isinstance(value, bool):
@@ -1451,7 +1073,7 @@ def _txt_value(value) -> str:
 
 
 def _did_u32(value) -> int | None:
-    """`value` as a u32 DID, or None if it is not one."""
+    """Parse ``value`` as an unsigned 32-bit DID, or return None."""
     text = _txt_value(value)
     if not text:
         return None
@@ -1459,24 +1081,11 @@ def _did_u32(value) -> int | None:
         n = int(text)
     except ValueError:
         return None
-    if n < 0 or n > 0xFFFFFFFF:
-        return None
-    return n
+    return n if 0 <= n <= 0xFFFFFFFF else None
 
 
 def _publishable_did(info: dict, *, log_refuse: bool = False) -> int | None:
-    """The DID to embed: never production's while its gate is closed.
-
-    identity_store refuses to *write* the production DID; publishing one that
-    was planted by hand would advertise the live CAP's identity from this box.
-
-    The comparison is identity_store's, not `lstrip("0")`: this DID is also
-    what miio_lan puts on the wire through response_dinfo(), which sends it as
-    int(str(did)). "+100000001" and "100_000_001" are both exactly the
-    production DID by the time the App sees them, and stripping zeros catches
-    neither. A planted dinfo.json is the whole threat here, so the spelling is
-    the attacker's to choose.
-    """
+    """Return publishable DID, withholding ``production.did`` while its gate is closed."""
     if not isinstance(info, dict):
         return None
     raw = info.get("did")
@@ -1494,7 +1103,7 @@ def _publishable_did(info: dict, *, log_refuse: bool = False) -> int | None:
 
 
 def _parse_priority(text: str) -> bytes:
-    """Three dotted octets, or b'' if `text` is not a priority."""
+    """Parse three dotted octets, or return ``b""``."""
     parts = text.split(".")
     if len(parts) != 3:
         return b""
@@ -1510,19 +1119,13 @@ def _parse_priority(text: str) -> bytes:
 
 
 def _priority_octets() -> bytes:
-    """local.priority as 3 bytes (160.0.0 -> a0 00 00), or the default."""
+    """Return 3-byte ``local.priority`` octets, or ``DEFAULT_PRIORITY_OCTETS``."""
     raw = _txt_value(get("local.priority", DEFAULT_VERSION)) or DEFAULT_VERSION
-    return _parse_priority(raw) or _parse_priority(DEFAULT_VERSION) or DEFAULT_PRIORITY_OCTETS
+    return _parse_priority(raw) or DEFAULT_PRIORITY_OCTETS
 
 
 def profile_blob(info: dict | None = None) -> bytes:
-    """23-byte vendor profile: prefix, DID u32be, mid, priority, tail.
-
-    Layout is prefix(5) | DID u32be(4) | mid(8) | priority(3) | tail(3)
-    with tail 10 00 02. DID 0 when identity has nothing publishable. Never
-    the production DID: _publishable_did withholds it, so offset 5 cannot
-    be 100000001 as big-endian.
-    """
+    """Build 23-byte vendor profile: prefix(5) | DID u32be(4) | mid(8) | priority(3) | tail(3)."""
     if info is None:
         info = _dinfo()
     did = _publishable_did(info, log_refuse=True) or 0
@@ -1537,13 +1140,8 @@ def profile_blob(info: dict | None = None) -> bytes:
 
 
 def txt_rdata() -> bytes:
-    """TXT rdata for the service instance: one profile=<std base64> string.
-
-    Live 202 publishes that shape (dns-sd shows profile=FAAAAAA…). ASCII
-    version=/did=/model=/bound= is not the vendor record and is not emitted.
-    The base64 is standard (not urlsafe) with padding, matching 202.
-    """
-    raw = _clamp_utf8(
+    """Encode TXT rdata as a single ``profile=<std base64>`` character-string."""
+    raw = mdns_wire.clamp_utf8(
         "profile=" + base64.b64encode(profile_blob()).decode("ascii"),
         _MAX_TXT_STRING,
     )
@@ -1552,53 +1150,37 @@ def txt_rdata() -> bytes:
     return bytes([len(raw)]) + raw
 
 
-# stat() fingerprint of the identity the TXT record was built from, so the
-# receive loop can notice a change without reading the store per query.
-# Guarded because run.py drives close() from another thread.
 _TXT_LOCK = threading.Lock()
 _TXT_KEY: tuple | None = None
 
 
-def _identity_key() -> tuple | None:
-    """(mtime_ns, size, inode) of both store files, or None when unknowable.
-
-    Same shape lan/miio_lan.py uses for the responder's own cache. None
-    means "cannot fingerprint" (a stand-in store without paths, in tests),
-    and the caller then rebuilds every time rather than going stale.
-    """
+def _stat_key(path: Path) -> tuple[int, int, int] | None:
     try:
-        paths = (STORE.dinfo_path, STORE.secrets_path, _gw_role_path())
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def _identity_key() -> tuple | None:
+    """Return ``(mtime_ns, size, ino)`` tuple for store files and ``gw_role``, or None."""
+    try:
+        dinfo_path = STORE.dinfo_path
+        secrets_path = STORE.secrets_path
     except AttributeError:
         return None
-    key = []
-    for path in paths:
-        try:
-            st = os.stat(path)
-        except OSError:
-            key.append(None)  # absent is a state too, and a stable one
-        else:
-            key.append((st.st_mtime_ns, st.st_size, st.st_ino))
-    return tuple(key)
+    return (_stat_key(dinfo_path), _stat_key(secrets_path), _stat_key(_gw_role_path()))
 
 
 def reset_txt_tracking() -> None:
-    """Forget which identity the TXT record was built from (tests)."""
+    """Clear cached TXT stat fingerprint (for tests)."""
     global _TXT_KEY
     with _TXT_LOCK:
         _TXT_KEY = None
 
 
 def refresh_txt(table: dict[tuple[str, int], bytes]) -> bool:
-    """Rebuild the TXT record if the identity changed. True when it did.
-
-    The answer table is built at startup and rebuilt dynamically whenever
-    identity/current/dinfo.json changes (for example via the identity panel).
-
-    Cheap on the hot path: two stat() calls per query, and the store is
-    only read when the fingerprint moved. A store that cannot be
-    fingerprinted is rebuilt every call, which is correct but not free;
-    that is the test/stand-in case, not the deployed one.
-    """
+    """Rebuild the TXT record in ``table`` when identity/role files change."""
     global _TXT_KEY
     key = _identity_key()
     with _TXT_LOCK:
@@ -1606,16 +1188,13 @@ def refresh_txt(table: dict[tuple[str, int], bytes]) -> bool:
             return False
     txt_keys = [k for k in table if k[1] == TYPE_TXT]
     if not txt_keys:
-        # Nothing identity-derived is published (miwifi-only, or the
-        # instance name was refused). Remember the fingerprint anyway so we
-        # do not re-stat the store for an answer we will never rebuild.
         with _TXT_LOCK:
             _TXT_KEY = key
         return False
     name = txt_keys[0][0]
     try:
         fresh = record(name, TYPE_TXT, txt_rdata())
-    except Exception as exc:  # noqa: BLE001 - a store error must not end the loop
+    except Exception as exc:
         log(f"txt refresh failed ({exc}); keeping the published record")
         return False
     changed = fresh != table.get((name, TYPE_TXT))
@@ -1627,21 +1206,14 @@ def refresh_txt(table: dict[tuple[str, int], bytes]) -> bool:
 
 
 def hardware_token(model: str = "") -> str:
-    """xiaomi.router.rd08 -> RD08. Last dotted segment, uppercased.
-
-    Non-alphanumerics are dropped: the token is spliced into a hostname label.
-    """
+    """Extract uppercased alphanumeric hardware token from ``model`` (e.g. ``RD08``)."""
     raw = model.strip() if isinstance(model, str) else ""
     token = _TOKEN_DROP_RE.sub("", (raw or DEFAULT_MODEL).rsplit(".", 1)[-1])
     return token[:_MAX_TOKEN].upper() or DEFAULT_TOKEN
 
 
 def miwifi_hostname(*, model: str = "", override: str | None = None) -> str:
-    """MiWiFi-{HW}-srv. Env MIWIFI_HOSTNAME, then lan_plane.miwifi_hostname, else model.
-
-    Always a single sanitized label, so an override carrying dots, spaces or
-    control characters cannot publish a name other than this box's own.
-    """
+    """Resolve sanitized ``MiWiFi-{HW}-srv`` label (env, ``hub.yaml``, or identity model)."""
     if override is None:
         override = os.environ.get("MIWIFI_HOSTNAME") or get("lan_plane.miwifi_hostname", "")
     name = _label(_strip_local(override))
@@ -1652,16 +1224,10 @@ def miwifi_hostname(*, model: str = "", override: str | None = None) -> str:
 
 
 def active_flags() -> tuple[bool, bool]:
-    """(_miot-central records, MiWiFi-{HW}-srv A). (False, False) = idle, no multicast.
-
-    miot follows lan_plane.mdns_miot_central and the offline floor only.
-    Mesh RE must not suppress a second hub instance.
-    """
+    """Return ``(include_miot, include_miwifi)``; ``(False, False)`` means idle."""
     if offline_mode():
         return False, False
-    miot = lanplane.open_gate(GATE)
-    miwifi = lanplane.open_gate(MIWIFI_GATE)
-    return miot, miwifi
+    return lanplane.open_gate(GATE), lanplane.open_gate(MIWIFI_GATE)
 
 
 def answers(
@@ -1671,14 +1237,7 @@ def answers(
     include_miwifi: bool = False,
     miwifi_host: str | None = None,
 ) -> dict[tuple[str, int], bytes]:
-    """Record table for the selected advertisements. Both flags false => empty (idle).
-
-    `ip` is validated rather than trusted: an address inet_aton() would reject,
-    or would read as a host other than the one configured, is replaced by the
-    checked advertise address, and an A record is omitted altogether when no
-    usable address exists. Names and the SRV port are resolved through the
-    sanitizers here, so the table can only ever hold publishable records.
-    """
+    """Build sanitized mDNS record table for enabled advertisement gates."""
     table: dict[tuple[str, int], bytes] = {}
     addr = advertisable(ip)
     if not addr and (include_miot or include_miwifi):
@@ -1699,21 +1258,14 @@ def answers(
             table[(SERVICE, TYPE_PTR)] = record(SERVICE, TYPE_PTR, encode_name(inst), flush=False)
             table[(inst, TYPE_SRV)] = record(inst, TYPE_SRV, srv)
             table[(inst, TYPE_TXT)] = record(inst, TYPE_TXT, txt_rdata())
-            # Own A is this box. Never A the live 中枢 hostname
-            # (production.mdns_host / XiaoQiang; its IP is
-            # central_host.resolve()): A XiaoQiang.local -> 206 stole
-            # family MQTT. 备 SRV names that hostname; 主 SRV names this
-            # box, so the own A is also the SRV target.
             own_host = host_name() or DEFAULT_HOSTNAME
-            central_label = production_host()
-            if rdata and own_host.lower() != central_label.lower():
+            central_label = production_host().lower()
+            own_lower = own_host.lower()
+            if rdata and own_lower != central_label:
                 own = f"{own_host}.local"
                 table[(own, TYPE_A)] = record(own, TYPE_A, rdata, flush=True)
-            if (
-                rdata
-                and target_host.lower() != central_label.lower()
-                and target_host.lower() != own_host.lower()
-            ):
+            target_lower = target_host.lower()
+            if rdata and target_lower != central_label and target_lower != own_lower:
                 table[(target, TYPE_A)] = record(target, TYPE_A, rdata, flush=True)
     if include_miwifi and rdata:
         name = f"{miwifi_hostname(override=miwifi_host)}.local"
@@ -1721,50 +1273,44 @@ def answers(
     return table
 
 
-_REPLY_LOOKUP_CACHE: tuple[int, dict[tuple[str, int], bytes]] | None = None
+_REPLY_LOOKUP_CACHE: tuple[dict[tuple[str, int], bytes], dict[tuple[str, int], bytes]] | None = None
 
 
-def reply_for(query: bytes, table: dict[tuple[str, int], bytes],
-              limiter: "RecordRateLimit | None" = None) -> bytes:
-    """The answer to one query, or b"" when we have nothing new to say.
-
-    `limiter` applies RFC 6762 §6 per record: a record already multicast
-    within the last second is left out, and a reply with nothing left in
-    it is not sent at all. Without one (the historical shape, still used
-    where the caller does its own accounting) every match is answered.
-    """
+def reply_for(
+    query: bytes,
+    table: dict[tuple[str, int], bytes],
+    limiter: RecordRateLimit | None = None,
+) -> bytes:
+    """Build mDNS response for ``query`` from ``table``, or ``b""`` if nothing applies."""
     global _REPLY_LOOKUP_CACHE
-    if len(query) < 12 or not table:
+    query_len = len(query)
+    if query_len < 12 or not table:
         return b""
-    # Bound the questions we walk; a 4 KiB datagram cannot hold more anyway.
-    qdcount = min(struct.unpack(">H", query[4:6])[0], 64)
-    if qdcount == 0:
+    flags, qdcount = struct.unpack_from(">HH", query, 2)
+    if (flags & 0x8000) or qdcount == 0:
         return b""
-    flags = struct.unpack(">H", query[2:4])[0]
-    if flags & 0x8000:  # a response, not a question
-        return b""
-    tid = id(table)
+    qdcount = min(qdcount, 64)
     cached_l = _REPLY_LOOKUP_CACHE
-    if cached_l is not None and cached_l[0] == tid and len(cached_l[1]) == len(table):
+    if cached_l is not None and cached_l[0] == table:
         lookup = cached_l[1]
     else:
         lookup = {(n.lower(), t): rec for (n, t), rec in table.items()}
-        _REPLY_LOOKUP_CACHE = (tid, lookup)
+        _REPLY_LOOKUP_CACHE = (dict(table), lookup)
     body_parts: list[bytes] = []
     count = 0
     off = 12
     answered: set[tuple[str, int]] = set()
     for _ in range(qdcount):
         name, off = decode_name(query, off)
-        if off + 4 > len(query):
+        if off + 4 > query_len:
             break
-        qtype, _qclass = struct.unpack(">HH", query[off:off + 4])
+        qtype, _qclass = struct.unpack_from(">HH", query, off)
         off += 4
-        wants = [qtype] if qtype != TYPE_ANY else [TYPE_PTR, TYPE_SRV, TYPE_TXT, TYPE_A]
+        name_lower = name.lower()
+        wants = _ANY_TYPES if qtype == TYPE_ANY else (qtype,)
         for want in wants:
-            key = (name.lower(), want)
+            key = (name_lower, want)
             rec = lookup.get(key)
-            # A repeated question inside one datagram is answered once.
             if not rec or key in answered:
                 continue
             if limiter is not None and not limiter.allow(key):
@@ -1772,41 +1318,24 @@ def reply_for(query: bytes, table: dict[tuple[str, int], bytes],
             answered.add(key)
             body_parts.append(rec)
             count += 1
-    extra_parts: list[bytes] = []
-    extra_n = 0
-    if count:
-        miot_hit = any(
-            typ in (TYPE_PTR, TYPE_SRV, TYPE_TXT) and "_miot-central" in name
-            for name, typ in answered
-        )
-        if miot_hit:
-            for key, rec in lookup.items():
-                _n, typ = key
-                if key in answered or typ not in (TYPE_SRV, TYPE_TXT, TYPE_A):
-                    continue
-                if limiter is not None and not limiter.allow(key):
-                    continue
-                answered.add(key)
-                extra_parts.append(rec)
-                extra_n += 1
     if not count:
         return b""
+    extra_parts: list[bytes] = []
+    extra_n = 0
+    if any(typ in _MIOT_TRIGGER_TYPES and "_miot-central" in name for name, typ in answered):
+        for key, rec in lookup.items():
+            if key in answered or key[1] not in _EXTRA_TYPES:
+                continue
+            if limiter is not None and not limiter.allow(key):
+                continue
+            answered.add(key)
+            extra_parts.append(rec)
+            extra_n += 1
     return struct.pack(">HHHHHH", 0, 0x8400, 0, count, 0, extra_n) + b"".join(body_parts) + b"".join(extra_parts)
 
 
-GATE_ROLE_MAX_AGE_S = 45.0
 def central_gate_why() -> str:
-    """Why the _miot-central records must not be served now, or "" when they may.
-    The factory publishes the service only from a level that runs the central
-    plane, and a backup stands down when it is not one. Here that means all of:
-      * a fresh heartbeat (the observer's 45 s file) from production.host, so a
-        primary is visible;
-      * the gw_role file reads exactly `secondary`, so gw_runlevel auto has
-        accepted this box as a backup (unbind, bind, none and blocked-primary
-        all withhold the records);
-      * that file was written within GATE_ROLE_MAX_AGE_S. gw_runlevel rewrites
-        it on every 15 s auto tick, so a stopped container closes the gate.
-    """
+    """Return reason ``_miot-central`` must be withheld, or ``""`` when servable."""
     ip = seen_fresh(production_seen_path())
     want = production_ip()
     if not ip or not want or ip != want:
@@ -1825,33 +1354,43 @@ def central_gate_why() -> str:
     if role != "secondary":
         return f"gw_role is {role or 'empty'!r}, not 'secondary'"
     return ""
+
+
 def central_gate_open() -> bool:
     return not central_gate_why()
+
+
 def miot_keys(table: dict[tuple[str, int], bytes]) -> frozenset:
-    """Keys of `table` that belong to _miot-central: everything but the MiWiFi A."""
+    """Return keys of ``table`` belonging to ``_miot-central`` (excluding MiWiFi A)."""
     wifi = f"{miwifi_hostname()}.local".lower()
     return frozenset(k for k in table if k[1] != TYPE_A or k[0].lower() != wifi)
+
+
 def _with_ttl(rec: bytes, ttl: int) -> bytes:
-    """`rec` (an encoded resource record) with its TTL field replaced."""
+    """Return encoded resource record ``rec`` with TTL replaced by ``ttl``."""
     _name, off = decode_name(rec, 0)
     if off + 10 > len(rec):
         return rec
     return rec[:off + 4] + struct.pack(">I", ttl) + rec[off + 8:]
+
+
 def goodbye(table: dict[tuple[str, int], bytes]) -> bytes:
-    """RFC 6762 §10.1 goodbye: the same records announced with TTL 0."""
+    """Build RFC 6762 §10.1 goodbye packet (TTL 0) for ``table``."""
     return announcement({k: _with_ttl(v, 0) for k, v in table.items()})
+
+
 _GOODBYE = b""
 _GOODBYE_LOCK = threading.Lock()
+
+
 def _arm_goodbye(payload: bytes) -> None:
     global _GOODBYE
     with _GOODBYE_LOCK:
         _GOODBYE = payload
+
+
 def send_goodbye(sock) -> bool:
-    """Multicast the armed goodbye once. True when it went out.
-    Armed while the _miot-central records are being served, so every way out
-    (the gate closing, close() from run.py, the loop ending) withdraws them
-    instead of leaving caches to keep the record for TTL seconds.
-    """
+    """Multicast the armed goodbye packet once and clear it."""
     global _GOODBYE
     with _GOODBYE_LOCK:
         payload, _GOODBYE = _GOODBYE, b""
@@ -1863,8 +1402,10 @@ def send_goodbye(sock) -> bool:
         log(f"goodbye not sent: {exc}")
         return False
     return True
+
+
 def holddown_s(flaps: int) -> float:
-    """Hold-down after the `flaps`-th withdrawal: 5 min, doubling, capped at 1 h."""
+    """Compute exponential withdrawal hold-down in seconds (5 min..1 h)."""
     return min(HOLDDOWN_MIN_S * (2 ** max(0, flaps - 1)), HOLDDOWN_MAX_S)
 
 
@@ -1875,15 +1416,8 @@ def announcement(table: dict[tuple[str, int], bytes]) -> bytes:
     return struct.pack(">HHHHHH", 0, 0x8400, 0, len(recs), 0, 0) + b"".join(recs)
 
 
-def _announce_txt(sock, table: dict[tuple[str, int], bytes],
-                  limiter: "RecordRateLimit") -> bool:
-    """Multicast the current TXT record on its own. True when it went out.
-
-    Only the TXT record: the SRV, PTR and A records did not change, and
-    re-sending them would spend their budget for nothing. Returns False
-    when the per-record budget is not there yet — the record is already
-    updated in `table`, so the next query answers with it regardless.
-    """
+def _announce_txt(sock, table: dict[tuple[str, int], bytes], limiter: RecordRateLimit) -> bool:
+    """Multicast the updated TXT record alone if permitted by ``limiter``."""
     keys = [k for k in table if k[1] == TYPE_TXT]
     if not keys or not limiter.allow(keys[0]):
         return False
@@ -1910,7 +1444,7 @@ def _idle_why() -> str:
 
 
 def _park() -> None:
-    """Idle until close(): no socket, no multicast membership, no answers."""
+    """Idle until ``close()`` without opening a socket."""
     while not _CLOSED.wait(ROLE_LEASE_REFRESH_S):
         refresh_role_lease()
 
@@ -1929,34 +1463,7 @@ USAGE = """usage: mdns_advertise.py   (takes no arguments)
 
 
 def argless(argv, prog: str, usage: str):
-    """None to go on running, or the exit status for an argv we will not run.
-
-    These two workers took no arguments and read none either, so every word on
-    the command line was dropped and `main()` ran anyway. That is worse here
-    than in the scripts the same guard was added to, because what "ran anyway"
-    means is a socket:
-
-      * `python3 lan/miio_lan.py --help` bound udp/54321 and served the miio
-        responder until it was killed, and
-      * `python3 lan/mdns_advertise.py --help` printed the gate refusal and
-        then parked forever in _park().
-
-    Neither ever answered the question that was asked, and the first one is
-    the case scripts/xh's help comment is about: help must never dispatch.
-    A typo behaves identically, and both of these are operator-facing entry
-    points — scripts/lan.sh and lan/run.py are not the only ways in, which is
-    the same reason lan/miio_probe.py re-checks a gate scripts/lan.sh has
-    already checked.
-
-    argv is None for the two callers that legitimately pass nothing: the
-    thread target in lan/run.py and the tests. Only the `__main__` block hands
-    over sys.argv, so a test runner's own flags cannot be read as ours.
-
-    Repeated in lan/miio_lan.py rather than shared: these two are sibling
-    workers that run.py imports independently, and coupling one's argument
-    check to the other's importability would make a broken env var read by one
-    module's body into a usage error from the other.
-    """
+    """Handle ``-h/--help/help`` (0) or unexpected CLI args (2); return None to run."""
     if argv is None:
         return None
     try:
@@ -1965,15 +1472,12 @@ def argless(argv, prog: str, usage: str):
         args = []
     if not args:
         return None
-    # write_line(), not a bare write: these are the last thing this process
-    # does before returning a status it documents, and a sink that has gone
-    # replaced that status with a traceback and a 1. See loglimit.write_line().
     if len(args) == 1 and args[0] in _HELP_WORDS:
         write_line(sys.stdout, usage + "\n")
         return 0
     write_line(
         sys.stderr,
-        f"{prog}: unexpected argument {args[0]!r} (this takes none)\n{usage}\n"
+        f"{prog}: unexpected argument {args[0]!r} (this takes none)\n{usage}\n",
     )
     return 2
 
@@ -1990,20 +1494,11 @@ def main(argv: list[str] | None = None) -> int:
     status = argless(argv, "mdns_advertise.py", USAGE)
     if status is not None:
         return status
-    # Claimed before anything is bound, and before the gates are even read: a
-    # second advertiser publishing the same profile mid is not a duplicate
-    # record, it is the family's gateways going blind. claim_role() is the one
-    # answer for both pid namespaces (a host process and the compose observer
-    # cannot see each other's pids, which is what the lease is for), so the
-    # check has to be here rather than in whichever caller remembered it.
     why = claim_role(observer_mode())
     if why:
         log(why)
         if __name__ == "__main__":
             raise SystemExit(1)
-        # Imported, so the caller is lan/run.py's supervisor thread: parking
-        # keeps the worker alive and quiet until close() rather than returning
-        # into a restart loop for a role another process already holds.
         _park()
         return 1
     try:
@@ -2014,8 +1509,6 @@ def main(argv: list[str] | None = None) -> int:
 
 def _main_claimed() -> int:
     if observer_mode():
-        # Observing the live 中枢 and building local advertisements are mutually
-        # exclusive; the observer path never reaches answers().
         observe_production()
         return 0
     miot, miwifi = active_flags()
@@ -2025,18 +1518,15 @@ def _main_claimed() -> int:
     ip = local_ip()
     table = answers(ip, include_miot=miot, include_miwifi=miwifi)
     if not table:
-        # Every requested record was refused by validation (see the log above);
-        # binding :5353 to answer nothing would be worse than staying idle.
         log("nothing publishable after validating instance/host/ip; not joining multicast")
         _park()
         return 0
-    # The _miot-central records follow the factory lifecycle (central_gate_why):
-    # they are served only while production.host is a visible primary and this
-    # box is an accepted `secondary`. The MiWiFi A is not part of that.
     miot_set = miot_keys(table)
     miwifi_only = {k: v for k, v in table.items() if k not in miot_set} if miot_set else table
+
     def served() -> dict[tuple[str, int], bytes]:
         return table if (not miot_set or gate_open) else miwifi_only
+
     gate_open = False
     if miot_set:
         why_closed = central_gate_why()
@@ -2045,30 +1535,24 @@ def _main_claimed() -> int:
             log(f"_miot-central withheld: {why_closed}")
     published = {name for (name, _rtype) in table}
     parts: list[str] = []
-    if miot and instance_name():
+    inst_name = instance_name() if miot else ""
+    if inst_name:
         parts.append(
-            f"{instance_name()}.{SERVICE} SRV {srv_target()}.local:{srv_port()} "
+            f"{inst_name}.{SERVICE} SRV {srv_target()}.local:{srv_port()} "
             f"(A {ip} only if not 主 hostname) — {lanplane.risk(GATE)}"
         )
-    if miwifi and f"{miwifi_hostname()}.local" in published:
-        parts.append(f"{miwifi_hostname()}.local A -> {ip} — {lanplane.risk(MIWIFI_GATE)}")
+    if miwifi:
+        wifi_name = miwifi_hostname()
+        if f"{wifi_name}.local" in published:
+            parts.append(f"{wifi_name}.local A -> {ip} — {lanplane.risk(MIWIFI_GATE)}")
     log("advertising " + "; ".join(parts))
     if _CLOSED.is_set():
-        # A stop signal that arrives while this worker is still starting must
-        # not leave :5353 bound with a multicast membership and nobody left to
-        # serve it. close() only releases the socket it was handed, so one
-        # registered *after* it ran is one it never saw: run.py's join then
-        # waited out its whole timeout on a worker parked in recvfrom, and the
-        # container held the group membership until SIGKILL. lan/miio_lan.py
-        # main() has had this check; this worker did not.
         log("stop requested before bind; no socket opened")
         return 0
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     _register(sock)
     try:
         if _CLOSED.is_set():
-            # And close() can land in the window between that check and the
-            # register, which is the same miss one instruction later.
             log("stop requested during bind; releasing the socket")
             return 0
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -2079,49 +1563,49 @@ def _main_claimed() -> int:
         except OSError as exc:
             log(f"bind :{MPORT} failed: {exc}")
             raise SystemExit(1) from exc
-        # Join on the advertise IP when it is bound; otherwise INADDR_ANY.
-        # The A record still publishes local.host (.206), not the membership address.
         membership = ip
         try:
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
-                            socket.inet_aton(GROUP) + socket.inet_aton(membership))
+            sock.setsockopt(
+                socket.IPPROTO_IP,
+                socket.IP_ADD_MEMBERSHIP,
+                socket.inet_aton(GROUP) + socket.inet_aton(membership),
+            )
         except OSError as exc:
             membership = "0.0.0.0"
             log(f"multicast join {ip} failed ({exc}); joining {membership}")
             try:
-                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
-                                socket.inet_aton(GROUP) + socket.inet_aton(membership))
+                sock.setsockopt(
+                    socket.IPPROTO_IP,
+                    socket.IP_ADD_MEMBERSHIP,
+                    socket.inet_aton(GROUP) + socket.inet_aton(membership),
+                )
             except OSError as fallback_exc:
                 log(f"multicast join {membership} failed: {fallback_exc}")
                 raise SystemExit(1) from fallback_exc
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
-        # Wake at 1s when gating _miot-central._tcp, else 5s on MiWiFi-only hosts.
         sock.settimeout(1.0 if miot_set else 5.0)
         limiter = RecordRateLimit()
         if gate_open:
             _arm_goodbye(goodbye({k: v for k, v in table.items() if k in miot_set}))
-        for _ in range(3):  # standard startup announcements
-            announce = announcement(served())
+        served_table = served()
+        announce = announcement(served_table)
+        for _ in range(3):
             if announce:
                 try:
                     sock.sendto(announce, (GROUP, MPORT))
                 except OSError as exc:
-                    if sock.fileno() < 0:  # close() raced the startup window
+                    if sock.fileno() < 0:
                         log("socket closed; exiting")
                         return 0
                     log(f"announce failed: {exc}")
                 else:
-                    # These went to the group too, so they count against the
-                    # per-record budget a query would otherwise spend now.
-                    limiter.mark(served())
+                    limiter.mark(served_table)
             if _CLOSED.wait(1):
                 log("socket closed; exiting")
                 return 0
         errors = 0
         txt_checked_at = 0.0
         gate_checked_at = _mono()
-        # Hold-down state (see HOLDDOWN_MIN_S). published_at is when the
-        # records last went out, None while they are withheld.
         flaps = 0
         holddown_until = 0.0
         held_logged = False
@@ -2129,8 +1613,6 @@ def _main_claimed() -> int:
         srv_buf = bytearray(4096)
         srv_view = memoryview(srv_buf)
         use_srv_recv_into = isinstance(sock, _REAL_SOCKET_TYPE)
-        # Loop on _CLOSED so a close() wakeup landing between recvfrom() and
-        # fd teardown exits cleanly instead of answering an empty datagram.
         while not _CLOSED.is_set():
             refresh_role_lease()
             try:
@@ -2152,15 +1634,9 @@ def _main_claimed() -> int:
                 if errors >= 5:
                     log("too many consecutive recv errors; exiting")
                     raise SystemExit(1) from exc
-                # Waited on the stop event rather than slept: a stop that
-                # lands inside the backoff is otherwise dead time on the way
-                # out, with the container's grace period already running.
                 if _CLOSED.wait(0.2):
                     break
                 continue
-            # Re-read the gate at most once per RECORD_MIN_INTERVAL, on timeouts
-            # as well as datagrams. open -> closed withdraws the records with a
-            # TTL 0 goodbye; closed -> open announces them again.
             now = _mono()
             if miot_set and now - gate_checked_at >= RECORD_MIN_INTERVAL:
                 gate_checked_at = now
@@ -2187,7 +1663,8 @@ def _main_claimed() -> int:
                     else:
                         gate_open = True
                         published_at = now
-                        announce = announcement({k: v for k, v in table.items() if k in miot_set})
+                        miot_records = {k: v for k, v in table.items() if k in miot_set}
+                        announce = announcement(miot_records)
                         gone = False
                         for n in range(REANNOUNCE_COUNT):
                             try:
@@ -2205,23 +1682,10 @@ def _main_claimed() -> int:
                         if gone:
                             log("socket closed; exiting")
                             break
-                        _arm_goodbye(goodbye({k: v for k, v in table.items() if k in miot_set}))
+                        _arm_goodbye(goodbye(miot_records))
                         log("_miot-central published: production.host is a visible primary and this box is secondary")
             if data is None:
                 continue
-            # RFC 6762 §8.4: a record that changed has to be announced, not
-            # just served on the next query — a resolver holds the old TXT
-            # for up to TTL seconds. The limiter still applies, so a
-            # flapping dinfo.json cannot turn into a multicast flood.
-            #
-            # Checked at most once per RECORD_MIN_INTERVAL because this loop
-            # wakes for every datagram 224.0.0.251 carries — other hosts'
-            # announcements, queries for names we do not hold, a peer looping
-            # requests — and refresh_txt() stats both store files each time.
-            # That made the syscall rate against identity/current the
-            # segment's to choose rather than ours. Nothing is published any
-            # later for it: the re-announcement it feeds already waits on the
-            # same per-record budget.
             now = time.monotonic()
             if now - txt_checked_at >= RECORD_MIN_INTERVAL:
                 txt_checked_at = now
@@ -2236,8 +1700,6 @@ def _main_claimed() -> int:
             try:
                 sock.sendto(out, (GROUP, MPORT))
             except OSError as exc:
-                # One failed answer (interface down, EMSGSIZE) must not end the
-                # loop for every other querier.
                 if sock.fileno() < 0:
                     log("socket closed; exiting")
                     break
@@ -2249,30 +1711,9 @@ def _main_claimed() -> int:
     finally:
         _register(None)
         _close_reflect()
-        # Withdraw whatever is still being served before the socket goes (a
-        # close() from run.py has already sent it and cleared the payload).
         send_goodbye(sock)
         sock.close()
-        # After the socket is down so the count is final: query_log logs a line
-        # per query off the multicast group, whose volume is decided by whatever
-        # else is on the LAN, and the last window's count is the only record of
-        # how loud it got.
         flush_all()
-    # The one path out of this function that had no return, and the only one
-    # that gets here having actually advertised: the receive loop ends when
-    # close() sets _CLOSED, when the fd goes away under it, or on a
-    # KeyboardInterrupt caught above. All three are an orderly stop, so 0 —
-    # the same answer the five early returns above give, and the same one
-    # lan/miio_lan.py main() gives after its own serve() returns.
-    #
-    # `-> int` was therefore false for the deployed path. It survived because
-    # of two accidents: lan/run.py uses this as a thread target and discards
-    # the value, and SystemExit(None) happens to exit 0, so the `__main__`
-    # block below reported the right status for the wrong reason. Neither
-    # covers a caller that reads the number — scripts/status.sh already runs
-    # this module's siblings for their exit codes — and a stop path whose
-    # success depends on None and 0 being interchangeable is one instruction
-    # away from reporting a clean shutdown as a failure.
     return 0
 
 
@@ -2280,24 +1721,21 @@ def _term(_signum, _frame):
     raise KeyboardInterrupt
 
 
-def run_as_script(argv: list[str] | None) -> int:
-    """main() for `python -m lan.mdns_advertise`, with SIGTERM = a clean stop.
+def _set_signal(sig: int, handler, old: dict | None = None) -> None:
+    try:
+        prev = signal.signal(sig, handler)
+    except (OSError, ValueError, TypeError):
+        return
+    if old is not None:
+        old[sig] = prev
 
-    lan/mac_run.py stops this child with killpg(SIGTERM). With the default
-    disposition that kills the process outright, so neither close() nor the
-    `finally` in main() could send the TTL 0 goodbye and the 0x04 record sat in
-    LAN caches for TTL seconds. Raising KeyboardInterrupt (which main() already
-    turns into an orderly stop) takes no lock inside the handler, unlike
-    close(), which could deadlock against the lock the interrupted frame holds.
-    The sidecar copy runs as a thread and is stopped by close() instead.
-    """
+
+def run_as_script(argv: list[str] | None) -> int:
+    """Entrypoint for ``python -m lan.mdns_advertise``; turns SIGTERM into clean stop."""
     old = {}
     if threading.current_thread() is threading.main_thread():
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            try:
-                old[sig] = signal.signal(sig, _term)
-            except (OSError, ValueError):
-                pass
+        _set_signal(signal.SIGTERM, _term, old)
+        _set_signal(signal.SIGINT, _term, old)
     try:
         return main(argv)
     except KeyboardInterrupt:
@@ -2305,10 +1743,7 @@ def run_as_script(argv: list[str] | None) -> int:
         return 0
     finally:
         for sig, handler in old.items():
-            try:
-                signal.signal(sig, handler)
-            except (OSError, ValueError, TypeError):
-                pass
+            _set_signal(sig, handler)
 
 
 if __name__ == "__main__":

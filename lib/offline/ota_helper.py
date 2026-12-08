@@ -12,8 +12,8 @@ for _p in (_FILE_ROOT, _LIB, _OT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from offline import store  # noqa: E402
-import safeio  # noqa: E402
+from offline import store
+import safeio
 
 _XZ_MAGIC = b"\xfd7zXZ\x00"
 _MAX_OTA_BYTES = 256 * 1024 * 1024
@@ -22,16 +22,8 @@ _STAGED_XZ_CACHE: dict[str, tuple[tuple[int, int, int] | None, bool]] = {}
 
 
 def _reg_sig(path: Path) -> tuple[int, int, int] | None:
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return None
-    if os.path.islink(path) or st.st_size < 0:
-        return None
-    import stat as _stat
-    if not _stat.S_ISREG(st.st_mode):
-        return None
-    return (st.st_ino, st.st_mtime_ns, st.st_size)
+    sig = store._stat_sig(path)
+    return None if sig is None or sig[0] == -1 or sig[2] < 0 else sig
 
 
 def _rootfs_dir(rootfs: Path | None = None) -> Path:
@@ -138,7 +130,7 @@ def trigger_local_ota(
     ext = _external_dir(external_dir, data_dir=base)
     ext.mkdir(parents=True, exist_ok=True)
 
-    import centralctl_peer  # noqa: E402
+    import centralctl_peer
 
     centralctl_peer.write_request("/data/ota_package.tar.xz", dest=ext / "ota-apply.request")
     return {"code": 0, "status": "scheduled", "pack_version": read_pack_version(rootfs)}

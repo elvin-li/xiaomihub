@@ -1,23 +1,14 @@
 #!/usr/bin/env python3
 """Single Mac-side process supervising all host workers under one pidfile.
 
-Compose's lan/run.py is PID 1 in the VM. This is the same shape on the Mac:
-a parent that owns children, reconciles them against hub.yaml lan_plane
-gates, and forwards SIGTERM/SIGINT. One pidfile (data/local/xh-mac.pid),
-one log (data/log/xh-mac.log via the caller's redirect). Modes `all`
-(`xh mesh up`) and `observe` (heartbeat only; does not advertise this box).
-
-A child whose gate is closed is not started. A child that exits is
-restarted with backoff; restart lines and child stdout go through
-RateLimitedLog so a bind failure cannot fill the disk. On start, leftover
-per-worker pidfiles from the pre-supervisor scripts are SIGTERM'd so they
-cannot hold :5353 or :54321 beside this process.
-
-The pidfile/lease is the helper lan/mdns_advertise.py already has. A second
-implementation would be how two copies both thought they owned the box.
+Owns child workers, reconciles them against ``hub.yaml`` ``lan_plane`` gates,
+restarts exits with backoff, and forwards SIGTERM/SIGINT under one pidfile
+(``data/local/xh-mac.pid``) and one log (``data/log/xh-mac.log``). Modes
+``all`` (``xh mesh up``) and ``observe`` (heartbeat only).
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import signal
 import subprocess
@@ -27,37 +18,33 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-
-def _env_dir(name: str) -> str:
-    return (os.environ.get(name) or "").strip()
-
-
-def repo_root() -> Path:
-    raw = _env_dir("XIAOMIHUB_ROOT")
-    if raw:
-        return Path(raw)
-    return Path(__file__).resolve().parents[1]
-
-
-ROOT = repo_root()
+_BASE_ROOT = Path(__file__).resolve().parents[1]
+_INIT_ROOT = Path((os.environ.get("XIAOMIHUB_ROOT") or "").strip() or _BASE_ROOT)
 _LAN = Path(__file__).resolve().parent
-for _p in (ROOT / "lib", ROOT, _LAN):
+for _p in (_INIT_ROOT / "lib", _INIT_ROOT, _LAN):
     s = str(_p)
     if s and s not in sys.path:
         sys.path.insert(0, s)
 
-import lanplane  # noqa: E402
-from hubconf import get  # noqa: E402
-from loglimit import RateLimitedLog, flush_all, write_line  # noqa: E402
-import mdns_advertise  # noqa: E402
+import lanplane
+import mdns_advertise
+import safeio
+from hubconf import get
+from loglimit import RateLimitedLog, flush_all, write_line
+
+
+def repo_root() -> Path:
+    return safeio.repo_root(_BASE_ROOT)
+
+
+ROOT = repo_root()
 
 PID_NAME = "xh-mac.pid"
 PID_ENV = "XH_MAC_PIDFILE"
 MODE_ALL = "all"
 MODE_OBSERVE = "observe"
 MODES = frozenset({MODE_ALL, MODE_OBSERVE})
-# Legacy per-worker pidfiles reaped on `all` so upgrades cannot leave stray
-# python processes holding :5353 / :54321 / :18883 beside this supervisor.
+# Leftover per-worker pidfiles reaped on `all` so nothing else holds :5353/:54321/:18883.
 LEGACY_PIDFILES = (
     "mesh-up.pid",
     "central-pass.pid",
@@ -66,8 +53,7 @@ LEGACY_PIDFILES = (
     "miio-pass.pid",
     "prod-splice.pid",
 )
-# observe must not reap prod-splice / meshctl / advertiser: `xh up` starts
-# splice then observe, and killing splice here would drop the VM MQTT path.
+# `observe` leaves prod-splice / meshctl / advertiser untouched (`xh up` runs both).
 OBSERVE_REAP = ("mdns-observer.pid",)
 REFLECT_TO = "192.168.139.2"
 REFLECT_PORT = "15353"
@@ -76,16 +62,10 @@ BACKOFF_CAP_S = 30.0
 BACKOFF_RESET_AFTER_S = 10.0
 CHILD_STOP_S = 5.0
 POLL_S = 1.0
-# Tighter than RateLimitedLog's 20/60: one child looping "bind failed" is
-# what filled data/log/mdns-advertise.log to 600 KB of one repeated line.
+# Tighter than RateLimitedLog's 20/60 default to cap repeated bind-failure floods.
 CHILD_LOG_BURST = 8
 CHILD_LOG_WINDOW_S = 60.0
-# One line of a child's stdout. These are the workers' own log lines, and the
-# workers already bound them -- miio_lan._MAX_LOG_FIELD is 64, mesh_icons'
-# _MAX_LOG_LINE is 160 -- so this is far past anything they emit. It is here for
-# the child that is not one of them: a vendor binary writing bytes with no
-# newline would otherwise make readline() grow the pump's buffer without end,
-# and with it the pump emits chunks rather than holding the lot.
+# Bound readline() per child stdout line in case a binary writes without newlines.
 CHILD_LOG_LINE_MAX = 64 * 1024
 
 
@@ -95,7 +75,7 @@ def log(msg: str) -> None:
 
 
 def pidfile_path(root: Path | None = None) -> Path:
-    raw = _env_dir(PID_ENV)
+    raw = (os.environ.get(PID_ENV) or "").strip()
     if raw:
         return Path(raw)
     base = root if root is not None else repo_root()
@@ -118,10 +98,8 @@ class ChildSpec:
     extra_env: tuple[tuple[str, str], ...] = ()
 
 
-# Exact gates from scripts/mesh-up.sh start_* bodies. central-pass is
-# inverted: mesh-up skipped it when mosquitto_18883 was open (local broker
-# owns :18883). prod-splice had no lan_plane gate there; it lived in up.sh
-# and is taken over here so reaping its pidfile does not drop the splice.
+# Matches mesh-up.sh gates: central-pass runs unless mosquitto_18883 is open;
+# prod-splice runs unconditionally in mode `all`.
 CHILDREN: tuple[ChildSpec, ...] = (
     ChildSpec(
         name="meshctl",
@@ -218,11 +196,9 @@ def reap_legacy(
             else:
                 signalled.append(pid)
         for target in (path, mdns_advertise._lease_path(path)):
-            try:
+            with contextlib.suppress(OSError):
                 if target.is_symlink() or target.exists():
                     target.unlink()
-            except OSError:
-                pass
     return signalled
 
 
@@ -363,10 +339,8 @@ def _install_signal_handlers(stop: threading.Event) -> None:
         stop.set()
 
     for sig in (signal.SIGTERM, signal.SIGINT):
-        try:
+        with contextlib.suppress(ValueError, OSError):
             signal.signal(sig, _handler)
-        except (ValueError, OSError):
-            pass
 
 
 def _supervise(
@@ -537,7 +511,7 @@ def run(mode: str, *, stop: threading.Event | None = None) -> int:
     rc = 0
     try:
         rc = _supervise(states, mode, halt, root)
-    except Exception as exc:  # noqa: BLE001 - parent must not traceback
+    except Exception as exc:
         log(f"supervisor failed: {exc.__class__.__name__}: {exc}")
         rc = 1
     finally:
@@ -546,13 +520,7 @@ def run(mode: str, *, stop: threading.Event | None = None) -> int:
                 _stop_proc(state.proc, state.spec.name)
                 state.proc = None
         _release_supervisor(path)
-        # After the children are stopped and the lease released, so the counts
-        # are final: each child's restart lines and stdout go through its own
-        # RateLimitedLog, and a child looping "bind failed" is exactly the flood
-        # the limiter exists for -- the last window's suppressed count is the
-        # size of it, which is the number an operator reading the log after a
-        # supervisor that died needs and the only one the burst lines do not
-        # carry.
+        # Flush after stopping children so final suppressed counts are emitted.
         flush_all()
     log(f"exit {rc}")
     return rc
@@ -576,15 +544,9 @@ USAGE = """usage: python3 -m lan.mac_run all|observe|status
 
 
 def main(argv: list[str] | None = None) -> int:
-    # argv is None for a caller that legitimately passes nothing, and only the
-    # `__main__` block hands over sys.argv -- so this is never read as taking a
-    # test runner's own flags for a mode.
+    # Only __main__ passes sys.argv[1:] so direct callers default cleanly to empty args.
     args = [] if argv is None else [str(word) for word in argv]
-    # write_line(), not the bare sys.stderr.write these three were: usage is the
-    # last thing this process does before returning a status it documents, so a
-    # sink that has gone replaced that status with a traceback and a 1. And
-    # `--help` answered on stderr, which is not where help says anything --
-    # lib/test_xh_help.py reads stdout and requires stderr to be empty.
+    # write_line avoids broken-pipe tracebacks; help goes to stdout with empty stderr.
     if not args:
         write_line(sys.stderr, f"lan.mac_run: no mode given\n{USAGE}")
         return 2

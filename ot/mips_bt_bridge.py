@@ -2,32 +2,13 @@
 """Native 64-bit Python HyperConnect (MIPS) BLE/Mesh Gateway bridge.
 
 Bridges `ot/ble_gateway.py` onto the local `central_software_pack` MIPS MQTT
-bus (`/opt/miot_rootfs/tmp/mosquitto.sock`) inside the existing `select()` loop
-with zero extra processes and zero extra threads:
-
-  - Secondary mode (`role == 2`, connected to a Primary HyperConnect hub):
-      * Registers this gateway with Primary `bt_service` via
-        `master/bt/rpcReq` -> `local.gateway_info_report` (`gateway_flag` as
-        unsigned integer `1`/`0`, matching official `miio_bt`).
-      * Dual-forwards `_sync.ble_keep_alive`, `_sync.ble_dev_offline`,
-        `_async.ble_event`, `_sync.ble_mesh_keep_alive`,
-        `_sync.ble_mesh_offline`, `properties_changed`, and `event_occured` to
-        `master/bt/rpcReq` so Primary's `bt_service_nwk.db` (`network_map`)
-        tracks this gateway's BLE/Mesh children and Mi Home's 澎湃智联 → 蓝牙网关
-        displays them alongside other gateways.
-      * Handles Primary downlinks on `local/btGw/rpcReq`
-        (`local.bt_gateway_status`, `local.gateway_role_change`,
-        `local.bt_ble_demote`, `local.ble_dev_info_changed`,
-        `miIO.get_subdev_list`, `miIO.check_subdev_list`, gateway status/enable,
-        and Mesh control RPCs) and multi-gateway `filter` ACKs on
-        `local/bt/rpcAckGw`.
-  - Primary mode (`role == 1`, fallback when this hub is Primary):
-      * Answers `appMsg_service` `BTGWClient` (`local/bt/getServiceReady`,
-        `local/bt/getServiceStatus`, `local/bt/getDevList`), emits
-        `local/bt/serviceReady`, `local/bt/devOnline`, `local/bt/devOffline`,
-        and `local/bt/devMsg`, and accepts Secondary reports on `local/bt/rpcReq`.
-  - Pure-native sidecar mode (no `/opt/miot_rootfs/tmp/mosquitto.sock`):
-      * Idles silently with backoff and zero socket churn.
+bus (`/opt/miot_rootfs/tmp/mosquitto.sock`) inside the existing `select()` loop:
+  - Secondary (`role == 2`): registers via `master/bt/rpcReq`, forwards
+    BLE/Mesh keepalives/events/offline reports, and handles `local/btGw/rpcReq`.
+  - Primary (`role == 1`): serves `local/bt/{getServiceReady,getServiceStatus,
+    getDevList}`, emits `local/bt/{serviceReady,devOnline,devOffline,devMsg}`,
+    and tracks Secondary reports on `local/bt/rpcReq`.
+  - Pure-native sidecar: idles with backoff when the MIPS socket is absent.
 """
 from __future__ import annotations
 
@@ -47,15 +28,15 @@ for _p in (ROOT / "lib", ROOT / "ot", ROOT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from loglimit import RateLimitedLog, flush_all, write_line  # noqa: E402
-from net import tcp_splice  # noqa: E402
-from wire.mips import (  # noqa: E402
+from loglimit import RateLimitedLog, flush_all, write_line
+from net import tcp_splice
+from wire.mips import (
     MipsMessage,
     format_mips_error,
     pack_mips_message,
     unpack_mips_message,
 )
-from wire import mqtt as mqtt_wire  # noqa: E402
+from wire import mqtt as mqtt_wire
 
 _mqtt_connect_pkt = mqtt_wire.build_connect
 _mqtt_decode_len = mqtt_wire.decode_remaining_length
@@ -442,10 +423,10 @@ class MipsBtBridge:
                     cs_mod = sys.modules.get("central_secondary") or sys.modules.get("lan.central_secondary")
                 if cs_mod is None:
                     try:
-                        import central_secondary as cs_mod  # noqa: E402
+                        import central_secondary as cs_mod
                     except ImportError:
                         try:
-                            from lan import central_secondary as cs_mod  # noqa: E402
+                            from lan import central_secondary as cs_mod
                         except ImportError:
                             return False
                 self._central_secondary_mod = cs_mod
@@ -502,10 +483,14 @@ class MipsBtBridge:
             "feature": {"ota": 1, "cs": 1},
         }
 
+    @staticmethod
+    def _bounded_put(store: dict, mid: int, val: object) -> None:
+        if len(store) >= _MAX_INFLIGHT and mid not in store:
+            store.pop(next(iter(store)), None)
+        store[mid] = val
+
     def _record_init_inflight(self, mid: int, kind: str) -> None:
-        if len(self._init_inflight) >= _MAX_INFLIGHT:
-            self._init_inflight.pop(next(iter(self._init_inflight)), None)
-        self._init_inflight[mid] = kind
+        self._bounded_put(self._init_inflight, mid, kind)
 
     def _query_gw_info(self) -> None:
         mid = self._publish_mips("local/baseGw/getGwInfo", {}, reply_topic=_TOPIC_INIT_ACK)
@@ -589,9 +574,7 @@ class MipsBtBridge:
         }
 
     def _record_master_inflight(self, mid: int, method: str, count: int) -> None:
-        if len(self._master_inflight) >= _MAX_INFLIGHT:
-            self._master_inflight.pop(next(iter(self._master_inflight)), None)
-        self._master_inflight[mid] = (method, count)
+        self._bounded_put(self._master_inflight, mid, (method, count))
 
     def _apply_role(
         self,
@@ -896,8 +879,16 @@ class MipsBtBridge:
             self._dispatch_mips(topic, msg, now, wall_ts, cloud_out)
         except OSError:
             raise
-        except Exception as exc:  # noqa: BLE001 - a bad message must not end the worker
+        except Exception as exc:
             _drop_log(f"dropped malformed MIPS message on {_CTRL_RE.sub('.', topic)[:64]} ({type(exc).__name__})")
+
+    def _reply_json(self, msg: MipsMessage, payload: dict) -> None:
+        if msg.reply_topic:
+            self._publish_mips(msg.reply_topic, payload, msg_id=msg.msg_id)
+
+    def _reply_rpc(self, msg: MipsMessage, rid: object, result: object) -> None:
+        if msg.reply_topic:
+            self._publish_mips(msg.reply_topic, {"id": rid, "result": result}, msg_id=msg.msg_id)
 
     def _dispatch_mips(
         self,
@@ -918,22 +909,11 @@ class MipsBtBridge:
         elif topic == _TOPIC_GW_REQ:
             self._handle_gw_rpc_req(msg, now, wall_ts, cloud_out)
         elif topic == "local/bt/getServiceReady":
-            if msg.reply_topic:
-                self._publish_mips(msg.reply_topic, {"result": True}, msg_id=msg.msg_id)
+            self._reply_json(msg, {"result": True})
         elif topic == "local/bt/getServiceStatus":
-            if msg.reply_topic:
-                self._publish_mips(
-                    msg.reply_topic,
-                    {"version": _BT_SVC_VERSION, "resourceSynced": True},
-                    msg_id=msg.msg_id,
-                )
+            self._reply_json(msg, {"version": _BT_SVC_VERSION, "resourceSynced": True})
         elif topic == "local/bt/getDevList":
-            if msg.reply_topic:
-                self._publish_mips(
-                    msg.reply_topic,
-                    self._build_bt_dev_list(msg.msg_id),
-                    msg_id=msg.msg_id,
-                )
+            self._reply_json(msg, self._build_bt_dev_list(msg.msg_id))
         elif topic == "local/bt/rpcReq":
             self._handle_primary_bt_rpc(msg, now, wall_ts, cloud_out)
 
@@ -1062,29 +1042,21 @@ class MipsBtBridge:
         if method == "local.bt_gateway_status":
             params = obj.get("params")
             if isinstance(params, dict) and params.get("did"):
-                if msg.reply_topic:
-                    self._publish_mips(
-                        msg.reply_topic,
-                        {"id": rid, "result": self._gateway_info_params(now)},
-                        msg_id=msg.msg_id,
-                    )
+                self._reply_rpc(msg, rid, self._gateway_info_params(now))
             else:
-                if msg.reply_topic:
-                    self._publish_mips(msg.reply_topic, {"id": rid, "result": ["ok"]}, msg_id=msg.msg_id)
+                self._reply_rpc(msg, rid, ["ok"])
                 self._send_gateway_info_report(now)
                 self._send_snapshot_to_master(wall_ts, now)
             return
 
         if method == "local.ble_mesh_ascribe":
-            if msg.reply_topic:
-                self._publish_mips(msg.reply_topic, {"id": rid, "result": ["ok"]}, msg_id=msg.msg_id)
+            self._reply_rpc(msg, rid, ["ok"])
             if self.role == 2 and (now - self._last_snapshot_sent) >= 5.0:
                 self._send_snapshot_to_master(wall_ts, now)
             return
 
         if method == "local.gateway_role_change":
-            if msg.reply_topic:
-                self._publish_mips(msg.reply_topic, {"id": rid, "result": ["ok"]}, msg_id=msg.msg_id)
+            self._reply_rpc(msg, rid, ["ok"])
             params = obj.get("params")
             r = params.get("role") if isinstance(params, dict) else None
             if isinstance(r, int) and not isinstance(r, bool) and r in (1, 2):
@@ -1103,13 +1075,12 @@ class MipsBtBridge:
             replied = False
             for rep in replies:
                 if "method" not in rep and rep.get("id") == rid:
-                    if msg.reply_topic:
-                        self._publish_mips(msg.reply_topic, rep, msg_id=msg.msg_id)
+                    self._reply_json(msg, rep)
                     replied = True
                 else:
                     cloud_out.append(rep)
-            if not replied and msg.reply_topic and method in ("local.bt_ble_demote", "local.ble_dev_info_changed"):
-                self._publish_mips(msg.reply_topic, {"id": rid, "result": ["ok"]}, msg_id=msg.msg_id)
+            if not replied and method in ("local.bt_ble_demote", "local.ble_dev_info_changed"):
+                self._reply_rpc(msg, rid, ["ok"])
             return
 
     def _build_bt_dev_list(self, req_id: int) -> dict:
@@ -1155,8 +1126,7 @@ class MipsBtBridge:
                     "gateway_flag": int(params.get("gateway_flag", 1)) if isinstance(params.get("gateway_flag"), int) else 1,
                     "role": int(params.get("role", 2)) if isinstance(params.get("role"), int) else 2,
                 }
-            if msg.reply_topic:
-                self._publish_mips(msg.reply_topic, {"id": rid, "result": ["ok"]}, msg_id=msg.msg_id)
+            self._reply_rpc(msg, rid, ["ok"])
             return
 
         if method in ("_sync.ble_keep_alive", "_sync.ble_mesh_keep_alive") and is_remote:
@@ -1176,8 +1146,7 @@ class MipsBtBridge:
                         rmap[did] = (ctype, max(-127, min(0, rssi)), int(now))
                     if self.role == 1 and not was_known:
                         self._publish_mips("local/bt/devOnline", {"did": did})
-            if msg.reply_topic:
-                self._publish_mips(msg.reply_topic, {"id": rid, "result": {"intvl": 1200}}, msg_id=msg.msg_id)
+            self._reply_rpc(msg, rid, {"intvl": 1200})
             return
 
         if method in ("_sync.ble_dev_offline", "_sync.ble_mesh_offline") and is_remote:
@@ -1191,8 +1160,7 @@ class MipsBtBridge:
                         rmap.pop(did, None)
                         if self.role == 1 and did not in self._announced_local_dids and not self._is_did_on_any_remote(did):
                             self._publish_mips("local/bt/devOffline", {"did": did})
-            if msg.reply_topic:
-                self._publish_mips(msg.reply_topic, {"id": rid, "result": ["ok"]}, msg_id=msg.msg_id)
+            self._reply_rpc(msg, rid, ["ok"])
             return
 
         if method in ("_async.ble_event", "properties_changed", "event_occured") and is_remote:
@@ -1200,8 +1168,7 @@ class MipsBtBridge:
             did = _extract_msg_did(method, params)
             if self.role == 1 and did:
                 self._publish_mips("local/bt/devMsg", {"did": did, "method": method, "params": params})
-            if msg.reply_topic:
-                self._publish_mips(msg.reply_topic, {"id": rid, "result": ["ok"]}, msg_id=msg.msg_id)
+            self._reply_rpc(msg, rid, ["ok"])
             return
 
         if method == "miIO.bt_gateways_list" and self.role == 1:
@@ -1216,10 +1183,8 @@ class MipsBtBridge:
                         "role": 1,
                     }
                 )
-            for gw_info in self._remote_gws.values():
-                gws.append(dict(gw_info))
-            if msg.reply_topic:
-                self._publish_mips(msg.reply_topic, {"id": rid, "result": {"gateways": gws}}, msg_id=msg.msg_id)
+            gws.extend(dict(gw_info) for gw_info in self._remote_gws.values())
+            self._reply_rpc(msg, rid, {"gateways": gws})
             return
 
         if method == "miIO.bt_gateway_sub_dev" and self.role == 1:
@@ -1227,16 +1192,21 @@ class MipsBtBridge:
             target_gw = str(params.get("did") or "").strip() if isinstance(params, dict) else ""
             sub_devs: list[dict] = []
             if not target_gw or target_gw == self.local_did:
-                for d in self.state.authed.values():
-                    sub_devs.append({"did": d.did, "rssi": d.last_rssi, "connect_type": 6})
+                sub_devs.extend(
+                    {"did": d.did, "rssi": d.last_rssi, "connect_type": 6}
+                    for d in self.state.authed.values()
+                )
                 if self.state.mesh_enabled:
-                    for md in self.state.mesh.devices_by_did.values():
-                        sub_devs.append({"did": md.did, "rssi": md.last_rssi, "connect_type": 16})
+                    sub_devs.extend(
+                        {"did": md.did, "rssi": md.last_rssi, "connect_type": 16}
+                        for md in self.state.mesh.devices_by_did.values()
+                    )
             if target_gw and target_gw in self._remote_devs:
-                for did, (ctype, rssi, _ts) in self._remote_devs[target_gw].items():
-                    sub_devs.append({"did": did, "rssi": rssi, "connect_type": ctype})
-            if msg.reply_topic:
-                self._publish_mips(msg.reply_topic, {"id": rid, "result": {"devices": sub_devs}}, msg_id=msg.msg_id)
+                sub_devs.extend(
+                    {"did": did, "rssi": rssi, "connect_type": ctype}
+                    for did, (ctype, rssi, _ts) in self._remote_devs[target_gw].items()
+                )
+            self._reply_rpc(msg, rid, {"devices": sub_devs})
             return
 
         if method in _DELEGATE_GW_METHODS and not is_remote:

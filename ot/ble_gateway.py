@@ -3,40 +3,20 @@
 
 Bridges host/BlueZ BLE (`lan/ble_scanner.py`) to `miio_client` (`127.0.0.1:54322`):
 
-Layer 1 — Standard MiBeacon BLE Broadcast Gateway (DEFAULT ON, configurable on :18088):
-  1. Receives raw 0xFE95 MiBeacon frames over local UDP (`0.0.0.0:15433`).
-  2. Declares BLE gateway properties (`props`: `ble_mesh_switch`,
-     `bt_gateway_version`, `bt_gateway_sdk_ver`) and answers Mi Home App
-     downlink RPCs (`miIO.bt_gateway_version`, `miIO.ble_gateway_state`,
-     `miIO.ble_gateway_enable`, `bt_gateway_enable`, `bt_gateway_disable`).
-  3. Authorizes discovered `(mac, pdid)` devices via `_sync.ble_query_dev_list`
-     (in-memory `authed_devs` + negative-cached `denied_devs`).
-  4. Fetches per-product reporting rules via `_sync.ble_query_prod`.
-  5. Decrypts encrypted MiBeacon v4/v5 (AES-128-CCM) and v2/v3 payloads in RAM
-     using `beaconkey` (never persisted, never logged) and reports
-     `_sync.ble_keep_alive`, `_sync.ble_dev_offline`, and `_async.ble_event`.
+Layer 1 — MiBeacon BLE Broadcast Gateway (default on, `:18088`):
+  - Receives 0xFE95 MiBeacon frames over local UDP (`0.0.0.0:15433`).
+  - Publishes gateway props, handles downlink RPCs, authorizes `(mac, pdid)`
+    devices via `_sync.ble_query_dev_list`, and fetches rules via `_sync.ble_query_prod`.
+  - Decrypts MiBeacon payloads in RAM using `beaconkey` and emits keepalive,
+    offline, and `_async.ble_event` uplinks.
 
-Layer 2 — Experimental BLE Mesh 1.0/2.0 GATT Proxy Control Plane (DEFAULT OFF, configurable on :18088):
-  - Completely inactive when `mesh_enabled: false` (0 GATT connections, 0 Mesh
-    key RPCs, `group_mesh_ability: 0`).
-  - When explicitly enabled on `:18088/identity`:
-    1. Fetches `_sync.ble_mesh_ctl_info` (`NetKey`, `AppKey`, `IV Index`,
-       `uni_address`) into RAM only.
-    2. Opens loopback TCP proxy bridge (`0.0.0.0:15434`) to `lan/ble_scanner.py`,
-       sharing ONLY the public 8-byte `k3(NetKey)` Network ID (never raw keys).
-    3. Sends encrypted SIG Mesh Proxy Config Blacklist filter upon connect,
-       maps child devices (`did <-> pri_address + elem_idx`) via
-       `_sync.ble_mesh_query_dev` and per-product MIoT/SIG spec rules via
-       `_sync.ble_mesh_format_rules`.
-    4. Bridges cloud/App `set_properties`, `get_properties`, and `action` into
-       encrypted SIG Mesh (`0x8201`–`0x8266`) and Xiaomi `0x038F` Vendor Model
-       Access PDUs over GATT Proxy `0x2ADD`, and translates decrypted `0x2ADE`
-       notifications into `properties_changed` / `event_occured` plus
-       `_sync.ble_mesh_keep_alive` / `_sync.ble_mesh_offline`.
-    5. Purges all Mesh keys, device tables, and rules from RAM and closes
-       `:15434` immediately when disabled.
+Layer 2 — BLE Mesh 1.0/2.0 GATT Proxy Control Plane (default off, `:18088`):
+  - Inactive when `mesh_enabled: false`.
+  - When enabled, loads Mesh keys into RAM via `_sync.ble_mesh_ctl_info`, opens
+    TCP proxy bridge (`0.0.0.0:15434`, sharing only `k3(NetKey)` Network ID),
+    and translates SIG Mesh / Xiaomi `0x038F` PDUs bidirectionally.
 
-Security & privacy invariants:
+Security invariants:
   - Never logs or persists `beaconkey`, `NetKey`, `AppKey`, `token`, MAC, or DID.
   - Respects `XH_OFFLINE` and `XH_BLE_GATEWAY_OFFLINE`.
 """
@@ -63,21 +43,20 @@ for _p in (ROOT / "lib", ROOT / "ot", ROOT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import ble_config  # noqa: E402
-import ble_mesh_provision as bmprov  # noqa: E402
-import ble_mesh_proxy as bmp  # noqa: E402
-import ha_mqtt  # noqa: E402
-import mips_bt_bridge  # noqa: E402
-from offline import store as offline_store  # noqa: E402
-import safeio  # noqa: E402
-from net import tcp_splice  # noqa: E402
-import unihome_link  # noqa: E402
-from loglimit import RateLimitedLog, flush_all, write_line  # noqa: E402
+import ble_config
+import ble_mesh_provision as bmprov
+import ble_mesh_proxy as bmp
+import ha_mqtt
+import mips_bt_bridge
+from offline import store as offline_store
+import safeio
+from net import tcp_splice
+import unihome_link
+from loglimit import RateLimitedLog, flush_all, write_line
 
 USAGE = """usage: ble_gateway.py   (takes no arguments)
 Xiaomi MiBeacon BLE + optional Mesh 2.0 GATT Proxy gateway worker."""
 _HELP_WORDS = ("-h", "--help", "help")
-_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
 _OFFLINE_ENVS = ("XH_OFFLINE", "XH_BLE_GATEWAY_OFFLINE")
 
 LOOPBACK = "127.0.0.1"
@@ -122,9 +101,7 @@ _ACTIVE_WAKE_W: socket.socket | None = None
 _RELOAD_EVT = threading.Event()
 
 
-def reload_offline_keys() -> None:
-    """Wake running BLE gateway loop to hot-reload offline config and key bundle."""
-    _RELOAD_EVT.set()
+def _wake_loop() -> None:
     with _WAKE_LOCK:
         ww = _ACTIVE_WAKE_W
     if ww is not None:
@@ -132,6 +109,12 @@ def reload_offline_keys() -> None:
             ww.send(b"\x01")
         except OSError:
             pass
+
+
+def reload_offline_keys() -> None:
+    """Wake running BLE gateway loop to hot-reload offline config and key bundle."""
+    _RELOAD_EVT.set()
+    _wake_loop()
 
 
 def log(msg: str) -> None:
@@ -238,19 +221,12 @@ _ka_logs = (_ka_ack_log, _mesh_ka_ack_log, _ka_sent_log, _mesh_ka_sent_log)
 
 def close() -> None:
     _SHUTDOWN.set()
-    with _WAKE_LOCK:
-        ww = _ACTIVE_WAKE_W
-    if ww is not None:
-        try:
-            ww.send(b"\x01")
-        except OSError:
-            pass
+    _wake_loop()
 
 
 def _offline_env() -> str | None:
     for name in _OFFLINE_ENVS:
-        val = (os.environ.get(name) or "").strip().lower()
-        if val in _TRUE_FLAGS:
+        if safeio.env_flag(name):
             return name
     return None
 
@@ -327,7 +303,10 @@ class ProdRules:
 
 def parse_mibeacon(raw: bytes, rssi: int = -70, fallback_mac: str = "") -> MiBeaconFrame | None:
     """Parse raw Xiaomi 0xFE95 service data bytes into a `MiBeaconFrame`."""
-    if not raw or len(raw) < 5 or len(raw) > 256:
+    if not raw:
+        return None
+    rlen = len(raw)
+    if rlen < 5 or rlen > 256:
         return None
     fctrl, pdid, frame_cnt = _STRUCT_FCTRL.unpack_from(raw, 0)
     version = (fctrl >> 12) & 0x0F
@@ -338,10 +317,8 @@ def parse_mibeacon(raw: bytes, rssi: int = -70, fallback_mac: str = "") -> MiBea
     is_mesh = bool(fctrl & 0x0080)
 
     pos = 5
-    mac = ""
-    mac_le = b""
     if has_mac:
-        if pos + 6 > len(raw):
+        if pos + 6 > rlen:
             return None
         mac_le = raw[pos : pos + 6]
         b5, b4, b3, b2, b1, b0 = mac_le
@@ -349,35 +326,33 @@ def parse_mibeacon(raw: bytes, rssi: int = -70, fallback_mac: str = "") -> MiBea
         pos += 6
     elif fallback_mac and _MAC_RE.fullmatch(fallback_mac):
         mac = fallback_mac.upper()
-        mac_le = bytes(int(x, 16) for x in mac.split(":"))[::-1]
+        mac_le = bytes.fromhex(mac.replace(":", ""))[::-1]
     else:
         return None
 
     bond_ability = 0
     if has_cap:
-        if pos + 1 > len(raw):
+        if pos >= rlen:
             return None
         cap = raw[pos]
         pos += 1
         bond_ability = (cap >> 3) & 0x03
-        # Combo Wi-Fi+BLE (bond_ability == 3) appends 2-byte Wi-Fi MAC suffix before IO cap.
+        # Combo Wi-Fi+BLE appends 2-byte Wi-Fi MAC suffix before IO cap.
         if bond_ability == 3:
-            if pos + 2 > len(raw):
+            if pos + 2 > rlen:
                 return None
             pos += 2
-        # In MiBeacon v4/v5, bit 5 (0x20) indicates 2-byte IO capability follows.
         if version >= 4 and (cap & 0x20):
-            if pos + 2 > len(raw):
+            if pos + 2 > rlen:
                 return None
             pos += 2
 
-    end = len(raw)
+    end = rlen
     mesh_info = 0
     pb_type = 0
     mesh_ver = 0
     is_unprov = False
     if version == 5 and is_mesh and (end - pos) >= 2:
-        # MiBeacon v5 Mesh trailing 2-byte mesh_info (verified from miio_bt 0x459d2c / 0x43483c)
         mesh_info = _STRUCT_U16LE.unpack_from(raw, end - 2)[0]
         end -= 2
         pb_type = mesh_info & 0x0003
@@ -423,43 +398,34 @@ def decrypt_mibeacon(
         return b"", frame.frame_cnt
     if not frame.is_encrypted:
         return payload, frame.frame_cnt
-    if len(beaconkey) not in (12, 16):
+    if len(payload) < 10 or len(beaconkey) not in (12, 16):
         return None
+    if frame.version >= 4:
+        if len(beaconkey) != 16:
+            return None
+        key16 = beaconkey
+        nonce_head = None
+    else:
+        key16 = beaconkey[:6] + b"\x8d\x3d\x3c\x97" + beaconkey[6:12] if len(beaconkey) == 12 else beaconkey
+        nonce_head = _STRUCT_NONCE2.pack(frame.frame_ctrl, frame.pdid, frame.frame_cnt)
 
     if _cipher is None:
         aesccm = _get_aesccm()
         if aesccm is None:
             return None
-    else:
-        aesccm = None
+        _cipher = aesccm(key16, tag_length=4)
 
-    if frame.version >= 4:
-        # v4/v5 encrypted layout: ciphertext | ext_cnt(3 LE) | mic(4)
-        if len(payload) < 10 or len(beaconkey) != 16:
-            return None
-        ciphertext = payload[:-7]
-        ext_cnt = payload[-7:-4]
-        mic = payload[-4:]
-        full_cnt = frame.frame_cnt | (ext_cnt[0] << 8) | (ext_cnt[1] << 16) | (ext_cnt[2] << 24)
-        nonce = frame.mac_le + _STRUCT_NONCE4.pack(frame.pdid, frame.frame_cnt) + ext_cnt
-        try:
-            ccm = _cipher if _cipher is not None else aesccm(beaconkey, tag_length=4)
-            plain = ccm.decrypt(nonce, ciphertext + mic, b"\x11")
-            return plain, full_cnt
-        except Exception:  # noqa: BLE001
-            return None
-
-    # Legacy v2/v3 encrypted layout: ciphertext | ext_cnt(3 LE) | mic(4)
-    if len(payload) < 10:
-        return None
-    key16 = beaconkey[:6] + b"\x8d\x3d\x3c\x97" + beaconkey[6:12] if len(beaconkey) == 12 else beaconkey
+    ext_cnt = payload[-7:-4]
+    full_cnt = frame.frame_cnt | (ext_cnt[0] << 8) | (ext_cnt[1] << 16) | (ext_cnt[2] << 24)
+    nonce = (
+        frame.mac_le + _STRUCT_NONCE4.pack(frame.pdid, frame.frame_cnt) + ext_cnt
+        if nonce_head is None
+        else nonce_head + ext_cnt + frame.mac_le[:-1]
+    )
     try:
-        c4, ext4, mic4 = payload[:-7], payload[-7:-4], payload[-4:]
-        n4 = _STRUCT_NONCE2.pack(frame.frame_ctrl, frame.pdid, frame.frame_cnt) + ext4 + frame.mac_le[:-1]
-        fc4 = frame.frame_cnt | (ext4[0] << 8) | (ext4[1] << 16) | (ext4[2] << 24)
-        ccm = _cipher if _cipher is not None else aesccm(key16, tag_length=4)
-        return ccm.decrypt(n4, c4 + mic4, b"\x11"), fc4
-    except Exception:  # noqa: BLE001
+        plain = _cipher.decrypt(nonce, payload[:-7] + payload[-4:], b"\x11")
+        return plain, full_cnt
+    except Exception:
         return None
 
 
@@ -504,7 +470,7 @@ def _guarded(label: str, fn, *args, **kwargs):
         return fn(*args, **kwargs)
     except OSError:
         raise
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         _drop_log(f"dropped malformed {label} ({type(exc).__name__})")
         return None
 
@@ -553,9 +519,8 @@ def _extract_objects(
       for good;
     * top-level non-object lines (e.g. stray `[` floods) and objects that cannot
       be parsed (or exceed `_MAX_JSON_DEPTH` across a newline) are dropped up to
-      the next newline, which is how miio_client frames its messages, so one bad
-      line no longer blocks every later one regardless of Python's C stack limit.
-      An object that is merely unfinished is kept and waits for the rest.
+      the next newline so one bad line does not block later messages regardless of
+      Python's C stack limit. An unfinished object waits for the rest.
     """
     objs: list[dict] = []
     dec = mips_bt_bridge.FINITE_DECODER
@@ -829,12 +794,12 @@ class BleGatewayState:
         m = self.mesh
         if not self.mesh_enabled or not m.devices_by_did:
             return
-        try:
-            unihome_link.server().register_mesh_devices(
-                [(did, int(getattr(dev, "pdid", 0) or 0)) for did, dev in m.devices_by_did.items()]
-            )
-        except Exception:  # noqa: BLE001
-            pass
+            try:
+                unihome_link.server().register_mesh_devices(
+                    [(did, int(getattr(dev, "pdid", 0) or 0)) for did, dev in m.devices_by_did.items()]
+                )
+            except Exception:
+                pass
 
     def _combined_offline_sig(self, db_path: Path | None = None, bundle_path: Path | None = None) -> tuple:
         eff_db = offline_store.bt_rpc_db_path(db_path)
@@ -887,13 +852,13 @@ class BleGatewayState:
         if new_devs:
             try:
                 ha_mqtt.bridge().register_node_dids([dev.did for dev in new_devs])
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
             try:
                 srv = unihome_link.server()
                 for dev in new_devs:
                     srv.publish_mesh_props(did=dev.did, pdid=dev.pdid, rssi=dev.last_rssi, props=[])
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
         return mesh_added
 
@@ -969,7 +934,7 @@ class BleGatewayState:
                     ble_added += 1
                     try:
                         unihome_link.server().register_ble_device(did=did, pdid=pdid, rssi=-75)
-                    except Exception:  # noqa: BLE001
+                    except Exception:
                         pass
 
         if self.mesh_enabled:
@@ -1095,29 +1060,29 @@ class BleGatewayState:
                 {"did": d.did, "rssi": d.last_rssi, "ts": wall_ts}
                 for d in self.authed.values()
             ]
-            for idx in range(0, len(ble_items), 10):
-                out.append(
-                    {
-                        "id": self.next_id(),
-                        "method": "_sync.ble_keep_alive",
-                        "uptype": 1,
-                        "params": ble_items[idx : idx + 10],
-                    }
-                )
+            out.extend(
+                {
+                    "id": self.next_id(),
+                    "method": "_sync.ble_keep_alive",
+                    "uptype": 1,
+                    "params": ble_items[idx : idx + 10],
+                }
+                for idx in range(0, len(ble_items), 10)
+            )
         if self.mesh_enabled and self.mesh.devices_by_did:
             mesh_items = [
                 {"did": md.did, "rssi": md.last_rssi, "hops": 0, "ts": wall_ts}
                 for md in self.mesh.devices_by_did.values()
             ]
-            for idx in range(0, len(mesh_items), 10):
-                out.append(
-                    {
-                        "id": self.next_id(),
-                        "method": "_sync.ble_mesh_keep_alive",
-                        "uptype": 1,
-                        "params": mesh_items[idx : idx + 10],
-                    }
-                )
+            out.extend(
+                {
+                    "id": self.next_id(),
+                    "method": "_sync.ble_mesh_keep_alive",
+                    "uptype": 1,
+                    "params": mesh_items[idx : idx + 10],
+                }
+                for idx in range(0, len(mesh_items), 10)
+            )
         return out
 
     def build_mesh_ctl_info_params(self, now: float = 0.0) -> dict:
@@ -1633,7 +1598,7 @@ class BleGatewayState:
                             pdid=dev.pdid,
                             rssi=dev.last_rssi,
                         )
-                    except Exception:  # noqa: BLE001
+                    except Exception:
                         pass
                     if self.seq_watermark_path is not None and isinstance(result, dict):
                         if len(self._learned_mesh_devs) < 512:
@@ -2624,7 +2589,6 @@ class BleGatewayState:
 
 
 _ST_UDP_BIN_HDR = struct.Struct("<BBbH")
-_HEX_UPPER_GW = tuple(f"{i:02X}" for i in range(256))
 
 
 def decode_udp_datagram(raw: bytes | memoryview) -> MiBeaconFrame | None:
@@ -2632,17 +2596,17 @@ def decode_udp_datagram(raw: bytes | memoryview) -> MiBeaconFrame | None:
     if not raw or len(raw) > _MAX_UDP_BYTES:
         return None
     if len(raw) >= 16 and raw[0] == 0x95 and raw[1] == 0x01:
+        if len(raw) - 11 > 256:
+            return None
         _m0, _v1, rssi_b, _pdid = _ST_UDP_BIN_HDR.unpack_from(raw, 0)
         svc_bytes = bytes(raw[11:])
-        if len(svc_bytes) > 256:
-            return None
         if svc_bytes[0] & 0x10:
             fb_mac = ""
         else:
             mb = raw[5:11]
             fb_mac = (
-                f"{_HEX_UPPER_GW[mb[0]]}:{_HEX_UPPER_GW[mb[1]]}:{_HEX_UPPER_GW[mb[2]]}:"
-                f"{_HEX_UPPER_GW[mb[3]]}:{_HEX_UPPER_GW[mb[4]]}:{_HEX_UPPER_GW[mb[5]]}"
+                f"{_HEX_UPPER[mb[0]]}:{_HEX_UPPER[mb[1]]}:{_HEX_UPPER[mb[2]]}:"
+                f"{_HEX_UPPER[mb[3]]}:{_HEX_UPPER[mb[4]]}:{_HEX_UPPER[mb[5]]}"
                 if any(mb)
                 else ""
             )
@@ -2676,7 +2640,7 @@ def _env_port(name: str, default: int) -> int:
 def _read_local_did() -> str:
     """Read this gateway's own DID so Mesh control never intercepts router-self RPCs."""
     try:
-        from identity_store import IdentityStore, usable_root  # noqa: PLC0415
+        from identity_store import IdentityStore, usable_root
 
         raw = (os.environ.get("IDENTITY_DIR") or "").strip()
         root = usable_root(raw) if raw else None
@@ -2687,7 +2651,7 @@ def _read_local_did() -> str:
         if isinstance(did, int) and not isinstance(did, bool):
             did = str(did)
         return did.strip() if isinstance(did, str) else ""
-    except Exception:  # noqa: BLE001
+    except Exception:
         return ""
 
 
@@ -2727,9 +2691,64 @@ def _publish_status(state: BleGatewayState | None, *, running: bool, connected: 
 
 
 def _seq_watermark_path() -> Path:
-    data_dir = (os.environ.get("XH_DATA_DIR") or "").strip()
-    base = Path(data_dir) if data_dir else (ROOT / "data")
-    return base / "local" / "ble-mesh-seq.json"
+    return safeio.data_dir(ROOT) / "local" / "ble-mesh-seq.json"
+
+
+def _send_or_buffer(
+    sock: socket.socket,
+    wbuf: bytearray,
+    blocked_since: float | None,
+    data: bytes,
+    now_ts: float,
+    max_bytes: int,
+    stall_s: float,
+) -> tuple[bool, float | None, str]:
+    """Send `data` non-blockingly or append remainder to bounded `wbuf`.
+
+    Returns `(ok, new_blocked_since, fail_reason)`.
+    """
+    if not data:
+        return True, blocked_since, ""
+    if not wbuf:
+        try:
+            sent = sock.send(data)
+        except OSError as exc:
+            if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                return False, None, "disconnected"
+            sent = 0
+        if sent >= len(data):
+            return True, None, ""
+        data = data[sent:]
+    if len(wbuf) + len(data) > max_bytes or (blocked_since is not None and (now_ts - blocked_since) >= stall_s):
+        return False, None, "write stalled"
+    wbuf.extend(data)
+    return True, (now_ts if blocked_since is None else blocked_since), ""
+
+
+def _flush_tx_wbuf(
+    sock: socket.socket | None,
+    wbuf: bytearray,
+    blocked_since: float | None,
+    now_ts: float,
+    stall_s: float,
+) -> tuple[bool, float | None, str]:
+    """Flush queued `wbuf` bytes; returns `(ok, new_blocked_since, fail_reason)`."""
+    if sock is None or not wbuf:
+        return True, None, ""
+    try:
+        sent = sock.send(wbuf)
+    except OSError as exc:
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+            if blocked_since is not None and (now_ts - blocked_since) >= stall_s:
+                return False, None, "write stalled"
+            return True, blocked_since, ""
+        return False, None, "disconnected"
+    if sent > 0:
+        del wbuf[:sent]
+        return True, (None if not wbuf else now_ts), ""
+    if blocked_since is not None and (now_ts - blocked_since) >= stall_s:
+        return False, None, "write stalled"
+    return True, blocked_since, ""
 
 
 def serve_forever(
@@ -2949,51 +2968,21 @@ def serve_forever(
         if mesh_cli is None:
             return False
         data = _encode(payload)
-        if not data:
-            return True
         cur = time.monotonic() if now_ts is None else now_ts
-        if not mesh_wbuf:
-            try:
-                sent = mesh_cli.send(data)
-            except OSError as exc:
-                if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
-                    _drop_mesh_client("scanner bridge disconnected", now_ts=cur)
-                    return False
-                sent = 0
-            if sent >= len(data):
-                mesh_blocked_since = None
-                return True
-            data = data[sent:]
-        if (
-            len(mesh_wbuf) + len(data) > _MAX_TX_BUF_BYTES
-            or (mesh_blocked_since is not None and (cur - mesh_blocked_since) >= _TX_STALL_S)
-        ):
-            _drop_mesh_client("scanner bridge write stalled", now_ts=cur)
-            return False
-        if mesh_blocked_since is None:
-            mesh_blocked_since = cur
-        mesh_wbuf.extend(data)
-        return True
+        ok, mesh_blocked_since, reason = _send_or_buffer(
+            mesh_cli, mesh_wbuf, mesh_blocked_since, data, cur, _MAX_TX_BUF_BYTES, _TX_STALL_S
+        )
+        if not ok:
+            _drop_mesh_client(f"scanner bridge {reason}", now_ts=cur)
+        return ok
 
     def _flush_mesh_wbuf(now_ts: float) -> None:
         nonlocal mesh_blocked_since
-        if mesh_cli is None or not mesh_wbuf:
-            mesh_blocked_since = None
-            return
-        try:
-            sent = mesh_cli.send(mesh_wbuf)
-        except OSError as exc:
-            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
-                if mesh_blocked_since is not None and (now_ts - mesh_blocked_since) >= _TX_STALL_S:
-                    _drop_mesh_client("scanner bridge write stalled", now_ts=now_ts)
-                return
-            _drop_mesh_client("scanner bridge disconnected", now_ts=now_ts)
-            return
-        if sent > 0:
-            del mesh_wbuf[:sent]
-            mesh_blocked_since = None if not mesh_wbuf else now_ts
-        elif mesh_blocked_since is not None and (now_ts - mesh_blocked_since) >= _TX_STALL_S:
-            _drop_mesh_client("scanner bridge write stalled", now_ts=now_ts)
+        ok, mesh_blocked_since, reason = _flush_tx_wbuf(
+            mesh_cli, mesh_wbuf, mesh_blocked_since, now_ts, _TX_STALL_S
+        )
+        if not ok:
+            _drop_mesh_client(f"scanner bridge {reason}", now_ts=now_ts)
 
     def _sync_mode_status() -> None:
         state.gateway_mode_effective = _effective_gateway_mode()
@@ -3085,49 +3074,19 @@ def serve_forever(
         nonlocal tcp_blocked_since
         if tcp_sock is None:
             return False
-        if not data:
-            return True
-        if not tcp_wbuf:
-            try:
-                sent = tcp_sock.send(data)
-            except OSError as exc:
-                if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
-                    _drop_tcp(now_ts)
-                    return False
-                sent = 0
-            if sent >= len(data):
-                tcp_blocked_since = None
-                return True
-            data = data[sent:]
-        if (
-            len(tcp_wbuf) + len(data) > _MAX_TX_BUF_BYTES
-            or (tcp_blocked_since is not None and (now_ts - tcp_blocked_since) >= _TX_STALL_S)
-        ):
+        ok, tcp_blocked_since, _reason = _send_or_buffer(
+            tcp_sock, tcp_wbuf, tcp_blocked_since, data, now_ts, _MAX_TX_BUF_BYTES, _TX_STALL_S
+        )
+        if not ok:
             _drop_tcp(now_ts)
-            return False
-        if tcp_blocked_since is None:
-            tcp_blocked_since = now_ts
-        tcp_wbuf.extend(data)
-        return True
+        return ok
 
     def _flush_tcp_wbuf(now_ts: float) -> None:
         nonlocal tcp_blocked_since
-        if tcp_sock is None or not tcp_wbuf:
-            tcp_blocked_since = None
-            return
-        try:
-            sent = tcp_sock.send(tcp_wbuf)
-        except OSError as exc:
-            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
-                if tcp_blocked_since is not None and (now_ts - tcp_blocked_since) >= _TX_STALL_S:
-                    _drop_tcp(now_ts)
-                return
-            _drop_tcp(now_ts)
-            return
-        if sent > 0:
-            del tcp_wbuf[:sent]
-            tcp_blocked_since = None if not tcp_wbuf else now_ts
-        elif tcp_blocked_since is not None and (now_ts - tcp_blocked_since) >= _TX_STALL_S:
+        ok, tcp_blocked_since, _reason = _flush_tx_wbuf(
+            tcp_sock, tcp_wbuf, tcp_blocked_since, now_ts, _TX_STALL_S
+        )
+        if not ok:
             _drop_tcp(now_ts)
 
     try:
@@ -3271,9 +3230,7 @@ def serve_forever(
                         now,
                         wall_ts=wall_ts,
                     ) or ()
-                    for rep in reps:
-                        if isinstance(rep, dict) and "method" in rep:
-                            out_msgs.append(rep)
+                    out_msgs.extend(rep for rep in reps if isinstance(rep, dict) and "method" in rep)
             if (now - last_cfg_check) >= _CONFIG_POLL_S or _RELOAD_EVT.is_set():
                 reloaded = _RELOAD_EVT.is_set()
                 _RELOAD_EVT.clear()
@@ -3454,10 +3411,8 @@ def serve_forever(
                             if not _send_mesh_cli(sop):
                                 break
                 else:
-                    if state.pending_proxy_tx:
-                        state.pending_proxy_tx.clear()
-                    if state.pending_scanner_ops:
-                        state.pending_scanner_ops.clear()
+                    state.pending_proxy_tx.clear()
+                    state.pending_scanner_ops.clear()
 
             if out_msgs:
                 _guarded("MIPS forward", mips_bridge.forward_outbound_rpcs, out_msgs, now, wall_ts)

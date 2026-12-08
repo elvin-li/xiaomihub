@@ -208,6 +208,7 @@ class EspHomeScannerPool:
             if slot.task is not None:
                 slot.task.cancel()
 
+        on_adv = self._on_adv
         for k, entry in desired.items():
             old = self._slots.get(k)
             if old is not None and old.entry == entry:
@@ -220,7 +221,7 @@ class EspHomeScannerPool:
                 entry.port,
                 noise_psk=entry.noise_psk,
                 name=entry.name or entry.key,
-                on_raw_adv=lambda _n, adv, pk=k: self._on_adv(pk, adv) if self._on_adv is not None else None,
+                on_raw_adv=(lambda _n, adv, pk=k, cb=on_adv: cb(pk, adv)) if on_adv is not None else None,
                 on_gatt_notify=lambda _n, addr, handle, data, pk=k: self._dispatch_notify_key(pk, addr, handle, data),
             )
             self._slots[k] = _ProxySlot(entry=entry, client=client)
@@ -232,22 +233,6 @@ class EspHomeScannerPool:
         if cb is not None:
             with contextlib.suppress(Exception):
                 cb(data)
-
-    def _handle_raw_adv(self, proxy_name: str, adv: ParsedBleAdv) -> None:
-        if self._on_adv is not None:
-            # Find owning proxy_key cleanly so GATT target binds to exact slot
-            pkey = proxy_name
-            for k, slot in self._slots.items():
-                if slot.client.name == proxy_name:
-                    pkey = k
-                    break
-            self._on_adv(pkey, adv)
-
-    def _handle_gatt_notify(self, proxy_name: str, addr: int, handle: int, data: bytes) -> None:
-        for k, slot in self._slots.items():
-            if slot.client.name == proxy_name:
-                self._dispatch_notify_key(k, addr, handle, data)
-                return
 
     async def run(self, stop_flag: Callable[[], bool]) -> None:
         """Keep all configured proxy clients connected until `stop_flag()` becomes True."""
@@ -313,16 +298,22 @@ class EspHomeScannerPool:
         return (best[1], best[2]) if best is not None else None
 
     async def send_adv_pdus(self, pdus: list[bytes]) -> bool:
-        """Broadcast encrypted Mesh PDUs via connected proxies exposing `xiaomi_mesh_adv`."""
-        sent = False
-        for s in list(self._slots.values()):
-            if s.client.connected and s.client.supports_adv_tx:
-                for pdu in pdus:
-                    with contextlib.suppress(Exception):
-                        if await s.client.send_mesh_adv_pdu(pdu):
-                            self._adv_tx_count += 1
-                            sent = True
-        return sent
+        """Broadcast encrypted Mesh PDUs concurrently via proxies exposing `send_mesh_pdu`."""
+        if not pdus:
+            return False
+        clients = [s.client for s in self._slots.values() if s.client.connected and s.client.supports_adv_tx]
+        if not clients:
+            return False
+        if len(clients) == 1:
+            with contextlib.suppress(Exception):
+                n = await clients[0].send_mesh_adv_pdus(pdus)
+                self._adv_tx_count += n
+                return n > 0
+            return False
+        results = await asyncio.gather(*(c.send_mesh_adv_pdus(pdus) for c in clients), return_exceptions=True)
+        total = sum(r for r in results if isinstance(r, int))
+        self._adv_tx_count += total
+        return total > 0
 
     async def run_gatt_proxy_session(
         self,
@@ -474,5 +465,8 @@ class EspHomeScannerPool:
         for s in slots:
             if s.task is not None:
                 s.task.cancel()
-            await finish_cleanup(s.client.close())
+        if len(slots) == 1:
+            await finish_cleanup(slots[0].client.close())
+        elif slots:
+            await finish_cleanup(asyncio.gather(*(s.client.close() for s in slots), return_exceptions=True))
         self._notify_handlers.clear()

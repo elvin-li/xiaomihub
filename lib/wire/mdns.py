@@ -1,8 +1,6 @@
 """Shared DNS/mDNS wire-name encoding and compression-safe decoding."""
 from __future__ import annotations
 
-import struct
-
 MAX_LABEL = 63
 MAX_NAME = 255
 MAX_NAME_JUMPS = 16
@@ -27,12 +25,15 @@ def encode_name(
     """Encode a dotted DNS name with UTF-8-safe label and total-length clamps."""
     out = bytearray()
     for label in str(name).strip(".").split("."):
-        raw = clamp_utf8(label, max_label)
-        if not raw:
+        if not label:
             continue
-        if len(out) + 1 + len(raw) + 1 > max_name:
+        raw = clamp_utf8(label, max_label)
+        n = len(raw)
+        if not n:
+            continue
+        if len(out) + n + 2 > max_name:
             break
-        out.append(len(raw))
+        out.append(n)
         out.extend(raw)
     out.append(0)
     return bytes(out)
@@ -49,6 +50,7 @@ def decode_name(
 ) -> tuple[str, int]:
     """Decode a DNS wire name with pointer-loop, count, and length bounds."""
     labels: list[str] = []
+    nlabels = 0
     size = 0
     text_len = 0
     jumped = False
@@ -56,7 +58,7 @@ def decode_name(
     jumps = 0
     end = off
     data_len = len(data)
-    while len(labels) < max_labels and size <= max_name:
+    while nlabels < max_labels and size <= max_name:
         if off >= data_len:
             if strict:
                 raise ValueError("pointer out of bounds" if jumped else "unterminated name")
@@ -78,7 +80,7 @@ def decode_name(
                 if strict:
                     raise ValueError("pointer loop")
                 break
-            ptr = struct.unpack(">H", data[off : off + 2])[0] & 0x3FFF
+            ptr = ((n & 0x3F) << 8) | data[off + 1]
             if strict and ptr >= data_len:
                 raise ValueError("pointer out of bounds")
             if not jumped:
@@ -88,17 +90,20 @@ def decode_name(
             continue
         if (n & 0xC0) != 0 and strict:
             raise ValueError("unsupported label type")
-        if off + 1 + n > data_len:
+        next_off = off + 1 + n
+        if next_off > data_len:
             if strict:
                 raise ValueError("truncated label")
             break
-        lbl = data[off + 1 : off + 1 + n].decode("utf-8", "replace")
-        text_len += len(lbl) + (1 if labels else 0)
-        if strict and text_len > max_name:
-            raise ValueError("DNS name too long")
+        lbl = data[off + 1 : next_off].decode("utf-8", "replace")
+        if strict:
+            text_len += len(lbl) + (1 if nlabels else 0)
+            if text_len > max_name:
+                raise ValueError("DNS name too long")
         labels.append(lbl)
+        nlabels += 1
         size += 1 + n
-        off += 1 + n
+        off = next_off
         if not jumped:
             end = off
     if strict and not terminated and not jumped:

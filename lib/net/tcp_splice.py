@@ -30,10 +30,7 @@ def wait_writable(sock: object, timeout_s: float) -> bool:
         fd = sock.fileno()  # type: ignore[attr-defined]
     except (AttributeError, TypeError, ValueError, OSError):
         fd = -1
-    if isinstance(fd, int) and fd >= 0:
-        if fd < 1024:
-            _, wready, _ = select.select([], [sock], [], timeout_s)
-            return bool(wready)
+    if isinstance(fd, int) and fd >= 1024:
         sel = selectors.DefaultSelector()
         try:
             sel.register(sock, selectors.EVENT_WRITE)
@@ -53,16 +50,31 @@ def send_all_nb(sock: object, data: bytes | bytearray, stall_s: float = 2.0) -> 
     if not nonblocking:
         sock.sendall(data)  # type: ignore[attr-defined]
         return
-    view = memoryview(data)
+    total = len(data)
+    if not total:
+        return
+    send_fn = sock.send  # type: ignore[attr-defined]
+    try:
+        n = send_fn(data)
+    except (BlockingIOError, InterruptedError):
+        n = 0
+    else:
+        if n <= 0:
+            raise OSError("short write")
+        if n >= total:
+            return
+    view = memoryview(data)[n:] if n else memoryview(data)
     deadline = time.monotonic() + stall_s
     while view:
         try:
-            sent = sock.send(view)  # type: ignore[attr-defined]
+            sent = send_fn(view)
         except (BlockingIOError, InterruptedError):
             sent = 0
         else:
             if sent <= 0:
                 raise OSError("short write")
+            if sent >= len(view):
+                return
             view = view[sent:]
             continue
         rem = deadline - time.monotonic()
@@ -130,32 +142,37 @@ def copy_half(
                 pass
     recv_into = getattr(src, "recv_into", None)
     buf = bytearray(buf_size) if recv_into is not None else None
+    buf_mv = memoryview(buf) if buf is not None else None
+    send_fn = dst.send
+    stop_is_set = stop.is_set if stop is not None else None
     try:
-        while stop is None or not stop.is_set():
+        while stop_is_set is None or not stop_is_set():
             try:
-                if buf is not None and recv_into is not None:
+                if buf_mv is not None and recv_into is not None:
                     n = recv_into(buf)
                     if n <= 0:
                         break
-                    view = memoryview(buf)[:n]
+                    view = buf_mv[:n]
                 else:
                     data = src.recv(buf_size)
                     if not data:
                         break
                     view = memoryview(data)
-            except TimeoutError:
+            except (socket.timeout, TimeoutError):
                 if stop_on_timeout is not None and stop_on_timeout.is_set():
                     break
                 continue
             except OSError:
                 break
-            while view and (stop is None or not stop.is_set()):
+            while view and (stop_is_set is None or not stop_is_set()):
                 try:
-                    sent = dst.send(view)
+                    sent = send_fn(view)
                 except OSError:
                     return
                 if sent <= 0:
                     return
+                if sent >= len(view):
+                    break
                 view = view[sent:]
     except OSError:
         pass

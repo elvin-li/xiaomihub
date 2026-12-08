@@ -1,26 +1,13 @@
-"""UDP relay: bind local.host:54321 → OrbStack VM :54321 (miio hello path).
+"""UDP relay: bind local.host:54321 -> OrbStack VM :54321 (miio hello path).
 
-The App sends the miio hello (21 31 ...) to DID 0002's localIp on UDP
-54321. Inside the VM, luci's miio_lan answers on 192.168.1.206:54321,
-but OrbStack publishes only 127.0.0.1:54321 on the Mac, so a LAN hello
-to 192.168.1.206:54321 times out. This Mac-side relay fixes that:
-
-  App -> Mac 192.168.1.206:54321 (this relay, en7 alias)
-      -> VM  192.168.139.2:54321 (lan-nat DNAT -> 192.168.1.206:54321)
-      <- miio_lan reply, conntrack re-sources to 139.2:54321
-      <- relay returns it to the App from 206:54321
-
-stdlib only. No packet parse, never logs payloads. Never binds
-0.0.0.0:54321 — bind the advertise IP, not a wildcard (a wildcard here
-would clash with whatever else the Mac publishes on :54321).
-Never binds the production CAP 192.168.1.202 (that would contest 主).
-
-Refuses to relay when lan_plane.miio_udp_54321 is false (the VM-side
-miio_lan listener is gated by the same flag; relaying to nothing is
-pointless). Refuses when XH_OFFLINE / XH_MESH_OFFLINE.
+Forwards App miio UDP :54321 traffic from the Mac en7 alias to the OrbStack
+VM (where lan-nat DNATs it to miio_lan), preserving reply source addresses.
+Binds only local.host (never 0.0.0.0, OrbStack vnet IPs, or the production CAP).
+Refuses to run when lan_plane.miio_udp_54321 is false or offline mode is set.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import selectors
 import signal
@@ -38,10 +25,11 @@ ROOT = Path(_env_dir("XIAOMIHUB_ROOT") or Path(__file__).resolve().parents[1])
 for _lib in (ROOT / "lib", _env_dir("XIAOMIHUB_LIB")):
     if _lib and str(_lib) not in sys.path:
         sys.path.insert(0, str(_lib))
-from hubconf import get  # noqa: E402
-from loglimit import RateLimitedLog, flush_all, write_line  # noqa: E402
-import lanplane  # noqa: E402
-from net import wake_loop  # noqa: E402
+
+from hubconf import get
+import lanplane
+from loglimit import RateLimitedLog, flush_all, write_line
+from net import wake_loop
 
 MIIO_PORT = 54321
 DEFAULT_LISTEN_HOST = "192.168.1.206"
@@ -49,12 +37,10 @@ DEFAULT_DIAL_HOST = "192.168.139.2"  # OrbStack VM eth0; DNAT -> 206:54321
 DEFAULT_CAP_HOST = "192.168.1.202"
 MIIO_GATE = "miio_udp_54321"
 OFFLINE_ENV_VARS = ("XH_OFFLINE", "XH_MESH_OFFLINE")
-_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
 _HELP_WORDS = ("-h", "--help", "help")
 USAGE = """usage: miio_pass.py   (takes no arguments)
 UDP relay from local.host:54321 to OrbStack VM:54321 (miio hello path).
 Refuses to run while lan_plane.miio_udp_54321 is false or offline mode is pinned."""
-# OrbStack Linux VM / Mac vnet — the listen host must never be one of these.
 ORBSTACK_IPS = frozenset({"192.168.139.2", "192.168.139.3"})
 COPY_BUF = 65536
 MAX_PORT_DIGITS = 5
@@ -65,7 +51,7 @@ PRUNE_EVERY_S = 30.0
 
 
 class Refused(RuntimeError):
-    """Do not bind. Message is safe to log (no payload)."""
+    """Startup refusal with a payload-free diagnostic message."""
 
 
 def log(msg: str) -> None:
@@ -79,13 +65,8 @@ def _shown(value: object) -> str:
     return lanplane.shown_text(value, MAX_SHOWN)
 
 
-def _ipv4(value: object) -> str:
-    """Canonical dotted-quad, or ""."""
-    return lanplane.ipv4(value)
-
-
 def unicast_ipv4(value: object, *, allow_orbstack: bool = False) -> str:
-    """Bindable/dialable unicast IPv4, or ""."""
+    """Return bindable/dialable unicast IPv4 string, or ""."""
     return lanplane.unicast_ipv4(value, exclude=frozenset() if allow_orbstack else ORBSTACK_IPS)
 
 
@@ -98,7 +79,7 @@ def offline_reason() -> str:
 
 
 def refuse_reason() -> str:
-    """Non-empty when this process must not listen."""
+    """Return non-empty reason when this process must not listen."""
     why = offline_reason()
     if why:
         return why
@@ -116,7 +97,7 @@ def _production_cap() -> str:
 
 
 def listen_host() -> str:
-    """IPv4 this process binds on the Mac. Never 0.0.0.0, never vnet, never the CAP."""
+    """Return IPv4 to bind on the Mac (never 0.0.0.0, vnet, or production CAP)."""
     ip = unicast_ipv4(get("local.host", DEFAULT_LISTEN_HOST))
     if not ip:
         raise Refused(
@@ -130,7 +111,7 @@ def listen_host() -> str:
 
 
 def dial_host() -> str:
-    """OrbStack VM address carrying the DNAT to 206:54321."""
+    """Return OrbStack VM address carrying DNAT to 206:54321."""
     raw = os.environ.get("MIIO_PASS_DIAL", "").strip() or DEFAULT_DIAL_HOST
     ip = unicast_ipv4(raw, allow_orbstack=True)
     if not ip:
@@ -148,8 +129,23 @@ def dial_port() -> int:
     return MIIO_PORT
 
 
+def _recv_dgram(sock: socket.socket, rx_buf: bytearray) -> tuple[bytes | memoryview, tuple[str, int]] | None:
+    try:
+        recv_into = getattr(sock, "recvfrom_into", None)
+        if callable(recv_into):
+            n, peer = recv_into(rx_buf)
+            data: bytes | memoryview = memoryview(rx_buf)[:n]
+        else:
+            data, peer = sock.recvfrom(COPY_BUF)
+    except OSError:
+        return None
+    if not data:
+        return None
+    return data, peer
+
+
 class Relay:
-    """One downstream socket on 206:54321, a bounded pool of upstream sockets."""
+    """Downstream UDP socket on local.host:54321 with a bounded upstream socket pool."""
 
     def __init__(self, listen: str, target: tuple[str, int]) -> None:
         ip = unicast_ipv4(listen)
@@ -161,7 +157,6 @@ class Relay:
         if ip == target[0] and target[1] == MIIO_PORT:
             raise Refused("listen and dial are the same address")
         self._target = target
-        # client addr -> [upstream socket, last-active]
         self._up: dict[tuple[str, int], list[object]] = {}
         self._sock_to_client: dict[socket.socket, tuple[str, int]] = {}
         self._sel = selectors.DefaultSelector()
@@ -175,10 +170,8 @@ class Relay:
             if self._wake.r is not None:
                 self._sel.register(self._wake.r, selectors.EVENT_READ, data="wake")
         except Exception:
-            try:
+            with contextlib.suppress(OSError):
                 sock.close()
-            except OSError:
-                pass
             self._wake.close()
             self._sel.close()
             raise
@@ -187,9 +180,8 @@ class Relay:
         self._last_prune = time.monotonic()
         self._relayed = 0
 
-    # -- plumbing ---------------------------------------------------------
     def request_stop(self) -> None:
-        """Signal-safe stop trigger: lets run() exit and close() cleanly."""
+        """Signal-safe stop trigger: wake the selector and exit run()."""
         self._running = False
         self._wake.poke()
 
@@ -199,14 +191,10 @@ class Relay:
             return
         sock: socket.socket = entry[0]  # type: ignore[assignment]
         self._sock_to_client.pop(sock, None)
-        try:
+        with contextlib.suppress(KeyError, ValueError, OSError):
             self._sel.unregister(sock)
-        except (KeyError, ValueError, OSError):
-            pass
-        try:
+        with contextlib.suppress(OSError):
             sock.close()
-        except OSError:
-            pass
 
     def close(self) -> None:
         self._running = False
@@ -214,29 +202,21 @@ class Relay:
         for client in list(self._up):
             self._drop_client(client)
         for sock in (self._down, self._wake.r):
-            if sock is None:
-                continue
-            try:
-                self._sel.unregister(sock)
-            except (KeyError, ValueError, OSError):
-                pass
-        try:
+            if sock is not None:
+                with contextlib.suppress(KeyError, ValueError, OSError):
+                    self._sel.unregister(sock)
+        with contextlib.suppress(OSError):
             self._down.close()
-        except OSError:
-            pass
         self._wake.close()
-        try:
+        with contextlib.suppress(OSError):
             self._sel.close()
-        except OSError:
-            pass
 
     def _prune(self) -> None:
         now = time.monotonic()
         if now - self._last_prune < PRUNE_EVERY_S:
             return
         self._last_prune = now
-        stale = [c for c, e in self._up.items()
-                 if now - float(e[1]) > UPSTREAM_IDLE_S]
+        stale = [c for c, e in self._up.items() if now - float(e[1]) > UPSTREAM_IDLE_S]
         for c in stale:
             self._drop_client(c)
         if stale:
@@ -256,19 +236,15 @@ class Relay:
             sock.setblocking(False)
             self._sel.register(sock, selectors.EVENT_READ, data=client)
         except Exception:
-            try:
+            with contextlib.suppress(OSError):
                 sock.close()
-            except OSError:
-                pass
             raise
         self._up[client] = [sock, now]
         self._sock_to_client[sock] = client
         return sock
 
-    # -- main loop --------------------------------------------------------
     def run(self) -> None:
-        log(f"relaying {self._down.getsockname()} -> "
-            f"{self._target[0]}:{self._target[1]}")
+        log(f"relaying {self._down.getsockname()} -> {self._target[0]}:{self._target[1]}")
         while self._running:
             self._prune()
             wait_s = PRUNE_EVERY_S if self._up else None
@@ -293,17 +269,10 @@ class Relay:
                         return
 
     def _from_client(self) -> None:
-        try:
-            recv_into = getattr(self._down, "recvfrom_into", None)
-            if callable(recv_into):
-                n, client = recv_into(self._rx_buf)
-                data: bytes | memoryview = memoryview(self._rx_buf)[:n]
-            else:
-                data, client = self._down.recvfrom(COPY_BUF)
-        except OSError:
+        got = _recv_dgram(self._down, self._rx_buf)
+        if got is None:
             return
-        if not data:
-            return
+        data, client = got
         try:
             sock = self._upstream(client)
         except OSError as exc:
@@ -319,16 +288,11 @@ class Relay:
             log(f"hello #{self._relayed} from {client[0]}:{client[1]}")
 
     def _from_upstream(self, sock: socket.socket) -> None:
-        try:
-            recv_into = getattr(sock, "recvfrom_into", None)
-            if callable(recv_into):
-                n, src = recv_into(self._rx_buf)
-                data: bytes | memoryview = memoryview(self._rx_buf)[:n]
-            else:
-                data, src = sock.recvfrom(COPY_BUF)
-        except OSError:
+        got = _recv_dgram(sock, self._rx_buf)
+        if got is None:
             return
-        if not data or src != self._target:
+        data, src = got
+        if src != self._target:
             return
         client = self._sock_to_client.get(sock)
         if client is None:
@@ -336,10 +300,8 @@ class Relay:
         entry = self._up.get(client)
         if entry is not None:
             entry[1] = time.monotonic()
-        try:
+        with contextlib.suppress(OSError):
             self._down.sendto(data, client)
-        except OSError:
-            pass
 
 
 def main(argv: list[str] | None = None) -> int:

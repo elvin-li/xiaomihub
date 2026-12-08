@@ -40,7 +40,6 @@ import math
 import os
 import re
 import selectors
-import signal
 import socket
 import struct
 import sys
@@ -53,13 +52,13 @@ for _p in (str(_ROOT), str(_ROOT / "lib")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from wire import mqtt as mqtt_wire  # noqa: E402
-import safeio  # noqa: E402
-from net import tcp_splice, wake_loop  # noqa: E402
+from wire import mqtt as mqtt_wire
+import safeio
+from net import tcp_splice, wake_loop
 
 _WAKE_TLS = threading.local()
 
-from mesh.backends.xiaomi_cab import (  # noqa: E402
+from mesh.backends.xiaomi_cab import (
     JOIN_GATE,
     CabHandshakeProfile,
     canonicalize_mac,
@@ -73,14 +72,16 @@ from mesh.backends.xiaomi_cab import (  # noqa: E402
     shown_port,
     tls_context,
 )
-from hubconf import get as _hub_get  # noqa: E402
-from identity_store import is_production_did  # noqa: E402
-from loglimit import write_line  # noqa: E402
-import lanplane  # noqa: E402
+from hubconf import get as _hub_get
+from identity_store import is_production_did
+from loglimit import write_line
+import lanplane
 
-from mesh.tbus_netapi import (  # noqa: E402
+from mesh.tbus_netapi import (
     FALLBACK_MAC,
     NetapiIdentity,
+    _close_quietly,
+    _install_signal_handlers as install_signal_handlers,
     is_loopback_bind,
     load_identity,
 )
@@ -105,7 +106,7 @@ CHAN_5G = 36
 DEFAULT_TIMEOUT = 90.0
 MAX_PACKET = 64 * 1024
 POLL_S = 1.0
-_DINFO_PATH = Path(__file__).resolve().parents[1] / "identity" / "current" / "dinfo.json"
+_DINFO_PATH = _ROOT / "identity" / "current" / "dinfo.json"
 _DEFAULT_DINFO_PATH = _DINFO_PATH
 _DINFO_MAX_BYTES = 1 << 20
 _SN_MAX = 256
@@ -125,9 +126,7 @@ _TOPO_INFO_REQUEST = "topo_info_request"
 _ROUTER_NAME_PLAIN = "rd08_minet_0206"
 _SSID_PLAIN = "Wireless"
 _DEFAULT_ETH_LINK_RATE = "10000"
-# A sysfs `speed` is an integer in Mbps, so a handful of digits. The bound is on
-# the read and not on stat(): a sysfs entry is S_ISREG, reports st_size 0 and
-# still yields content, which is the case that makes a stat-then-read wrong.
+# sysfs speed reports st_size 0 while yielding digits, so bound the read directly.
 _ETH_SPEED_MAX = 32
 
 CONNECT = 0x10
@@ -166,27 +165,28 @@ def mqtt_timeout(value: object = None) -> float:
     return safe_timeout(DEFAULT_TIMEOUT if value is None else value)
 
 
-def mqtt_reconnect_s(value: object = None) -> float:
-    """Backoff before a dropped WHC MQTT session is redialled.
-
-    Official REs stay on CAP:8883 for the life of the node, so dropped sessions
-    redial after this backoff. Env `XH_MQTT_RECONNECT_S` (0–60, default 5).
-    """
-    if value is None:
-        raw = os.environ.get(_RECONNECT_ENV, DEFAULT_RECONNECT_S)
-    else:
-        raw = value
+def _clamped_float_env(
+    value: object,
+    env_name: str,
+    default: float,
+    low: float,
+    high: float,
+) -> float:
+    raw = os.environ.get(env_name, default) if value is None else value
     try:
         seconds = float(raw)
     except (TypeError, ValueError, OverflowError):
-        return DEFAULT_RECONNECT_S
+        return default
     if not math.isfinite(seconds):
-        return DEFAULT_RECONNECT_S
-    if seconds < MIN_RECONNECT_S:
-        return MIN_RECONNECT_S
-    if seconds > MAX_RECONNECT_S:
-        return MAX_RECONNECT_S
-    return seconds
+        return default
+    return min(high, max(low, seconds))
+
+
+def mqtt_reconnect_s(value: object = None) -> float:
+    """Backoff before a dropped WHC MQTT session redials (0-60s, default 5)."""
+    return _clamped_float_env(
+        value, _RECONNECT_ENV, DEFAULT_RECONNECT_S, MIN_RECONNECT_S, MAX_RECONNECT_S
+    )
 
 
 def client_id_from_mac(mac: str) -> str:
@@ -312,11 +312,6 @@ def _router_name_from_dinfo(doc: dict) -> str:
     if any(ord(c) < 32 or ord(c) == 127 for c in name):
         return ""
     return name
-
-
-def load_optional_router_name(path: Path | None = None) -> str:
-    """ASCII `routername` from dinfo.json, or "". Never logs."""
-    return _router_name_from_dinfo(_dinfo_dict(path))
 
 
 def load_optional_dinfo(path: Path | None = None) -> tuple[str, bool, str]:
@@ -485,7 +480,7 @@ def topo_info_response_message(
 
 
 def encode_remaining_length(length: int) -> bytes:
-    return mqtt_wire.encode_remaining_length(length, max_len=268435455)
+    return mqtt_wire.encode_remaining_length(length)
 
 
 def decode_remaining_length(packet: bytes, start: int = 1) -> tuple[int, int]:
@@ -523,7 +518,7 @@ def encode_subscribe(packet_id: int, topic: str, qos: int = 0) -> bytes:
 
 
 def encode_publish(topic: str, payload: bytes) -> bytes:
-    return mqtt_wire.build_publish(topic, payload, retain=False)
+    return mqtt_wire.build_publish(topic, payload)
 
 
 def parse_publish(packet: bytes) -> tuple[str, bytes]:
@@ -531,12 +526,8 @@ def parse_publish(packet: bytes) -> tuple[str, bytes]:
     return mqtt_wire.parse_publish(packet, max_packet=MAX_PACKET)
 
 
-def encode_pingreq() -> bytes:
-    return mqtt_wire.encode_pingreq()
-
-
-def encode_disconnect() -> bytes:
-    return mqtt_wire.encode_disconnect()
+encode_pingreq = mqtt_wire.encode_pingreq
+encode_disconnect = mqtt_wire.encode_disconnect
 
 
 def parse_connack(packet: bytes) -> int:
@@ -712,10 +703,7 @@ def open_connection(
     try:
         ss = _mqtt_handshake(raw, target[0], dial_t)
     except Exception:
-        try:
-            raw.close()
-        except OSError:
-            pass
+        _close_quietly(raw)
         raise
     ss.settimeout(budget)
     return ss, True
@@ -725,18 +713,24 @@ def _json_bytes(obj: dict) -> bytes:
     return json.dumps(obj, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
 
 
+def _encode_topic_frames(topics: tuple[str, ...], msg: dict) -> bytes:
+    raw = _json_bytes(msg)
+    if len(topics) == 1:
+        return encode_publish(topics[0], raw)
+    return b"".join(encode_publish(topic, raw) for topic in topics)
+
+
 def _publish_messages(sock, topics: tuple[str, ...], messages: tuple[dict, ...]) -> None:
-    frames: list[bytes] = []
-    for msg in messages:
-        raw = _json_bytes(msg)
-        for topic in topics:
-            frames.append(encode_publish(topic, raw))
-    if frames:
-        sock.sendall(b"".join(frames))
+    if not topics or not messages:
+        return
+    if len(messages) == 1:
+        sock.sendall(_encode_topic_frames(topics, messages[0]))
+        return
+    sock.sendall(b"".join(_encode_topic_frames(topics, msg) for msg in messages))
 
 
 def _parse_incoming_method_magic(payload: bytes) -> tuple[str, int | None]:
-    """Single JSON parse extracting `(method, magic)` from incoming MQTT RPC payload."""
+    """Extract `(method, magic)` from incoming MQTT RPC JSON payload."""
     try:
         obj = json.loads(payload.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
@@ -745,8 +739,8 @@ def _parse_incoming_method_magic(payload: bytes) -> tuple[str, int | None]:
         return "", None
     method = obj.get("method")
     method_s = method if isinstance(method, str) and method else ""
-    inner_obj: dict | None = None
     inner = obj.get("payload")
+    inner_obj: dict | None = None
     if isinstance(inner, str):
         try:
             dec = json.loads(inner)
@@ -754,39 +748,27 @@ def _parse_incoming_method_magic(payload: bytes) -> tuple[str, int | None]:
             dec = None
         if isinstance(dec, dict):
             inner_obj = dec
-            if not method_s and isinstance(dec.get("method"), str):
-                method_s = dec["method"]
     elif isinstance(inner, dict):
         inner_obj = inner
-        if not method_s and isinstance(inner.get("method"), str):
-            method_s = inner["method"]
-    magic = inner_obj.get("magic") if inner_obj is not None else None
-    magic_i = None if (isinstance(magic, bool) or not isinstance(magic, int)) else magic
-    return method_s, magic_i
-
-
-def _message_method(payload: bytes) -> str:
-    """Top-level (or inner payload-string) `method`. Never logs the bytes."""
-    return _parse_incoming_method_magic(payload)[0]
-
-
-def _request_magic(payload: bytes) -> int | None:
-    """`magic` int from request `payload` (object or JSON string). Else None."""
-    return _parse_incoming_method_magic(payload)[1]
+    if inner_obj is not None:
+        if not method_s and isinstance(inner_obj.get("method"), str):
+            method_s = inner_obj["method"]
+        magic = inner_obj.get("magic")
+        magic_i = None if (isinstance(magic, bool) or not isinstance(magic, int)) else magic
+        return method_s, magic_i
+    return method_s, None
 
 
 def _publish_topo_info_response(
     sock,
     topics: tuple[str, ...],
     identity: NetapiIdentity,
-    payload: bytes,
     *,
     router_name: str = "",
     magic: int | None = None,
 ) -> None:
-    eff_magic = magic if magic is not None else _request_magic(payload)
     msg = topo_info_response_message(
-        identity, magic=eff_magic, router_name=router_name
+        identity, magic=magic, router_name=router_name
     )
     if msg is None:
         log(
@@ -804,32 +786,35 @@ def _on_incoming_publish(
     identity: NetapiIdentity,
     *,
     router_name: str = "",
+    re_topic: str = "",
+    quire_frame: bytes | None = None,
 ) -> None:
     try:
         topic, payload = parse_publish(packet)
     except (ValueError, UnicodeDecodeError, struct.error):
         return
+    target_re = re_topic or re_identity_topic(identity)
+    if topic != SUBSCRIBE_TOPIC and topic != target_re:
+        return
     method, magic = _parse_incoming_method_magic(payload)
     if topic == SUBSCRIBE_TOPIC:
         if method in _QUIRE_METHODS:
-            _publish_messages(sock, topics, (quire_response_message(identity),))
-            return
-        if method == _TOPO_INFO_REQUEST:
+            if quire_frame is not None:
+                sock.sendall(quire_frame)
+            else:
+                _publish_messages(sock, topics, (quire_response_message(identity),))
+        elif method == _TOPO_INFO_REQUEST:
             _publish_topo_info_response(
-                sock, topics, identity, payload, router_name=router_name, magic=magic
+                sock, topics, identity, router_name=router_name, magic=magic
             )
-            return
         return
-    if topic == re_identity_topic(identity):
-        # Parse method; do not log the payload. Wifi/config bodies are not applied.
-        if method in _IGNORE_RE_METHODS:
-            return
-        if method == _TOPO_INFO_REQUEST:
-            _publish_topo_info_response(
-                sock, topics, identity, payload, router_name=router_name
-            )
-            return
+    # Parse method only; never log payload or apply wifi/config bodies.
+    if method in _IGNORE_RE_METHODS:
         return
+    if method == _TOPO_INFO_REQUEST:
+        _publish_topo_info_response(
+            sock, topics, identity, router_name=router_name, magic=magic
+        )
 
 
 def _usable_fileno(sock: object) -> bool:
@@ -863,8 +848,7 @@ def run_session(
     if connack is None:
         raise RuntimeError("mqtt: no CONNACK")
     code = parse_connack(connack)
-    # 0 = MQTT 3.1.1 accepted. 6 = Xiaomi WHC :8883 accepted
-    # (`send__connack(..., 6, ...)` after auth_check). 1–5 stay fatal.
+    # 0 = MQTT 3.1.1 accepted; 6 = Xiaomi WHC :8883 accepted after auth_check. 1-5 stay fatal.
     if code not in (0, 6):
         raise ConnackError(code)
     deferred_publishes: list[bytes] = []
@@ -878,20 +862,17 @@ def run_session(
                 if len(deferred_publishes) < 64:
                     deferred_publishes.append(pkt)
                 continue
-            got_id = parse_suback(pkt)
-            if got_id == expected_id:
+            if parse_suback(pkt) == expected_id:
                 return
 
+    re_topic = re_identity_topic(identity)
     sock.sendall(encode_subscribe(1, SUBSCRIBE_TOPIC))
     _read_suback(1)
-    sock.sendall(encode_subscribe(SUBSCRIBE_RE_PACKET_ID, re_identity_topic(identity)))
+    sock.sendall(encode_subscribe(SUBSCRIBE_RE_PACKET_ID, re_topic))
     _read_suback(SUBSCRIBE_RE_PACKET_ID)
     topics = publish_topics(cap_host=cap_host, cap_mac=cap_mac)
-    if sn is None or (bound is None and sn is not None):
-        disk_doc = _dinfo_dict() if (sn is None or bound is None or did is None or router_name is None) else {}
-    else:
-        disk_doc = {}
     if sn is None:
+        disk_doc = _dinfo_dict()
         sn = _sn_from_dinfo(disk_doc)
         if bound is None:
             bound = disk_doc.get("bound") is True
@@ -906,14 +887,23 @@ def run_session(
             did = ""
         if router_name is None:
             router_name = ""
-    desc_msg = description_message(identity, sn=sn, bound=bound, did=did)
-    messages = (
-        quire_response_message(identity),
-        desc_msg,
+    quire_frame = _encode_topic_frames(topics, quire_response_message(identity))
+    desc_frame = _encode_topic_frames(
+        topics, description_message(identity, sn=sn, bound=bound, did=did)
     )
-    _publish_messages(sock, topics, messages)
+    ping_frame = encode_pingreq()
+    if topics:
+        sock.sendall(quire_frame + desc_frame)
     for dpkt in deferred_publishes:
-        _on_incoming_publish(sock, dpkt, topics, identity, router_name=router_name)
+        _on_incoming_publish(
+            sock,
+            dpkt,
+            topics,
+            identity,
+            router_name=router_name,
+            re_topic=re_topic,
+            quire_frame=quire_frame,
+        )
     if not once:
         log(f"connected client_id={client_id} topics={','.join(topics)}")
     if once or stop.is_set():
@@ -921,7 +911,7 @@ def run_session(
         return 0
     sock.settimeout(POLL_S)
     last_ping = time.monotonic()
-    last_desc = time.monotonic()
+    last_desc = last_ping
     ping_sent_at: float | None = None
     sel = None
     wake = getattr(_WAKE_TLS, "wake", None)
@@ -947,9 +937,8 @@ def run_session(
                     wait_for = max(0.05, next_due - now_sel)
                     if wr is None:
                         wait_for = min(POLL_S, wait_for)
-                    events = sel.select(timeout=wait_for)
                     sock_ready = False
-                    for key, _mask in events:
+                    for key, _mask in sel.select(timeout=wait_for):
                         if wr is not None and key.fileobj is wr:
                             if wake is not None:
                                 wake.drain()
@@ -957,39 +946,54 @@ def run_session(
                             sock_ready = True
                     if stop.is_set():
                         break
-            pkt = None
             if sock_ready or rbuf:
-                try:
-                    pkt = read_packet(sock, idle=True, buf=rbuf)
-                except (OSError, ValueError, TimeoutError) as exc:
-                    log(f"mqtt recv {type(exc).__name__}: {exc}")
+                sock_err = False
+                first_pkt = True
+                while not stop.is_set():
+                    try:
+                        pkt = (
+                            read_packet(sock, idle=True, buf=rbuf)
+                            if first_pkt
+                            else mqtt_wire.pop_buffered_packet(rbuf, max_packet=MAX_PACKET)
+                        )
+                    except (OSError, ValueError, TimeoutError) as exc:
+                        log(f"mqtt recv {type(exc).__name__}: {exc}")
+                        sock_err = True
+                        break
+                    first_pkt = False
+                    if pkt is None:
+                        break
+                    ping_sent_at = None
+                    if (pkt[0] & 0xF0) == PUBLISH:
+                        try:
+                            _on_incoming_publish(
+                                sock,
+                                pkt,
+                                topics,
+                                identity,
+                                router_name=router_name,
+                                re_topic=re_topic,
+                                quire_frame=quire_frame,
+                            )
+                        except OSError:
+                            sock_err = True
+                            break
+                if sock_err or stop.is_set():
                     break
             now = time.monotonic()
-            if pkt is not None:
-                ping_sent_at = None
-                if (pkt[0] & 0xF0) == PUBLISH:
-                    try:
-                        _on_incoming_publish(
-                            sock, pkt, topics, identity, router_name=router_name
-                        )
-                    except OSError:
-                        break
             if ping_sent_at is not None and (now - ping_sent_at) >= 15.0:
                 log("mqtt PINGRESP timeout; reconnecting")
                 break
             if now - last_desc >= DESCRIPTION_INTERVAL_S:
                 try:
-                    _publish_messages(
-                        sock,
-                        topics,
-                        (desc_msg,),
-                    )
+                    if desc_frame:
+                        sock.sendall(desc_frame)
                 except OSError:
                     break
                 last_desc = now
             if now - last_ping >= KEEPALIVE_S:
                 try:
-                    sock.sendall(encode_pingreq())
+                    sock.sendall(ping_frame)
                 except OSError:
                     break
                 last_ping = now
@@ -1011,27 +1015,6 @@ def _try_disconnect(sock) -> None:
         sock.sendall(encode_disconnect())
     except OSError:
         pass
-
-
-def install_signal_handlers(stop: threading.Event) -> None:
-    def _escalate(signum: int) -> None:
-        try:
-            signal.signal(signum, signal.SIG_DFL)
-        except (ValueError, OSError):
-            pass
-        os.kill(os.getpid(), signum)
-
-    def _handler(signum, _frame):
-        if stop.is_set():
-            _escalate(signum)
-            return
-        stop.set()
-
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        try:
-            signal.signal(sig, _handler)
-        except (ValueError, OSError):
-            pass
 
 
 def serve_in_thread(stop: threading.Event, creds: tuple[str, str]) -> None:
@@ -1070,11 +1053,8 @@ def serve_in_thread(stop: threading.Event, creds: tuple[str, str]) -> None:
                     failures += 1
                 log(f"{type(exc).__name__}: {exc}")
             finally:
-                if sock is not None and owned:
-                    try:
-                        sock.close()
-                    except OSError:
-                        pass
+                if owned:
+                    _close_quietly(sock)
             if stop.is_set():
                 return
             base_backoff = mqtt_reconnect_s()
@@ -1125,9 +1105,7 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     try:
-        # None → sys.argv (`python3 -m mesh.mqtt_whc --help`). Callers that
-        # already consumed argv (meshctl mqtt) pass [] so we do not re-parse
-        # the parent command line.
+        # None uses sys.argv; callers like meshctl pass [] to avoid re-parsing parent args.
         p.parse_args(argv)
     except SystemExit as exc:
         code = exc.code
@@ -1142,8 +1120,7 @@ def main(argv: list[str] | None = None) -> int:
 
     stop = threading.Event()
     install_signal_handlers(stop)
-    # Same stop as the MQTT session. Import here so help / missing creds
-    # never load tbus_apinfo (circular with this module at import time).
+    # Share stop with MQTT session; lazy import avoids circular import with tbus_apinfo.
     from mesh.tbus_apinfo import start_apinfo_thread
 
     start_apinfo_thread(stop)
@@ -1166,11 +1143,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     finally:
         stop.set()
-        if sock is not None and owned:
-            try:
-                sock.close()
-            except OSError:
-                pass
+        if owned:
+            _close_quietly(sock)
 
 
 if __name__ == "__main__":

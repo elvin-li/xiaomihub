@@ -15,7 +15,7 @@ from typing import Any
 class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Refuse all 3xx redirects by returning ``None`` (surfacing ``HTTPError``)."""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ARG002
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
 

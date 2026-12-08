@@ -9,6 +9,22 @@ import socket
 import threading
 
 
+def _call_quiet(cb) -> None:
+    try:
+        cb()
+    except Exception:
+        pass
+
+
+def _close_pair(r: socket.socket | None, w: socket.socket | None) -> None:
+    for s in (r, w):
+        if s is not None:
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
 class WakeableEvent(threading.Event):
     """``threading.Event`` that runs non-blocking wake callbacks on ``set()``."""
 
@@ -25,10 +41,7 @@ class WakeableEvent(threading.Event):
             else:
                 self._cbs.add(cb)
         if fire:
-            try:
-                cb()
-            except Exception:
-                pass
+            _call_quiet(cb)
 
     def remove_wake(self, cb) -> None:
         with self._cb_lock:
@@ -39,10 +52,7 @@ class WakeableEvent(threading.Event):
         with self._cb_lock:
             cbs = tuple(self._cbs)
         for cb in cbs:
-            try:
-                cb()
-            except Exception:
-                pass
+            _call_quiet(cb)
 
 
 def bind_stop_wake(
@@ -72,10 +82,7 @@ def bind_stop_wake(
         while not done.is_set():
             if stop.wait(recheck_s):
                 if not done.is_set():
-                    try:
-                        wake_cb()
-                    except Exception:
-                        pass
+                    _call_quiet(wake_cb)
                 return
 
     threading.Thread(target=_watch, name=name, daemon=True).start()
@@ -125,12 +132,7 @@ class WakePipe:
             r, w = self.r, self.w
             self.r = None
             self.w = None
-        for s in (r, w):
-            if s is not None:
-                try:
-                    s.close()
-                except OSError:
-                    pass
+        _close_pair(r, w)
 
 
 class WakeableHTTPServerMixin:
@@ -150,12 +152,7 @@ class WakeableHTTPServerMixin:
             wr, ww = self._wake_r, self._wake_w
             self._wake_r = None
             self._wake_w = None
-        for s in (wr, ww):
-            if s is not None:
-                try:
-                    s.close()
-                except OSError:
-                    pass
+        _close_pair(wr, ww)
 
     def _poke_wake(self) -> None:
         with self._wake_lock:

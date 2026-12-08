@@ -3,21 +3,9 @@
 
 usage: miio_probe.py [host [port]]   (defaults: 127.0.0.1 54321)
 
-A loopback probe is always allowed — it is how `xh lan probe` checks this box's
-own responder. Any other target puts a datagram on the LAN, so it is refused
-while hub.yaml lan_plane.enabled is false, and while XH_OFFLINE=1 /
-XH_MIIO_DISCOVER_OFFLINE=1 pins this process offline. scripts/lan.sh refuses the
-same targets one layer earlier; this check is what makes running the script
-directly behave the same way.
-
-The host is validated before it reaches getaddrinfo(), through
-`miio_discover.safe_target` — the grammar that lives beside the sendto() it
-protects. Non-ASCII labels raise UnicodeError there and are reported cleanly
-with an error message rather than a traceback.
-
-TIMEOUT is the whole probe, lookup included: `resolve()` runs it before the
-socket is armed and `read_reply()` gets what is left. sendto() would have done
-the lookup itself, inside no budget at all — see resolve().
+Loopback targets are always allowed; LAN targets are refused when
+hub.yaml lan_plane.enabled is false or XH_OFFLINE / XH_MIIO_DISCOVER_OFFLINE
+is set. TIMEOUT covers both DNS resolution and waiting for a reply.
 
 exit codes:
   0  a miio frame came back
@@ -34,84 +22,40 @@ import sys
 import time
 from pathlib import Path
 
-def _env_dir(name: str) -> str:
-    """One path-valued environment variable, or "" when it names nothing.
 
-    `.get(name, default)` does not fall back for a set-but-blank value and
-    Path("") is Path("."), so `XIAOMIHUB_ROOT=` made ROOT/lib a relative
-    "lib" and this CLI answered a probe with a traceback. See
-    luci/luci_shim.py _env_dir().
-    """
+def _env_dir(name: str) -> str:
     return (os.environ.get(name) or "").strip()
 
 
 ROOT = Path(_env_dir("XIAOMIHUB_ROOT") or Path(__file__).resolve().parents[1])
-# XIAOMIHUB_LIB wins when set, with ROOT/lib behind it, so a stale value in the
-# environment is not a bare ImportError.
+# Keep ROOT/lib behind XIAOMIHUB_LIB as a fallback for stale env overrides.
 for _lib in (ROOT / "lib", _env_dir("XIAOMIHUB_LIB")):
     if _lib and str(_lib) not in sys.path:
         sys.path.insert(0, str(_lib))
 
-import jsonout  # noqa: E402
-import lanplane  # noqa: E402
-from miio_discover import OFFLINE_ENV_VARS, offline_mode, safe_target  # noqa: E402
-from miio_frame import HELLO, parse_hello_reply  # noqa: E402
+import jsonout
+import lanplane
+from miio_discover import OFFLINE_ENV_VARS, offline_mode, safe_target
+from miio_frame import HELLO, parse_hello_reply
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 54321
-# The whole probe: the lookup and the wait for a reply together. See resolve().
 TIMEOUT = 2.0
 USAGE = "usage: miio_probe.py [host [port]]   (defaults: 127.0.0.1 54321)"
 
 
 def _say(text: str) -> None:
-    """One line of the probe's result on stdout. The verdict is not the write's.
-
-    All writes go through jsonout helpers so broken stdout/stderr pipes never
-    trigger CPython shutdown exit 120 instead of the documented exit status.
-
-    The return value is deliberately dropped. jsonout.write() answers 1 for a
-    document it could not write, and 1 here is *"no reply"* -- a claim about the
-    host, out of a probe that got one. Same separation lib/mesh_role.py main()
-    keeps at the end of a join ("the join verdict, not the write's"): a reply
-    that arrived is a fact about the LAN whatever happened to our stdout. That
-    is also why this differs from lan/miio_scan.py, whose 1 is not a verdict
-    about anything.
-    """
+    """Write probe output to stdout without letting a broken pipe alter exit status."""
     jsonout.write(text + "\n")
 
 
 def _note(text: str) -> None:
-    """One refusal or usage line on stderr. A stderr of None is not stdout.
-
-    These were `print(..., file=sys.stderr)`, and print() resolves its
-    destination as `if file is None: file = sys.stdout` -- so with fd 2 closed
-    before exec, where sys.stderr *is* None, every one of them was printed on
-    stdout instead. stdout is where this probe reports its result, so a reader
-    taking the last line got
-
-        refusing miio probe of 10.99.99.99:54321: lan_plane.enabled is false
-
-    on the sink that otherwise carries `<ip>:<port> miio len=... did=...`. The
-    exit code was still 3, but the two layers disagree in text: scripts/lan.sh
-    refuses the same targets one layer earlier and says so on stderr.
-
-    lib/jsonout.py note_text() latches after the first failure and points the fd
-    at /dev/null, so the interpreter's last flush stays quiet too.
-    """
+    """Write a refusal or usage line to stderr (never falls back to stdout)."""
     jsonout.note_text(text + "\n")
 
 
 def _parse_port(raw: str) -> int:
-    """The port argument in ascii decimal digits. ValueError -> exit 2.
-
-    int() alone accepts a leading "+", PEP 515 underscores and non-ascii
-    decimal digits, so `miio_probe.py 127.0.0.1 ８０` probed port 80 — not the
-    port that was typed, and not one this tool has any business on. Same
-    grammar as lan/miio_lan.py _port() on the other side of the socket, length
-    bound included: isdigit() bounds the alphabet and python refuses to
-    convert a digit run past sys.int_info.str_digits_check_threshold.
-    """
+    """Parse an ASCII decimal port in 1..65535 (at most 5 digits)."""
     text = raw.strip() if isinstance(raw, str) else ""
     if not (text.isascii() and text.isdigit()) or len(text) > 5:
         raise ValueError("expected decimal digits, at most five")
@@ -122,34 +66,12 @@ def _parse_port(raw: str) -> int:
 
 
 def _host(raw) -> str:
-    """The target as a plain host — an IP literal or one DNS name — or "".
-
-    miio_discover.safe_target() is the grammar, not a copy of it here.
-    This module carried the name pattern character for character but not the
-    numeric-tail check beside it, and that half is what tells an address from
-    a name: ipaddress refuses "192.168.010.202", "0xc0.0xa8.0x1.0xca" and
-    "3232235978", a name pattern alone accepted all three as hostnames, and
-    inet_aton then read them as 192.168.8.202, 192.168.1.202 and
-    192.168.1.202. So `xh lan probe 192.168.010.202` put a hello on a host
-    nobody typed and reported the reply under the spelling that was typed.
-
-    It cut the other way too. "2130706433" and "127.1" are 127.0.0.1 to the
-    resolver but not to ipaddress, so is_loopback() called them LAN targets
-    and the loopback probe this tool documents as always allowed came back as
-    exit 3, "lan_plane.enabled is false". One spelling per address is what
-    makes both answers about the host rather than about the text; it is the
-    rule xh_ipv4, miio_info._ipv4 and mdns_advertise.advertisable already
-    enforce, and lan/miio_scan.py already borrows safe_target for --target.
-    """
+    """Validate and canonicalize host via miio_discover.safe_target, or return ""."""
     return safe_target(raw)
 
 
 def is_loopback(host: str) -> bool:
-    """True for this box's own address in any spelling this probe accepts.
-
-    `host` has been through _host(), so every address reaching here is
-    already canonical and ipaddress can speak for it.
-    """
+    """Return True if canonical `host` is localhost or a loopback IP."""
     if host.lower() == "localhost":
         return True
     try:
@@ -159,27 +81,13 @@ def is_loopback(host: str) -> bool:
 
 
 def loopback_target(raw) -> str:
-    """`raw` as a canonical host when it is this box's own address, else "".
-
-    The one question scripts/lan.sh has to answer before it decides whether the
-    lan_plane gate applies to a `xh lan probe` target, published here so that
-    layer can ask rather than keep a second opinion. Its own opinion was the
-    literal set `127.0.0.1|::1|localhost`, and this module accepts every
-    loopback address in any spelling it will canonicalize — so `xh lan probe
-    127.0.0.2` (a loopback alias, and the ordinary way to reach a second local
-    responder) was refused with "lan_plane.enabled is false in hub.yaml", a
-    reason about a gate that has nothing to say about loopback, while
-    `python3 lan/miio_probe.py 127.0.0.2` sent the hello and reported the
-    reply. `LOCALHOST` was the same disagreement one fold further on. The
-    docstring at the top of this file promises the two layers refuse the same
-    targets; this is what makes that true.
-    """
+    """Return canonical host when `raw` is a loopback target, else ""."""
     host = _host(raw)
     return host if host and is_loopback(host) else ""
 
 
 def refusal(host: str) -> str:
-    """Why this hello must not be sent, or "". Loopback is always allowed."""
+    """Return refusal reason for non-loopback targets, or "" if allowed."""
     if is_loopback(host):
         return ""
     if offline_mode():
@@ -190,47 +98,17 @@ def refusal(host: str) -> str:
 
 
 def resolve(host: str, port: int) -> tuple:
-    """The sockaddr this hello goes to. Raises OSError / UnicodeError.
-
-    sendto((host, port)) resolves the destination itself, as part of the
-    send — and inside no budget at all. getaddrinfo() blocks on the
-    resolver's schedule instead of ours: glibc's default is a 5s timeout per
-    nameserver, tried twice, per entry in /etc/resolv.conf, so
-    `xh lan probe gw.local` against a DNS server that drops queries sat for
-    half a minute before the 2s this tool documents even started. A probe
-    whose whole point is a bounded question about one host had no bound.
-
-    There is no timeout to hand getaddrinfo, so the lookup is not
-    interrupted — it is *charged*: doing it here rather than inside sendto()
-    is what lets main() start the clock before it and give read_reply() what
-    is left. A name that costs more than TIMEOUT ends the probe with a
-    message naming the lookup, not with a hello sent past the deadline.
-
-    AF_INET, because that is the socket the datagram leaves from. An IPv6
-    literal — safe_target() accepts one, bare or bracketed — fails with gaierror
-    here at resolve time, reported as one concise message and exit 1.
-    """
+    """Resolve `host:port` for IPv4 UDP before arming the socket. Raises OSError."""
     infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_DGRAM)
-    if not infos:  # pragma: no cover - getaddrinfo raises instead
+    if not infos:
         raise OSError(f"no address for {host}")
     return infos[0][4]
 
 
 def read_reply(sock, timeout: float, now=time.monotonic):
-    """(parsed frame, peer, raw) for the first miio reply within `timeout`.
+    """Drain datagrams until a valid miio hello reply arrives or `timeout` expires.
 
-    Returns (None, None, None) when nothing arrived at all, and
-    (None, peer, raw) when something did but no miio frame was among it —
-    which is what keeps the "not a miio frame" diagnostic below.
-
-    Drains datagrams until a valid miio reply arrives or the monotonic deadline
-    expires, so stray non-miio traffic on broadcast probes does not trigger a
-    false absent result on the first packet.
-
-    `timeout` is one monotonic deadline for the whole read rather than a
-    per-recvfrom budget, so the wait is bounded at the documented 2s no
-    matter how many datagrams arrive: every pass either returns or spends
-    real time, and a peer sending junk in a loop only spends it faster.
+    Returns (parsed, peer, raw), (None, first_non_miio_peer, raw), or (None, None, None).
     """
     deadline = now() + float(timeout)
     other_peer = None
@@ -248,8 +126,6 @@ def read_reply(sock, timeout: float, now=time.monotonic):
         if parsed:
             return parsed, peer, data
         if other_raw is None:
-            # The first one is kept, not the last: it is the likeliest to be
-            # the target's, and it only ever feeds a diagnostic line.
             other_peer, other_raw = peer, data
 
 
@@ -275,25 +151,16 @@ def main(argv: list[str] | None = None, now=time.monotonic) -> int:
         _note(f"refusing miio probe of {host}:{port}: {why}")
         _note(f"  loopback probe is allowed: miio_probe.py {DEFAULT_HOST}")
         return 3
-    # One deadline for the whole probe, started before the lookup: it is the
-    # part with no bound of its own. See resolve().
     deadline = now() + TIMEOUT
     try:
         dest = resolve(host, port)
-    # UnicodeError as well as OSError: safe_target() has already refused every
-    # non-ASCII spelling, so this is the belt to that brace — a lookup must not
-    # end the probe in a traceback.
     except (OSError, UnicodeError) as exc:
         _say(f"{host}:{port} lookup failed: {exc}")
         return 1
     left = deadline - now()
     if left <= 0:
-        # No socket either: there is nothing left to wait for a reply with.
-        _say(f"{host}:{port} no reply: the {TIMEOUT:g}s budget "
-             f"went on the lookup")
+        _say(f"{host}:{port} no reply: the {TIMEOUT:g}s budget went on the lookup")
         return 1
-    # `with` so the fd is released on every path, including a setsockopt or
-    # settimeout that fails before the first send.
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
@@ -318,17 +185,7 @@ def main(argv: list[str] | None = None, now=time.monotonic) -> int:
 
 
 def cli(argv: list[str] | None = None) -> int:
-    """main()'s status, settled before the interpreter can substitute its own.
-
-    _say() and _note() keep a write from ending the run; this keeps a *deferred*
-    write from ending it, which is the half that produced the 120 in _say()'s
-    docstring: nothing this module writes reaches the fd until something flushes
-    it, and behind a pipe the first flush is CPython's own at shutdown, where a
-    failure cannot be absorbed.
-
-    lib/device_list.py cli(), lib/mesh_role.py cli() and lan/miio_scan.py cli()
-    are this wrapper. See lib/jsonout.py settle().
-    """
+    """Run main() and settle stdout/stderr before interpreter shutdown."""
     try:
         try:
             return main(argv)

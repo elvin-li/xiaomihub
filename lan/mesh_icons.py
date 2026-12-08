@@ -37,6 +37,7 @@ stdlib only. Never log file bytes.
 """
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import os
 import posixpath
@@ -51,26 +52,12 @@ from urllib.parse import unquote, urlparse
 
 
 def _env_dir(name: str) -> str:
-    """One path-valued environment variable, or "" when it names nothing.
-
-    `.get(name, default)` does not fall back for a set-but-blank value, and
-    Path("") is Path("."), so `XIAOMIHUB_ROOT=` made ROOT/lib a relative
-    "lib" and this worker unimportable from any directory but the checkout.
-    lan/run.py imports the LAN workers in one try block, so that was the
-    whole LAN plane exiting 1. Same reading as lan/mdns_advertise.py.
-    """
+    """Return stripped env var value or "" when unset/blank."""
     return (os.environ.get(name) or "").strip()
 
 
 def emit(write, stream=None):
-    """Stand-in for loglimit.emit(), replaced by the real one below.
-
-    log() has to work before the sys.path block underneath this has run, and
-    loglimit lives on the path that block is still assembling -- so the name is
-    bound to a passthrough first and rebound by the `from loglimit import`.
-    Same shape and the same absorption as lan/mdns_advertise.py's, which is the
-    sibling worker this one was copied from in every other respect.
-    """
+    """Bootstrap stand-in for loglimit.emit() before sys.path setup completes."""
     if stream is not None and not hasattr(stream, "write"):
         return False
     try:
@@ -81,16 +68,6 @@ def emit(write, stream=None):
 
 
 def log(msg: str) -> None:
-    # Through emit(), not a bare write. This worker is a daemon thread inside
-    # lan/run.py, and _supervise() reads a thread that stopped as the whole LAN
-    # plane exiting 1 -- so a log line here is not a note about the run, it can
-    # end it. Two ways the bare write did: fd 2 closed before exec leaves
-    # sys.stderr as None, which made the first line an AttributeError (measured:
-    # `xh lan start` with a discarded stderr took miio_lan and mdns down with
-    # it), and a log reader that goes away makes the next one a BrokenPipeError.
-    # sys.stderr is passed so a failed write can take it out of the
-    # interpreter's final flush, which is a SIGABRT rather than an exit status
-    # on a daemon thread. See loglimit.emit().
     def _write() -> None:
         sys.stderr.write(f"[mesh-icons] {msg}\n")
         sys.stderr.flush()
@@ -99,24 +76,19 @@ def log(msg: str) -> None:
 
 
 ROOT = Path(_env_dir("XIAOMIHUB_ROOT") or Path(__file__).resolve().parents[1])
-# XIAOMIHUB_LIB wins when set, with ROOT/lib behind it, so a stale value in the
-# environment is not a bare ImportError. The other workers in this directory
-# already read it this way; lan/run.py imports all of them in one try.
 for _lib in (ROOT / "lib", _env_dir("XIAOMIHUB_LIB")):
     if _lib and str(_lib) not in sys.path:
         sys.path.insert(0, str(_lib))
-import lanplane  # noqa: E402
-from identity_store import is_production_host  # noqa: E402
-# F811 as well as E402: emit() rebinds the passthrough defined above, and the
-# docstring there is why this module carries one at all.
-from loglimit import (  # noqa: E402,F811
+import lanplane
+from identity_store import is_production_host
+from loglimit import (  # noqa: F811
     RateLimitedLog,
     emit,
     flush_all,
     write_line,
 )
-import safeio  # noqa: E402
-from net.wake_loop import WakeableHTTPServerMixin  # noqa: E402
+import safeio
+from net.wake_loop import WakeableHTTPServerMixin
 
 GATE = "cab_meshd_join"
 PREFIX = "/xiaoqiang/web/img/icons/"
@@ -141,19 +113,15 @@ _MAX_LOG_LINE = 160
 # Same order as luci/luci_shim.py MAX_BODY_BYTES: a login POST is tiny.
 _MAX_PROXY_BODY = 64 * 1024
 _MAX_PROXY_REPLY = 1 << 20
-# The four allowlisted PNGs are 3.6 and 5.9 KiB. Same order as the proxy body
-# above, and the bound is on the read: icon_file() has already refused a name
-# outside ALLOWED and a resolve() that walked out of ICONS_DIR, but what sits at
-# the path it returned is whatever is on disk, and read_bytes() takes all of it.
+# Bounded icon read matching _MAX_PROXY_BODY.
 _MAX_ICON_BYTES = 64 * 1024
 _PROXY_TIMEOUT = 5
-# Same control class the other LAN workers strip before a line reaches stderr.
+# Control-char strip class shared across LAN workers.
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 # stok sits in the request-target (`/;stok=` or `%3Bstok=`). Never log it.
 _STOK_RE = re.compile(r"(?i)(?:;|%3b)stok=[^\s/&\"]+")
 
 OFFLINE_ENV_VARS = ("XH_OFFLINE",)
-_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
 
 # Only for lines a received request can trigger. Startup, shutdown and gate
 # messages keep the plain log().
@@ -195,7 +163,7 @@ def close() -> None:
 
 
 def _env_flag(name: str) -> bool:
-    return os.environ.get(name, "").strip().lower() in _TRUE_FLAGS
+    return safeio.env_flag(name)
 
 
 def offline_mode() -> bool:
@@ -230,20 +198,11 @@ def _bindable(value) -> str:
 
 
 def _port(value, default: int) -> int | None:
-    """TCP port in 0..65535, `default` when unset, or None when junk.
-
-    0 is ephemeral, for tests. A junk MESH_ICON_PORT must not fall back to 80:
-    that is the production port, and falling back to it inside the test suite
-    would take host :80. None means do not bind.
-    """
+    """TCP port in 0..65535, `default` when unset/blank, or None when invalid."""
     text = value.strip() if isinstance(value, str) else ""
     if not text:
         return default
-    numeric = text.isascii() and text.isdigit() and 1 <= len(text) <= 5
-    if not numeric:
-        return None
-    num = int(text)
-    return num if 0 <= num <= 65535 else None
+    return lanplane.parse_port(text, allow_ephemeral=True)
 
 
 def should_listen() -> bool:
@@ -637,26 +596,7 @@ USAGE = """usage: mesh_icons.py   (takes no arguments)
 
 
 def argless(argv, prog: str, usage: str):
-    """None to go on running, or the exit status for an argv we will not run.
-
-    This worker took no arguments and read none either, so every word on the
-    command line was dropped and main() ran anyway -- and what "ran anyway"
-    means here is a socket: `python3 lan/mesh_icons.py --help` bound tcp/80,
-    which on a box where something else holds it is a logged bind failure and
-    an idle process that never returns. Same case lan/miio_lan.py's argless()
-    states, and the same reason: scripts/xh's help comment refuses outright
-    ("Help must never dispatch or leave the host"), and this file is an
-    operator-facing entry point as well as a run.py worker.
-
-    argv is None for the caller that legitimately passes nothing -- the thread
-    target in lan/run.py, and the tests. Only the `__main__` block hands over
-    sys.argv, so a test runner's own flags are never read as ours.
-
-    Repeated here rather than shared, for the reason lan/miio_lan.py gives:
-    these are sibling workers run.py imports independently, and coupling one's
-    argument check to the other's importability would make a broken env var
-    read by one module's body into a usage error from the other.
-    """
+    """Return None to run normally, or exit code (0 for help, 2 for bad args)."""
     if argv is None:
         return None
     try:
@@ -665,9 +605,6 @@ def argless(argv, prog: str, usage: str):
         args = []
     if not args:
         return None
-    # write_line(), not a bare write: these are the last thing this process
-    # does before returning a status it documents, and a sink that has gone
-    # replaced that status with a traceback and a 1. See loglimit.write_line().
     if len(args) == 1 and args[0] in _HELP_WORDS:
         write_line(sys.stdout, usage + "\n")
         return 0
@@ -676,6 +613,25 @@ def argless(argv, prog: str, usage: str):
         f"{prog}: unexpected argument {args[0]!r} (this takes none)\n{usage}\n"
     )
     return 2
+
+
+def _serve_one(httpd: IconServer) -> bool:
+    try:
+        httpd.handle_request()
+        return True
+    except (OSError, ValueError) as exc:
+        if _CLOSED.is_set():
+            log("socket closed; exiting")
+            return False
+        try:
+            fd = httpd.fileno()
+        except OSError:
+            fd = -1
+        if fd < 0:
+            log("socket closed; exiting")
+            return False
+        log(f"accept failed: {exc}")
+        return not _CLOSED.wait(0.2)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -696,8 +652,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         httpd = IconServer((host, port), Handler)
     except (OSError, OverflowError) as exc:
-        # Port in use, EACCES on :80, a host this box has no address for.
-        # Parking here keeps miio_lan and mdns alive in the same process.
+        # Park on bind failure so sibling LAN workers stay alive.
         log(f"bind {host}:{port} failed: {exc}; not serving icons")
         _park()
         return 0
@@ -714,37 +669,15 @@ def main(argv: list[str] | None = None) -> int:
             if luci_port is not None else "luci proxy off"
         )
         log(f"tcp {bound_host}:{bound_port} serving {PREFIX}{{{names}}}; {luci_bit}")
-        while not _CLOSED.is_set():
-            try:
-                httpd.handle_request()
-            except (OSError, ValueError) as exc:
-                if _CLOSED.is_set():
-                    log("socket closed; exiting")
-                    break
-                try:
-                    fd = httpd.fileno()
-                except OSError:
-                    fd = -1
-                if fd < 0:
-                    log("socket closed; exiting")
-                    break
-                log(f"accept failed: {exc}")
-                if _CLOSED.wait(0.2):
-                    break
+        while not _CLOSED.is_set() and _serve_one(httpd):
+            pass
     except KeyboardInterrupt:
         log("interrupted; shutting down")
     finally:
         _register(None)
-        try:
+        with contextlib.suppress(OSError):
             httpd.server_close()
-        except OSError:
-            pass
-        # After the socket is down so the count is final: request_log logs a line
-        # per request, whose volume is decided by whatever the CAP and the App
-        # ask for, and the last window's suppressed count is the only record of
-        # how loud that got. run.py stops this worker by closing the socket from
-        # another thread, so the path that most needs the number is the one that
-        # did not finish tidily.
+        # Flush after socket teardown so suppressed request counts are reported.
         flush_all()
     return 0
 

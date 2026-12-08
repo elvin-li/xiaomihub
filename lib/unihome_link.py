@@ -1,15 +1,14 @@
 """Zero-dependency native UniHome fast-link server (docs/link-protocol.md v1).
 
-Exposes local BLE / BLE Mesh state pushes and sub-millisecond control over one
-persistent plaintext binary-framed stream (Unix domain socket and/or TCP 18089)
-so UniHome talks directly to xiaomihub without an MQTT broker hop.
+Exposes local BLE / BLE Mesh state pushes and sub-millisecond control over a
+persistent binary-framed stream (Unix domain socket and/or TCP 18089) so
+UniHome talks directly to xiaomihub without an MQTT broker hop.
 
-Design & safety invariants:
-  - Zero third-party packages (pure Python 3 stdlib).
-  - Plaintext stream on LAN/loopback (optional HMAC-SHA256 challenge-response auth).
-  - Zero idle threads or listening sockets while `enabled: false` (default).
-  - Bounded `O_NOFOLLOW` config reads, atomic `0600` config writes, key never echoed.
-  - Respects `XH_OFFLINE` and `XH_UNIHOME_LINK_OFFLINE`.
+Invariants:
+  - Pure Python 3 stdlib; plaintext LAN/loopback stream with optional HMAC-SHA256 auth.
+  - Zero idle threads or listening sockets when `enabled: false`.
+  - Bounded `O_NOFOLLOW` config reads, atomic `0600` config writes, key redacted.
+  - Honors `XH_OFFLINE` and `XH_UNIHOME_LINK_OFFLINE`.
 """
 from __future__ import annotations
 
@@ -38,10 +37,10 @@ for _p in (_FILE_ROOT, _LIB):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import ha_mqtt  # noqa: E402
-from loglimit import RateLimitedLog, flush_all, write_line  # noqa: E402
-import safeio  # noqa: E402
-from net import tcp_splice, wake_loop  # noqa: E402
+import ha_mqtt
+from loglimit import RateLimitedLog, flush_all, write_line
+import safeio
+from net import tcp_splice, wake_loop
 
 # ---- Protocol constants (docs/link-protocol.md v1) -------------------------
 VERSION = 1
@@ -92,9 +91,6 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_TCP_PORT = 18089
 DEFAULT_SOCKET_PATH = "/tmp/xiaomihub/link.sock"
 
-_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
-_FALSE_FLAGS = frozenset({"0", "false", "no", "off"})
-_OFFLINE_ENVS = ("XH_OFFLINE", "XH_UNIHOME_LINK_OFFLINE")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _HOST_RE = re.compile(r"^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9._-]{1,253})$")
 _MAX_FILE_BYTES = 16 * 1024
@@ -114,10 +110,11 @@ _link_log = RateLimitedLog(log, burst=12, window=60.0)
 
 
 def _is_offline() -> bool:
-    for name in _OFFLINE_ENVS:
-        if (os.environ.get(name) or "").strip().lower() in _TRUE_FLAGS:
-            return True
-    return False
+    return safeio.is_offline_env("XH_UNIHOME_LINK_OFFLINE")
+
+
+def _is_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
 
 
 # ---- Wire codec (pure stdlib, byte-identical to unihome.transports.xiaomihub.link.codec)
@@ -199,24 +196,40 @@ def _enc(v: Any, out: bytearray, depth: int) -> None:
     elif isinstance(v, str):
         raw = v.encode("utf-8")
         out.append(T_STR)
-        _enc_uvarint_into(len(raw), out)
+        n = len(raw)
+        if n <= 0x7F:
+            out.append(n)
+        else:
+            _enc_uvarint_into(n, out)
         out += raw
     elif isinstance(v, (bytes, bytearray, memoryview)):
         out.append(T_BYTES)
-        _enc_uvarint_into(len(v), out)
+        n = len(v)
+        if n <= 0x7F:
+            out.append(n)
+        else:
+            _enc_uvarint_into(n, out)
         out += v
     elif isinstance(v, (list, tuple)):
-        if len(v) > MAX_ITEMS:
+        n = len(v)
+        if n > MAX_ITEMS:
             raise CodecError("list too long")
         out.append(T_LIST)
-        _enc_uvarint_into(len(v), out)
+        if n <= 0x7F:
+            out.append(n)
+        else:
+            _enc_uvarint_into(n, out)
         for x in v:
             _enc(x, out, depth + 1)
     elif isinstance(v, dict):
-        if len(v) > MAX_ITEMS:
+        n = len(v)
+        if n > MAX_ITEMS:
             raise CodecError("map too long")
         out.append(T_MAP)
-        _enc_uvarint_into(len(v), out)
+        if n <= 0x7F:
+            out.append(n)
+        else:
+            _enc_uvarint_into(n, out)
         for k, x in v.items():
             if not isinstance(k, str):
                 raise CodecError("map keys must be str")
@@ -274,10 +287,9 @@ def _dec(buf: memoryview, pos: int, depth: int) -> tuple[Any, int]:
         n, pos = dec_uvarint(buf, pos)
         if n > MAX_ITEMS or n > len(buf) - pos:
             raise CodecError("list count too large")
-        items = []
-        for _ in range(n):
-            x, pos = _dec(buf, pos, depth + 1)
-            items.append(x)
+        items = [None] * n
+        for idx in range(n):
+            items[idx], pos = _dec(buf, pos, depth + 1)
         return items, pos
     if tag == T_MAP:
         n, pos = dec_uvarint(buf, pos)
@@ -293,16 +305,59 @@ def _dec(buf: memoryview, pos: int, depth: int) -> tuple[Any, int]:
     raise CodecError(f"unknown tag 0x{tag:02x}")
 
 
+def _wrap_frame_buf(buf: bytearray) -> bytes:
+    """Finalize frame buffer carrying a 4-byte reserved length prefix."""
+    n = len(buf) - 4
+    if n > MAX_FRAME:
+        raise CodecError("frame too large")
+    if n <= 0x7F:
+        buf[3] = n
+        return bytes(memoryview(buf)[3:])
+    hdr = enc_uvarint(n)
+    hlen = len(hdr)
+    if hlen <= 4:
+        start = 4 - hlen
+        buf[start:4] = hdr
+        return bytes(memoryview(buf)[start:])
+    return hdr + bytes(memoryview(buf)[4:])
+
+
 def encode_frame(ftype: int, seq: int = 0, body: Any = _EMPTY) -> bytes:
     if not 0 < ftype < 0x80:
         raise CodecError("bad frame type")
-    inner = bytearray((ftype,))
-    _enc_uvarint_into(seq, inner)
+    buf = bytearray(4)
+    buf.append(ftype)
+    if seq < 0:
+        raise CodecError("negative uvarint")
+    if seq <= 0x7F:
+        buf.append(seq)
+    else:
+        _enc_uvarint_into(seq, buf)
     if body is not _EMPTY:
-        _enc(body, inner, 0)
-    if len(inner) > MAX_FRAME:
+        _enc(body, buf, 0)
+    return _wrap_frame_buf(buf)
+
+
+def _encode_frame_preencoded(ftype: int, seq: int, encoded_body: bytes) -> bytes:
+    if not 0 < ftype < 0x80:
+        raise CodecError("bad frame type")
+    seq_b = bytes((seq,)) if 0 <= seq <= 0x7F else enc_uvarint(seq)
+    n = 1 + len(seq_b) + len(encoded_body)
+    if n > MAX_FRAME:
         raise CodecError("frame too large")
-    return enc_uvarint(len(inner)) + inner
+    return b"".join((enc_uvarint(n), bytes((ftype,)), seq_b, encoded_body))
+
+
+def _encode_devices_frame(devs: Iterable[LinkDevice]) -> bytes:
+    records = [d.encoded_record() for d in devs]
+    n_devs = len(records)
+    if n_devs > MAX_ITEMS:
+        raise CodecError("list too long")
+    cnt_b = bytes((n_devs,)) if n_devs <= 0x7F else enc_uvarint(n_devs)
+    body_len = 3 + len(cnt_b) + sum(len(r) for r in records)
+    if body_len > MAX_FRAME:
+        raise CodecError("frame too large")
+    return b"".join((enc_uvarint(body_len), bytes((DEVICES, 0, T_LIST)), cnt_b, *records))
 
 
 def decode_frame_inner(inner: bytes | memoryview) -> tuple[int, int, Any]:
@@ -362,8 +417,7 @@ def client_proof(key: bytes, cnonce: bytes, snonce: bytes) -> bytes:
 
 # ---- Config persistence ----------------------------------------------------
 def repo_root() -> Path:
-    raw = (os.environ.get("XIAOMIHUB_ROOT") or "").strip()
-    return Path(raw) if raw else _FILE_ROOT
+    return safeio.repo_root(_FILE_ROOT)
 
 
 def config_path() -> Path:
@@ -382,22 +436,10 @@ def default_config() -> dict[str, Any]:
     }
 
 
-def _parse_bool(val: object) -> bool | None:
-    return safeio.parse_bool(val, true_flags=_TRUE_FLAGS, false_flags=_FALSE_FLAGS)
-
-
 def _clean_text(val: object, max_len: int) -> str:
     if not isinstance(val, str):
         return ""
     return _CTRL_RE.sub("", val).strip()[:max_len]
-
-
-def _read_json_capped(path: Path) -> dict[str, Any] | None:
-    return safeio.read_json_capped(path, max_bytes=_MAX_FILE_BYTES)
-
-
-def _atomic_write_0600(path: Path, payload: dict[str, Any]) -> None:
-    safeio.atomic_write_json(path, payload, mode=0o600, sync=True)
 
 
 def _valid_socket_path(sp: str) -> bool:
@@ -433,31 +475,28 @@ def load_raw_config() -> dict[str, Any]:
         if cached is not None and cached[0] == ckey and cached[1] == sig and cached[2] == env_raw:
             return dict(cached[3])
     out = default_config()
-    raw = _read_json_capped(cpath)
+    raw = safeio.read_json_capped(cpath, max_bytes=_MAX_FILE_BYTES)
     if raw:
-        en = _parse_bool(raw.get("enabled"))
+        en = safeio.parse_bool(raw.get("enabled"))
         if en is not None:
             out["enabled"] = en
         host = _clean_text(raw.get("host", DEFAULT_HOST), 253)
         if not host or _HOST_RE.fullmatch(host):
             out["host"] = host
         port = raw.get("tcp_port")
-        if isinstance(port, int) and not isinstance(port, bool) and 0 <= port <= 65535:
+        if _is_int(port) and 0 <= port <= 65535:
             out["tcp_port"] = port
         sp = _clean_text(raw.get("socket_path", DEFAULT_SOCKET_PATH), 103)
-        if _valid_socket_path(sp):
-            out["socket_path"] = sp
-        else:
-            out["socket_path"] = ""
+        out["socket_path"] = sp if _valid_socket_path(sp) else ""
         if isinstance(raw.get("key"), str):
             out["key"] = _CTRL_RE.sub("", raw["key"])[:256]
-        rau = _parse_bool(raw.get("require_auth_on_unix"))
+        rau = safeio.parse_bool(raw.get("require_auth_on_unix"))
         if rau is not None:
             out["require_auth_on_unix"] = rau
         sn = _clean_text(raw.get("server_name", "xiaomihub"), 64)
         if sn:
             out["server_name"] = sn
-    env_en = _parse_bool(env_raw)
+    env_en = safeio.parse_bool(env_raw)
     if env_en is not None:
         out["enabled"] = env_en
     if _cfg_lstat_sig(cpath) == sig:
@@ -481,11 +520,34 @@ class LinkDevice:
     writable: bool = False
     props: dict[tuple[int, int], Any] = field(default_factory=dict)
     extra: dict[str, Any] = field(default_factory=dict)
+    _rec_cache: tuple[tuple[Any, ...], list[Any], bytes | None] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def to_record(self) -> list[Any]:
-        meta = dict(self.extra)
-        meta["writable"] = self.writable
-        return [self.ref, self.did, self.model, self.name, self.protocol, self.online, meta]
+        key = (self.model, self.name, self.protocol, self.online, self.writable, tuple(self.extra.items()))
+        cached = self._rec_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        rec = [
+            self.ref,
+            self.did,
+            self.model,
+            self.name,
+            self.protocol,
+            self.online,
+            {**self.extra, "writable": self.writable},
+        ]
+        self._rec_cache = (key, rec, None)
+        return rec
+
+    def encoded_record(self) -> bytes:
+        rec = self.to_record()
+        key, _, raw = self._rec_cache  # type: ignore[misc]
+        if raw is None:
+            raw = encode_value(rec)
+            self._rec_cache = (key, rec, raw)
+        return raw
 
 
 class _ClientConn:
@@ -545,6 +607,7 @@ class UniHomeLinkServer:
         self._outbox: collections.deque[bytes] = collections.deque(maxlen=2048)
         self._devices_dirty: bool = False
         self._devices_dirty_since: float = 0.0
+        self._sub_cache: tuple[bool, list[list[Any]], list[list[Any]], bytes, bytes] | None = None
         self._tcp_port_bound = 0
         self._unix_path_bound = ""
         self._clients_count = 0
@@ -653,6 +716,7 @@ class UniHomeLinkServer:
             self._unix_path_bound = ""
             self._clients_count = 0
             self._subscribed_count = 0
+            self._sub_cache = None
 
     def reload_config(self) -> dict[str, Any]:
         with self._reload_lock:
@@ -706,7 +770,14 @@ class UniHomeLinkServer:
         self._devices_dirty = False
         if self._thread is None or not self._thread.is_alive() or self._subscribed_count <= 0:
             return False
-        return self._broadcast_locked(DEVICES, [d.to_record() for d in self._devices.values()])
+        try:
+            frame = _encode_devices_frame(self._devices.values())
+        except CodecError:
+            _link_log("broadcast encode skipped (CodecError)")
+            return False
+        self._outbox.append(frame)
+        self._tx_frames += 1
+        return True
 
     def _mark_devices_dirty_locked(self) -> bool:
         """Coalesce burst device-list updates onto the selector loop instead of O(N^2) re-encoding."""
@@ -854,7 +925,7 @@ class UniHomeLinkServer:
                 if self._sync_devinfo(force=force, sqlite_timeout=0.05):
                     with self._lock:
                         wake = self._mark_devices_dirty_locked()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
             finally:
                 with self._lock:
@@ -882,16 +953,46 @@ class UniHomeLinkServer:
         name: str,
         protocol: str,
         writable: bool,
-        extra: dict[str, Any] | None = None,
+        pdid: int = 0,
+        rssi: int | None = None,
     ) -> tuple[LinkDevice, bool]:
         dev = self._devices.get(did)
-        eff_extra = dict(extra or {})
         entry: dict[str, Any] | None = None
         if dev is None or self._is_placeholder_name(dev.name) or self._is_placeholder_model(dev.model):
             entry = self._devinfo_catalog.get(did)
             if entry is None and self._devinfo_override is None:
                 with ha_mqtt._DEVINFO_CACHE_LOCK:
                     entry = ha_mqtt._DEVINFO_CACHE_DATA.get(did)
+        if dev is not None:
+            meta_changed = False
+            if writable and not dev.writable:
+                dev.writable = True
+                meta_changed = True
+            if protocol == "mesh" and dev.protocol != "mesh":
+                dev.protocol = "mesh"
+                meta_changed = True
+            if entry is not None:
+                if entry.get("name"):
+                    name = str(entry["name"])
+                if entry.get("model"):
+                    model = str(entry["model"])
+                meta_changed |= self._apply_catalog_entry_locked(dev, entry)
+            if name and self._is_placeholder_name(dev.name) and not self._is_placeholder_name(name):
+                dev.name = name
+                meta_changed = True
+            if model and self._is_placeholder_model(dev.model) and not self._is_placeholder_model(model):
+                dev.model = model
+                meta_changed = True
+            if pdid and dev.extra.get("pdid") != pdid:
+                dev.extra["pdid"] = pdid
+            if rssi is not None and dev.extra.get("rssi") != rssi:
+                dev.extra["rssi"] = rssi
+            return dev, meta_changed
+        eff_extra: dict[str, Any] = {}
+        if pdid:
+            eff_extra["pdid"] = pdid
+        if rssi is not None:
+            eff_extra["rssi"] = rssi
         if entry is not None:
             if entry.get("name"):
                 name = str(entry["name"])
@@ -903,29 +1004,6 @@ class UniHomeLinkServer:
                 eff_extra["urn"] = str(entry["urn"])
             if entry.get("pdid") and not eff_extra.get("pdid"):
                 eff_extra["pdid"] = int(entry["pdid"])
-        if dev is not None:
-            meta_changed = False
-            if writable and not dev.writable:
-                dev.writable = True
-                meta_changed = True
-            if protocol and dev.protocol != protocol and protocol == "mesh":
-                dev.protocol = protocol
-                meta_changed = True
-            if name and self._is_placeholder_name(dev.name) and not self._is_placeholder_name(name):
-                dev.name = name
-                meta_changed = True
-            if model and self._is_placeholder_model(dev.model) and not self._is_placeholder_model(model):
-                dev.model = model
-                meta_changed = True
-            if entry is not None:
-                meta_changed |= self._apply_catalog_entry_locked(dev, entry)
-            if eff_extra:
-                for k, v in eff_extra.items():
-                    if dev.extra.get(k) != v:
-                        dev.extra[k] = v
-                        if k in ("room", "urn"):
-                            meta_changed = True
-            return dev, meta_changed
         if len(self._devices) >= _MAX_DEVICES:
             oldest = next(iter(self._devices))
             old = self._devices.pop(oldest)
@@ -952,16 +1030,18 @@ class UniHomeLinkServer:
             return
         self._ensure_devinfo_loaded()
         wake = False
+        pdid_i = int(pdid)
         with self._lock:
             if not self._cfg["enabled"]:
                 return
             dev, is_new = self._ensure_device_locked(
                 did=did,
-                model=f"miot.ble.{pdid}" if pdid else "miot.ble",
-                name=f"BLE {pdid}" if pdid else "BLE Device",
+                model=f"miot.ble.{pdid_i}" if pdid_i else "miot.ble",
+                name=f"BLE {pdid_i}" if pdid_i else "BLE Device",
                 protocol="ble",
                 writable=False,
-                extra={"pdid": int(pdid), "rssi": int(rssi)},
+                pdid=pdid_i,
+                rssi=int(rssi),
             )
             was_offline = not dev.online
             dev.online = True
@@ -975,17 +1055,11 @@ class UniHomeLinkServer:
     def register_mesh_device(self, *, did: str, pdid: int = 0, rssi: int = -128) -> None:
         if not self._fast_enabled or _is_offline():
             return
-        did_s = did.strip() if isinstance(did, str) else (str(did) if isinstance(did, int) and not isinstance(did, bool) else "")
+        did_s = did.strip() if isinstance(did, str) else (str(did) if _is_int(did) else "")
         if not did_s:
             return
-        with self._lock:
-            if not self._cfg["enabled"]:
-                return
-        pdid_i = int(pdid) if isinstance(pdid, int) and not isinstance(pdid, bool) and pdid > 0 else 0
-        rssi_i = int(rssi) if isinstance(rssi, int) and not isinstance(rssi, bool) else -128
-        extra: dict[str, Any] = {"rssi": rssi_i}
-        if pdid_i:
-            extra["pdid"] = pdid_i
+        pdid_i = int(pdid) if _is_int(pdid) and pdid > 0 else 0
+        rssi_i = int(rssi) if _is_int(rssi) else -128
         self._ensure_devinfo_loaded()
         wake = False
         with self._lock:
@@ -997,7 +1071,8 @@ class UniHomeLinkServer:
                 name=f"Mesh {pdid_i}" if pdid_i else "Mesh Device",
                 protocol="mesh",
                 writable=self._mesh_writable,
-                extra=extra,
+                pdid=pdid_i,
+                rssi=rssi_i,
             )
             if dev.writable != self._mesh_writable:
                 dev.writable = self._mesh_writable
@@ -1013,9 +1088,6 @@ class UniHomeLinkServer:
     def register_mesh_devices(self, entries: Iterable[tuple[str, int]]) -> int:
         if not self._fast_enabled or _is_offline():
             return 0
-        with self._lock:
-            if not self._cfg["enabled"]:
-                return 0
         self._ensure_devinfo_loaded()
         count = 0
         wake = False
@@ -1031,7 +1103,7 @@ class UniHomeLinkServer:
                 raw_did, raw_pdid = item[0], item[1]
                 if isinstance(raw_did, str):
                     did_s = raw_did.strip()
-                elif isinstance(raw_did, int) and not isinstance(raw_did, bool):
+                elif _is_int(raw_did):
                     did_s = str(raw_did)
                 else:
                     continue
@@ -1039,15 +1111,14 @@ class UniHomeLinkServer:
                     continue
                 if did_s not in self._devices and len(self._devices) >= _MAX_DEVICES:
                     break
-                pdid_i = int(raw_pdid) if isinstance(raw_pdid, int) and not isinstance(raw_pdid, bool) and raw_pdid > 0 else 0
-                extra: dict[str, Any] = {"pdid": pdid_i} if pdid_i else {}
+                pdid_i = int(raw_pdid) if _is_int(raw_pdid) and raw_pdid > 0 else 0
                 dev, is_new = self._ensure_device_locked(
                     did=did_s,
                     model=f"miot.mesh.{pdid_i}" if pdid_i else "miot.mesh",
                     name=f"Mesh {pdid_i}" if pdid_i else "Mesh Device",
                     protocol="mesh",
                     writable=self._mesh_writable,
-                    extra=extra or None,
+                    pdid=pdid_i,
                 )
                 if dev.writable != self._mesh_writable:
                     dev.writable = self._mesh_writable
@@ -1082,6 +1153,8 @@ class UniHomeLinkServer:
             return
         self._ensure_devinfo_loaded()
         wake = False
+        pdid_i = int(pdid)
+        rssi_i = int(rssi)
         with self._lock:
             if not self._cfg["enabled"]:
                 return
@@ -1090,11 +1163,12 @@ class UniHomeLinkServer:
             )
             dev, is_new = self._ensure_device_locked(
                 did=did,
-                model=f"miot.ble.{pdid}" if pdid else "miot.ble",
-                name=f"BLE {pdid}" if pdid else "BLE Device",
+                model=f"miot.ble.{pdid_i}" if pdid_i else "miot.ble",
+                name=f"BLE {pdid_i}" if pdid_i else "BLE Device",
                 protocol="ble",
                 writable=False,
-                extra={"pdid": int(pdid), "rssi": int(rssi)},
+                pdid=pdid_i,
+                rssi=rssi_i,
             )
             was_offline = not dev.online
             dev.online = True
@@ -1118,7 +1192,7 @@ class UniHomeLinkServer:
                     self._set_prop_locked(dev, (0, int(eid)), val)
                     if has_clients:
                         updates.append([dev.ref, 0, int(eid), val])
-            if isinstance(rssi, int) and not isinstance(rssi, bool):
+            if _is_int(rssi):
                 self._set_prop_locked(dev, (SENSOR_SIID, SENSOR_PIIDS["rssi"]), rssi)
                 if has_clients:
                     updates.append([dev.ref, SENSOR_SIID, SENSOR_PIIDS["rssi"], rssi])
@@ -1144,6 +1218,8 @@ class UniHomeLinkServer:
             return
         self._ensure_devinfo_loaded()
         wake = False
+        pdid_i = int(pdid)
+        rssi_i = int(rssi)
         with self._lock:
             if not self._cfg["enabled"]:
                 return
@@ -1152,11 +1228,12 @@ class UniHomeLinkServer:
             )
             dev, is_new = self._ensure_device_locked(
                 did=did,
-                model=f"miot.mesh.{pdid}" if pdid else "miot.mesh",
-                name=f"Mesh {pdid}" if pdid else "Mesh Device",
+                model=f"miot.mesh.{pdid_i}" if pdid_i else "miot.mesh",
+                name=f"Mesh {pdid_i}" if pdid_i else "Mesh Device",
                 protocol="mesh",
                 writable=self._mesh_writable,
-                extra={"pdid": int(pdid), "rssi": int(rssi)},
+                pdid=pdid_i,
+                rssi=rssi_i,
             )
             if dev.writable != self._mesh_writable:
                 dev.writable = self._mesh_writable
@@ -1165,17 +1242,12 @@ class UniHomeLinkServer:
             updates: list[list[Any]] = []
             for p in props or ():
                 siid, piid = p.get("siid"), p.get("piid")
-                if (
-                    isinstance(siid, int)
-                    and not isinstance(siid, bool)
-                    and isinstance(piid, int)
-                    and not isinstance(piid, bool)
-                ):
+                if _is_int(siid) and _is_int(piid):
                     val = p.get("value")
                     self._set_prop_locked(dev, (siid, piid), val)
                     if has_clients:
                         updates.append([dev.ref, siid, piid, val])
-            if (props or events) and isinstance(rssi, int) and not isinstance(rssi, bool):
+            if (props or events) and _is_int(rssi):
                 self._set_prop_locked(dev, (SENSOR_SIID, SENSOR_PIIDS["rssi"]), rssi)
                 if has_clients:
                     updates.append([dev.ref, SENSOR_SIID, SENSOR_PIIDS["rssi"], rssi])
@@ -1188,12 +1260,7 @@ class UniHomeLinkServer:
             if has_clients:
                 for ev in events or ():
                     siid, eiid = ev.get("siid"), ev.get("eiid")
-                    if (
-                        isinstance(siid, int)
-                        and not isinstance(siid, bool)
-                        and isinstance(eiid, int)
-                        and not isinstance(eiid, bool)
-                    ):
+                    if _is_int(siid) and _is_int(eiid):
                         args = ev.get("arguments")
                         wake |= self._broadcast_locked(EVENT, [dev.ref, siid, eiid, list(args) if isinstance(args, list) else []])
         if wake:
@@ -1291,6 +1358,50 @@ class UniHomeLinkServer:
                     self._last_error = "no listener configured"
         return listeners, unix_bound
 
+    def _drain_outbound(
+        self, now: float, *, allow_wait: bool
+    ) -> tuple[list[bytes], float, float]:
+        """Collect coalesced DEVICES and outbox frames without holding lock during joins."""
+        frames: list[bytes] = []
+        coalesce_rem = 0.0
+        devs_snap: list[LinkDevice] | None = None
+        with self._lock:
+            if self._devices_dirty:
+                rem_d = _DEVICES_COALESCE_S - (now - self._devices_dirty_since)
+                if rem_d > (0.001 if allow_wait else 0.0):
+                    coalesce_rem = rem_d
+                else:
+                    self._devices_dirty = False
+                    if self._subscribed_count > 0:
+                        devs_snap = list(self._devices.values())
+            if coalesce_rem <= 0.0 and self._outbox:
+                frames.extend(self._outbox)
+                self._outbox.clear()
+            next_devinfo_wait = max(0.5, _DEVINFO_SYNC_S - (now - self._devinfo_last_check))
+        if devs_snap is not None:
+            try:
+                dev_frame = _encode_devices_frame(devs_snap)
+            except CodecError:
+                _link_log("broadcast encode skipped (CodecError)")
+            else:
+                frames.insert(0, dev_frame)
+                with self._lock:
+                    self._tx_frames += 1
+        return frames, coalesce_rem, next_devinfo_wait
+
+    def _flush_to_clients(
+        self,
+        sel: selectors.BaseSelector,
+        clients: dict[socket.socket, _ClientConn],
+        frames: list[bytes],
+    ) -> None:
+        if not frames:
+            return
+        joined = frames[0] if len(frames) == 1 else b"".join(frames)
+        for cli in list(clients.values()):
+            if cli.state == "ready" and cli.subscribed:
+                self._queue_write(sel, cli, joined, clients)
+
     def _serve_loop(self, cfg: dict[str, Any], stop: threading.Event, wake: wake_loop.WakePipe) -> None:
         sel = selectors.DefaultSelector()
         listeners: list[socket.socket] = []
@@ -1307,40 +1418,13 @@ class UniHomeLinkServer:
             self._started_ev.set()
             while not stop.is_set():
                 now = time.monotonic()
-                has_clients = bool(clients)
-                if has_clients:
+                if clients:
                     self._schedule_bg_devinfo_sync(force=False)
-                    # Expire stalled unauthenticated handshakes
                     for cs, cli in list(clients.items()):
                         if cli.state != "ready" and (now - cli.accepted_at) >= _HANDSHAKE_TIMEOUT_S:
                             self._drop_client(sel, cs, clients)
-                # Drain broadcast frames to subscribed clients (coalescing burst DEVICES updates)
-                frames: list[bytes] = []
-                coalesce_rem = 0.0
-                with self._lock:
-                    if self._devices_dirty:
-                        rem_d = _DEVICES_COALESCE_S - (now - self._devices_dirty_since)
-                        if rem_d > 0.001:
-                            coalesce_rem = rem_d
-                        else:
-                            self._devices_dirty = False
-                            if self._subscribed_count > 0:
-                                try:
-                                    frames.append(
-                                        encode_frame(DEVICES, 0, [d.to_record() for d in self._devices.values()])
-                                    )
-                                    self._tx_frames += 1
-                                except CodecError:
-                                    _link_log("broadcast encode skipped (CodecError)")
-                    if coalesce_rem <= 0.0 and self._outbox:
-                        frames.extend(self._outbox)
-                        self._outbox.clear()
-                    next_devinfo_wait = max(0.5, _DEVINFO_SYNC_S - (now - self._devinfo_last_check))
-                if frames:
-                    joined = b"".join(frames)
-                    for cli in list(clients.values()):
-                        if cli.state == "ready" and cli.subscribed:
-                            self._queue_write(sel, cli, joined, clients)
+                frames, coalesce_rem, next_devinfo_wait = self._drain_outbound(now, allow_wait=True)
+                self._flush_to_clients(sel, clients, frames)
 
                 if coalesce_rem > 0.0:
                     wait_s: float | None = coalesce_rem
@@ -1367,33 +1451,9 @@ class UniHomeLinkServer:
                             self._on_client_read(sel, cli, cfg, clients, key_bytes=key_bytes)
                         if cli.sock in clients and (mask & selectors.EVENT_WRITE):
                             self._on_client_write(sel, cli, clients)
-                # Flush any outbox frames enqueued synchronously inside this iteration (unless coalescing DEVICES)
-                post_frames: list[bytes] = []
-                now_post = time.monotonic()
-                with self._lock:
-                    if self._devices_dirty:
-                        if (now_post - self._devices_dirty_since) >= _DEVICES_COALESCE_S:
-                            self._devices_dirty = False
-                            if self._subscribed_count > 0:
-                                try:
-                                    post_frames.append(
-                                        encode_frame(DEVICES, 0, [d.to_record() for d in self._devices.values()])
-                                    )
-                                    self._tx_frames += 1
-                                except CodecError:
-                                    _link_log("broadcast encode skipped (CodecError)")
-                            if self._outbox:
-                                post_frames.extend(self._outbox)
-                                self._outbox.clear()
-                    elif self._outbox:
-                        post_frames = list(self._outbox)
-                        self._outbox.clear()
-                if post_frames:
-                    joined_post = b"".join(post_frames)
-                    for cli in list(clients.values()):
-                        if cli.state == "ready" and cli.subscribed:
-                            self._queue_write(sel, cli, joined_post, clients)
-        except Exception as exc:  # noqa: BLE001
+                post_frames, _, _ = self._drain_outbound(time.monotonic(), allow_wait=False)
+                self._flush_to_clients(sel, clients, post_frames)
+        except Exception as exc:
             with self._lock:
                 self._last_error = f"{type(exc).__name__}"
             _link_log(f"server loop error ({type(exc).__name__})")
@@ -1673,16 +1733,33 @@ class UniHomeLinkServer:
                     for (s, p), v in d.props.items()
                 ]
                 bridge_on = self._bridge_online
-            if len(props) <= _SUB_PROPS_CHUNK:
-                snap = {"bridge_online": bridge_on, "devices": devs, "props": props}
-                self._queue_write(sel, cli, encode_frame(RESULT, seq, snap), clients)
+                snap_cached = self._sub_cache
+            if (
+                snap_cached is not None
+                and snap_cached[0] == bridge_on
+                and snap_cached[1] == devs
+                and snap_cached[2] == props
+            ):
+                head_body, tail_bytes = snap_cached[3], snap_cached[4]
             else:
-                # Keep each wire frame well inside legacy 1 MiB / 65,536-item client decoders.
-                head_snap = {"bridge_online": bridge_on, "devices": devs, "props": props[:_SUB_PROPS_CHUNK]}
-                out_chunks = [encode_frame(RESULT, seq, head_snap)]
-                for off in range(_SUB_PROPS_CHUNK, len(props), _SUB_PROPS_CHUNK):
-                    out_chunks.append(encode_frame(PROPS, 0, props[off : off + _SUB_PROPS_CHUNK]))
-                self._queue_write(sel, cli, b"".join(out_chunks), clients)
+                if len(props) <= _SUB_PROPS_CHUNK:
+                    head_snap = {"bridge_online": bridge_on, "devices": devs, "props": props}
+                    head_body = encode_value(head_snap)
+                    tail_bytes = b""
+                else:
+                    # Keep each frame within 1 MiB / 65,536-item client decoder limits.
+                    head_snap = {"bridge_online": bridge_on, "devices": devs, "props": props[:_SUB_PROPS_CHUNK]}
+                    head_body = encode_value(head_snap)
+                    tail_bytes = b"".join(
+                        encode_frame(PROPS, 0, props[off : off + _SUB_PROPS_CHUNK])
+                        for off in range(_SUB_PROPS_CHUNK, len(props), _SUB_PROPS_CHUNK)
+                    )
+                with self._lock:
+                    self._sub_cache = (bridge_on, devs, props, head_body, tail_bytes)
+            wire = _encode_frame_preencoded(RESULT, seq, head_body)
+            if tail_bytes:
+                wire += tail_bytes
+            self._queue_write(sel, cli, wire, clients)
             return True
         if ftype == GET and isinstance(body, list):
             out = []
@@ -1691,13 +1768,7 @@ class UniHomeLinkServer:
                     d = self._resolve_dev_locked(rec[0]) if isinstance(rec, list) and len(rec) >= 3 else None
                     if d is None:
                         out.append([None, ERR_NOT_FOUND])
-                    elif (
-                        isinstance(rec[1], int)
-                        and not isinstance(rec[1], bool)
-                        and isinstance(rec[2], int)
-                        and not isinstance(rec[2], bool)
-                        and (rec[1], rec[2]) in d.props
-                    ):
+                    elif _is_int(rec[1]) and _is_int(rec[2]) and (rec[1], rec[2]) in d.props:
                         out.append([d.props[(rec[1], rec[2])], 0])
                     else:
                         out.append([None, ERR_UNREADABLE])
@@ -1718,7 +1789,7 @@ class UniHomeLinkServer:
         return True
 
     def _resolve_dev_locked(self, ref: Any) -> LinkDevice | None:
-        if isinstance(ref, int) and not isinstance(ref, bool):
+        if _is_int(ref):
             return self._by_ref.get(ref)
         if isinstance(ref, str):
             return self._devices.get(ref)
@@ -1740,10 +1811,8 @@ class UniHomeLinkServer:
                 elif not d.writable or (d.protocol == "mesh" and not self._mesh_writable):
                     codes[idx] = ERR_READONLY
                 elif (
-                    not isinstance(siid, int)
-                    or isinstance(siid, bool)
-                    or not isinstance(piid, int)
-                    or isinstance(piid, bool)
+                    not _is_int(siid)
+                    or not _is_int(piid)
                     or (isinstance(val, float) and not math.isfinite(val))
                 ):
                     codes[idx] = ERR_UNREADABLE
@@ -1775,7 +1844,7 @@ class UniHomeLinkServer:
             }
             try:
                 accepted = bool(handler(rpc))
-            except Exception as exc:  # noqa: BLE001 - mesh handler error must not kill fast-link server
+            except Exception as exc:  # isolate handler errors from fast-link server
                 _link_log(f"set_properties handler failed ({type(exc).__name__})")
                 accepted = False
             if accepted:
@@ -1807,13 +1876,7 @@ class UniHomeLinkServer:
             if not d.writable or (d.protocol == "mesh" and not self._mesh_writable):
                 return False, "device is read-only"
             siid, aiid, args = body[1], body[2], body[3]
-            if (
-                not isinstance(siid, int)
-                or isinstance(siid, bool)
-                or not isinstance(aiid, int)
-                or isinstance(aiid, bool)
-                or not isinstance(args, list)
-            ):
+            if not _is_int(siid) or not _is_int(aiid) or not isinstance(args, list):
                 return False, "invalid action params"
             if handler is None:
                 return False, "mesh command handler inactive"
@@ -1827,7 +1890,7 @@ class UniHomeLinkServer:
         }
         try:
             accepted = bool(handler(rpc))
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             _link_log(f"action handler failed ({type(exc).__name__})")
             return False, "mesh command failed"
         if not accepted:
@@ -1877,7 +1940,7 @@ def save_config(body: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("invalid payload: expected JSON object")
     cur = load_raw_config()
     if "enabled" in body:
-        en = _parse_bool(body["enabled"])
+        en = safeio.parse_bool(body["enabled"])
         if en is None:
             raise ValueError("invalid enabled")
         cur["enabled"] = en
@@ -1890,7 +1953,7 @@ def save_config(body: dict[str, Any]) -> dict[str, Any]:
         cur["host"] = h
     if "tcp_port" in body:
         p = body["tcp_port"]
-        if isinstance(p, bool) or not isinstance(p, int) or not 0 <= p <= 65535:
+        if not _is_int(p) or not 0 <= p <= 65535:
             raise ValueError("invalid tcp_port")
         cur["tcp_port"] = p
     if "socket_path" in body:
@@ -1902,7 +1965,7 @@ def save_config(body: dict[str, Any]) -> dict[str, Any]:
         cur["socket_path"] = sp
     clear_key = False
     if "clear_key" in body:
-        ck = _parse_bool(body["clear_key"])
+        ck = safeio.parse_bool(body["clear_key"])
         if ck is None:
             raise ValueError("invalid clear_key")
         clear_key = ck
@@ -1913,13 +1976,13 @@ def save_config(body: dict[str, Any]) -> dict[str, Any]:
         if cleaned_key:
             cur["key"] = cleaned_key
     if "require_auth_on_unix" in body:
-        rau = _parse_bool(body["require_auth_on_unix"])
+        rau = safeio.parse_bool(body["require_auth_on_unix"])
         if rau is None:
             raise ValueError("invalid require_auth_on_unix")
         cur["require_auth_on_unix"] = rau
     if cur["enabled"] and not ((cur["host"] and cur["tcp_port"] > 0) or cur["socket_path"]):
         raise ValueError("enabled link requires TCP host+port or socket_path")
-    _atomic_write_0600(config_path(), cur)
+    safeio.atomic_write_json(config_path(), cur, mode=0o600, sync=True)
     return server().reload_config()
 
 

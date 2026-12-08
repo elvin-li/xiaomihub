@@ -1,7 +1,4 @@
-"""Stub backend for later vanilla OpenWrt 802.11s / batman-adv.
-
-Not Xiaomi WHC. Same meshctl, different wire.
-"""
+"""Stub backend for vanilla OpenWrt 802.11s / batman-adv."""
 from __future__ import annotations
 
 from mesh.backends.base import MeshNode
@@ -9,21 +6,14 @@ from mesh.backends.base import MeshNode
 
 class OpenWrt11sBackend:
     name = "openwrt_11s"
-    # Single source of truth for `meshctl backends`; see cmd_backends().
     description = "Stub for later 802.11s / batman-adv. Not WHC."
 
     def detect(self, *, offline: bool | None = None) -> list[MeshNode]:
-        """Read-only stub: no probe is implemented, so nothing is ever found.
-
-        `offline` is accepted and ignored, because there is nothing here to
-        turn off. It is in the signature so the two backends answer the same
-        call: mesh/meshctl.py does not pass it today, but a caller pinning one
-        backend offline must not get a TypeError from the other.
-        """
+        """Read-only stub; accepts `offline` to match sibling backends and returns []."""
         return []
 
     def join(self) -> None:
-        """Always refuses: there is no 802.11s join logic in this repo yet."""
+        """Refuse join; no 802.11s join implementation exists yet."""
         raise NotImplementedError(
             "openwrt_11s join is not implemented: this backend is a stub for a "
             "future vanilla OpenWrt 802.11s / batman-adv setup (uci mesh key, "

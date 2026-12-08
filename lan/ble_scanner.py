@@ -35,15 +35,15 @@ for _p in (ROOT / "lib", ROOT / "lan", ROOT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import ble_config  # noqa: E402
-from esphome import EspHomeGattTarget, EspHomeProxyEntry, EspHomeScannerPool  # noqa: E402
-from loglimit import RateLimitedLog, flush_all, write_line  # noqa: E402
-from net import tcp_splice  # noqa: E402
+import ble_config
+import safeio
+from esphome import EspHomeGattTarget, EspHomeProxyEntry, EspHomeScannerPool
+from loglimit import RateLimitedLog, flush_all, write_line
+from net import tcp_splice
 
 USAGE = """usage: ble_scanner.py   (takes no arguments)
 Passive Xiaomi 0xFE95 MiBeacon + optional Mesh 2.0 GATT Proxy scanner."""
 _HELP_WORDS = ("-h", "--help", "help")
-_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
 _OFFLINE_ENVS = ("XH_OFFLINE", "XH_BLE_GATEWAY_OFFLINE")
 
 DEFAULT_TARGET_HOST = "127.0.0.1"
@@ -62,24 +62,16 @@ _MAX_DEDUP_ENTRIES = 2048
 _RETRY_SLEEP_S = 10.0
 _CONFIG_POLL_S = 5.0
 _STATUS_FLUSH_S = 30.0
-# `frames_tx` grows continuously; rate-limit counter-only status writes to this interval.
+# Rate-limit counter-only status writes; state changes bypass this up to _STATUS_STATE_MIN_S.
 _STATUS_FRAMES_S = 120.0
-# A changed state (error text, proxy link) is written at once unless the last
-# write was less than this long ago; then on the first tick after it. A proxy
-# link that flaps every reconnect cycle costs at most 12 writes a minute.
 _STATUS_STATE_MIN_S = 5.0
-# "forwarded N MiBeacon frames": the first frame, then one line per this many seconds.
+# First forwarded frame logs immediately, then once per this interval.
 _FORWARD_LOG_S = 600.0
 _PROXY_STALE_S = 60.0
 _MAX_PROXIES = 32
 _MAX_FE95_DEVS = 64
 _FE95_DEV_STALE_S = 120.0
-# bleak keeps one (BLEDevice, AdvertisementData) per address in the backend's
-# `seen_devices` and drops them only when a scan (re)starts. This scanner runs
-# for the whole process and neighbours' phones rotate random addresses, so the
-# map grew without bound (~0.5 MiB/min of dirty memory in hostd). Nothing here
-# reads it (we keep our own `proxies` / `fe95_devices`), so it is emptied once
-# it passes this many entries.
+# Clear bleak's unbounded backend seen_devices map once it exceeds this cap.
 _SEEN_DEVICES_MAX = 256
 
 
@@ -97,24 +89,13 @@ _prov_end_log = RateLimitedLog(log, burst=1, window=60.0)
 
 
 def _offline_env() -> str | None:
-    for name in _OFFLINE_ENVS:
-        val = (os.environ.get(name) or "").strip().lower()
-        if val in _TRUE_FLAGS:
-            return name
-    return None
+    return next((name for name in _OFFLINE_ENVS if safeio.env_flag(name)), None)
 
 
-def _target_endpoint() -> tuple[str, int]:
+def _endpoint(port_env: str, default_port: int) -> tuple[str, int]:
     host = (os.environ.get("XH_BLE_TARGET_HOST") or DEFAULT_TARGET_HOST).strip() or DEFAULT_TARGET_HOST
-    raw = (os.environ.get("XH_BLE_UDP_PORT") or "").strip()
-    port = int(raw) if raw.isascii() and raw.isdigit() and 1 <= int(raw) <= 65535 else DEFAULT_UDP_PORT
-    return host, port
-
-
-def _mesh_endpoint() -> tuple[str, int]:
-    host = (os.environ.get("XH_BLE_TARGET_HOST") or DEFAULT_TARGET_HOST).strip() or DEFAULT_TARGET_HOST
-    raw = (os.environ.get("XH_BLE_MESH_PORT") or "").strip()
-    port = int(raw) if raw.isascii() and raw.isdigit() and 1 <= int(raw) <= 65535 else DEFAULT_MESH_PORT
+    raw = (os.environ.get(port_env) or "").strip()
+    port = int(raw) if raw.isascii() and raw.isdigit() and 1 <= int(raw) <= 65535 else default_port
     return host, port
 
 
@@ -159,20 +140,20 @@ def _parse_mibeacon_raw(
     return mac, pdid, cnt, data
 
 
+def _clamp_rssi(rssi: int) -> int:
+    rval = rssi if type(rssi) is int else (int(rssi) if isinstance(rssi, int) and not isinstance(rssi, bool) else -75)
+    return -75 if rval >= 0 or rval < -127 else rval
+
+
 def _encode_mibeacon_payload(mac: str, pdid: int, rssi: int, data: bytes) -> bytes:
-    rval = int(rssi) if isinstance(rssi, int) and not isinstance(rssi, bool) else -75
-    if rval >= 0 or rval < -127:
-        rval = -75
-    return f'{{"m":"{mac}","p":{int(pdid)},"r":{rval},"d":"{data.hex()}"}}'.encode("utf-8")
+    return f'{{"m":"{mac}","p":{int(pdid)},"r":{_clamp_rssi(rssi)},"d":"{data.hex()}"}}'.encode("utf-8")
 
 
 def _encode_mibeacon_binary(mac: str, pdid: int, rssi: int, data: bytes) -> bytes:
     """Compact 11-byte binary header (`0x95 0x01 <rssi:i8> <pdid:u16le> <mac:6B>`) + raw `0xFE95` bytes."""
-    rval = int(rssi) if isinstance(rssi, int) and not isinstance(rssi, bool) else -75
-    if rval >= 0 or rval < -127:
-        rval = -75
+    rval = _clamp_rssi(rssi)
     if len(data) >= 11 and (data[0] & 0x10):
-        mac_b = bytes((data[10], data[9], data[8], data[7], data[6], data[5]))
+        mac_b = data[10:4:-1]
     else:
         try:
             mac_b = bytes.fromhex(mac.replace(":", ""))
@@ -288,7 +269,7 @@ def _macos_autorelease_pool():
             import objc  # type: ignore[import-not-found]
 
             _MACOS_ARP_FN = getattr(objc, "autorelease_pool", None)
-        except Exception:  # noqa: BLE001
+        except Exception:
             _MACOS_ARP_FN = None
     return _MACOS_ARP_FN
 
@@ -322,7 +303,7 @@ def _cb_target_uuids() -> tuple[object, object] | None:
             from CoreBluetooth import CBUUID  # type: ignore[import-not-found]
 
             _CB_UUIDS_PAIR = (CBUUID.UUIDWithString_("FE95"), CBUUID.UUIDWithString_("1828"))
-        except Exception:  # noqa: BLE001
+        except Exception:
             _CB_UUIDS_PAIR = None
     return _CB_UUIDS_PAIR
 
@@ -367,15 +348,7 @@ def _install_cb_service_data_filter(scanner: object) -> None:
 
 
 def _trim_seen_devices(scanner: object) -> int:
-    """Empty bleak's backend `seen_devices` once it holds more than `_SEEN_DEVICES_MAX` entries.
-
-    Returns the number of entries dropped. `_backend.seen_devices` is a bleak
-    private attribute: when it is missing or not a dict (other bleak version or
-    backend) nothing happens. Runs on the event loop, like bleak's own
-    detection callbacks, so it cannot interleave with an insert. bleak 3.0.2
-    never reads an old entry back; a future bleak that merged scan responses
-    through this map would lose one merge per clear.
-    """
+    """Clear bleak's `_backend.seen_devices` dict once it exceeds `_SEEN_DEVICES_MAX`."""
     seen = getattr(getattr(scanner, "_backend", None), "seen_devices", None)
     if not isinstance(seen, dict) or len(seen) <= _SEEN_DEVICES_MAX:
         return 0
@@ -385,16 +358,7 @@ def _trim_seen_devices(scanner: object) -> int:
 
 
 class _StatusGate:
-    """Decide when `ble-scanner-status.json` is rewritten and which `frames_tx` it carries.
-
-    A write is due at once when `dirty` is set. A changed `state` (error text, proxy
-    link) is due at once too, unless the last write was under `state_min_s` ago; then
-    the first tick after that writes it (a flapping link is not one write per flip).
-    Otherwise a write is due every `flush_s`, as before (ble_config skips the disk
-    write when the bytes are unchanged, and a deleted file comes back). Only `frames_tx`
-    is held back: unless a write is forced by a state change it keeps the value written
-    last, and moves on at most every `frames_s`.
-    """
+    """Rate-limit `ble-scanner-status.json` writes while flushing state changes promptly."""
 
     __slots__ = ("_flush_s", "_frames_s", "_state_min_s", "_last_ts", "_state", "_frames", "_frames_ts")
 
@@ -537,6 +501,13 @@ async def _scan_once_with_sock(
     mesh_wake: set[asyncio.Event] = set()
     proxy_ready_ev = asyncio.Event()
 
+    def _rx_put(msg: dict[str, object]) -> bool:
+        try:
+            rx_queue.put_nowait(msg)
+            return True
+        except asyncio.QueueFull:
+            return False
+
     def _wake_sessions() -> None:
         proxy_ready_ev.set()
         for ev in list(mesh_wake):
@@ -636,18 +607,16 @@ async def _scan_once_with_sock(
         return bool(cur_cfg.get("esphome_enabled", True) and cur_cfg.get("esphome_proxies"))
 
     def _to_proxy_entries(cur_cfg: dict) -> list[EspHomeProxyEntry]:
-        out_entries: list[EspHomeProxyEntry] = []
-        for item in cur_cfg.get("esphome_proxies") or ():
-            if isinstance(item, dict) and item.get("host"):
-                out_entries.append(
-                    EspHomeProxyEntry(
-                        host=str(item["host"]),
-                        port=int(item.get("port") or 6053),
-                        noise_psk=str(item.get("noise_psk") or ""),
-                        name=str(item.get("name") or ""),
-                    )
-                )
-        return out_entries
+        return [
+            EspHomeProxyEntry(
+                host=str(item["host"]),
+                port=int(item.get("port") or 6053),
+                noise_psk=str(item.get("noise_psk") or ""),
+                name=str(item.get("name") or ""),
+            )
+            for item in cur_cfg.get("esphome_proxies") or ()
+            if isinstance(item, dict) and item.get("host")
+        ]
 
     last_esphome_entries: list[EspHomeProxyEntry] | None = None
 
@@ -773,24 +742,20 @@ async def _scan_once_with_sock(
                         await wtask
                     except asyncio.CancelledError:
                         pass
-            except Exception:  # noqa: BLE001
+            except Exception:
                 await asyncio.sleep(2.0)
             finally:
                 mesh_state["gw_enabled"] = False
                 mesh_state["prov_enabled"] = False
                 _wake_sessions()
                 for q in (tx_queue, rx_queue, prov_cmd_queue):
-                    while not q.empty():
-                        try:
+                    with contextlib.suppress(asyncio.QueueEmpty):
+                        while not q.empty():
                             q.get_nowait()
-                        except asyncio.QueueEmpty:
-                            break
                 if writer is not None:
-                    try:
+                    with contextlib.suppress(Exception):
                         writer.close()
                         await writer.wait_closed()
-                    except Exception:  # noqa: BLE001
-                        pass
 
     failed_sessions = {"proxy": 0, "prov": 0}
 
@@ -817,11 +782,8 @@ async def _scan_once_with_sock(
         }
         if mtu is not None:
             msg["mtu"] = mtu
-        try:
-            rx_queue.put_nowait(msg)
+        if _rx_put(msg):
             last_proxy_state_msg = key
-        except asyncio.QueueFull:
-            pass
 
     async def _gatt_proxy_task() -> None:
         """Connect to one verified `0x1828` GATT Proxy node ONLY while `mesh_enabled=True`."""
@@ -864,10 +826,7 @@ async def _scan_once_with_sock(
                 wk.set()
 
             def _on_notify(_sender, data: bytes | bytearray) -> None:
-                try:
-                    rx_queue.put_nowait({"op": "proxy_rx", "chunk": data.hex()})
-                except asyncio.QueueFull:
-                    pass
+                _rx_put({"op": "proxy_rx", "chunk": data.hex()})
 
             try:
                 _proxy_try_log(f"Mesh 2.0 connecting verified 0x1828 GATT Proxy (rssi={prssi}, candidates={len(proxies)})")
@@ -927,7 +886,7 @@ async def _scan_once_with_sock(
                                 await client.write_gatt_char(in_char, c, response=False)
                 else:
                     raise RuntimeError("bleak unavailable for local GATT target")
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 mesh_state["error"] = f"{type(exc).__name__}: {exc}"[:160]
                 _proxy_end_log(f"Mesh 2.0 GATT Proxy session ended: {mesh_state['error']}")
                 failed_sessions["proxy"] += 1
@@ -964,19 +923,13 @@ async def _scan_once_with_sock(
             if cmd.get("op") != "prov_connect":
                 continue
             if not (cfg["mesh_enabled"] and cfg.get("mesh_prov_enabled") and mesh_state["prov_enabled"]):
-                try:
-                    rx_queue.put_nowait({"op": "prov_connected", "ok": False, "error": "provisioning disabled"})
-                except asyncio.QueueFull:
-                    pass
+                _rx_put({"op": "prov_connected", "ok": False, "error": "provisioning disabled"})
                 continue
             mac = str(cmd.get("mac") or "").strip().upper()
             now = time.monotonic()
             cached = fe95_devices.get(mac)
             if cached is None or (now - cached[1]) > _FE95_DEV_STALE_S:
-                try:
-                    rx_queue.put_nowait({"op": "prov_connected", "ok": False, "error": "device not in scan cache"})
-                except asyncio.QueueFull:
-                    pass
+                _rx_put({"op": "prov_connected", "ok": False, "error": "device not in scan cache"})
                 continue
             dev = cached[0]
             disc_evt = asyncio.Event()
@@ -989,10 +942,7 @@ async def _scan_once_with_sock(
 
             def _make_notify_cb(cname: str):
                 def _cb(_sender, data: bytearray) -> None:
-                    try:
-                        rx_queue.put_nowait({"op": "prov_notify", "char": cname, "data": bytes(data).hex()})
-                    except asyncio.QueueFull:
-                        pass
+                    _rx_put({"op": "prov_notify", "char": cname, "data": bytes(data).hex()})
 
                 return _cb
 
@@ -1002,12 +952,7 @@ async def _scan_once_with_sock(
 
                     def _esp_prov_conn(mtu: int, ver_str: str) -> None:
                         _note_recovered("prov", "Mesh provision GATT target")
-                        try:
-                            rx_queue.put_nowait(
-                                {"op": "prov_connected", "ok": True, "mtu": mtu, "version": ver_str, "error": ""}
-                            )
-                        except asyncio.QueueFull:
-                            pass
+                        _rx_put({"op": "prov_connected", "ok": True, "mtu": mtu, "version": ver_str, "error": ""})
 
                     end_reason = await pool.run_prov_session(
                         dev,
@@ -1027,20 +972,13 @@ async def _scan_once_with_sock(
                     async with BleakClient(dev, disconnected_callback=_on_prov_disc, timeout=12.0) as client:
                         mtu = int(getattr(client, "mtu_size", 23) or 23)
                         ver_str = ""
-                        try:
+                        with contextlib.suppress(Exception):
                             vraw = await client.read_gatt_char(PROV_CHAR_VERSION_UUID)
                             ver_str = bytes(vraw).decode("ascii", errors="ignore").strip("\x00 ")[:32]
-                        except Exception:  # noqa: BLE001
-                            pass
                         await client.start_notify(PROV_CHAR_CONTROL_UUID, _make_notify_cb("control"))
                         await client.start_notify(PROV_CHAR_SECURE_AUTH_UUID, _make_notify_cb("secure_auth"))
                         _note_recovered("prov", "Mesh provision GATT target")
-                        try:
-                            rx_queue.put_nowait(
-                                {"op": "prov_connected", "ok": True, "mtu": mtu, "version": ver_str, "error": ""}
-                            )
-                        except asyncio.QueueFull:
-                            pass
+                        _rx_put({"op": "prov_connected", "ok": True, "mtu": mtu, "version": ver_str, "error": ""})
                         while (
                             not stop.is_set()
                             and not disc_evt.is_set()
@@ -1069,19 +1007,13 @@ async def _scan_once_with_sock(
                                         )
                 else:
                     raise RuntimeError("bleak unavailable for local provisioning target")
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 err_txt = f"{type(exc).__name__}: {exc}"[:160]
                 _prov_end_log(f"Mesh provision GATT session ended: {err_txt}")
                 failed_sessions["prov"] += 1
-                try:
-                    rx_queue.put_nowait({"op": "prov_disconnected", "reason": err_txt})
-                except asyncio.QueueFull:
-                    pass
+                _rx_put({"op": "prov_disconnected", "reason": err_txt})
             else:
-                try:
-                    rx_queue.put_nowait({"op": "prov_disconnected", "reason": "closed"})
-                except asyncio.QueueFull:
-                    pass
+                _rx_put({"op": "prov_disconnected", "reason": "closed"})
             finally:
                 mesh_wake.discard(prov_wake)
 
@@ -1099,11 +1031,10 @@ async def _scan_once_with_sock(
         elif not want and mesh_tasks:
             for mt in mesh_tasks:
                 mt.cancel()
-            for mt in mesh_tasks:
-                try:
-                    await mt
-                except asyncio.CancelledError:
-                    pass
+            results = await asyncio.gather(*mesh_tasks, return_exceptions=True)
+            for res in results:
+                if isinstance(res, BaseException) and not isinstance(res, asyncio.CancelledError):
+                    raise res
             mesh_tasks.clear()
             mesh_state["gw_enabled"] = False
             mesh_state["prov_enabled"] = False
@@ -1194,6 +1125,10 @@ async def _scan_once_with_sock(
         sock.close()
 
 
+def _write_stopped(bleak_ok: bool, error: str = "") -> None:
+    ble_config.write_scanner_status(scanning=False, bleak_available=bleak_ok, frames_tx=0, error=error)
+
+
 def serve_forever(stop: threading.Event | None = None) -> int:
     evt = stop if stop is not None else threading.Event()
     offline = _offline_env()
@@ -1201,8 +1136,8 @@ def serve_forever(stop: threading.Event | None = None) -> int:
         log(f"offline mode ({offline}); idling")
         return 0
 
-    target = _target_endpoint()
-    mesh_target = _mesh_endpoint()
+    target = _endpoint("XH_BLE_UDP_PORT", DEFAULT_UDP_PORT)
+    mesh_target = _endpoint("XH_BLE_MESH_PORT", DEFAULT_MESH_PORT)
     idle_logged = False
     missing_logged = False
     bleak_ok = _has_bleak()
@@ -1212,12 +1147,7 @@ def serve_forever(stop: threading.Event | None = None) -> int:
             cfg = ble_config.load_config()
             if not (cfg["enabled"] or cfg["mesh_enabled"]):
                 if not idle_logged:
-                    ble_config.write_scanner_status(
-                        scanning=False,
-                        bleak_available=bleak_ok,
-                        frames_tx=0,
-                        error="",
-                    )
+                    _write_stopped(bleak_ok)
                     log("disabled via :18088 config; scanner idling")
                     idle_logged = True
                 evt.wait(_CONFIG_POLL_S)
@@ -1232,12 +1162,7 @@ def serve_forever(stop: threading.Event | None = None) -> int:
             want_esp = bool(cfg.get("esphome_enabled", True) and cfg.get("esphome_proxies"))
             if not want_local and not want_esp:
                 if not idle_logged:
-                    ble_config.write_scanner_status(
-                        scanning=False,
-                        bleak_available=bleak_ok,
-                        frames_tx=0,
-                        error="",
-                    )
+                    _write_stopped(bleak_ok)
                     log("local BLE and ESPHome proxies disabled via :18088; scanner idling")
                     idle_logged = True
                 evt.wait(_CONFIG_POLL_S)
@@ -1246,12 +1171,7 @@ def serve_forever(stop: threading.Event | None = None) -> int:
             idle_logged = False
             if not bleak_ok and not want_esp:
                 if not missing_logged:
-                    ble_config.write_scanner_status(
-                        scanning=False,
-                        bleak_available=False,
-                        frames_tx=0,
-                        error="bleak not installed on host (pip3 install bleak)",
-                    )
+                    _write_stopped(False, "bleak not installed on host (pip3 install bleak)")
                     log("bleak not installed; BLE scanner idling (install bleak to enable)")
                     missing_logged = True
                 evt.wait(_RETRY_SLEEP_S)
@@ -1260,23 +1180,13 @@ def serve_forever(stop: threading.Event | None = None) -> int:
             missing_logged = False
             try:
                 asyncio.run(_scan_once(evt, target, mesh_target))
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 err_msg = f"{type(exc).__name__}: {exc}"[:160]
-                ble_config.write_scanner_status(
-                    scanning=False,
-                    bleak_available=bleak_ok,
-                    frames_tx=0,
-                    error=err_msg,
-                )
+                _write_stopped(bleak_ok, err_msg)
                 log(f"scanner error: {err_msg}; retrying in {_RETRY_SLEEP_S:.0f}s")
                 evt.wait(_RETRY_SLEEP_S)
     finally:
-        ble_config.write_scanner_status(
-            scanning=False,
-            bleak_available=_has_bleak(),
-            frames_tx=0,
-            error="",
-        )
+        _write_stopped(_has_bleak())
         flush_all()
     return 0
 

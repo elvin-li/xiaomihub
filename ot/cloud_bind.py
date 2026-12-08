@@ -36,7 +36,6 @@ _REDACTED = "<redacted>"
 _MIN_SECRET_LEN = 6
 _SECRET_KEYS = ("token", "miot_key", "bind_key", "bindkey", "partner_id")
 _ENV_SECRET = ("XH_BIND_KEY", "XH_BIND_UID", "XH_MESH_ID", "XH_PARTNER_ID")
-_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
 _FORCE_ENV = "XH_BIND_FORCE"
 _UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
@@ -68,7 +67,7 @@ def _ensure_lib() -> None:
 
 _ensure_lib()
 
-from identity_store import (  # noqa: E402
+from identity_store import (
     IdentityStore,
     is_production_did,
     is_production_host,
@@ -76,7 +75,8 @@ from identity_store import (  # noqa: E402
     read_json,
     usable_root,
 )
-from miio_info import DEFAULT_FW_VER, firmware_ver  # noqa: E402
+from miio_info import DEFAULT_FW_VER, firmware_ver
+import safeio
 
 _BIND_HW_VER = "Linux"
 _BIND_SSID = "Wireless"
@@ -92,10 +92,6 @@ class BindRefused(ValueError):
 
 def _env(name: str) -> str:
     return (os.environ.get(name) or "").strip()
-
-
-def _env_flag(name: str) -> bool:
-    return _env(name).lower() in _TRUE_FLAGS
 
 
 def _secret_values(store: IdentityStore | None) -> tuple[str, ...]:
@@ -434,9 +430,7 @@ def build_payload(
         "country": _bind_country(sec),
         "ip": _bind_ip(),
     }
-    for key_name, val in extras.items():
-        if isinstance(val, str) and val:
-            params[key_name] = val
+    params.update({k: v for k, v in extras.items() if isinstance(v, str) and v})
     return {"id": 1, "method": "_sync.device_bind", "params": params}
 
 
@@ -551,7 +545,7 @@ def try_bind(
     if is_production_did(did or ""):
         log("refusing production DID; store unchanged")
         raise BindRefused(f"refusing production DID {production_did()}")
-    force = bool(force) or _env_flag(_FORCE_ENV)
+    force = bool(force) or safeio.env_flag(_FORCE_ENV)
     if info.get("bound") and not force:
         log("already bound; skip")
         return True

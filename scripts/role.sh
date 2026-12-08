@@ -1,5 +1,5 @@
 #!/bin/sh
-# WHC auto-role via lib/mesh_role.py. `gw` prints the old secondary/gw_role text.
+# WHC auto-role via lib/mesh_role.py (`gw` prints secondary/gw_role summary).
 set -eu
 ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
 # shellcheck source=lib.sh
@@ -17,29 +17,9 @@ EOF
 }
 
 cmd_gw() {
-  # Each of these is a `$(...)` whose helper deliberately preserves the reader's
-  # exit status, so under `set -e` a lib/hubconf.py that cannot answer — an
-  # incomplete checkout, a syntax error in it — aborted cmd_gw before its first
-  # echo and the whole report vanished. That is the same failure the DID read
-  # below was fixed for, three lines earlier and for three more values; the
-  # python3 and hub.yaml preflights at the bottom of this file cannot see it,
-  # because the interpreter is there and the file is there and it is the reader
-  # in between that is broken. scripts/status.sh answers that case with a
-  # preflight of its own (exit 4, "lib/hubconf.py could not answer a hub.yaml
-  # lookup") because every section it prints needs the answer; this report needs
-  # it for two lines out of six, so it prints the rest and says so once.
-  #
-  # The values are still the ones to name: each helper falls back to the
-  # built-in default when the read produced nothing, and that default is
-  # exactly what identity_store and gw_runlevel fall back to as well — so the
-  # report keeps agreeing with the gates, which is the whole reason these
-  # helpers exist.
   HUB_READ=0
   PROD="$(xh_prod_host)" || HUB_READ=$?
   PROD_DID="$(xh_prod_did)" || HUB_READ=$?
-  # Defaults to hub.yaml local.priority (160.0.0) matching the mDNS TXT record
-  # version= advertised by lan/mdns_advertise.py; uses xh_hub_named because it
-  # is display-only rather than dialled.
   LOCAL_PRI="$(xh_hub_named local.priority 160.0.0)" || HUB_READ=$?
   DINFO="$ROOT/identity/current/dinfo.json"
   if [ "$HUB_READ" != 0 ]; then
@@ -47,23 +27,6 @@ cmd_gw() {
          "the production and priority values below are the built-in defaults"
   fi
 
-  # `container_role: unknown` was one word for five different states, and
-  # scripts/status.sh — the command that prints this report — already splits the
-  # first two of them in its own compose section ("docker: not installed",
-  # "docker: unreachable"). They are not the same news: a read that could not
-  # happen for want of a docker binary, a daemon that is down, a container that
-  # was never started, and a container that is up and has simply never recorded
-  # a level all send an operator somewhere different, and "unknown" sent them to
-  # look at the wrong one. This is the reporting half of the same disagreement
-  # the DID and priority lines here were fixed for — a status command that says
-  # less than the command wrapping it is worse than no status command.
-  #
-  # `docker inspect` and not a second `docker exec`: exec answers 1 both for
-  # "no such container" and for a `cat` that found no file, so the two states
-  # most worth telling apart are exactly the two its exit status cannot. The
-  # format string asks one question and the answer is compared, never eval'd.
-  # A container that exists but is stopped and one that was never created get
-  # the same line, because they take the same fix.
   ROLE=""
   ROLE_STATE=""
   if ! command -v docker >/dev/null 2>&1; then
@@ -75,13 +38,6 @@ cmd_gw() {
   elif ! ROLE="$(docker exec miot_central cat /data/local/gw_role 2>/dev/null)"; then
     ROLE_STATE="unknown (no readable /data/local/gw_role in miot_central)"
   fi
-  # The value is named rather than echoed back when it is not one of the levels
-  # gw_runlevel.local writes, for the reason the priority line below gives about
-  # its own key: /data/local is a bind mount of the host's data/local, so a hand
-  # edit can make this string arbitrarily long and can put a newline in it — and
-  # this report is read through `sed -n '1,6p'` in scripts/status.sh, where an
-  # extra line silently pushes a real one off the end. The five names come from
-  # the header of scripts/gw_runlevel.local.
   if [ -z "$ROLE_STATE" ]; then
     case "$ROLE" in
       unbind|bind|primary|secondary|none|blocked-primary)
@@ -95,34 +51,8 @@ cmd_gw() {
         ;;
     esac
   fi
-  # The status is checked, not just the output. `$(...)` keeps stdout and
-  # throws the exit status away, so a read that failed after parsing looked
-  # exactly like a dinfo.json with no DID in it — and this command reports no
-  # DID as `state: unbind`, which is the report the gates on the box would
-  # disagree with. scripts/miio_bind_local.sh and scripts/activate-identity.sh
-  # check the same helper the same way, for the same reason; this reader did
-  # not. Under `set -e` an unchecked failure was worse still: the substitution
-  # aborted cmd_gw before its first echo, so the whole report vanished.
   DID_READ=0
   DID="$(xh_dinfo_did "$DINFO")" || DID_READ=$?
-  # Derived from the two numbers it names, not written out. Reading
-  # local.priority above closed half of this: the line printed the configured
-  # number and then asserted "secondary" about it regardless, so
-  # `local.priority: 200.0.0` had the first line of this report say this box
-  # loses an election its own advertisement wins — one screen above the
-  # peers.py JSON, whose `election` sentence says the opposite because it is
-  # derived. The whole reason to read the key is that the claim stops being
-  # true when the key changes.
-  #
-  # Report-only: nothing here advertises or dials either value, and the
-  # production number has no hub.yaml key (see XH_PRIMARY_PRIORITY).
-  #
-  # A value that is not a priority is named as one this command will not rank
-  # rather than printed back — a hand-edited hub.yaml can make it arbitrarily
-  # long and can hold a control character, which is why scripts/peers.py clamps
-  # and strips before it puts the same string in its JSON. The ranked branches
-  # print a value the grammar has already bounded to four fields of five
-  # digits.
   case "$(xh_priority_cmp "$LOCAL_PRI" "$XH_PRIMARY_PRIORITY")" in
     lower)
       echo "intended: secondary (priority $LOCAL_PRI < production $XH_PRIMARY_PRIORITY)" ;;
@@ -147,43 +77,16 @@ cmd_gw() {
     echo "state: unknown — the DID in $DINFO could not be read; not reporting it as empty"
   elif [ -z "$DID" ]; then
     echo "state: unbind — fill identity later, then container auto-flips to secondary"
-  # Through the helper, not `[ "$DID" = "$PROD_DID" ]`: gw_runlevel and
-  # identity_store both fold the did before refusing it, so a string compare
-  # here reported "identity present" for a dinfo.json spelled "0100000001"
-  # while every gate on the box was refusing it. A status command that
-  # disagrees with the gates is worse than no status command.
   elif ! xh_refuse_production "$DID" "" 0 2>/dev/null; then
     echo "state: blocked — production DID is refused"
   else
     echo "state: identity present — watch loop should apply secondary"
   fi
-  # peers.py exits 1 whenever CAP checks fail (normal when 192.168.1.202 is off-LAN);
-  # ignore its return status here so `role.sh gw` keeps its own exit contract and
-  # reports reachability in the JSON output.
+  # peers.py exits 1 when CAP checks fail (normal off-LAN); keep gw's own exit contract.
   PEERS_RC=0
   python3 "$ROOT/scripts/peers.py" || PEERS_RC=$?
   [ "$PEERS_RC" = 0 ] || \
     echo "peers: the reachability check above did not pass (peers.py exit $PEERS_RC)"
-}
-
-# Read one line of digits from a pidfile, or empty. A symlink is not a pid
-# we wrote — drop it rather than follow it (same reading as mesh-up.sh).
-retry_read_pid() {
-  _pf="${1:?}"
-  if [ -h "$_pf" ]; then
-    rm -f "$_pf"
-    return 0
-  fi
-  [ -f "$_pf" ] || return 0
-  _pid=""
-  IFS= read -r _pid 2>/dev/null <"$_pf" || :
-  case "$_pid" in
-    '' | 0* | *[!$XH_DIGITS]*) _pid="" ;;
-  esac
-  if [ "${#_pid}" -gt 20 ]; then
-    _pid=""
-  fi
-  printf '%s\n' "$_pid"
 }
 
 retry_heartbeat_fresh() {  # $1 = seen file, $2 = production host
@@ -208,15 +111,14 @@ retry_heartbeat_fresh() {  # $1 = seen file, $2 = production host
 }
 
 cmd_retry() {
-  # blocked-primary stays until this explicit retry. up.sh must not rm the
-  # fuse: a 主 flicker POSTs /masterhub and splits the family.
+  # blocked-primary persists until explicit retry; require splice + xh_lan_nat + fresh heartbeat.
   SPLICE_PF="$ROOT/data/local/prod-splice.pid"
   FUSE="$ROOT/data/local/primary-blocked"
   SEEN="$ROOT/data/local/production-central.seen"
   missing=""
 
-  _sp="$(retry_read_pid "$SPLICE_PF")"
-  if [ -z "$_sp" ] || ! kill -0 "$_sp" 2>/dev/null; then
+  xh_read_pidfile "$SPLICE_PF"
+  if [ -z "$xh_pid" ] || ! kill -0 "$xh_pid" 2>/dev/null; then
     missing="${missing}splice "
   fi
 
@@ -228,9 +130,6 @@ cmd_retry() {
     missing="${missing}lan-nat "
   fi
 
-  # production.host is the production 中枢 (192.168.1.202). The observer only
-  # writes a heartbeat for that host, and central_host.py host returns it (or an
-  # XH_CENTRAL_HOST override), so compare against that and nothing else.
   CENTRAL="$(python3 "$ROOT/lib/central_host.py" host)" || CENTRAL=""
   if [ -z "$CENTRAL" ] || ! retry_heartbeat_fresh "$SEEN" "$CENTRAL"; then
     missing="${missing}heartbeat "
@@ -249,11 +148,6 @@ cmd_retry() {
   docker exec miot_central gw_runlevel -s auto
 }
 
-# The count, not `${1:-show}`: a blank word is a word, and that expansion reads
-# one as an absent argument. lib/mesh_role.py parse_argv() — the grammar this
-# script forwards $sub to — has a branch of its own for it ("empty command
-# (expected show, sync, reset or join)"), so `python3 lib/mesh_role.py ""` was
-# exit 2 while `xh role ""` ran show.
 if [ $# -eq 0 ]; then
   sub=show
 else
@@ -274,32 +168,6 @@ case "$sub" in
     ;;
 esac
 
-# Every subcommand here takes exactly one word, and the dispatch below forwards
-# only "$sub" — so a trailing word was dropped in silence and the subcommand ran
-# anyway. lib/mesh_role.py refuses one ("`join --help` and `join anything` are
-# refused here and never reach the join path") and `xh mesh join` in scripts/xh
-# refuses one for the same reason, but neither guard could see a word this
-# script had already stripped off argv. `xh role join --help` therefore reached
-# the join path while `python3 lib/mesh_role.py join --help` was a usage error,
-# `role.sh sync --dry-run` ran a real sync — a cab_meshd TLS probe of
-# production.host, and a rewrite of the persisted role — and `role.sh reset
-# extra` cleared the mesh cache. `gw` is the one that leaves the box outright:
-# it ends in a peers.py probe of production.host, so `role.sh gw --help` was
-# help that put traffic on the wire.
-#
-# Answered in plain shell and before the python3 / hub.yaml preflight below,
-# like the subcommand check above and `argless` in scripts/lan.sh: reading help
-# needs neither, and a typo must not be reported as a missing interpreter.
-#
-# Counted, not tested through `${1:-}`, for the reason the subcommand above is:
-# that expansion reads a blank word as an absent argument, so every case in the
-# comment above still ran for the one spelling of "the value I meant to pass is
-# missing". `role.sh sync ""` ran a real sync — the cab_meshd TLS probe of
-# production.host and a rewrite of the persisted role — `role.sh gw ""` put
-# traffic on the wire, and `role.sh join ""` reached the join path, while
-# lib/mesh_role.py refuses that exact argv by name ("unexpected argument ''
-# after 'sync' (commands take none)"; for join, "join was not attempted").
-# scripts/lan-ip.sh counts the same way for the same guard.
 if [ $# -gt 0 ]; then
   case "$1" in
     -h|--help|help)
@@ -312,9 +180,6 @@ if [ $# -gt 0 ]; then
   exit 2
 fi
 
-# Every real subcommand runs python (mesh_role.py / peers.py / hubconf.py) and
-# reads the lan_plane gates out of hub.yaml. Fail fast with distinct codes
-# instead of a mid-run traceback or a silently-defaulted gate decision.
 if ! command -v python3 >/dev/null 2>&1; then
   echo "role.sh: python3 not found on PATH ('$sub' needs it)" >&2
   exit 127
@@ -324,11 +189,7 @@ if [ ! -f "$ROOT/hub.yaml" ]; then
   exit 4
 fi
 
-# hub.yaml wins over a leftover role-policy / gw_role: ALLOW_PRIMARY=1 and
-# gw_role=primary with lan_plane.allow_primary false is what posted
-# /masterhub. PROD_HOST is hub.yaml production.host so gw_runlevel's heartbeat
-# compare only accepts the production box. gw_role is left for gw_runlevel auto
-# to fuse.
+# Sync hub.yaml policy (PROD_HOST / allow_primary) into role-policy before running subcommand.
 export PYTHONPATH="$ROOT/lib:$ROOT${PYTHONPATH:+:$PYTHONPATH}"
 if ! python3 "$ROOT/lib/central_host.py" sync-role; then
   echo "role.sh: could not apply hub.yaml role policy (PROD_HOST / allow_primary)" >&2

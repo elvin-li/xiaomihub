@@ -1,35 +1,16 @@
 """Experimental Xiaomi BLE Mesh 1.0/2.0 GATT `0xFE95` Provisioning (`prov_mesh_secure`).
 
-Implements the standard Xiaomi Secure Auth GATT provisioning protocol (`pb_type = 2`)
-verified directly against official `miio_bt` (`prov_mesh_secure` + `mible_rdt`):
+Implements Xiaomi Secure Auth GATT provisioning (`pb_type = 2`):
+  1. Connect to `0xFE95` Mi Service (`0x0010` control, `0x0016` RDT auth).
+  2. Write `START_REG` (`0x00000040`), receive `dev_cert` (`0x01`) + `dev_mesh_pub` (`0x03`).
+  3. Call `_sync.ble_mesh_device_auth`, relay `server_cert` (`0x07`), `pub` (`0x03`), `sign` (`0x08`).
+  4. Receive `dev_sign` (`0x08`), call `_sync.ble_mesh_device_bind`.
+  5. Write `START_BIND` (`0x00000043`), send AES-128-CCM encrypted 4-TLV payload via RDT `0x09`.
+  6. Wait for `PROV_SUCCESS` (`0x00000041`) and emit `_sync.ble_mesh_provision_done`.
 
-  1. Connects to an unprovisioned Mesh device's `0xFE95` Mi Service (`0x0004` version,
-     `0x0010` control point, `0x0016` secure auth RDT channel, `0x001C` sys info).
-  2. Writes `0x00000040` (`START_REG`) to `0x0010`, then receives `dev_cert` (RDT `0x01`)
-     and `dev_mesh_pub` (RDT `0x03`) over `0x0016`.
-  3. Sends `_sync.ble_mesh_device_auth` to Xiaomi Cloud, which verifies the device's
-     Mijia certificate chain and returns `(did, server_cert, pub, sign)`.
-  4. Relays `server_cert` (RDT `0x07`), `pub` (RDT `0x03`), and `sign` (RDT `0x08`) to
-     the device, then receives `dev_sign` (RDT `0x08`).
-  5. Sends `_sync.ble_mesh_device_bind` to Xiaomi Cloud, which binds the device and
-     returns `(static_oob, address, appkey, elements)`.
-  6. Writes `0x00000043` (`START_BIND`) to `0x0010`, composes the 4-TLV payload
-     (`0x01 device_key`, `0x02 NetKey/IV/pri_address`, `0x03 AppKey`, `0x04 Models`),
-     encrypts with AES-128-CCM (`key=static_oob`, `nonce=static_oob[:8]`, `tag=4`),
-     and writes it via RDT `0x09` over `0x0016`.
-  7. Waits for `0x00000041` (`PROV_SUCCESS`) on `0x0010`, reports
-     `_sync.ble_mesh_provision_done` (and optional `_sync.ble_mesh_dev_info`),
-     and hands the newly provisioned device back to `BleMeshProxyState`.
-
-Notes & security invariants:
-  - Disabled by default (`mesh_prov_enabled: false`).
-  - Only supports `pb_type = 2` (GATT `0xFE95` Secure Auth); `pb_type = 1`
-    (`prov_mesh_psk`, raw BLE ADV beacons) cannot be transmitted via macOS
-    CoreBluetooth and is cleanly declined.
-  - All sensitive material (`NetKey`, `AppKey`, `device_key`, `static_oob`,
-    certificates, signatures) stays strictly inside RAM and is wiped as soon as
-    each provisioning session completes, fails, or is disabled. The host scanner
-    never sees any plaintext Mesh keys—only opaque `0xFE95` GATT chunks.
+Security invariants:
+  - Disabled by default (`mesh_prov_enabled: false`); `pb_type = 1` (PSK ADV) is declined.
+  - All keys, certs, and signatures stay strictly in RAM and are wiped on completion/failure.
 """
 from __future__ import annotations
 
@@ -76,6 +57,16 @@ _PROV_STEP_TIMEOUT_S = 20.0
 _PROV_TOTAL_TIMEOUT_S = 45.0
 _MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
 
+_ST_U16 = struct.Struct("<H")
+_ST_U32 = struct.Struct("<I")
+_ST_RDT_CMD = struct.Struct("<HBBH")
+_ST_RDT_ACK = struct.Struct("<HBB")
+_ST_BB = struct.Struct("<BB")
+_ST_BBH = struct.Struct("<BBH")
+_ST_BBI = struct.Struct("<BBI")
+_ST_HBIH = struct.Struct("<HBIH")
+_ST_BBHH = struct.Struct("<BBHH")
+
 
 _AESCCM_CLS = None
 _CRYPTO_CHECKED = False
@@ -89,7 +80,7 @@ def _get_aesccm():
             from cryptography.hazmat.primitives.ciphers.aead import AESCCM  # type: ignore[import-not-found]
 
             _AESCCM_CLS = AESCCM
-        except Exception:  # noqa: BLE001
+        except Exception:
             _AESCCM_CLS = None
     return _AESCCM_CLS
 
@@ -100,20 +91,20 @@ def _has_crypto() -> bool:
 
 def rdt_encode_cmd(data_type: int, total_frames: int) -> bytes:
     """Encode an RDT transfer-start CMD packet (`sn=0, cmd=0, type, total_frames`)."""
-    return struct.pack("<HBBH", 0, RDT_CMD, data_type & 0xFF, total_frames & 0xFFFF)
+    return _ST_RDT_CMD.pack(0, RDT_CMD, data_type & 0xFF, total_frames & 0xFFFF)
 
 
 def rdt_encode_ack(ack_code: int, missing_sns: tuple[int, ...] | list[int] = ()) -> bytes:
     """Encode an RDT ACK packet (`sn=0, cmd=1, ack_code[, missing_sns...]`)."""
-    hdr = struct.pack("<HBB", 0, RDT_ACK, ack_code & 0xFF)
+    hdr = _ST_RDT_ACK.pack(0, RDT_ACK, ack_code & 0xFF)
     if ack_code == RDT_ACK_LOST and missing_sns:
-        return hdr + b"".join(struct.pack("<H", int(s) & 0xFFFF) for s in missing_sns[:32])
+        return hdr + b"".join(_ST_U16.pack(int(s) & 0xFFFF) for s in missing_sns[:32])
     return hdr
 
 
 def rdt_encode_seg(sn: int, chunk: bytes) -> bytes:
     """Encode one 1-based RDT data segment (`sn:u16le + payload`)."""
-    return struct.pack("<H", sn & 0xFFFF) + chunk
+    return _ST_U16.pack(sn & 0xFFFF) + chunk
 
 
 def pack_model_bind_list(elements: object) -> bytes:
@@ -139,10 +130,7 @@ def pack_model_bind_list(elements: object) -> bytes:
                 mval = mid
             else:
                 continue
-            if 0 <= mval <= 0xFFFF:
-                entry = struct.pack("<BBH", ele_off, 0, mval)
-            else:
-                entry = struct.pack("<BBI", ele_off, 1, mval & 0xFFFFFFFF)
+            entry = _ST_BBH.pack(ele_off, 0, mval) if 0 <= mval <= 0xFFFF else _ST_BBI.pack(ele_off, 1, mval & 0xFFFFFFFF)
             if len(out) + len(entry) > 250:
                 return bytes(out)
             out.extend(entry)
@@ -162,26 +150,23 @@ def compose_provision_tlv(
     model_bind_bytes: bytes = b"",
     legacy_net_only: bool = False,
 ) -> bytes:
-    """Compose the exact plaintext Mesh provisioning TLV payload (`miio_bt` 0x44abe4)."""
+    """Compose plaintext Mesh provisioning TLV payload."""
     if len(device_key) != 16 or len(net_key) != 16:
         raise ValueError("device_key and net_key must be 16 bytes")
     if not (1 <= pri_address <= 0x7FFF):
         raise ValueError("pri_address must be a valid unicast address")
     buf = bytearray()
-    # TLV 0x01: device_key (16 bytes)
-    buf.extend(struct.pack("<BB", TLV_DEVICE_KEY, 16))
+    buf.extend(_ST_BB.pack(TLV_DEVICE_KEY, 16))
     buf.extend(device_key)
-    # TLV 0x02: net_key(16) + net_key_index(u16le) + flags(u8) + iv_index(u32le) + pri_address(u16le)
-    buf.extend(struct.pack("<BB", TLV_NET_INFO, 25))
+    buf.extend(_ST_BB.pack(TLV_NET_INFO, 25))
     buf.extend(net_key)
-    buf.extend(struct.pack("<HBIH", net_key_index & 0x0FFF, flags & 0xFF, iv_index & 0xFFFFFFFF, pri_address & 0x7FFF))
+    buf.extend(_ST_HBIH.pack(net_key_index & 0x0FFF, flags & 0xFF, iv_index & 0xFFFFFFFF, pri_address & 0x7FFF))
     if not legacy_net_only and len(app_key) == 16:
-        # TLV 0x03: net_key_index(u16le) + app_key_index(u16le) + app_key(16)
-        buf.extend(struct.pack("<BBHH", TLV_APP_KEY, 20, net_key_index & 0x0FFF, app_key_index & 0x0FFF))
+        buf.extend(_ST_BBHH.pack(TLV_APP_KEY, 20, net_key_index & 0x0FFF, app_key_index & 0x0FFF))
         buf.extend(app_key)
         if model_bind_bytes:
             trimmed = model_bind_bytes[:250]
-            buf.extend(struct.pack("<BB", TLV_MODEL_BIND, len(trimmed)))
+            buf.extend(_ST_BB.pack(TLV_MODEL_BIND, len(trimmed)))
             buf.extend(trimmed)
     return bytes(buf)
 
@@ -221,7 +206,7 @@ def decrypt_provision_data(static_oob: bytes, ciphertext: bytes) -> bytes | None
         return None
     try:
         return aesccm(static_oob, tag_length=4).decrypt(static_oob[:8], ciphertext, b"")
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None
 
 
@@ -256,21 +241,25 @@ class MibleRdtChannel:
     def set_mtu(self, att_mtu: int) -> None:
         self.dmtu = max(18, min(240, int(att_mtu) - 5))
 
-    def reset(self) -> None:
-        self._tx_type = 0
-        self._tx_segs.clear()
-        self._tx_active = False
+    def _reset_rx(self) -> None:
         self._rx_type = 0
         self._rx_total = 0
         self._rx_parts.clear()
         self._rx_bytes = 0
         self._rx_active = False
 
+    def reset(self) -> None:
+        self._tx_type = 0
+        self._tx_segs.clear()
+        self._tx_active = False
+        self._reset_rx()
+
     def start_send(self, data_type: int, payload: bytes) -> list[bytes]:
         """Begin an outbound RDT transfer; returns the initial CMD packet."""
         if not payload or len(payload) > _MAX_RDT_PAYLOAD:
             return []
-        segs = [payload[i : i + self.dmtu] for i in range(0, len(payload), self.dmtu)]
+        dmtu = self.dmtu
+        segs = [payload[i : i + dmtu] for i in range(0, len(payload), dmtu)]
         if len(segs) > _MAX_RDT_FRAMES:
             return []
         self._tx_type = data_type & 0xFF
@@ -285,14 +274,14 @@ class MibleRdtChannel:
         """
         if len(pkt) < 3:
             return [], None, False, ""
-        sn = struct.unpack_from("<H", pkt, 0)[0]
+        sn = _ST_U16.unpack_from(pkt, 0)[0]
         if sn == 0:
             if len(pkt) < 4:
                 return [], None, False, ""
             cmd = pkt[2]
             sub = pkt[3]
             if cmd == RDT_CMD and len(pkt) >= 6:
-                total = struct.unpack_from("<H", pkt, 4)[0]
+                total = _ST_U16.unpack_from(pkt, 4)[0]
                 if not (1 <= total <= _MAX_RDT_FRAMES):
                     return [rdt_encode_ack(RDT_ACK_CANCEL)], None, False, f"invalid rdt frame count {total}"
                 self._rx_type = sub
@@ -303,18 +292,17 @@ class MibleRdtChannel:
                 return [rdt_encode_ack(RDT_ACK_READY)], None, False, ""
             if cmd == RDT_ACK and self._tx_active:
                 if sub == RDT_ACK_READY:
-                    out = [rdt_encode_seg(i + 1, seg) for i, seg in enumerate(self._tx_segs)]
-                    return out, None, False, ""
+                    return [rdt_encode_seg(i + 1, seg) for i, seg in enumerate(self._tx_segs)], None, False, ""
                 if sub == RDT_ACK_SUCCESS:
                     self._tx_active = False
                     self._tx_segs.clear()
                     return [], None, True, ""
                 if sub == RDT_ACK_LOST:
-                    retrans: list[bytes] = []
-                    for off in range(4, len(pkt) - 1, 2):
-                        miss = struct.unpack_from("<H", pkt, off)[0]
-                        if 1 <= miss <= len(self._tx_segs):
-                            retrans.append(rdt_encode_seg(miss, self._tx_segs[miss - 1]))
+                    retrans = [
+                        rdt_encode_seg(miss, self._tx_segs[miss - 1])
+                        for off in range(4, len(pkt) - 1, 2)
+                        if 1 <= (miss := _ST_U16.unpack_from(pkt, off)[0]) <= len(self._tx_segs)
+                    ]
                     return retrans, None, False, ""
                 self._tx_active = False
                 self._tx_segs.clear()
@@ -328,10 +316,7 @@ class MibleRdtChannel:
         prev = self._rx_parts.get(sn)
         next_bytes = self._rx_bytes + len(part) - (len(prev) if prev is not None else 0)
         if next_bytes > _MAX_RDT_PAYLOAD:
-            self._rx_active = False
-            self._rx_parts.clear()
-            self._rx_total = 0
-            self._rx_bytes = 0
+            self._reset_rx()
             return [rdt_encode_ack(RDT_ACK_CANCEL)], None, False, "rdt rx payload exceeds limit"
         self._rx_parts[sn] = part
         self._rx_bytes = next_bytes
@@ -339,10 +324,7 @@ class MibleRdtChannel:
             return [], None, False, ""
         full = b"".join(self._rx_parts[i] for i in range(1, self._rx_total + 1))
         rtype = self._rx_type
-        self._rx_active = False
-        self._rx_parts.clear()
-        self._rx_total = 0
-        self._rx_bytes = 0
+        self._reset_rx()
         return [rdt_encode_ack(RDT_ACK_SUCCESS)], (rtype, full), False, ""
 
 
@@ -391,6 +373,10 @@ class _ActiveProvSession:
         self.app_key = b""
         self.model_bind_bytes = b""
         self.rdt.reset()
+
+
+def _prov_write_ops(pkts: list[bytes]) -> list[dict]:
+    return [{"op": "prov_write", "char": "secure_auth", "data": p.hex()} for p in pkts]
 
 
 class MeshProvisionManager:
@@ -555,7 +541,7 @@ class MeshProvisionManager:
                 {
                     "op": "prov_write",
                     "char": "control",
-                    "data": struct.pack("<I", CTRL_START_REG).hex(),
+                    "data": _ST_U32.pack(CTRL_START_REG).hex(),
                 }
             ], []
 
@@ -580,7 +566,7 @@ class MeshProvisionManager:
 
         if char_name == "control":
             if len(raw) >= 4:
-                code = struct.unpack_from("<I", raw, 0)[0]
+                code = _ST_U32.unpack_from(raw, 0)[0]
                 if code == CTRL_PROV_SUCCESS and sess.stage in ("send_prov_data", "wait_prov_result"):
                     sess.stage = "done"
                     return self._finish_active(ok=True, reason="", next_id_fn=next_id_fn)
@@ -592,7 +578,7 @@ class MeshProvisionManager:
             return [], []
 
         tx_pkts, rx_done, tx_done, rdt_err = sess.rdt.feed(raw)
-        scanner_ops = [{"op": "prov_write", "char": "secure_auth", "data": p.hex()} for p in tx_pkts]
+        scanner_ops = _prov_write_ops(tx_pkts)
         cloud_rpcs: list[dict] = []
         if rdt_err:
             s_ops, c_rpcs = self._finish_active(ok=False, reason=rdt_err, next_id_fn=next_id_fn)
@@ -647,16 +633,14 @@ class MeshProvisionManager:
                 if not pkts:
                     ops_end, rpcs_end = self._finish_active(ok=False, reason="cloud_pub too large for RDT", next_id_fn=next_id_fn)
                     return scanner_ops + ops_end, cloud_rpcs + rpcs_end
-                for p in pkts:
-                    scanner_ops.append({"op": "prov_write", "char": "secure_auth", "data": p.hex()})
+                scanner_ops.extend(_prov_write_ops(pkts))
             elif sess.stage == "send_cloud_pub":
                 sess.stage = "send_cloud_sign"
                 pkts = sess.rdt.start_send(RDT_TYPE_SIGN, sess.cloud_sign)
                 if not pkts:
                     ops_end, rpcs_end = self._finish_active(ok=False, reason="cloud_sign too large for RDT", next_id_fn=next_id_fn)
                     return scanner_ops + ops_end, cloud_rpcs + rpcs_end
-                for p in pkts:
-                    scanner_ops.append({"op": "prov_write", "char": "secure_auth", "data": p.hex()})
+                scanner_ops.extend(_prov_write_ops(pkts))
             elif sess.stage == "send_cloud_sign":
                 sess.stage = "wait_dev_sign"
             elif sess.stage == "send_prov_data":
@@ -702,7 +686,7 @@ class MeshProvisionManager:
         pkts = sess.rdt.start_send(RDT_TYPE_CLOUD_CERT, scert)
         if not pkts:
             return self._finish_active(ok=False, reason="server_cert too large for RDT", next_id_fn=next_id_fn)
-        return [{"op": "prov_write", "char": "secure_auth", "data": p.hex()} for p in pkts], []
+        return _prov_write_ops(pkts), []
 
     def on_cloud_bind_result(
         self,
@@ -784,7 +768,7 @@ class MeshProvisionManager:
                 model_bind_bytes=model_bytes,
             )
             cipher = encrypt_provision_data(oob, tlv)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             return self._finish_active(ok=False, reason=f"encrypt provision data failed: {exc}", next_id_fn=next_id_fn)
 
         sess.static_oob = oob
@@ -802,8 +786,7 @@ class MeshProvisionManager:
         if not prov_pkts:
             return self._finish_active(ok=False, reason="provision_data too large for RDT", next_id_fn=next_id_fn)
         ops: list[dict] = [
-            {"op": "prov_write", "char": "control", "data": struct.pack("<I", CTRL_START_BIND).hex()}
+            {"op": "prov_write", "char": "control", "data": _ST_U32.pack(CTRL_START_BIND).hex()}
         ]
-        for p in prov_pkts:
-            ops.append({"op": "prov_write", "char": "secure_auth", "data": p.hex()})
+        ops.extend(_prov_write_ops(prov_pkts))
         return ops, []

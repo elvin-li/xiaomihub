@@ -9,7 +9,7 @@ _SCRIPTS = Path(__file__).resolve().parent
 if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))
 
-from supervisor import (  # noqa: E402,F401
+from supervisor import (  # noqa: F401
     UdpLanRelay,
     main as _supervisor_main,
 )

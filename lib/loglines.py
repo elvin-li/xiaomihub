@@ -1,22 +1,11 @@
 """Routine log lines stay in RAM; important lines are also appended to disk.
 
-Two processes log to stderr all day on a disk the owner wants left alone: the
-Apple-container supervisor (PID 1, ~79% mesh keepalive / ack lines) and the Mac
-host daemon (~62% "forwarded N MiBeacon frames", ~22% "Mesh 2.0 connecting
-verified", ~8% "ignoring production heartbeat"). None of those lines explains an
-incident. The lines that do -- a role change or election, a start, stop or
-restart, a traceback or any error -- are rare, so they alone go to disk.
+High-volume heartbeat/forwarding traffic stays in the `LineRing` RAM buffer,
+while role/election, lifecycle, and error lines are appended (`O_APPEND`, no
+fsync) to a rate-limited, size-capped disk log. `LogServer` exposes the RAM
+ring over a mode-0600 UNIX socket (`dump`, `follow`).
 
-is_important(line)  the classifier.
-Tee                 replaces sys.stdout / sys.stderr: every complete line goes to
-                    the original stream and to a RAM ring; an important line is
-                    also appended (O_APPEND, one write per line, no fsync) to a
-                    disk file, at most 60 a minute, the file capped at ~1 MiB
-                    plus one `.1`.
-LogServer           the ring on a UNIX socket (`dump`, `follow`), for a process
-                    whose stderr is not itself a RAM file.
-
-Stdlib only; runs on the Mac's /usr/bin/python3 (3.9).
+Stdlib only; Python 3.9+ compatible.
 """
 from __future__ import annotations
 
@@ -64,7 +53,7 @@ _MARKERS = (
     # per-event or per-start lines an operator needs after an incident
     "bt_gateway_changed", "bt_gateway_enable", "bt_gateway_disable", "registered",
     "identity", "not a usable", "wipe", "not advertising", "client disabled",
-    # election lane (opt2/p2-elect-b): who is followed, who is dropped, who listens
+    # election lane: who is followed, who is dropped, who listens
     "not followed (other family)", "family mid taken", "treated as rmv",
     "tcp[central-tls] listening", "tcp[central-tls] closed", "listens only while",
     "predates this hostd", "succeeds again",
@@ -109,12 +98,15 @@ def is_important(line: str) -> bool:
             code = m.group(1)
             return code[0] == "5" or code in ("401", "403")
     low = line.lower()
+    if "demoted=" in low:
+        low = _DEMOTED_RE.sub(" ", low)
     if "=" in low:
-        low = _COUNTER_RE.sub(" ", _DEMOTED_RE.sub(" ", low))
-    if "keepalive" in low and _ROUTINE_RE.match(low):
-        # An ack line may still carry a real problem word outside the counters.
-        rest = _ROUTINE_RE.sub(" ", low, count=1)
-        return _MARKER_RE.search(rest) is not None
+        low = _COUNTER_RE.sub(" ", low)
+    if "keepalive" in low:
+        m = _ROUTINE_RE.match(low)
+        if m is not None:
+            # An ack line may still carry a real problem word outside the counters.
+            return _MARKER_RE.search(low, m.end()) is not None
     return _MARKER_RE.search(low) is not None or _OTA_RE.search(low) is not None
 
 
@@ -386,7 +378,7 @@ class Tee:
 
     def _ingest(self, text: str) -> None:
         with self._lock:
-            if not self._partial and text.endswith("\n") and text.find("\n") == len(text) - 1:
+            if text and not self._partial and text.find("\n") == len(text) - 1:
                 self._line(text)
             else:
                 self._partial += text
@@ -435,7 +427,7 @@ class Tee:
             lines[-1] += "\n"
         if self._orig is not None:
             try:
-                self._orig.write("".join(lines))
+                self._orig.write(text if text.endswith("\n") else "".join(lines))
             except (OSError, ValueError):
                 pass
         with self._lock:
@@ -627,8 +619,8 @@ class _Client:
                                 except (OSError, ValueError):
                                     return
                         continue
-                    for ln in batch:
-                        self.conn.sendall(ln.encode("utf-8", "backslashreplace"))
+                    for i in range(0, len(batch), 128):
+                        self.conn.sendall("".join(batch[i : i + 128]).encode("utf-8", "backslashreplace"))
             except (OSError, ValueError):
                 return  # a client that does not read is dropped
         finally:
@@ -835,7 +827,7 @@ def install(disk_path, socket_path=None, *, ring_maxlen: int = RING_LINES):
             import traceback
 
             t_err.write_block("".join(traceback.format_exception(exc_type, exc, tb)))
-        except Exception:  # noqa: BLE001 - a hook must not raise
+        except Exception:
             old_hooks[0](exc_type, exc, tb)
 
     def _thread_hook(args):
@@ -849,7 +841,7 @@ def install(disk_path, socket_path=None, *, ring_maxlen: int = RING_LINES):
                 "Exception in thread %s:\n" % name
                 + "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))
             )
-        except Exception:  # noqa: BLE001
+        except Exception:
             old_hooks[1](args)
 
     def _unraisable_hook(u):
@@ -860,7 +852,7 @@ def install(disk_path, socket_path=None, *, ring_maxlen: int = RING_LINES):
             head = "%s: %r\n" % (u.err_msg or "Exception ignored in", u.object)
             t_err.write_block(head + "".join(
                 traceback.format_exception(u.exc_type, u.exc_value, u.exc_traceback)))
-        except Exception:  # noqa: BLE001
+        except Exception:
             old_hooks[2](u)
 
     sys.excepthook, threading.excepthook = _excepthook, _thread_hook

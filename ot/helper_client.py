@@ -74,7 +74,7 @@ _OT_DIR = str(Path(__file__).resolve().parent)
 if _OT_DIR not in sys.path:
     sys.path.insert(0, _OT_DIR)
 
-from identity_store import (  # noqa: E402
+from identity_store import (
     IdentityStore,
     is_production_did,
     is_production_host,
@@ -82,14 +82,14 @@ from identity_store import (  # noqa: E402
     read_json,
     usable_root,
 )
-from loglimit import RateLimitedLog, emit, flush_all, write_line  # noqa: E402
-from miio_info import (  # noqa: E402
+from loglimit import RateLimitedLog, emit, flush_all, write_line
+from miio_info import (
     _advertisable,
     advertise_ip,
     firmware_ver,
     production_gateway,
 )
-from net import tcp_splice, wake_loop  # noqa: E402
+from net import tcp_splice, wake_loop
 
 _WAKE_TLS = threading.local()
 
@@ -97,9 +97,9 @@ _WAKE_TLS = threading.local()
 def __getattr__(name: str):
     if name == "cloud_bind":
         try:
-            from ot import cloud_bind  # noqa: E402
+            from ot import cloud_bind
         except ImportError:
-            import cloud_bind  # noqa: E402
+            import cloud_bind
         globals()["cloud_bind"] = cloud_bind
         return cloud_bind
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -136,13 +136,7 @@ def _unbracket(host: str) -> str:
 
 
 def _client_host() -> str:
-    """miio_client address: loopback unless the cloud_ot gate is open.
-
-    Helper talks to in-container 127.0.0.1:54322. A non-loopback override
-    still needs the gate so a stray MIIO_CLIENT_HOST cannot reach the LAN.
-    The live CAP 192.168.1.202 is refused even with the gate open:
-    dialing 202's miio_client would contest 主.
-    """
+    """Loopback miio_client address unless the cloud_ot gate allows LAN (never the production CAP)."""
     host = _unbracket((_env_dir("MIIO_CLIENT_HOST") or LOOPBACK))
     if not host:
         return LOOPBACK
@@ -584,12 +578,7 @@ def _read_json_line(
     *,
     wake: wake_loop.WakePipe | None = None,
 ) -> dict | None:
-    """One JSON object. Newline-terminated, or a complete object on EOF.
-
-    With `shutdown`, the wait is official miio_recv_line: block until a
-    request, EOF, or stop. `timeout` is not a wait budget; without `wake`, the
-    socket uses a <=1s stop-check only. Empty stop-checks are not a failed handshake.
-    """
+    """Read one JSON object (newline-terminated or complete on EOF), waiting via selector/WakePipe when ``shutdown`` is set."""
     eff_wake = wake if wake is not None else getattr(_WAKE_TLS, "wake", None)
     wr = eff_wake.r if eff_wake is not None else None
     use_sel = shutdown is not None and wr is not None and _usable_fileno(sock)
@@ -635,7 +624,7 @@ def _read_json_line(
                 return None
             if not chunk:
                 break
-            buf += chunk
+            buf = chunk if not buf else buf + chunk
             if len(buf) > _MAX_LINE and b"\n" not in buf:
                 peer_log(f"line over {_MAX_LINE} bytes; closing")
                 return None
@@ -674,15 +663,7 @@ def recv_request(
     timeout: float,
     shutdown: threading.Event | None = None,
 ) -> dict | None:
-    """recv_line dialect: connect, `_internal.hello`, block until one RPC, close.
-
-    Official miio_recv_line sends hello then recv; it does not retry hello
-    every 30s. `timeout` is the connect/send budget. After hello, reads use a
-    selector + WakePipe (or <=1s stop-check) on the same socket so SIGTERM can
-    land. Vendor miio_client 4.5.8 treats hello as 'helper is here' and pushes
-    the next method on that socket. Replies go on a *new* connection (send_line).
-    A long-lived helper_ready socket is ignored (`No helper script?`).
-    """
+    """Connect, send ``_internal.hello``, wait for one JSON RPC, and close."""
     sock = socket.create_connection((host, port), timeout=timeout)
     try:
         tcp_splice.tune_socket(sock, keepalive=False, nodelay=True)
@@ -732,12 +713,7 @@ def handle_connection(
     timeout: float = _HANDSHAKE_TIMEOUT,
     shutdown: threading.Event | None = None,
 ) -> None:
-    """One recv_line cycle on an already-open socket (tests / one-shot).
-
-    Sends hello, reads one request, writes the reply on the *same* socket so
-    a unit-test server that does not implement send_line still works. Live
-    miio_client uses recv_request + send_reply instead (two connections).
-    """
+    """One-shot recv_line cycle on an open socket, writing the reply on the same socket."""
     del shutdown  # one-shot; serve_forever owns the loop
     try:
         sock.settimeout(timeout)
@@ -778,12 +754,7 @@ def recent_cloud_status(max_age_s: float = 15.0) -> str | None:
 
 
 def close() -> None:
-    """Stop the helper loop from another thread (ot/run.py stop path).
-
-    mock_ot.close is the same flip. Without this the vendor OT unit had
-    nothing to put on ot/run.py's closer list, so SIGTERM stopped mock_ot
-    and central_link and left helper_client connecting until process death.
-    """
+    """Signal the helper loop to stop and wake its selector."""
     _SHUTDOWN.set()
     with _WAKE_LOCK:
         wake = _ACTIVE_WAKE
@@ -818,13 +789,7 @@ def serve_forever(
     shutdown: threading.Event | None = None,
     bind=None,
 ) -> None:
-    """recv_line / send_line loop against vendor miio_client.
-
-    helper_ready once, then connect + hello + block until JSON or shutdown.
-    The 32-attempt idle is only for connect failures / no JSON on a new
-    hello socket during initial bring-up. After `connected` is logged, keep
-    one helper hello pending; do not abandon the wait.
-    """
+    """Run the recv_line / send_line helper loop against vendor miio_client."""
     host = host or _client_host()
     port = _client_port() if port is None else int(port)
     timeout = _handshake_timeout() if timeout is None else float(timeout)
@@ -852,7 +817,8 @@ def serve_forever(
     with _WAKE_LOCK:
         _ACTIVE_WAKE = wake
 
-    unbind_stop = lambda: None  # noqa: E731
+    def unbind_stop() -> None:
+        return None
     if stop is not _SHUTDOWN or threading.current_thread() is threading.main_thread():
         unbind_stop = wake_loop.bind_stop_wake(stop, wake.poke, name="helper-stop-wake")
     _WAKE_TLS.wake = wake
@@ -884,14 +850,7 @@ def serve_forever(
             try:
                 req = recv_request(host, port, timeout, shutdown=stop)
             except (OSError, socket.timeout):
-                if logged:
-                    need_ready = True
-                else:
-                    attempts += 1
-                stop.wait(reconn_s)
-                if reconn_s >= 0.5:
-                    reconn_s = min(30.0, reconn_s * 2.0)
-                continue
+                req = None
             if req is None:
                 if stop.is_set():
                     break
@@ -942,24 +901,10 @@ USAGE = """usage: helper_client.py   (takes no arguments)
 
 
 def argless(argv, prog: str, usage: str):
-    """None to go on running, or the exit status for an argv we will not run.
+    """Return None to continue running, or an exit code for --help / unexpected args.
 
-    This worker took no arguments and read none either, so every word on the
-    command line was dropped and main() ran anyway -- and what "ran anyway"
-    means here is a socket: `python3 ot/helper_client.py --help` created the
-    identity directory, sent _internal.helper_ready to 127.0.0.1:54322 and then
-    sat in the recv loop until it was killed. On a box with the vendor
-    miio_client running that is a helper session nobody asked for.
-
-    argv is None for the callers that legitimately pass nothing -- the thread
-    target in ot/run.py, and the tests. Only the `__main__` block hands over
-    sys.argv, so a test runner's own flags are never read as ours.
-
-    Repeated here rather than shared with the lan/ workers, for the reason
-    lan/miio_lan.py's own argless() gives: these are entrypoints in different
-    packages that a supervisor imports independently, and coupling one's
-    argument check to the other's importability would make a broken env var
-    read by one module's body into a usage error from the other.
+    `argv` is None for in-process callers (thread targets, tests); only `__main__`
+    forwards `sys.argv`. Kept local so entrypoints stay import-independent.
     """
     if argv is None:
         return None
@@ -969,9 +914,7 @@ def argless(argv, prog: str, usage: str):
         args = []
     if not args:
         return None
-    # write_line(), not a bare write: these are the last thing this process
-    # does before returning a status it documents, and a sink that has gone
-    # replaced that status with a traceback and a 1. See loglimit.write_line().
+    # Use write_line() so closed/broken pipes do not turn a clean exit into a traceback.
     if len(args) == 1 and args[0] in _HELP_WORDS:
         write_line(sys.stdout, usage + "\n")
         return 0
@@ -1003,10 +946,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     if is_production_did(info.get("did") or ""):
         log(f"refusing production DID {production_did()}; idle (no cloud bind)", store)
-    # Do not _SHUTDOWN.clear(): close() may already have run (supervisor stop
-    # before the helper connected). A leftover set from a previous main() in
-    # this process is the same stop and must not be forgotten. mock_ot.main
-    # spells the same rule next to its own wait.
+    # Preserve any pre-set _SHUTDOWN from an early close() call.
     if threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGTERM, _request_shutdown)
         signal.signal(signal.SIGINT, _request_shutdown)
@@ -1019,13 +959,7 @@ def main(argv: list[str] | None = None) -> int:
         log("interrupted; shutting down")
         _SHUTDOWN.set()
     finally:
-        # After the loop is out of its connect and recv, so the count is final:
-        # peer_log is what says how many connect attempts went by without a
-        # session, which is the whole answer to "did the vendor miio_client ever
-        # come up", and the last window's suppressed count is the part of it a
-        # reader of the log would otherwise never see. ot/run.py stops this as a
-        # thread, so the path that most needs the number is the one that did not
-        # finish tidily -- hence the finally and not a line after the try.
+        # Flush final suppressed peer_log counts after the loop exits.
         flush_all()
     return 0
 

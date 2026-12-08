@@ -18,6 +18,7 @@ stdlib only. Never logs tokens or certs; request headers are not logged.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import os
 import signal
@@ -25,15 +26,14 @@ import socket
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
 from pathlib import Path
 
 _ROOT = Path((os.environ.get("XIAOMIHUB_ROOT") or "").strip() or Path(__file__).resolve().parents[1])
 for _lib in (_ROOT / "lib", (os.environ.get("XIAOMIHUB_LIB") or "").strip()):
     if _lib and str(_lib) not in sys.path:
         sys.path.insert(0, str(_lib))
-from loglimit import write_line  # noqa: E402
-from net import wake_loop  # noqa: E402
+from loglimit import write_line
+from net import tcp_splice, wake_loop
 
 LISTEN_HOST = "127.0.0.1"
 DEFAULT_PORT = 18765
@@ -222,14 +222,7 @@ class Server(wake_loop.WakeableHTTPServerMixin, ThreadingHTTPServer):
         with self._live_lock:
             conns = list(self._conns)
         for sock in conns:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                sock.close()
-            except OSError:
-                pass
+            tcp_splice.close_sock(sock)
 
 
 # Shutdown plumbing for ot/run.py: close() flips _CLOSED and shuts down the
@@ -284,6 +277,11 @@ def make_server(port: int | None = None) -> Server:
     return Server((LISTEN_HOST, port), Handler)
 
 
+def _install_signal(sig: int, handler) -> None:
+    with contextlib.suppress(ValueError, OSError):
+        signal.signal(sig, handler)
+
+
 def main(argv: list[str] | None = None) -> int:
     if argv:
         if len(argv) == 1 and argv[0] in _HELP_WORDS:
@@ -311,20 +309,15 @@ def main(argv: list[str] | None = None) -> int:
         log(f"signal {signum}; shutting down")
         close()
 
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        try:
-            signal.signal(sig, _stop)
-        except (ValueError, OSError):
-            pass
+    _install_signal(signal.SIGTERM, _stop)
+    _install_signal(signal.SIGINT, _stop)
     try:
         if not _register(httpd):
             return 0
         httpd.serve_forever()
     finally:
-        try:
+        with contextlib.suppress(OSError):
             httpd.server_close()
-        except OSError:
-            pass
         _take()
     return 0
 

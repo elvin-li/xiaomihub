@@ -19,7 +19,6 @@ import os
 import selectors
 import signal
 import socket
-import stat
 import sys
 import threading
 import urllib.parse
@@ -33,9 +32,10 @@ for _p in (str(_ROOT), str(_ROOT / "lib")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from net import tcp_splice, wake_loop  # noqa: E402
+import safeio
+from net import tcp_splice, wake_loop
 
-from mesh.backends.tbus_ubus import (  # noqa: E402
+from mesh.backends.tbus_ubus import (
     BLOBMSG_TYPE_STRING,
     MAX_BLOB,
     MSG_INVOKE,
@@ -51,7 +51,7 @@ from mesh.backends.tbus_ubus import (  # noqa: E402
     encode_status,
     read_message,
 )
-from mesh.backends.xiaomi_cab import (  # noqa: E402
+from mesh.backends.xiaomi_cab import (
     JOIN_GATE,
     CabHandshakeProfile,
     canonicalize_mac,
@@ -65,34 +65,30 @@ from mesh.backends.xiaomi_cab import (  # noqa: E402
     shown_host,
     shown_port,
 )
-import lanplane  # noqa: E402
-from identity_store import is_production_did, is_production_host  # noqa: E402
-from miio_info import advertise_ip  # noqa: E402
+import lanplane
+from identity_store import is_production_did, is_production_host
+from miio_info import advertise_ip
 
 DEFAULT_BIND = "127.0.0.1"
 DEFAULT_PORT = 784
 DEFAULT_TIMEOUT = 30.0
 MAX_WORKERS = 8
-# Upper bound for one accept() on a listener select() has reported readable.
+# accept() timeout on a readable listener.
 ACCEPT_POLL_S = 0.5
-# Housekeeping recheck of the stop watcher thread; it only matters when
-# serve_forever() returns for another reason than the stop event.
-_WATCH_RECHECK_S = 30.0
 
-# Documented fallbacks for tests and a loopback listener with no identity.
-# Locally-administered; not a production MAC/DID.
+# Locally-administered fallbacks for tests and identity-free loopback listeners.
 FALLBACK_MAC = "02:00:00:00:00:0a"
 DEFAULT_IP = "192.168.1.206"
 TEST_IP = "192.0.2.10"
 TEST_DEVID = "00000000-0000-0000-0000-000000000010"
 DEFAULT_LOCALE = "default"
 
-_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
 _BIND_ENV = "XH_TBUS_BIND"
 _PORT_ENV = "XH_TBUS_PORT"
 _TIMEOUT_ENV = "XH_TBUS_TIMEOUT"
 _LOCALE_ENV = "XH_MESH_LOCALE"
 _SERVE_ENV = "XH_MESH_SERVE"
+_LOOKUP_METHODS = {NETAPI_METHOD_INIT: {"data": BLOBMSG_TYPE_STRING}}
 
 QUIRE_FIELDS = (
     "wanmac",
@@ -111,13 +107,25 @@ def log(msg: str) -> None:
     sys.stderr.flush()
 
 
-def _env_flag(name: str) -> bool:
-    return os.environ.get(name, "").strip().lower() in _TRUE_FLAGS
-
-
 def serve_after_join() -> bool:
-    """True when meshctl join should keep this listener in-process."""
-    return _env_flag(_SERVE_ENV)
+    """True when meshctl join keeps this listener in-process."""
+    return safeio.env_flag(_SERVE_ENV)
+
+
+def _close_quietly(sock) -> None:
+    if sock is not None:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def _shutdown_close(sock) -> None:
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    _close_quietly(sock)
 
 
 def is_loopback_bind(host: str) -> bool:
@@ -213,23 +221,7 @@ def _synced_room_locale() -> str:
         dinfo_path = (Path(id_env) / "dinfo.json") if id_env else (_ROOT / "identity" / "current" / "dinfo.json")
     else:
         dinfo_path = _ROOT / "identity" / "current" / "dinfo.json"
-    try:
-        fd = os.open(dinfo_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
-        return ""
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return ""
-        raw = os.read(fd, 65536)
-    except OSError:
-        return ""
-    finally:
-        os.close(fd)
-    try:
-        dinfo = json.loads(raw.decode("utf-8"))
-    except (UnicodeError, ValueError, RecursionError):
-        return ""
+    dinfo = safeio.read_json_capped(dinfo_path)
     if not isinstance(dinfo, dict):
         return ""
     raw_did = dinfo.get("did")
@@ -290,7 +282,7 @@ class NetapiIdentity:
     locale: str = "test"
 
     def quire_table(self) -> dict[str, str]:
-        table = {
+        return {
             "wanmac": self.wanmac,
             "backhauls": self.backhauls,
             "backhauls_qa": self.backhauls_qa,
@@ -300,7 +292,6 @@ class NetapiIdentity:
             "return": self.result,
             "ip": self.ip,
         }
-        return {name: table[name] for name in QUIRE_FIELDS}
 
 
 def load_identity() -> NetapiIdentity:
@@ -324,16 +315,15 @@ def load_identity() -> NetapiIdentity:
 def is_whc_quire(data: str) -> bool:
     """True when INVOKE `data` names method whc_quire. Never logs `data`."""
     text = "" if data is None else str(data).strip()
-    if not text:
+    if not text or ("whc_quire" not in text and "\\u" not in text):
         return False
     try:
         obj = json.loads(text)
-    except (TypeError, ValueError, json.JSONDecodeError):
+    except (TypeError, ValueError):
         obj = None
     if isinstance(obj, dict) and obj.get("method") == "whc_quire":
         return True
-    compact = "".join(text.split())
-    return '"method":"whc_quire"' in compact
+    return '"method":"whc_quire"' in "".join(text.split())
 
 
 def _default_obj_id() -> int:
@@ -386,16 +376,14 @@ class NetapiServer:
                 self._sock.bind((host, parsed))
                 self._sock.listen(MAX_WORKERS)
             except OSError:
-                try:
-                    self._sock.close()
-                except OSError:
-                    pass
+                _close_quietly(self._sock)
                 self._owned = False
                 raise
+        self._hello_frame = encode_hello(self.hello_peer)
         self.bind_host, self.port = self._sock.getsockname()[:2]
 
     def _poke(self) -> None:
-        """Wake serve_forever()'s select (no-op when it is not running)."""
+        """Wake serve_forever()'s select (no-op when not running)."""
         with self._wake_lock:
             wake = self._wake
         if wake is not None:
@@ -408,22 +396,10 @@ class NetapiServer:
             conns = list(self._conns)
         self._poke()
         for c in conns:
-            try:
-                c.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                c.close()
-            except OSError:
-                pass
+            _shutdown_close(c)
         if not serving:
-            sock = self._sock
-            if sock is not None:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
-                self._sock = None
+            _close_quietly(self._sock)
+            self._sock = None
 
     def serve_forever(self, stop: threading.Event | None = None) -> None:
         own = self._stop
@@ -434,15 +410,14 @@ class NetapiServer:
             return
         self._ext_stop = stop
         wake = wake_loop.WakePipe()
-        unbind_stop = lambda: None  # noqa: E731
+        unbind_stop = lambda: None
         workers: list[threading.Thread] = []
         try:
             with self._wake_lock:
                 self._wake = wake
                 self._wake_w = wake.w
                 self._serving = True
-            # close() from another thread may already have closed the
-            # listener; settimeout() then raises EBADF, which is a stop.
+            # close() from another thread may close the listener; settimeout() raises EBADF.
             sock.settimeout(ACCEPT_POLL_S)
             if stop is not own:
                 unbind_stop = wake_loop.bind_stop_wake(stop, self._poke, name="tbus-netapi-stop")
@@ -460,21 +435,16 @@ class NetapiServer:
                         continue
                     try:
                         conn, _addr = sock.accept()
-                    except socket.timeout:
+                    except TimeoutError:
                         continue
                     except OSError:
                         if stop.is_set() or own.is_set():
                             break
                         continue
-                    # Counted after accept, not before select(): select() can
-                    # sleep for hours, and workers that ended meanwhile must
-                    # not count against MAX_WORKERS.
+                    # Reap finished workers after accept() so idle sleep does not pin slots.
                     workers = [t for t in workers if t.is_alive()]
                     if len(workers) >= MAX_WORKERS:
-                        try:
-                            conn.close()
-                        except OSError:
-                            pass
+                        _close_quietly(conn)
                         continue
                     t = threading.Thread(
                         target=self._handle_safe,
@@ -486,12 +456,9 @@ class NetapiServer:
                         t.start()
                     except RuntimeError:
                         workers.pop()
-                        try:
-                            conn.close()
-                        except OSError:
-                            pass
+                        _close_quietly(conn)
         except (OSError, ValueError):
-            pass  # the listener was closed under us: that is a stop
+            pass  # listener closed under us
         finally:
             unbind_stop()
             with self._wake_lock:
@@ -501,17 +468,9 @@ class NetapiServer:
                 conns = list(self._conns)
                 self._conns.clear()
             for c in conns:
-                try:
-                    c.close()
-                except OSError:
-                    pass
-            cur_sock = self._sock
-            if cur_sock is not None:
-                try:
-                    cur_sock.close()
-                except OSError:
-                    pass
-                self._sock = None
+                _close_quietly(c)
+            _close_quietly(self._sock)
+            self._sock = None
             wake.close()
         for t in workers:
             t.join(0.1)
@@ -527,16 +486,13 @@ class NetapiServer:
         finally:
             with self._wake_lock:
                 self._conns.discard(conn)
-            try:
-                conn.close()
-            except OSError:
-                pass
+            _close_quietly(conn)
 
     def handle(self, conn, stop: threading.Event | None = None) -> None:
         """One accepted client. HELLO first, then LOOKUP/INVOKE until drop."""
         tcp_splice.tune_socket(conn, keepalive=False, nodelay=True)
         conn.settimeout(self.timeout)
-        conn.sendall(encode_hello(self.hello_peer))
+        conn.sendall(self._hello_frame)
         while not self._stop.is_set() and (stop is None or not stop.is_set()):
             try:
                 msg = read_message(conn, max_blob=MAX_BLOB)
@@ -559,7 +515,7 @@ class NetapiServer:
                 msg.seq,
                 NETAPI_PATH,
                 self.obj_id,
-                {NETAPI_METHOD_INIT: {"data": BLOBMSG_TYPE_STRING}},
+                _LOOKUP_METHODS,
             )
             + encode_status(msg.seq, UBUS_STATUS_OK)
         )
@@ -582,6 +538,13 @@ def _escalate(signum: int) -> None:
     os.kill(os.getpid(), signum)
 
 
+def _set_signal(sig: signal.Signals, handler) -> None:
+    try:
+        signal.signal(sig, handler)
+    except (ValueError, OSError):
+        pass
+
+
 def _install_signal_handlers(stop: threading.Event) -> None:
     def _handler(signum, _frame):
         if stop.is_set():
@@ -590,10 +553,7 @@ def _install_signal_handlers(stop: threading.Event) -> None:
         stop.set()
 
     for sig in (signal.SIGTERM, signal.SIGINT):
-        try:
-            signal.signal(sig, _handler)
-        except (ValueError, OSError):
-            pass
+        _set_signal(sig, _handler)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -103,11 +103,10 @@ stop_pidfile() {
 }
 
 stop_hostd() {
-  # Keep hostd alive during an OTA-triggered rebuild (XH_OTA_APPLY=0) so the
-  # parent watcher is not killed mid-rebuild and mDNS/UDP stay uninterrupted.
+  # Keep hostd alive during an OTA-triggered rebuild (XH_OTA_APPLY=0).
   [ "${XH_OTA_APPLY:-1}" = "0" ] && return 0
   stop_pidfile "$HOSTD_PIDFILE" "apple_hostd"
-  # Reap legacy per-daemon pidfiles if migrating from older split daemons.
+  # Reap legacy per-daemon pidfiles if present.
   for _legacy in apple-bridge.pid apple-mdns.pid apple-ota-apply.pid; do
     stop_pidfile "$ROOT/data/local/$_legacy" "apple"
   done
@@ -119,10 +118,7 @@ start_hostd() {
   [ "${XH_OTA_APPLY:-1}" = "0" ] && return 0
   stop_hostd
   mkdir -p "$ROOT/data/local" "$ROOT/data/log"
-  # hostd keeps its routine lines in RAM (see hostd-log) and writes its important
-  # lines to $HOSTD_LOGFILE itself. Its stderr is that file until the RAM log is
-  # up, so an import error or a crash before that still reaches disk; stdout is
-  # nowhere.
+  # Routine lines stay in RAM; stderr writes to $HOSTD_LOGFILE until the RAM log starts.
   _pid="$(
     PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$ROOT/lib:$ROOT/lan:$ROOT/ot:$ROOT" XIAOMIHUB_ROOT="$ROOT" \
       python3 -c '
@@ -183,8 +179,7 @@ print(hubconf.get("production.host", "192.168.1.202") or "192.168.1.202")
     fi
   fi
 
-  # Start unified hostd first so mDNS auto-negotiation writes live-primary.json
-  # and production-central.seen before miot_central boots.
+  # Start hostd first so mDNS negotiation writes live-primary.json before container boot.
   start_hostd
   i=0
   while [ "$i" -lt 15 ] && [ ! -f "$ROOT/data/local/live-primary.json" ]; do
@@ -213,7 +208,6 @@ print(hubconf.get("production.host", "192.168.1.202") or "192.168.1.202")
   if xh_gate_open miio_udp_54321; then
     set -- "$@" -p "127.0.0.1:15432:15432/udp"
   fi
-  # Loopback-only bridges for standard BLE (default ON), Mesh 2.0 GATT (:15434), & Central Election Beacon (:15353/udp)
   set -- "$@" -p "127.0.0.1:15433:15433/udp" -p "127.0.0.1:15434:15434" -p "127.0.0.1:15353:53535/udp"
 
   container run "$@" \
@@ -240,8 +234,6 @@ print(hubconf.get("production.host", "192.168.1.202") or "192.168.1.202")
   echo "  vendor OT:    XH_VENDOR_OT=${VENDOR_OT}"
 }
 
-# hostd_ram_log FOLLOW TAIL: hostd's RAM ring through its UNIX socket.
-# FOLLOW=1 keeps streaming; TAIL>0 keeps only the last TAIL lines of a dump.
 hostd_ram_log() {
   python3 -c '
 import socket, sys
@@ -278,7 +270,6 @@ else:
 ' "$HOSTD_LOGSOCK" "${1:-0}" "${2:-0}" | grep --line-buffered -ivE "$LOG_SECRETS_RE" || true
 }
 
-# container_ram_log N: the tail of the supervisor's tmpfs log inside the container.
 container_ram_log() {
   container exec "$NAME" /bin/sh -c '
     cat /dev/shm/xiaomihub/apple-supervisor.log /run/xiaomihub-ram/apple-supervisor.log 2>/dev/null || true
@@ -297,15 +288,9 @@ do_status() {
   need_container
   container list -a | awk 'NR==1 || $1=="xiaomihub"'
   echo "=== apple-hostd (mDNS negotiator + UDP bridge + OTA applier) ==="
-  _hp=""
-  if [ ! -h "$HOSTD_PIDFILE" ] && [ -f "$HOSTD_PIDFILE" ]; then
-    IFS= read -r _hp 2>/dev/null <"$HOSTD_PIDFILE" || _hp=""
-    case "$_hp" in
-      '' | 0* | *[!$XH_DIGITS]*) _hp="" ;;
-    esac
-  fi
-  if [ -n "$_hp" ] && [ "${#_hp}" -le 20 ] && kill -0 "$_hp" 2>/dev/null; then
-    echo "apple-hostd: running (pid $_hp)"
+  xh_read_pidfile "$HOSTD_PIDFILE"
+  if [ -n "$xh_pid" ] && kill -0 "$xh_pid" 2>/dev/null; then
+    echo "apple-hostd: running (pid $xh_pid)"
   else
     echo "apple-hostd: stopped"
   fi

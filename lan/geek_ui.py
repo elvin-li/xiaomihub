@@ -1,28 +1,18 @@
 #!/usr/bin/env python3
 """Native role-aware Xiaomi Geek UI + `/centrallinkws/` server (replaces nginx).
 
-Matches official `central_software_pack` `autowebconfig_nginx` (Primary) AND
-`autowebconfig_nginx_secondary` (Secondary) in a single lightweight Python
-server (~0 MB extra process overhead, zero external nginx):
-
-  1. When `gw_role != "primary"` (`secondary` / `bind` / `unbind`):
-     Serves Xiaomi's exact `/etc/autowebconfig/helppage/index.html` backup-hub
-     notice (`当前中枢为备中枢，请前往主中枢使用家庭自动化功能`), matching real
-     Xiaomi secondary hubs (`:8086`) so operators never interact with a
-     disconnected frontend shell.
-  2. When `gw_role == "primary"`:
-     - Reverse-proxies `GET`/`HEAD` to Xiaomi FDS Geek UI v5 CDN
-       (`https://cnbj1.fds.api.xiaomi.com/mijia-tob/prod/ai-config/ai-config-v5`,
-       or `/pv/` when `<data_dir>/share/custom/autoWebConfig/.pv` exists) with
-       bounded 4 MiB RAM asset cache and `x-mijia-geek-version: 2.0.0`.
-     - Proxies `/centrallinkws/` (HTTP & full-duplex RFC 6455 WebSocket) directly
-       onto `autoWebConfig_service`'s UNIX socket (`/tmp/central_link_server.sock`
-       inside `/opt/miot_rootfs`), falling back to an in-process keep-open stub
-       when running standalone/offline.
+Matches `autowebconfig_nginx` (Primary) and `autowebconfig_nginx_secondary`
+(Secondary) in one Python server:
+  1. When `gw_role != "primary"`, serves the secondary-hub notice HTML.
+  2. When `gw_role == "primary"`, proxies `GET`/`HEAD` to Xiaomi FDS Geek UI v5
+     CDN with bounded RAM + disk asset cache and `x-mijia-geek-version: 2.0.0`,
+     and proxies `/centrallinkws/` (HTTP & WebSocket) to `autoWebConfig_service`
+     UNIX socket with an in-process keep-open fallback.
   3. Honours `XH_OFFLINE` (never opens outbound WAN sockets when pinned).
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import http.client
 import json
@@ -31,6 +21,7 @@ import re
 import selectors
 import socket
 import ssl
+import stat
 import sys
 import threading
 import time
@@ -44,19 +35,17 @@ for _p in (ROOT / "lib", ROOT / "lan", ROOT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import ble_config  # noqa: E402
-import central_link  # noqa: E402
-import hubconf  # noqa: E402
-from loglimit import RateLimitedLog, flush_all, write_line  # noqa: E402
-from offline import geek_passcode  # noqa: E402
-import safeio  # noqa: E402
-import stat
-from net import tcp_splice, wake_loop  # noqa: E402
+import ble_config
+import central_link
+import hubconf
+from loglimit import RateLimitedLog, flush_all, write_line
+from offline import geek_passcode
+import safeio
+from net import tcp_splice, wake_loop
 
 USAGE = """usage: geek_ui.py   (takes no arguments)
 Native role-aware Xiaomi Geek UI + /centrallinkws/ HTTP server (replaces nginx)."""
 _HELP_WORDS = ("-h", "--help", "help")
-_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
 
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 18086
@@ -95,8 +84,9 @@ _HTML_TTL_S = 60.0
 _STATIC_TTL_S = 3600.0
 _STATIC_CACHE_EXTS = frozenset({".js", ".css", ".woff", ".woff2", ".svg", ".png", ".ico", ".webp"})
 _AUTO_LOGIN_SNIPPET = (
-    b'<script>(function(){var busy=0,last=0;'
-    b'function fill(){if(busy)return;var now=Date.now();if(now-last<1500)return;'
+    b'<script>(function(){var busy=0,last=0,tm=0;'
+    b'function fill(){if(busy||document.hidden)return;var now=Date.now();'
+    b'if(now-last<1500){if(!tm)tm=setTimeout(function(){tm=0;fill();},1500-(now-last));return;}'
     b'var re=document.querySelector("input.pin-code-input"),kb=document.querySelector(".pin-code-with-keyboard");'
     b'if(!re&&!kb)return;busy=1;last=now;'
     b'fetch("/__xh_geek_passcode",{cache:"no-store"}).then(function(r){return r.json();}).then(function(d){'
@@ -107,7 +97,8 @@ _AUTO_LOGIN_SNIPPET = (
     b'var c=d.passcode;for(var i=0;i<6;i++){var n=48+c.charCodeAt(i)-48;'
     b'document.dispatchEvent(new KeyboardEvent("keydown",{keyCode:n,which:n,key:c[i],bubbles:true}));}'
     b'}).catch(function(){}).finally(function(){busy=0;});}'
-    b'setInterval(fill,600);})();</script>'
+    b'if(typeof MutationObserver!=="undefined")new MutationObserver(fill).observe(document.documentElement||document,{childList:true,subtree:true});'
+    b'document.addEventListener("visibilitychange",fill);window.addEventListener("focus",fill);fill();})();</script>'
 )
 
 _BAD_URI_RE = re.compile(r"(?i)(?:<|>|%3c|%3e|<script|</script|\.\.)")
@@ -118,8 +109,8 @@ _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _SERVER_LOCK = threading.Lock()
 _ACTIVE_SERVER: "GeekServer | None" = None
 _CACHE_LOCK = threading.Lock()
-# path -> (expires_monotonic, status_code, content_type, body_bytes, gz_bytes)
-_ASSET_CACHE: dict[str, tuple[float, int, str, bytes, bytes | None]] = {}
+# path -> (expires_monotonic, status_code, content_type, body_bytes, gz_bytes, etag)
+_ASSET_CACHE: dict[str, tuple[float, int, str, bytes, bytes | None, str]] = {}
 _CACHE_BYTES = 0
 _SSL_LOCK = threading.Lock()
 _SSL_CTX: ssl.SSLContext | None = None
@@ -133,7 +124,7 @@ _err_log = RateLimitedLog(log, burst=6, window=60.0)
 
 
 def _is_offline() -> bool:
-    return (os.environ.get("XH_OFFLINE") or "").strip().lower() in _TRUE_FLAGS
+    return safeio.is_offline_env()
 
 
 def _disk_cache_dir() -> Path | None:
@@ -198,11 +189,7 @@ def _disk_cache_put(upstream_path: str, ctype: str, body: bytes) -> None:
 
 
 def _data_dir() -> Path:
-    raw = (os.environ.get("XH_DATA_DIR") or "").strip()
-    if raw:
-        return Path(raw)
-    base = Path((os.environ.get("XIAOMIHUB_ROOT") or "").strip() or ROOT)
-    return base / "data"
+    return safeio.data_dir(ROOT)
 
 
 def _read_small_nofollow(path: Path, cap: int = 64) -> bytes:
@@ -310,12 +297,8 @@ def sanitize_upstream_path(raw_target: str, prefix: str = UPSTREAM_PREFIX) -> tu
     path = parts.path or "/"
     if not path.startswith("/") or not _SAFE_PATH_RE.fullmatch(path):
         return None
-    if path == "/":
-        mapped = f"{prefix}/index.html"
-        cache_key = f"{prefix}/index.html"
-    else:
-        mapped = f"{prefix}{path}"
-        cache_key = f"{prefix}{path}"
+    suffix = "/index.html" if path == "/" else path
+    cache_key = mapped = f"{prefix}{suffix}"
     if parts.query:
         if not _SAFE_QUERY_RE.fullmatch(parts.query):
             return None
@@ -354,21 +337,22 @@ def _cache_get(key: str, now: float) -> tuple[int, str, bytes, bytes | None, str
     return code, ctype, body, gz_body, etag
 
 
+def _gzip_if_smaller(ctype: str, body: bytes) -> bytes | None:
+    if len(body) <= 1024 or not ctype.startswith(
+        ("text/", "application/javascript", "application/json", "image/svg+xml")
+    ):
+        return None
+    comp = zlib.compressobj(6, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
+    gz = comp.compress(body) + comp.flush()
+    return gz if len(gz) < len(body) else None
+
+
 def _cache_put(key: str, code: int, ctype: str, body: bytes, now: float) -> tuple[bytes | None, str]:
     global _CACHE_BYTES
     if code != 200 or not body or len(body) > _MAX_ASSET_BYTES // 2:
         return None, ""
-    import hashlib
     etag = f'"{hashlib.blake2b(body, digest_size=8).hexdigest()}"'
-    gz_body: bytes | None = None
-    if (
-        len(body) > 1024
-        and ctype.startswith(("text/", "application/javascript", "application/json", "image/svg+xml"))
-    ):
-        comp = zlib.compressobj(6, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
-        gz = comp.compress(body) + comp.flush()
-        if len(gz) < len(body):
-            gz_body = gz
+    gz_body = _gzip_if_smaller(ctype, body)
     stored_body = b"" if gz_body is not None else body
     entry_size = len(stored_body) + (len(gz_body) if gz_body is not None else 0)
     if entry_size > _MAX_CACHE_BYTES:
@@ -404,15 +388,17 @@ def _decode_gzip_capped(raw: bytes, cap: int) -> bytes | None:
     return out + tail
 
 
+def _close_conn(conn: http.client.HTTPSConnection) -> None:
+    with contextlib.suppress(Exception):
+        conn.close()
+
+
 def _close_upstream_conn() -> None:
     with _UPSTREAM_LOCK:
         entries = _UPSTREAM_CONNS[:]
         _UPSTREAM_CONNS.clear()
     for conn, _ in entries:
-        try:
-            conn.close()
-        except Exception:
-            pass
+        _close_conn(conn)
 
 
 def _take_upstream_conn(now: float) -> tuple[http.client.HTTPSConnection, bool]:
@@ -426,10 +412,7 @@ def _take_upstream_conn(now: float) -> tuple[http.client.HTTPSConnection, bool]:
                 break
             stale.append(conn)
     for sc in stale:
-        try:
-            sc.close()
-        except Exception:
-            pass
+        _close_conn(sc)
     if chosen is not None:
         return chosen, True
     return (
@@ -450,10 +433,7 @@ def _return_upstream_conn(conn: http.client.HTTPSConnection, now: float) -> None
             evicted, _ = _UPSTREAM_CONNS.pop(0)
         _UPSTREAM_CONNS.append((conn, now))
     if evicted is not None:
-        try:
-            evicted.close()
-        except Exception:
-            pass
+        _close_conn(evicted)
 
 
 def fetch_upstream(upstream_path: str) -> tuple[int, str, bytes]:
@@ -513,10 +493,7 @@ def fetch_upstream(upstream_path: str) -> tuple[int, str, bytes]:
             raise
         finally:
             if not keep:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+                _close_conn(conn)
     return 502, "text/plain; charset=utf-8", b"Upstream error\n"
 
 
@@ -589,10 +566,8 @@ def _splice_sockets(
                     except (OSError, TimeoutError):
                         return
     finally:
-        try:
+        with contextlib.suppress(Exception):
             sel.close()
-        except Exception:
-            pass
 
 
 class GeekHandler(BaseHTTPRequestHandler):
@@ -643,23 +618,12 @@ class GeekHandler(BaseHTTPRequestHandler):
             and self.request_version == "HTTP/1.1"
             and req_conn != "close"
         )
-        gzip_ok = (
-            code == 200
-            and len(body) > 1024
-            and content_type.startswith(("text/", "application/javascript", "application/json", "image/svg+xml"))
-            and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
-        )
         send_gzip = False
-        if gzip_ok:
-            if gz_body is not None:
-                body = gz_body
+        if code == 200 and "gzip" in (self.headers.get("Accept-Encoding") or "").lower():
+            gz = gz_body if gz_body is not None else _gzip_if_smaller(content_type, body)
+            if gz is not None:
+                body = gz
                 send_gzip = True
-            else:
-                comp = zlib.compressobj(6, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
-                gz = comp.compress(body) + comp.flush()
-                if len(gz) < len(body):
-                    body = gz
-                    send_gzip = True
         try:
             self.send_response(code)
             self.send_header("Content-Type", content_type)
@@ -732,10 +696,7 @@ class GeekHandler(BaseHTTPRequestHandler):
         except OSError:
             self.close_connection = True
         finally:
-            try:
-                us.close()
-            except OSError:
-                pass
+            tcp_splice.close_sock(us)
 
     def _handle_central_link(self, *, head_only: bool) -> None:
         is_ws = not head_only and central_link._is_websocket_upgrade(self.headers)
@@ -966,14 +927,7 @@ class GeekServer(wake_loop.WakeableHTTPServerMixin, ThreadingHTTPServer):
         with self._live_lock:
             conns = list(self._conns)
         for sock in conns:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                sock.close()
-            except OSError:
-                pass
+            tcp_splice.close_sock(sock)
 
 
 def close() -> None:

@@ -30,10 +30,6 @@ for arg in "$@"; do
   esac
 done
 
-# Every real run needs python3: the production DID/host guard below reads
-# hub.yaml through lib/hubconf.py. Without it, refusing to run at all is the
-# only safe answer (mirrors ingest-identity.sh). Fail fast with one clear
-# message instead of a mid-run "not found" abort from set -e.
 if ! command -v python3 >/dev/null 2>&1; then
   echo "activate-identity.sh: python3 not found on PATH (the production guard needs it)" >&2
   echo "install python3 and retry; nothing was activated" >&2
@@ -49,75 +45,33 @@ if [ ! -f "$SRC/dinfo.json" ]; then
   exit 2
 fi
 
-# Re-check the gate here too: a hand-edited identity/incoming must not be able
-# to promote the production DID/host/MAC into identity/current behind ingest's back.
-#
-# The status of each read is checked, not just its output. `$(...)` keeps
-# stdout and throws the exit status away, so a reader that failed after
-# parsing looked exactly like a dinfo.json with no DID in it — and no DID is
-# not production, so the promote went ahead. That is the whole guard on this
-# path, so a value we could not read has to be a refusal, not a default.
-if ! INCOMING_DID="$(xh_dinfo_did "$SRC/dinfo.json")"; then
-  echo "activate-identity.sh: cannot read the incoming DID from $SRC/dinfo.json" >&2
-  echo "  refusing rather than promoting an identity we could not check; nothing was activated" >&2
-  exit 3
-fi
-if ! INCOMING_HOST="$(xh_dinfo_source_host "$SRC/dinfo.json")"; then
-  echo "activate-identity.sh: cannot read the incoming source_host from $SRC/dinfo.json" >&2
-  echo "  refusing rather than promoting an identity we could not check; nothing was activated" >&2
-  exit 3
-fi
-if ! INCOMING_MAC="$(xh_dinfo_mac "$SRC/dinfo.json")"; then
-  echo "activate-identity.sh: cannot read the incoming mac from $SRC/dinfo.json" >&2
-  echo "  refusing rather than promoting an identity we could not check; nothing was activated" >&2
-  exit 3
-fi
-if ! INCOMING_DISPLAY="$(xh_dinfo_field "$SRC/dinfo.json" displayName)"; then
-  echo "activate-identity.sh: cannot read the incoming displayName from $SRC/dinfo.json" >&2
-  echo "  refusing rather than promoting an identity we could not check; nothing was activated" >&2
-  exit 3
-fi
-if ! INCOMING_ROUTERNAME="$(xh_dinfo_field "$SRC/dinfo.json" routername)"; then
-  echo "activate-identity.sh: cannot read the incoming routername from $SRC/dinfo.json" >&2
-  echo "  refusing rather than promoting an identity we could not check; nothing was activated" >&2
-  exit 3
-fi
+read_incoming_field() {  # $1=json_key $2=label -> result in _rif_val
+  if ! _rif_val="$(xh_dinfo_field "$SRC/dinfo.json" "$1")"; then
+    echo "activate-identity.sh: cannot read the incoming $2 from $SRC/dinfo.json" >&2
+    echo "  refusing rather than promoting an identity we could not check; nothing was activated" >&2
+    exit 3
+  fi
+}
+
+read_incoming_field did DID; INCOMING_DID="$_rif_val"
+read_incoming_field source_host source_host; INCOMING_HOST="$_rif_val"
+read_incoming_field mac mac; INCOMING_MAC="$_rif_val"
+read_incoming_field displayName displayName; INCOMING_DISPLAY="$_rif_val"
+read_incoming_field routername routername; INCOMING_ROUTERNAME="$_rif_val"
 xh_refuse_production "$INCOMING_DID" "$INCOMING_HOST" "$ALLOW_PROD" "$INCOMING_MAC" \
   "$INCOMING_DISPLAY" "$INCOMING_ROUTERNAME" || exit 3
 
-# Promote atomically under the same IdentityStore flock (identity.lock stays in
-# place so open fds held by shim/mock_ot stay synchronized and responders never
-# observe a partial or absent identity slot).
-# reading in that window answered a miio hello with an empty DID.
-#
-# So: hold the exclusive flock for the whole promote, mirror in place instead
-# of recreating the directory, and never touch the lock file.
+# Promote atomically in place under IdentityStore's flock while preserving identity.lock.
 XH_SRC="$SRC" XH_DST="$DST" python3 - <<'PY' || exit $?
 import errno, fcntl, json, os, shutil, stat, sys, tempfile, time
 from pathlib import Path
 
 src = Path(os.environ["XH_SRC"])
 dst = Path(os.environ["XH_DST"])
-LOCK_NAME = "identity.lock"   # lib/identity_store.py LOCK_FILE
+LOCK_NAME = "identity.lock"
 LOCK_TIMEOUT = 10.0
 E_LOCK, E_COPY = 4, 1
 
-# O_NOFOLLOW | O_NONBLOCK and then S_ISREG: the open lib/identity_store.py
-# _open_lock_file() does, because this is the same file, in the same writable
-# directory, under the same lock protocol. Only one of the two halves had the
-# guard, and the promote is the operation that must not interleave with a store
-# write cycle, so they have to agree about whether the lock file is usable.
-#
-# A symlink at identity/current/identity.lock was followed twice over. O_CREAT
-# through a dangling one created the target, so a link planted here put a fresh
-# 0600 file anywhere this uid can write — mirror() below already refuses a
-# symlink in `incoming` on exactly that ground. And flock() landed on whatever
-# inode the link named rather than on the store's lock: it returns success and
-# excludes nothing, which is worse than not locking at all.
-#
-# O_NONBLOCK stops a fifo left at the path from parking the opener; S_ISREG then
-# refuses the fifo (and a device, and a socket), because flock on one of those
-# is not the mutual exclusion this promote was promised.
 try:
     dst.mkdir(parents=True, exist_ok=True)
     dst.chmod(0o700)
@@ -128,8 +82,6 @@ try:
     )
 except OSError as exc:
     if exc.errno == errno.ELOOP:
-        # What O_NOFOLLOW reports, and "too many levels of symbolic links" for a
-        # path with exactly one is a confusing way to hear it.
         sys.stderr.write(
             f"activate-identity.sh: {dst / LOCK_NAME} is a symlink; refusing to "
             "lock through it (nothing was activated)\n"
@@ -169,13 +121,7 @@ while True:
 
 
 def copy_file(source: Path, target: Path) -> None:
-    """Replace `target` atomically, owner-only from creation.
-
-    A partly written secrets.json must never be visible to a reader that
-    takes the lock after us, and the 0600 has to be there before the bytes
-    are, not chmod'd on afterwards. The owner execute bit is carried over so
-    the router binaries under bin/ stay runnable, the way `cp -a` left them.
-    """
+    """Replace `target` atomically with owner-only mode from creation."""
     executable = os.access(source, os.X_OK)
     fd, tmp = tempfile.mkstemp(prefix=".activate.", dir=target.parent)
     try:
@@ -199,8 +145,6 @@ def mirror(source: Path, target: Path) -> None:
         keep.add(entry.name)
         child = target / entry.name
         if entry.is_symlink():
-            # incoming is built by ingest-identity.sh from scp output; a
-            # symlink in there would make us write through it.
             sys.stderr.write(f"activate-identity.sh: skipping symlink {entry}\n")
             keep.discard(entry.name)
             continue
@@ -215,8 +159,6 @@ def mirror(source: Path, target: Path) -> None:
                 shutil.rmtree(child)
             copy_file(entry, child)
     for entry in list(target.iterdir()):
-        # The lock file is ours, not part of the identity; deleting it is
-        # exactly the bug this rewrite exists to fix.
         if entry.name in keep or (target == dst and entry.name == LOCK_NAME):
             continue
         if entry.name.startswith(".activate."):
@@ -248,25 +190,6 @@ except (OSError, ValueError, AttributeError):
 print(f"identity/current updated in place (did {did or 'unknown'}); lock preserved")
 PY
 
-# Everything below happens after the promote: identity/current already holds
-# the new identity and the lock has been released. So it must not be able to
-# report the promote as something that did not happen — and it could, twice
-# over, because `docker` was called bare under `set -e`:
-#
-#   * docker absent from PATH aborted with 127, which the header of this file
-#     documents as "python3 is not on PATH (the production guard needs it)" —
-#     a code the operator reads as "nothing was activated";
-#   * a stopped daemon aborted with 1, documented as "the copy failed partway
-#     (identity/current may be half updated)", which is the opposite of what
-#     happened: the copy finished.
-#
-# Neither printed the line that says the identity is live, so on both paths
-# the operator was told to re-run a promote that had already completed.
-#
-# It is not a success either — sidecar keeps serving the previous identity
-# until it restarts — so it gets its own code and names the one command left
-# to run. scripts/up.sh and scripts/clean.sh already separate "docker is not
-# installed" from "the daemon is unreachable" the same way.
 E_RECREATE=5
 RECREATE_CMD="docker compose up -d --force-recreate sidecar"
 cd "$ROOT"

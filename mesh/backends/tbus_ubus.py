@@ -198,7 +198,7 @@ class UbusMessage:
         raw = self.attr(UBUS_ATTR_OBJID)
         if raw is None or len(raw) < 4:
             return 0
-        return decode_blob_u32(raw)
+        return struct.unpack_from(">I", raw, 0)[0]
 
     def method(self) -> str:
         raw = self.attr(UBUS_ATTR_METHOD)
@@ -208,7 +208,7 @@ class UbusMessage:
         raw = self.attr(UBUS_ATTR_STATUS)
         if raw is None or len(raw) < 4:
             return None
-        return decode_blob_u32(raw)
+        return struct.unpack_from(">I", raw, 0)[0]
 
     def methods(self) -> list[str]:
         raw = self.attr(UBUS_ATTR_SIGNATURE)
@@ -244,14 +244,15 @@ def decode_msg(data: bytes) -> UbusMessage:
     if len(data) < HDR_LEN + BLOB_HDR_LEN:
         raise ValueError("short ubus message")
     ver, msg_type, seq, peer = struct.unpack_from("<BBHI", data, 0)
-    wrapper = list(iter_blob_attrs(data[HDR_LEN:]))
+    wrapper = list(iter_blob_attrs(memoryview(data)[HDR_LEN:]))
     if not wrapper:
         raise ValueError("missing blob wrapper")
     wrap_id, payload = wrapper[0]
-    if wrap_id == UBUS_ATTR_UNSPEC:
-        attrs = tuple(iter_blob_attrs(payload))
-    else:
-        attrs = tuple(wrapper)
+    attrs = (
+        tuple(iter_blob_attrs(payload))
+        if wrap_id == UBUS_ATTR_UNSPEC
+        else tuple(wrapper)
+    )
     return UbusMessage(
         version=ver,
         type=msg_type,
@@ -290,10 +291,13 @@ def encode_lookup_reply(
     methods: dict[str, dict[str, int]],
     objtype: int | None = None,
 ) -> bytes:
-    sig = b""
-    for name, policy in methods.items():
-        nested = b"".join(encode_blobmsg_u32(key, typ) for key, typ in policy.items())
-        sig += encode_blobmsg_table(name, nested)
+    sig = b"".join(
+        encode_blobmsg_table(
+            name,
+            b"".join(encode_blobmsg_u32(key, typ) for key, typ in policy.items()),
+        )
+        for name, policy in methods.items()
+    )
     if objtype is None:
         objtype = 0
         for b in sig:
@@ -379,8 +383,7 @@ def read_message(sock, max_blob: int = MAX_BLOB, *, timeout: float | None = None
         raise ValueError("short ubus header")
     if len(head) < HDR_LEN + BLOB_HDR_LEN:
         raise ValueError("short blob header")
-    hdr, lenbuf = head[:HDR_LEN], head[HDR_LEN:]
-    length = struct.unpack(">I", lenbuf)[0] & 0xFFFFFF
+    length = struct.unpack_from(">I", head, HDR_LEN)[0] & 0xFFFFFF
     if length < BLOB_HDR_LEN or length > max_blob:
         raise ValueError("invalid blob length")
     need = length - BLOB_HDR_LEN
@@ -393,4 +396,4 @@ def read_message(sock, max_blob: int = MAX_BLOB, *, timeout: float | None = None
     if len(raw_rest) < body_len:
         raise ValueError("truncated blob padding")
     rest = raw_rest[:need]
-    return decode_msg(hdr + lenbuf + rest)
+    return decode_msg(head + rest)

@@ -23,6 +23,7 @@ Usage:
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import stat
 import sys
@@ -132,19 +133,17 @@ def _kind(data: bytearray) -> str | None:
 
 def _patch_v008(data: bytearray) -> int:
     n = 0
-    got = _apply4(data, _OFF, _OLD, _NEW, "CN strcmp")
-    if got < 0:
-        return -1
-    n += got
-    got = _apply4(data, _TYPE_OFF, _TYPE_OLD, _TYPE_NEW, "device-type cmp")
-    if got < 0:
-        return -1
-    n += got
+    for off, old, new, label in (
+        (_OFF, _OLD, _NEW, "CN strcmp"),
+        (_TYPE_OFF, _TYPE_OLD, _TYPE_NEW, "device-type cmp"),
+    ):
+        got = _apply4(data, off, old, new, label)
+        if got < 0:
+            return -1
+        n += got
     auth = _at(data, _AUTH_OFF, 8)
     if auth != _AUTH_NEW:
-        if auth != _AUTH_OLD and not auth.startswith(b"\x00\x00\xa0\xe3") and not auth.startswith(
-            b"\x01\x00\xa0\xe3"
-        ):
+        if auth != _AUTH_OLD and not auth.startswith((b"\x00\x00\xa0\xe3", b"\x01\x00\xa0\xe3")):
             print(
                 f"unexpected bytes at 0x{_AUTH_OFF:x}: {auth.hex()}",
                 file=sys.stderr,
@@ -158,42 +157,16 @@ def _patch_v008(data: bytearray) -> int:
 
 def _patch_v0108(data: bytearray) -> int:
     n = 0
-    got = _apply4(
-        data, _V0108_CN1_OFF, _V0108_CN1_OLD, _V0108_CN1_NEW, "first CN strncmp"
-    )
-    if got < 0:
-        return -1
-    n += got
-    got = _apply4(
-        data,
-        _V0108_CN2_OFF,
-        _V0108_CN2_OLD,
-        _V0108_CN2_NEW,
-        "second-chance CN strncmp",
-    )
-    if got < 0:
-        return -1
-    n += got
-    got = _apply4(
-        data,
-        _V0108_SKIP_OFF,
-        _V0108_SKIP_OLD,
-        _V0108_SKIP_NEW,
-        "skip type/auth_device_block",
-    )
-    if got < 0:
-        return -1
-    n += got
-    got = _apply4(
-        data,
-        _V0108_ACL_OFF,
-        _V0108_ACL_OLD,
-        _V0108_ACL_NEW,
-        "ACL no-client allow",
-    )
-    if got < 0:
-        return -1
-    n += got
+    for off, old, new, label in (
+        (_V0108_CN1_OFF, _V0108_CN1_OLD, _V0108_CN1_NEW, "first CN strncmp"),
+        (_V0108_CN2_OFF, _V0108_CN2_OLD, _V0108_CN2_NEW, "second-chance CN strncmp"),
+        (_V0108_SKIP_OFF, _V0108_SKIP_OLD, _V0108_SKIP_NEW, "skip type/auth_device_block"),
+        (_V0108_ACL_OFF, _V0108_ACL_OLD, _V0108_ACL_NEW, "ACL no-client allow"),
+    ):
+        got = _apply4(data, off, old, new, label)
+        if got < 0:
+            return -1
+        n += got
     return n
 
 
@@ -215,10 +188,8 @@ def _read_plugin_bytes(src: Path) -> tuple[bytearray, int]:
             chunks.append(chunk)
             total += len(chunk)
     finally:
-        try:
+        with contextlib.suppress(OSError):
             os.close(fd)
-        except OSError:
-            pass
     raw = b"".join(chunks)
     if len(raw) > _MAX_PLUGIN_BYTES:
         raise OSError(f"input exceeds {_MAX_PLUGIN_BYTES} bytes")
@@ -247,14 +218,10 @@ def _write_atomic(dst: Path, data: bytes, mode: int | None = None) -> None:
         os.replace(tmp, dst)
     except BaseException:
         if fd >= 0:
-            try:
+            with contextlib.suppress(OSError):
                 os.close(fd)
-            except OSError:
-                pass
-        try:
+        with contextlib.suppress(OSError):
             os.unlink(tmp)
-        except OSError:
-            pass
         raise
 
 

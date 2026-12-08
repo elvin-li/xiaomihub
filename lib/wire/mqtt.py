@@ -20,22 +20,27 @@ DISCONNECT = 0xE0
 
 DEFAULT_MAX_PACKET = 1024 * 1024
 _U16 = struct.Struct("!H")
+_PUBACK_HDR = struct.Struct("!BBH")
+_U8_U16 = struct.Struct("!BH")
+_SINGLE_BYTES = tuple(bytes((i,)) for i in range(256))
+_PINGREQ_PKT = bytes((PINGREQ, 0x00))
+_DISCONNECT_PKT = bytes((DISCONNECT, 0x00))
 
 
 def encode_remaining_length(length: int, *, max_len: int | None = 268435455) -> bytes:
     """Encode an MQTT variable-length integer (1..4 bytes)."""
     if length < 0 or (max_len is not None and length > max_len):
         raise ValueError("MQTT remaining length out of range")
+    if length < 128:
+        return _SINGLE_BYTES[length]
     out = bytearray()
     x = length
-    while True:
-        digit = x % 128
-        x //= 128
-        if x > 0:
+    while x:
+        digit = x & 0x7F
+        x >>= 7
+        if x:
             digit |= 0x80
         out.append(digit)
-        if x == 0:
-            break
     return bytes(out)
 
 
@@ -47,10 +52,23 @@ def decode_remaining_length(
     raise_truncated: bool = False,
 ) -> tuple[int, int] | None:
     """Decode MQTT remaining length; returns ``(value, next_offset)`` or ``None`` if incomplete."""
+    end = len(buf)
+    if start < end:
+        b0 = buf[start]
+        if b0 < 0x80:
+            if max_packet is not None and b0 > max_packet:
+                raise ValueError("MQTT packet too large")
+            return b0, start + 1
+        if start + 1 < end:
+            b1 = buf[start + 1]
+            if b1 < 0x80:
+                val = (b0 & 0x7F) | ((b1 & 0x7F) << 7)
+                if max_packet is not None and val > max_packet:
+                    raise ValueError("MQTT packet too large")
+                return val, start + 2
     mult = 1
     val = 0
     idx = start
-    end = len(buf)
     while True:
         if idx >= end:
             if raise_truncated:
@@ -93,7 +111,8 @@ def build_connect(
     if will_topic:
         flags |= 0x04 | 0x20
         payload.extend(encode_utf8(will_topic))
-        payload.extend(struct.pack("!H", len(will_payload)) + will_payload)
+        payload.extend(_U16.pack(len(will_payload)))
+        payload.extend(will_payload)
     if username:
         flags |= 0x80
         payload.extend(encode_utf8(username))
@@ -102,43 +121,51 @@ def build_connect(
         pw_bytes = password.encode("utf-8")
         if len(pw_bytes) > 65535:
             raise ValueError("MQTT password exceeds 65535 bytes")
-        payload.extend(struct.pack("!H", len(pw_bytes)) + pw_bytes)
-    var_hdr = b"\x00\x04MQTT\x04" + bytes([flags]) + struct.pack("!H", keepalive)
-    body = var_hdr + bytes(payload)
-    return bytes([CONNECT]) + encode_remaining_length(len(body)) + body
+        payload.extend(_U16.pack(len(pw_bytes)))
+        payload.extend(pw_bytes)
+    var_hdr = b"\x00\x04MQTT\x04" + _U8_U16.pack(flags, keepalive)
+    return b"".join((
+        _SINGLE_BYTES[CONNECT],
+        encode_remaining_length(len(var_hdr) + len(payload)),
+        var_hdr,
+        payload,
+    ))
 
 
 def build_publish(topic: str, payload: bytes | bytearray, *, retain: bool = False) -> bytes:
     """Build a QoS-0 MQTT PUBLISH packet."""
     hdr = PUBLISH | (0x01 if retain else 0x00)
-    topic_b = encode_utf8(topic)
-    pay_b = payload if isinstance(payload, bytes) else bytes(payload)
-    rem_b = encode_remaining_length(len(topic_b) + len(pay_b))
-    return b"".join((bytes((hdr,)), rem_b, topic_b, pay_b))
+    topic_raw = topic.encode("utf-8")
+    tlen = len(topic_raw)
+    if tlen > 65535:
+        raise ValueError("MQTT string exceeds 65535 bytes")
+    pay_b = payload if isinstance(payload, (bytes, bytearray)) else bytes(payload)
+    rem_b = encode_remaining_length(2 + tlen + len(pay_b))
+    return b"".join((_SINGLE_BYTES[hdr], rem_b, _U16.pack(tlen), topic_raw, pay_b))
 
 
 def build_subscribe(packet_id: int, topics: str | list[str] | tuple[str, ...], qos: int = 0) -> bytes:
     """Build an MQTT SUBSCRIBE packet for one or more topic filters."""
-    topic_list = [topics] if isinstance(topics, str) else list(topics)
-    body = bytearray(struct.pack("!H", packet_id & 0xFFFF))
+    topic_list = (topics,) if isinstance(topics, str) else topics
+    body = bytearray(_U16.pack(packet_id & 0xFFFF))
     qbyte = qos & 0x03
     for topic in topic_list:
         body.extend(encode_utf8(topic))
         body.append(qbyte)
-    return bytes([SUBSCRIBE]) + encode_remaining_length(len(body)) + bytes(body)
+    return b"".join((_SINGLE_BYTES[SUBSCRIBE], encode_remaining_length(len(body)), body))
 
 
 def build_puback(packet_id: int) -> bytes:
     """Build an MQTT PUBACK packet."""
-    return bytes([PUBACK, 0x02]) + struct.pack("!H", packet_id & 0xFFFF)
+    return _PUBACK_HDR.pack(PUBACK, 0x02, packet_id & 0xFFFF)
 
 
 def encode_pingreq() -> bytes:
-    return bytes([PINGREQ, 0x00])
+    return _PINGREQ_PKT
 
 
 def encode_disconnect() -> bytes:
-    return bytes([DISCONNECT, 0x00])
+    return _DISCONNECT_PKT
 
 
 def parse_publish(packet: bytes, *, max_packet: int | None = None) -> tuple[str, bytes]:
@@ -149,19 +176,19 @@ def parse_publish(packet: bytes, *, max_packet: int | None = None) -> tuple[str,
     res = decode_remaining_length(packet, 1, max_packet=max_packet, raise_truncated=True)
     assert res is not None
     remaining, hlen = res
-    buf = packet[hlen : hlen + remaining]
-    if len(buf) < 2:
+    end = min(len(packet), hlen + remaining)
+    if end - hlen < 2:
         raise ValueError("short PUBLISH")
-    tlen = struct.unpack("!H", buf[:2])[0]
-    if 2 + tlen > len(buf):
+    tlen = _U16.unpack_from(packet, hlen)[0]
+    i = hlen + 2 + tlen
+    if i > end:
         raise ValueError("short PUBLISH topic")
-    topic = buf[2 : 2 + tlen].decode("utf-8")
-    i = 2 + tlen
+    topic = packet[hlen + 2 : i].decode("utf-8")
     if qos > 0:
-        if i + 2 > len(buf):
+        if i + 2 > end:
             raise ValueError("short PUBLISH packet id")
         i += 2
-    return topic, buf[i:]
+    return topic, packet[i:end]
 
 
 def parse_publish_body(header: int, body: bytes) -> tuple[str, int | None, bytes] | None:
@@ -191,11 +218,11 @@ def parse_publish_packet_id(header: int, body: bytes) -> int | None:
     qos = (header >> 1) & 0x03
     if qos == 0 or len(body) < 2:
         return None
-    topic_len = struct.unpack("!H", body[:2])[0]
+    topic_len = _U16.unpack_from(body, 0)[0]
     idx = 2 + topic_len
     if len(body) < idx + 2:
         return None
-    return struct.unpack("!H", body[idx : idx + 2])[0]
+    return _U16.unpack_from(body, idx)[0]
 
 
 def drain_packets(
@@ -210,24 +237,38 @@ def drain_packets(
     end = len(buf)
     while end - pos >= 2:
         first = buf[pos]
-        try:
-            res = decode_remaining_length(buf, pos + 1, max_packet=max_packet)
-        except ValueError:
-            if clear_on_error:
-                buf.clear()
-            elif pos:
-                del buf[:pos]
-            return frames
-        if res is None:
-            break
-        rem_len, hdr_end = res
+        b1 = buf[pos + 1]
+        if b1 < 0x80:
+            if max_packet is not None and b1 > max_packet:
+                if clear_on_error:
+                    buf.clear()
+                elif pos:
+                    del buf[:pos]
+                return frames
+            rem_len = b1
+            hdr_end = pos + 2
+        else:
+            try:
+                res = decode_remaining_length(buf, pos + 1, max_packet=max_packet)
+            except ValueError:
+                if clear_on_error:
+                    buf.clear()
+                elif pos:
+                    del buf[:pos]
+                return frames
+            if res is None:
+                break
+            rem_len, hdr_end = res
         total = hdr_end + rem_len
         if end < total:
             break
         frames.append(((first >> 4) & 0x0F, first & 0x0F, bytes(buf[hdr_end:total])))
         pos = total
     if pos:
-        del buf[:pos]
+        if pos == end:
+            buf.clear()
+        else:
+            del buf[:pos]
     return frames
 
 
@@ -237,17 +278,21 @@ def pop_buffered_packet(
     max_packet: int = DEFAULT_MAX_PACKET,
 ) -> bytes | None:
     """Pop one full raw MQTT packet from ``buf`` if available."""
-    if len(buf) < 2:
+    n = len(buf)
+    if n < 2:
         return None
     res = decode_remaining_length(buf, 1, max_packet=max_packet)
     if res is None:
         return None
     rem_len, hdr_end = res
     total = hdr_end + rem_len
-    if len(buf) < total:
+    if n < total:
         return None
     pkt = bytes(buf[:total])
-    del buf[:total]
+    if total == n:
+        buf.clear()
+    else:
+        del buf[:total]
     return pkt
 
 

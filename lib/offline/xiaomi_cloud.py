@@ -40,9 +40,9 @@ _LIB = Path(__file__).resolve().parents[1]
 if str(_LIB) not in sys.path:
     sys.path.insert(0, str(_LIB))
 
-from offline import store  # noqa: E402
+from offline import store
+import safeio
 
-_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
 _REGION_PREFIX = {
     "cn": "",
     "de": "de.",
@@ -75,7 +75,7 @@ _MAX_QR_DIM = 1024
 _MAX_SESSIONS = 8
 _SESSION_TTL_S = 180.0
 _MAX_DEVICES_QUERY = 200
-_RC4_DROP_BYTES = bytes(1024)
+_GRAY8_TRANS = b"1" * 128 + b"0" * 128
 _DID_CLEAN_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _SPLIT_DID_RE = re.compile(r"^(.+)\.s(\d+)$")
 _SET_COOKIE_TOKEN_RE = re.compile(r"(?:^|[,;\s])(serviceToken|yetAnotherServiceToken)=([^;,\s]+)")
@@ -98,7 +98,7 @@ def _shared_tls_context() -> ssl.SSLContext:
 
 
 def _is_env_offline() -> bool:
-    return (os.environ.get("XH_OFFLINE") or "").strip().lower() in _TRUE_FLAGS
+    return safeio.is_offline_env()
 
 
 def _epoch_minutes() -> int:
@@ -147,9 +147,12 @@ class RC4:
         s = list(range(256))
         j = 0
         klen = len(key)
+        k = key if klen >= 256 else key * (256 // klen + 1)
         for i in range(256):
-            j = (j + s[i] + key[i % klen]) & 0xFF
-            s[i], s[j] = s[j], s[i]
+            si = s[i]
+            j = (j + si + k[i]) & 0xFF
+            s[i] = s[j]
+            s[j] = si
         self._s = s
         self._i = 0
         self._j = 0
@@ -161,16 +164,34 @@ class RC4:
         r._j = self._j
         return r
 
+    def drop(self, n: int = 1024) -> None:
+        s = self._s
+        i = self._i
+        j = self._j
+        for _ in range(n):
+            i = (i + 1) & 0xFF
+            si = s[i]
+            j = (j + si) & 0xFF
+            s[i] = s[j]
+            s[j] = si
+        self._i = i
+        self._j = j
+
     def crypt(self, data: bytes) -> bytes:
+        if not data:
+            return b""
         s = self._s
         i = self._i
         j = self._j
         out = bytearray(len(data))
         for idx, b in enumerate(data):
             i = (i + 1) & 0xFF
-            j = (j + s[i]) & 0xFF
-            s[i], s[j] = s[j], s[i]
-            out[idx] = b ^ s[(s[i] + s[j]) & 0xFF]
+            si = s[i]
+            j = (j + si) & 0xFF
+            sj = s[j]
+            s[i] = sj
+            s[j] = si
+            out[idx] = b ^ s[(si + sj) & 0xFF]
         self._i = i
         self._j = j
         return bytes(out)
@@ -184,7 +205,7 @@ def rc4(key: bytes, data: bytes) -> bytes:
 def _rc4_stream(signed_nonce_b64: str) -> RC4:
     """Instantiate Xiaomi MIoT RC4-drop1024 stream from base64 signed_nonce."""
     r = RC4(base64.b64decode(signed_nonce_b64))
-    r.crypt(_RC4_DROP_BYTES)
+    r.drop(1024)
     return r
 
 
@@ -214,20 +235,19 @@ def decode_png_to_qr_rows(png_bytes: bytes, max_dim: int = 80) -> list[str]:
     bit_depth = 0
     color_type = -1
     palette: bytes = b""
-    idat_parts: list[bytes] = []
+    idat_parts: list[memoryview] = []
     idat_total = 0
+    mv = memoryview(data)
 
     while pos + 12 <= len(data):
-        clen, ctype = struct.unpack_from("!I4s", data, pos)
+        clen, ctype = struct.unpack_from("!I4s", mv, pos)
         pos += 8
         if clen > _MAX_PNG_BYTES or pos + clen + 4 > len(data):
             raise ValueError("truncated PNG chunk")
-        chunk = data[pos : pos + clen]
-        pos += clen + 4
         if ctype == b"IHDR":
-            if len(chunk) != 13:
+            if clen != 13:
                 raise ValueError("invalid IHDR")
-            width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack("!IIBBBBB", chunk)
+            width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack_from("!IIBBBBB", mv, pos)
             if not (1 <= width <= _MAX_QR_DIM and 1 <= height <= _MAX_QR_DIM):
                 raise ValueError("PNG dimensions out of range")
             if comp != 0 or filt != 0 or interlace != 0:
@@ -237,14 +257,15 @@ def decode_png_to_qr_rows(png_bytes: bytes, max_dim: int = 80) -> list[str]:
             if bit_depth == 1 and color_type not in (0, 3):
                 raise ValueError("1-bit PNG requires color_type 0 or 3")
         elif ctype == b"PLTE":
-            palette = chunk
+            palette = data[pos : pos + clen]
         elif ctype == b"IDAT":
-            idat_total += len(chunk)
+            idat_total += clen
             if idat_total > _MAX_PNG_BYTES:
                 raise ValueError("IDAT exceeds limit")
-            idat_parts.append(chunk)
+            idat_parts.append(mv[pos : pos + clen])
         elif ctype == b"IEND":
             break
+        pos += clen + 4
 
     if width <= 0 or height <= 0 or not idat_parts:
         raise ValueError("missing PNG image data")
@@ -261,74 +282,99 @@ def decode_png_to_qr_rows(png_bytes: bytes, max_dim: int = 80) -> list[str]:
     if len(raw) < expected or len(raw) > _MAX_RAW_IMAGE_BYTES:
         raise ValueError("unexpected PNG scanline size")
 
+    if bit_depth == 1:
+        if color_type == 3:
+            c0 = "1" if (len(palette) < 3 or 77 * palette[0] + 150 * palette[1] + 29 * palette[2] < 32768) else "0"
+            c1 = "1" if (len(palette) >= 6 and 77 * palette[3] + 150 * palette[4] + 29 * palette[5] < 32768) else "0"
+        else:
+            c0, c1 = "1", "0"
+        bit1_lut = ["".join(c1 if (b >> sh) & 1 else c0 for sh in range(7, -1, -1)) for b in range(256)]
+    elif color_type == 3:
+        plen = len(palette)
+        pal_trans = bytes(
+            49
+            if (
+                (i * 3 + 3 <= plen and 77 * palette[i * 3] + 150 * palette[i * 3 + 1] + 29 * palette[i * 3 + 2] < 32768)
+                or (i * 3 + 3 > plen and i == 0)
+            )
+            else 48
+            for i in range(256)
+        )
+
     grid: list[str] = []
-    prev_row = bytearray(stride)
+    prev_row: bytes | bytearray = bytearray(stride)
     off = 0
+    w2 = width * 2
+    w3 = width * 3
+    w4 = width * 4
     for _y in range(height):
         ftype = raw[off]
         off += 1
-        row = bytearray(raw[off : off + stride])
+        if ftype == 0:
+            row: bytes | bytearray = raw[off : off + stride]
+        else:
+            row = bytearray(raw[off : off + stride])
+            if ftype == 1:
+                for i in range(filter_bpp, stride):
+                    row[i] = (row[i] + row[i - filter_bpp]) & 0xFF
+            elif ftype == 2:
+                for i in range(stride):
+                    row[i] = (row[i] + prev_row[i]) & 0xFF
+            elif ftype == 3:
+                for i in range(stride):
+                    a = row[i - filter_bpp] if i >= filter_bpp else 0
+                    row[i] = (row[i] + ((a + prev_row[i]) >> 1)) & 0xFF
+            elif ftype == 4:
+                for i in range(stride):
+                    a = row[i - filter_bpp] if i >= filter_bpp else 0
+                    b = prev_row[i]
+                    c = prev_row[i - filter_bpp] if i >= filter_bpp else 0
+                    row[i] = (row[i] + _paeth(a, b, c)) & 0xFF
+            else:
+                raise ValueError(f"unsupported PNG filter type {ftype}")
         off += stride
-        if ftype == 1:
-            for i in range(filter_bpp, stride):
-                row[i] = (row[i] + row[i - filter_bpp]) & 0xFF
-        elif ftype == 2:
-            for i in range(stride):
-                row[i] = (row[i] + prev_row[i]) & 0xFF
-        elif ftype == 3:
-            for i in range(stride):
-                a = row[i - filter_bpp] if i >= filter_bpp else 0
-                row[i] = (row[i] + ((a + prev_row[i]) >> 1)) & 0xFF
-        elif ftype == 4:
-            for i in range(stride):
-                a = row[i - filter_bpp] if i >= filter_bpp else 0
-                b = prev_row[i]
-                c = prev_row[i - filter_bpp] if i >= filter_bpp else 0
-                row[i] = (row[i] + _paeth(a, b, c)) & 0xFF
-        elif ftype != 0:
-            raise ValueError(f"unsupported PNG filter type {ftype}")
         prev_row = row
 
-        bits: list[str] = []
         if bit_depth == 1:
-            for x in range(width):
-                idx = (row[x >> 3] >> (7 - (x & 7))) & 1
-                if color_type == 3 and len(palette) >= (idx + 1) * 3:
-                    r, g, b = palette[idx * 3 : idx * 3 + 3]
-                    lum = (77 * r + 150 * g + 29 * b) >> 8
-                    bits.append("1" if lum < 128 else "0")
-                else:
-                    bits.append("1" if idx == 0 else "0")
+            line = "".join(bit1_lut[b] for b in row)[:width]
+        elif color_type == 0:
+            line = row.translate(_GRAY8_TRANS).decode("ascii")
+        elif color_type == 3:
+            line = row.translate(pal_trans).decode("ascii")
+        elif color_type == 2:
+            line = "".join(
+                "1" if 77 * row[p] + 150 * row[p + 1] + 29 * row[p + 2] < 32768 else "0"
+                for p in range(0, w3, 3)
+            )
+        elif color_type == 4:
+            line = "".join(
+                "1" if row[p + 1] >= 64 and row[p] < 128 else "0"
+                for p in range(0, w2, 2)
+            )
         else:
-            step = filter_bpp
-            for x in range(width):
-                p = x * step
-                if color_type == 0:
-                    lum = row[p]
-                elif color_type == 4:
-                    alpha = row[p + 1]
-                    lum = 255 if alpha < 64 else row[p]
-                elif color_type == 2:
-                    lum = (77 * row[p] + 150 * row[p + 1] + 29 * row[p + 2]) >> 8
-                elif color_type == 6:
-                    alpha = row[p + 3]
-                    lum = 255 if alpha < 64 else ((77 * row[p] + 150 * row[p + 1] + 29 * row[p + 2]) >> 8)
-                else:
-                    pi = row[p] * 3
-                    if pi + 3 <= len(palette):
-                        r, g, b = palette[pi : pi + 3]
-                        lum = (77 * r + 150 * g + 29 * b) >> 8
-                    else:
-                        lum = 255 if row[p] > 0 else 0
-                bits.append("1" if lum < 128 else "0")
-        grid.append("".join(bits))
+            line = "".join(
+                "1" if row[p + 3] >= 64 and 77 * row[p] + 150 * row[p + 1] + 29 * row[p + 2] < 32768 else "0"
+                for p in range(0, w4, 4)
+            )
+        grid.append(line)
 
-    dark_ys = [y for y, line in enumerate(grid) if "1" in line]
-    if not dark_ys:
+    y0 = -1
+    y1 = -1
+    x0 = width
+    x1 = -1
+    for y, line in enumerate(grid):
+        first = line.find("1")
+        if first != -1:
+            if y0 < 0:
+                y0 = y
+            y1 = y
+            if first < x0:
+                x0 = first
+            last = line.rfind("1")
+            if last > x1:
+                x1 = last
+    if y0 < 0:
         raise ValueError("empty QR image")
-    y0, y1 = dark_ys[0], dark_ys[-1]
-    x0 = min(line.find("1") for line in grid[y0 : y1 + 1] if "1" in line)
-    x1 = max(line.rfind("1") for line in grid[y0 : y1 + 1] if "1" in line)
     cropped = [line[x0 : x1 + 1] for line in grid[y0 : y1 + 1]]
     cw = len(cropped[0])
     ch = len(cropped)
@@ -341,11 +387,11 @@ def decode_png_to_qr_rows(png_bytes: bytes, max_dim: int = 80) -> list[str]:
         run += 1
     pitch = max(1, round(run / 7)) if run >= 7 else 1
     dim = max(21, min(max_dim, round(cw / pitch)))
+    xs = [min(cw - 1, int((mx + 0.5) * cw / dim)) for mx in range(dim)]
     out_rows: list[str] = []
     for my in range(dim):
-        sy = min(ch - 1, int((my + 0.5) * ch / dim))
-        src = cropped[sy]
-        out_rows.append("".join(src[min(cw - 1, int((mx + 0.5) * cw / dim))] for mx in range(dim)))
+        src = cropped[min(ch - 1, int((my + 0.5) * ch / dim))]
+        out_rows.append("".join(src[sx] for sx in xs))
     return out_rows
 
 
@@ -568,11 +614,7 @@ def _rc4_signed_post(
         resp_text = resp_text[len("&&&START&&&") :].strip()
     if resp_text.startswith("{"):
         return json.loads(resp_text)
-    dec = base_rc4.crypt(base64.b64decode(resp_text))
-    dec_text = dec.decode("utf-8", "replace").strip()
-    if dec_text.startswith("&&&START&&&"):
-        dec_text = dec_text[len("&&&START&&&") :].strip()
-    return json.loads(dec_text)
+    return _strip_xssi(base_rc4.crypt(base64.b64decode(resp_text)))
 
 
 def sync_account_keys(
@@ -705,7 +747,7 @@ def sync_account_keys(
             "room": room_by_did.get(did, ""),
             "model": model,
         }
-        extra = item.get("extra") if isinstance(item.get("extra"), dict) else {}
+        extra = item.get("extra")
         if isinstance(extra, dict):
             if "pri_address" in extra:
                 entry["pri_address"] = extra["pri_address"]

@@ -14,8 +14,11 @@ Supervisor restarts into the updated `central_software_pack`.
 from __future__ import annotations
 
 import os
+import shutil
 import stat
 import sys
+import tarfile
+import tempfile
 import threading
 from pathlib import Path
 
@@ -24,10 +27,10 @@ for _p in (ROOT / "ot", ROOT / "lib", ROOT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import ota_apply  # noqa: E402
-import ota_common  # noqa: E402
-import safeio  # noqa: E402
-from loglimit import write_line  # noqa: E402
+import ota_apply
+import ota_common
+import safeio
+from loglimit import write_line
 
 USAGE = """usage: linux_ota_apply.py   (takes no arguments)
 In-container Linux/HAOS OTA watcher for external/ota-apply.request."""
@@ -40,27 +43,12 @@ _MAX_ATTEMPTS = 5
 _REJECTED_NAME = "ota-apply.rejected"
 _MAX_MOUNTINFO = 1024 * 1024
 _MAX_SHEBANG_HEAD = 64
-_MAX_TAR_MEMBERS = 50_000
-_MAX_TAR_BYTES = 512 * 1024 * 1024
+_MAX_TAR_MEMBERS = ota_common.MAX_TAR_MEMBERS
+_MAX_TAR_BYTES = ota_common.MAX_TAR_BYTES
+
+_confined_path = ota_common.confined_path
 
 
-def _confined_path(root: Path, *parts: str) -> Path | None:
-    """Return `root.joinpath(*parts)` iff no component is a symlink and resolved target stays under `root`."""
-    try:
-        root_real = root.resolve()
-        cur = root
-        for part in parts:
-            if not part or part in (".", "..") or "/" in part or "\x00" in part:
-                return None
-            cur = cur / part
-            if cur.is_symlink():
-                return None
-        resolved = cur.resolve()
-        if resolved != root_real and root_real not in resolved.parents:
-            return None
-        return cur
-    except OSError:
-        return None
 def _read_file_capped(path: Path, max_bytes: int = 8 * 1024 * 1024) -> bytes:
     return safeio.read_bytes_capped(path, max_bytes, truncate=True) or b""
 
@@ -80,8 +68,6 @@ def prune_miot_rootfs(rootfs: Path) -> int:
     busybox = _confined_path(rootfs, "usr", "bin", "busybox")
     if miio_ota is None or busybox is None or not (miio_ota.is_file() and busybox.is_file()):
         return 0
-
-    import shutil as _shutil
 
     removed = 0
     for rel in (
@@ -128,7 +114,7 @@ def prune_miot_rootfs(rootfs: Path) -> int:
         if p.exists() or p.is_symlink():
             try:
                 if p.is_dir() and not p.is_symlink():
-                    _shutil.rmtree(p)
+                    shutil.rmtree(p)
                 else:
                     p.unlink(missing_ok=True)
                 removed += 1
@@ -168,7 +154,7 @@ def prune_miot_rootfs(rootfs: Path) -> int:
                 continue
             try:
                 if entry.is_dir() and not entry.is_symlink():
-                    _shutil.rmtree(entry)
+                    shutil.rmtree(entry)
                 else:
                     entry.unlink(missing_ok=True)
                 removed += 1
@@ -183,23 +169,20 @@ def log(msg: str) -> None:
 
 def _safe_extract_tar(tar_path: Path, dest_dir: Path) -> None:
     """Safely extract a flattened rootfs tar into `dest_dir`, blocking traversal."""
-    import tarfile
-
     dest_dir.mkdir(parents=True, exist_ok=True)
     root_real = dest_dir.resolve()
     member_count = 0
     total_bytes = 0
     with ota_common.open_regular_nofollow(tar_path) as fp, tarfile.open(fileobj=fp, mode="r:*") as tf:
         for member in tf:
-            member_count += 1
-            if member_count > _MAX_TAR_MEMBERS:
-                raise ValueError(f"tar exceeds {_MAX_TAR_MEMBERS} members")
-            if member.size < 0:
-                raise ValueError(f"invalid negative size in tar: {member.name!r}")
-            if member.isfile():
-                total_bytes += int(member.size)
-                if total_bytes > _MAX_TAR_BYTES:
-                    raise ValueError(f"tar exceeds {_MAX_TAR_BYTES} bytes")
+            member_count, total_bytes = ota_common.account_tar_member(
+                member,
+                member_count,
+                total_bytes,
+                max_members=_MAX_TAR_MEMBERS,
+                max_bytes=_MAX_TAR_BYTES,
+                label="tar",
+            )
             raw_name = (member.name or "").strip()
             if not raw_name.lstrip("./"):
                 continue
@@ -259,27 +242,13 @@ def patch_rootfs_shebangs(rootfs: Path) -> int:
                 rest = os.read(fd, 256 * 1024)
             finally:
                 os.close(fd)
-            tfd, tmp = safeio.mkstemp_sibling(bin_dir, prefix=f".{script.name}.", suffix=".tmp")
-            try:
-                os.fchmod(tfd, st.st_mode & 0o777)
-                with os.fdopen(tfd, "wb") as fp:
-                    tfd = -1
-                    fp.write(b"#!/bin/sh\n" + head + rest)
-                    fp.flush()
-                    os.fsync(fp.fileno())
-                os.replace(tmp, script)
-                patched += 1
-            except BaseException:
-                if tfd >= 0:
-                    try:
-                        os.close(tfd)
-                    except OSError:
-                        pass
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-                raise
+            safeio.atomic_write_bytes(
+                script,
+                b"#!/bin/sh\n" + head + rest,
+                mode=st.st_mode & 0o777,
+                refuse_symlink=True,
+            )
+            patched += 1
         except OSError:
             continue
     return patched
@@ -320,9 +289,7 @@ def _rmtree_confined(path: Path) -> None:
                 continue
             if os.path.ismount(full) or os.lstat(full).st_dev != top_dev:
                 raise OSError(f"refusing to remove {path}: {full} is a mount point")
-    import shutil as _shutil
-
-    _shutil.rmtree(real)
+    shutil.rmtree(real)
 
 
 def apply_package_to_rootfs(pkg_path: Path, rootfs_dir: Path) -> Path:
@@ -336,10 +303,9 @@ def apply_package_to_rootfs(pkg_path: Path, rootfs_dir: Path) -> Path:
         _rmtree_confined(next_dir)
 
     import apple_ota_apply as _aoa
-    import tempfile as _tempfile
 
     try:
-        with _tempfile.TemporaryDirectory(prefix=".xh-ota-stage-", dir=str(parent)) as stage:
+        with tempfile.TemporaryDirectory(prefix=".xh-ota-stage-", dir=str(parent)) as stage:
             flat_tar = Path(stage) / "rootfs.tar"
             _aoa.extract_rootfs_tar(pkg_path, flat_tar)
             _safe_extract_tar(flat_tar, next_dir)
@@ -410,27 +376,10 @@ def _cleanup_stale_ota_trees(rootfs_dir: Path) -> None:
 
 def _resolve_data_package(pkg_field: str, data_root: Path) -> Path | None:
     """Map `/data/<rel>` strictly onto a regular non-symlink file under `data_root`."""
-    raw = (pkg_field or "").strip()
-    if not raw.startswith("/data/") or "\x00" in raw:
-        return None
-    rel = raw[len("/data/") :]
-    if not rel:
-        return None
-    parts = Path(rel).parts
-    if any(p in ("", ".", "..") for p in parts):
-        return None
-    base = data_root.resolve()
-    cand = base.joinpath(*parts)
     try:
-        st = cand.lstat()
-    except OSError:
+        return ota_common.resolve_data_package(pkg_field, data_root, allow_symlinks=False)
+    except ValueError:
         return None
-    if not stat.S_ISREG(st.st_mode):
-        return None
-    resolved = cand.resolve()
-    if resolved != base and base not in resolved.parents:
-        return None
-    return resolved
 
 
 def process_once(
@@ -475,25 +424,9 @@ def process_once(
         ota_apply.consume_request(req_path, req_obj)
         log("OTA rootfs updated successfully")
         return "applied"
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         say(f"OTA apply failed: {type(exc).__name__}: {exc}")
         return "failed"
-
-
-def _payload_key(path: Path) -> str:
-    return ota_common.payload_key(ota_apply.read_request(path))
-
-
-def _reject(req: Path, key: str) -> bool:
-    """Move the request aside (only while it still holds `key`). True if it is gone."""
-    return ota_common.reject_request_file(
-        req,
-        key,
-        ota_apply.read_request,
-        rejected_name=_REJECTED_NAME,
-        max_attempts=_MAX_ATTEMPTS,
-        log_fn=log,
-    )
 
 
 def watch_forever(
@@ -507,12 +440,8 @@ def watch_forever(
     req = ext / "ota-apply.request"
     _cleanup_stale_ota_trees(rootfs_dir)
     log(f"watching {req} -> {rootfs_dir}")
-    # Failures of the payload now in the file, and the lines already said about
-    # it; both start over when a different payload arrives.
-    failing = ""
-    fails = 0
+    tracker = ota_common.RequestRetryTracker(_MAX_ATTEMPTS)
     said: set[str] = set()
-    given_up = ""  # a payload that could not be moved aside: never tried again
 
     def say(msg: str) -> None:
         if msg not in said:
@@ -522,13 +451,17 @@ def watch_forever(
     while not stop.is_set():
         wait_s = _POLL_S
         if req.exists() or req.is_symlink():
-            key = _payload_key(req)
-            if key and key == given_up:
+            payload = ota_apply.read_request(req)
+            key = ota_common.payload_key(payload)
+            if key and key == tracker.given_up:
                 stop.wait(_POLL_S)
                 continue
-            if key != failing:
-                failing, fails = key, 0
+            if key != tracker.failing:
                 said.clear()
+            if key:
+                tracker.should_skip(payload)
+            else:
+                tracker.note_success()
             status = process_once(data_root, rootfs_dir, ext, say=say)
             if status == "applied":
                 if callable(on_applied):
@@ -537,19 +470,23 @@ def watch_forever(
                     stop.set()
                 return
             if status == "failed" and not key:
-                failing, fails = "", 0
-                wait_s = _FAIL_BACKOFF_S  # unreadable request: process_once removed it
+                tracker.note_success()
+                wait_s = _FAIL_BACKOFF_S
             elif status == "failed":
-                fails += 1
-                if fails >= _MAX_ATTEMPTS:
-                    failing, fails = "", 0
-                    if not _reject(req, key):
-                        given_up = key
-                    wait_s = _POLL_S
-                else:
-                    wait_s = min(_FAIL_BACKOFF_S * 2 ** (fails - 1), _MAX_BACKOFF_S)
+                tracker.note_failure(
+                    req,
+                    key,
+                    ota_apply.read_request,
+                    rejected_name=_REJECTED_NAME,
+                    log_fn=log,
+                )
+                wait_s = (
+                    _POLL_S
+                    if tracker.fails == 0
+                    else min(_FAIL_BACKOFF_S * 2 ** (tracker.fails - 1), _MAX_BACKOFF_S)
+                )
         else:
-            failing, fails, given_up = "", 0, ""
+            tracker.note_success()
         stop.wait(wait_s)
 
 

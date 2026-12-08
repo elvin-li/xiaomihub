@@ -1,42 +1,18 @@
 #!/usr/bin/env python3
-"""Sidecar PID 1: identity HTTP + gated LAN child + production observer.
+"""Sidecar PID 1: identity HTTP, gated LAN child, and production observer.
 
-Compose starts this unit on host net. Identity HTTP (LUCI_BIND:LUCI_PORT,
-default 127.0.0.1:18088) always starts. LAN workers (miio UDP 54321, mDNS,
-:80 icons) run as a *child* of lan/run.py only while both are true:
+Compose runs this entrypoint on host net. Identity HTTP (LUCI_BIND:LUCI_PORT,
+default 127.0.0.1:18088) always runs. LAN workers (miio UDP 54321, mDNS, :80
+icons) run as a lan/run.py child while both the start flag file
+(data/local/lan-armed or $XH_LAN_ARMED) exists and hub.yaml lan_plane.enabled
+is true. The production-central observer runs as a child with
+XH_MDNS_OBSERVER_ONLY=1 scoped to its environment only.
 
-  * the start flag file exists (data/local/lan-armed, or $XH_LAN_ARMED)
-  * hub.yaml lan_plane.enabled is true (data/local/hub.yaml if the
-    primary file-bind is unreadable)
-
-The production-central observer is a third child (`python3 -m
-lan.mdns_advertise` with XH_MDNS_OBSERVER_ONLY set only in that child's
-env). It must not share the container env: lan/run.py's advertiser would
-then also be observer-only. OrbStack host-net is the Linux VM, so this
-child sees no Mac en7 multicast; `xh up` also starts the Mac-side
-observer which is what reflects 202 into the vendor netns.
-
-xh lan start creates the flag, ensures this container is up, and SIGUSR1s
-PID 1 so the LAN child is spawned without restarting luci. xh lan stop
-removes the flag and SIGUSR1s again; only the LAN child is SIGTERM'd.
-luci_shim.close() runs only when this process itself is dying (SIGTERM /
-luci thread death). The observer stays up across LAN arm/disarm.
-
-Do not run lan/run.py as the luci PID 1 thread that always starts. LAN
-workers still honour hub.yaml feature gates (idle if mdns/miio closed).
-mesh_icons :80 still only with cab_meshd_join.
-
-Lifecycle: this is typically PID 1 in its container. PID 1 gets no default
-signal disposition, so without an explicit handler SIGTERM is ignored and
-`docker stop` blocks for the full grace period before SIGKILL. We install
-handlers that flip a stop event, so the supervisor loop returns promptly and
-the process exits 0 on a normal stop. On the way out we explicitly close luci
-and SIGTERM the children instead of relying on process teardown.
-
-Nothing here is allowed to end in a traceback. A worker that cannot even be
-imported (a stale XIAOMIHUB_LIB, a junk value in an env var it reads at import)
-or a thread that cannot be started is logged and becomes exit 1, and the
-shutdown path runs on every exit. A second stop signal escalates.
+xh lan start/stop toggle the flag and send SIGUSR1 so PID 1 reconciles the
+LAN child without restarting luci or the observer; luci_shim.close() runs only
+when this supervisor exits. Signal handlers set a stop event so SIGTERM/SIGINT
+exit promptly instead of blocking until SIGKILL; a second stop signal escalates.
+Worker import/startup errors are logged and return exit 1 without tracebacks.
 """
 from __future__ import annotations
 
@@ -89,11 +65,7 @@ def _env_dir(name: str) -> str:
 
 
 def repo_root() -> Path:
-    """Checkout / container workdir. $XIAOMIHUB_ROOT wins when it names a path.
-
-    Compose runs this file as /app/run.py, so Path(__file__).parents[1] is
-    `/` there — never use that as the default when the env is set.
-    """
+    """Checkout or container workdir; $XIAOMIHUB_ROOT overrides."""
     raw = _env_dir("XIAOMIHUB_ROOT")
     if raw:
         return Path(raw)
@@ -132,26 +104,17 @@ def _flag_armed() -> bool:
 
 
 def _master_gate_open() -> bool:
-    """hub.yaml lan_plane.enabled. Unreadable / missing → closed (fail closed).
-
-    Reads through lanplane/hubconf, including data/local/hub.yaml when the
-    primary file-bind is stale. Not advertise_ip() — a 192.168.139.2 env must
-    not decide whether the LAN child stays up.
-    """
+    """hub.yaml lan_plane.enabled via lanplane/hubconf (fail closed on error)."""
     try:
         import lanplane
         return bool(lanplane.enabled())
-    except Exception as exc:  # noqa: BLE001 - PID 1 must not exit with a traceback
+    except Exception as exc:
         log(f"lan_plane.enabled unreadable: {exc.__class__.__name__}: {exc}; LAN stays off")
         return False
 
 
 def lan_wanted() -> bool:
-    """True only with the start flag *and* a readable lan_plane.enabled.
-
-    Isolated from publishable LAN IP. A missing/unreadable hub.yaml (and no
-    readable data/local fallback) is false even when lan-armed exists.
-    """
+    """True only with both the start flag and readable lan_plane.enabled."""
     return _flag_armed() and _master_gate_open()
 
 
@@ -181,15 +144,15 @@ def _install_signal_handlers(stop: threading.Event) -> None:
         with _WAKE_COND:
             _WAKE_COND.notify_all()
 
-    for sig, handler in (
-        (signal.SIGTERM, _term),
-        (signal.SIGINT, _term),
-        (signal.SIGUSR1, _usr1),
-    ):
-        try:
+    try:
+        for sig, handler in (
+            (signal.SIGTERM, _term),
+            (signal.SIGINT, _term),
+            (signal.SIGUSR1, _usr1),
+        ):
             signal.signal(sig, handler)
-        except (ValueError, OSError):  # not the main thread; caller handles exit
-            pass
+    except (ValueError, OSError):  # not the main thread; caller handles exit
+        pass
 
 
 def _idle(stop: threading.Event, *, poll: float) -> None:
@@ -220,7 +183,7 @@ def _call(fn, name: str) -> None:
         code = exc.code
         if code not in (0, None):
             log(f"{name} exited {code}")
-    except Exception as exc:  # noqa: BLE001 - PID 1 must not exit with a traceback
+    except Exception as exc:
         log(f"{name} failed: {exc.__class__.__name__}: {exc}")
 
 
@@ -248,10 +211,8 @@ def observer_env() -> dict:
         env["XH_PRODUCTION_SEEN_FILE"] = str(
             repo_root() / "data" / "local" / "production-central.seen"
         )
-    # Distinct from the Mac-side observer (mdns-observer.pid). Sharing that
-    # pidfile/lease made `python -m lan.mdns_advertise` as __main__ exit 1
-    # when the other side already held it, so `xh up`'s working Mac observer
-    # lost to the VM-netns child that cannot see en7 multicast.
+    # Separate from the Mac-side observer pidfile/lease so the VM-netns child
+    # does not contend with the host observer.
     if not (env.get("XH_MDNS_OBSERVER_PIDFILE") or "").strip():
         env["XH_MDNS_OBSERVER_PIDFILE"] = str(
             repo_root() / "data" / "local" / "mdns-observer.sidecar.pid"
@@ -385,13 +346,13 @@ def _loop(
             want = False
             try:
                 want = bool(wanted())
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 log(f"lan arm check failed: {exc.__class__.__name__}: {exc}")
             child = reconcile_lan(child, want=want, spawn=spawn, stop_child=stop_child)
             want_obs = False
             try:
                 want_obs = bool(obs_wanted())
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 log(f"observer check failed: {exc.__class__.__name__}: {exc}")
             observer = reconcile_lan(
                 observer,
@@ -446,12 +407,11 @@ def main(argv: list[str] | None = None) -> int:
         return status
     stop = threading.Event()
     _install_signal_handlers(stop)
-    # Imported here (not at module top) so the socket-bound luci worker is only
-    # pulled in when actually running; keeps this module cheap to import/test.
+    # Imported here so the socket-bound luci worker stays lazy until run.
     _put_lib_on_path()
     try:
         import luci_shim
-    except Exception as exc:  # noqa: BLE001 - PID 1 must not exit with a traceback
+    except Exception as exc:
         log(f"cannot start: worker import failed: {exc.__class__.__name__}: {exc}")
         return 1
 
@@ -462,7 +422,7 @@ def main(argv: list[str] | None = None) -> int:
     rc = 1
     try:
         rc = _loop(stop, luci)
-    except Exception as exc:  # noqa: BLE001 - see the import guard above
+    except Exception as exc:
         log(f"supervisor failed: {exc.__class__.__name__}: {exc}")
     finally:
         _shutdown_luci(luci, luci_shim.close)
