@@ -22,7 +22,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from hubconf import get
+from hubconf import get, load as load_hubconf
 import lanplane
 try:
     from wire import mdns as mdns_wire
@@ -101,10 +101,12 @@ def is_loopback(ip: str) -> bool:
 def own_addresses() -> set[str]:
     """Addresses that mean 'this box'. Splicing 18883 to one of these loops."""
     out = set(OWN_DEFAULTS)
-    for key in ("local.host", "local.mac_host"):
-        ip = ipv4(get(key, ""))
-        if ip:
-            out.add(ip)
+    local = load_hubconf().get("local")
+    if isinstance(local, dict):
+        for key in ("host", "mac_host"):
+            ip = ipv4(local.get(key, ""))
+            if ip:
+                out.add(ip)
     return out
 
 

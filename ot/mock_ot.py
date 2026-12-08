@@ -695,6 +695,9 @@ def _device_certs() -> tuple[str, str] | None:
     return cert, ca
 
 
+_JSON_DECODER = json.JSONDecoder()
+
+
 def _take_request(buf: bytes) -> tuple[object | None, bytes, bytes | None]:
     """Pull one JSON value out of a mixed helper / binary-MQTT buffer.
 
@@ -722,7 +725,7 @@ def _take_request(buf: bytes) -> tuple[object | None, bytes, bytes | None]:
     if idx >= 0:
         text = buf[idx:].decode("utf-8", "surrogateescape")
         try:
-            obj, end = json.JSONDecoder().raw_decode(text)
+            obj, end = _JSON_DECODER.raw_decode(text)
         except (ValueError, RecursionError):
             nl = buf.find(b"\n", idx)
             if nl >= 0:
@@ -1371,6 +1374,10 @@ def _identity_line() -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        threading.stack_size(256 * 1024)
+    except (ValueError, RuntimeError):
+        pass
     status = argless(argv, "mock_ot.py", USAGE)
     if status is not None:
         return status

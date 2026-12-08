@@ -434,7 +434,7 @@ class NetapiServer:
             return
         self._ext_stop = stop
         wake = wake_loop.WakePipe()
-        done = threading.Event()
+        unbind_stop = lambda: None  # noqa: E731
         workers: list[threading.Thread] = []
         try:
             with self._wake_lock:
@@ -445,17 +445,7 @@ class NetapiServer:
             # listener; settimeout() then raises EBADF, which is a stop.
             sock.settimeout(ACCEPT_POLL_S)
             if stop is not own:
-                # An event set by someone else cannot poke the socketpair, so
-                # one parked thread does it. It costs no wake-ups while idle.
-                def _watch() -> None:
-                    while not done.is_set():
-                        if stop.wait(_WATCH_RECHECK_S):
-                            self._poke()
-                            return
-
-                threading.Thread(
-                    target=_watch, name="tbus-netapi-stop", daemon=True
-                ).start()
+                unbind_stop = wake_loop.bind_stop_wake(stop, self._poke, name="tbus-netapi-stop")
             with selectors.DefaultSelector() as sel:
                 sel.register(sock, selectors.EVENT_READ)
                 if wake.r is not None:
@@ -503,7 +493,7 @@ class NetapiServer:
         except (OSError, ValueError):
             pass  # the listener was closed under us: that is a stop
         finally:
-            done.set()
+            unbind_stop()
             with self._wake_lock:
                 self._serving = False
                 self._wake = None

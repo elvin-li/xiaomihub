@@ -77,6 +77,59 @@ class BleScannerTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"XH_BLE_GATEWAY_OFFLINE": "1"}, clear=False):
             self.assertEqual(bs.serve_forever(), 0)
 
+    def test_cb_service_data_filter_and_autorelease_loop(self):
+        import asyncio as _aio
+
+        seen: list[object] = []
+
+        class _Mgr:
+            def __init__(self):
+                self.callbacks = {1: lambda p, a, r: seen.append((p, r))}
+
+        class _Backend:
+            def __init__(self):
+                self._manager = _Mgr()
+
+        class _Scanner:
+            def __init__(self):
+                self._backend = _Backend()
+
+        sc = _Scanner()
+        bs._install_cb_service_data_filter(sc)
+        cb = sc._backend._manager.callbacks[1]
+        cb("p0", {"kCBAdvDataLocalName": "watch"}, -60)
+        self.assertEqual(seen, [])
+        cb("p1", {"kCBAdvDataServiceData": {"FE95": b"\x00"}}, -55)
+        self.assertEqual(seen, [("p1", -55)])
+
+        if sys.platform == "darwin":
+            try:
+                from CoreBluetooth import CBUUID  # type: ignore[import-not-found]
+                from Foundation import NSData, NSDictionary  # type: ignore[import-not-found]
+
+                seen.clear()
+                other_sd = NSDictionary.dictionaryWithObject_forKey_(
+                    NSData.dataWithBytes_length_(b"\x01", 1),
+                    CBUUID.UUIDWithString_("FD6F"),
+                )
+                cb("p2", NSDictionary.dictionaryWithObject_forKey_(other_sd, "kCBAdvDataServiceData"), -50)
+                self.assertEqual(seen, [])
+                mi_sd = NSDictionary.dictionaryWithObject_forKey_(
+                    NSData.dataWithBytes_length_(b"\x10\x00\x96\x07\x01", 5),
+                    CBUUID.UUIDWithString_("FE95"),
+                )
+                cb("p3", NSDictionary.dictionaryWithObject_forKey_(mi_sd, "kCBAdvDataServiceData"), -48)
+                self.assertEqual(seen, [("p3", -48)])
+            except ImportError:
+                pass
+
+        loop = _aio.new_event_loop()
+        try:
+            bs._install_macos_autorelease_loop(loop)
+            loop.run_until_complete(_aio.sleep(0))
+        finally:
+            loop.close()
+
 
 if __name__ == "__main__":
     unittest.main()

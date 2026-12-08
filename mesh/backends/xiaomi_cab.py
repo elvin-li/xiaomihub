@@ -91,6 +91,7 @@ import ssl
 import stat
 import struct
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -584,15 +585,18 @@ def _mac_from_identity() -> str:
 
 def resolve_re_mac(explicit: object = None, profile_mac: object = None) -> str:
     """First 6-octet MAC from backend / env / profile / identity, or raise."""
-    for candidate in (
-        explicit,
-        os.environ.get(_MAC_ENV),
-        profile_mac,
-        _mac_from_identity(),
-    ):
-        mac = canonicalize_mac(candidate)
-        if mac:
-            return mac
+    mac = canonicalize_mac(explicit)
+    if mac:
+        return mac
+    mac = canonicalize_mac(os.environ.get(_MAC_ENV))
+    if mac:
+        return mac
+    mac = canonicalize_mac(profile_mac)
+    if mac:
+        return mac
+    mac = canonicalize_mac(_mac_from_identity())
+    if mac:
+        return mac
     raise RuntimeError(
         "xiaomi_cab join: a MAC is required "
         "(set XiaomiCabBackend.mac, XH_CAB_MAC, profile re_mac, "
@@ -1018,6 +1022,7 @@ def cap_listen_target(bind: object = None, port: object = None) -> tuple[str, in
     return host, parsed
 
 
+_CLIENT_TLS_LOCK = threading.Lock()
 _CLIENT_TLS_CTX: ssl.SSLContext | None = None
 
 
@@ -1037,14 +1042,18 @@ def tls_context() -> ssl.SSLContext:
     cab_meshd certificate; until then, do not treat this channel as trusted.
     """
     global _CLIENT_TLS_CTX
-    if _CLIENT_TLS_CTX is None:
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        # OpenWrt 18 / OpenSSL 1.1 on Xiaoqiang.
-        ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
-        _CLIENT_TLS_CTX = ctx
-    return _CLIENT_TLS_CTX
+    ctx = _CLIENT_TLS_CTX
+    if ctx is not None:
+        return ctx
+    with _CLIENT_TLS_LOCK:
+        if _CLIENT_TLS_CTX is None:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            # OpenWrt 18 / OpenSSL 1.1 on Xiaoqiang.
+            ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
+            _CLIENT_TLS_CTX = ctx
+        return _CLIENT_TLS_CTX
 
 
 def _needs_lookup(host: str) -> bool:

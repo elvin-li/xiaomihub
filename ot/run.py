@@ -237,11 +237,10 @@ def _start_miio_client():
     ])
     log_path = _MIIO_DIR / "miio_client.log"
     try:
-        if log_path.is_file() and not log_path.is_symlink() and log_path.stat().st_size >= _MIIO_LOG_MAX_BYTES:
-            mode = "wb"
-        else:
-            mode = "ab"
-        logf = open(log_path, mode, buffering=0)
+        truncate = log_path.is_file() and not log_path.is_symlink() and log_path.stat().st_size >= _MIIO_LOG_MAX_BYTES
+        oflags = os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if truncate else os.O_APPEND)
+        fd = os.open(log_path, oflags, 0o644)
+        logf = os.fdopen(fd, "wb", buffering=0)
     except OSError:
         return subprocess.Popen(
             cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT
@@ -391,16 +390,21 @@ def supervise_miio_client(
     now = time.monotonic()
     wd.note_started(now)
     last_check = now
-    wait_s = min(5.0, max(0.05, poll_s))
+    wait_s = min(15.0, max(0.05, poll_s))
+    _bc = None
+    if start_fn is None:
+        try:
+            _lib = str(Path(__file__).resolve().parents[1] / "lib")
+            if _lib not in sys.path:
+                sys.path.insert(0, _lib)
+            import ble_config as _bc  # type: ignore[no-redef]
+        except Exception:
+            _bc = None
     while not stop.wait(wait_s):
-        if start_fn is None:
+        if _bc is not None:
             try:
-                _lib = str(Path(__file__).resolve().parents[1] / "lib")
-                if _lib not in sys.path:
-                    sys.path.insert(0, _lib)
-                import ble_config as _bc
-
-                if _bc.load_config().get("offline_mode"):
+                off_mode, _ = _bc.load_offline_flags()
+                if off_mode:
                     proc = proc_box[0] if proc_box else None
                     if proc is not None and proc.poll() is None:
                         log(f"{name} stopping (offline_mode enabled)")
@@ -500,9 +504,12 @@ def main(argv: list[str] | None = None) -> int:
         if extra.is_dir() and path not in sys.path:
             sys.path.insert(0, path)
     try:
+        threading.stack_size(256 * 1024)
+    except (ValueError, RuntimeError):
+        pass
+    try:
         import central_link
         import centralctl_peer
-        import mock_ot
     except Exception as exc:  # noqa: BLE001 - PID 1 must not exit with a traceback
         log(f"cannot start: worker import failed: {exc.__class__.__name__}: {exc}")
         return 1
@@ -566,6 +573,11 @@ def main(argv: list[str] | None = None) -> int:
                 log(f"miio_spec_responder skipped: {exc.__class__.__name__}: {exc}")
         workers = tuple(worker_list)
     else:
+        try:
+            import mock_ot
+        except Exception as exc:  # noqa: BLE001
+            log(f"cannot start: mock_ot import failed: {exc.__class__.__name__}: {exc}")
+            return 1
         log("starting mock_ot + central_link + centralctl_peer")
         closers.insert(0, mock_ot.close)
         workers = (

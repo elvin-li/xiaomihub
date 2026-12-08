@@ -90,7 +90,22 @@ done
 
 # 3. Put SIDECAR_LAN_IP/31 (with non-zero broadcast!) FIRST on eth0 while keeping
 #    outbound vmnet NAT address + default gateway intact for central_service.
-_bcast="$(python3 -c 'import ipaddress, sys; n = ipaddress.IPv4Network(sys.argv[1] + "/31", strict=False); print(n.broadcast_address)' "$SIDECAR_IP" 2>/dev/null || echo "")"
+_bcast=""
+_old_ifs="$IFS"
+IFS=.
+# shellcheck disable=SC2086 # Intentional IPv4 dotted-quad word split; validated below
+set -- $SIDECAR_IP
+IFS="$_old_ifs"
+if [ $# -eq 4 ]; then
+  case "$1$2$3$4" in
+    '' | *[!0123456789]*) ;;
+    *)
+      if [ "$4" -ge 0 ] && [ "$4" -le 255 ] 2>/dev/null; then
+        _bcast="$1.$2.$3.$(( $4 | 1 ))"
+      fi
+      ;;
+  esac
+fi
 _nat_cidr="$(ip -4 addr show dev eth0 2>/dev/null | awk -v sip="$SIDECAR_IP" '/inet / && index($2, sip "/") != 1 {print $2; exit}')"
 _nat_gw="$(ip -4 route show default 2>/dev/null | awk '{print $3; exit}')"
 if ! ip -4 addr show dev eth0 2>/dev/null | grep -q "inet ${SIDECAR_IP}/"; then
@@ -105,7 +120,9 @@ if [ -n "$_nat_cidr" ] && [ -n "$_nat_gw" ] && ip -4 addr show dev eth0 2>/dev/n
   ip addr add "$_nat_cidr" dev eth0 2>/dev/null || true
   ip route add default via "$_nat_gw" dev eth0 2>/dev/null || true
 fi
-printf 'secondary\n' > "$ROOT/data/local/gw_role"
+_cur_role=""
+[ -f "$ROOT/data/local/gw_role" ] && IFS= read -r _cur_role <"$ROOT/data/local/gw_role" 2>/dev/null || true
+[ "$_cur_role" = "secondary" ] || printf 'secondary\n' > "$ROOT/data/local/gw_role"
 if [ -d /dev/shm ] && [ -w /dev/shm ]; then
   mkdir -p /dev/shm/miio_ot
   rm -rf /tmp/miio_ot

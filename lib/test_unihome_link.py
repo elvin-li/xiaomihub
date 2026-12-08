@@ -864,6 +864,99 @@ class TestUnihomeLinkServer(unittest.TestCase):
             self.assertEqual((ftype, seq), (ul.ERROR, 33))
             self.assertEqual(body[1], "mesh command handler inactive")
 
+    def test_burst_300_devices_coalesces_broadcasts_and_large_sub_chunks_cleanly(self):
+        db_path = Path(self._tmp.name) / "locked_devInfo.db"
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(
+                "CREATE TABLE device_v4("
+                "did TEXT NOT NULL PRIMARY KEY, dev_name TEXT, room_name TEXT, "
+                "model TEXT, pdid TEXT, urn TEXT, connect_type TEXT, online TEXT)"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        srv = ul.UniHomeLinkServer({
+            "enabled": True,
+            "host": "127.0.0.1",
+            "tcp_port": 0,
+            "_allow_ephemeral_port": True,
+            "socket_path": "",
+            "key": "",
+            "require_auth_on_unix": False,
+            "server_name": "xh-coalesce",
+            "devinfo_db": str(db_path),
+        })
+        self.addCleanup(srv.stop)
+        self.assertTrue(srv.start())
+
+        # Hold an EXCLUSIVE SQLite lock on devInfo.db: control-thread publish_mibeacon must NOT block 500ms!
+        locker = sqlite3.connect(str(db_path), timeout=0.1)
+        self.addCleanup(locker.close)
+        locker.isolation_level = None
+        locker.execute("BEGIN EXCLUSIVE")
+        try:
+            with socket.create_connection(("127.0.0.1", srv.bound_tcp_port), timeout=2.0) as s:
+                dec = ul.FrameDecoder(max_frame=1 << 20)
+                cnonce = secrets.token_bytes(ul.NONCE_LEN)
+                s.sendall(ul.encode_frame(ul.HELLO, 0, [ul.VERSION, "test", cnonce, 0]))
+                _recv_frame(s, dec)
+                s.sendall(ul.encode_frame(ul.AUTH, 0, [b""]))
+                _recv_frame(s, dec)
+                s.sendall(ul.encode_frame(ul.SUB, 1, None))
+                _recv_frame(s, dec)
+
+                t0 = time.monotonic()
+                for idx in range(300):
+                    srv.register_ble_device(did=f"blt.3.b{idx:04d}", pdid=1371, rssi=-60)
+                reg_elapsed = time.monotonic() - t0
+                self.assertLess(reg_elapsed, 0.25)
+
+                # Drain coalesced DEVICES frame(s): total wire bytes must be << 200 KB (was 3.31 MB!)
+                s.settimeout(0.25)
+                rx_bytes = 0
+                last_devs = []
+                deadline = time.monotonic() + 1.5
+                while time.monotonic() < deadline and len(last_devs) < 300:
+                    try:
+                        chunk = s.recv(65536)
+                    except TimeoutError:
+                        continue
+                    if not chunk:
+                        break
+                    rx_bytes += len(chunk)
+                    for ft, _sq, bd in dec.feed(chunk):
+                        if ft == ul.DEVICES and isinstance(bd, list):
+                            last_devs = bd
+                self.assertEqual(len(last_devs), 300)
+                self.assertLess(rx_bytes, 200_000)
+        finally:
+            locker.execute("ROLLBACK")
+
+        # Populate > 9,000 props across 300 devices (32 props each = 9,600 > 8,192 chunk) and verify legacy 1 MiB SUB decoder
+        with srv._lock:
+            for d in srv._devices.values():
+                for piid in range(1, 33):
+                    d.props[(2, piid)] = piid * 10
+        with socket.create_connection(("127.0.0.1", srv.bound_tcp_port), timeout=2.0) as s2:
+            legacy_dec = ul.FrameDecoder(max_frame=1 << 20)
+            cnonce = secrets.token_bytes(ul.NONCE_LEN)
+            s2.sendall(ul.encode_frame(ul.HELLO, 0, [ul.VERSION, "test2", cnonce, 0]))
+            _recv_frame(s2, legacy_dec)
+            s2.sendall(ul.encode_frame(ul.AUTH, 0, [b""]))
+            _recv_frame(s2, legacy_dec)
+            s2.sendall(ul.encode_frame(ul.SUB, 7, None))
+            ft0, sq0, snap0 = _recv_frame(s2, legacy_dec)
+            self.assertEqual((ft0, sq0), (ul.RESULT, 7))
+            self.assertEqual(len(snap0["devices"]), 300)
+            total_props = len(snap0["props"])
+            while total_props < 9600:
+                ft_p, _sq_p, more_p = _recv_frame(s2, legacy_dec)
+                self.assertEqual(ft_p, ul.PROPS)
+                total_props += len(more_p)
+            self.assertEqual(total_props, 9600)
+
 
 if __name__ == "__main__":
     unittest.main()

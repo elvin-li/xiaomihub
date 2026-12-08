@@ -79,6 +79,7 @@ _cache_lock = threading.Lock()
 _inventory_lock = threading.Lock()
 _inventory_key: bytes | None = None
 _inventory_val: dict[str, dict] = {}
+_inventory_routers: list[dict] = []
 
 # Env switches that pin this module offline. Same spelling as
 # lib/device_list.py and lib/miio_discover.py: the repo-wide XH_OFFLINE, a
@@ -751,14 +752,54 @@ def _load_inventory(inventory_path: str | None) -> dict[str, dict]:
         if digest == _inventory_key:
             return _inventory_val
     index = _index_inventory(raw)
+    routers = _extract_router_rows(index)
     with _inventory_lock:
-        _set_inventory_cache(digest, index)
+        _set_inventory_cache(digest, index, routers)
     return index
 
 
-def _set_inventory_cache(key: bytes, index: dict[str, dict]) -> None:
-    global _inventory_key, _inventory_val
-    _inventory_key, _inventory_val = key, index
+def _extract_router_rows(index: dict[str, dict]) -> list[dict]:
+    rows: list[dict] = []
+    for did, inv in index.items():
+        if not did or not isinstance(inv, dict):
+            continue
+        model = _inv_field(inv, _INV_MODEL)
+        if not model.startswith("xiaomi.router."):
+            continue
+        rows.append({
+            "did": did,
+            "name": _inv_field(inv, _INV_NAME),
+            "model": model,
+            "ip": _inv_field(inv, _INV_IP),
+        })
+    return rows
+
+
+def _load_inventory_and_routers(inventory_path: str | None) -> tuple[dict[str, dict], list[dict]]:
+    if not inventory_path:
+        return {}, []
+    key = _stat_key(inventory_path)
+    if key is None or _key_size(key) > _INVENTORY_MAX_BYTES:
+        return {}, []
+    raw = _read_inventory(inventory_path)
+    if raw is None:
+        return {}, []
+    digest = hashlib.blake2b(raw, digest_size=16).digest()
+    with _inventory_lock:
+        if digest == _inventory_key:
+            return _inventory_val, _inventory_routers
+    index = _index_inventory(raw)
+    routers = _extract_router_rows(index)
+    with _inventory_lock:
+        _set_inventory_cache(digest, index, routers)
+    return index, routers
+
+
+def _set_inventory_cache(key: bytes, index: dict[str, dict], routers: list[dict] | None = None) -> None:
+    global _inventory_key, _inventory_val, _inventory_routers
+    _inventory_key = key
+    _inventory_val = index
+    _inventory_routers = _extract_router_rows(index) if routers is None else routers
 
 
 def _read_inventory(inventory_path) -> bytes | None:
@@ -855,7 +896,7 @@ def snapshot(
     """
     src = [d for d in (devices or []) if isinstance(d, dict)] \
         if isinstance(devices, (list, tuple)) else []
-    inventory = _load_inventory(inventory_path)
+    inventory, router_rows = _load_inventory_and_routers(inventory_path)
     have = {_did_of(d) for d in src}
     local_row = _local_row({
         "did": local_did,
@@ -867,27 +908,11 @@ def snapshot(
     # The canonical did, used for both the neighbour filter and the inventory
     # lookup below so the two cannot disagree about which row is this box.
     local = local_row["did"]
-    for did, inv in inventory.items():
-        if not isinstance(inv, dict):
+    for row in router_rows:
+        did = row["did"]
+        if did == local or did in have:
             continue
-        # _inv_field, not inv.get("model"): the filter just below decides
-        # whether this router exists as far as the mesh panel is concerned, so a
-        # model spelled `spec_type` or `type` — both of which
-        # lib/device_list.py from_inventory() reads — dropped a row that
-        # `xh devices` listed off the same file. See _INV_MODEL above.
-        model = _inv_field(inv, _INV_MODEL)
-        if not did or did == local:
-            continue
-        if not model.startswith("xiaomi.router."):
-            continue
-        if did in have:
-            continue
-        src.append({
-            "did": did,
-            "name": _inv_field(inv, _INV_NAME),
-            "model": model,
-            "ip": _inv_field(inv, _INV_IP),
-        })
+        src.append(dict(row))
         have.add(did)
     enriched = [_enrich(d, inventory) for d in src]
     inv_local = inventory.get(local) if inventory else None

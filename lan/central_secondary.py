@@ -30,11 +30,14 @@ import re
 import selectors
 import signal
 import socket
-import ssl
 import sys
 import threading
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import ssl
 
 ROOT = Path(__file__).resolve().parents[1]
 _LIB = ROOT / "lib"
@@ -71,7 +74,7 @@ _CERT_UID_RE = re.compile(rb"mips\.(\d+)\.[0-9a-fA-F]{40}\.\d+")
 _RELAY_LOCK = threading.Lock()
 _ACTIVE_RELAY: "_MipsSessionRelay | None" = None
 _MIPS_FWD_PREFIXES = ("local/bt/", "local/btGw/", "local/app", "local/central/")
-_STOP = threading.Event()
+_STOP = wake_loop.WakeableEvent()
 
 
 class _MipsSessionRelay:
@@ -172,6 +175,9 @@ def _handle_mips_relay_readable(
         relay.close_sock(sel)
         return
     relay.rx_buf.extend(chunk)
+    if len(relay.rx_buf) > _MAX_PACKET_BYTES * 2:
+        relay.rx_buf.clear()
+        return
     for ptype, flags, body in mqtt_wire.drain_packets(relay.rx_buf, max_packet=_MAX_PACKET_BYTES):
         if ptype == 1:  # CONNECT
             relay.send_local(b"\x20\x02\x00\x00", sel)
@@ -311,6 +317,7 @@ def _own_cert_uid(device_crt: Path) -> str:
     if not raw:
         return ""
     try:
+        import ssl
         der = ssl.PEM_cert_to_DER_cert(raw.decode("ascii", "ignore"))
         m = _CERT_UID_RE.search(der)
         if m:
@@ -435,7 +442,8 @@ def _parse_publish_packet_id(header: int, body: bytes) -> int | None:
     return mqtt_wire.parse_publish_packet_id(header, body)
 
 
-def make_ssl_context(ca_crt: Path, device_crt: Path, device_key: Path) -> ssl.SSLContext:
+def make_ssl_context(ca_crt: Path, device_crt: Path, device_key: Path):
+    import ssl
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.load_verify_locations(cafile=str(ca_crt))
     ctx.load_cert_chain(certfile=str(device_crt), keyfile=str(device_key))
@@ -499,14 +507,11 @@ def run_session(
         sel = None
         wake: wake_loop.WakePipe | None = None
         relay: _MipsSessionRelay | None = None
+        unbind_stop = lambda: None  # noqa: E731
         if use_sel:
             wake = wake_loop.WakePipe()
             if stop is not _STOP or threading.current_thread() is threading.main_thread():
-                def _wake_on_stop() -> None:
-                    stop.wait()
-                    wake.poke()
-
-                threading.Thread(target=_wake_on_stop, name="central-sec-wake", daemon=True).start()
+                unbind_stop = wake_loop.bind_stop_wake(stop, wake.poke, name="central-sec-wake")
             sel = selectors.DefaultSelector()
             sel.register(sock, selectors.EVENT_READ, data="sock")
             if wake.r is not None:
@@ -572,12 +577,12 @@ def run_session(
                     last_rx = time.monotonic()
                     ptype = pkt_hdr & 0xF0
                     if ptype == 0x30:
-                        pid = _parse_publish_packet_id(pkt_hdr, pkt_body)
-                        if pid is not None:
-                            sock.sendall(build_puback_packet(pid))
-                            last_tx = last_rx
                         if relay is not None:
                             parsed = mqtt_wire.parse_publish_body(pkt_hdr, pkt_body)
+                            pid = parsed[1] if parsed is not None else None
+                            if pid is not None:
+                                sock.sendall(build_puback_packet(pid))
+                                last_tx = last_rx
                             if parsed is not None:
                                 in_topic, _ip, in_payload = parsed
                                 prefix = f"{did}/"
@@ -585,9 +590,15 @@ def run_session(
                                     fwd_topic = "local/" + in_topic[len(prefix) :]
                                     if fwd_topic.startswith(_MIPS_FWD_PREFIXES):
                                         relay.send_local(mqtt_wire.build_publish(fwd_topic, in_payload), sel)
+                        else:
+                            pid = _parse_publish_packet_id(pkt_hdr, pkt_body)
+                            if pid is not None:
+                                sock.sendall(build_puback_packet(pid))
+                                last_tx = last_rx
                     elif ptype == 0xD0:
                         continue
         finally:
+            unbind_stop()
             if relay is not None:
                 with _RELAY_LOCK:
                     if _ACTIVE_RELAY is relay:
@@ -629,28 +640,39 @@ def serve_forever(stop: threading.Event, root: Path | None = None) -> int:
     cert_cache_sig: tuple | None = None
     cert_cache_ctx = None
     cert_cache_uid: str = ""
+    wait_reason = ""
     while not stop.is_set():
         if lanplane.open_gate("allow_primary") or lanplane.flag("mosquitto_18883"):
             log("allow_primary or mosquitto_18883 opened; stopping passive backup client")
             return 0
         did = resolve_did(base)
         if not did:
-            log("no non-production spare DID ready; waiting")
-            stop.wait(_RECONNECT_S)
+            if wait_reason != "did":
+                log("no non-production spare DID ready; waiting")
+                wait_reason = "did"
+            stop.wait(backoff_s)
+            backoff_s = min(_MAX_RECONNECT_S, backoff_s * 2.0)
             continue
         host, port = resolve_primary_endpoint(base)
         if not host:
-            log("no primary host resolved; waiting")
-            stop.wait(_RECONNECT_S)
+            if wait_reason != "host":
+                log("no primary host resolved; waiting")
+                wait_reason = "host"
+            stop.wait(backoff_s)
+            backoff_s = min(_MAX_RECONNECT_S, backoff_s * 2.0)
             continue
         if (host, port) != last_target:
             last_target = (host, port)
             backoff_s = _RECONNECT_S
         ca_crt, dev_crt, dev_key = cert_paths(base)
         if not (ca_crt.is_file() and dev_crt.is_file() and dev_key.is_file()):
-            log(f"central_service certs missing in {ca_crt.parent}; waiting")
-            stop.wait(_RECONNECT_S)
+            if wait_reason != "certs":
+                log(f"central_service certs missing in {ca_crt.parent}; waiting")
+                wait_reason = "certs"
+            stop.wait(backoff_s)
+            backoff_s = min(_MAX_RECONNECT_S, backoff_s * 2.0)
             continue
+        wait_reason = ""
         started_at = time.monotonic()
         moved = False
         try:

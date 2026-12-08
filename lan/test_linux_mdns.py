@@ -269,6 +269,37 @@ class LivenessReconfirmTests(unittest.TestCase):
         self.assertEqual(sent, [])
         self.assertEqual(tracker.fail_counts, {})
 
+    def test_pending_async_probe_does_not_clear_failure_count(self) -> None:
+        state = self._state(100.0)
+        tracker = linux_mdns.LivenessTracker()
+        sent: list[tuple[str, int]] = []
+        with unittest.mock.patch.object(linux_mdns, "log", lambda _m: None):
+            # Round 1: connect_ex returns EINPROGRESS -> probe returns None (pending), then fails at 102.5s
+            tracker.check(state, 100.0, lambda _ip, _p: None, lambda q, t: sent.append((q, t)))
+            self.assertEqual(tracker.fail_counts, {})
+            tracker.check(
+                state, 102.5, lambda _ip, _p: False, lambda q, t: sent.append((q, t)),
+                only_addrs={("192.0.2.10", 18883)},
+            )
+            self.assertEqual(tracker.fail_counts.get(self.INST), 1)
+            self.assertEqual(sent, [])
+
+            # Round 2: next periodic check starts async connect (returns None) — MUST NOT wipe fail_counts=1!
+            tracker.check(state, 108.0, lambda _ip, _p: None, lambda q, t: sent.append((q, t)))
+            self.assertEqual(tracker.fail_counts.get(self.INST), 1)
+            tracker.check(
+                state, 110.5, lambda _ip, _p: False, lambda q, t: sent.append((q, t)),
+                only_addrs={("192.0.2.10", 18883)},
+            )
+            self.assertEqual(tracker.fail_counts.get(self.INST), 2)
+            self.assertEqual(
+                sent,
+                [
+                    (f"{self.INST}.{linux_mdns.CENTRAL_SERVICE}", linux_mdns.TYPE_SRV),
+                    (linux_mdns.CENTRAL_SERVICE, linux_mdns.TYPE_PTR),
+                ],
+            )
+
 
 class MdnsWireAndFamilyMidTests(unittest.TestCase):
     def test_encode_name_clamps_multibyte_utf8_safely(self) -> None:

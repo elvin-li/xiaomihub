@@ -2,6 +2,21 @@
 
 记录本仓库面向用户的核心功能演进与修复摘要；加载项版本号对应 `xiaomihub/config.yaml` 中的 `version`。
 
+## 0.4.3 - 2026-12-08
+
+### Fixed (重大 Bug 修复)
+
+- **macOS CoreBluetooth 原生 `@autoreleasepool` 严重内存泄漏修复（`1.94 GB -> 66 MB`）**：修复 `lan/ble_scanner.py` 在 macOS 上经 PyObjC 持续回调 CoreBluetooth 时未在 `asyncio` 事件循环周期排空 Objective-C 自动释放池的原生堆泄漏（连续运行数天会累积上千万个 `__NSFastEnumerationEnumerator` / `Swift.StringStorage` 对象并占满系统压缩内存，而常规 `ps` RSS 仅显示十余 MB）；同时在原生层通过 `objectForKey_("kCBAdvDataServiceData")` 与 `CBUUID`（`FE95` / `1828`）O(1) 预过滤跳过非米家广播遍历，实测原生堆稳定在 `~13 MB`、压缩内存 `0 B` 且长期零增长。
+- **BLE / BLE Mesh 控制循环慢连接阻塞与命令静默丢弃修复**：将 `ot/ble_gateway.py` 与 `ot/mips_bt_bridge.py` 中对 `miio_client`、Mesh Proxy 与 MIPS 总线的同步阻塞发送替换为 `512 KiB` 有界非阻塞写缓冲 + `select` 可写事件驱动冲刷（停滞满 2 秒自动断连重连），避免下游慢连接拖停整个 BLE/Mesh 控制循环；同时修复 `ha_cmd_q` 满 256 条时静默挤掉旧命令却返回已接受的问题，改为显式返回忙（背压）。
+- **Linux mDNS 异步探测误清失败计数导致主备故障切换停滞修复**：修复 `lan/linux_mdns.py` 非阻塞 TCP 存活探测在 `EINPROGRESS` 连接等待期间误判为成功并清零 `fail_counts`，导致主中枢失联后无法按预期触发 mDNS 重新确认与故障接管的问题；将等待（`None`）、存活（`True`）、失败（`False`）三态严格分离并在探测完成当轮立即推进重确认。
+- **离线密钥库并发写丢失更新与文件锁重入自锁修复**：将 `lib/offline/store.py` 的学习密钥持久化升级为单写者 Group-Commit 批量合并原子落盘 + 同线程可重入跨进程 `fcntl.flock`，彻底消除并发写入覆盖丢数据及同线程重入自锁。
+- **宿主机守护备角色与 macOS 系统 Python 3.9 兼容修复**：修复 `lan/apple_hostd.py` 备中枢角色下 `BeaconBridge` 属性异常，并补齐 macOS `/usr/bin/python3`（Python 3.9）兼容支持。
+
+### Changed & Optimized (性能与内存优化)
+
+- **UniHome Link 后台目录刷新、广播合并与大规模订阅分块**：`lib/unihome_link.py` 将 `devInfo.db` SQLite 读取移至后台合并线程（避免锁表阻塞控制循环），按 15 ms 窗口合并子设备发现广播（300 台设备重复编码量从 `3.31 MB` 降至 `~22 KB`），并对超 `8,192` 项属性的大规模 `SUB` 快照自动拆分为 `RESULT` + `PROPS` 分块下发。
+- **LuCI 管理页缓存优先冷加载与容器瘦身**：`luci/luci_shim.py` 与 `lib/device_list.py` 支持命中磁盘缓存即时返回并后台并发刷新拓扑与扫描；Web 控制台静态页改为 gzip 驻留按需解压、核心子包改为 PEP 562 按需懒加载，容器 `supervisor.py` 常驻线程由 24 降至 17，并支持在启用 `CONFIG_COMPAT=y` 的 ARM64 内核上免 `qemu-arm` 原生直跑 32 位中枢组件。
+
 ## 0.4.2 - 2026-12-07
 
 ### Fixed

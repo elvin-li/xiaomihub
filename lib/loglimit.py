@@ -27,10 +27,10 @@ know which globals its own module happens to build.
 from __future__ import annotations
 
 import atexit
+import errno
 import math
 import os
 import sys
-import tempfile
 import threading
 import time
 import weakref
@@ -556,7 +556,24 @@ class LogFileCap:
             nl = tail.find(b"\n")
             if 0 <= nl < len(tail) - 1:
                 tail = tail[nl + 1 :]  # drop the line the cut went through
-            tfd, tmp = tempfile.mkstemp(prefix=f".{base}.1.", dir=parent)
+            oflags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            for _ in range(32):
+                cand = os.path.join(parent, f".{base}.1.{os.urandom(8).hex()}")
+                try:
+                    tfd = os.open(cand, oflags, 0o600)
+                    tmp = cand
+                    break
+                except OSError as exc:
+                    if exc.errno != errno.EEXIST:
+                        raise
+            else:
+                raise FileExistsError(parent)
             view = memoryview(tail)
             while view:
                 written = os.write(tfd, view)

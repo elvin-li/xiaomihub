@@ -20,8 +20,15 @@ services:
     container_name: xiaomihub
     restart: unless-stopped
     network_mode: host
+    init: true
+    pids_limit: 128
     mem_limit: 256m
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=16m
+      - /run:rw,nosuid,nodev,size=4m
     environment:
+      PYTHONOPTIMIZE: "2"
+      MALLOC_ARENA_MAX: "2"
       # Leave blank to auto-detect this box's primary LAN IPv4 address.
       XH_LAN_IP: "${XH_LAN_IP:-}"
       # Optional: your primary router / CAP IP (used for WHC Mesh or mDNS fallback).

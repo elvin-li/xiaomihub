@@ -652,6 +652,38 @@ class GeekUiAutoLoginAndLuciApiTests(unittest.TestCase):
                 srv.server_close()
                 t.join(timeout=2)
 
+    def test_concurrent_persist_learned_batch_loses_zero_updates(self):
+        with tempfile.TemporaryDirectory() as td:
+            bpath = Path(td) / "offline-keys.json"
+            n_threads = 12
+            barrier = threading.Barrier(n_threads)
+            results: list[bool] = [False] * n_threads
+
+            def _writer(idx: int) -> None:
+                barrier.wait(timeout=5.0)
+                results[idx] = offline_store.persist_learned_ble_devs(
+                    [
+                        {
+                            "mac": f"AA:BB:CC:DD:EE:{idx:02X}",
+                            "did": f"blt.3.concurrent{idx:02d}",
+                            "pdid": 2038,
+                            "beaconkey": f"{idx:032x}",
+                        }
+                    ],
+                    path=bpath,
+                )
+
+            threads = [threading.Thread(target=_writer, args=(i,)) for i in range(n_threads)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=5.0)
+
+            self.assertEqual(results, [True] * n_threads)
+            loaded = offline_store.load_offline_bundle(bpath)
+            saved_macs = {d["mac"] for d in loaded["ble_devices"]}
+            self.assertEqual(saved_macs, {f"AA:BB:CC:DD:EE:{i:02X}" for i in range(n_threads)})
+
 
 if __name__ == "__main__":
     unittest.main()

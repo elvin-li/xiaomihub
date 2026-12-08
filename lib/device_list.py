@@ -16,7 +16,6 @@ a list was built from a gateway that was asked.
 
 from __future__ import annotations
 
-import argparse
 import functools
 import http.client
 import json
@@ -26,6 +25,7 @@ import re
 import socket
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -1278,7 +1278,24 @@ def _read_json_file(src: Path, cap: int) -> Any:
     return safeio.read_json_capped(src, cap, expect_dict=False, follow_symlinks=True, nonblock=True)
 
 
-def save(payload: dict, path: Path | None = None) -> Path:
+_STORE_CACHE_LOCK = threading.Lock()
+_LOAD_CACHE: tuple[str, tuple[int, int, int] | None, dict] | None = None
+_INV_CACHE: tuple[str, tuple[int, int, int] | None, dict] | None = None
+
+
+def _reg_stat_sig(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(path)
+    except (OSError, ValueError, UnicodeError):
+        return None
+    import stat as _stat
+    if not _stat.S_ISREG(st.st_mode):
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def save(payload: dict, path: Path | None = None, *, skip_unchanged: bool = False) -> Path:
+    global _LOAD_CACHE
     dest = path or STORE_PATH
     dest.parent.mkdir(parents=True, exist_ok=True)
     _sweep_stale_tmp(dest.parent)
@@ -1289,6 +1306,11 @@ def save(payload: dict, path: Path | None = None) -> Path:
     # default=str keeps one odd value (Path, set, ...) from failing the whole
     # snapshot; tmp + os.replace means readers never see a truncated file.
     text = _dump_snapshot(clean)
+    if skip_unchanged:
+        encoded = text.encode("utf-8")
+        existing = safeio.read_bytes_capped(dest, MAX_STORE_BYTES, follow_symlinks=True, nonblock=True)
+        if existing is not None and existing == encoded:
+            return dest
     fd, tmp_name = tempfile.mkstemp(prefix=_TMP_PREFIX, suffix=".tmp", dir=str(dest.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -1309,6 +1331,8 @@ def save(payload: dict, path: Path | None = None) -> Path:
         raise
     # The other half of the ordering above: see _fsync_dir().
     _fsync_dir(dest.parent)
+    with _STORE_CACHE_LOCK:
+        _LOAD_CACHE = None
     return dest
 
 
@@ -1319,17 +1343,26 @@ def load(path: Path | None = None) -> dict:
     the same reason: this is the other public reader of a path in this module
     and a `str` was an AttributeError off `.is_file()` here too.
     """
+    global _LOAD_CACHE
     try:
         src = path if isinstance(path, Path) else Path(path or STORE_PATH)
     except (TypeError, ValueError):
         return {}
-    try:
-        if not src.is_file():
-            return {}
-    except (OSError, ValueError, UnicodeError):
+    sig = _reg_stat_sig(src)
+    if sig is None:
         return {}
+    key = str(src)
+    with _STORE_CACHE_LOCK:
+        cached = _LOAD_CACHE
+        if cached is not None and cached[0] == key and cached[1] == sig:
+            return dict(cached[2])
     data = _read_json_file(src, MAX_STORE_BYTES)
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        return {}
+    if _reg_stat_sig(src) == sig:
+        with _STORE_CACHE_LOCK:
+            _LOAD_CACHE = (key, sig, data)
+    return dict(data)
 
 
 def _tcp_port(raw: str) -> int | None:
@@ -1799,6 +1832,7 @@ def _load_inventory(path: Path | None) -> dict | None:
     length. Path(0) is a TypeError, which is caught, so a number cannot reach
     _read_json_file() at all.
     """
+    global _INV_CACHE
     if path is None:
         src = DEFAULT_INVENTORY
     else:
@@ -1806,15 +1840,21 @@ def _load_inventory(path: Path | None) -> dict | None:
             src = path if isinstance(path, Path) else Path(path)
         except (TypeError, ValueError):
             return None
-    try:
-        if not src.is_file():
-            return None
-    except (OSError, ValueError, UnicodeError):
-        # NUL and a lone surrogate are the two non-OSError spellings of an
-        # unstattable path; _stat_key() and _inventory_file() carry them too.
+    sig = _reg_stat_sig(src)
+    if sig is None:
         return None
+    key = str(src)
+    with _STORE_CACHE_LOCK:
+        cached = _INV_CACHE
+        if cached is not None and cached[0] == key and cached[1] == sig:
+            return dict(cached[2])
     data = _read_json_file(src, MAX_INVENTORY_BYTES)
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return None
+    if _reg_stat_sig(src) == sig:
+        with _STORE_CACHE_LOCK:
+            _INV_CACHE = (key, sig, data)
+    return dict(data)
 
 
 def _discover_miio() -> list[dict]:
@@ -1925,10 +1965,36 @@ def refresh(
     if not offline:
         host = _str(host) or _production_host()
         stok = _str(stok) or resolve_stok()
-        topo = fetch_topo(host, timeout)
-        cap_list = fetch_cap_devicelist(host, stok, timeout) if stok else None
-        if miio is None and scan:
-            miio = _discover_miio()
+        need_scan = miio is None and scan
+        if _urlopen_is_stdlib() and (stok or need_scan):
+            cap_box: list = [None]
+            miio_box: list = [miio]
+            workers: list[threading.Thread] = []
+            if stok:
+                t_cap = threading.Thread(
+                    target=lambda: cap_box.__setitem__(0, fetch_cap_devicelist(host, stok, timeout)),
+                    daemon=True,
+                )
+                workers.append(t_cap)
+                t_cap.start()
+            if need_scan:
+                t_scan = threading.Thread(
+                    target=lambda: miio_box.__setitem__(0, _discover_miio()),
+                    daemon=True,
+                )
+                workers.append(t_scan)
+                t_scan.start()
+            topo = fetch_topo(host, timeout)
+            for wt in workers:
+                wt.join(timeout=max(timeout, MIIO_SCAN_TIMEOUT) + 1.0)
+            cap_list = cap_box[0]
+            if need_scan:
+                miio = miio_box[0]
+        else:
+            topo = fetch_topo(host, timeout)
+            cap_list = fetch_cap_devicelist(host, stok, timeout) if stok else None
+            if need_scan:
+                miio = _discover_miio()
     inventory = _load_inventory(inventory_path)
     # `host` is the authority the topo above was fetched from, which is what
     # the CAP pairing has to key on: with --host it is not hub.yaml's copy of
@@ -1940,7 +2006,7 @@ def refresh(
     if offline:
         payload["offline"] = True
     try:
-        save(payload)
+        save(payload, skip_unchanged=True)
     except (OSError, ValueError, TypeError, RecursionError):
         # Read-only or full disk must not fail the in-memory refresh.
         pass
@@ -2005,39 +2071,27 @@ def as_luci_devicelist(devices) -> dict:
     return {"code": 0, "list": rows}
 
 
-class _Parser(argparse.ArgumentParser):
-    """Usage errors exit 2 and point at --help instead of querying a host."""
+def _build_parser():
+    import argparse
 
-    def error(self, message):
-        # _print_message(..., sys.stderr) and not print_usage(sys.stderr),
-        # which is the same call with one substitution in front of it:
-        # `if file is None: file = _sys.stdout`. sys.stderr *is* None when fd 2
-        # was closed before exec, so argparse handed the usage block to the
-        # stream this module's whole point is to keep a JSON document on, and
-        # `xh devices --nope 2>&-` printed usage on stdout at exit 2. The
-        # substitution exists to make `print_usage()` default to stdout; it has
-        # nothing to say about a stderr that is missing. See jsonout._usable().
-        self._print_message(self.format_usage(), sys.stderr)
-        _note(f"{self.prog}: error: {message}")
-        _note(f"try: {self.prog} --help")
-        raise SystemExit(2)
+    class _Parser(argparse.ArgumentParser):
+        """Usage errors exit 2 and point at --help instead of querying a host."""
 
-    def _print_message(self, message, file=None):
-        """argparse's own writes, guarded the way _note() guards this CLI's.
+        def error(self, message):
+            self._print_message(self.format_usage(), sys.stderr)
+            _note(f"{self.prog}: error: {message}")
+            _note(f"try: {self.prog} --help")
+            raise SystemExit(2)
 
-        Every usage block, error line and --help page argparse produces goes
-        through this one method, and its default is a bare `file.write(message)`.
-        On a closed sink that raises out of argparse, so the exit 2 this class
-        exists to produce was lost by the code printing the reason for it. Both
-        streams, because argparse uses both: usage and errors on stderr, --help
-        on stdout. See _note().
-        """
-        if not message:
-            return
-        if file is sys.stdout:
-            jsonout.write(message)
-            return
-        jsonout.note_text(message)
+        def _print_message(self, message, file=None):
+            if not message:
+                return
+            if file is sys.stdout:
+                jsonout.write(message)
+                return
+            jsonout.note_text(message)
+
+    return _Parser
 
 
 _EPILOG = """\
@@ -2057,35 +2111,14 @@ exit codes:
 
 
 def _host_arg(raw: str) -> str:
-    """argparse type: the authority this run will query, or a usage error.
-
-    _safe_host() has always guarded the value at the socket, but on this path
-    it guarded by returning "" — so fetch_topo skipped the request and _cli
-    printed an empty list and exited 0. That is the wrong claim out of the two
-    numbers this file's epilog already distinguishes: `0` says a list was
-    built and "may be empty when the LAN is unreachable", and nothing was
-    asked. `xh devices --host http://192.168.1.202/` therefore read exactly
-    like a gateway with no devices on it.
-
-    scripts/peers.py and mesh/meshctl.py refuse the same shape of value from
-    the same flag as a usage error before any lookup, and scripts/lan.sh
-    already spends twenty lines making `--host` with no value one. This was
-    the third reader of a host out of argv and the only one that answered
-    quietly.
-
-    host:port stays legal here, and only here: this is the one reader in the
-    repo whose target is a full HTTP authority rather than a host it pairs
-    with a port of its own. Canonicalized on the way through, so the URL, the
-    Host header and the socket are one spelling.
-    """
+    """argparse type: the authority this run will query, or a usage error."""
+    import argparse
     host = _safe_host(raw)
     if host:
         return host
     shown = _str(raw)
     if not shown:
         raise argparse.ArgumentTypeError("must not be empty")
-    # ascii() and bounded: the message goes to a terminal whose codec is the
-    # locale's, and the values this branch exists for include the long ones.
     raise argparse.ArgumentTypeError(
         "must be a bare hostname, IP literal or host:port, got "
         + ascii(shown[:80])
@@ -2094,24 +2127,7 @@ def _host_arg(raw: str) -> str:
 
 
 def _stok_arg(raw: str) -> str:
-    """argparse type: the session token that becomes a URL path segment.
-
-    _clean_stok() refused a malformed token by returning "", and resolve_stok
-    then walked on to XQ_STOK and identity/incoming/xq_stok — so a token typed
-    on the command line was replaced by a *different* one and the request went
-    out under it. Overriding the stored token is the only reason to pass this
-    flag, and this was the one input for which passing it could silently do
-    the opposite.
-
-    The value itself is not in the message, which is what separates this flag
-    from --host and --timeout. A stok is a LuCI session credential, and the
-    values that land here are the near misses — a real token with a stray
-    space, a newline or a shell-mangled character on the end — so echoing the
-    refused value put a live credential on stderr, into a CI log or into
-    whatever collects it. `_secret_shape` says what is wrong with it without
-    reproducing any of it; every other place in this repo that has to mention
-    one redacts it the same way (luci_shim logs `;stok=<redacted>`).
-    """
+    import argparse
     stok = _clean_stok(raw)
     if stok:
         return stok
@@ -2136,15 +2152,7 @@ def _secret_shape(raw: Any) -> str:
 
 
 def _timeout_arg(raw: str) -> float:
-    """argparse type: seconds in (0, MAX_TIMEOUT], or a usage error.
-
-    _clamp_timeout() is the right reading for a caller-supplied default and
-    stays where it is, but it falls back for "abc", for 0 and for a negative,
-    and lan/miio_scan.py _timeout() already spells out why argv is different:
-    "the value was typed, so a silent substitution would scan for a length
-    nobody asked for". float() is not the grammar either — "inf", "-inf",
-    "nan" and any literal that overflows to one of them are all floats.
-    """
+    import argparse
     try:
         val = float(raw)
     except (TypeError, ValueError):
@@ -2165,7 +2173,8 @@ def _timeout_arg(raw: str) -> float:
 
 
 def _cli(argv: list[str] | None = None) -> int:
-    ap = _Parser(
+    import argparse
+    ap = _build_parser()(
         prog="xh devices",
         description="局域网 LAN 设备清单: topo + inventory.json (+ optional CAP devicelist / miio).",
         epilog=_EPILOG,

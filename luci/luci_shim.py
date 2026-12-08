@@ -2082,6 +2082,59 @@ class RefreshGate:
 
 
 REFRESH_GATE = RefreshGate()
+_BG_DEVICELIST_LOCK = threading.Lock()
+_BG_DEVICELIST_RUNNING = False
+
+
+def _schedule_bg_devicelist_refresh(prev_payload: dict) -> None:
+    """Refresh missing CAP IP rows asynchronously when cached device rows already exist."""
+    global _BG_DEVICELIST_RUNNING
+    with _BG_DEVICELIST_LOCK:
+        if _BG_DEVICELIST_RUNNING:
+            return
+        with REFRESH_GATE._lock:
+            now = REFRESH_GATE._time()
+            if REFRESH_GATE._busy or (
+                REFRESH_GATE._last is not None and (now - REFRESH_GATE._last) < REFRESH_GATE.COOLDOWN
+            ):
+                return
+        _BG_DEVICELIST_RUNNING = True
+
+    refresh_fn = refresh_device_list
+    snap_fn = mesh_snapshot
+    inv_fn = _inventory_payload
+    save_fn = save_device_list
+    build_fn = build_device_list
+
+    def _worker() -> None:
+        global _BG_DEVICELIST_RUNNING
+        try:
+            if offline_mode():
+                return
+            cur = dict(prev_payload)
+            try:
+                ran, fresh = REFRESH_GATE.run(lambda: refresh_fn(scan=False))
+                if ran and isinstance(fresh, dict):
+                    cur = fresh
+            except Exception:
+                pass
+            if not _has_cap_ip_row(_devices_of(cur)):
+                try:
+                    snap = snap_fn()
+                    built = build_fn(
+                        topo=None,
+                        inventory=inv_fn(),
+                        miio=_mesh_rows_as_miio(snap),
+                    )
+                    if not cur or built.get("devices") != cur.get("devices"):
+                        save_fn(built)
+                except Exception:
+                    pass
+        finally:
+            with _BG_DEVICELIST_LOCK:
+                _BG_DEVICELIST_RUNNING = False
+
+    threading.Thread(target=_worker, daemon=True, name="luci-devlist-bg").start()
 
 
 def lan_devicelist_payload() -> dict:
@@ -2094,8 +2147,9 @@ def lan_devicelist_payload() -> dict:
     the mesh fallback does not scan, so the whole path stays inventory-only
     and socket-free.
 
-    The live refresh goes through REFRESH_GATE; see there for why a
-    skipped one costs the response nothing.
+    When cached device rows already exist on disk in online mode, returns
+    the cached rows immediately and refreshes CAP/mesh enrichment in the
+    background behind REFRESH_GATE.
     """
     offline = offline_mode()
     try:
@@ -2103,6 +2157,13 @@ def lan_devicelist_payload() -> dict:
     except Exception:
         payload = {}
     devices = _devices_of(payload)
+    if devices and not offline and not _has_cap_ip_row(devices):
+        _schedule_bg_devicelist_refresh(payload if isinstance(payload, dict) else {})
+        try:
+            return as_luci_devicelist(devices)
+        except Exception:
+            access_log("device list could not be rendered; serving an empty list")
+            return {"code": 0, "list": []}
     if not devices or not _has_cap_ip_row(devices):
         try:
             if offline:
@@ -3549,6 +3610,7 @@ def identity_page(msg: str = "", ok: bool | None = None) -> str | bytes:
 
 _HOME_HTML_BYTES = HOME_HTML.encode("utf-8")
 _IDENTITY_HTML_BYTES = IDENTITY_HTML.encode("utf-8")
+_IDENTITY_RAW_LEN = len(_IDENTITY_HTML_BYTES)
 _IDENTITY_HTML_GZIP = gzip.compress(_IDENTITY_HTML_BYTES, compresslevel=6)
 
 
@@ -3748,28 +3810,19 @@ class Handler(BaseHTTPRequestHandler):
     timeout = 30
 
     def setup(self) -> None:
-        """The stock handler, with a deadline on each half of the connection.
-
-        socketserver's makefile() reader hands every recv the full
-        Handler.timeout again, and its writer hands every sendall the same;
-        _RequestReader spends REQUEST_READ_BUDGET once for the whole request
-        and _ReplyWriter spends REPLY_WRITE_BUDGET once per reply instead.
-        Both stock objects are closed rather than dropped: each may hold one
-        of the socket's io references, and the socket's fd is not released
-        while any of them are outstanding.
-        """
-        super().setup()
+        """Set connection timeout and bounded _RequestReader / _ReplyWriter without double makefile()."""
+        self.connection = self.request
+        if self.timeout is not None:
+            self.connection.settimeout(self.timeout)
         try:
             self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError:
             pass
-        self.rfile.close()
+        rbuf = self.rbufsize if self.rbufsize and self.rbufsize > 0 else io.DEFAULT_BUFFER_SIZE
         self.rfile = io.BufferedReader(
             _RequestReader(self.connection, REQUEST_READ_BUDGET, self.timeout),
-            self.rbufsize if self.rbufsize and self.rbufsize > 0
-            else io.DEFAULT_BUFFER_SIZE,
+            rbuf,
         )
-        self.wfile.close()
         self.wfile = _ReplyWriter(self.connection, REPLY_WRITE_BUDGET)
 
     def send_response_only(self, code, message=None) -> None:
@@ -3791,18 +3844,16 @@ class Handler(BaseHTTPRequestHandler):
             line = line[:MAX_LOG_LINE] + "..."
         access_log(line)
 
-    def _send(self, raw: bytes, content_type: str, code: int = 200) -> None:
-        send_gzip = False
+    def _send(self, raw: bytes, content_type: str, code: int = 200, *, precompressed: bool = False) -> None:
+        send_gzip = precompressed
         if (
-            code == 200
+            not precompressed
+            and code == 200
             and len(raw) > 1024
             and content_type.startswith(("text/", "application/json"))
             and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
         ):
-            if raw is _IDENTITY_HTML_BYTES:
-                gz = _IDENTITY_HTML_GZIP
-            else:
-                gz = gzip.compress(raw, compresslevel=6)
+            gz = gzip.compress(raw, compresslevel=6)
             if len(gz) < len(raw):
                 raw = gz
                 send_gzip = True
@@ -4333,7 +4384,13 @@ class Handler(BaseHTTPRequestHandler):
             self._html()
             return
         if api == "identity":
-            self._html(identity_page())
+            if (
+                "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+                and len(_IDENTITY_HTML_GZIP) < _IDENTITY_RAW_LEN
+            ):
+                self._send(_IDENTITY_HTML_GZIP, "text/html; charset=utf-8", 200, precompressed=True)
+            else:
+                self._html(identity_page())
             return
         if api == "api/state" and not via_luci:
             self._json(public_state())

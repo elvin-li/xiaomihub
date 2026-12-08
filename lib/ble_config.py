@@ -131,6 +131,10 @@ def _stat_sig(path: Path) -> tuple[int, int, int] | None:
     return (st.st_ino, st.st_mtime_ns, st.st_size)
 
 
+def _sweep_stale_tmp(parent: Path) -> None:
+    safeio.sweep_stale_tmp(parent, ".", suffix=".tmp", max_age_s=3600.0)
+
+
 def _atomic_write_json(path: Path, payload: dict, *, sync: bool = True, mode: int | None = None) -> None:
     if path.is_symlink():
         raise OSError(f"refusing to write symlink: {path.name}")
@@ -142,6 +146,8 @@ def _atomic_write_json(path: Path, payload: dict, *, sync: bool = True, mode: in
             prev = _LAST_STATUS_BYTES.get(key)
             if sig is not None and prev is not None and prev[0] == sig and prev[1] == data:
                 return
+    else:
+        _sweep_stale_tmp(path.parent)
     safeio.atomic_write_bytes(path, data, mode=mode, sync=sync)
     if not sync:
         new_sig = _stat_sig(path)
@@ -324,21 +330,33 @@ def default_config(mesh_gate: bool | None = None) -> dict:
     }
 
 
+def load_offline_flags() -> tuple[bool, bool]:
+    """Fast path reading only ``offline_mode`` and ``offline_standalone_primary``."""
+    cfg = load_config()
+    return bool(cfg.get("offline_mode", False)), bool(cfg.get("offline_standalone_primary", False))
+
+
 def load_config() -> dict:
     """Return effective BLE + Mesh 2.0 config (explicit file > defaults, stat-cached)."""
     global _CFG_CACHE
     cpath = config_path()
     sig = _stat_sig(cpath)
-    if sig is not None and sig[0] != -1:
+    if sig is None or sig[0] == -1:
+        mesh_gate = bool(lanplane.open_gate("ble_mesh"))
         with _CACHE_LOCK:
             cached = _CFG_CACHE
-        if cached is not None and cached[0] == str(cpath) and cached[1] == sig:
-            _path, _sig, has_explicit_mesh, mesh_gate_used, out_copy = cached
-            if has_explicit_mesh or bool(lanplane.open_gate("ble_mesh")) == mesh_gate_used:
-                return dict(out_copy)
-
-    if sig is None or sig[0] == -1:
-        return default_config()
+        if cached is not None and cached[0] == str(cpath) and cached[1] is None and cached[3] == mesh_gate:
+            return dict(cached[4])
+        out = default_config(mesh_gate=mesh_gate)
+        with _CACHE_LOCK:
+            _CFG_CACHE = (str(cpath), None, False, mesh_gate, dict(out))
+        return out
+    with _CACHE_LOCK:
+        cached = _CFG_CACHE
+    if cached is not None and cached[0] == str(cpath) and cached[1] == sig:
+        _path, _sig, has_explicit_mesh, mesh_gate_used, out_copy = cached
+        if has_explicit_mesh or bool(lanplane.open_gate("ble_mesh")) == mesh_gate_used:
+            return dict(out_copy)
     raw = _read_json_capped(cpath)
     if raw is None:
         return default_config()
@@ -532,11 +550,25 @@ def save_config(body: dict) -> dict:
     """Validate and atomically persist BLE + Mesh 2.0 config to `ble-gateway.json`."""
     global _CFG_CACHE
     with _CFG_WRITE_LOCK:
-        clean = validate_config(body, base=load_config())
-        _atomic_write_json(config_path(), clean, mode=0o600)
-        with _CACHE_LOCK:
-            _CFG_CACHE = None
-        return load_config()
+        cpath = config_path()
+        cur = load_config()
+        clean = validate_config(body, base=cur)
+        if cur.get("source") == "file":
+            same = all(clean.get(k) == cur.get(k) for k in clean)
+            if same and cpath.is_file():
+                return cur
+        _atomic_write_json(cpath, clean, mode=0o600)
+        sig = _stat_sig(cpath)
+        clean_out = dict(clean)
+        clean_out["source"] = "file"
+        mesh_gate = bool(clean_out.get("mesh_enabled", False))
+        if sig is not None and sig[0] != -1:
+            with _CACHE_LOCK:
+                _CFG_CACHE = (str(cpath), sig, "mesh_enabled" in clean, mesh_gate, dict(clean_out))
+        else:
+            with _CACHE_LOCK:
+                _CFG_CACHE = None
+        return clean_out
 
 
 def _safe_nonneg_int(val: object) -> int:

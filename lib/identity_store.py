@@ -705,7 +705,8 @@ def _load_store_json(path: Path):
         # else (absent, no permission) is not something we should rename aside.
         return _CORRUPT if exc.errno in (errno.ELOOP, errno.ENXIO) else None
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_STORE_BYTES:
             return _CORRUPT
         chunks: list[bytes] = []
         total = 0
@@ -1062,6 +1063,7 @@ class IdentityStore:
         return fd
 
     def _flock_with_deadline(self, fd: int, deadline: float, op: int = fcntl.LOCK_EX) -> None:
+        sleep_s = _LOCK_POLL
         while True:
             try:
                 fcntl.flock(fd, op | fcntl.LOCK_NB)
@@ -1074,7 +1076,8 @@ class IdentityStore:
                         f"identity store lock timeout after {self.lock_timeout:.1f}s"
                         f" waiting on {self.lock_path.name} (held by another process)"
                     ) from None
-                time.sleep(min(_LOCK_POLL, remaining))
+                time.sleep(min(sleep_s, remaining))
+                sleep_s = min(0.05, sleep_s * 1.5)
 
     @contextmanager
     def _locked(self, timeout: float | None = None, shared: bool = False):
@@ -1275,19 +1278,25 @@ class IdentityStore:
             if val:
                 secret[key] = self._check_secret_value(key, val)
         with self._locked():
-            info = _read_for_update(self.dinfo_path)
+            raw_info = _read_for_update(self.dinfo_path)
+            info = dict(raw_info)
             info.update(public)
             info["vendor"] = _text(info.get("vendor")) or "xiaomi"
             info["model"] = _text(info.get("model")) or "xiaomi.router.rd08"
             if "bound" in body:
                 info["bound"] = _as_bound(body.get("bound"))
-            sec = _read_for_update(self.secrets_path)
+            raw_sec = _read_for_update(self.secrets_path)
+            sec = dict(raw_sec)
             sec.update(secret)
             info["has_key"] = bool(_text(sec.get("miot_key")))
-            write_json(self.dinfo_path, info)
-            if sec:
+            info_changed = (info != raw_info) or not self.dinfo_path.is_file()
+            sec_changed = bool(sec) and ((sec != raw_sec) or not self.secrets_path.is_file())
+            if info_changed:
+                write_json(self.dinfo_path, info)
+            if sec_changed:
                 write_json(self.secrets_path, sec)
-            self._write_uci(info, sec)
+            if info_changed or sec_changed:
+                self._write_uci(info, sec)
             return self._format_dinfo(info, sec)
 
     def _accept_ntoken_locked(self, ntoken: str, overwrite: bool = False) -> tuple[str, dict]:
@@ -1297,7 +1306,7 @@ class IdentityStore:
         sec = _read_for_update(self.secrets_path)
         current = _text(sec.get("token")).strip()
         if overwrite or not current:
-            if token:
+            if token and token != current:
                 sec["token"] = token
                 write_json(self.secrets_path, sec)
                 # _read_for_update, not a plain read: the uci file is
@@ -1322,7 +1331,10 @@ class IdentityStore:
 
     def set_bound(self, bound: bool = True) -> None:
         with self._locked():
-            info = _read_for_update(self.dinfo_path) or empty_dinfo()
+            raw_info = _read_for_update(self.dinfo_path)
+            if raw_info and bool(raw_info.get("bound")) is bool(bound) and self.dinfo_path.is_file():
+                return
+            info = raw_info or empty_dinfo()
             info["bound"] = bool(bound)
             write_json(self.dinfo_path, info)
             # Same reason as accept_ntoken: a corrupt secrets.json must not

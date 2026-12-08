@@ -88,7 +88,7 @@ HOLD_TIMEOUT_S = 86400.0
 WS_IDLE_TIMEOUT_S = 3600.0
 MAX_WS_PER_PEER = 8
 _MAX_ASSET_BYTES = 2 * 1024 * 1024
-_MAX_CACHE_BYTES = 4 * 1024 * 1024
+_MAX_CACHE_BYTES = 512 * 1024
 _MAX_CACHE_ITEMS = 64
 _MAX_DISK_CACHE_BYTES = 8 * 1024 * 1024
 _HTML_TTL_S = 60.0
@@ -323,24 +323,43 @@ def sanitize_upstream_path(raw_target: str, prefix: str = UPSTREAM_PREFIX) -> tu
     return cache_key, mapped
 
 
-def _cache_get(key: str, now: float) -> tuple[int, str, bytes, bytes | None] | None:
+def _cache_clear() -> None:
+    global _CACHE_BYTES
+    with _CACHE_LOCK:
+        if _ASSET_CACHE:
+            _ASSET_CACHE.clear()
+        _CACHE_BYTES = 0
+
+
+def _cache_entry_bytes(entry: tuple[float, int, str, bytes, bytes | None, str]) -> int:
+    return len(entry[3]) + (len(entry[4]) if entry[4] is not None else 0)
+
+
+def _cache_get(key: str, now: float) -> tuple[int, str, bytes, bytes | None, str] | None:
     global _CACHE_BYTES
     with _CACHE_LOCK:
         entry = _ASSET_CACHE.get(key)
         if entry is None:
             return None
-        exp, code, ctype, body, gz_body = entry
+        exp, code, ctype, body, gz_body, etag = entry
         if now >= exp:
             _ASSET_CACHE.pop(key, None)
-            _CACHE_BYTES = max(0, _CACHE_BYTES - len(body) - (len(gz_body) if gz_body is not None else 0))
+            _CACHE_BYTES = max(0, _CACHE_BYTES - _cache_entry_bytes(entry))
             return None
-        return code, ctype, body, gz_body
+    if not body and gz_body is not None:
+        inflated = _decode_gzip_capped(gz_body, _MAX_ASSET_BYTES)
+        if inflated is None:
+            return None
+        body = inflated
+    return code, ctype, body, gz_body, etag
 
 
-def _cache_put(key: str, code: int, ctype: str, body: bytes, now: float) -> None:
+def _cache_put(key: str, code: int, ctype: str, body: bytes, now: float) -> tuple[bytes | None, str]:
     global _CACHE_BYTES
     if code != 200 or not body or len(body) > _MAX_ASSET_BYTES // 2:
-        return
+        return None, ""
+    import hashlib
+    etag = f'"{hashlib.blake2b(body, digest_size=8).hexdigest()}"'
     gz_body: bytes | None = None
     if (
         len(body) > 1024
@@ -350,21 +369,22 @@ def _cache_put(key: str, code: int, ctype: str, body: bytes, now: float) -> None
         gz = comp.compress(body) + comp.flush()
         if len(gz) < len(body):
             gz_body = gz
-    entry_size = len(body) + (len(gz_body) if gz_body is not None else 0)
+    stored_body = b"" if gz_body is not None else body
+    entry_size = len(stored_body) + (len(gz_body) if gz_body is not None else 0)
+    if entry_size > _MAX_CACHE_BYTES:
+        return gz_body, etag
     ttl = _HTML_TTL_S if key.endswith(".html") else _STATIC_TTL_S
     with _CACHE_LOCK:
         old = _ASSET_CACHE.pop(key, None)
         if old is not None:
-            _CACHE_BYTES = max(0, _CACHE_BYTES - len(old[3]) - (len(old[4]) if old[4] is not None else 0))
+            _CACHE_BYTES = max(0, _CACHE_BYTES - _cache_entry_bytes(old))
         while (_CACHE_BYTES + entry_size > _MAX_CACHE_BYTES or len(_ASSET_CACHE) >= _MAX_CACHE_ITEMS) and _ASSET_CACHE:
             oldest_k = min(_ASSET_CACHE, key=lambda k: _ASSET_CACHE[k][0])
             removed = _ASSET_CACHE.pop(oldest_k)
-            _CACHE_BYTES = max(
-                0,
-                _CACHE_BYTES - len(removed[3]) - (len(removed[4]) if removed[4] is not None else 0),
-            )
-        _ASSET_CACHE[key] = (now + ttl, code, ctype, body, gz_body)
+            _CACHE_BYTES = max(0, _CACHE_BYTES - _cache_entry_bytes(removed))
+        _ASSET_CACHE[key] = (now + ttl, code, ctype, stored_body, gz_body, etag)
         _CACHE_BYTES += entry_size
+    return gz_body, etag
 
 
 _UPSTREAM_LOCK = threading.Lock()
@@ -774,6 +794,9 @@ class GeekHandler(BaseHTTPRequestHandler):
 
         # Match Xiaomi autowebconfig_nginx_secondary whenever not Primary!
         if current_role() != "primary":
+            if _CACHE_BYTES:
+                _cache_clear()
+                _close_upstream_conn()
             self._send_bytes(
                 200,
                 "text/html; charset=utf-8",
@@ -820,7 +843,7 @@ class GeekHandler(BaseHTTPRequestHandler):
         now = time.monotonic()
         cached = _cache_get(cache_key, now)
         if cached is not None:
-            code, ctype, body, gz_body = cached
+            code, ctype, body, gz_body, etag = cached
         else:
             try:
                 code, ctype, body = fetch_upstream(upstream_url)
@@ -828,8 +851,15 @@ class GeekHandler(BaseHTTPRequestHandler):
                 _err_log(f"upstream fetch failed: {type(exc).__name__}")
                 self._send_bytes(502, "text/plain; charset=utf-8", b"Bad Gateway\n", head_only=head_only)
                 return
-            _cache_put(cache_key, code, ctype, body, time.monotonic())
-            gz_body = None
+            gz_body, etag = _cache_put(cache_key, code, ctype, body, time.monotonic())
+
+        extra_hdrs: tuple[tuple[str, str], ...] = ()
+        if is_static and code == 200 and etag:
+            inm = (self.headers.get("If-None-Match") or "").strip()
+            if inm == etag or inm == f"W/{etag}":
+                self._send_bytes(304, ctype, b"", head_only=True, extra=(("ETag", etag),))
+                return
+            extra_hdrs = (("ETag", etag),)
 
         if (
             not head_only
@@ -853,6 +883,7 @@ class GeekHandler(BaseHTTPRequestHandler):
             geek_headers=True,
             static_cache=is_static,
             gz_body=gz_body,
+            extra=extra_hdrs,
         )
 
     def do_GET(self) -> None:
@@ -946,6 +977,7 @@ class GeekServer(wake_loop.WakeableHTTPServerMixin, ThreadingHTTPServer):
 
 
 def close() -> None:
+    _cache_clear()
     _close_upstream_conn()
     with _SERVER_LOCK:
         srv = _ACTIVE_SERVER
@@ -962,23 +994,18 @@ def serve_forever(port: int | None = None, bind_host: str = DEFAULT_HOST, stop: 
     with _SERVER_LOCK:
         _ACTIVE_SERVER = srv
 
-    stop_watcher = None
-    if stop is not None:
-        def _watch_stop() -> None:
-            stop.wait()
-            srv.shutdown()
-
-        stop_watcher = threading.Thread(target=_watch_stop, daemon=True, name="geek-ui-stop")
-        stop_watcher.start()
+    unbind_stop = wake_loop.bind_stop_wake(stop, srv.request_stop, name="geek-ui-stop")
 
     try:
         log(f"listening http://{bind_host}:{srv.server_address[1]} (role-aware Geek UI + /centrallinkws/, zero nginx)")
         srv.serve_forever(poll_interval=0.5)
     finally:
+        unbind_stop()
         with _SERVER_LOCK:
             if _ACTIVE_SERVER is srv:
                 _ACTIVE_SERVER = None
         srv.server_close()
+        _cache_clear()
         _close_upstream_conn()
         flush_all()
     return 0

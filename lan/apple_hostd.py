@@ -47,7 +47,6 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -60,7 +59,27 @@ import hubconf  # noqa: E402
 import lanplane  # noqa: E402
 from loglimit import write_line as _write_line  # noqa: E402
 import mdns_advertise  # noqa: E402
-import safeio  # noqa: E402
+from mdns_common import (  # noqa: E402
+    _FAILOVER_GRACE_S,
+    _LIVENESS_FAIL_LIMIT,
+    _LIVENESS_POLL_S,
+    _RECONFIRM_REPEAT_S,
+    _SEEN_REFRESH_S,
+    _STARTUP_HOLD_S,
+    _TCP_PROBE_TIMEOUT_S,
+    PeerHub,
+    _FailoverGrace,
+    _clear_negotiated,
+    _read_local_gw_role,
+    _read_small_nofollow,
+    _valid_lan_ip,
+    _write_negotiated as _mdns_write_negotiated,
+    learn_family_mid,
+    parse_profile_blob,
+    read_central_register,
+    select_primary,
+    write_live_peers,
+)
 from net import wake_loop  # noqa: E402
 
 USAGE = """usage: apple_hostd.py   (takes no arguments)
@@ -70,20 +89,13 @@ _TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
 _OFFLINE_ENVS = ("XH_OFFLINE", "XH_MDNS_ADVERTISE_OFFLINE")
 
 _DNSSD = "/usr/bin/dns-sd"
-_SEEN_REFRESH_S = 30.0
 _LOOKUP_TIMEOUT_S = 2.0
-_LIVENESS_POLL_S = 8.0
-_LIVENESS_FAIL_LIMIT = 2
 _REVIVE_POLL_S = 20.0
-_FAILOVER_GRACE_S = 12.0
 # After a (re)start, how long an empty or primary-less peer set is kept off
 # disk while the first browse/resolve round has not found a primary yet.
-_STARTUP_HOLD_S = 30.0
-_TCP_PROBE_TIMEOUT_S = 2.5
 # A failed TCP check of a primary only asks mDNSResponder to reconfirm its
 # records (DNSServiceReconfirmRecord); asked again at most this often while
 # the check keeps failing (the API asks callers to use it conservatively).
-_RECONFIRM_REPEAT_S = 300.0
 # Backstop when a reconfirm does not take (an error code, no interface known,
 # no matching cache record): while a primary keeps failing its TCP check it is
 # re-resolved at most this often, and `dns-sd -L` finding no SRV for it (the
@@ -130,7 +142,7 @@ _PRIMARY_BEACON_S = 60.0
 _LOCAL_BROKER_PORT = 18884  # the container's :18883 (the vendor's primary broker), published on loopback
 _ROLE_POLL_S = 3.0
 
-_STOP = threading.Event()
+_STOP: threading.Event = wake_loop.WakeableEvent()
 
 
 def log(msg: str) -> None:
@@ -209,151 +221,6 @@ def _repo_root() -> Path:
     if raw:
         return Path(raw).resolve()
     return ROOT
-
-
-@dataclass(frozen=True)
-class PeerHub:
-    instance: str
-    host: str
-    ip: str
-    port: int
-    role_byte: int
-    did: int
-    mid: bytes
-    priority: tuple[int, int, int]
-    profile_b64: str = ""
-
-    @property
-    def priority_str(self) -> str:
-        return f"{self.priority[0]}.{self.priority[1]}.{self.priority[2]}"
-
-    @property
-    def role_name(self) -> str:
-        return "primary" if self.role_byte == 0x14 else "backup"
-
-    def to_json_dict(self) -> dict:
-        out = {
-            "ip": self.ip,
-            "port": self.port,
-            "did": self.did,
-            "priority": self.priority_str,
-            "role": self.role_name,
-            "role_byte": self.role_byte,
-            "instance": self.instance,
-            "host": self.host,
-            "mid": self.mid.hex(),
-        }
-        if self.profile_b64:
-            out["profile"] = self.profile_b64
-        return out
-
-
-def parse_profile_blob(profile_b64: str) -> tuple[int, int, bytes, tuple[int, int, int]] | None:
-    """Decode 23-byte Xiaomi `_miot-central._tcp` profile TXT blob.
-
-    Layout: prefix(5) | did_u32be(4) | mid(8) | priority(3) | tail(3).
-    Returns `(role_byte, did, mid, (p0, p1, p2))` or None if malformed.
-    """
-    text = (profile_b64 or "").strip()
-    if not text or len(text) > 128:
-        return None
-    try:
-        raw = base64.b64decode(text, validate=True)
-    except Exception:
-        return None
-    if len(raw) < 20:
-        return None
-    role_byte = raw[0]
-    did = struct.unpack(">I", raw[5:9])[0]
-    mid = raw[9:17]
-    priority = (raw[17], raw[18], raw[19])
-    return role_byte, did, mid, priority
-
-
-def _valid_lan_ip(ip: str, self_ip: str) -> bool:
-    try:
-        addr = ipaddress.IPv4Address(ip)
-    except ValueError:
-        return False
-    if addr.is_loopback or addr.is_unspecified or addr.is_multicast:
-        return False
-    if self_ip and ip == self_ip:
-        return False
-    return True
-
-
-def select_primary(
-    peers: dict[str, PeerHub],
-    own_mid: bytes,
-    own_inst: str,
-    self_ip: str,
-) -> PeerHub | None:
-    """The primary the vendor follows: the best 0x14 hub of this family.
-
-    Factory hubs follow only primaries of their own family (TXT `profile=`
-    byte 0 == 0x14, bytes 9-16 == family mid). Backups and other families'
-    hubs stay in live-peers.json, where the vendor sees them as a factory hub
-    would, but are never the negotiated primary. Among the rest: higher
-    priority, then higher DID; never self or a loopback/own address. An empty
-    `own_mid` means the family is unknown, and any 0x14 qualifies.
-    """
-    candidates: list[PeerHub] = []
-    for inst, peer in peers.items():
-        if inst == own_inst:
-            continue
-        if not _valid_lan_ip(peer.ip, self_ip):
-            continue
-        if peer.role_byte != 0x14:
-            continue
-        if own_mid and peer.mid != own_mid:
-            continue
-        candidates.append(peer)
-    if not candidates:
-        return None
-    return max(candidates, key=lambda p: (p.priority, p.did))
-
-
-def learn_family_mid(peers: dict[str, PeerHub], family_mid: bytes, prod_did: int) -> bytes:
-    """The family mid to follow: the production hub's, once seen, else `family_mid`.
-
-    The production hub (`production.did`) is this family's primary by
-    definition, so the mid in its TXT is the family's even when
-    `production.mdns_profile_mid` is not configured (the placeholder default).
-    """
-    if not prod_did:
-        return family_mid
-    for peer in peers.values():
-        if peer.did == prod_did and len(peer.mid) == 8 and peer.mid != family_mid:
-            return peer.mid
-    return family_mid
-
-
-_LAST_ATOMIC_LOCK = threading.Lock()
-_LAST_ATOMIC_TEXT: dict[str, tuple[str, int, int, int]] = {}
-
-
-def _atomic_write_text(path: Path, text: str) -> None:
-    key = str(path)
-    try:
-        st = path.stat()
-        sig: tuple[int, int, int] | None = (st.st_ino, st.st_mtime_ns, st.st_size)
-    except OSError:
-        sig = None
-    if sig is not None:
-        with _LAST_ATOMIC_LOCK:
-            prev = _LAST_ATOMIC_TEXT.get(key)
-            if prev is not None and prev[0] == text and prev[1:] == sig:
-                return
-    safeio.atomic_write_text(path, text, sync=False, refuse_symlink=False)
-    try:
-        st2 = path.stat()
-        sig2 = (st2.st_ino, st2.st_mtime_ns, st2.st_size)
-    except OSError:
-        return
-    with _LAST_ATOMIC_LOCK:
-        if len(_LAST_ATOMIC_TEXT) >= 32:
-            _LAST_ATOMIC_TEXT.clear()
-        _LAST_ATOMIC_TEXT[key] = (text, *sig2)
 
 
 def _run_dnssd_brief(
@@ -773,150 +640,10 @@ def reconfirm_peer(peer: PeerHub, ifaces) -> int:
     return asked
 
 
-def _read_small_nofollow(path: Path, cap: int = 4096) -> bytes:
-    return safeio.read_bytes_capped(path, cap, truncate=True) or b""
-
-
-_ROLE_LOCK = threading.Lock()
-_ROLE_CACHE: dict[Path, tuple[tuple[int, int, int], str]] = {}
-
-
-def _read_local_gw_role(root: Path) -> str:
-    role_path = root / "data" / "local" / "gw_role"
-    try:
-        st = os.lstat(role_path)
-    except OSError:
-        with _ROLE_LOCK:
-            _ROLE_CACHE.pop(role_path, None)
-        return ""
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        with _ROLE_LOCK:
-            _ROLE_CACHE.pop(role_path, None)
-        return ""
-    sig = (int(st.st_mtime_ns), int(st.st_size), int(st.st_ino))
-    with _ROLE_LOCK:
-        cached = _ROLE_CACHE.get(role_path)
-        if cached is not None and cached[0] == sig:
-            return cached[1]
-    raw = _read_small_nofollow(role_path, 64)
-    role = raw.decode("utf-8", "replace").strip().lower()
-    with _ROLE_LOCK:
-        if len(_ROLE_CACHE) >= 32:
-            _ROLE_CACHE.clear()
-        _ROLE_CACHE[role_path] = (sig, role)
-    return role
-
-
-def write_live_peers(root: Path, peers: dict[str, PeerHub]) -> None:
-    local_dir = root / "data" / "local"
-    payload = {
-        "peers": [peers[k].to_json_dict() for k in sorted(peers)],
-    }
-    _atomic_write_text(
-        local_dir / "live-peers.json",
-        json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n",
-    )
-
-
-_REG_INST_RE = re.compile(r"[A-Za-z0-9_-]+")
-_REG_PROF_RE = re.compile(r"[A-Za-z0-9+/=]{1,128}")
-
-
-def read_central_register(root: Path) -> tuple[str, int, str] | None:
-    """Read `central-register.json` written by `dnssd_bridge` when local `central_service` registers."""
-    raw = _read_small_nofollow(root / "data" / "local" / "central-register.json", 4096)
-    if not raw:
-        return None
-    try:
-        obj = json.loads(raw.decode("utf-8"))
-    except Exception:
-        return None
-    if not isinstance(obj, dict):
-        return None
-    inst = str(obj.get("instance") or "").strip()
-    port = obj.get("port", 18883)
-    prof = str(obj.get("profile") or "").strip()
-    if not inst or len(inst) > 63 or not _REG_INST_RE.fullmatch(inst):
-        return None
-    prod_inst = str(hubconf.get("production.mdns_instance", "xiaomi-gateway-hub1-0001") or "").strip()
-    if prod_inst and inst == prod_inst:
-        return None
-    if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
-        return None
-    if prof and not _REG_PROF_RE.fullmatch(prof):
-        return None
-    return inst, port, prof
-
-
-class _FailoverGrace:
-    """Hold off flushing an empty peer set during brief primary-hub handovers.
-
-    With `startup_s`, also hold it after a (re)start until the first primary is
-    negotiated or `startup_s` runs out: a hostd that has not browsed yet knows
-    nothing, and the live-peers.json it would overwrite still names the hubs the
-    container is following. Writing its empty set there told the container that
-    every hub had left, which is the signal its election acts on.
-    """
-
-    def __init__(
-        self,
-        grace_s: float = _FAILOVER_GRACE_S,
-        startup_s: float = 0.0,
-        now: float | None = None,
-    ) -> None:
-        self.grace_s = grace_s
-        self.empty_since: float | None = None
-        start = time.monotonic() if now is None else now
-        self.startup_until: float | None = start + startup_s if startup_s > 0 else None
-
-    def note_winner(self) -> None:
-        """A primary was negotiated: the startup hold is over for good."""
-        self.startup_until = None
-
-    def in_startup_hold(self, now: float) -> bool:
-        return self.startup_until is not None and now < self.startup_until
-
-    def startup_hold_expired(self, now: float) -> bool:
-        """True once, at the first call after the hold ran out without a winner."""
-        if self.startup_until is not None and now >= self.startup_until:
-            self.startup_until = None
-            return True
-        return False
-
-    def should_flush_empty(self, now: float, *, had_winner: bool) -> bool:
-        if not had_winner:
-            self.empty_since = None
-            return True
-        if self.empty_since is None:
-            self.empty_since = now
-            return False
-        if (now - self.empty_since) >= self.grace_s:
-            self.empty_since = None
-            return True
-        return False
-
-    def reset(self) -> None:
-        self.empty_since = None
-
-
 def _write_negotiated(root: Path, winner: PeerHub, prod_host: str) -> None:
-    local_dir = root / "data" / "local"
-    _atomic_write_text(local_dir / "live-primary.ip", f"{winner.ip}\n")
-    _atomic_write_text(
-        local_dir / "live-primary.json",
-        json.dumps(winner.to_json_dict(), separators=(",", ":"), sort_keys=True) + "\n",
+    _mdns_write_negotiated(
+        root, winner, prod_host, seen_writer=mdns_advertise._write_production_seen
     )
-    if prod_host and winner.ip == prod_host:
-        mdns_advertise._write_production_seen(prod_host)
-
-
-def _clear_negotiated(root: Path) -> None:
-    local_dir = root / "data" / "local"
-    for leaf in ("live-primary.ip", "live-primary.json"):
-        try:
-            (local_dir / leaf).unlink(missing_ok=True)
-        except OSError:
-            pass
 
 
 def _terminate_proc(proc: subprocess.Popen | None) -> None:
@@ -1388,15 +1115,10 @@ def _mdns_negotiator_loop(
         # file on disk is what the container follows. The startup hold above
         # decides when an empty set may replace it.
         log("backup auto-negotiator started (event-driven dns-sd -B + dynamic failover advertisement)")
+        unbind_mdns_stop = lambda: None  # noqa: E731
         if owned_wake:
             wake = wake_loop.WakePipe()
-
-            def _wake_on_stop() -> None:
-                stop.wait()
-                if wake is not None:
-                    wake.poke()
-
-            threading.Thread(target=_wake_on_stop, name="hostd-mdns-stop", daemon=True).start()
+            unbind_mdns_stop = wake_loop.bind_stop_wake(stop, wake.poke, name="hostd-mdns-stop")
         last_reg_poll = 0.0
         while not stop.is_set():
             browse_ifs.clear()
@@ -1581,6 +1303,7 @@ def _mdns_negotiator_loop(
             if not stop.is_set():
                 stop.wait(2.0)
     finally:
+        unbind_mdns_stop()
         if owned_wake and wake is not None:
             wake.close()
         _terminate_proc(browse_proc)
@@ -1798,7 +1521,7 @@ class BeaconBridge:
             while not stop.is_set():
                 now = time.monotonic()
                 role = _read_local_gw_role(self.root)
-                if (role != "secondary" or self._peers) and (now - last_sync) >= _BEACON_SYNC_S:
+                if role != "secondary" and (now - last_sync) >= _BEACON_SYNC_S:
                     last_sync = now
                     self._sync_peer_beacons(now, role=role)
                 wait_s = 5.0 if role == "secondary" else _BEACON_SYNC_S

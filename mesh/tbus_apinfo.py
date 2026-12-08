@@ -286,40 +286,85 @@ def run_loop(
     failures = 0
     cached_target: tuple[str, int] | None = None
     next_target_at = 0.0
+    live_conn = None
+    live_target: tuple[str, int] | None = None
+
+    def _close_live() -> None:
+        nonlocal live_conn, live_target
+        c, live_conn, live_target = live_conn, None, None
+        if c is not None:
+            try:
+                c.close()
+            except OSError:
+                pass
+
     try:
         while not stop.is_set():
             wait_s = interval
             try:
-                resolved: tuple[str, int] | None = None
-                if injected is None and not once:
+                if once or injected is not None:
+                    send_once(
+                        identity,
+                        sock=injected,
+                        host=host,
+                        port=port,
+                        timeout=timeout,
+                        sn=sn,
+                        bound=bound,
+                        did=did,
+                        frame=frame,
+                    )
+                else:
                     now_m = time.monotonic()
                     if cached_target is None or now_m >= next_target_at:
                         cached_target = connect_target(host, port)
                         next_target_at = now_m + _TARGET_CACHE_TTL_S
-                    resolved = cached_target
-                send_once(
-                    identity,
-                    sock=injected,
-                    host=host,
-                    port=port,
-                    timeout=timeout,
-                    sn=sn,
-                    bound=bound,
-                    did=did,
-                    frame=frame,
-                    resolved_target=resolved,
-                )
+                    if live_conn is not None and live_target != cached_target:
+                        _close_live()
+                    if live_conn is None:
+                        conn, _owned = open_connection(
+                            host=host, port=port, timeout=timeout, resolved_target=cached_target
+                        )
+                        try:
+                            hello = read_message(conn)
+                            if hello is None:
+                                raise RuntimeError("tbus apinfo: no HELLO")
+                            if hello.type != MSG_HELLO:
+                                raise RuntimeError("tbus apinfo: expected HELLO")
+                            conn.sendall(frame)
+                        except BaseException:
+                            try:
+                                conn.close()
+                            except OSError:
+                                pass
+                            raise
+                        live_conn = conn
+                        live_target = cached_target
+                    else:
+                        try:
+                            live_conn.setblocking(False)
+                            while True:
+                                drained = live_conn.recv(4096)
+                                if not drained:
+                                    raise ConnectionResetError("CAP closed tbus apinfo session")
+                        except BlockingIOError:
+                            pass
+                        finally:
+                            if live_conn is not None:
+                                live_conn.settimeout(float(timeout) if isinstance(timeout, (int, float)) and timeout > 0 else 5.0)
+                        live_conn.sendall(frame)
                 if failures >= 3:
                     log(f"CAP:784 succeeds again after {failures} failure(s)")
                 failures = 0
             except Exception as exc:
+                _close_live()
                 failures += 1
                 cached_target = None
                 if once or not isinstance(exc, (TimeoutError, OSError)) or failures >= 3:
                     _err_log(f"{type(exc).__name__}: {exc}")
                 if once:
                     raise
-                wait_s = min(30.0, interval * (2 ** min(max(0, failures - 1), 4)))
+                wait_s = min(60.0, interval * (2 ** min(max(0, failures - 1), 5)))
             injected = None
             if once or stop.is_set():
                 return 0
@@ -327,6 +372,7 @@ def run_loop(
                 return 0
         return 0
     finally:
+        _close_live()
         flush_all()
 
 

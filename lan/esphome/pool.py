@@ -12,10 +12,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import random
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from enum import StrEnum
+from enum import Enum
+
+_DC_SLOTS = {"slots": True} if sys.version_info >= (3, 10) else {}
 
 from .api import (
     BLE_HCI_ERR_CONN_FAIL_TO_ESTABLISH,
@@ -39,6 +42,8 @@ _GATT_CHUNK_PACE_S = 0.012
 class ConnectionBackoff:
     """Jittered exponential backoff helper."""
 
+    __slots__ = ("initial", "multiplier", "maximum", "jitter", "_attempts", "_next_ts")
+
     def __init__(self, initial: float = 2.0, multiplier: float = 1.6, maximum: float = 45.0, jitter: float = 0.25) -> None:
         self.initial = float(initial)
         self.multiplier = float(multiplier)
@@ -54,6 +59,10 @@ class ConnectionBackoff:
     def ready(self, now: float | None = None) -> bool:
         return (time.monotonic() if now is None else now) >= self._next_ts
 
+    def remaining(self, now: float | None = None) -> float:
+        rem = self._next_ts - (time.monotonic() if now is None else now)
+        return rem if rem > 0.0 else 0.0
+
     def schedule_failure(self, now: float | None = None) -> float:
         cur = time.monotonic() if now is None else now
         base = min(self.maximum, self.initial * (self.multiplier ** self._attempts))
@@ -63,7 +72,7 @@ class ConnectionBackoff:
         return delay
 
 
-class BreakerState(StrEnum):
+class BreakerState(str, Enum):
     CLOSED = "closed"
     OPEN = "open"
     HALF_OPEN = "half_open"
@@ -71,6 +80,8 @@ class BreakerState(StrEnum):
 
 class ProxyCircuitBreaker:
     """Per-proxy circuit breaker preventing flapping proxy thrashing."""
+
+    __slots__ = ("failure_threshold", "recovery_s", "state", "consecutive_failures", "_opened_at", "_half_open_in_flight")
 
     def __init__(self, failure_threshold: int = 3, recovery_s: float = 60.0) -> None:
         self.failure_threshold = max(1, int(failure_threshold))
@@ -111,8 +122,14 @@ class ProxyCircuitBreaker:
             return tripped
         return False
 
+    def remaining(self, now: float | None = None) -> float:
+        if self.state is not BreakerState.OPEN:
+            return 0.0
+        rem = (self._opened_at + self.recovery_s) - (time.monotonic() if now is None else now)
+        return rem if rem > 0.0 else 0.0
 
-@dataclass(frozen=True, slots=True)
+
+@dataclass(frozen=True, **_DC_SLOTS)
 class EspHomeProxyEntry:
     """Sanitized ESPHome proxy endpoint definition."""
 
@@ -126,7 +143,7 @@ class EspHomeProxyEntry:
         return f"{self.host}:{self.port}"
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **_DC_SLOTS)
 class EspHomeGattTarget:
     """Candidate BLE target heard via an ESPHome proxy node."""
 
@@ -135,7 +152,7 @@ class EspHomeGattTarget:
     address_type: int = 0
 
 
-@dataclass(slots=True)
+@dataclass(**_DC_SLOTS)
 class _ProxySlot:
     entry: EspHomeProxyEntry
     client: EspHomeProxyClient
@@ -147,6 +164,8 @@ class _ProxySlot:
 
 class EspHomeScannerPool:
     """Manages connections, BLE scanning, and GATT proxy sessions across ESPHome nodes."""
+
+    __slots__ = ("_on_adv", "_slots", "_notify_handlers", "_wake_ev", "_stop", "_adv_tx_count")
 
     def __init__(
         self,
@@ -182,8 +201,10 @@ class EspHomeScannerPool:
             if e.host:
                 desired[e.key] = e
 
+        changed = False
         for k in [k for k in self._slots if k not in desired]:
             slot = self._slots.pop(k)
+            changed = True
             if slot.task is not None:
                 slot.task.cancel()
 
@@ -191,6 +212,7 @@ class EspHomeScannerPool:
             old = self._slots.get(k)
             if old is not None and old.entry == entry:
                 continue
+            changed = True
             if old is not None and old.task is not None:
                 old.task.cancel()
             client = EspHomeProxyClient(
@@ -198,11 +220,18 @@ class EspHomeScannerPool:
                 entry.port,
                 noise_psk=entry.noise_psk,
                 name=entry.name or entry.key,
-                on_raw_adv=self._handle_raw_adv,
-                on_gatt_notify=self._handle_gatt_notify,
+                on_raw_adv=lambda _n, adv, pk=k: self._on_adv(pk, adv) if self._on_adv is not None else None,
+                on_gatt_notify=lambda _n, addr, handle, data, pk=k: self._dispatch_notify_key(pk, addr, handle, data),
             )
             self._slots[k] = _ProxySlot(entry=entry, client=client)
-        self._wake()
+        if changed:
+            self._wake()
+
+    def _dispatch_notify_key(self, key: str, addr: int, handle: int, data: bytes) -> None:
+        cb = self._notify_handlers.get((key, addr, handle))
+        if cb is not None:
+            with contextlib.suppress(Exception):
+                cb(data)
 
     def _handle_raw_adv(self, proxy_name: str, adv: ParsedBleAdv) -> None:
         if self._on_adv is not None:
@@ -217,10 +246,7 @@ class EspHomeScannerPool:
     def _handle_gatt_notify(self, proxy_name: str, addr: int, handle: int, data: bytes) -> None:
         for k, slot in self._slots.items():
             if slot.client.name == proxy_name:
-                cb = self._notify_handlers.get((k, addr, handle))
-                if cb is not None:
-                    with contextlib.suppress(Exception):
-                        cb(data)
+                self._dispatch_notify_key(k, addr, handle, data)
                 return
 
     async def run(self, stop_flag: Callable[[], bool]) -> None:
@@ -242,11 +268,12 @@ class EspHomeScannerPool:
 
     async def _run_slot(self, key: str, slot: _ProxySlot, stop_flag: Callable[[], bool]) -> None:
         while key in self._slots and self._slots[key] is slot and not stop_flag() and not self._stop:
-            if not slot.breaker.allow():
-                await asyncio.sleep(2.0)
+            now = time.monotonic()
+            if not slot.breaker.allow(now):
+                await asyncio.sleep(max(0.5, min(slot.breaker.remaining(now), 60.0)))
                 continue
-            if not slot.backoff.ready():
-                await asyncio.sleep(1.0)
+            if not slot.backoff.ready(now):
+                await asyncio.sleep(max(0.2, min(slot.backoff.remaining(now), 45.0)))
                 continue
             disc_ev = asyncio.Event()
             slot.client._on_disconnect = lambda _n, _r, ev=disc_ev: ev.set()
@@ -256,11 +283,8 @@ class EspHomeScannerPool:
                 slot.backoff.reset()
                 slot.breaker.record_success()
                 slot.last_error = ""
-                while key in self._slots and self._slots[key] is slot and not stop_flag() and not disc_ev.is_set() and slot.client.connected:
-                    try:
-                        await asyncio.wait_for(disc_ev.wait(), timeout=5.0)
-                    except TimeoutError:
-                        pass
+                if key in self._slots and self._slots[key] is slot and not stop_flag() and not disc_ev.is_set() and slot.client.connected:
+                    await disc_ev.wait()
             except asyncio.CancelledError:
                 break
             except Exception as exc:

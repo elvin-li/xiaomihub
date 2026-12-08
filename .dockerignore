@@ -12,7 +12,11 @@ __pycache__/
 **/__pycache__/
 *.pyc
 **/*.pyc
+*.pyo
+**/*.pyo
 .DS_Store
+.venv/
+logs/
 
 # Never bake personal config, machine codes, certs, or firmware tarballs into images
 hub.local.yaml
@@ -35,15 +39,22 @@ central_docker.zip
 ot/*.pid
 ot/*.log
 
-# Exclude unit/shell tests, C helpers, docs, and non-runtime reference YAML from image builds
+# Exclude unit/shell tests, C helpers, docs, macOS-only launchers, and non-runtime reference files from image builds
 **/test_*.py
 scripts/test-*.sh
 scripts/test-*.py
 scripts/test.sh
 scripts/test-env.sh
 scripts/*.c
+scripts/apple*
+scripts/mac*
 .ruff_cache/
 docs/
+README*.md
+AGENTS.md
+xiaomihub/
+docker-compose*.yml
+Containerfile.apple
 luci/xqluci-surface.yaml
 mesh/202-stack.yaml
 mesh/overview.yaml

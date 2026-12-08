@@ -84,6 +84,8 @@ import re
 import signal
 import socket
 import stat
+
+_REAL_SOCKET_TYPE = socket.socket
 import struct
 import sys
 import threading
@@ -1209,22 +1211,14 @@ def _write_production_seen(peer_ip: str) -> None:
 
 
 def is_production_response(data: bytes, peer) -> bool:
-    """True only for production.host's own primary-profile response.
-    All of these must hold: the QR bit is set; the sender is production.host
-    (and not this box); a TXT record owned by ``*._miot-central._tcp.local``
-    carries a ``profile=`` that decodes strictly to 23 bytes; byte 0 is 0x14
-    (primary), bytes 5-8 are production.did and bytes 9-16 are the family
-    mid. The instance label is not compared: a backup (0x04) or another
-    router that names the same instance proves nothing about who owns the
-    central role.
-    """
+    """True only for production.host's own primary-profile response."""
     if len(data) < 12 or not (struct.unpack(">H", data[2:4])[0] & 0x8000):
+        return False
+    if b"profile=" not in data:
         return False
     peer_ip = str(peer[0]) if isinstance(peer, tuple) and peer else ""
     ip = _unicast_ip(peer_ip)
     if not ip or central_is_self(ip) or ip != production_ip():
-        return False
-    if b"profile=" not in data:
         return False
     did = production_did()
     if did is None:
@@ -1359,10 +1353,13 @@ def observe_production() -> None:
         next_query = 0.0
         last_heartbeat = 0.0
         gate_checked_at = 0.0
+        obs_buf = bytearray(4096)
+        obs_view = memoryview(obs_buf)
+        use_obs_recv_into = isinstance(sock, _REAL_SOCKET_TYPE)
         while not _CLOSED.is_set():
             refresh_role_lease()
             now = time.monotonic()
-            if (now - gate_checked_at) >= 1.0:
+            if (now - gate_checked_at) >= 3.0:
                 gate_checked_at = now
                 if not observer_enabled():
                     _clear_production_seen()
@@ -1383,7 +1380,11 @@ def observe_production() -> None:
                         query_log(f"production query {dest[0]} failed: {exc}")
                 next_query = now + PRODUCTION_QUERY_INTERVAL
             try:
-                data, peer = sock.recvfrom(4096)
+                if use_obs_recv_into:
+                    nbytes, peer = sock.recvfrom_into(obs_buf)
+                    data = bytes(obs_view[:nbytes])
+                else:
+                    data, peer = sock.recvfrom(4096)
             except socket.timeout:
                 continue
             except OSError as exc:
@@ -1720,6 +1721,9 @@ def answers(
     return table
 
 
+_REPLY_LOOKUP_CACHE: tuple[int, dict[tuple[str, int], bytes]] | None = None
+
+
 def reply_for(query: bytes, table: dict[tuple[str, int], bytes],
               limiter: "RecordRateLimit | None" = None) -> bytes:
     """The answer to one query, or b"" when we have nothing new to say.
@@ -1729,6 +1733,7 @@ def reply_for(query: bytes, table: dict[tuple[str, int], bytes],
     it is not sent at all. Without one (the historical shape, still used
     where the caller does its own accounting) every match is answered.
     """
+    global _REPLY_LOOKUP_CACHE
     if len(query) < 12 or not table:
         return b""
     # Bound the questions we walk; a 4 KiB datagram cannot hold more anyway.
@@ -1738,7 +1743,13 @@ def reply_for(query: bytes, table: dict[tuple[str, int], bytes],
     flags = struct.unpack(">H", query[2:4])[0]
     if flags & 0x8000:  # a response, not a question
         return b""
-    lookup = {(n.lower(), t): rec for (n, t), rec in table.items()}
+    tid = id(table)
+    cached_l = _REPLY_LOOKUP_CACHE
+    if cached_l is not None and cached_l[0] == tid and len(cached_l[1]) == len(table):
+        lookup = cached_l[1]
+    else:
+        lookup = {(n.lower(), t): rec for (n, t), rec in table.items()}
+        _REPLY_LOOKUP_CACHE = (tid, lookup)
     body_parts: list[bytes] = []
     count = 0
     off = 12
@@ -2115,12 +2126,19 @@ def _main_claimed() -> int:
         holddown_until = 0.0
         held_logged = False
         published_at = _mono() if gate_open else None
+        srv_buf = bytearray(4096)
+        srv_view = memoryview(srv_buf)
+        use_srv_recv_into = isinstance(sock, _REAL_SOCKET_TYPE)
         # Loop on _CLOSED so a close() wakeup landing between recvfrom() and
         # fd teardown exits cleanly instead of answering an empty datagram.
         while not _CLOSED.is_set():
             refresh_role_lease()
             try:
-                data, peer = sock.recvfrom(4096)
+                if use_srv_recv_into:
+                    nbytes, peer = sock.recvfrom_into(srv_buf)
+                    data = bytes(srv_view[:nbytes])
+                else:
+                    data, peer = sock.recvfrom(4096)
                 errors = 0
             except socket.timeout:
                 data, peer = None, None
@@ -2187,9 +2205,8 @@ def _main_claimed() -> int:
                         if gone:
                             log("socket closed; exiting")
                             break
+                        _arm_goodbye(goodbye({k: v for k, v in table.items() if k in miot_set}))
                         log("_miot-central published: production.host is a visible primary and this box is secondary")
-                if gate_open:
-                    _arm_goodbye(goodbye({k: v for k, v in table.items() if k in miot_set}))
             if data is None:
                 continue
             # RFC 6762 §8.4: a record that changed has to be announced, not

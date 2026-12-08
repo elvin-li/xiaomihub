@@ -95,6 +95,7 @@ _MAX_SAR_BYTES = 1024
 _MAX_SEG_SESSIONS = 32
 _MAX_MESH_DEVS = 256
 _MAX_MESH_PRODS = 64
+_MAX_RULES_PER_PROD = 256
 _MAX_UNPROV_DEVS = 64
 _UNPROV_TTL_S = 120.0
 _MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
@@ -133,7 +134,9 @@ def aes_cmac(key: bytes, msg: bytes) -> bytes:
     return c.finalize()
 
 
-def aes_ecb(key: bytes, block16: bytes, *, cipher_obj=None) -> bytes:
+def aes_ecb(key: bytes, block16: bytes, *, cipher_obj=None, encryptor_obj=None) -> bytes:
+    if encryptor_obj is not None and len(block16) == 16:
+        return encryptor_obj.update(block16)
     if cipher_obj is None:
         mod = _crypto()
         if mod is None:
@@ -209,8 +212,14 @@ def sar_encode(msg_type: int, payload: bytes, mtu: int = 23) -> list[bytes]:
     return chunks
 
 
+_ST_BEACON_IV = struct.Struct(">I")
+_ST_U16_BE = struct.Struct(">H")
+
+
 class ProxySarAssembler:
     """Reassemble incoming `0x2ADE` GATT Proxy SAR notifications."""
+
+    __slots__ = ("_msg_type", "_buf")
 
     def __init__(self) -> None:
         self._msg_type: int | None = None
@@ -231,7 +240,8 @@ class ProxySarAssembler:
             return mtype, body
         if sar == 0b01:
             self._msg_type = mtype
-            self._buf = bytearray(body)
+            self._buf.clear()
+            self._buf.extend(body)
             return None
         if self._msg_type != mtype:
             self.reset()
@@ -270,6 +280,7 @@ def encrypt_network_pdu(
     is_proxy_config: bool = False,
     aesccm_obj=None,
     ecb_cipher=None,
+    ecb_encryptor=None,
 ) -> bytes:
     """Encrypt & obfuscate a SIG Mesh Network PDU or Proxy Configuration PDU."""
     ctl_ttl = ((1 if ctl else 0) << 7) | (ttl & 0x7F)
@@ -292,9 +303,21 @@ def encrypt_network_pdu(
         aesccm_obj = mod[4](enc_key, tag_length=tag_len)
     enc_payload = aesccm_obj.encrypt(nonce, dst_b + transport_pdu, b"")
     priv_rand = enc_payload[:7].ljust(7, b"\x00")
-    pec = aes_ecb(priv_key, b"\x00\x00\x00\x00\x00" + iv_b + priv_rand, cipher_obj=ecb_cipher)
+    pec = aes_ecb(
+        priv_key,
+        b"\x00\x00\x00\x00\x00" + iv_b + priv_rand,
+        cipher_obj=ecb_cipher,
+        encryptor_obj=ecb_encryptor,
+    )
     hdr6 = bytes([ctl_ttl]) + seq_b + src_b
-    obf6 = bytes(a ^ b for a, b in zip(hdr6, pec[:6], strict=True))
+    obf6 = bytes((
+        hdr6[0] ^ pec[0],
+        hdr6[1] ^ pec[1],
+        hdr6[2] ^ pec[2],
+        hdr6[3] ^ pec[3],
+        hdr6[4] ^ pec[4],
+        hdr6[5] ^ pec[5],
+    ))
     ivi_nid = ((iv_index & 1) << 7) | (nid & 0x7F)
     return bytes([ivi_nid]) + obf6 + enc_payload
 
@@ -319,8 +342,10 @@ def decrypt_network_pdu(
     priv_key: bytes,
     iv_index: int,
     is_proxy_config: bool = False,
+    skip_ctl: bool = False,
     aesccm_obj=None,
     ecb_cipher=None,
+    ecb_encryptor=None,
 ) -> DecryptedNetworkPdu | None:
     """De-obfuscate & decrypt a SIG Mesh Network or Proxy Configuration PDU."""
     if len(pdu) < 14:
@@ -336,17 +361,31 @@ def decrypt_network_pdu(
     enc_payload = pdu[7:]
     if len(enc_payload) < 7:
         return None
-    if aesccm_obj is None or ecb_cipher is None:
+    if aesccm_obj is None or (ecb_cipher is None and ecb_encryptor is None):
         mod = _crypto()
         if mod is None:
             return None
         aesccm = mod[4]
     else:
         aesccm = None
-    pec = aes_ecb(priv_key, b"\x00\x00\x00\x00\x00" + iv_b + enc_payload[:7], cipher_obj=ecb_cipher)
-    hdr6 = bytes(a ^ b for a, b in zip(obf6, pec[:6], strict=True))
+    pec = aes_ecb(
+        priv_key,
+        b"\x00\x00\x00\x00\x00" + iv_b + enc_payload[:7],
+        cipher_obj=ecb_cipher,
+        encryptor_obj=ecb_encryptor,
+    )
+    hdr6 = bytes((
+        obf6[0] ^ pec[0],
+        obf6[1] ^ pec[1],
+        obf6[2] ^ pec[2],
+        obf6[3] ^ pec[3],
+        obf6[4] ^ pec[4],
+        obf6[5] ^ pec[5],
+    ))
     ctl_ttl = hdr6[0]
     ctl = bool(ctl_ttl & 0x80)
+    if skip_ctl and ctl and not is_proxy_config:
+        return None
     ttl = ctl_ttl & 0x7F
     seq_b = hdr6[1:4]
     src_b = hdr6[4:6]
@@ -888,6 +927,7 @@ class BleMeshProxyState:
         self.rules_by_pdid: dict[int, dict[tuple[int, int], MeshSpecRule]] = {}
         self.rules_by_notify: dict[tuple[int, int, str], MeshSpecRule] = {}
         self._ecb_cipher = None
+        self._ecb_enc = None
         self._enc_ccm4 = None
         self._enc_ccm8 = None
         self._app_ccm4 = None
@@ -941,6 +981,8 @@ class BleMeshProxyState:
             if prev.pri_address != pri or prev.ele_num != n_ele:
                 for off in range(prev.ele_num):
                     self.addr_to_dev.pop(prev.pri_address + off, None)
+            if norm_mac and prev.mac and prev.mac != norm_mac:
+                self.devices_by_mac.pop(prev.mac, None)
             prev.mac = norm_mac or prev.mac
             prev.pdid = pdid
             prev.pri_address = pri
@@ -1104,6 +1146,10 @@ class BleMeshProxyState:
                 index=max(0, index),
                 notify=notify or "C5",
             )
+            if (siid, piid) not in bucket and len(bucket) >= _MAX_RULES_PER_PROD:
+                evicted = bucket.pop(next(iter(bucket)), None)
+                if evicted is not None and evicted.notify != "C5":
+                    self.rules_by_notify.pop((pdid, evicted.index, evicted.notify), None)
             bucket[(siid, piid)] = rule
             if rule.notify != "C5":
                 self.rules_by_notify[(pdid, rule.index, rule.notify)] = rule
@@ -1179,6 +1225,12 @@ class BleMeshProxyState:
         if chunks:
             self.cmds_sent += 1
         return chunks
+
+    def build_indication_ack_tx(self, dst_addr: int, raw_params: bytes, *, mtu: int = 23) -> list[bytes]:
+        """Build encrypted GATT Proxy SAR chunks for `OP_MIOT_INDICATION_ACK` (`0xCF 8F 03`)."""
+        if not self.keys_ready or not raw_params or not (1 <= dst_addr <= 0x7FFF):
+            return []
+        return self.build_mesh_access_tx(dst_addr, OP_MIOT_INDICATION_ACK + bytes(raw_params[:8]), mtu=mtu)
 
     def resolve_decoded_event(self, evt: dict, now: float, wall_ts: int) -> tuple[MeshDevice | None, list[dict], dict | None]:
         """Map a decoded Mesh Access event into `(device, properties_changed_items, event_occured_params)`."""
@@ -1343,6 +1395,7 @@ class BleMeshProxyState:
         if mod is not None:
             _cmac, cipher_cls, algorithms, modes, aesccm = mod
             self._ecb_cipher = cipher_cls(algorithms.AES(self.priv_key), modes.ECB())
+            self._ecb_enc = self._ecb_cipher.encryptor()
             self._enc_ccm4 = aesccm(self.enc_key, tag_length=4)
             self._enc_ccm8 = aesccm(self.enc_key, tag_length=8)
             self._app_ccm4 = aesccm(self.app_key, tag_length=4)
@@ -1368,6 +1421,7 @@ class BleMeshProxyState:
             is_proxy_config=True,
             aesccm_obj=self._enc_ccm8,
             ecb_cipher=self._ecb_cipher,
+            ecb_encryptor=self._ecb_enc,
         )
         self.tx_pdus += 1
         return sar_encode(PROXY_MSG_CONFIG, net_pdu, mtu=mtu)
@@ -1410,6 +1464,7 @@ class BleMeshProxyState:
                 transport_pdu=lt_pdu,
                 aesccm_obj=self._enc_ccm4,
                 ecb_cipher=self._ecb_cipher,
+                ecb_encryptor=self._ecb_enc,
             )
             self.tx_pdus += 1
             chunks.extend(sar_encode(PROXY_MSG_NETWORK, net_pdu, mtu=mtu))
@@ -1437,6 +1492,7 @@ class BleMeshProxyState:
                 transport_pdu=lt_pdu,
                 aesccm_obj=self._enc_ccm4,
                 ecb_cipher=self._ecb_cipher,
+                ecb_encryptor=self._ecb_enc,
             )
             self.tx_pdus += 1
             chunks.extend(sar_encode(PROXY_MSG_NETWORK, net_pdu, mtu=mtu))
@@ -1462,7 +1518,7 @@ class BleMeshProxyState:
                 expected_auth = aes_cmac(self.beacon_key, payload[1:14])[:8]
                 if not hmac.compare_digest(expected_auth, payload[14:22]):
                     return []
-                beacon_iv = struct.unpack(">I", payload[10:14])[0]
+                beacon_iv = _ST_BEACON_IV.unpack_from(payload, 10)[0]
                 if self.iv_index <= beacon_iv <= self.iv_index + 42:
                     self.iv_index = beacon_iv
                     return [{"kind": "mesh_beacon", "iv_index": self.iv_index}]
@@ -1478,10 +1534,11 @@ class BleMeshProxyState:
                 is_proxy_config=True,
                 aesccm_obj=self._enc_ccm8,
                 ecb_cipher=self._ecb_cipher,
+                ecb_encryptor=self._ecb_enc,
             )
             if dec is not None and len(dec.transport_pdu) >= 4 and dec.transport_pdu[0] == PROXY_CFG_FILTER_STATUS:
                 ftype = dec.transport_pdu[1]
-                list_size = struct.unpack(">H", dec.transport_pdu[2:4])[0]
+                list_size = _ST_U16_BE.unpack_from(dec.transport_pdu, 2)[0]
                 return [{"kind": "proxy_filter_status", "filter_type": ftype, "list_size": list_size}]
             return []
 
@@ -1493,8 +1550,10 @@ class BleMeshProxyState:
             enc_key=self.enc_key,
             priv_key=self.priv_key,
             iv_index=self.iv_index,
+            skip_ctl=True,
             aesccm_obj=self._enc_ccm4,
             ecb_cipher=self._ecb_cipher,
+            ecb_encryptor=self._ecb_enc,
         )
         if dec is None or dec.ctl or not dec.transport_pdu:
             return []

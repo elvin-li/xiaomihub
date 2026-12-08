@@ -16,10 +16,13 @@ import socket
 import struct
 import sys
 import time
-from collections.abc import Awaitable, Callable, Iterator
+import functools
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Iterator
 
 _LIB_DIR = str(Path(__file__).resolve().parents[2] / "lib")
 if _LIB_DIR not in sys.path:
@@ -28,6 +31,7 @@ if _LIB_DIR not in sys.path:
 from loglimit import write_line  # noqa: E402
 
 _T = TypeVar("_T")
+_DC_SLOTS = {"slots": True} if sys.version_info >= (3, 10) else {}
 _TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
 _OFFLINE_ENVS = ("XH_OFFLINE", "XH_BLE_GATEWAY_OFFLINE")
 
@@ -136,6 +140,7 @@ def _configure_tcp_socket(writer: asyncio.StreamWriter) -> None:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
 
 
+@functools.lru_cache(maxsize=256)
 def mac_int_to_str(address: int) -> str:
     return int(address).to_bytes(6, "big").hex(":").upper()
 
@@ -147,7 +152,7 @@ def mac_str_to_int(mac: str) -> int:
     return int(clean, 16)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **_DC_SLOTS)
 class ParsedBleAdv:
     """Extracted Xiaomi (`0xFE95`) & SIG Mesh (`0x1828`) advertisement fields."""
 
@@ -525,13 +530,13 @@ def _decode_esphome_uuid(parts: list[int], short_uuid: int) -> str:
     return ""
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **_DC_SLOTS)
 class GattDescriptor:
     uuid: str
     handle: int
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **_DC_SLOTS)
 class GattCharacteristic:
     uuid: str
     handle: int
@@ -546,14 +551,14 @@ class GattCharacteristic:
         return 0
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **_DC_SLOTS)
 class GattService:
     uuid: str
     handle: int
     characteristics: list[GattCharacteristic] = field(default_factory=list)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **_DC_SLOTS)
 class EspHomeDeviceInfo:
     name: str = ""
     mac_address: str = ""
@@ -564,7 +569,7 @@ class EspHomeDeviceInfo:
     api_version_minor: int = 10
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **_DC_SLOTS)
 class EspHomeServiceDef:
     name: str
     key: int
@@ -634,19 +639,79 @@ def _parse_gatt_service(raw: bytes | memoryview) -> GattService:
 
 
 def _parse_raw_adv_msg(raw: bytes | memoryview) -> tuple[bool, ParsedBleAdv | None]:
+    mv = raw if isinstance(raw, memoryview) else memoryview(raw)
     addr = 0
     rssi = -75
     addr_type = 0
     data_mv: memoryview | None = None
-    for fnum, wtype, val in _pb_iter_views(raw):
-        if fnum == 1 and wtype == 0:
-            addr = int(val)  # type: ignore[arg-type]
-        elif fnum == 2 and wtype == 0:
-            rssi = pb_zigzag_decode(int(val))  # type: ignore[arg-type]
-        elif fnum == 3 and wtype == 0:
-            addr_type = int(val)  # type: ignore[arg-type]
-        elif fnum == 4 and wtype == 2:
-            data_mv = val  # type: ignore[assignment]
+    pos = 0
+    n = len(mv)
+    while pos < n:
+        # Inline varint tag decode
+        b = mv[pos]
+        pos += 1
+        if b < 0x80:
+            tag = b
+        else:
+            tag = b & 0x7F
+            shift = 7
+            while pos < n:
+                b = mv[pos]
+                pos += 1
+                tag |= (b & 0x7F) << shift
+                if b < 0x80:
+                    break
+                shift += 7
+                if shift > 63:
+                    raise ValueError("protobuf varint overflow")
+            else:
+                raise ValueError("truncated protobuf varint")
+        fnum = tag >> 3
+        wtype = tag & 0x07
+        if wtype == 0:
+            b = mv[pos] if pos < n else -1
+            if b < 0:
+                raise ValueError("truncated protobuf varint")
+            pos += 1
+            if b < 0x80:
+                val = b
+            else:
+                val = b & 0x7F
+                shift = 7
+                while pos < n:
+                    b = mv[pos]
+                    pos += 1
+                    val |= (b & 0x7F) << shift
+                    if b < 0x80:
+                        break
+                    shift += 7
+                    if shift > 63:
+                        raise ValueError("protobuf varint overflow")
+                else:
+                    raise ValueError("truncated protobuf varint")
+            if fnum == 1:
+                addr = val
+            elif fnum == 2:
+                rssi = (val >> 1) ^ -(val & 1)
+            elif fnum == 3:
+                addr_type = val
+        elif wtype == 1:
+            if pos + 8 > n:
+                break
+            pos += 8
+        elif wtype == 2:
+            length, pos = pb_decode_varint(mv, pos)
+            if pos + length > n:
+                break
+            if fnum == 4:
+                data_mv = mv[pos : pos + length]
+            pos += length
+        elif wtype == 5:
+            if pos + 4 > n:
+                break
+            pos += 4
+        else:
+            break
     if addr == 0:
         return False, None
     if data_mv is None:
@@ -920,7 +985,7 @@ class EspHomeProxyClient:
             shift += 7
         raise EspHomeApiError("plaintext varint overflow")
 
-    async def _read_frame(self) -> tuple[int, bytes]:
+    async def _read_frame(self) -> tuple[int, bytes | memoryview]:
         assert self._reader is not None
         if self._dec_cs is not None:
             ct = await self._read_noise_raw_frame()
@@ -928,7 +993,7 @@ class EspHomeProxyClient:
             if len(pt) < 4:
                 raise EspHomeApiError("truncated Noise message header")
             msg_type, msg_len = _ST_NOISE_DATA_HDR.unpack_from(pt, 0)
-            return msg_type, pt[4 : 4 + msg_len]
+            return msg_type, memoryview(pt)[4 : 4 + msg_len]
         hdr = await self._reader.readexactly(3)
         if hdr[0] == 0x01:
             raise EspHomeApiError("device requires Noise PSK")
@@ -1060,7 +1125,7 @@ class EspHomeProxyClient:
             self._pending_list_services.set_exception(exc)
         self._pending_list_services = None
 
-    def _dispatch_message(self, msg_type: int, payload: bytes) -> None:
+    def _dispatch_message(self, msg_type: int, payload: bytes | memoryview) -> None:
         if msg_type == MSG_PING_REQ:
             self._spawn_bg(self._send_control_reply(MSG_PING_RESP, b""), name=f"esphome-pong-{self.name}")
             return
@@ -1074,7 +1139,7 @@ class EspHomeProxyClient:
         if msg_type in self._pending_one:
             fut = self._pending_one.pop(msg_type)
             if not fut.done():
-                fut.set_result(payload)
+                fut.set_result(bytes(payload))
             return
 
         if msg_type == MSG_BLE_RAW_ADV_RESP:
@@ -1131,7 +1196,7 @@ class EspHomeProxyClient:
                     sname = bytes(val).decode("utf-8", errors="replace")  # type: ignore[arg-type]
                 elif fnum == 2 and wtype == 0:
                     skey = int(val)  # type: ignore[arg-type]
-            if sname:
+            if sname and (sname == "send_mesh_pdu" or len(self.services) < 32):
                 self.services[sname] = EspHomeServiceDef(name=sname, key=skey)
             return
 

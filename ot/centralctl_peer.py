@@ -301,12 +301,9 @@ def serve_forever(
     with _ACTIVE_LOCK:
         _ACTIVE_WAKE = wake
 
+    unbind_stop = lambda: None  # noqa: E731
     if stop is not _SHUTDOWN or threading.current_thread() is threading.main_thread():
-        def _wake_on_stop() -> None:
-            stop.wait()
-            wake.poke()
-
-        threading.Thread(target=_wake_on_stop, name="centralctl-stop-wake", daemon=True).start()
+        unbind_stop = wake_loop.bind_stop_wake(stop, wake.poke, name="centralctl-stop-wake")
     try:
         while not stop.is_set():
             try:
@@ -340,6 +337,7 @@ def serve_forever(
                 log("peer dropped; reconnecting")
                 stop.wait(reconnect)
     finally:
+        unbind_stop()
         with _ACTIVE_LOCK:
             if _ACTIVE_WAKE is wake:
                 _ACTIVE_WAKE = None

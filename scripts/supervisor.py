@@ -32,7 +32,7 @@ for _p in (ROOT / "lib", ROOT / "ot", ROOT / "lan", ROOT / "luci", ROOT):
         sys.path.insert(0, str(_p))
 
 from loglimit import LogFileCap as StderrLogCap, write_line as _write_line  # noqa: E402
-from net import tcp_splice  # noqa: E402
+from net import tcp_splice, wake_loop  # noqa: E402
 
 USAGE = """usage: supervisor.py   (takes no arguments)
 Unified single-process supervisor for XiaomiHub."""
@@ -159,7 +159,7 @@ class UdpLanRelay:
             last_prune = time.monotonic()
             sel.register(sock, selectors.EVENT_READ, data=None)
             sel.register(self._wake_r, selectors.EVENT_READ, data="wake")
-            rx_buf = bytearray(65536)
+            rx_buf = bytearray(4096)
             rx_view = memoryview(rx_buf)
             while not stop.is_set():
                 wait_s = 15.0 if self._peers else None
@@ -313,7 +313,7 @@ class CentralTcpSplice:
                 nodelay=True,
                 abort_on_eof=True,
                 join_timeout=2.0,
-                buf_size=65536,
+                buf_size=16384,
                 close_sockets=False,
             )
         except OSError:
@@ -567,17 +567,14 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
     except (ValueError, RuntimeError):
         pass
 
-    import central_pack_runtime  # noqa: E402
-    import ha_mqtt  # noqa: E402
     import hubconf  # noqa: E402
     import lanplane  # noqa: E402
     import luci_shim  # noqa: E402
     import ot.run as ot_run  # noqa: E402
-    import unihome_link  # noqa: E402
 
     linux_host_mode = (os.environ.get("XH_LINUX_HOST_MODE") or "").strip().lower() in _TRUE_FLAGS
 
-    stop = threading.Event()
+    stop: threading.Event = wake_loop.WakeableEvent()
     failed = threading.Event()
 
     def _on_sig(_signum, _frame) -> None:
@@ -589,10 +586,16 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
         except ValueError:
             pass
 
+    def _close_if_loaded(mod_name: str) -> None:
+        mod = sys.modules.get(mod_name)
+        close_fn = getattr(mod, "close", None) if mod is not None else None
+        if callable(close_fn):
+            close_fn()
+
     closers: list = [
         luci_shim.close,
-        ha_mqtt.close,
-        unihome_link.close,
+        lambda: _close_if_loaded("ha_mqtt"),
+        lambda: _close_if_loaded("unihome_link"),
     ]
     threads: list[threading.Thread] = []
     started_threads: list[threading.Thread] = []
@@ -773,9 +776,11 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
 
         _bcfg = _ble_cfg.load_config()
         _off_pri = bool(_bcfg.get("offline_mode") and _bcfg.get("offline_standalone_primary"))
-        pack_active = (ot_run.vendor_ot_wanted() or _off_pri) and central_pack_runtime.is_available(
-            allow_offline_primary=_off_pri
-        )
+        pack_active = False
+        if ot_run.vendor_ot_wanted() or _off_pri:
+            import central_pack_runtime  # noqa: E402
+
+            pack_active = central_pack_runtime.is_available(allow_offline_primary=_off_pri)
         if pack_active:
             import dnssd_bridge  # noqa: E402  (only a running pack needs it)
 
@@ -861,23 +866,28 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
                     )
                 )
 
-        # 6. In-container OTA rootfs swap watcher (Linux Docker / HAOS only)
+        # 6. In-container OTA rootfs swap watcher (Linux Docker / HAOS only; lazy-imports tarfile/ota on request)
         want_ota = (os.environ.get("XH_OTA_APPLY") or "1").strip().lower() in _TRUE_FLAGS
         if linux_host_mode and want_ota:
-            import linux_ota_apply  # noqa: E402
-
             data_dir = Path((os.environ.get("XH_DATA_DIR") or "/data").strip() or "/data")
             rootfs_dir = Path((os.environ.get("XH_MIOT_ROOTFS") or str(data_dir / "miot_rootfs")).strip())
             ext_raw = (os.environ.get("EXTERNAL_DIR") or "").strip()
             ext_dir = Path(ext_raw) if ext_raw else (data_dir / "external")
+
+            def _watch_ota_lazy() -> None:
+                ota_req = ext_dir / "ota-apply.request"
+                while not stop.is_set():
+                    if ota_req.exists() or ota_req.is_symlink():
+                        import linux_ota_apply  # noqa: E402
+
+                        linux_ota_apply.watch_forever(stop, data_dir, rootfs_dir, ext_dir)
+                        return
+                    stop.wait(15.0)
+
             threads.append(
                 threading.Thread(
                     target=_run_worker,
-                    args=(
-                        lambda: linux_ota_apply.watch_forever(stop, data_dir, rootfs_dir, ext_dir),
-                        "linux_ota_apply",
-                        stop,
-                    ),
+                    args=(_watch_ota_lazy, "linux_ota_apply", stop),
                     name="linux_ota_apply",
                     daemon=True,
                 )
@@ -916,22 +926,36 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
             )
             log("ble_gateway watcher started (standard BLE default ON; Mesh 2.0 default OFF, configurable on :18088)")
             if linux_host_mode:
-                import ble_scanner  # noqa: E402
+                def _serve_ble_scanner_lazy() -> int:
+                    while not stop.is_set():
+                        cur = _ble_cfg.load_config()
+                        if cur.get("enabled") or cur.get("mesh_enabled"):
+                            import ble_scanner  # noqa: E402
+
+                            return ble_scanner.serve_forever(stop)
+                        stop.wait(5.0)
+                    return 0
 
                 threads.append(
                     threading.Thread(
                         target=_run_worker,
-                        args=(lambda: ble_scanner.serve_forever(stop), "ble_scanner", stop),
+                        args=(_serve_ble_scanner_lazy, "ble_scanner", stop),
                         name="ble_scanner",
                         daemon=True,
                     )
                 )
 
+        try:
+            gc.set_threshold(5000, 20, 20)
+        except (ValueError, AttributeError):
+            pass
         for t in threads:
             t.start()
-        gc.collect()
-        if hasattr(gc, "freeze"):
-            gc.freeze()
+        # Let worker threads finish binding & singleton setup before freezing permanent objects.
+        if not stop.wait(2.5):
+            gc.collect()
+            if hasattr(gc, "freeze"):
+                gc.freeze()
 
         # Block with zero polling wakeups until SIGTERM/SIGINT or fatal worker exit.
         stop.wait()

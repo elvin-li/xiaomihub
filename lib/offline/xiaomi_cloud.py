@@ -84,6 +84,17 @@ _UA_UPPER = string.ascii_uppercase
 
 _SESSION_LOCK = threading.Lock()
 _QR_SESSIONS: dict[str, dict[str, object]] = {}
+_SHARED_TLS_CTX: ssl.SSLContext | None = None
+
+
+def _shared_tls_context() -> ssl.SSLContext:
+    global _SHARED_TLS_CTX
+    ctx = _SHARED_TLS_CTX
+    if ctx is None:
+        ctx = ssl.create_default_context()
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        _SHARED_TLS_CTX = ctx
+    return ctx
 
 
 def _is_env_offline() -> bool:
@@ -359,8 +370,7 @@ class _CloudOpener:
     def __init__(self) -> None:
         self._jar = http.cookiejar.CookieJar()
         self._captured_tokens: list[str] = []
-        ctx = ssl.create_default_context()
-        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx = _shared_tls_context()
         captured = self._captured_tokens
 
         class _SafeRedirect(urllib.request.HTTPRedirectHandler):
@@ -558,7 +568,7 @@ def _rc4_signed_post(
         resp_text = resp_text[len("&&&START&&&") :].strip()
     if resp_text.startswith("{"):
         return json.loads(resp_text)
-    dec = _rc4_stream(snonce).crypt(base64.b64decode(resp_text))
+    dec = base_rc4.crypt(base64.b64decode(resp_text))
     dec_text = dec.decode("utf-8", "replace").strip()
     if dec_text.startswith("&&&START&&&"):
         dec_text = dec_text[len("&&&START&&&") :].strip()
@@ -815,7 +825,9 @@ def poll_qr_and_sync(
         return {"code": 0, "status": "waiting"}
 
     with _SESSION_LOCK:
-        _QR_SESSIONS.pop(sid, None)
+        removed = _QR_SESSIONS.pop(sid, None)
+    if isinstance(removed, dict):
+        removed.pop("opener", None)
 
     service_token = ""
     try:

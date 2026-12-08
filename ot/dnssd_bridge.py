@@ -72,6 +72,7 @@ FLAGS_ADD = 0x2
 _MAX_PAYLOAD = 16 * 1024
 _MAX_CLIENTS = 16
 _PEER_POLL_S = 2.0
+_MAX_CLIENT_BROWSERS = 64
 _MAX_OUT = 256 * 1024  # queued reply bytes per client before it is dropped as a non-reader
 _STALL_S = 2.0  # how long a client may leave a reply unread, or hold back the last byte of a request
 
@@ -558,6 +559,8 @@ class DnssdBridgeServer:
             regtype, pos = _get_cstr(body, pos)
             domain, pos = _get_cstr(body, pos)
             self._refresh_peers(force=True)
+            if ctx not in client.browsers and len(client.browsers) >= _MAX_CLIENT_BROWSERS:
+                client.browsers.pop(next(iter(client.browsers)), None)
             sub = _BrowseSub(ctx=ctx, regtype=regtype, domain=domain or "local.")
             client.browsers[ctx] = sub
             return self._push_browse_deltas(client, sub)

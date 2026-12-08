@@ -93,10 +93,16 @@ from net import tcp_splice, wake_loop  # noqa: E402
 
 _WAKE_TLS = threading.local()
 
-try:
-    from ot import cloud_bind  # noqa: E402
-except ImportError:
-    import cloud_bind  # noqa: E402
+
+def __getattr__(name: str):
+    if name == "cloud_bind":
+        try:
+            from ot import cloud_bind  # noqa: E402
+        except ImportError:
+            import cloud_bind  # noqa: E402
+        globals()["cloud_bind"] = cloud_bind
+        return cloud_bind
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _dotted_quad(value) -> str:
@@ -378,7 +384,7 @@ class HelperSession:
 
     def __init__(self, store: IdentityStore, bind=None):
         self.store = store
-        self._bind = bind if bind is not None else cloud_bind.try_bind
+        self._bind = bind
         self._bind_attempted = False
         self._cloud_connected = False
         self._prod_logged = False
@@ -444,8 +450,9 @@ class HelperSession:
         key_ok = isinstance(key, str) and bool(key.strip())
         if uid_ok and key_ok:
             self._bind_attempted = True
+            bind_fn = self._bind if self._bind is not None else __getattr__("cloud_bind").try_bind
             try:
-                self._bind(self.store)
+                bind_fn(self.store)
             except Exception as exc:
                 log(
                     f"bind failed: {type(exc).__name__}: {_safe(str(exc), 200)}",
@@ -823,11 +830,21 @@ def serve_forever(
     timeout = _handshake_timeout() if timeout is None else float(timeout)
     stop = shutdown if shutdown is not None else _SHUTDOWN
     session = HelperSession(store, bind=bind)
-    threading.Thread(
-        target=_bind_timer, args=(session, stop), name="cloud-bind-timer", daemon=True
-    ).start()
+    already_bound = False
+    if bind is None:
+        try:
+            already_bound = bool(store.dinfo().get("bound"))
+        except Exception:
+            already_bound = False
+    if not already_bound:
+        threading.Thread(
+            target=_bind_timer, args=(session, stop), name="cloud-bind-timer", daemon=True
+        ).start()
+    else:
+        session._bind_attempted = True
     attempts = 0
     idle_rounds = 0
+    reconn_s = _RECONNECT_SLEEP
     logged = False
     need_ready = False
     global _ACTIVE_WAKE
@@ -835,12 +852,9 @@ def serve_forever(
     with _WAKE_LOCK:
         _ACTIVE_WAKE = wake
 
+    unbind_stop = lambda: None  # noqa: E731
     if stop is not _SHUTDOWN or threading.current_thread() is threading.main_thread():
-        def _wake_on_stop() -> None:
-            stop.wait()
-            wake.poke()
-
-        threading.Thread(target=_wake_on_stop, name="helper-stop-wake", daemon=True).start()
+        unbind_stop = wake_loop.bind_stop_wake(stop, wake.poke, name="helper-stop-wake")
     _WAKE_TLS.wake = wake
     try:
         try:
@@ -863,7 +877,9 @@ def serve_forever(
                     log("helper_ready sent", store)
                     need_ready = False
                 except (OSError, socket.timeout):
-                    stop.wait(_RECONNECT_SLEEP)
+                    stop.wait(reconn_s)
+                    if reconn_s >= 0.5:
+                        reconn_s = min(30.0, reconn_s * 2.0)
                     continue
             try:
                 req = recv_request(host, port, timeout, shutdown=stop)
@@ -872,7 +888,9 @@ def serve_forever(
                     need_ready = True
                 else:
                     attempts += 1
-                stop.wait(_RECONNECT_SLEEP)
+                stop.wait(reconn_s)
+                if reconn_s >= 0.5:
+                    reconn_s = min(30.0, reconn_s * 2.0)
                 continue
             if req is None:
                 if stop.is_set():
@@ -881,10 +899,13 @@ def serve_forever(
                     need_ready = True
                 else:
                     attempts += 1
-                stop.wait(_RECONNECT_SLEEP)
+                stop.wait(reconn_s)
+                if reconn_s >= 0.5:
+                    reconn_s = min(30.0, reconn_s * 2.0)
                 continue
             attempts = 0
             idle_rounds = 0
+            reconn_s = _RECONNECT_SLEEP
             if not logged:
                 log(f"connected {host}:{port}", store)
                 logged = True
@@ -895,8 +916,11 @@ def serve_forever(
                 send_reply(host, port, resp, timeout)
             except (OSError, socket.timeout, ValueError) as exc:
                 log(f"send_line failed: {type(exc).__name__}", store)
-                stop.wait(_RECONNECT_SLEEP)
+                stop.wait(reconn_s)
+                if reconn_s >= 0.5:
+                    reconn_s = min(30.0, reconn_s * 2.0)
     finally:
+        unbind_stop()
         with _WAKE_LOCK:
             if _ACTIVE_WAKE is wake:
                 _ACTIVE_WAKE = None

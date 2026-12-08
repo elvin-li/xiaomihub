@@ -6,7 +6,9 @@ LABEL org.opencontainers.image.title="XiaomiHub" \
       org.opencontainers.image.source="https://github.com/elvin-li/xiaomihub" \
       org.opencontainers.image.licenses="LicenseRef-XiaomiHub-NonCommercial-NoDerivatives"
 
-ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONOPTIMIZE=2 \
+    MALLOC_ARENA_MAX=2
 
 # Native musl Alpine runtime (~27 MB pure-native; ~95 MB PSS with full de-shelled central_software_pack).
 # Install qemu-arm only on non-armv7 hosts so on-demand vendor armv7 OTA works;
@@ -25,6 +27,7 @@ RUN apk add --no-cache \
               /usr/lib/python3*/idlelib /usr/lib/python3*/tkinter /usr/lib/python3*/turtledemo \
               /usr/lib/python3*/ensurepip /usr/lib/python3*/lib2to3 \
               /usr/share/man /usr/share/doc /usr/share/info \
+    && PYTHONDONTWRITEBYTECODE= python3 -OO -m compileall -q -f /usr/lib/python3* \
     && mkdir -p /app /data /.tools
 
 WORKDIR /app
@@ -38,8 +41,9 @@ COPY mesh/ /app/mesh/
 COPY ot/ /app/ot/
 COPY scripts/ /app/scripts/
 
-# Wire persistent /data symlinks and executable entrypoints.
-RUN chmod +x /app/scripts/docker-entrypoint.sh /app/scripts/supervisor.py /app/scripts/apple_supervisor.py \
+# Wire persistent /data symlinks, executable entrypoints, and precompiled -OO bytecode.
+RUN chmod +x /app/scripts/docker-entrypoint.sh /app/scripts/supervisor.py \
+    && PYTHONDONTWRITEBYTECODE= python3 -OO -m compileall -q -f /app/lib /app/lan /app/luci /app/mesh /app/ot /app/scripts \
     && rm -rf /app/data /app/identity /app/external \
     && ln -s /data /app/data \
     && ln -s /data/identity /app/identity \
@@ -47,7 +51,7 @@ RUN chmod +x /app/scripts/docker-entrypoint.sh /app/scripts/supervisor.py /app/s
 
 VOLUME ["/data"]
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD wget -q -T 3 -O /dev/null "http://127.0.0.1:${LUCI_PORT:-18088}/cgi-bin/luci/api/xqsystem/init_info" || exit 1
+HEALTHCHECK --interval=60s --timeout=5s --start-period=15s --retries=3 \
+  CMD wget -q -T 3 -O /dev/null "http://127.0.0.1:${XH_LUCI_PORT:-${LUCI_PORT:-18088}}/cgi-bin/luci/api/xqsystem/init_info" || exit 1
 
 ENTRYPOINT ["/app/scripts/docker-entrypoint.sh"]

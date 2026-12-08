@@ -10,7 +10,7 @@ COPY ot/ /tmp/prune/ot/
 COPY lib/ /tmp/prune/lib/
 
 RUN tar -xf /tmp/armv7_image.tar -C /opt/miot_rootfs \
-    && PYTHONPATH=/tmp/prune/ot:/tmp/prune/lib python3 -c "from pathlib import Path; import linux_ota_apply as m; n = m.prune_miot_rootfs(Path('/opt/miot_rootfs')); print(f'pruned {n} unused entries from /opt/miot_rootfs')"
+    && PYTHONPATH=/tmp/prune/ot:/tmp/prune/lib python3 -c "from pathlib import Path; import linux_ota_apply as m; p = Path('/opt/miot_rootfs'); n = m.prune_miot_rootfs(p); s = m.patch_rootfs_shebangs(p); print(f'pruned {n} unused entries, patched {s} shebangs in /opt/miot_rootfs')"
 
 # Stage 2: runtime image (~95 MB PSS with full de-shelled central_software_pack).
 FROM public.ecr.aws/docker/library/alpine:3.20
@@ -31,6 +31,7 @@ RUN apk add --no-cache \
               /usr/lib/python3*/idlelib /usr/lib/python3*/tkinter /usr/lib/python3*/turtledemo \
               /usr/lib/python3*/ensurepip /usr/lib/python3*/lib2to3 \
               /usr/share/man /usr/share/doc /usr/share/info \
+    && PYTHONDONTWRITEBYTECODE= python3 -OO -m compileall -q -f /usr/lib/python3* \
     && mkdir -p /opt/miot_rootfs /work /.tools/miio
 
 COPY --from=rootfs-prune /opt/miot_rootfs /opt/miot_rootfs

@@ -1639,5 +1639,65 @@ class GatewayBatchRegressionTests(unittest.TestCase):
         self.assertEqual([r["method"] for r in st.ingest_frame(f4, now=171.0, wall_ts=1700000171)], ["_async.ble_event"])
 
 
+class BinaryDatagramAndMeshIndicationAckTests(unittest.TestCase):
+    KEY = "00112233445566778899aabbccddeeff"
+
+    def test_binary_0x95_udp_datagram_embedded_and_fallback_mac(self) -> None:
+        svc_with_mac = struct.pack("<HHB", 0x0050, 2038, 9) + bytes.fromhex("060504030201") + struct.pack("<HBB", 0x100A, 1, 90)
+        dgram1 = struct.pack("<BBbH", 0x95, 0x01, -63, 2038) + b"\x00" * 6 + svc_with_mac
+        f1 = bg.decode_udp_datagram(memoryview(dgram1))
+        assert f1 is not None
+        self.assertEqual((f1.mac, f1.pdid, f1.rssi, f1.frame_cnt), ("01:02:03:04:05:06", 2038, -63, 9))
+
+        svc_no_mac = struct.pack("<HHB", 0x0040, 1371, 12) + struct.pack("<HBB", 0x100A, 1, 77)
+        dgram2 = struct.pack("<BBbH", 0x95, 0x01, -71, 1371) + bytes.fromhex("aabbccddeeff") + svc_no_mac
+        f2 = bg.decode_udp_datagram(memoryview(dgram2))
+        assert f2 is not None
+        self.assertEqual((f2.mac, f2.pdid, f2.rssi, f2.frame_cnt), ("AA:BB:CC:DD:EE:FF", 1371, -71, 12))
+
+    @unittest.skipUnless(_HAS_CRYPTO, "cryptography not installed")
+    def test_mesh_indication_0xce_queues_0xcf_ack_only_when_writable(self) -> None:
+        ctl_doc = {
+            "primary_netkey": {"key": self.KEY, "id": 0},
+            "ctl_appkey": {"key": self.KEY, "id": 0},
+            "iv_index": 0,
+            "uni_address": 1,
+        }
+        gw = bg.BleGatewayState(local_did="100000001")
+        gw.mesh_enabled = True
+        self.assertTrue(gw.mesh.load_ctl_info(ctl_doc, seq_seed=10))
+        gw.mesh.proxy_connected = True
+        gw.mesh.register_device(
+            {"did": "200000555", "mac": "AA:BB:CC:11:22:33", "pdid": 6657, "pri_address": 0x0120, "ele_num": 1},
+            now=10.0,
+        )
+
+        node = bmp.BleMeshProxyState()
+        self.assertTrue(node.load_ctl_info({**ctl_doc, "uni_address": 0x0120}, seq_seed=50))
+        ind_params = bytes([2, 1, 1, 0, 0, 0, 0x2A, bmp.MIOT_TYPE_BOOL])
+        rx_chunks = node.build_mesh_access_tx(0x0001, bmp.OP_MIOT_INDICATION + ind_params, mtu=69)
+        for ch in rx_chunks:
+            gw.handle_scanner_proxy_msg({"op": "proxy_rx", "chunk": ch.hex()}, now=12.0, wall_ts=1700000012)
+        self.assertTrue(gw.pending_proxy_tx)
+
+        # Decode the queued ACK chunk from node side and confirm OP_MIOT_INDICATION_ACK + ind_params
+        ack_chunks = gw.pending_proxy_tx[:]
+        gw.pending_proxy_tx.clear()
+        decoded_evts = []
+        for ch in ack_chunks:
+            decoded_evts.extend(node.ingest_proxy_chunk(ch))
+        self.assertEqual(len(decoded_evts), 1)
+        self.assertEqual(decoded_evts[0]["opcode"], bmp.OP_MIOT_INDICATION_ACK.hex())
+        self.assertEqual(decoded_evts[0]["data_hex"], ind_params.hex())
+
+        # In central_slave mode (central_bt_role=2), no duplicate 0xCF ACK is queued
+        gw.central_bt_connected = True
+        gw.central_bt_role = 2
+        rx_chunks2 = node.build_mesh_access_tx(0x0001, bmp.OP_MIOT_INDICATION + ind_params, mtu=69)
+        for ch in rx_chunks2:
+            gw.handle_scanner_proxy_msg({"op": "proxy_rx", "chunk": ch.hex()}, now=13.0, wall_ts=1700000013)
+        self.assertEqual(gw.pending_proxy_tx, [])
+
+
 if __name__ == "__main__":
     unittest.main()

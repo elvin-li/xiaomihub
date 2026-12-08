@@ -9,6 +9,79 @@ import socket
 import threading
 
 
+class WakeableEvent(threading.Event):
+    """``threading.Event`` that runs non-blocking wake callbacks on ``set()``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._cb_lock = threading.Lock()
+        self._cbs: set = set()
+
+    def add_wake(self, cb) -> None:
+        fire = False
+        with self._cb_lock:
+            if self.is_set():
+                fire = True
+            else:
+                self._cbs.add(cb)
+        if fire:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def remove_wake(self, cb) -> None:
+        with self._cb_lock:
+            self._cbs.discard(cb)
+
+    def set(self) -> None:
+        super().set()
+        with self._cb_lock:
+            cbs = tuple(self._cbs)
+        for cb in cbs:
+            try:
+                cb()
+            except Exception:
+                pass
+
+
+def bind_stop_wake(
+    stop: threading.Event | None,
+    wake_cb,
+    *,
+    name: str = "stop-wake",
+    recheck_s: float = 30.0,
+):
+    """Wake ``wake_cb`` when ``stop`` is set without leaking threads.
+
+    Uses zero threads when ``stop`` supports ``add_wake``/``remove_wake``
+    (``WakeableEvent``); falls back to a bounded daemon thread for plain
+    ``threading.Event`` callers in unit tests and stops it when the returned
+    unbind callable runs.
+    """
+    if stop is None:
+        return lambda: None
+    add_fn = getattr(stop, "add_wake", None)
+    rem_fn = getattr(stop, "remove_wake", None)
+    if callable(add_fn) and callable(rem_fn):
+        add_fn(wake_cb)
+        return lambda: rem_fn(wake_cb)
+    done = threading.Event()
+
+    def _watch() -> None:
+        while not done.is_set():
+            if stop.wait(recheck_s):
+                if not done.is_set():
+                    try:
+                        wake_cb()
+                    except Exception:
+                        pass
+                return
+
+    threading.Thread(target=_watch, name=name, daemon=True).start()
+    return done.set
+
+
 class WakePipe:
     """Thread-safe non-blocking socketpair for waking a ``select()`` loop."""
 
@@ -130,6 +203,12 @@ class WakeableHTTPServerMixin:
             except Exception:
                 pass
             self._serve_done.set()
+
+    def request_stop(self) -> None:
+        """Signal ``serve_forever`` to stop without blocking the caller."""
+        with self._wake_lock:
+            self._stop_ev.set()
+        self._poke_wake()
 
     def shutdown(self) -> None:
         with self._wake_lock:

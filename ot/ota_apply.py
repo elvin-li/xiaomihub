@@ -309,6 +309,15 @@ def compose_recreate(
 
 def read_request(path: Path) -> dict | None:
     try:
+        st = path.lstat()
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None
+    if st.st_size > _MAX_REQUEST:
+        log(f"{path.name} over {_MAX_REQUEST} bytes; ignoring")
+        return None
+    try:
         raw = _read_capped_bytes(path, _MAX_REQUEST)
     except FileNotFoundError:
         return None
@@ -318,12 +327,6 @@ def read_request(path: Path) -> dict | None:
         log(f"cannot read {path}: {exc}")
         return None
     if raw is None:
-        try:
-            st = path.lstat()
-            if stat.S_ISREG(st.st_mode) and st.st_size > _MAX_REQUEST:
-                log(f"{path.name} over {_MAX_REQUEST} bytes; ignoring")
-        except OSError:
-            pass
         return None
     try:
         msg = json.loads(raw.decode("utf-8"))

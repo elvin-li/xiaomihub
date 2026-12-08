@@ -24,7 +24,6 @@ import collections
 import faulthandler
 import os
 import re
-import select
 import selectors
 import socket
 import stat
@@ -104,16 +103,19 @@ def is_important(line: str) -> bool:
     """True for a line that must outlive a restart (see the module docstring)."""
     if not line:
         return False
-    m = _ACCESS_RE.search(line)
-    if m:
-        code = m.group(1)
-        return code[0] == "5" or code in ("401", "403")
-    text = _COUNTER_RE.sub(" ", _DEMOTED_RE.sub(" ", line.lower()))
-    if _ROUTINE_RE.match(text):
+    if " HTTP/" in line:
+        m = _ACCESS_RE.search(line)
+        if m:
+            code = m.group(1)
+            return code[0] == "5" or code in ("401", "403")
+    low = line.lower()
+    if "=" in low:
+        low = _COUNTER_RE.sub(" ", _DEMOTED_RE.sub(" ", low))
+    if "keepalive" in low and _ROUTINE_RE.match(low):
         # An ack line may still carry a real problem word outside the counters.
-        rest = _ROUTINE_RE.sub(" ", text, count=1)
+        rest = _ROUTINE_RE.sub(" ", low, count=1)
         return _MARKER_RE.search(rest) is not None
-    return _MARKER_RE.search(text) is not None or _OTA_RE.search(text) is not None
+    return _MARKER_RE.search(low) is not None or _OTA_RE.search(low) is not None
 
 
 def _clip(line: str) -> str:
@@ -203,10 +205,35 @@ class _DiskLog:
                 return
         if fd_st.st_size <= self.cap:
             return
-        try:
-            os.replace(self.path, self.path + ".1")
-        except OSError:
-            return
+        rot = self.path + ".1"
+        if fd_st.st_size > self.cap * 2:
+            # Oversized pre-existing log from before cap or burst: keep newest tail.
+            try:
+                with open(self.path, "rb") as rf:
+                    rf.seek(max(0, fd_st.st_size - self.cap))
+                    tail = rf.read(self.cap)
+                nl = tail.find(b"\n")
+                if nl >= 0 and nl + 1 < len(tail):
+                    tail = tail[nl + 1 :]
+                tmp_rot = self.path + ".rot.tmp"
+                fd_r = os.open(tmp_rot, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+                try:
+                    os.write(fd_r, tail)
+                finally:
+                    os.close(fd_r)
+                os.replace(tmp_rot, rot)
+                fd_t = os.open(self.path, os.O_WRONLY | os.O_TRUNC, 0o644)
+                os.close(fd_t)
+            except OSError:
+                try:
+                    os.replace(self.path, rot)
+                except OSError:
+                    return
+        else:
+            try:
+                os.replace(self.path, rot)
+            except OSError:
+                return
         old, self._fd = self._fd, -1
         try:
             os.close(old)
@@ -529,7 +556,7 @@ class LineRing:
 class _Client:
     """One socket client; a bounded queue so a slow reader costs logging nothing."""
 
-    __slots__ = ("conn", "ring", "_q", "_cv", "_dead")
+    __slots__ = ("conn", "ring", "_q", "_cv", "_dead", "_wake")
 
     def __init__(self, conn: socket.socket, ring: LineRing) -> None:
         self.conn = conn
@@ -537,28 +564,26 @@ class _Client:
         self._q = collections.deque(maxlen=_CLIENT_QUEUE_MAX)
         self._cv = threading.Condition()
         self._dead = False
+        self._wake = wake_loop.WakePipe()
 
     def offer(self, line: str) -> None:
         with self._cv:
             if self._dead:
                 return
+            was_empty = not self._q
             self._q.append(line)
             self._cv.notify()
+        if was_empty:
+            self._wake.poke()
 
     def kill(self) -> None:
         with self._cv:
             self._dead = True
             self._cv.notify_all()
-
-    def _peer_gone(self) -> bool:
-        """True once the client closed its end (it never sends after its command)."""
-        try:
-            r, _, _ = select.select([self.conn], [], [], 0)
-            return bool(r) and not self.conn.recv(64)
-        except (OSError, ValueError):
-            return True
+        self._wake.poke()
 
     def run(self) -> None:
+        sel = None
         try:
             try:
                 self.conn.settimeout(2.0)
@@ -576,23 +601,43 @@ class _Client:
                 self.conn.settimeout(_CLIENT_SEND_TIMEOUT_S)
                 for i in range(0, len(backlog), 128):
                     self.conn.sendall("".join(backlog[i : i + 128]).encode("utf-8", "backslashreplace"))
+                if follow:
+                    sel = selectors.DefaultSelector()
+                    sel.register(self.conn, selectors.EVENT_READ, data="conn")
+                    if self._wake.r is not None:
+                        sel.register(self._wake.r, selectors.EVENT_READ, data="wake")
                 while follow:
                     with self._cv:
-                        if not self._q and not self._dead:
-                            self._cv.wait(1.0)
                         if self._dead:
                             return
-                        if not self._q:
-                            if self._peer_gone():
-                                return
-                            continue
-                        batch = list(self._q)
-                        self._q.clear()
+                        if self._q:
+                            batch = list(self._q)
+                            self._q.clear()
+                        else:
+                            batch = []
+                    if not batch:
+                        events = sel.select(timeout=60.0 if self._wake.r is not None else 1.0)
+                        for key, _ in events:
+                            if key.data == "wake":
+                                self._wake.drain()
+                            elif key.data == "conn":
+                                try:
+                                    if not self.conn.recv(64):
+                                        return
+                                except (OSError, ValueError):
+                                    return
+                        continue
                     for ln in batch:
                         self.conn.sendall(ln.encode("utf-8", "backslashreplace"))
             except (OSError, ValueError):
                 return  # a client that does not read is dropped
         finally:
+            if sel is not None:
+                try:
+                    sel.close()
+                except Exception:
+                    pass
+            self._wake.close()
             self.ring.unsubscribe(self)
             try:
                 self.conn.close()

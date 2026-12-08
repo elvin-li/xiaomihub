@@ -680,6 +680,44 @@ class BleGatewayState:
         self.pending_scanner_ops: list[dict] = []
         self.seq_watermark_path: Path | None = None
         self._seq_persisted: tuple[int, int] | None = None
+        self._last_unprov_prune: float = 0.0
+        self._learned_ctl: dict | None = None
+        self._learned_ble_devs: list[dict] = []
+        self._learned_ble_prods: list[dict] = []
+        self._learned_mesh_devs: list[dict] = []
+        self._learned_mesh_rules: list[dict] = []
+        self._last_learned_flush: float = 0.0
+
+    def flush_learned(self, now: float, *, force: bool = False) -> None:
+        if not force and (now - self._last_learned_flush) < 20.0:
+            return
+        if not any(
+            (
+                self._learned_ctl,
+                self._learned_ble_devs,
+                self._learned_ble_prods,
+                self._learned_mesh_devs,
+                self._learned_mesh_rules,
+            )
+        ):
+            return
+        self._last_learned_flush = now
+        ctl, self._learned_ctl = self._learned_ctl, None
+        ble_devs, self._learned_ble_devs = self._learned_ble_devs, []
+        ble_prods, self._learned_ble_prods = self._learned_ble_prods, []
+        mesh_devs, self._learned_mesh_devs = self._learned_mesh_devs, []
+        mesh_rules, self._learned_mesh_rules = self._learned_mesh_rules, []
+        try:
+            if offline_store.persist_learned_batch(
+                mesh_ctl=ctl,
+                ble_devs=ble_devs or None,
+                ble_prods=ble_prods or None,
+                mesh_devs=mesh_devs or None,
+                mesh_rules=mesh_rules or None,
+            ):
+                self._offline_sig = self._combined_offline_sig()
+        except OSError:
+            pass
 
     def _load_seq_watermark(self) -> tuple[int, int] | None:
         p = self.seq_watermark_path
@@ -964,7 +1002,7 @@ class BleGatewayState:
             sig = offline_store._stat_sig(eff_path)
             if sig is not None and sig[0] != -1:
                 self._bt_rpc_db_sig = (sig[1], sig[2])
-        merged = offline_store.load_merged_offline_state(db_path=db_path, bundle_path=bundle_path)
+        merged = offline_store.load_mesh_cache_only(db_path=db_path, bundle_path=bundle_path)
         mesh_added = self._preload_mesh_nodes_and_rules(now, merged)
         if mesh_added > 0:
             log(f"preloaded {mesh_added} cached BLE Mesh node(s) from bt_service_rpc.db")
@@ -1565,11 +1603,8 @@ class BleGatewayState:
                         self.mesh_keys_source = "cloud"
                         self._save_seq_watermark(force=True)
                         log("Mesh 1.0/2.0 keys loaded in RAM (NetworkID verified; GATT Proxy ready)")
-                        if self.seq_watermark_path is not None:
-                            try:
-                                offline_store.persist_learned_mesh_ctl(result)
-                            except OSError:
-                                pass
+                        if self.seq_watermark_path is not None and isinstance(result, dict):
+                            self._learned_ctl = dict(result)
                         if self._preload_cache:
                             self.preload_mesh_cache(now)
                         self._sync_mesh_unihome_link()
@@ -1600,12 +1635,9 @@ class BleGatewayState:
                         )
                     except Exception:  # noqa: BLE001
                         pass
-                    self._sync_mesh_unihome_link()
                     if self.seq_watermark_path is not None and isinstance(result, dict):
-                        try:
-                            offline_store.persist_learned_mesh_devs([result])
-                        except OSError:
-                            pass
+                        if len(self._learned_mesh_devs) < 512:
+                            self._learned_mesh_devs.append(result)
                     if dev.last_keepalive <= 0.0 and wall_ts > 0:
                         dev.last_keepalive = now
                         rid = self.next_id()
@@ -1636,10 +1668,8 @@ class BleGatewayState:
                     self._mark_mesh_rules_fetched(pdid)
                     log(f"loaded Mesh format rules pdid={pdid} rules={loaded}")
                     if self.seq_watermark_path is not None and isinstance(result, dict):
-                        try:
-                            offline_store.persist_learned_mesh_rules(result)
-                        except OSError:
-                            pass
+                        if len(self._learned_mesh_rules) < 256:
+                            self._learned_mesh_rules.append(result)
                     self._flush_ready_mesh_rpcs(now, wall_ts, out)
             elif kind == "mesh_keep_alive":
                 if isinstance(result, dict):
@@ -2019,10 +2049,8 @@ class BleGatewayState:
             out.append({"id": rid, "method": "_sync.ble_keep_alive", "uptype": 1, "params": first_ka_items})
             _evt_log(f"keepalive(first,uptype=1) count={len(first_ka_items)}")
         if self.seq_watermark_path is not None and isinstance(authed_list, list) and authed_list:
-            try:
-                offline_store.persist_learned_ble_devs(authed_list)
-            except OSError:
-                pass
+            if len(self._learned_ble_devs) < 512:
+                self._learned_ble_devs.extend(authed_list[: 512 - len(self._learned_ble_devs)])
 
         denied_list = result.get("denied_devs")
         if isinstance(denied_list, list):
@@ -2065,10 +2093,8 @@ class BleGatewayState:
         if prev_prod is None or prev_prod.rssi_thr != rssi_thr or prev_prod.obj_rules != rules:
             log(f"loaded prod rules pdid={pdid} rules={len(rules)}")
         if self.seq_watermark_path is not None and isinstance(result, dict):
-            try:
-                offline_store.persist_learned_ble_prod({"pdid": pdid, **result})
-            except OSError:
-                pass
+            if len(self._learned_ble_prods) < 256:
+                self._learned_ble_prods.append({"pdid": pdid, **result})
 
     def ingest_frame(self, frame: MiBeaconFrame, now: float, wall_ts: int) -> list[dict]:
         """Process one scanned MiBeacon frame and return outbound cloud RPCs."""
@@ -2368,6 +2394,26 @@ class BleGatewayState:
                             if isinstance(src, int) and 1 <= src <= 0x7FFF and src != self.mesh.uni_address:
                                 self._queue_mesh_query(("addr", src), {"uni_address": src}, now)
                             continue
+                        if (
+                            evt.get("indication")
+                            and self.mesh.proxy_connected
+                            and (
+                                self.offline_mode
+                                or (
+                                    self.gateway_mode != "central_slave"
+                                    and self.gateway_mode_effective != "central_slave"
+                                    and not (self.central_bt_connected and self.central_bt_role == 2)
+                                )
+                            )
+                        ):
+                            raw_params = evt.get("_raw_params")
+                            src_addr = evt.get("src")
+                            if isinstance(raw_params, (bytes, bytearray)) and isinstance(src_addr, int):
+                                ack_chunks = self.mesh.build_indication_ack_tx(
+                                    src_addr, bytes(raw_params), mtu=self.proxy_mtu
+                                )
+                                if ack_chunks:
+                                    self.pending_proxy_tx.extend(ack_chunks)
                         if props:
                             self._satisfy_pending_gets(props)
                             self.mesh.events_sent += len(props)
@@ -2424,10 +2470,13 @@ class BleGatewayState:
         ):
             log(f"Mesh GATT Proxy stable again after {self._proxy_short} short-lived connection(s)")
             self._proxy_short = 0
-        self.mesh.prune_unprov(now)
+        if (now - self._last_unprov_prune) >= 5.0:
+            self._last_unprov_prune = now
+            self.mesh.prune_unprov(now)
         if self.offline_mode:
             self.pending_cloud_rpcs.clear()
             self._save_seq_watermark()
+            self.flush_learned(now)
             return out
         if self.pending_cloud_rpcs:
             out.extend(self.pending_cloud_rpcs)
@@ -2570,15 +2619,37 @@ class BleGatewayState:
 
         # Bound inflight dict if cloud never replied
         self._trim_inflight()
+        self.flush_learned(now)
         return out
 
 
-def decode_udp_datagram(raw: bytes) -> MiBeaconFrame | None:
-    """Decode one local UDP JSON datagram from `lan/ble_scanner.py`."""
+_ST_UDP_BIN_HDR = struct.Struct("<BBbH")
+_HEX_UPPER_GW = tuple(f"{i:02X}" for i in range(256))
+
+
+def decode_udp_datagram(raw: bytes | memoryview) -> MiBeaconFrame | None:
+    """Decode one local UDP binary (`0x95`) or JSON datagram from `lan/ble_scanner.py`."""
     if not raw or len(raw) > _MAX_UDP_BYTES:
         return None
+    if len(raw) >= 16 and raw[0] == 0x95 and raw[1] == 0x01:
+        _m0, _v1, rssi_b, _pdid = _ST_UDP_BIN_HDR.unpack_from(raw, 0)
+        svc_bytes = bytes(raw[11:])
+        if len(svc_bytes) > 256:
+            return None
+        if svc_bytes[0] & 0x10:
+            fb_mac = ""
+        else:
+            mb = raw[5:11]
+            fb_mac = (
+                f"{_HEX_UPPER_GW[mb[0]]}:{_HEX_UPPER_GW[mb[1]]}:{_HEX_UPPER_GW[mb[2]]}:"
+                f"{_HEX_UPPER_GW[mb[3]]}:{_HEX_UPPER_GW[mb[4]]}:{_HEX_UPPER_GW[mb[5]]}"
+                if any(mb)
+                else ""
+            )
+        return parse_mibeacon(svc_bytes, rssi=rssi_b, fallback_mac=fb_mac)
+    raw_bytes = raw if isinstance(raw, bytes) else bytes(raw)
     try:
-        obj = mips_bt_bridge.FINITE_DECODER.decode(raw.decode("utf-8"))
+        obj = mips_bt_bridge.FINITE_DECODER.decode(raw_bytes.decode("utf-8"))
     except mips_bt_bridge.JSON_ERRORS:
         return None
     if not isinstance(obj, dict):
@@ -2686,14 +2757,23 @@ def serve_forever(
         bt_gw_version=_BT_GW_VERSION,
         started_at=started_mono,
     )
+    mips_bridge.enable_async_tx(True)
+
+    _MAX_TX_BUF_BYTES = 512 * 1024
+    _TX_STALL_S = mips_bt_bridge.SEND_STALL_S
+    _HA_CMD_QUEUE_MAX = 256
 
     udp_sock: socket.socket | None = None
     mesh_srv: socket.socket | None = None
     mesh_cli: socket.socket | None = None
     mesh_buf = bytearray()
+    mesh_wbuf = bytearray()
+    mesh_blocked_since: float | None = None
+    tcp_wbuf = bytearray()
+    tcp_blocked_since: float | None = None
     last_mesh_cfg_sent: dict | None = None
     ha_cmd_lock = threading.Lock()
-    ha_cmd_q: collections.deque[dict] = collections.deque(maxlen=64)
+    ha_cmd_q: collections.deque[dict] = collections.deque()
     ha_wake_r, ha_wake_w = socket.socketpair()
     ha_wake_r.setblocking(False)
     ha_wake_w.setblocking(False)
@@ -2731,11 +2811,15 @@ def serve_forever(
         if not _can_mesh_tx():
             return False
         with ha_cmd_lock:
+            if len(ha_cmd_q) >= _HA_CMD_QUEUE_MAX:
+                return False
+            was_empty = not ha_cmd_q
             ha_cmd_q.append(rpc)
-        try:
-            ha_wake_w.send(b"\x01")
-        except OSError:
-            pass
+        if was_empty:
+            try:
+                ha_wake_w.send(b"\x01")
+            except OSError:
+                pass
         return True
 
     last_mesh_link_state: tuple[bool, bool, int] | None = None
@@ -2787,7 +2871,7 @@ def serve_forever(
         _sync_mesh_writable(force=True)
 
     def _sync_local_sockets() -> None:
-        nonlocal udp_sock, mesh_srv, mesh_cli, last_mesh_cfg_sent
+        nonlocal udp_sock, mesh_srv, mesh_cli, last_mesh_cfg_sent, mesh_blocked_since
         if state.enabled or state.mesh_enabled:
             if udp_sock is None:
                 u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -2825,12 +2909,14 @@ def serve_forever(
         else:
             if mesh_cli is not None:
                 try:
-                    mips_bt_bridge.send_all_nb(mesh_cli, _encode({"op": "mesh_cfg", "enabled": False}))
+                    mesh_cli.send(_encode({"op": "mesh_cfg", "enabled": False}))
                 except OSError:
                     pass
                 tcp_splice.close_sock(mesh_cli)
                 mesh_cli = None
                 mesh_buf.clear()
+                mesh_wbuf.clear()
+                mesh_blocked_since = None
             if mesh_srv is not None:
                 tcp_splice.close_sock(mesh_srv)
                 mesh_srv = None
@@ -2838,9 +2924,11 @@ def serve_forever(
             last_mesh_cfg_sent = None
 
     def _drop_mesh_client(reason: str, *, clear_buf: bool = False, now_ts: float | None = None, wall_ts: int = 0) -> None:
-        nonlocal mesh_cli, last_mesh_cfg_sent
+        nonlocal mesh_cli, last_mesh_cfg_sent, mesh_blocked_since
         tcp_splice.close_sock(mesh_cli)
         mesh_cli = None
+        mesh_wbuf.clear()
+        mesh_blocked_since = None
         if clear_buf:
             mesh_buf.clear()
         state.mesh.proxy_connected = False
@@ -2856,15 +2944,56 @@ def serve_forever(
                 wall_ts=wall_ts,
             )
 
-    def _send_mesh_cli(payload: dict) -> bool:
+    def _send_mesh_cli(payload: dict, now_ts: float | None = None) -> bool:
+        nonlocal mesh_blocked_since
         if mesh_cli is None:
             return False
-        try:
-            mips_bt_bridge.send_all_nb(mesh_cli, _encode(payload))
+        data = _encode(payload)
+        if not data:
             return True
-        except OSError:
-            _drop_mesh_client("scanner bridge disconnected")
+        cur = time.monotonic() if now_ts is None else now_ts
+        if not mesh_wbuf:
+            try:
+                sent = mesh_cli.send(data)
+            except OSError as exc:
+                if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                    _drop_mesh_client("scanner bridge disconnected", now_ts=cur)
+                    return False
+                sent = 0
+            if sent >= len(data):
+                mesh_blocked_since = None
+                return True
+            data = data[sent:]
+        if (
+            len(mesh_wbuf) + len(data) > _MAX_TX_BUF_BYTES
+            or (mesh_blocked_since is not None and (cur - mesh_blocked_since) >= _TX_STALL_S)
+        ):
+            _drop_mesh_client("scanner bridge write stalled", now_ts=cur)
             return False
+        if mesh_blocked_since is None:
+            mesh_blocked_since = cur
+        mesh_wbuf.extend(data)
+        return True
+
+    def _flush_mesh_wbuf(now_ts: float) -> None:
+        nonlocal mesh_blocked_since
+        if mesh_cli is None or not mesh_wbuf:
+            mesh_blocked_since = None
+            return
+        try:
+            sent = mesh_cli.send(mesh_wbuf)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                if mesh_blocked_since is not None and (now_ts - mesh_blocked_since) >= _TX_STALL_S:
+                    _drop_mesh_client("scanner bridge write stalled", now_ts=now_ts)
+                return
+            _drop_mesh_client("scanner bridge disconnected", now_ts=now_ts)
+            return
+        if sent > 0:
+            del mesh_wbuf[:sent]
+            mesh_blocked_since = None if not mesh_wbuf else now_ts
+        elif mesh_blocked_since is not None and (now_ts - mesh_blocked_since) >= _TX_STALL_S:
+            _drop_mesh_client("scanner bridge write stalled", now_ts=now_ts)
 
     def _sync_mode_status() -> None:
         state.gateway_mode_effective = _effective_gateway_mode()
@@ -2902,10 +3031,12 @@ def serve_forever(
     link_started: float | None = None
     connected_at = started_mono
     next_tcp_try = 0.0
+    tcp_backoff_s = _RECONNECT_SLEEP_S
     last_cfg_check = started_mono
     last_status_flush = started_mono
     last_cache_check = started_mono
     last_tick_at = started_mono
+    last_aux_at = started_mono
     last_props_sent = started_mono
     last_snap = _status_snap()
     buf = b""
@@ -2926,22 +3057,78 @@ def serve_forever(
         _guarded("MIPS notify", mips_bridge.notify_gateway_state_change, now_ts, wall_ts)
 
     def _drop_tcp(now_ts: float) -> None:
-        nonlocal tcp_sock, link_started, short_links, next_tcp_try, buf, tcp_udec
+        nonlocal tcp_sock, link_started, short_links, next_tcp_try, buf, tcp_udec, tcp_backoff_s, tcp_blocked_since
         if tcp_sock is not None:
             tcp_splice.close_sock(tcp_sock)
             tcp_sock = None
         buf = b""
+        tcp_wbuf.clear()
+        tcp_blocked_since = None
         tcp_udec = codecs.getincrementaldecoder("utf-8")("replace")
         if link_started is not None and (now_ts - link_started) < _LINK_STABLE_S:
             short_links += 1
+            tcp_backoff_s = min(15.0, tcp_backoff_s * 1.5)
+        elif link_started is not None:
+            tcp_backoff_s = _RECONNECT_SLEEP_S
+        else:
+            tcp_backoff_s = min(15.0, tcp_backoff_s * 1.5)
         link_started = None
-        next_tcp_try = now_ts + _RECONNECT_SLEEP_S
+        next_tcp_try = now_ts + tcp_backoff_s
         _sync_mode_status()
         _publish_status(
             state,
             running=bool(state.enabled or state.mesh_enabled),
             connected=False,
         )
+
+    def _queue_tcp_tx(data: bytes, now_ts: float) -> bool:
+        nonlocal tcp_blocked_since
+        if tcp_sock is None:
+            return False
+        if not data:
+            return True
+        if not tcp_wbuf:
+            try:
+                sent = tcp_sock.send(data)
+            except OSError as exc:
+                if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                    _drop_tcp(now_ts)
+                    return False
+                sent = 0
+            if sent >= len(data):
+                tcp_blocked_since = None
+                return True
+            data = data[sent:]
+        if (
+            len(tcp_wbuf) + len(data) > _MAX_TX_BUF_BYTES
+            or (tcp_blocked_since is not None and (now_ts - tcp_blocked_since) >= _TX_STALL_S)
+        ):
+            _drop_tcp(now_ts)
+            return False
+        if tcp_blocked_since is None:
+            tcp_blocked_since = now_ts
+        tcp_wbuf.extend(data)
+        return True
+
+    def _flush_tcp_wbuf(now_ts: float) -> None:
+        nonlocal tcp_blocked_since
+        if tcp_sock is None or not tcp_wbuf:
+            tcp_blocked_since = None
+            return
+        try:
+            sent = tcp_sock.send(tcp_wbuf)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                if tcp_blocked_since is not None and (now_ts - tcp_blocked_since) >= _TX_STALL_S:
+                    _drop_tcp(now_ts)
+                return
+            _drop_tcp(now_ts)
+            return
+        if sent > 0:
+            del tcp_wbuf[:sent]
+            tcp_blocked_since = None if not tcp_wbuf else now_ts
+        elif tcp_blocked_since is not None and (now_ts - tcp_blocked_since) >= _TX_STALL_S:
+            _drop_tcp(now_ts)
 
     try:
         _sync_mode_status()
@@ -2976,6 +3163,7 @@ def serve_forever(
                         )
                         connected_at = time.monotonic()
                         link_started = connected_at
+                        tcp_backoff_s = _RECONNECT_SLEEP_S
                         state.props_acked = False
                         state.ctl_info_acked = False
                         state.bt_role_acked = 0
@@ -2985,7 +3173,10 @@ def serve_forever(
                         state._mesh_queries_inflight.clear()
                         state._mesh_rules_inflight.clear()
                         state._pending_rssi.clear()
-                        mips_bt_bridge.send_all_nb(tcp_sock, _encode(state.build_props_rpc()))
+                        tcp_wbuf.clear()
+                        tcp_blocked_since = None
+                        if not _queue_tcp_tx(_encode(state.build_props_rpc()), connected_at):
+                            continue
                         last_cfg_check = connected_at
                         last_status_flush = connected_at
                         last_cache_check = connected_at
@@ -3006,31 +3197,57 @@ def serve_forever(
                 _sync_local_sockets()
 
             rlist = [ha_wake_r]
+            wlist: list[socket.socket] = []
             if tcp_sock is not None:
                 rlist.append(tcp_sock)
+                if tcp_wbuf:
+                    wlist.append(tcp_sock)
             if udp_sock is not None:
                 rlist.append(udp_sock)
             if mesh_srv is not None:
                 rlist.append(mesh_srv)
             if mesh_cli is not None:
                 rlist.append(mesh_cli)
+                if mesh_wbuf:
+                    wlist.append(mesh_cli)
             mips_sock = mips_bridge.fileno_sock()
             if mips_sock is not None:
                 rlist.append(mips_sock)
+                if mips_bridge.want_write():
+                    wlist.append(mips_sock)
             loop_now = time.monotonic()
+            if tcp_sock is not None and tcp_wbuf and tcp_blocked_since is not None and (loop_now - tcp_blocked_since) >= _TX_STALL_S:
+                _drop_tcp(loop_now)
+                continue
+            if mesh_cli is not None and mesh_wbuf and mesh_blocked_since is not None and (loop_now - mesh_blocked_since) >= _TX_STALL_S:
+                _drop_mesh_client("scanner bridge write stalled", now_ts=loop_now)
+                continue
             idle_cap = max(_SELECT_MIN_S, min(_CONFIG_POLL_S, last_cfg_check + _CONFIG_POLL_S - loop_now))
             if short_links and link_started is not None:
                 idle_cap = max(_SELECT_MIN_S, min(idle_cap, (link_started + _LINK_STABLE_S) - loop_now))
-            if tcp_sock is None:
+            if tcp_sock is None and not state.offline_mode:
                 idle_cap = max(_SELECT_MIN_S, min(idle_cap, next_tcp_try - loop_now))
+            if tcp_sock is not None and tcp_wbuf and tcp_blocked_since is not None:
+                idle_cap = max(0.01, min(idle_cap, (tcp_blocked_since + _TX_STALL_S) - loop_now))
+            if mesh_cli is not None and mesh_wbuf and mesh_blocked_since is not None:
+                idle_cap = max(0.01, min(idle_cap, (mesh_blocked_since + _TX_STALL_S) - loop_now))
+            mips_rem = mips_bridge.tx_stall_remaining(loop_now)
+            if mips_rem is not None:
+                idle_cap = max(0.01, min(idle_cap, mips_rem))
             try:
-                ready, _, _ = select.select(rlist, [], [], state.select_timeout(loop_now, max_s=idle_cap))
+                ready, wready, _ = select.select(rlist, wlist, [], state.select_timeout(loop_now, max_s=idle_cap))
             except (OSError, ValueError):
                 if tcp_sock is not None:
                     _drop_tcp(time.monotonic())
                 continue
             now = time.monotonic()
             wall_ts = int(time.time())
+            if tcp_sock is not None and tcp_sock in wready:
+                _flush_tcp_wbuf(now)
+            if mesh_cli is not None and mesh_cli in wready:
+                _flush_mesh_wbuf(now)
+            if mips_sock is not None and mips_sock in wready:
+                _guarded("MIPS writable", mips_bridge.on_writable, now)
             if tcp_sock is not None and short_links and (now - connected_at) >= _LINK_STABLE_S:
                 log(f"miio_client link stable again after {short_links} short-lived connection(s)")
                 short_links = 0
@@ -3128,7 +3345,7 @@ def serve_forever(
                         n, _addr = udp_sock.recvfrom_into(udp_buf)
                     except OSError:
                         break
-                    frame = _guarded("BLE datagram", decode_udp_datagram, bytes(udp_view[:n]))
+                    frame = _guarded("BLE datagram", decode_udp_datagram, udp_view[:n])
                     if frame is not None:
                         out_msgs.extend(_guarded("BLE frame", state.ingest_frame, frame, now, wall_ts) or ())
 
@@ -3141,6 +3358,8 @@ def serve_forever(
                     tcp_splice.close_sock(mesh_cli)
                     mesh_cli = conn
                     mesh_buf.clear()
+                    mesh_wbuf.clear()
+                    mesh_blocked_since = None
                     last_mesh_cfg_sent = None
                     state.mesh.proxy_connected = False
                     state.mesh._sar.reset()
@@ -3206,29 +3425,39 @@ def serve_forever(
                 if state.pending_mips_replies:
                     _guarded("MIPS replies", mips_bridge.flush_pending_replies)
 
-            # Push updated Mesh NetworkID / config + pending proxy TX + provisioning GATT ops
-            _sync_mesh_writable()
-            if mesh_cli is not None:
-                mcfg = state.build_mesh_cfg_msg()
-                if mcfg != last_mesh_cfg_sent and _send_mesh_cli(mcfg):
-                    last_mesh_cfg_sent = mcfg
-                if state.pending_proxy_tx:
-                    to_send = state.pending_proxy_tx[:]
-                    state.pending_proxy_tx.clear()
-                    for off in range(0, len(to_send), 32):
-                        if not _send_mesh_cli({"op": "proxy_tx", "chunks": [c.hex() for c in to_send[off : off + 32]]}):
-                            break
-                if state.pending_scanner_ops:
-                    ops = state.pending_scanner_ops[:]
-                    state.pending_scanner_ops.clear()
-                    for sop in ops:
-                        if not _send_mesh_cli(sop):
-                            break
-            else:
-                if state.pending_proxy_tx:
-                    state.pending_proxy_tx.clear()
-                if state.pending_scanner_ops:
-                    state.pending_scanner_ops.clear()
+            run_aux = (
+                not only_udp
+                or (now - last_aux_at) >= 0.5
+                or bool(state.pending_proxy_tx)
+                or bool(state.pending_scanner_ops)
+            )
+            if run_aux:
+                last_aux_at = now
+                # Push updated Mesh NetworkID / config + pending proxy TX + provisioning GATT ops
+                _sync_mesh_writable()
+                if mesh_cli is not None:
+                    mcfg = state.build_mesh_cfg_msg()
+                    if mcfg != last_mesh_cfg_sent and _send_mesh_cli(mcfg):
+                        last_mesh_cfg_sent = mcfg
+                    if state.pending_proxy_tx:
+                        to_send = state.pending_proxy_tx[:]
+                        state.pending_proxy_tx.clear()
+                        for off in range(0, len(to_send), 32):
+                            if not _send_mesh_cli(
+                                {"op": "proxy_tx", "chunks": [c.hex() for c in to_send[off : off + 32]]}
+                            ):
+                                break
+                    if state.pending_scanner_ops:
+                        ops = state.pending_scanner_ops[:]
+                        state.pending_scanner_ops.clear()
+                        for sop in ops:
+                            if not _send_mesh_cli(sop):
+                                break
+                else:
+                    if state.pending_proxy_tx:
+                        state.pending_proxy_tx.clear()
+                    if state.pending_scanner_ops:
+                        state.pending_scanner_ops.clear()
 
             if out_msgs:
                 _guarded("MIPS forward", mips_bridge.forward_outbound_rpcs, out_msgs, now, wall_ts)
@@ -3239,26 +3468,25 @@ def serve_forever(
                         if w is not None
                     ]
                     if wires:
-                        try:
-                            mips_bt_bridge.send_all_nb(tcp_sock, b"".join(wires))
-                        except OSError:
-                            _drop_tcp(now)
+                        _queue_tcp_tx(b"".join(wires), now)
 
             if (now - last_cache_check) >= _STATUS_FLUSH_S:
                 last_cache_check = now
                 _guarded("mesh cache refresh", state._refresh_mesh_cache_if_updated, now)
                 _maybe_sync_mesh_unihome_link()
                 state._save_seq_watermark()
-            snap = _status_snap()
-            if snap != last_snap or (now - last_status_flush) >= _COUNTER_STATUS_FLUSH_S:
-                _publish_status(
-                    state,
-                    running=bool(state.enabled or state.mesh_enabled),
-                    connected=tcp_sock is not None,
-                )
-                last_snap = snap
-                last_status_flush = now
+            if run_aux or (now - last_status_flush) >= _COUNTER_STATUS_FLUSH_S:
+                snap = _status_snap()
+                if snap != last_snap or (now - last_status_flush) >= _COUNTER_STATUS_FLUSH_S:
+                    _publish_status(
+                        state,
+                        running=bool(state.enabled or state.mesh_enabled),
+                        connected=tcp_sock is not None,
+                    )
+                    last_snap = snap
+                    last_status_flush = now
     finally:
+        state.flush_learned(time.monotonic(), force=True)
         state._save_seq_watermark(force=True)
         tcp_splice.close_sock(tcp_sock)
         mips_bridge.shutdown()

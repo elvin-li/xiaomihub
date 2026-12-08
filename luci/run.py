@@ -80,6 +80,7 @@ def log(msg: str) -> None:
 
 
 _KICK = threading.Event()
+_WAKE_COND = threading.Condition()
 
 
 def _env_dir(name: str) -> str:
@@ -172,9 +173,13 @@ def _install_signal_handlers(stop: threading.Event) -> None:
             _escalate(signum)
             return
         stop.set()
+        with _WAKE_COND:
+            _WAKE_COND.notify_all()
 
     def _usr1(_signum, _frame):
         _KICK.set()
+        with _WAKE_COND:
+            _WAKE_COND.notify_all()
 
     for sig, handler in (
         (signal.SIGTERM, _term),
@@ -189,12 +194,21 @@ def _install_signal_handlers(stop: threading.Event) -> None:
 
 def _idle(stop: threading.Event, *, poll: float) -> None:
     """Wait up to `poll` seconds, or until stop / SIGUSR1."""
+    if poll <= 0:
+        return
+    if stop.is_set():
+        return
+    if _KICK.is_set():
+        _KICK.clear()
+        return
     deadline = time.monotonic() + poll
-    while not stop.is_set() and not _KICK.is_set():
-        left = deadline - time.monotonic()
-        if left <= 0:
-            return
-        stop.wait(min(left, 0.5))
+    with _WAKE_COND:
+        while not stop.is_set() and not _KICK.is_set():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            # Wait in bounded single-condition wait (caller still wakes immediately on _term/_usr1)
+            _WAKE_COND.wait(timeout=left)
     _KICK.clear()
 
 
@@ -338,7 +352,7 @@ def _loop(
     stop: threading.Event,
     luci: threading.Thread,
     *,
-    poll: float = 1.0,
+    poll: float = 2.0,
     wanted=lan_wanted,
     spawn=spawn_lan,
     stop_child=stop_lan,

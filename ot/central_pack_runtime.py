@@ -26,6 +26,7 @@ import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -38,11 +39,32 @@ for _p in (ROOT / "lib", ROOT / "lan", ROOT / "ot", ROOT):
         sys.path.insert(0, str(_p))
 
 import ble_config  # noqa: E402
-import central_secondary  # noqa: E402
 import hubconf  # noqa: E402
 import lanplane  # noqa: E402
 from loglimit import KeyedRateLimiter, write_line  # noqa: E402
 import safeio  # noqa: E402
+
+_LIVE_PRIMARY_CACHE: tuple[tuple[int, int, int] | None, str] = (None, "")
+
+
+def __getattr__(name: str):
+    if name == "central_secondary":
+        import central_secondary  # noqa: E402
+
+        globals()["central_secondary"] = central_secondary
+        return central_secondary
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _write_if_changed(path: Path, data: bytes, mode: int = 0o644) -> None:
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode) and st.st_size == len(data):
+            if _read_bytes_nofollow(path, len(data) + 1) == data:
+                return
+    except OSError:
+        pass
+    _atomic_write_bytes(path, data, mode)
 
 USAGE = """usage: central_pack_runtime.py   (takes no arguments)
 Supervises official central_software_pack Secondary sync and Primary failover."""
@@ -186,14 +208,76 @@ def ensure_offline_certs(data_dir: Path, did: str = "800000001") -> bool:
     dev_key = cert_dir / "device.key"
     if ca_crt.is_file() and dev_crt.is_file() and dev_key.is_file():
         return True
+    cert_dir.mkdir(parents=True, exist_ok=True)
+    ca_key = cert_dir / "ca.key"
+    clean_did = re.sub(r"[^0-9A-Za-z._-]", "", did) or "800000001"
+    cn = f"mips.{clean_did}.0000000000000000000000000000000000000000.2"
+    try:
+        import datetime as _dt
+        from cryptography import x509  # type: ignore[import-not-found]
+        from cryptography.hazmat.primitives import hashes, serialization  # type: ignore[import-not-found]
+        from cryptography.hazmat.primitives.asymmetric import ec  # type: ignore[import-not-found]
+        from cryptography.x509.oid import NameOID  # type: ignore[import-not-found]
+
+        now_utc = _dt.datetime.now(_dt.timezone.utc)
+        not_before = now_utc - _dt.timedelta(days=1)
+        not_after = now_utc + _dt.timedelta(days=3650)
+
+        ca_priv = ec.generate_private_key(ec.SECP256R1())
+        ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "XiaomiHub Offline Root CA")])
+        ca_cert = (
+            x509.CertificateBuilder()
+            .subject_name(ca_name)
+            .issuer_name(ca_name)
+            .public_key(ca_priv.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(not_before)
+            .not_valid_after(not_after)
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+            .sign(ca_priv, hashes.SHA256())
+        )
+
+        dev_priv = ec.generate_private_key(ec.SECP256R1())
+        dev_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+        dev_cert = (
+            x509.CertificateBuilder()
+            .subject_name(dev_name)
+            .issuer_name(ca_name)
+            .public_key(dev_priv.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(not_before)
+            .not_valid_after(not_after)
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .sign(ca_priv, hashes.SHA256())
+        )
+
+        _atomic_write_bytes(
+            ca_key,
+            ca_priv.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.TraditionalOpenSSL,
+                serialization.NoEncryption(),
+            ),
+            0o600,
+        )
+        _atomic_write_bytes(ca_crt, ca_cert.public_bytes(serialization.Encoding.PEM), 0o644)
+        _atomic_write_bytes(
+            dev_key,
+            dev_priv.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.TraditionalOpenSSL,
+                serialization.NoEncryption(),
+            ),
+            0o644,
+        )
+        _atomic_write_bytes(dev_crt, dev_cert.public_bytes(serialization.Encoding.PEM), 0o644)
+        return ca_crt.is_file() and dev_crt.is_file() and dev_key.is_file()
+    except Exception:  # noqa: BLE001
+        pass
     openssl = shutil.which("openssl")
     if not openssl:
         return False
-    cert_dir.mkdir(parents=True, exist_ok=True)
-    ca_key = cert_dir / "ca.key"
     csr = cert_dir / "device.csr"
-    clean_did = re.sub(r"[^0-9A-Za-z._-]", "", did) or "800000001"
-    cn = f"mips.{clean_did}.0000000000000000000000000000000000000000.2"
     try:
         for cmd in (
             [openssl, "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(ca_key)],
@@ -207,7 +291,7 @@ def ensure_offline_certs(data_dir: Path, did: str = "800000001") -> bool:
                 return False
         for p in (ca_key, dev_key):
             try:
-                os.chmod(p, 0o600)
+                os.chmod(p, 0o644 if p is dev_key else 0o600)
             except OSError:
                 pass
         return ca_crt.is_file() and dev_crt.is_file() and dev_key.is_file()
@@ -242,12 +326,13 @@ def is_available(
     ):
         return False
     base = root if root is not None else ROOT
-    did = central_secondary.resolve_did(base)
+    cs = globals().get("central_secondary") or __getattr__("central_secondary")
+    did = cs.resolve_did(base)
     if not did and not allow_offline_primary:
         return False
     if allow_offline_primary:
         return True
-    ca_crt, dev_crt, dev_key = central_secondary.cert_paths(base)
+    ca_crt, dev_crt, dev_key = cs.cert_paths(base)
     return ca_crt.is_file() and dev_crt.is_file() and dev_key.is_file()
 
 
@@ -292,13 +377,15 @@ def build_platform_conf(
 
 
 def patch_stunnel_conf(rootfs: Path, stunnel_port: int = STUNNEL_PORT) -> None:
-    """Pin `accept = 0.0.0.0:18873` in `/etc/file_sync/stunnel_server.conf`."""
+    """Pin `accept = 0.0.0.0:18873` and bounded `TIMEOUTidle` in `/etc/file_sync/stunnel_server.conf`."""
     conf = rootfs / "etc" / "file_sync" / "stunnel_server.conf"
     raw = _read_bytes_nofollow(conf, 4096)
     if not raw:
         return
     text = raw.decode("utf-8", "replace")
     updated = re.sub(r"(?m)^accept\s*=\s*.*$", f"accept = 0.0.0.0:{stunnel_port}", text)
+    if not re.search(r"(?im)^TIMEOUTidle\s*=", updated):
+        updated = re.sub(r"(?m)^(?=\[)", "TIMEOUTidle = 300\n\n", updated, count=1)
     if not updated.endswith("\n"):
         updated += "\n"
     if updated != text:
@@ -311,22 +398,31 @@ def install_netstat_shim(rootfs: Path) -> None:
         return
     shim = (
         "#!/bin/sh\n"
-        '/bin/busybox netstat "$@" | while IFS= read -r line; do\n'
-        '  case "$line" in\n'
-        "    */qemu-arm*)\n"
-        '      pid="${line%%/qemu-arm*}"\n'
-        '      pid="${pid##* }"\n'
-        '      if [ -r "/proc/$pid/cmdline" ]; then\n'
-        "        prog=$(/bin/busybox tr '\\000' '\\n' < \"/proc/$pid/cmdline\" | /bin/busybox grep -E '^/' | /bin/busybox tail -n 1)\n"
-        '        prog="${prog##*/}"\n'
-        '        if [ -n "$prog" ] && [ "$prog" != "qemu-arm" ]; then\n'
-        '          line=$(printf "%s" "$line" | /bin/busybox sed "s|$pid/qemu-arm|$pid/$prog|")\n'
-        "        fi\n"
-        "      fi\n"
-        "      ;;\n"
-        "  esac\n"
-        "  printf '%s\\n' \"$line\"\n"
-        "done\n"
+        "# Rewrite /proc/$pid/cmdline qemu-arm entries in a single busybox awk pass.\n"
+        '/bin/busybox netstat "$@" | /bin/busybox awk \'\n'
+        "/\\/qemu-arm/ {\n"
+        "  n = split($0, a, /\\/qemu-arm/)\n"
+        "  if (n >= 2) {\n"
+        "    m = split(a[1], b, \" \")\n"
+        "    pid = b[m]\n"
+        "    if (pid ~ /^[0-9]+$/) {\n"
+        "      cmd = \"/bin/busybox tr \\\\000 \\\\n < /proc/\" pid \"/cmdline 2>/dev/null\"\n"
+        "      prog = \"\"\n"
+        "      while ((cmd | getline line) > 0) {\n"
+        "        if (line ~ /^\\//) {\n"
+        "          k = split(line, p, \"/\")\n"
+        "          prog = p[k]\n"
+        "        }\n"
+        "      }\n"
+        "      close(cmd)\n"
+        "      if (prog != \"\" && prog != \"qemu-arm\") {\n"
+        "        sub(pid \"/qemu-arm\", pid \"/\" prog)\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "}\n"
+        "{ print }\n"
+        "'\n"
     ).encode("utf-8")
     for rel in (Path("bin/netstat"), Path("usr/bin/netstat")):
         target = rootfs / rel
@@ -337,7 +433,7 @@ def install_netstat_shim(rootfs: Path) -> None:
                 target.unlink()
             except OSError:
                 continue
-        _atomic_write_bytes(target, shim, 0o755)
+        _write_if_changed(target, shim, 0o755)
 
 
 def build_deshelled_gw_runlevel() -> str:
@@ -431,8 +527,10 @@ def prepare_primary_mosquitto_conf(rootfs: Path, mqtt_port: int = MQTT_PORT) -> 
     raw = _read_bytes_nofollow(orig, 16384)
     text = raw.decode("utf-8", "replace") if raw else ""
     updated = re.sub(r"(?m)^listener\b.*$", f"listener {mqtt_port} 0.0.0.0", text)
+    updated = re.sub(r"(?m)^(?:log_dest|log_type|sys_interval|persistence)\b.*$\n?", "", updated)
     if not updated.endswith("\n"):
         updated += "\n"
+    updated += "persistence false\nsys_interval 0\nlog_type none\n"
     _atomic_write_bytes(dst, updated.encode("utf-8"), 0o600)
     return dst
 
@@ -492,18 +590,19 @@ def prepare_rootfs(rootfs: Path, data_dir: Path, lan_ip: str) -> None:
 
     prio = str(hubconf.get("local.priority", "160.0.0") or "160.0.0").strip()
     model = str(hubconf.get("production.model", "xiaomi.router.rd08") or "xiaomi.router.rd08").strip()
-    _atomic_write_bytes(rootfs / "etc" / "platform.conf", build_platform_conf(lan_ip, prio, model), 0o644)
+    _write_if_changed(rootfs / "etc" / "platform.conf", build_platform_conf(lan_ip, prio, model), 0o644)
 
     patch_stunnel_conf(rootfs, STUNNEL_PORT)
     install_netstat_shim(rootfs)
 
     gw_path = rootfs / "usr" / "bin" / "gw_runlevel"
     if gw_path.parent.is_dir() and not gw_path.is_symlink():
-        _atomic_write_bytes(gw_path, build_deshelled_gw_runlevel().encode("utf-8"), 0o755)
+        _write_if_changed(gw_path, build_deshelled_gw_runlevel().encode("utf-8"), 0o755)
 
-    cfg_boot = ble_config.load_config()
-    if cfg_boot.get("offline_mode") and cfg_boot.get("offline_standalone_primary"):
-        ensure_offline_certs(data_dir, central_secondary.resolve_did(ROOT) or "800000001")
+    off_mode, off_pri = ble_config.load_offline_flags()
+    if off_mode and off_pri:
+        cs = globals().get("central_secondary") or __getattr__("central_secondary")
+        ensure_offline_certs(data_dir, cs.resolve_did(ROOT) or "800000001")
     _patch_mosq_plugin_if_present(rootfs, data_dir)
 
     # Clean up any leftover OTA archive on /data to reclaim disk
@@ -517,7 +616,7 @@ def prepare_rootfs(rootfs: Path, data_dir: Path, lan_ip: str) -> None:
             except OSError:
                 pass
 
-    _atomic_write_bytes(data_dir / "local" / "gw_role", b"secondary\n", 0o644)
+    _write_if_changed(data_dir / "local" / "gw_role", b"secondary\n", 0o644)
 
 
 def _terminate(proc: subprocess.Popen | None) -> None:
@@ -556,8 +655,12 @@ def _start_native_mips_broker(rootfs: Path) -> subprocess.Popen:
         "log_type none\n"
     )
     _atomic_write_bytes(conf_path, conf_text.encode("utf-8"), 0o600)
+    mosq_env = dict(os.environ)
+    mosq_env.setdefault("MALLOC_ARENA_MAX", "1")
+    mosq_env.setdefault("MALLOC_TRIM_THRESHOLD_", "65536")
     return subprocess.Popen(
         ["/usr/sbin/mosquitto", "-c", str(conf_path)],
+        env=mosq_env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -575,13 +678,13 @@ def _start_native_syslogd(rootfs: Path, chroot_env: dict[str, str]) -> subproces
             except OSError:
                 pass
         return subprocess.Popen(
-            ["/sbin/syslogd", "-n", "-C", "-l", "7", "-S", "-t"],
+            ["/sbin/syslogd", "-n", "-C", "-l", "5", "-S", "-t"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
     return subprocess.Popen(
-        _chroot_cmd(rootfs, "/sbin/syslogd", "-n", "-C", "-l", "7", "-S", "-t"),
+        _chroot_cmd(rootfs, "/sbin/syslogd", "-n", "-C", "-l", "5", "-S", "-t"),
         env=chroot_env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
@@ -717,12 +820,17 @@ class RunlevelSupervisor:
         return subprocess.Popen(
             cmd,
             env=self.chroot_env,
+            preexec_fn=_chroot_preexec if sys.platform.startswith("linux") else None,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
 
     def _service_present(self, name: str) -> bool:
+        if name == "fds_backup_service":
+            off_mode, _ = ble_config.load_offline_flags()
+            if off_mode:
+                return False
         cached = self._present_cache.get(name)
         if cached is not None:
             return cached
@@ -801,10 +909,21 @@ _START_BACKOFF_FIRST_S = 1.0
 _START_BACKOFF_CAP_S = 60.0
 
 
+def _chroot_preexec() -> None:
+    """Bound guest thread stack to 512 KiB inside chroot daemons (0 vendor ELFs override stacksize)."""
+    try:
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_STACK, (524288, 524288))
+    except Exception:
+        pass
+
+
 def _spawn_chroot_property_service(rootfs: Path, chroot_env: dict[str, str]) -> subprocess.Popen:
     return subprocess.Popen(
         _chroot_cmd(rootfs, "/usr/bin/property_service", "-l", "/etc/platform.conf", "-d", "/data/local/miio_prop/"),
         env=chroot_env,
+        preexec_fn=_chroot_preexec if sys.platform.startswith("linux") else None,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -813,10 +932,28 @@ def _spawn_chroot_property_service(rootfs: Path, chroot_env: dict[str, str]) -> 
 
 def _want_offline_primary(data_dir: Path, lan_ip: str) -> bool:
     """True when offline standalone primary promotion should run without external hubs."""
-    cfg = ble_config.load_config()
-    if not (cfg.get("offline_mode") and cfg.get("offline_standalone_primary")):
+    global _LIVE_PRIMARY_CACHE
+    off_mode, off_pri = ble_config.load_offline_flags()
+    if not (off_mode and off_pri):
         return False
-    peer_ip = _read_bytes_nofollow(data_dir / "local" / "live-primary.ip", 128).decode("utf-8", "replace").strip()
+    lp_file = data_dir / "local" / "live-primary.ip"
+    try:
+        st = os.lstat(lp_file)
+        sig: tuple[int, int, int] | None = (
+            (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+            if not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode)
+            else None
+        )
+    except OSError:
+        sig = None
+    if sig is None:
+        _LIVE_PRIMARY_CACHE = (None, "")
+        peer_ip = ""
+    elif sig == _LIVE_PRIMARY_CACHE[0]:
+        peer_ip = _LIVE_PRIMARY_CACHE[1]
+    else:
+        peer_ip = _read_bytes_nofollow(lp_file, 128).decode("utf-8", "replace").strip()
+        _LIVE_PRIMARY_CACHE = (sig, peer_ip)
     return (not peer_ip) or (peer_ip == lan_ip)
 
 
@@ -838,6 +975,9 @@ def _run_pack(evt: threading.Event, rootfs: Path, data_dir: Path, did: str, lan_
         "TZ": "Asia/Shanghai",
         "MALLOC_ARENA_MAX": "1",
         "MALLOC_TRIM_THRESHOLD_": "65536",
+        "MALLOC_TOP_PAD_": "0",
+        "MALLOC_MMAP_THRESHOLD_": "65536",
+        "QEMU_STACK_SIZE": "524288",
     }
     sup = RunlevelSupervisor(rootfs, data_dir, did, chroot_env)
     # The broker, syslogd and property_service are what every vendor service
@@ -949,6 +1089,9 @@ def _run_pack(evt: threading.Event, rootfs: Path, data_dir: Path, did: str, lan_
                         log(f"active gw_role -> {role_raw}")
                         sup.apply_level(role_raw, evt)
 
+                if mips_proc is not None and mips_proc.poll() is None and not sock_file.exists():
+                    _terminate(mips_proc)
+                    mips_proc = None
                 mips_proc = restart_if_dead("mips_broker", mips_proc, "native mips_broker", start_mips)
                 syslog_proc = restart_if_dead(
                     "syslogd", syslog_proc, "syslogd", lambda: _start_native_syslogd(rootfs, chroot_env)
@@ -960,6 +1103,19 @@ def _run_pack(evt: threading.Event, rootfs: Path, data_dir: Path, did: str, lan_
                     lambda: _spawn_chroot_property_service(rootfs, chroot_env),
                 )
                 sup.reap_and_restart(evt)
+                if int(time.monotonic()) % 120 < 3:
+                    log_dir = rootfs / "tmp" / "autoLocal" / "log"
+                    if log_dir.is_dir() and not log_dir.is_symlink():
+                        try:
+                            with os.scandir(log_dir) as it:
+                                for ent in it:
+                                    try:
+                                        if ent.is_file(follow_symlinks=False) and ent.stat(follow_symlinks=False).st_size > 262144:
+                                            os.unlink(ent.path)
+                                    except OSError:
+                                        pass
+                        except OSError:
+                            pass
             except Exception as exc:  # noqa: BLE001 - one bad iteration must not stop the pack
                 log_limited("pack-loop", f"pack loop iteration failed: {exc!r}")
     finally:
@@ -980,13 +1136,14 @@ def serve_forever(stop: threading.Event | None = None) -> int:
     evt = stop if stop is not None else threading.Event()
     rootfs = _rootfs_dir()
     data_dir = _data_dir()
-    cfg = ble_config.load_config()
-    allow_off_pri = bool(cfg.get("offline_mode") and cfg.get("offline_standalone_primary"))
+    off_mode, off_pri = ble_config.load_offline_flags()
+    allow_off_pri = bool(off_mode and off_pri)
     if not is_available(rootfs, ROOT, allow_offline_primary=allow_off_pri):
         log("central_software_pack unavailable or disabled; skipping")
         return 0
 
-    did = central_secondary.resolve_did(ROOT) or ("800000001" if allow_off_pri else "")
+    cs = globals().get("central_secondary") or __getattr__("central_secondary")
+    did = cs.resolve_did(ROOT) or ("800000001" if allow_off_pri else "")
     lan_ip = (
         os.environ.get("SIDECAR_LAN_IP")
         or str(hubconf.get("local.host", "192.168.1.206") or "192.168.1.206")

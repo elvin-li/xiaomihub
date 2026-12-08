@@ -379,19 +379,19 @@ def _offline_reason() -> str:
     these in: the operator's decision not to look outranks not having anything
     to look with, and it is knowable with no mesh/ at all.
     """
+    pinned = [
+        name
+        for name in _OFFLINE_ENV_VARS
+        if (os.environ.get(name) or "").strip().lower() in _OFFLINE_TRUE
+    ]
+    if pinned:
+        return f"offline mode is pinned ({' / '.join(pinned)})"
     try:
         from mesh.backends.xiaomi_cab import offline_reason
 
         return offline_reason()
     except Exception:
-        pinned = [
-            name
-            for name in _OFFLINE_ENV_VARS
-            if (os.environ.get(name) or "").strip().lower() in _OFFLINE_TRUE
-        ]
-        if not pinned:
-            return ""
-        return f"offline mode is pinned ({' / '.join(pinned)})"
+        return ""
 
 
 def _cab_host() -> tuple[str, str]:
@@ -522,6 +522,15 @@ def sync(*, detect: Callable | None = None, path: Path | None = None) -> dict:
     stamp = _now()
 
     def persist(next_role: str, reason: str) -> dict:
+        if (
+            (cur.get("role") or "") == next_role
+            and (cur.get("reason") or "") == reason
+            and bool(cur.get("cap_detected")) is present
+            and (cur.get("cap_address") or "") == address
+            and (cur.get("updated_at") or "")
+            and dest.is_file()
+        ):
+            return cur
         return save(
             {
                 "role": next_role,

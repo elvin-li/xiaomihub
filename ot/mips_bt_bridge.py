@@ -38,6 +38,7 @@ import os
 import re
 import socket
 import sys
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -73,6 +74,7 @@ _DEFAULT_PDID = 78860
 _DEFAULT_BT_GW_VERSION = "4.0.11_0016"
 
 _MAX_RX_BYTES = 256 * 1024
+_MAX_TX_BYTES = 512 * 1024
 _MAX_INFLIGHT = 128
 _MAX_REMOTE_GWS = 32
 _MAX_REMOTE_DEVS = 512
@@ -240,8 +242,13 @@ class MipsBtBridge:
         self._mqtt_ready: bool = False
         self._subscribed: bool = False
         self._rx_buf = bytearray()
+        self._tx_buf = bytearray()
+        self._tx_blocked_since: float | None = None
+        self._async_tx: bool = False
         self._connect_started_at: float = 0.0
         self._last_attempt_at: float = -999.0
+        self._reconnect_backoff_s: float = _RECONNECT_BACKOFF_S
+        self._central_secondary_mod = None
         self._last_rx_at: float = 0.0
         self._last_ping_at: float = 0.0
         self._last_role_req_at: float = -999.0
@@ -271,6 +278,18 @@ class MipsBtBridge:
     def fileno_sock(self) -> socket.socket | None:
         return self._sock
 
+    def enable_async_tx(self, enabled: bool = True) -> None:
+        """Use non-blocking bounded `_tx_buf` + `on_writable()` driven by caller's `select()`."""
+        self._async_tx = bool(enabled)
+
+    def want_write(self) -> bool:
+        return bool(self._sock is not None and self._tx_buf)
+
+    def tx_stall_remaining(self, now: float) -> float | None:
+        if self._sock is None or not self._tx_buf or self._tx_blocked_since is None:
+            return None
+        return max(0.01, SEND_STALL_S - (now - self._tx_blocked_since))
+
     def _next_msg_id(self) -> int:
         self._msg_id = (self._msg_id + 1) & 0xFFFFFFFF
         if self._msg_id == 0:
@@ -289,6 +308,8 @@ class MipsBtBridge:
         self._mqtt_ready = False
         self._subscribed = False
         self._rx_buf.clear()
+        self._tx_buf.clear()
+        self._tx_blocked_since = None
         self._init_inflight.clear()
         self._master_inflight.clear()
         self.master_registered = False
@@ -323,12 +344,58 @@ class MipsBtBridge:
     def _send_raw(self, data: bytes) -> bool:
         if self._sock is None:
             return False
-        try:
-            send_all_nb(self._sock, data)
+        if not data:
             return True
-        except OSError:
+        if not self._async_tx:
+            try:
+                send_all_nb(self._sock, data)
+                return True
+            except OSError:
+                self.close()
+                return False
+        now = time.monotonic()
+        if not self._tx_buf:
+            try:
+                sent = self._sock.send(data)
+            except OSError as exc:
+                if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                    self.close()
+                    return False
+                sent = 0
+            if sent >= len(data):
+                self._tx_blocked_since = None
+                return True
+            data = data[sent:]
+        if (
+            len(self._tx_buf) + len(data) > _MAX_TX_BYTES
+            or (self._tx_blocked_since is not None and (now - self._tx_blocked_since) >= SEND_STALL_S)
+        ):
             self.close()
             return False
+        if self._tx_blocked_since is None:
+            self._tx_blocked_since = now
+        self._tx_buf.extend(data)
+        return True
+
+    def on_writable(self, now: float = 0.0) -> None:
+        if self._sock is None or not self._tx_buf:
+            self._tx_blocked_since = None
+            return
+        cur = now if now > 0.0 else time.monotonic()
+        try:
+            sent = self._sock.send(self._tx_buf)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                if self._tx_blocked_since is not None and (cur - self._tx_blocked_since) >= SEND_STALL_S:
+                    self.close()
+                return
+            self.close()
+            return
+        if sent > 0:
+            del self._tx_buf[:sent]
+            self._tx_blocked_since = None if not self._tx_buf else cur
+        elif self._tx_blocked_since is not None and (cur - self._tx_blocked_since) >= SEND_STALL_S:
+            self.close()
 
     def _publish_mips(
         self,
@@ -357,7 +424,7 @@ class MipsBtBridge:
             return False
         if self._sock is not None:
             return True
-        if (now - self._last_attempt_at) < _RECONNECT_BACKOFF_S:
+        if (now - self._last_attempt_at) < self._reconnect_backoff_s:
             return False
         self._last_attempt_at = now
         sock: socket.socket | None = None
@@ -370,23 +437,46 @@ class MipsBtBridge:
                 sock = socket.create_connection(self.tcp_endpoint, timeout=2.0)
                 tcp_splice.tune_socket(sock, keepalive=False, nodelay=True)
             else:
-                try:
-                    import central_secondary  # noqa: E402
-                except ImportError:
+                cs_mod = self._central_secondary_mod
+                if cs_mod is None:
+                    cs_mod = sys.modules.get("central_secondary") or sys.modules.get("lan.central_secondary")
+                if cs_mod is None:
                     try:
-                        from lan import central_secondary  # noqa: E402
+                        import central_secondary as cs_mod  # noqa: E402
                     except ImportError:
-                        return False
-                sock = central_secondary.open_mips_relay_sock()
+                        try:
+                            from lan import central_secondary as cs_mod  # noqa: E402
+                        except ImportError:
+                            return False
+                self._central_secondary_mod = cs_mod
+                sock = cs_mod.open_mips_relay_sock()
                 if sock is None:
+                    self._reconnect_backoff_s = min(60.0, self._reconnect_backoff_s * 2.0)
                     return False
             cid = f"bt-gw-{os.getpid() & 0xFFFF}-{os.urandom(3).hex()}"
-            sock.sendall(_mqtt_connect_pkt(cid, keepalive=_MQTT_KEEPALIVE_S))
             sock.setblocking(False)
+            conn_pkt = _mqtt_connect_pkt(cid, keepalive=_MQTT_KEEPALIVE_S)
+            if self._async_tx:
+                try:
+                    sent = sock.send(conn_pkt)
+                except OSError as exc:
+                    if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                        raise
+                    sent = 0
+                self._tx_buf.clear()
+                if sent < len(conn_pkt):
+                    self._tx_buf.extend(conn_pkt[sent:])
+                    self._tx_blocked_since = now
+                else:
+                    self._tx_blocked_since = None
+            else:
+                send_all_nb(sock, conn_pkt)
         except OSError:
             tcp_splice.close_sock(sock)
+            self._reconnect_backoff_s = min(60.0, self._reconnect_backoff_s * 2.0)
             return False
 
+        self._reconnect_backoff_s = _RECONNECT_BACKOFF_S
         self._sock = sock
         self._mqtt_ready = False
         self._subscribed = False
@@ -674,6 +764,10 @@ class MipsBtBridge:
             return []
         if self._sock is None:
             self._try_connect(now)
+            return []
+
+        if self._tx_buf and self._tx_blocked_since is not None and (now - self._tx_blocked_since) >= SEND_STALL_S:
+            self.close()
             return []
 
         if not self._mqtt_ready:

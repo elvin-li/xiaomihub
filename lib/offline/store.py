@@ -8,13 +8,15 @@ cloud connectivity.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
 import re
 import stat
 import sys
 import threading
-import urllib.parse
+import time
 from pathlib import Path
 
 _FILE_ROOT = Path(__file__).resolve().parents[2]
@@ -42,8 +44,52 @@ _MAX_MESH_RULES = 256
 _MAX_CATALOG = 1024
 
 _LOCK = threading.Lock()
+_WRITE_LOCK = threading.RLock()
+_FLOCK_TLS = threading.local()
+_GROUP_COND = threading.Condition()
+_ACTIVE_WRITERS: set[str] = set()
+_PENDING_DELTAS: dict[str, list[tuple[int, dict]]] = {}
+_NEXT_DELTA_GEN: int = 0
+_DONE_DELTA_GEN: dict[str, int] = {}
+_DELTA_CHANGED: dict[int, bool] = {}
+_LAST_SWEEP_AT: float = -999.0
 _BUNDLE_CACHE: tuple[str, tuple[int, int, int] | None, dict] | None = None
-_DB_CACHE: tuple[str, tuple[int, int, int] | None, dict] | None = None
+_DB_CACHE: tuple[str, tuple[tuple[int, int, int] | None, tuple[int, int, int] | None], dict] | None = None
+
+
+@contextlib.contextmanager
+def _flock_bundle(bpath: Path):
+    """Cross-process advisory lock protecting read-modify-write on ``offline-keys.json``."""
+    lock_path = bpath.parent / f".{bpath.name}.lock"
+    lock_key = str(lock_path)
+    held: set[str] | None = getattr(_FLOCK_TLS, "held", None)
+    if held is None:
+        held = set()
+        _FLOCK_TLS.held = held
+    if lock_key in held:
+        yield
+        return
+    fd = -1
+    try:
+        bpath.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(lock_path, flags, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except OSError:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            fd = -1
+    held.add(lock_key)
+    try:
+        yield
+    finally:
+        held.discard(lock_key)
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 def _repo_root() -> Path:
@@ -85,6 +131,13 @@ def _stat_sig(path: Path | None) -> tuple[int, int, int] | None:
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         return (-1, st.st_mode, 0)
     return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _db_stat_sig(path: Path | None) -> tuple[tuple[int, int, int] | None, tuple[int, int, int] | None] | None:
+    sig = _stat_sig(path)
+    if sig is None or sig[0] == -1:
+        return None if sig is None else (sig, None)
+    return (sig, _stat_sig(Path(f"{path}-wal")))
 
 
 def bundle_stat_sig(path: Path | None = None) -> tuple[int, int, int] | None:
@@ -347,23 +400,29 @@ def _normalize_bundle(raw: object) -> dict:
     return out
 
 
-def load_offline_bundle(path: Path | None = None) -> dict:
-    """Load and validate ``offline-keys.json`` (stat-cached, bounded O_NOFOLLOW)."""
+def _load_offline_bundle_ref(path: Path | None = None) -> dict:
+    """Internal stat-cached bundle loader (do not mutate returned containers)."""
     global _BUNDLE_CACHE
     bpath = bundle_path(path)
     sig = _stat_sig(bpath)
     if sig is None or sig[0] == -1:
         return _empty_bundle()
+    key = str(bpath)
     with _LOCK:
         cached = _BUNDLE_CACHE
-        if cached is not None and cached[0] == str(bpath) and cached[1] == sig:
-            return _copy_bundle(cached[2])
+        if cached is not None and cached[0] == key and cached[1] == sig:
+            return cached[2]
     raw = safeio.read_json_capped(bpath, max_bytes=_MAX_BUNDLE_BYTES, expect_dict=True)
     norm = _normalize_bundle(raw)
     if _stat_sig(bpath) == sig:
         with _LOCK:
-            _BUNDLE_CACHE = (str(bpath), sig, norm)
-    return _copy_bundle(norm)
+            _BUNDLE_CACHE = (key, sig, norm)
+    return norm
+
+
+def load_offline_bundle(path: Path | None = None) -> dict:
+    """Load and validate ``offline-keys.json`` (stat-cached, bounded O_NOFOLLOW)."""
+    return _copy_bundle(_load_offline_bundle_ref(path))
 
 
 def _copy_bundle(b: dict) -> dict:
@@ -377,14 +436,26 @@ def _copy_bundle(b: dict) -> dict:
     }
 
 
-def save_offline_bundle(bundle: dict, *, path: Path | None = None) -> dict:
+def _sweep_stale_tmp(parent: Path, max_age: float = 3600.0) -> None:
+    global _LAST_SWEEP_AT
+    now = time.monotonic()
+    if (now - _LAST_SWEEP_AT) < 300.0:
+        return
+    _LAST_SWEEP_AT = now
+    safeio.sweep_stale_tmp(parent, ".offline-keys.", suffix=".tmp", max_age_s=max_age)
+
+
+def save_offline_bundle(bundle: dict, *, path: Path | None = None, sync: bool = True) -> dict:
     """Persist ``offline-keys.json`` atomically with 0600 mode."""
     global _BUNDLE_CACHE
     bpath = bundle_path(path)
     clean = _normalize_bundle(bundle)
-    safeio.atomic_write_json(bpath, clean, mode=0o600, sync=True, refuse_symlink=True)
-    with _LOCK:
-        _BUNDLE_CACHE = None
+    with _WRITE_LOCK, _flock_bundle(bpath):
+        safeio.atomic_write_json(bpath, clean, mode=0o600, sync=sync, refuse_symlink=True)
+        _sweep_stale_tmp(bpath.parent)
+        sig = _stat_sig(bpath)
+        with _LOCK:
+            _BUNDLE_CACHE = (str(bpath), sig, _copy_bundle(clean)) if sig is not None and sig[0] != -1 else None
     return clean
 
 
@@ -392,13 +463,14 @@ def clear_offline_bundle(*, path: Path | None = None) -> None:
     """Remove ``offline-keys.json`` if present (refuses symlink) and clear cache."""
     global _BUNDLE_CACHE
     bpath = bundle_path(path)
-    try:
-        if bpath.is_symlink():
-            raise OSError("refusing to unlink symlink offline-keys.json")
-        bpath.unlink(missing_ok=True)
-    finally:
-        with _LOCK:
-            _BUNDLE_CACHE = None
+    with _WRITE_LOCK, _flock_bundle(bpath):
+        try:
+            if bpath.is_symlink():
+                raise OSError("refusing to unlink symlink offline-keys.json")
+            bpath.unlink(missing_ok=True)
+        finally:
+            with _LOCK:
+                _BUNDLE_CACHE = None
 
 
 _INLINE_KV_RE = re.compile(
@@ -475,10 +547,16 @@ def _parse_text_key_blocks(text: str) -> list[dict]:
     return blocks
 
 
-def _merge_device_record(target: dict, item: dict) -> None:
+def _merge_device_record(
+    target: dict,
+    item: dict,
+    *,
+    ble_by_mac: dict[str, dict] | None = None,
+    mesh_by_did: dict[str, dict] | None = None,
+) -> None:
     bdev = _sanitize_ble_dev(item)
     if bdev is not None:
-        by_mac = {x["mac"]: x for x in target["ble_devices"]}
+        by_mac = ble_by_mac if ble_by_mac is not None else {x["mac"]: x for x in target["ble_devices"]}
         prev = by_mac.get(bdev["mac"])
         if prev is not None:
             for field in ("did", "name", "room", "model"):
@@ -487,13 +565,22 @@ def _merge_device_record(target: dict, item: dict) -> None:
             if bdev["pdid"] <= 0 and prev.get("pdid", 0) > 0:
                 bdev["pdid"] = prev["pdid"]
         by_mac[bdev["mac"]] = bdev
-        target["ble_devices"] = list(by_mac.values())[:_MAX_BLE_DEVS]
+        if ble_by_mac is None:
+            target["ble_devices"] = list(by_mac.values())[:_MAX_BLE_DEVS]
 
     mdev = _sanitize_mesh_dev(item)
     if mdev is not None:
-        by_did = {x["did"]: x for x in target["mesh_devices"]}
+        by_did = mesh_by_did if mesh_by_did is not None else {x["did"]: x for x in target["mesh_devices"]}
+        prev_m = by_did.get(mdev["did"])
+        if prev_m is not None:
+            for field in ("mac", "name", "room", "model"):
+                if not mdev[field] and prev_m.get(field):
+                    mdev[field] = prev_m[field]
+            if mdev["pdid"] <= 0 and prev_m.get("pdid", 0) > 0:
+                mdev["pdid"] = prev_m["pdid"]
         by_did[mdev["did"]] = mdev
-        target["mesh_devices"] = list(by_did.values())[:_MAX_MESH_DEVS]
+        if mesh_by_did is None:
+            target["mesh_devices"] = list(by_did.values())[:_MAX_MESH_DEVS]
 
     did = _clean_text(item.get("did"), 64)
     if not did and bdev is not None:
@@ -517,14 +604,30 @@ def import_key_payload(
     merge: bool = True,
 ) -> dict:
     """Import offline keys from UI fields, Xiaomi token-extractor JSON, native bundle, or ESPHome YAML."""
+    bpath = bundle_path(path)
+    with _WRITE_LOCK, _flock_bundle(bpath):
+        return _import_key_payload_locked(payload, path=path, merge=merge)
+
+
+def _import_key_payload_locked(
+    payload: dict | list,
+    *,
+    path: Path | None = None,
+    merge: bool = True,
+) -> dict:
     base = load_offline_bundle(path) if merge else _empty_bundle()
     changed = False
 
     if isinstance(payload, list):
+        ble_by_mac = {x["mac"]: x for x in base["ble_devices"]}
+        mesh_by_did = {x["did"]: x for x in base["mesh_devices"]}
         for entry in payload:
             if isinstance(entry, dict):
-                _merge_device_record(base, entry)
+                _merge_device_record(base, entry, ble_by_mac=ble_by_mac, mesh_by_did=mesh_by_did)
                 changed = True
+        if changed:
+            base["ble_devices"] = list(ble_by_mac.values())[:_MAX_BLE_DEVS]
+            base["mesh_devices"] = list(mesh_by_did.values())[:_MAX_MESH_DEVS]
     elif isinstance(payload, dict):
         # 1) Direct Mesh net_key / app_key fields from identity form
         net_key = _clean_text(payload.get("net_key"), 64).lower()
@@ -584,11 +687,15 @@ def _import_parsed_doc(
     already_changed: bool = False,
 ) -> dict:
     changed = already_changed
+    ble_by_mac = {x["mac"]: x for x in base["ble_devices"]}
+    mesh_by_did = {x["did"]: x for x in base["mesh_devices"]}
+    rec_changed = False
     if isinstance(doc, list):
         for entry in doc:
             if isinstance(entry, dict):
-                _merge_device_record(base, entry)
+                _merge_device_record(base, entry, ble_by_mac=ble_by_mac, mesh_by_did=mesh_by_did)
                 changed = True
+                rec_changed = True
     elif isinstance(doc, dict):
         if "primary_netkey" in doc and "ctl_appkey" in doc:
             ctl = _sanitize_ctl_info(doc)
@@ -603,17 +710,20 @@ def _import_parsed_doc(
         if isinstance(doc.get("devices"), list):
             for entry in doc["devices"]:
                 if isinstance(entry, dict):
-                    _merge_device_record(base, entry)
+                    _merge_device_record(base, entry, ble_by_mac=ble_by_mac, mesh_by_did=mesh_by_did)
                     changed = True
+                    rec_changed = True
         if isinstance(doc.get("result"), dict) and isinstance(doc["result"].get("list"), list):
             for entry in doc["result"]["list"]:
                 if isinstance(entry, dict):
-                    _merge_device_record(base, entry)
+                    _merge_device_record(base, entry, ble_by_mac=ble_by_mac, mesh_by_did=mesh_by_did)
                     changed = True
+                    rec_changed = True
         for item in (doc.get("ble_devices") or []):
             if isinstance(item, dict):
-                _merge_device_record(base, item)
+                _merge_device_record(base, item, ble_by_mac=ble_by_mac, mesh_by_did=mesh_by_did)
                 changed = True
+                rec_changed = True
         if isinstance(doc.get("ble_prods"), list):
             by_prod = {x["pdid"]: x for x in base["ble_prods"]}
             for item in doc["ble_prods"]:
@@ -624,8 +734,9 @@ def _import_parsed_doc(
             base["ble_prods"] = list(by_prod.values())[:_MAX_BLE_PRODS]
         for item in (doc.get("mesh_devices") or []):
             if isinstance(item, dict):
-                _merge_device_record(base, item)
+                _merge_device_record(base, item, ble_by_mac=ble_by_mac, mesh_by_did=mesh_by_did)
                 changed = True
+                rec_changed = True
         if isinstance(doc.get("mesh_rules"), list):
             by_rule = {x["pdid"]: x for x in base["mesh_rules"]}
             for item in doc["mesh_rules"]:
@@ -643,6 +754,9 @@ def _import_parsed_doc(
                     if entry is not None:
                         base["catalog"][entry["did"]] = entry
                         changed = True
+    if rec_changed:
+        base["ble_devices"] = list(ble_by_mac.values())[:_MAX_BLE_DEVS]
+        base["mesh_devices"] = list(mesh_by_did.values())[:_MAX_MESH_DEVS]
     if changed:
         saved = save_offline_bundle(base, path=path)
         return _bundle_stats(saved)
@@ -670,19 +784,21 @@ def _empty_db_state() -> dict:
     }
 
 
-def load_bt_rpc_db_full(db_path: Path | None = None) -> dict:
-    """Read all 5 BLE / Mesh cache tables from ``bt_service_rpc.db`` (read-only)."""
+def _load_bt_rpc_db_ref(db_path: Path | None = None) -> dict:
+    """Internal stat-cached bt_service_rpc.db reader (do not mutate nested containers)."""
     global _DB_CACHE
     path = bt_rpc_db_path(db_path)
-    sig = _stat_sig(path)
-    if path is None or sig is None or sig[0] == -1:
+    sig = _db_stat_sig(path)
+    if path is None or sig is None or sig[0] is None or sig[0][0] == -1:
         return _empty_db_state()
+    key = str(path)
     with _LOCK:
         cached = _DB_CACHE
-        if cached is not None and cached[0] == str(path) and cached[1] == sig:
-            return dict(cached[2])
+        if cached is not None and cached[0] == key and cached[1] == sig:
+            return cached[2]
     try:
         import sqlite3
+        import urllib.parse
     except ImportError:
         return _empty_db_state()
 
@@ -693,23 +809,29 @@ def load_bt_rpc_db_full(db_path: Path | None = None) -> dict:
     def _read_ack_docs(conn, table: str, limit: int = 512) -> list[dict]:
         docs: list[dict] = []
         try:
-            rows = conn.execute(f"SELECT ack FROM {table} LIMIT ?", (limit,)).fetchall()
+            cur = conn.execute(f"SELECT ack FROM {table} LIMIT ?", (limit,))
+            for (raw,) in cur:
+                if not isinstance(raw, (str, bytes)):
+                    continue
+                try:
+                    doc = json.loads(raw)
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                if isinstance(doc, dict):
+                    docs.append(doc)
         except sqlite3.Error:
             return docs
-        for (raw,) in rows:
-            if not isinstance(raw, (str, bytes)):
-                continue
-            try:
-                doc = json.loads(raw)
-            except (ValueError, UnicodeDecodeError):
-                continue
-            if isinstance(doc, dict):
-                docs.append(doc)
         return docs
 
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=0.5)
         try:
+            try:
+                conn.execute("PRAGMA query_only = ON")
+                conn.execute("PRAGMA temp_store = MEMORY")
+                conn.execute("PRAGMA cache_size = -1024")
+            except sqlite3.Error:
+                pass
             # 1) mesh ctl_info (or netkey_get + appkey_get fallback)
             for doc in _read_ack_docs(conn, "_sync_ble_mesh_ctl_info", 8):
                 ctl = _sanitize_ctl_info(doc.get("result"))
@@ -777,10 +899,15 @@ def load_bt_rpc_db_full(db_path: Path | None = None) -> dict:
     except sqlite3.Error:
         return _empty_db_state()
 
-    if _stat_sig(path) == sig:
+    if _db_stat_sig(path) == sig:
         with _LOCK:
-            _DB_CACHE = (str(path), sig, out)
-    return dict(out)
+            _DB_CACHE = (key, sig, out)
+    return out
+
+
+def load_bt_rpc_db_full(db_path: Path | None = None) -> dict:
+    """Read all 5 BLE / Mesh cache tables from ``bt_service_rpc.db`` (read-only)."""
+    return dict(_load_bt_rpc_db_ref(db_path))
 
 
 def load_merged_offline_state(
@@ -788,8 +915,8 @@ def load_merged_offline_state(
     bundle_path: Path | None = None,
 ) -> dict:
     """Merge ``bt_service_rpc.db`` + ``offline-keys.json`` (manual/QR bundle wins)."""
-    db = load_bt_rpc_db_full(db_path)
-    bnd = load_offline_bundle(bundle_path)
+    db = _load_bt_rpc_db_ref(db_path)
+    bnd = _load_offline_bundle_ref(bundle_path)
 
     mesh_ctl = {}
     mesh_src = ""
@@ -817,7 +944,7 @@ def load_merged_offline_state(
         rules_by_pdid[item["pdid"]] = item
 
     return {
-        "mesh_ctl": mesh_ctl,
+        "mesh_ctl": dict(mesh_ctl) if mesh_ctl else {},
         "mesh_keys_source": mesh_src,
         "ble_devices": list(ble_by_mac.values())[:_MAX_BLE_DEVS],
         "ble_prods": list(prods_by_pdid.values())[:_MAX_BLE_PRODS],
@@ -828,9 +955,30 @@ def load_merged_offline_state(
     }
 
 
+def load_mesh_cache_only(
+    db_path: Path | None = None,
+    bundle_path: Path | None = None,
+) -> dict:
+    """Lightweight mesh-only merge from ``bt_service_rpc.db`` + ``offline-keys.json``."""
+    db = _load_bt_rpc_db_ref(db_path)
+    bnd = _load_offline_bundle_ref(bundle_path)
+    mesh_ctl = bnd["mesh_ctl"] or db["mesh_ctl"]
+    mesh_by_did = {x["did"]: x for x in db["mesh_devices"]}
+    for item in bnd["mesh_devices"]:
+        mesh_by_did[item["did"]] = item
+    rules_by_pdid = {x["pdid"]: x for x in db["mesh_rules"]}
+    for item in bnd["mesh_rules"]:
+        rules_by_pdid[item["pdid"]] = item
+    return {
+        "mesh_ctl": dict(mesh_ctl) if mesh_ctl else {},
+        "mesh_devices": list(mesh_by_did.values())[:_MAX_MESH_DEVS],
+        "mesh_rules": list(rules_by_pdid.values())[:_MAX_MESH_RULES],
+    }
+
+
 def load_offline_catalog(path: Path | None = None) -> dict[str, dict[str, object]]:
     """Return non-secret catalog metadata from ``offline-keys.json``."""
-    return dict(load_offline_bundle(path).get("catalog") or {})
+    return {k: dict(v) for k, v in (_load_offline_bundle_ref(path).get("catalog") or {}).items()}
 
 
 def _persist_allowed(explicit_path: Path | None) -> bool:
@@ -841,89 +989,193 @@ def _persist_allowed(explicit_path: Path | None) -> bool:
     return (data_dir() / "local").is_dir()
 
 
-def persist_learned_mesh_ctl(ctl: dict, *, path: Path | None = None) -> bool:
+def _merge_ble_dev_preserving(prev: dict | None, new_dev: dict) -> dict:
+    if prev is None:
+        return new_dev
+    merged = dict(new_dev)
+    for field in ("did", "name", "room", "model"):
+        if not merged[field] and prev.get(field):
+            merged[field] = prev[field]
+    if merged["pdid"] <= 0 and prev.get("pdid", 0) > 0:
+        merged["pdid"] = prev["pdid"]
+    return merged
+
+
+def _merge_mesh_dev_preserving(prev: dict | None, new_dev: dict) -> dict:
+    if prev is None:
+        return new_dev
+    merged = dict(new_dev)
+    for field in ("mac", "name", "room", "model"):
+        if not merged[field] and prev.get(field):
+            merged[field] = prev[field]
+    if merged["pdid"] <= 0 and prev.get("pdid", 0) > 0:
+        merged["pdid"] = prev["pdid"]
+    return merged
+
+
+def _apply_learned_delta_in_place(
+    bundle: dict,
+    delta: dict,
+    *,
+    by_mac: dict[str, dict],
+    by_prod: dict[int, dict],
+    by_did: dict[str, dict],
+    by_rule: dict[int, dict],
+) -> bool:
+    changed = False
+    mesh_ctl = delta.get("mesh_ctl")
+    if mesh_ctl is not None:
+        norm = _sanitize_ctl_info(mesh_ctl)
+        if norm and bundle["mesh_ctl"] != norm:
+            bundle["mesh_ctl"] = norm
+            changed = True
+
+    ble_devs = delta.get("ble_devs")
+    if ble_devs:
+        for raw in ble_devs:
+            d = _sanitize_ble_dev(raw)
+            if d is None:
+                continue
+            prev = by_mac.get(d["mac"])
+            merged = _merge_ble_dev_preserving(prev, d)
+            if prev != merged:
+                by_mac[merged["mac"]] = merged
+                changed = True
+
+    ble_prods = delta.get("ble_prods")
+    if ble_prods:
+        for raw in ble_prods:
+            p = _sanitize_ble_prod(raw)
+            if p is not None and by_prod.get(p["pdid"]) != p:
+                by_prod[p["pdid"]] = p
+                changed = True
+
+    mesh_devs = delta.get("mesh_devs")
+    if mesh_devs:
+        for raw in mesh_devs:
+            m = _sanitize_mesh_dev(raw)
+            if m is None:
+                continue
+            prev = by_did.get(m["did"])
+            merged = _merge_mesh_dev_preserving(prev, m)
+            if prev != merged:
+                by_did[merged["did"]] = merged
+                changed = True
+
+    mesh_rules = delta.get("mesh_rules")
+    if mesh_rules:
+        items = [mesh_rules] if isinstance(mesh_rules, dict) else list(mesh_rules)
+        for raw in items:
+            r = _sanitize_mesh_rule(raw)
+            if r is not None and by_rule.get(r["pdid"]) != r:
+                by_rule[r["pdid"]] = r
+                changed = True
+    return changed
+
+
+def persist_learned_batch(
+    *,
+    mesh_ctl: dict | None = None,
+    ble_devs: list[dict] | None = None,
+    ble_prods: list[dict] | None = None,
+    mesh_devs: list[dict] | None = None,
+    mesh_rules: list[dict] | dict | None = None,
+    path: Path | None = None,
+) -> bool:
+    """Single-writer group-commit persist for learned BLE/Mesh keys (zero lost concurrent updates)."""
+    global _NEXT_DELTA_GEN
     if not _persist_allowed(path):
         return False
-    norm = _sanitize_ctl_info(ctl)
-    if not norm:
+    if not any((mesh_ctl, ble_devs, ble_prods, mesh_devs, mesh_rules)):
         return False
-    bundle = load_offline_bundle(path)
-    if bundle["mesh_ctl"] == norm:
-        return False
-    bundle["mesh_ctl"] = norm
-    save_offline_bundle(bundle, path=path)
-    return True
+    bpath = bundle_path(path)
+    key = str(bpath)
+    delta = {
+        "mesh_ctl": mesh_ctl,
+        "ble_devs": ble_devs,
+        "ble_prods": ble_prods,
+        "mesh_devs": mesh_devs,
+        "mesh_rules": mesh_rules,
+    }
+    with _GROUP_COND:
+        _NEXT_DELTA_GEN += 1
+        my_gen = _NEXT_DELTA_GEN
+        _PENDING_DELTAS.setdefault(key, []).append((my_gen, delta))
+        if key in _ACTIVE_WRITERS:
+            while _DONE_DELTA_GEN.get(key, 0) < my_gen:
+                _GROUP_COND.wait()
+            return bool(_DELTA_CHANGED.pop(my_gen, False))
+        _ACTIVE_WRITERS.add(key)
+
+    try:
+        while True:
+            with _GROUP_COND:
+                batch = _PENDING_DELTAS.get(key) or []
+                if not batch:
+                    break
+                _PENDING_DELTAS[key] = []
+            max_gen = batch[-1][0]
+            with _WRITE_LOCK, _flock_bundle(bpath):
+                bundle = _copy_bundle(_load_offline_bundle_ref(path))
+                by_mac = {x["mac"]: x for x in bundle["ble_devices"]}
+                by_prod = {x["pdid"]: x for x in bundle["ble_prods"]}
+                by_did = {x["did"]: x for x in bundle["mesh_devices"]}
+                by_rule = {x["pdid"]: x for x in bundle["mesh_rules"]}
+                any_changed = False
+                per_gen: list[tuple[int, bool]] = []
+                for gen, d_item in batch:
+                    c = _apply_learned_delta_in_place(
+                        bundle,
+                        d_item,
+                        by_mac=by_mac,
+                        by_prod=by_prod,
+                        by_did=by_did,
+                        by_rule=by_rule,
+                    )
+                    per_gen.append((gen, c))
+                    any_changed = any_changed or c
+                if any_changed:
+                    bundle["ble_devices"] = list(by_mac.values())[:_MAX_BLE_DEVS]
+                    bundle["ble_prods"] = list(by_prod.values())[:_MAX_BLE_PRODS]
+                    bundle["mesh_devices"] = list(by_did.values())[:_MAX_MESH_DEVS]
+                    bundle["mesh_rules"] = list(by_rule.values())[:_MAX_MESH_RULES]
+                    save_offline_bundle(bundle, path=path, sync=False)
+            with _GROUP_COND:
+                for gen, c in per_gen:
+                    _DELTA_CHANGED[gen] = c
+                _DONE_DELTA_GEN[key] = max_gen
+                _GROUP_COND.notify_all()
+                if not _PENDING_DELTAS.get(key):
+                    _ACTIVE_WRITERS.discard(key)
+                    break
+    except BaseException:
+        with _GROUP_COND:
+            _ACTIVE_WRITERS.discard(key)
+            _DONE_DELTA_GEN[key] = max(_DONE_DELTA_GEN.get(key, 0), my_gen)
+            _GROUP_COND.notify_all()
+        raise
+    with _GROUP_COND:
+        return bool(_DELTA_CHANGED.pop(my_gen, False))
+
+
+def persist_learned_mesh_ctl(ctl: dict, *, path: Path | None = None) -> bool:
+    return persist_learned_batch(mesh_ctl=ctl, path=path)
 
 
 def persist_learned_ble_devs(devs: list[dict], *, path: Path | None = None) -> bool:
-    if not _persist_allowed(path):
-        return False
-    bundle = load_offline_bundle(path)
-    by_mac = {x["mac"]: x for x in bundle["ble_devices"]}
-    changed = False
-    for raw in devs:
-        d = _sanitize_ble_dev(raw)
-        if d is not None and by_mac.get(d["mac"]) != d:
-            by_mac[d["mac"]] = d
-            changed = True
-    if not changed:
-        return False
-    bundle["ble_devices"] = list(by_mac.values())[:_MAX_BLE_DEVS]
-    save_offline_bundle(bundle, path=path)
-    return True
+    return persist_learned_batch(ble_devs=devs, path=path)
 
 
 def persist_learned_ble_prod(prod: dict, *, path: Path | None = None) -> bool:
-    if not _persist_allowed(path):
-        return False
-    p = _sanitize_ble_prod(prod)
-    if p is None:
-        return False
-    bundle = load_offline_bundle(path)
-    by_pdid = {x["pdid"]: x for x in bundle["ble_prods"]}
-    if by_pdid.get(p["pdid"]) == p:
-        return False
-    by_pdid[p["pdid"]] = p
-    bundle["ble_prods"] = list(by_pdid.values())[:_MAX_BLE_PRODS]
-    save_offline_bundle(bundle, path=path)
-    return True
+    return persist_learned_batch(ble_prods=[prod], path=path)
 
 
 def persist_learned_mesh_devs(devs: list[dict], *, path: Path | None = None) -> bool:
-    if not _persist_allowed(path):
-        return False
-    bundle = load_offline_bundle(path)
-    by_did = {x["did"]: x for x in bundle["mesh_devices"]}
-    changed = False
-    for raw in devs:
-        m = _sanitize_mesh_dev(raw)
-        if m is not None and by_did.get(m["did"]) != m:
-            by_did[m["did"]] = m
-            changed = True
-    if not changed:
-        return False
-    bundle["mesh_devices"] = list(by_did.values())[:_MAX_MESH_DEVS]
-    save_offline_bundle(bundle, path=path)
-    return True
+    return persist_learned_batch(mesh_devs=devs, path=path)
 
 
 def persist_learned_mesh_rules(rules: list[dict] | dict, *, path: Path | None = None) -> bool:
-    if not _persist_allowed(path):
-        return False
-    items = [rules] if isinstance(rules, dict) else list(rules or [])
-    bundle = load_offline_bundle(path)
-    by_pdid = {x["pdid"]: x for x in bundle["mesh_rules"]}
-    changed = False
-    for raw in items:
-        r = _sanitize_mesh_rule(raw)
-        if r is not None and by_pdid.get(r["pdid"]) != r:
-            by_pdid[r["pdid"]] = r
-            changed = True
-    if not changed:
-        return False
-    bundle["mesh_rules"] = list(by_pdid.values())[:_MAX_MESH_RULES]
-    save_offline_bundle(bundle, path=path)
-    return True
+    return persist_learned_batch(mesh_rules=rules, path=path)
 
 
 def public_offline_summary(

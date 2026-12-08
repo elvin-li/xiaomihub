@@ -50,7 +50,7 @@ for _p in (ROOT / "lib", ROOT / "ot", ROOT):
         sys.path.insert(0, str(_p))
 
 from loglimit import KeyedRateLimiter, write_line  # noqa: E402
-from net import tcp_splice  # noqa: E402
+from net import tcp_splice, wake_loop  # noqa: E402
 import safeio  # noqa: E402
 from wire.mips import (  # noqa: E402
     MipsMessage,
@@ -1091,21 +1091,24 @@ class MipsHttpService:
         # next ping / token check instead of polling the stop event once a second.
         wake_r, wake_w = socket.socketpair()
         wake_r.setblocking(False)
+        unbind_stop = lambda: None  # noqa: E731
         if not wake_via_close:
-            def _wake_on_stop() -> None:
-                evt.wait()
+            def _poke_http_stop() -> None:
                 try:
                     wake_w.send(b"x")
                 except OSError:
                     pass
 
-            threading.Thread(target=_wake_on_stop, name="xh-mips-http-stop", daemon=True).start()
+            unbind_stop = wake_loop.bind_stop_wake(evt, _poke_http_stop, name="xh-mips-http-stop")
         self._wake_w = wake_w
         try:
+            retry_s = 0.5
             while not evt.is_set():
                 sock = self._open_broker_socket()
                 if sock is None:
-                    evt.wait(0.5)
+                    if evt.wait(retry_s):
+                        break
+                    retry_s = min(15.0, retry_s * 2.0)
                     continue
                 with self._send_lock:
                     self._sock = sock
@@ -1123,8 +1126,11 @@ class MipsHttpService:
                             break
                         connack.extend(chunk)
                     if len(connack) < 4 or (connack[0] & 0xF0) != 0x20 or connack[3] != 0:
-                        evt.wait(1.0)
+                        if evt.wait(min(15.0, max(1.0, retry_s))):
+                            break
+                        retry_s = min(15.0, retry_s * 2.0)
                         continue
+                    retry_s = 0.5
                     sock.sendall(_mqtt_subscribe_pkt(1, subscribe_topics))
                     sock.setblocking(False)
                     sel.register(sock, selectors.EVENT_READ)
@@ -1248,8 +1254,10 @@ class MipsHttpService:
                     except OSError:
                         pass
                 if not evt.is_set():
-                    evt.wait(0.5)
+                    evt.wait(retry_s)
+                    retry_s = min(15.0, retry_s * 2.0)
         finally:
+            unbind_stop()
             evt.set()
             self._wake_w = None
             close_fn = getattr(self._requester, "close", None)

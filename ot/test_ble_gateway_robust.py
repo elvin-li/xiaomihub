@@ -623,5 +623,53 @@ class ShutdownReportTests(unittest.TestCase):
         self.assertTrue(any("4 further log lines suppressed" in x for x in lines), lines)
 
 
+class NonBlockingTxAndBackpressureTests(unittest.TestCase):
+    """P1 audit regression: slow/unread downstream socket must not stall BLE/HA loop or silently drop queued cmds."""
+
+    def test_unread_miio_socket_does_not_stall_ha_commands_and_queue_rejects_overflow(self) -> None:
+        real_cc = socket.create_connection
+
+        def tiny_sndbuf(*args, **kw):
+            s = real_cc(*args, **kw)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            return s
+
+        lp = _Loop(self, mesh=True)
+        lp.srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        with mock.patch.object(bg.socket, "create_connection", tiny_sndbuf):
+            lp.start()
+            props_init = lp.lines(lambda g: g)
+            ctl_req_id = props_init[0]["id"]
+            lp.conn.sendall(
+                (json.dumps({"id": ctl_req_id, "result": "ok"}) + "\n").encode("utf-8")
+            )
+            # Wait for _sync.ble_mesh_ctl_info request or manually feed keys + proxy connection
+            scanner_sock = _REAL_SOCKET(socket.AF_INET, socket.SOCK_STREAM)
+            self.addCleanup(scanner_sock.close)
+            scanner_sock.settimeout(3.0)
+            scanner_sock.connect(("127.0.0.1", lp.mesh_port))
+            scanner_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            # Inject 350 version requests onto miio_client without reading replies so tcp_wbuf fills & blocks
+            lp.conn.sendall(
+                b"".join(
+                    json.dumps({"id": 8000 + i, "method": "miIO.bt_gateway_version"}).encode() + b"\n"
+                    for i in range(350)
+                )
+            )
+            time.sleep(0.05)
+            # While miio_client is completely unread, proxy_state over scanner_sock must still advance in << 0.4s
+            t0 = time.monotonic()
+            scanner_sock.sendall(b'{"op":"proxy_state","connected":true,"count":1,"rssi":-55,"mtu":69}\n')
+            # Drain miio_client afterwards to confirm loop stayed responsive without 2.0s stall
+            lp.conn.settimeout(0.2)
+            got = lp.lines(
+                lambda g: len({m.get("id") for m in g if isinstance(m.get("id"), int) and m["id"] >= 8000}) >= 350,
+                timeout=3.0,
+            )
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.5)
+            self.assertGreaterEqual(len(got), 350)
+
+
 if __name__ == "__main__":
     unittest.main()

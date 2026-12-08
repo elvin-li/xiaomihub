@@ -4,11 +4,11 @@ Stdlib-only and safe to import early from any container or host module.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
 import stat
-import tempfile
 import time
 
 _TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
@@ -185,6 +185,31 @@ def dump_json_utf8(
     return text
 
 
+def mkstemp_sibling(
+    dir_path: os.PathLike | str,
+    prefix: str = ".tmp.",
+    suffix: str = "",
+) -> tuple[int, str]:
+    """Create an exclusive ``0600`` sibling temp file without importing ``tempfile``/``shutil``."""
+    dstr = os.fspath(dir_path)
+    flags = (
+        os.O_RDWR
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    for _ in range(32):
+        cand = os.path.join(dstr, f"{prefix}{os.urandom(8).hex()}{suffix}")
+        try:
+            return os.open(cand, flags, 0o600), cand
+        except OSError as exc:
+            if exc.errno == errno.EEXIST:
+                continue
+            raise
+    raise FileExistsError(f"could not allocate temp file in {dstr}")
+
+
 def atomic_write_bytes(
     path: Path,
     data: bytes,
@@ -201,7 +226,7 @@ def atomic_write_bytes(
         raise OSError(f"refusing to write symlink: {path.name}")
     path.parent.mkdir(parents=True, exist_ok=True)
     prefix = tmp_prefix if tmp_prefix is not None else ("." + path.name + ".")
-    fd, tmp = tempfile.mkstemp(prefix=prefix, suffix=tmp_suffix, dir=str(path.parent))
+    fd, tmp = mkstemp_sibling(path.parent, prefix=prefix, suffix=tmp_suffix)
     try:
         if mode is not None:
             os.fchmod(fd, mode)
@@ -298,7 +323,7 @@ def atomic_copy_file(
         if max_bytes is not None and st.st_size > max_bytes:
             raise OSError(f"source exceeds {max_bytes} bytes: {src}")
         dst.parent.mkdir(parents=True, exist_ok=True)
-        out_fd, tmp_name = tempfile.mkstemp(dir=str(dst.parent), prefix=f".{dst.name}.", suffix=".tmp")
+        out_fd, tmp_name = mkstemp_sibling(dst.parent, prefix=f".{dst.name}.", suffix=".tmp")
         try:
             os.fchmod(out_fd, mode)
             total = 0

@@ -58,7 +58,7 @@ PROV_CHAR_CONTROL_UUID = "00000010-0000-1000-8000-00805f9b34fb"
 PROV_CHAR_SECURE_AUTH_UUID = "00000016-0000-1000-8000-00805f9b34fb"
 
 _DEDUP_WINDOW_S = 10.0
-_MAX_DEDUP_ENTRIES = 512
+_MAX_DEDUP_ENTRIES = 2048
 _RETRY_SLEEP_S = 10.0
 _CONFIG_POLL_S = 5.0
 _STATUS_FLUSH_S = 30.0
@@ -127,13 +127,16 @@ def _find_service_bytes(service_data: dict[str, bytes] | None, exact_uuid: str, 
     if isinstance(direct, bytearray):
         return bytes(direct)
     for uuid, raw in service_data.items():
-        if needle in str(uuid).lower() and isinstance(raw, (bytes, bytearray)):
-            return bytes(raw)
+        if isinstance(raw, (bytes, bytearray)):
+            u = uuid.lower() if isinstance(uuid, str) else str(uuid).lower()
+            if needle in u:
+                return raw if type(raw) is bytes else bytes(raw)
     return None
 
 
 _HEX_UPPER = tuple(f"{i:02X}" for i in range(256))
 _STRUCT_FCTRL = struct.Struct("<HHB")
+_STRUCT_UDP_BIN = struct.Struct("<BBbH")
 
 
 def _parse_mibeacon_raw(
@@ -161,6 +164,23 @@ def _encode_mibeacon_payload(mac: str, pdid: int, rssi: int, data: bytes) -> byt
     if rval >= 0 or rval < -127:
         rval = -75
     return f'{{"m":"{mac}","p":{int(pdid)},"r":{rval},"d":"{data.hex()}"}}'.encode("utf-8")
+
+
+def _encode_mibeacon_binary(mac: str, pdid: int, rssi: int, data: bytes) -> bytes:
+    """Compact 11-byte binary header (`0x95 0x01 <rssi:i8> <pdid:u16le> <mac:6B>`) + raw `0xFE95` bytes."""
+    rval = int(rssi) if isinstance(rssi, int) and not isinstance(rssi, bool) else -75
+    if rval >= 0 or rval < -127:
+        rval = -75
+    if len(data) >= 11 and (data[0] & 0x10):
+        mac_b = bytes((data[10], data[9], data[8], data[7], data[6], data[5]))
+    else:
+        try:
+            mac_b = bytes.fromhex(mac.replace(":", ""))
+        except ValueError:
+            mac_b = b"\x00\x00\x00\x00\x00\x00"
+        if len(mac_b) != 6:
+            mac_b = b"\x00\x00\x00\x00\x00\x00"
+    return _STRUCT_UDP_BIN.pack(0x95, 0x01, rval, int(pdid) & 0xFFFF) + mac_b + data
 
 
 def extract_mibeacon_datagram(
@@ -197,19 +217,28 @@ def match_network_id(proxy_svc_data: bytes | None, network_id: bytes) -> bool:
 class FrameDeduplicator:
     """Suppress duplicate MiBeacon advertisement bursts within `_DEDUP_WINDOW_S`."""
 
+    __slots__ = ("_window_s", "_seen")
+
     def __init__(self, window_s: float = _DEDUP_WINDOW_S) -> None:
         self._window_s = window_s
-        self._seen: dict[tuple[str, int], float] = {}
+        self._seen: dict[tuple[object, int], float] = {}
 
-    def allow(self, mac: str, frame_cnt: int, now: float) -> bool:
+    def allow(self, mac: object, frame_cnt: int, now: float) -> bool:
         key = (mac, frame_cnt)
         prev = self._seen.get(key)
         if prev is not None and (now - prev) < self._window_s:
             return False
-        if len(self._seen) >= _MAX_DEDUP_ENTRIES:
+        if prev is not None:
+            self._seen.pop(key, None)
+        elif len(self._seen) >= _MAX_DEDUP_ENTRIES:
             cutoff = now - self._window_s
-            self._seen = {k: ts for k, ts in self._seen.items() if ts >= cutoff}
-            while len(self._seen) >= _MAX_DEDUP_ENTRIES:
+            while self._seen:
+                k0, ts0 = next(iter(self._seen.items()))
+                if ts0 < cutoff:
+                    self._seen.pop(k0, None)
+                else:
+                    break
+            if len(self._seen) >= _MAX_DEDUP_ENTRIES:
                 self._seen.pop(next(iter(self._seen)), None)
         self._seen[key] = now
         return True
@@ -243,19 +272,95 @@ def _pick_best_proxy(
     return best[2], best[3], best[1]
 
 
+_MACOS_ARP_CHECKED = False
+_MACOS_ARP_FN = None
+_CB_UUIDS_CHECKED = False
+_CB_UUIDS_PAIR: tuple[object, object] | None = None
+
+
+def _macos_autorelease_pool():
+    global _MACOS_ARP_CHECKED, _MACOS_ARP_FN
+    if sys.platform != "darwin":
+        return None
+    if not _MACOS_ARP_CHECKED:
+        _MACOS_ARP_CHECKED = True
+        try:
+            import objc  # type: ignore[import-not-found]
+
+            _MACOS_ARP_FN = getattr(objc, "autorelease_pool", None)
+        except Exception:  # noqa: BLE001
+            _MACOS_ARP_FN = None
+    return _MACOS_ARP_FN
+
+
+def _install_macos_autorelease_loop(loop: asyncio.AbstractEventLoop) -> bool:
+    """Drain PyObjC's thread-local @autoreleasepool on every asyncio loop turn on macOS."""
+    arp = _macos_autorelease_pool()
+    run_once = getattr(loop, "_run_once", None)
+    if arp is None or not callable(run_once) or getattr(loop, "_xh_arp_installed", False):
+        return False
+
+    def _wrapped_run_once(_orig=run_once, _pool=arp):
+        with _pool():
+            return _orig()
+
+    try:
+        loop._run_once = _wrapped_run_once  # type: ignore[attr-defined]
+        loop._xh_arp_installed = True  # type: ignore[attr-defined]
+        return True
+    except (AttributeError, TypeError):
+        return False
+
+
+def _cb_target_uuids() -> tuple[object, object] | None:
+    global _CB_UUIDS_CHECKED, _CB_UUIDS_PAIR
+    if sys.platform != "darwin":
+        return None
+    if not _CB_UUIDS_CHECKED:
+        _CB_UUIDS_CHECKED = True
+        try:
+            from CoreBluetooth import CBUUID  # type: ignore[import-not-found]
+
+            _CB_UUIDS_PAIR = (CBUUID.UUIDWithString_("FE95"), CBUUID.UUIDWithString_("1828"))
+        except Exception:  # noqa: BLE001
+            _CB_UUIDS_PAIR = None
+    return _CB_UUIDS_PAIR
+
+
 def _install_cb_service_data_filter(scanner: object) -> None:
-    """Drop advertisements lacking `kCBAdvDataServiceData` before Bleak object allocation."""
+    """Drop non-Xiaomi/non-Mesh advertisements in O(1) and drain PyObjC autorelease pool."""
     backend = getattr(scanner, "_backend", None)
     manager = getattr(backend, "_manager", None)
     cb_map = getattr(manager, "callbacks", None)
     if not isinstance(cb_map, dict) or not cb_map:
         return
+    arp = _macos_autorelease_pool()
+    uuids = _cb_target_uuids()
+    cb_fe95, cb_1828 = uuids if uuids is not None else (None, None)
     for key, orig_cb in list(cb_map.items()):
         if callable(orig_cb) and not getattr(orig_cb, "_xh_sd_filtered", False):
+            if arp is not None:
 
-            def _filtered(p, a, r, _orig=orig_cb):
-                if a.get("kCBAdvDataServiceData"):
-                    _orig(p, a, r)
+                def _filtered(p, a, r, _orig=orig_cb, _pool=arp, _u1=cb_fe95, _u2=cb_1828):
+                    with _pool():
+                        obj_for_key = getattr(a, "objectForKey_", None)
+                        if obj_for_key is not None:
+                            sd = obj_for_key("kCBAdvDataServiceData")
+                            if not sd:
+                                return
+                            sd_get = getattr(sd, "objectForKey_", None)
+                            if sd_get is not None and _u1 is not None:
+                                if sd_get(_u1) is None and sd_get(_u2) is None:
+                                    return
+                            _orig(p, a, r)
+                        elif a.get("kCBAdvDataServiceData"):
+                            _orig(p, a, r)
+
+            else:
+
+                def _filtered(p, a, r, _orig=orig_cb):
+                    if a.get("kCBAdvDataServiceData"):
+                        _orig(p, a, r)
 
             _filtered._xh_sd_filtered = True  # type: ignore[attr-defined]
             cb_map[key] = _filtered
@@ -290,6 +395,8 @@ class _StatusGate:
     is held back: unless a write is forced by a state change it keeps the value written
     last, and moves on at most every `frames_s`.
     """
+
+    __slots__ = ("_flush_s", "_frames_s", "_state_min_s", "_last_ts", "_state", "_frames", "_frames_ts")
 
     def __init__(
         self,
@@ -345,13 +452,22 @@ async def _get_or_wake(queue: "asyncio.Queue", wake: asyncio.Event):
         await asyncio.gather(getter, waker, return_exceptions=True)
 
 
+_HAS_BLEAK_CACHE: bool | None = None
+
+
 def _has_bleak() -> bool:
+    global _HAS_BLEAK_CACHE
     if "bleak" in sys.modules:
         return sys.modules["bleak"] is not None
+    cached = _HAS_BLEAK_CACHE
+    if cached is not None:
+        return cached
     try:
-        return importlib.util.find_spec("bleak") is not None
+        found = importlib.util.find_spec("bleak") is not None
     except ValueError:
-        return True
+        found = True
+    _HAS_BLEAK_CACHE = found
+    return found
 
 
 async def _scan_once(stop: threading.Event, target: tuple[str, int], mesh_target: tuple[str, int]) -> None:
@@ -386,6 +502,12 @@ async def _scan_once_with_sock(
     BleakClient,
     BleakScanner,
 ) -> None:
+    if sys.platform == "darwin" and (
+        "objc" in sys.modules
+        or str(getattr(BleakScanner, "__module__", "")).startswith("bleak")
+        or str(getattr(BleakClient, "__module__", "")).startswith("bleak")
+    ):
+        _install_macos_autorelease_loop(asyncio.get_running_loop())
     dedup = FrameDeduplicator()
     forwarded = 0
     cfg = ble_config.load_config()
@@ -457,7 +579,7 @@ async def _scan_once_with_sock(
                     else:
                         allowed = dedup.allow(mac, cnt, now)
                     if allowed:
-                        dgram = _encode_mibeacon_payload(mac, pdid, rval, raw_bytes)
+                        dgram = _encode_mibeacon_binary(mac, pdid, rval, raw_bytes)
                         try:
                             sock.sendto(dgram, target)
                             forwarded += 1
@@ -503,7 +625,8 @@ async def _scan_once_with_sock(
         psvc = adv.mesh_proxy_data if want_mesh else None
         if fe95_raw is None and (psvc is None or len(psvc) < 9):
             return
-        target_ref = EspHomeGattTarget(proxy_key, adv.mac, adv.address_type)
+        need_target = (psvc is not None and len(psvc) >= 9) or bool(cfg["mesh_enabled"] and cfg.get("mesh_prov_enabled"))
+        target_ref = EspHomeGattTarget(proxy_key, adv.mac, adv.address_type) if need_target else None
         _ingest_adv_bytes(adv.mac, adv.rssi, fe95_raw, psvc, target_ref, adv.local_name)
 
     pool = EspHomeScannerPool(on_adv=_on_esphome_adv)
@@ -526,10 +649,15 @@ async def _scan_once_with_sock(
                 )
         return out_entries
 
+    last_esphome_entries: list[EspHomeProxyEntry] | None = None
+
     async def _sync_esphome_pool(cur_cfg: dict) -> None:
-        nonlocal pool_task
+        nonlocal pool_task, last_esphome_entries
         if _want_esphome(cur_cfg):
-            pool.set_proxies(_to_proxy_entries(cur_cfg))
+            entries = _to_proxy_entries(cur_cfg)
+            if entries != last_esphome_entries:
+                pool.set_proxies(entries)
+                last_esphome_entries = entries
             if pool_task is None or pool_task.done():
                 pool_task = asyncio.create_task(pool.run(stop.is_set), name="esphome-pool")
         elif pool_task is not None:
@@ -537,6 +665,7 @@ async def _scan_once_with_sock(
             with contextlib.suppress(asyncio.CancelledError):
                 await pool_task
             pool_task = None
+            last_esphome_entries = None
             await pool.close()
 
     async def _mesh_bridge_task() -> None:
@@ -672,6 +801,27 @@ async def _scan_once_with_sock(
             log(f"{what} connected again after {n} failed attempt(s)")
 
     proxy_cooldown: dict[str, float] = {}
+    last_proxy_state_msg: tuple | None = None
+
+    def _emit_proxy_state(connected: bool, count: int, rssi: int, mtu: int | None, error: str) -> None:
+        nonlocal last_proxy_state_msg
+        key = (connected, count, rssi, mtu, error)
+        if key == last_proxy_state_msg:
+            return
+        msg: dict[str, object] = {
+            "op": "proxy_state",
+            "connected": connected,
+            "count": count,
+            "rssi": rssi,
+            "error": error,
+        }
+        if mtu is not None:
+            msg["mtu"] = mtu
+        try:
+            rx_queue.put_nowait(msg)
+            last_proxy_state_msg = key
+        except asyncio.QueueFull:
+            pass
 
     async def _gatt_proxy_task() -> None:
         """Connect to one verified `0x1828` GATT Proxy node ONLY while `mesh_enabled=True`."""
@@ -696,18 +846,7 @@ async def _scan_once_with_sock(
                 cooldown=proxy_cooldown,
             )
             if picked is None:
-                try:
-                    rx_queue.put_nowait(
-                        {
-                            "op": "proxy_state",
-                            "connected": False,
-                            "count": len(proxies),
-                            "rssi": 0,
-                            "error": "",
-                        }
-                    )
-                except asyncio.QueueFull:
-                    pass
+                _emit_proxy_state(False, len(proxies), 0, None, "")
                 proxy_ready_ev.clear()
                 try:
                     await asyncio.wait_for(proxy_ready_ev.wait(), timeout=2.0)
@@ -724,9 +863,9 @@ async def _scan_once_with_sock(
                 ev.set()
                 wk.set()
 
-            def _on_notify(_sender, data: bytearray) -> None:
+            def _on_notify(_sender, data: bytes | bytearray) -> None:
                 try:
-                    rx_queue.put_nowait({"op": "proxy_rx", "chunk": bytes(data).hex()})
+                    rx_queue.put_nowait({"op": "proxy_rx", "chunk": data.hex()})
                 except asyncio.QueueFull:
                     pass
 
@@ -739,24 +878,12 @@ async def _scan_once_with_sock(
                         mesh_state["proxy_rssi"] = cur_rssi
                         _note_recovered("proxy", "Mesh 2.0 GATT Proxy")
                         mesh_state["error"] = ""
-                        try:
-                            rx_queue.put_nowait(
-                                {
-                                    "op": "proxy_state",
-                                    "connected": True,
-                                    "count": len(proxies),
-                                    "rssi": cur_rssi,
-                                    "mtu": mtu,
-                                    "error": "",
-                                }
-                            )
-                        except asyncio.QueueFull:
-                            pass
+                        _emit_proxy_state(True, len(proxies), cur_rssi, mtu, "")
 
                     end_reason = await pool.run_gatt_proxy_session(
                         dev,
                         on_connected=_esp_on_conn,
-                        on_notify=lambda raw, cb=_on_notify: cb(None, bytearray(raw)),
+                        on_notify=lambda raw, cb=_on_notify: cb(None, raw),
                         get_tx_chunks=lambda wk=tx_wake: _get_or_wake(tx_queue, wk),
                         should_stop=lambda: bool(
                             stop.is_set()
@@ -769,25 +896,24 @@ async def _scan_once_with_sock(
                         raise RuntimeError(end_reason)
                 elif BleakClient is not None:
                     async with BleakClient(dev, disconnected_callback=_on_disc, timeout=12.0) as client:
+                        if int(getattr(client, "mtu_size", 23) or 23) <= 23:
+                            acq_mtu = getattr(getattr(client, "_backend", None), "_acquire_mtu", None)
+                            if callable(acq_mtu):
+                                with contextlib.suppress(Exception):
+                                    await acq_mtu()
                         mtu = int(getattr(client, "mtu_size", 23) or 23)
                         await client.start_notify(GATT_PROXY_DATA_OUT_UUID, _on_notify)
+                        svcs = getattr(client, "services", None)
+                        in_char = (
+                            svcs.get_characteristic(GATT_PROXY_DATA_IN_UUID)
+                            if svcs is not None and hasattr(svcs, "get_characteristic")
+                            else None
+                        ) or GATT_PROXY_DATA_IN_UUID
                         mesh_state["connected"] = True
                         mesh_state["proxy_rssi"] = prssi
                         _note_recovered("proxy", "Mesh 2.0 GATT Proxy")
                         mesh_state["error"] = ""
-                        try:
-                            rx_queue.put_nowait(
-                                {
-                                    "op": "proxy_state",
-                                    "connected": True,
-                                    "count": len(proxies),
-                                    "rssi": prssi,
-                                    "mtu": mtu,
-                                    "error": "",
-                                }
-                            )
-                        except asyncio.QueueFull:
-                            pass
+                        _emit_proxy_state(True, len(proxies), prssi, mtu, "")
                         while (
                             not stop.is_set()
                             and not disconnected.is_set()
@@ -798,7 +924,7 @@ async def _scan_once_with_sock(
                             if chunks is None:
                                 continue
                             for c in chunks:
-                                await client.write_gatt_char(GATT_PROXY_DATA_IN_UUID, c, response=False)
+                                await client.write_gatt_char(in_char, c, response=False)
                 else:
                     raise RuntimeError("bleak unavailable for local GATT target")
             except Exception as exc:  # noqa: BLE001
@@ -816,18 +942,7 @@ async def _scan_once_with_sock(
             finally:
                 mesh_wake.discard(tx_wake)
                 mesh_state["connected"] = False
-                try:
-                    rx_queue.put_nowait(
-                        {
-                            "op": "proxy_state",
-                            "connected": False,
-                            "count": len(proxies),
-                            "rssi": 0,
-                            "error": str(mesh_state["error"] or ""),
-                        }
-                    )
-                except asyncio.QueueFull:
-                    pass
+                _emit_proxy_state(False, len(proxies), 0, None, str(mesh_state["error"] or ""))
 
             if cfg["mesh_enabled"] and not stop.is_set():
                 now_w = time.monotonic()
@@ -1051,7 +1166,7 @@ async def _scan_once_with_sock(
                 frames_tx = gate.due(
                     now,
                     forwarded,
-                    (str(mesh_state["error"] or ""), bool(mesh_state["connected"]), esp_stats),
+                    (str(mesh_state["error"] or ""), bool(mesh_state["connected"]), esp_stats[:3]),
                     status_dirty,
                 )
                 if frames_tx is not None:

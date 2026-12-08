@@ -41,6 +41,7 @@ Encrypted payloads use AES-128-CBC with key=md5(token), iv=md5(key+token).
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import ipaddress
 import json
 import os
@@ -169,12 +170,23 @@ _TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
 
 START = time.monotonic()
 
-try:  # optional: only needed for encrypted (post-handshake) frames
-    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+# Probe top-level package lazily so unencrypted/offline runs skip loading cryptography (~10 MB RSS).
+HAVE_AES = importlib.util.find_spec("cryptography") is not None
+_AES_BACKEND = None
 
-    HAVE_AES = True
-except ImportError:  # pragma: no cover - depends on the image
-    HAVE_AES = False
+
+def _load_aes_backend():
+    global _AES_BACKEND, HAVE_AES
+    if _AES_BACKEND is None:
+        try:
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+            _AES_BACKEND = (Cipher, algorithms, modes)
+            HAVE_AES = True
+        except ImportError:  # pragma: no cover - depends on the image
+            HAVE_AES = False
+            raise
+    return _AES_BACKEND
 
 
 # Bound on a value from a packet before it reaches a log line. A method name
@@ -679,6 +691,7 @@ def crypto(tok: bytes):
             return cached
     key = hashlib.md5(tok_b).digest()
     iv = hashlib.md5(key + tok_b).digest()
+    Cipher, algorithms, modes = _load_aes_backend()
     cipher = Cipher(algorithms.AES(key), modes.CBC(iv))
     with _CIPHER_LOCK:
         if len(_CIPHER_CACHE) >= 8:
@@ -779,11 +792,21 @@ def _send(sock: socket.socket, data: bytes, peer) -> None:
         packet_log(f"send to {_safe(peer[0]) if peer else '?'} failed: {exc}")
 
 
+_REAL_SOCKET_TYPE = socket.socket
+
+
 def serve(sock: socket.socket) -> None:
     errors = 0
+    rx_buf = bytearray(4096)
+    rx_view = memoryview(rx_buf)
+    use_recv_into = isinstance(sock, _REAL_SOCKET_TYPE)
     while not _CLOSED.is_set():
         try:
-            data, peer = sock.recvfrom(4096)
+            if use_recv_into:
+                nbytes, peer = sock.recvfrom_into(rx_buf)
+                data = bytes(rx_view[:nbytes])
+            else:
+                data, peer = sock.recvfrom(4096)
             errors = 0
         except OSError as exc:
             if sock.fileno() < 0 or _CLOSED.is_set():
@@ -905,16 +928,13 @@ def main(argv: list[str] | None = None) -> int:
         log("stop requested before bind; no socket opened")
         return 0
     try:
+        retry_s = BIND_RETRY_S
         while not _CLOSED.is_set():
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             _register(sock)
             bound = False
             try:
                 if _CLOSED.is_set():
-                    # close() can also land in the window between the check above and
-                    # the register, and a socket registered after close() ran is one
-                    # it never saw. serve() would return on its own, but only after
-                    # the bind — so the port stayed held for the rest of the stop.
                     log("stop requested during bind; releasing the socket")
                     return 0
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -922,8 +942,6 @@ def main(argv: list[str] | None = None) -> int:
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
                 try:
                     sock.bind((bind, PORT))
-                # OverflowError cannot come from a validated PORT; catching it keeps a
-                # future caller that sets PORT by hand out of the traceback path.
                 except (OSError, OverflowError) as exc:
                     _set_bind_state(BIND_STATE_UNBOUND)
                     _bind_fail_log(f"bind {bind}:{PORT} failed: {exc}; retrying")
@@ -938,8 +956,10 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 _register(None)
                 sock.close()
-            if not bound and _CLOSED.wait(BIND_RETRY_S):
-                return 0
+            if not bound:
+                if _CLOSED.wait(retry_s):
+                    return 0
+                retry_s = min(30.0, retry_s * 2.0) if retry_s >= 0.5 else BIND_RETRY_S
     except KeyboardInterrupt:
         log("interrupted; shutting down")
     finally:

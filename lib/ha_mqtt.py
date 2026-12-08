@@ -23,13 +23,11 @@ import os
 import re
 import selectors
 import socket
-import ssl
 import stat
 import struct
 import sys
 import threading
 import time
-import urllib.parse
 from pathlib import Path
 from typing import Callable
 
@@ -94,6 +92,12 @@ def config_path() -> Path:
 _DEVINFO_CACHE_LOCK = threading.Lock()
 _DEVINFO_CACHE_KEY: tuple | None = None
 _DEVINFO_CACHE_DATA: dict[str, dict[str, object]] = {}
+_DEVINFO_LAST_STAT_AT: float = 0.0
+_DEVINFO_STAT_TTL_S = 5.0
+_BT_CACHE_LOCK = threading.Lock()
+_BT_CACHE_KEY: tuple | None = None
+_BT_CACHE_DATA: tuple[list[dict[str, object]], list[dict[str, object]]] = ([], [])
+_SHARED_TLS_CTX = None
 
 
 def devinfo_db_path(override: str | Path | None = None) -> Path | None:
@@ -124,10 +128,22 @@ def bt_service_rpc_db_path(override: str | Path | None = None) -> Path | None:
     return repo_root() / "data" / "share" / "custom" / "bt_service" / "bt_service_rpc.db"
 
 
+def _shared_tls_context():
+    global _SHARED_TLS_CTX
+    import ssl
+    ctx = _SHARED_TLS_CTX
+    if ctx is None:
+        ctx = ssl.create_default_context()
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        _SHARED_TLS_CTX = ctx
+    return ctx
+
+
 def load_bt_mesh_cache(
     db_path: Path | None = None,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     """Read cached BLE Mesh nodes and format rules from bt_service_rpc.db (read-only)."""
+    global _BT_CACHE_KEY, _BT_CACHE_DATA
     path = db_path if db_path is not None else bt_service_rpc_db_path()
     if path is None:
         return [], []
@@ -138,7 +154,17 @@ def load_bt_mesh_cache(
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         return [], []
     try:
+        wst = os.lstat(f"{path}-wal")
+        wal_sig = (int(wst.st_mtime_ns), int(wst.st_size)) if stat.S_ISREG(wst.st_mode) else None
+    except OSError:
+        wal_sig = None
+    ckey = (str(path), int(st.st_ino), int(st.st_mtime_ns), int(st.st_size), wal_sig)
+    with _BT_CACHE_LOCK:
+        if _BT_CACHE_KEY == ckey:
+            return list(_BT_CACHE_DATA[0]), list(_BT_CACHE_DATA[1])
+    try:
         import sqlite3
+        import urllib.parse
     except ImportError:
         return [], []
 
@@ -175,7 +201,10 @@ def load_bt_mesh_cache(
             conn.close()
     except sqlite3.Error:
         return [], []
-    return mesh_devs, fmt_rules
+    with _BT_CACHE_LOCK:
+        _BT_CACHE_KEY = ckey
+        _BT_CACHE_DATA = (mesh_devs, fmt_rules)
+    return list(mesh_devs), list(fmt_rules)
 
 
 def _unquote_devinfo(val: object, max_len: int = 128) -> str:
@@ -192,15 +221,35 @@ def _unquote_devinfo(val: object, max_len: int = 128) -> str:
     return _CTRL_RE.sub("", s).strip()[:max_len]
 
 
-def load_devinfo_catalog(
+def _load_devinfo_catalog_ref(
     db_path: Path | None = None,
+    *,
+    use_stat_ttl: bool = False,
+    sqlite_timeout: float = 0.5,
 ) -> tuple[tuple[int, int] | None, dict[str, dict[str, object]]]:
-    """Read non-secret device metadata (name, room, model, pdid, urn, connect_type, online)."""
-    global _DEVINFO_CACHE_KEY, _DEVINFO_CACHE_DATA
+    global _DEVINFO_CACHE_KEY, _DEVINFO_CACHE_DATA, _DEVINFO_LAST_STAT_AT
     from offline import store as offline_store  # noqa: E402
 
-    off_sig = offline_store.bundle_stat_sig()
     path = db_path if db_path is not None else devinfo_db_path()
+    path_str = str(path or "")
+    now = time.monotonic()
+    if use_stat_ttl and db_path is None:
+        with _DEVINFO_CACHE_LOCK:
+            if (
+                _DEVINFO_CACHE_KEY is not None
+                and _DEVINFO_CACHE_KEY[0] == path_str
+                and (now - _DEVINFO_LAST_STAT_AT) < _DEVINFO_STAT_TTL_S
+            ):
+                cached_db_sig = _DEVINFO_CACHE_KEY[1]
+                cached_off_sig = _DEVINFO_CACHE_KEY[2]
+                eff = (
+                    cached_db_sig
+                    if cached_db_sig is not None
+                    else ((cached_off_sig[1], cached_off_sig[2]) if cached_off_sig is not None else None)
+                )
+                return eff, _DEVINFO_CACHE_DATA
+
+    off_sig = offline_store.bundle_stat_sig()
     db_sig: tuple[int, int] | None = None
     if path is not None:
         try:
@@ -210,21 +259,25 @@ def load_devinfo_catalog(
         except OSError:
             db_sig = None
 
-    cache_key = (str(path or ""), db_sig, off_sig)
+    cache_key = (path_str, db_sig, off_sig)
+    eff_sig = db_sig if db_sig is not None else ((off_sig[1], off_sig[2]) if off_sig is not None else None)
     with _DEVINFO_CACHE_LOCK:
         if _DEVINFO_CACHE_KEY == cache_key:
-            return db_sig, dict(_DEVINFO_CACHE_DATA)
+            _DEVINFO_LAST_STAT_AT = now
+            return eff_sig, _DEVINFO_CACHE_DATA
 
     out: dict[str, dict[str, object]] = {}
+    db_locked = False
     if path is not None and db_sig is not None:
         try:
             import sqlite3
+            import urllib.parse
         except ImportError:
             sqlite3 = None  # type: ignore[assignment]
         if sqlite3 is not None:
             uri = f"file:{urllib.parse.quote(str(path))}?mode=ro"
             try:
-                conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+                conn = sqlite3.connect(uri, uri=True, timeout=max(0.01, float(sqlite_timeout)))
                 try:
                     rows = conn.execute(
                         "SELECT did, dev_name, room_name, model, pdid, urn, connect_type, online "
@@ -232,6 +285,11 @@ def load_devinfo_catalog(
                     ).fetchall()
                 finally:
                     conn.close()
+            except sqlite3.OperationalError as exc:
+                rows = []
+                msg = str(exc).lower()
+                if "locked" in msg or "busy" in msg:
+                    db_locked = True
             except sqlite3.Error:
                 rows = []
             for row in rows:
@@ -268,18 +326,33 @@ def load_devinfo_catalog(
             "online": True,
         }
 
+    if db_locked:
+        with _DEVINFO_CACHE_LOCK:
+            if _DEVINFO_CACHE_DATA:
+                return None, _DEVINFO_CACHE_DATA
+        return None, out
+
     with _DEVINFO_CACHE_LOCK:
         _DEVINFO_CACHE_KEY = cache_key
         _DEVINFO_CACHE_DATA = out
-    eff_sig = db_sig if db_sig is not None else ((off_sig[1], off_sig[2]) if off_sig is not None else None)
-    return eff_sig, dict(out)
+        _DEVINFO_LAST_STAT_AT = now
+    return eff_sig, out
+
+
+def load_devinfo_catalog(
+    db_path: Path | None = None,
+) -> tuple[tuple[int, int] | None, dict[str, dict[str, object]]]:
+    """Read non-secret device metadata (name, room, model, pdid, urn, connect_type, online)."""
+    eff_sig, data = _load_devinfo_catalog_ref(db_path, use_stat_ttl=False)
+    return eff_sig, dict(data)
 
 
 def get_devinfo_entry(did: str) -> dict[str, object] | None:
     if not did:
         return None
-    _st, cat = load_devinfo_catalog()
-    return cat.get(did)
+    _st, cat = _load_devinfo_catalog_ref(None, use_stat_ttl=True)
+    entry = cat.get(did)
+    return dict(entry) if entry is not None else None
 
 
 def _clean_text(val: object, max_len: int) -> str:
@@ -611,7 +684,7 @@ class HaMqttBridge:
         self._lock = threading.Lock()
         self._cfg = load_raw_config()
         self._fast_enabled = bool(self._cfg["enabled"] and self._cfg["host"])
-        self._queue: collections.deque[tuple[str, bytes, bool]] = collections.deque(maxlen=256)
+        self._queue: collections.deque[tuple[str, bytes, bool]] = collections.deque(maxlen=1024)
         self._discovered: dict[tuple[str, str], None] = {}
         self._node_to_did: dict[str, str] = {}
         self._mesh_cmd_handler: Callable[[dict], bool] | None = None
@@ -629,6 +702,13 @@ class HaMqttBridge:
         with self._lock:
             self._mesh_cmd_handler = handler
 
+    def _remember_node_did_locked(self, nid: str, did: str) -> None:
+        if nid in self._node_to_did:
+            self._node_to_did.pop(nid, None)
+        elif len(self._node_to_did) >= 1024:
+            self._node_to_did.pop(next(iter(self._node_to_did)), None)
+        self._node_to_did[nid] = did
+
     def register_node_dids(self, dids: list[str] | tuple[str, ...]) -> None:
         """Seed `node_id -> did` mappings so retained HA discovery commands work after restart."""
         if not dids:
@@ -638,9 +718,7 @@ class HaMqttBridge:
                 did = str(raw or "").strip()
                 if not did or not did.isascii() or len(did) > 64:
                     continue
-                nid = node_id_for_did(did)
-                if len(self._node_to_did) < 512 or nid in self._node_to_did:
-                    self._node_to_did[nid] = did
+                self._remember_node_did_locked(node_id_for_did(did), did)
 
     def reload_config(self) -> dict:
         cfg = load_raw_config()
@@ -718,9 +796,11 @@ class HaMqttBridge:
             else json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         )
         with self._lock:
+            was_empty = not self._queue
             self._queue.append((topic, raw, retain))
-        if wake:
-            self._wake()
+            wake_pipe = self._wake_pipe if (wake and was_empty) else None
+        if wake_pipe is not None:
+            wake_pipe.poke()
 
     def _ensure_discovery(
         self,
@@ -739,7 +819,7 @@ class HaMqttBridge:
         with self._lock:
             if pair in self._discovered:
                 return False
-            if len(self._discovered) >= 512:
+            if len(self._discovered) >= 4096:
                 self._discovered.pop(next(iter(self._discovered)), None)
             self._discovered[pair] = None
 
@@ -804,8 +884,7 @@ class HaMqttBridge:
         self._ensure_worker()
         nid = node_id_for_did(did)
         with self._lock:
-            if len(self._node_to_did) < 512 or nid in self._node_to_did:
-                self._node_to_did[nid] = did
+            self._remember_node_did_locked(nid, did)
 
         state_doc: dict[str, object] = {"rssi": int(rssi)}
         for eid, edata in objs:
@@ -849,8 +928,7 @@ class HaMqttBridge:
         self._ensure_worker()
         nid = node_id_for_did(did)
         with self._lock:
-            if len(self._node_to_did) < 512 or nid in self._node_to_did:
-                self._node_to_did[nid] = did
+            self._remember_node_did_locked(nid, did)
 
         top_prefix = cfg["topic_prefix"]
         cmd_topic = f"{top_prefix}/mesh/{nid}/set"
@@ -1018,8 +1096,10 @@ class HaMqttBridge:
             return not stop.is_set() and self._worker_gen == gen
 
         try:
+            backoff = _RECONNECT_S
             while _active():
                 if _is_offline():
+                    backoff = _RECONNECT_S
                     stop.wait(_RECONNECT_S)
                     continue
                 with self._lock:
@@ -1031,6 +1111,8 @@ class HaMqttBridge:
 
                 sock: socket.socket | None = None
                 sel: selectors.BaseSelector | None = None
+                tls_want_exc: tuple[type[BaseException], ...] = ()
+                ssl_sock_type: type | None = None
                 try:
                     raw_sock = socket.create_connection((cfg["host"].strip("[]"), cfg["port"]), timeout=6.0)
                     sock = raw_sock
@@ -1041,8 +1123,10 @@ class HaMqttBridge:
                         if self._worker_gen == gen:
                             self._sock = sock
                     if cfg["tls"]:
-                        ctx = ssl.create_default_context()
-                        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                        import ssl as _ssl
+                        tls_want_exc = (_ssl.SSLWantReadError, _ssl.SSLWantWriteError)
+                        ssl_sock_type = _ssl.SSLSocket
+                        ctx = _shared_tls_context()
                         server_hn = cfg["host"].strip("[]")
                         sock = ctx.wrap_socket(raw_sock, server_hostname=server_hn)
                         if not _active():
@@ -1097,6 +1181,7 @@ class HaMqttBridge:
                         self._last_error = ""
                         self._discovered.clear()
                     log(f"connected Home Assistant MQTT broker {cfg['host']}:{cfg['port']} (tls={int(cfg['tls'])})")
+                    backoff = _RECONNECT_S
 
                     for ptype, _pflags, pbody in pkts[1:]:
                         if ptype == 3 and len(pbody) >= 2:
@@ -1135,7 +1220,9 @@ class HaMqttBridge:
                                 while True:
                                     try:
                                         chunk = sock.recv(8192)
-                                    except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                                    except BlockingIOError:
+                                        break
+                                    except tls_want_exc:
                                         break
                                     if not chunk:
                                         raise OSError("broker closed connection")
@@ -1144,7 +1231,7 @@ class HaMqttBridge:
                                     if len(rbuf) > _MAX_PACKET_BYTES * 2:
                                         rbuf.clear()
                                         break
-                                    if not (isinstance(sock, ssl.SSLSocket) and sock.pending() > 0):
+                                    if not (ssl_sock_type is not None and isinstance(sock, ssl_sock_type) and sock.pending() > 0):
                                         break
                                 for ptype, _pflags, pbody in _parse_mqtt_packets(rbuf):
                                     if ptype == 3 and len(pbody) >= 2:  # PUBLISH (QoS 0)
@@ -1173,7 +1260,7 @@ class HaMqttBridge:
                             self._connected = False
                             self._last_error = err
                     if _active():
-                        _bridge_log(f"MQTT session ended ({err}); retrying in {_RECONNECT_S:.0f}s")
+                        _bridge_log(f"MQTT session ended ({err}); retrying in {backoff:.0f}s")
                 finally:
                     with self._lock:
                         if self._worker_gen == gen:
@@ -1191,7 +1278,8 @@ class HaMqttBridge:
                         except OSError:
                             pass
                 if _active():
-                    stop.wait(_RECONNECT_S)
+                    stop.wait(backoff)
+                    backoff = min(60.0, backoff * 2.0) if backoff >= 1.0 else _RECONNECT_S
         finally:
             wake.close()
             flush_all()

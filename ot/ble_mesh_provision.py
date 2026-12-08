@@ -36,7 +36,10 @@ from __future__ import annotations
 import re
 import secrets
 import struct
+import sys
 from dataclasses import dataclass, field
+
+_DC_SLOTS = {"slots": True} if sys.version_info >= (3, 10) else {}
 
 # Control Point (0x0010) 4-byte little-endian opcodes (verified from miio_bt)
 CTRL_START_REG = 0x00000040
@@ -225,6 +228,18 @@ def decrypt_provision_data(static_oob: bytes, ciphertext: bytes) -> bytes | None
 class MibleRdtChannel:
     """Xiaomi Mijia Reliable Data Transfer (RDT) framing over GATT `0x0016`."""
 
+    __slots__ = (
+        "dmtu",
+        "_tx_type",
+        "_tx_segs",
+        "_tx_active",
+        "_rx_type",
+        "_rx_total",
+        "_rx_parts",
+        "_rx_bytes",
+        "_rx_active",
+    )
+
     def __init__(self, att_mtu: int = 23) -> None:
         self.dmtu: int = max(18, min(240, int(att_mtu) - 5))
         # TX state
@@ -235,6 +250,7 @@ class MibleRdtChannel:
         self._rx_type: int = 0
         self._rx_total: int = 0
         self._rx_parts: dict[int, bytes] = {}
+        self._rx_bytes: int = 0
         self._rx_active: bool = False
 
     def set_mtu(self, att_mtu: int) -> None:
@@ -247,6 +263,7 @@ class MibleRdtChannel:
         self._rx_type = 0
         self._rx_total = 0
         self._rx_parts.clear()
+        self._rx_bytes = 0
         self._rx_active = False
 
     def start_send(self, data_type: int, payload: bytes) -> list[bytes]:
@@ -280,7 +297,8 @@ class MibleRdtChannel:
                     return [rdt_encode_ack(RDT_ACK_CANCEL)], None, False, f"invalid rdt frame count {total}"
                 self._rx_type = sub
                 self._rx_total = total
-                self._rx_parts = {}
+                self._rx_parts.clear()
+                self._rx_bytes = 0
                 self._rx_active = True
                 return [rdt_encode_ack(RDT_ACK_READY)], None, False, ""
             if cmd == RDT_ACK and self._tx_active:
@@ -306,7 +324,17 @@ class MibleRdtChannel:
         # Data segment (1-based SN)
         if not self._rx_active or not (1 <= sn <= self._rx_total):
             return [], None, False, ""
-        self._rx_parts[sn] = pkt[2:]
+        part = pkt[2:]
+        prev = self._rx_parts.get(sn)
+        next_bytes = self._rx_bytes + len(part) - (len(prev) if prev is not None else 0)
+        if next_bytes > _MAX_RDT_PAYLOAD:
+            self._rx_active = False
+            self._rx_parts.clear()
+            self._rx_total = 0
+            self._rx_bytes = 0
+            return [rdt_encode_ack(RDT_ACK_CANCEL)], None, False, "rdt rx payload exceeds limit"
+        self._rx_parts[sn] = part
+        self._rx_bytes = next_bytes
         if len(self._rx_parts) < self._rx_total:
             return [], None, False, ""
         full = b"".join(self._rx_parts[i] for i in range(1, self._rx_total + 1))
@@ -314,12 +342,11 @@ class MibleRdtChannel:
         self._rx_active = False
         self._rx_parts.clear()
         self._rx_total = 0
-        if len(full) > _MAX_RDT_PAYLOAD:
-            return [rdt_encode_ack(RDT_ACK_CANCEL)], None, False, "rdt rx payload exceeds limit"
+        self._rx_bytes = 0
         return [rdt_encode_ack(RDT_ACK_SUCCESS)], (rtype, full), False, ""
 
 
-@dataclass
+@dataclass(**_DC_SLOTS)
 class ProvTarget:
     mac: str
     pdid: int
@@ -327,7 +354,7 @@ class ProvTarget:
     pb_type: int = 2
 
 
-@dataclass
+@dataclass(**_DC_SLOTS)
 class _ActiveProvSession:
     target: ProvTarget
     started_at: float
@@ -450,6 +477,8 @@ class MeshProvisionManager:
                             "params": {"did": sess.did, "fw_ver": sess.fw_ver},
                         }
                     )
+                if len(self.completed_devices) >= 64:
+                    del self.completed_devices[:-32]
                 self.completed_devices.append(
                     {
                         "did": sess.did,

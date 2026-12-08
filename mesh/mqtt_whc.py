@@ -399,31 +399,31 @@ def _b64_ascii(text: str) -> str:
 
 
 _IFACE_RE = re.compile(r"^[A-Za-z0-9._-]{1,15}$")
+_ETH_SPEED_CACHE: tuple[str, float, str] = ("", -999.0, "")
 
 
 def _read_eth_speed() -> str:
-    """Read LAN port speed in Mbps from sysfs, or fall back to 10G.
-
-    ``/sys/class/net/<iface>/speed`` returns an integer in Mbps for most
-    kernel drivers.  When the file is missing or unreadable (container,
-    missing iface, virtual NIC) we default to 10000 (10 Gbps) because
-    the 206 gateway ships with a 10 G LAN port.
-    """
+    """Read LAN port speed in Mbps from sysfs (cached 60s), or fall back to 10G."""
+    global _ETH_SPEED_CACHE
     iface = os.environ.get("XH_ETH_SPEED_IFACE", "eth0")
-    # Reject interface names with path traversal or non-ASCII chars to
-    # prevent reading arbitrary sysfs paths via a crafted env value.
     if not iface or iface in (".", "..") or not _IFACE_RE.fullmatch(iface):
         return _DEFAULT_ETH_LINK_RATE
     sysfs = Path(f"/sys/class/net/{iface}/speed")
+    cache_key = str(sysfs)
+    now = time.monotonic()
+    if _ETH_SPEED_CACHE[0] == cache_key and (now - _ETH_SPEED_CACHE[1]) < 60.0:
+        return _ETH_SPEED_CACHE[2]
+    res = _DEFAULT_ETH_LINK_RATE
     try:
         with sysfs.open(encoding="utf-8") as fh:
             raw = fh.readline(_ETH_SPEED_MAX + 1).strip()
         mbps = int(raw)
         if mbps > 0:
-            return str(mbps)
+            res = str(mbps)
     except (OSError, ValueError):
         pass
-    return _DEFAULT_ETH_LINK_RATE
+    _ETH_SPEED_CACHE = (cache_key, now, res)
+    return res
 
 
 def topo_info_payload(
@@ -735,50 +735,44 @@ def _publish_messages(sock, topics: tuple[str, ...], messages: tuple[dict, ...])
         sock.sendall(b"".join(frames))
 
 
-def _message_method(payload: bytes) -> str:
-    """Top-level (or inner payload-string) `method`. Never logs the bytes."""
+def _parse_incoming_method_magic(payload: bytes) -> tuple[str, int | None]:
+    """Single JSON parse extracting `(method, magic)` from incoming MQTT RPC payload."""
     try:
         obj = json.loads(payload.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
-        return ""
+        return "", None
     if not isinstance(obj, dict):
-        return ""
+        return "", None
     method = obj.get("method")
-    if isinstance(method, str) and method:
-        return method
+    method_s = method if isinstance(method, str) and method else ""
+    inner_obj: dict | None = None
     inner = obj.get("payload")
     if isinstance(inner, str):
         try:
-            nested = json.loads(inner)
+            dec = json.loads(inner)
         except ValueError:
-            nested = None
-        if isinstance(nested, dict):
-            method = nested.get("method")
-            if isinstance(method, str):
-                return method
-    return ""
+            dec = None
+        if isinstance(dec, dict):
+            inner_obj = dec
+            if not method_s and isinstance(dec.get("method"), str):
+                method_s = dec["method"]
+    elif isinstance(inner, dict):
+        inner_obj = inner
+        if not method_s and isinstance(inner.get("method"), str):
+            method_s = inner["method"]
+    magic = inner_obj.get("magic") if inner_obj is not None else None
+    magic_i = None if (isinstance(magic, bool) or not isinstance(magic, int)) else magic
+    return method_s, magic_i
+
+
+def _message_method(payload: bytes) -> str:
+    """Top-level (or inner payload-string) `method`. Never logs the bytes."""
+    return _parse_incoming_method_magic(payload)[0]
 
 
 def _request_magic(payload: bytes) -> int | None:
     """`magic` int from request `payload` (object or JSON string). Else None."""
-    try:
-        obj = json.loads(payload.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return None
-    if not isinstance(obj, dict):
-        return None
-    inner = obj.get("payload")
-    if isinstance(inner, str):
-        try:
-            inner = json.loads(inner)
-        except ValueError:
-            return None
-    if not isinstance(inner, dict):
-        return None
-    magic = inner.get("magic")
-    if isinstance(magic, bool) or not isinstance(magic, int):
-        return None
-    return magic
+    return _parse_incoming_method_magic(payload)[1]
 
 
 def _publish_topo_info_response(
@@ -788,9 +782,11 @@ def _publish_topo_info_response(
     payload: bytes,
     *,
     router_name: str = "",
+    magic: int | None = None,
 ) -> None:
+    eff_magic = magic if magic is not None else _request_magic(payload)
     msg = topo_info_response_message(
-        identity, magic=_request_magic(payload), router_name=router_name
+        identity, magic=eff_magic, router_name=router_name
     )
     if msg is None:
         log(
@@ -813,14 +809,14 @@ def _on_incoming_publish(
         topic, payload = parse_publish(packet)
     except (ValueError, UnicodeDecodeError, struct.error):
         return
-    method = _message_method(payload)
+    method, magic = _parse_incoming_method_magic(payload)
     if topic == SUBSCRIBE_TOPIC:
         if method in _QUIRE_METHODS:
             _publish_messages(sock, topics, (quire_response_message(identity),))
             return
         if method == _TOPO_INFO_REQUEST:
             _publish_topo_info_response(
-                sock, topics, identity, payload, router_name=router_name
+                sock, topics, identity, payload, router_name=router_name, magic=magic
             )
             return
         return
@@ -1047,12 +1043,7 @@ def serve_in_thread(stop: threading.Event, creds: tuple[str, str]) -> None:
     """
     failures = 0
     wake = wake_loop.WakePipe()
-
-    def _wake_on_stop() -> None:
-        stop.wait()
-        wake.poke()
-
-    threading.Thread(target=_wake_on_stop, name="mqtt-whc-stop", daemon=True).start()
+    unbind_stop = wake_loop.bind_stop_wake(stop, wake.poke, name="mqtt-whc-stop")
     _WAKE_TLS.wake = wake
     try:
         while not stop.is_set():
@@ -1095,6 +1086,7 @@ def serve_in_thread(stop: threading.Event, creds: tuple[str, str]) -> None:
             if stop.wait(backoff):
                 return
     finally:
+        unbind_stop()
         _WAKE_TLS.wake = None
         wake.close()
 

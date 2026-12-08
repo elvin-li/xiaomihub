@@ -401,8 +401,25 @@ def _send_ot_rpc(host: str, port: int, body: dict) -> None:
             pass
 
 
+def _unix_sock_alive(path: Path) -> bool:
+    if not path.exists():
+        return False
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        probe.settimeout(0.5)
+        probe.connect(str(path))
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            probe.close()
+        except OSError:
+            pass
+
+
 def _run_on_demand_ota(req: dict, host: str, port: int) -> None:
-    """Run official miio_ota with an ephemeral native mosquitto, then stop it."""
+    """Run official miio_ota reusing live MIPS mosquitto or an ephemeral one."""
     if not _OTA_LOCK.acquire(blocking=False):
         log("ota already in progress; ignoring duplicate request")
         return
@@ -411,40 +428,46 @@ def _run_on_demand_ota(req: dict, host: str, port: int) -> None:
     rootfs = _miot_rootfs()
     sock_file = rootfs / "tmp" / "mosquitto.sock"
     mosq_conf: Path | None = None
+    reused_mosq = False
     try:
         req_id = req.get("id", 1)
         log(f"on-demand OTA starting id={_safe(req_id)}")
         _send_ot_rpc(host, port, {"id": 92001, "method": "props", "params": {"ota_state": "downloading", "ota_progress": 0}})
 
         sock_file.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            sock_file.unlink()
-        except OSError:
-            pass
-        cfd, cname = tempfile.mkstemp(prefix="xh_ota_mosq_", suffix=".conf", dir="/tmp")
-        mosq_conf = Path(cname)
-        try:
-            os.fchmod(cfd, 0o600)
-            with os.fdopen(cfd, "w", encoding="utf-8") as cfp:
-                cfd = -1
-                cfp.write(f"listener 0 {sock_file}\nallow_anonymous true\nlog_dest none\n")
-        except BaseException:
-            if cfd >= 0:
-                try:
-                    os.close(cfd)
-                except OSError:
-                    pass
-            raise
-        mosq_proc = subprocess.Popen(
-            ["/usr/sbin/mosquitto", "-c", str(mosq_conf)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        deadline = time.monotonic() + 5.0
-        while not sock_file.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
+        reused_mosq = _unix_sock_alive(sock_file)
+        if not reused_mosq:
+            try:
+                sock_file.unlink()
+            except OSError:
+                pass
+            cfd, cname = tempfile.mkstemp(prefix="xh_ota_mosq_", suffix=".conf", dir="/tmp")
+            mosq_conf = Path(cname)
+            try:
+                os.fchmod(cfd, 0o600)
+                with os.fdopen(cfd, "w", encoding="utf-8") as cfp:
+                    cfd = -1
+                    cfp.write(f"listener 0 {sock_file}\nallow_anonymous true\nlog_dest none\n")
+            except BaseException:
+                if cfd >= 0:
+                    try:
+                        os.close(cfd)
+                    except OSError:
+                        pass
+                raise
+            mosq_proc = subprocess.Popen(
+                ["/usr/sbin/mosquitto", "-c", str(mosq_conf)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            deadline = time.monotonic() + 5.0
+            while not sock_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
 
         raw_msg = json.dumps(req, separators=(",", ":"), ensure_ascii=False)
+        ota_env = dict(os.environ)
+        ota_env.setdefault("MALLOC_ARENA_MAX", "1")
+        ota_env.setdefault("QEMU_STACK_SIZE", "524288")
         proc = subprocess.Popen(
             [
                 "chroot",
@@ -454,6 +477,7 @@ def _run_on_demand_ota(req: dict, host: str, port: int) -> None:
                 str(req_id),
                 "local/ot/rpcResponse",
             ],
+            env=ota_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )
@@ -526,12 +550,14 @@ def _run_on_demand_ota(req: dict, host: str, port: int) -> None:
             except Exception:
                 try:
                     mosq_proc.kill()
+                    mosq_proc.wait(timeout=1.0)
                 except Exception:
                     pass
-        try:
-            sock_file.unlink()
-        except OSError:
-            pass
+        if not reused_mosq:
+            try:
+                sock_file.unlink()
+            except OSError:
+                pass
         if mosq_conf is not None:
             try:
                 mosq_conf.unlink()
@@ -584,16 +610,15 @@ def serve_forever(
     with _ACTIVE_WAKE_LOCK:
         _ACTIVE_WAKE = wake
 
+    unbind_stop = lambda: None  # noqa: E731
     if stop is not _SHUTDOWN or threading.current_thread() is threading.main_thread():
-        def _wake_on_stop() -> None:
-            stop.wait()
-            wake.poke()
-
-        threading.Thread(target=_wake_on_stop, name="miio-spec-stop", daemon=True).start()
+        unbind_stop = wake_loop.bind_stop_wake(stop, wake.poke, name="miio-spec-stop")
     try:
+        reconn_s = _RECONNECT_SLEEP
         while not stop.is_set():
             sock = None
             sel = None
+            handled = False
             wr = wake.r
             try:
                 sock = socket.create_connection((host, port), timeout=5.0)
@@ -648,6 +673,8 @@ def serve_forever(
                     for req in msgs:
                         if not _valid_req_id(req.get("id")):
                             continue
+                        handled = True
+                        reconn_s = _RECONNECT_SLEEP
                         if native_ota and req.get("method") == "miIO.ota_central" and session._local_did():
                             sock.sendall(_encode({"id": req["id"], "result": ["ok"]}))
                             threading.Thread(
@@ -673,8 +700,14 @@ def serve_forever(
                         sock.close()
                     except OSError:
                         pass
-            stop.wait(_RECONNECT_SLEEP)
+            if stop.wait(reconn_s):
+                break
+            if not handled and reconn_s >= 0.5:
+                reconn_s = min(30.0, reconn_s * 2.0)
+            else:
+                reconn_s = _RECONNECT_SLEEP
     finally:
+        unbind_stop()
         with _ACTIVE_WAKE_LOCK:
             if _ACTIVE_WAKE is wake:
                 _ACTIVE_WAKE = None

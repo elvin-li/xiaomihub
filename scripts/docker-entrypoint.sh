@@ -87,7 +87,7 @@ if [ -f "$DATA_DIR/image/armv7_image.tar" ] && [ ! -f "$ROOTFS_DIR/usr/lib/os-re
   log "extracting user-supplied armv7_image.tar into $ROOTFS_DIR"
   mkdir -p "$ROOTFS_DIR"
   tar -xf "$DATA_DIR/image/armv7_image.tar" -C "$ROOTFS_DIR" || true
-  python3 -OO -c 'import sys; from pathlib import Path; import linux_ota_apply; linux_ota_apply.prune_miot_rootfs(Path(sys.argv[1]))' "$ROOTFS_DIR" 2>/dev/null || true
+  python3 -OO -c 'import sys; from pathlib import Path; import linux_ota_apply as m; p = Path(sys.argv[1]); m.prune_miot_rootfs(p); m.patch_rootfs_shebangs(p)' "$ROOTFS_DIR" 2>/dev/null || true
 fi
 
 if [ -d "$ROOTFS_DIR/usr/bin" ]; then
@@ -119,15 +119,26 @@ if [ -d "$ROOTFS_DIR/usr/bin" ]; then
   fi
 fi
 
-# Register qemu-arm binfmt_misc if available (for arm64/amd64 on-demand OTA; armv7 is native).
-if [ -x /usr/bin/qemu-arm ] && [ -d /proc/sys/fs/binfmt_misc ]; then
+# Register qemu-arm binfmt_misc ONLY when the host kernel lacks native armv7 (AArch32) execution.
+# ARM64 SBCs with CONFIG_COMPAT=y (Raspberry Pi 4, RK3566/3568/3588, Amlogic N1/S905x) run armv7
+# binaries natively on silicon with zero QEMU TCG JIT memory (~35 MB saved) and native CPU speed.
+_need_qemu=1
+if [ -x "$ROOTFS_DIR/usr/bin/busybox" ] && [ ! -e /proc/sys/fs/binfmt_misc/qemu-arm ]; then
+  if chroot "$ROOTFS_DIR" /usr/bin/busybox true >/dev/null 2>&1; then
+    _need_qemu=0
+    log "native kernel armv7 execution active (skipping qemu-arm emulation)"
+  fi
+fi
+if [ "$_need_qemu" = "1" ] && [ -x /usr/bin/qemu-arm ] && [ -d /proc/sys/fs/binfmt_misc ]; then
   if [ ! -e /proc/sys/fs/binfmt_misc/qemu-arm ] && [ -w /proc/sys/fs/binfmt_misc/register ]; then
     printf '%s' ':qemu-arm:M::\x7fELF\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x28\x00:\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/usr/bin/qemu-arm:OCF' \
       > /proc/sys/fs/binfmt_misc/register 2>/dev/null || true
   fi
 fi
 
-printf 'secondary\n' > "$DATA_DIR/local/gw_role"
+_cur_role=""
+[ -f "$DATA_DIR/local/gw_role" ] && IFS= read -r _cur_role <"$DATA_DIR/local/gw_role" 2>/dev/null || true
+[ "$_cur_role" = "secondary" ] || printf 'secondary\n' > "$DATA_DIR/local/gw_role"
 
 log "starting supervisor (lan_ip=$LAN_IP luci=$LUCI_PORT geek=$GEEK_PORT mqtt=$MQTT_PORT vendor_ot=${XH_VENDOR_OT})"
 log "identity & LuCI panel ready on http://${LAN_IP}:${LUCI_PORT}/identity"

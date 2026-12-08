@@ -11,7 +11,10 @@ MAX_NAME_LABELS = 128
 
 def clamp_utf8(text: object, limit: int = MAX_LABEL) -> bytes:
     """Encode ``text`` to at most ``limit`` bytes of valid UTF-8."""
-    raw = str(text).encode("utf-8", "replace")[:limit]
+    s = text if isinstance(text, str) else str(text)
+    if s.isascii():
+        return s[:limit].encode("ascii")
+    raw = s.encode("utf-8", "replace")[:limit]
     return raw.decode("utf-8", "ignore").encode("utf-8")
 
 

@@ -43,28 +43,13 @@ acquire_lock
 trap release_lock EXIT HUP INT TERM
 
 system_running() {
-  container system status --format json 2>/dev/null | python3 -c '
-import json, sys
-try:
-    data = json.load(sys.stdin)
-    sys.exit(0 if data.get("status") == "running" else 1)
-except Exception:
-    sys.exit(1)
-' >/dev/null 2>&1
+  container system status --format json 2>/dev/null \
+    | grep -qE '"status"[[:space:]]*:[[:space:]]*"running"'
 }
 
 container_running() {
-  container inspect "$NAME" 2>/dev/null | python3 -c '
-import json, sys
-try:
-    data = json.load(sys.stdin)
-    item = data[0] if isinstance(data, list) else data
-    st = item.get("status")
-    state = st.get("state") if isinstance(st, dict) else st
-    sys.exit(0 if state == "running" else 1)
-except Exception:
-    sys.exit(1)
-' >/dev/null 2>&1
+  container inspect "$NAME" 2>/dev/null \
+    | grep -qE '"(state|status)"[[:space:]]*:[[:space:]]*"running"'
 }
 
 hostd_running() {
@@ -95,7 +80,8 @@ wait_lan_ip() {
 }
 
 # Fast path: zero side effects when both components are already running.
-if system_running && container_running && hostd_running; then
+# Check cheap pid/ps test before spawning container CLI queries.
+if hostd_running && system_running && container_running; then
   exit 0
 fi
 

@@ -185,6 +185,26 @@ class AppleHostdTests(unittest.TestCase):
                 th.join(timeout=2.0)
                 vm_rx.close()
 
+            # Regression: secondary gw_role must idle cleanly without AttributeError on _peers
+            (local_dir / "gw_role").write_text("secondary\n", encoding="utf-8")
+            stop2 = threading.Event()
+            bb2 = hd.BeaconBridge(root, "127.0.0.1", lan_port=0, vm_port=0, lan_bind="127.0.0.1")
+            errs: list[BaseException] = []
+
+            def _run_sec() -> None:
+                try:
+                    bb2.serve(stop2)
+                except BaseException as exc:  # noqa: BLE001
+                    errs.append(exc)
+
+            th2 = threading.Thread(target=_run_sec, daemon=True)
+            th2.start()
+            hd.time.sleep(0.08)
+            stop2.set()
+            bb2.close()
+            th2.join(timeout=2.0)
+            self.assertEqual(errs, [])
+
     def test_failover_grace_holds_brief_handover_and_flushes_after_expiry(self):
         grace = hd._FailoverGrace(grace_s=12.0)
         # Cold boot with no previous winner flushes empty immediately

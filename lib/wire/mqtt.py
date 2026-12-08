@@ -19,6 +19,7 @@ PINGRESP = 0xD0
 DISCONNECT = 0xE0
 
 DEFAULT_MAX_PACKET = 1024 * 1024
+_U16 = struct.Struct("!H")
 
 
 def encode_remaining_length(length: int, *, max_len: int | None = 268435455) -> bytes:
@@ -72,7 +73,7 @@ def encode_utf8(text: str) -> bytes:
     raw = text.encode("utf-8")
     if len(raw) > 65535:
         raise ValueError("MQTT string exceeds 65535 bytes")
-    return struct.pack("!H", len(raw)) + raw
+    return _U16.pack(len(raw)) + raw
 
 
 def build_connect(
@@ -110,8 +111,10 @@ def build_connect(
 def build_publish(topic: str, payload: bytes | bytearray, *, retain: bool = False) -> bytes:
     """Build a QoS-0 MQTT PUBLISH packet."""
     hdr = PUBLISH | (0x01 if retain else 0x00)
-    body = encode_utf8(topic) + bytes(payload)
-    return bytes([hdr]) + encode_remaining_length(len(body)) + body
+    topic_b = encode_utf8(topic)
+    pay_b = payload if isinstance(payload, bytes) else bytes(payload)
+    rem_b = encode_remaining_length(len(topic_b) + len(pay_b))
+    return b"".join((bytes((hdr,)), rem_b, topic_b, pay_b))
 
 
 def build_subscribe(packet_id: int, topics: str | list[str] | tuple[str, ...], qos: int = 0) -> bytes:
@@ -166,7 +169,7 @@ def parse_publish_body(header: int, body: bytes) -> tuple[str, int | None, bytes
     qos = (header >> 1) & 0x03
     if len(body) < 2:
         return None
-    topic_len = struct.unpack("!H", body[:2])[0]
+    topic_len = _U16.unpack_from(body, 0)[0]
     idx = 2 + topic_len
     if idx > len(body):
         return None
@@ -178,7 +181,7 @@ def parse_publish_body(header: int, body: bytes) -> tuple[str, int | None, bytes
     if qos > 0:
         if len(body) < idx + 2:
             return None
-        pkt_id = struct.unpack("!H", body[idx : idx + 2])[0]
+        pkt_id = _U16.unpack_from(body, idx)[0]
         idx += 2
     return topic, pkt_id, body[idx:]
 

@@ -50,6 +50,8 @@ services:
     labels:
       xiaomihub.plane: local
     environment:
+      PYTHONOPTIMIZE: "2"
+      MALLOC_ARENA_MAX: "2"
       XIAOMIHUB_ROOT: /work
       XIAOMIHUB_LIB: /work/lib
       IDENTITY_DIR: /work/identity/current
@@ -212,6 +214,8 @@ services:
     labels:
       xiaomihub.plane: local
     environment:
+      PYTHONOPTIMIZE: "2"
+      MALLOC_ARENA_MAX: "2"
       MOCK_OT_HOST: "127.0.0.1"
       # Blank for the reason LUCI_PORT above is: hub.yaml local.ot_ports owns
       # these, and mock_ot._ports_spec() only reaches that key when this is
@@ -306,6 +310,8 @@ services:
     labels:
       xiaomihub.plane: cloud_ot
     environment:
+      PYTHONOPTIMIZE: "2"
+      MALLOC_ARENA_MAX: "2"
       XIAOMIHUB_ROOT: /work
       XIAOMIHUB_LIB: /work/lib
       IDENTITY_DIR: /work/identity/current

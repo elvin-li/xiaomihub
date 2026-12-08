@@ -14,11 +14,8 @@ Supervisor restarts into the updated `central_software_pack`.
 from __future__ import annotations
 
 import os
-import shutil
 import stat
 import sys
-import tarfile
-import tempfile
 import threading
 from pathlib import Path
 
@@ -27,7 +24,6 @@ for _p in (ROOT / "ot", ROOT / "lib", ROOT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import apple_ota_apply  # noqa: E402
 import ota_apply  # noqa: E402
 import ota_common  # noqa: E402
 import safeio  # noqa: E402
@@ -85,6 +81,8 @@ def prune_miot_rootfs(rootfs: Path) -> int:
     if miio_ota is None or busybox is None or not (miio_ota.is_file() and busybox.is_file()):
         return 0
 
+    import shutil as _shutil
+
     removed = 0
     for rel in (
         "usr/sbin/nginx",
@@ -101,6 +99,12 @@ def prune_miot_rootfs(rootfs: Path) -> int:
         "usr/bin/miio_auto_ota",
         "usr/bin/monitor_service",
         "usr/bin/http_service",
+        "usr/bin/openssl",
+        "usr/bin/sqlite3",
+        "usr/bin/log_recorder",
+        "etc/log_recorder",
+        "etc/init.d/S02log-recorder",
+        "usr/sbin/sysctl",
         "usr/sbin/perpboot",
         "usr/sbin/perpctl",
         "usr/sbin/perpd",
@@ -110,6 +114,9 @@ def prune_miot_rootfs(rootfs: Path) -> int:
         "usr/sbin/perpstat",
         "usr/sbin/sissylog",
         "etc/perp",
+        "usr/lib/ossl-modules/legacy.so",
+        "usr/lib/engines-3",
+        "usr/share/ca-certificates/mozilla",
         "usr/share/zoneinfo/posix",
         "usr/share/zoneinfo/right",
     ):
@@ -121,7 +128,7 @@ def prune_miot_rootfs(rootfs: Path) -> int:
         if p.exists() or p.is_symlink():
             try:
                 if p.is_dir() and not p.is_symlink():
-                    shutil.rmtree(p)
+                    _shutil.rmtree(p)
                 else:
                     p.unlink(missing_ok=True)
                 removed += 1
@@ -140,6 +147,10 @@ def prune_miot_rootfs(rootfs: Path) -> int:
             "libform.so",
             "libmenu.so",
             "libpanel.so",
+            "libncurses.so",
+            "libncursesw.so",
+            "libtinfo.so",
+            "libprocps.so",
             "libatomic_ops",
         )
         for entry in list(lib_dir.iterdir()):
@@ -149,6 +160,20 @@ def prune_miot_rootfs(rootfs: Path) -> int:
                     removed += 1
                 except OSError:
                     pass
+    zi_dir = _confined_path(rootfs, "usr", "share", "zoneinfo")
+    if zi_dir is not None and zi_dir.is_dir() and not zi_dir.is_symlink():
+        keep_zi = frozenset({"Asia", "UTC", "PRC", "GMT", "Universal", "localtime"})
+        for entry in list(zi_dir.iterdir()):
+            if entry.name in keep_zi:
+                continue
+            try:
+                if entry.is_dir() and not entry.is_symlink():
+                    _shutil.rmtree(entry)
+                else:
+                    entry.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                pass
     return removed
 
 
@@ -158,6 +183,8 @@ def log(msg: str) -> None:
 
 def _safe_extract_tar(tar_path: Path, dest_dir: Path) -> None:
     """Safely extract a flattened rootfs tar into `dest_dir`, blocking traversal."""
+    import tarfile
+
     dest_dir.mkdir(parents=True, exist_ok=True)
     root_real = dest_dir.resolve()
     member_count = 0
@@ -232,7 +259,7 @@ def patch_rootfs_shebangs(rootfs: Path) -> int:
                 rest = os.read(fd, 256 * 1024)
             finally:
                 os.close(fd)
-            tfd, tmp = tempfile.mkstemp(prefix=f".{script.name}.", suffix=".tmp", dir=str(bin_dir))
+            tfd, tmp = safeio.mkstemp_sibling(bin_dir, prefix=f".{script.name}.", suffix=".tmp")
             try:
                 os.fchmod(tfd, st.st_mode & 0o777)
                 with os.fdopen(tfd, "wb") as fp:
@@ -293,7 +320,9 @@ def _rmtree_confined(path: Path) -> None:
                 continue
             if os.path.ismount(full) or os.lstat(full).st_dev != top_dev:
                 raise OSError(f"refusing to remove {path}: {full} is a mount point")
-    shutil.rmtree(real)
+    import shutil as _shutil
+
+    _shutil.rmtree(real)
 
 
 def apply_package_to_rootfs(pkg_path: Path, rootfs_dir: Path) -> Path:
@@ -306,30 +335,77 @@ def apply_package_to_rootfs(pkg_path: Path, rootfs_dir: Path) -> Path:
     if next_dir.exists():
         _rmtree_confined(next_dir)
 
-    with tempfile.TemporaryDirectory(prefix=".xh-ota-stage-", dir=str(parent)) as stage:
-        flat_tar = Path(stage) / "rootfs.tar"
-        apple_ota_apply.extract_rootfs_tar(pkg_path, flat_tar)
-        _safe_extract_tar(flat_tar, next_dir)
+    import apple_ota_apply as _aoa
+    import tempfile as _tempfile
 
-    prune_miot_rootfs(next_dir)
-    patch_rootfs_shebangs(next_dir)
-
-    if prev_dir.exists():
-        _rmtree_confined(prev_dir)
-    moved = rootfs_dir.exists()
-    if moved:
-        os.replace(rootfs_dir, prev_dir)
     try:
-        os.replace(next_dir, rootfs_dir)
-    except OSError:
-        if moved:
-            # put the live tree back: it holds the entrypoint's mounts
+        with _tempfile.TemporaryDirectory(prefix=".xh-ota-stage-", dir=str(parent)) as stage:
+            flat_tar = Path(stage) / "rootfs.tar"
+            _aoa.extract_rootfs_tar(pkg_path, flat_tar)
+            _safe_extract_tar(flat_tar, next_dir)
             try:
-                os.replace(prev_dir, rootfs_dir)
+                flat_tar.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        prune_miot_rootfs(next_dir)
+        patch_rootfs_shebangs(next_dir)
+
+        if prev_dir.exists():
+            _rmtree_confined(prev_dir)
+        moved = rootfs_dir.exists()
+        if moved:
+            os.replace(rootfs_dir, prev_dir)
+        try:
+            os.replace(next_dir, rootfs_dir)
+        except OSError:
+            if moved:
+                # put the live tree back: it holds the entrypoint's mounts
+                try:
+                    os.replace(prev_dir, rootfs_dir)
+                except OSError:
+                    pass
+            raise
+    except BaseException:
+        if next_dir.exists():
+            try:
+                _rmtree_confined(next_dir)
             except OSError:
                 pass
         raise
     return rootfs_dir
+
+
+def _cleanup_stale_ota_trees(rootfs_dir: Path) -> None:
+    """Reclaim `.prev` / `.next` / `.xh-ota-stage-*` directories left from earlier OTA swaps."""
+    try:
+        base = rootfs_dir.resolve()
+    except OSError:
+        return
+    parent = base.parent
+    if not parent.is_dir():
+        return
+    for name in (f"{base.name}.prev", f"{base.name}.next"):
+        cand = parent / name
+        try:
+            st = cand.lstat()
+        except OSError:
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            try:
+                _rmtree_confined(cand)
+            except OSError:
+                pass
+    try:
+        with os.scandir(parent) as it:
+            for ent in it:
+                if ent.name.startswith(".xh-ota-stage-") and ent.is_dir(follow_symlinks=False):
+                    try:
+                        _rmtree_confined(Path(ent.path))
+                    except OSError:
+                        pass
+    except OSError:
+        pass
 
 
 def _resolve_data_package(pkg_field: str, data_root: Path) -> Path | None:
@@ -429,6 +505,7 @@ def watch_forever(
 ) -> None:
     ext = external_dir if external_dir is not None else (data_root / "external")
     req = ext / "ota-apply.request"
+    _cleanup_stale_ota_trees(rootfs_dir)
     log(f"watching {req} -> {rootfs_dir}")
     # Failures of the payload now in the file, and the lines already said about
     # it; both start over when a different payload arrives.
