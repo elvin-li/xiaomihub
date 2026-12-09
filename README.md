@@ -13,14 +13,14 @@
 [![GHCR Multi-Arch](https://img.shields.io/github/actions/workflow/status/elvin-li/xiaomihub/docker-publish.yml?branch=main&style=flat-square&label=GHCR%20multi-arch)](https://github.com/elvin-li/xiaomihub/actions/workflows/docker-publish.yml)
 ![Arch](https://img.shields.io/badge/arch-arm64%20%7C%20armv7%20%7C%20amd64-4c8bf5?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-HAOS%20%7C%20Docker%20%7C%20macOS-2ea44f?style=flat-square)
-[![License](https://img.shields.io/badge/license-Source--Available%20(Personal%20Non--Commercial)-d97706?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/license-Source--Available%20(Non--Commercial%20%C2%B7%20No--Modification)-d97706?style=flat-square)](LICENSE)
 
 **简体中文** · [English](README_EN.md) · [更新日志 / Changelog](xiaomihub/CHANGELOG.md) · [HAOS 加载项文档](xiaomihub/DOCS.md)
 
 </div>
 
 > [!IMPORTANT]
-> **许可声明 / License**：本项目为 **源码公开・仅限个人非商用原样自用**（Source-Available, Personal Non-Commercial, No-Derivatives），**并非开源软件**。未经 `elvin-li` 书面许可，禁止复制代码、修改衍生、再分发、发布第三方镜像或用于任何商业用途。详见 [LICENSE](LICENSE)。
+> **许可声明 / License**：本项目为 **源码公开・仅限个人非商用原样自用（严禁商用、严禁修改）**（Source-Available, Personal Non-Commercial, No-Modification），**并非开源软件**。未经 `elvin-li` 书面许可，禁止任何商业用途、禁止任何形式的代码修改或制作/运行修改版、禁止复制移植、禁止再分发或发布第三方镜像。详见 [LICENSE](LICENSE)。
 
 **XiaomiHub** 是面向 **Home Assistant OS（HAOS）**、**通用 Linux（ARM / x86_64 Docker）** 与 **macOS（Apple Silicon `container`）** 的小米中枢**备网关、容灾网关与纯本地蓝牙 / BLE Mesh 2.0 接入网关**。整个运行时收拢为单进程 Python 3 统一守护进程（`scripts/supervisor.py`），在极低资源占用下实现与小米中枢生态的无缝协同及断网本地化控制。
 
@@ -199,4 +199,4 @@ bash scripts/test-init.sh   # 启动配置、容器初始化与角色策略脚�
 
 Copyright (c) 2026 elvin-li. All rights reserved.
 
-本项目为 **源码公开・仅限个人非商用原样自用**（Source-Available, Personal Non-Commercial, No-Derivatives），**并非开源软件**。未经著作权人书面许可，禁止复制代码、修改衍生、再分发、发布第三方镜像/加载项仓库或用于任何商业用途（含硬件预装与收费代装）。完整条款见 [LICENSE](LICENSE)。
+本项目为 **源码公开・仅限个人非商用原样自用（严禁商用、严禁修改）**（Source-Available, Personal Non-Commercial, No-Modification），**并非开源软件**。未经著作权人书面许可，**严禁任何商业用途**（含硬件预装、收费代装、SaaS 服务或商业推广），**严禁修改或改编任何代码及界面**（含个人或内部修改并运行修改版本），亦禁止复制移植、再分发或发布第三方镜像与加载项仓库。完整条款见 [LICENSE](LICENSE)。

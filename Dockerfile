@@ -4,7 +4,7 @@ FROM ${BUILD_FROM}
 LABEL org.opencontainers.image.title="XiaomiHub" \
       org.opencontainers.image.description="Xiaomi Central Hub backup & failover gateway (~27 MB pure-native / ~95 MB full de-shelled central_software_pack, BLE/Mesh 2.0 & HA MQTT) for ARM/x86 Linux Docker and Home Assistant OS" \
       org.opencontainers.image.source="https://github.com/elvin-li/xiaomihub" \
-      org.opencontainers.image.licenses="LicenseRef-XiaomiHub-NonCommercial-NoDerivatives"
+      org.opencontainers.image.licenses="LicenseRef-XiaomiHub-NonCommercial-NoModification"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONOPTIMIZE=2 \

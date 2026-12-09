@@ -82,6 +82,7 @@ build_image() {
   trap 'rm -rf "$STAGE"' HUP INT TERM EXIT
   mkdir -p "$STAGE/image" "$STAGE/scripts" "$STAGE/ot" "$STAGE/lib"
   cp "$ROOT/Containerfile.apple" "$STAGE/Containerfile"
+  cp "$ROOT/LICENSE" "$STAGE/LICENSE"
   cp "$ROOT/image/armv7_image.tar" "$STAGE/image/armv7_image.tar"
   cp "$ROOT/scripts/apple-container-init.sh" "$STAGE/scripts/apple-container-init.sh"
   for _f in "$ROOT"/ot/*.py; do

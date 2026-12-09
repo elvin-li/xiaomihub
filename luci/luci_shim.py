@@ -1668,6 +1668,7 @@ IDENTITY_HTML = """<!DOCTYPE html>
   @media (prefers-reduced-motion: reduce) { input[switch], input[switch]::before { transition: none; } }
   #sec-ble, #sec-mesh2, #sec-link, #sec-offline, #sec-ha { content-visibility: auto; contain-intrinsic-size: auto 320px; }
   @supports not (content-visibility: auto) { #sec-ble, #sec-mesh2, #sec-link, #sec-offline, #sec-ha { contain: layout style paint; } }
+  footer.hint { text-align: center; margin: 16px 0 4px; }
 </style>
 </head>
 <body>
@@ -2007,6 +2008,7 @@ IDENTITY_HTML = """<!DOCTYPE html>
     <p id="off-msg" class="msg" role="status" aria-live="polite"></p>
   </form>
 </section>
+<footer class="hint">&copy; 2026 elvin-li &middot; 源码公开・仅限个人非商用原样自用，未经书面许可严禁任何商业用途与代码修改（详见 LICENSE）</footer>
 </div>
 
 <script>

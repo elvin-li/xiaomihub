@@ -2807,5 +2807,51 @@ class RunnerEnvironmentTests(unittest.TestCase):
                 self.assertIn(name, listed)
 
 
+class LicenseIntegrityTests(unittest.TestCase):
+    """Checked-in non-commercial, no-modification license and metadata stay aligned."""
+
+    _OCI_LICENSE = (
+        'org.opencontainers.image.licenses='
+        '"LicenseRef-XiaomiHub-NonCommercial-NoModification"'
+    )
+
+    def test_root_and_addon_license_files_match(self) -> None:
+        root_license = (ROOT / "LICENSE").read_text(encoding="utf-8")
+        addon_license = (ROOT / "xiaomihub" / "LICENSE").read_text(encoding="utf-8")
+        self.assertEqual(root_license, addon_license)
+        for token in (
+            "Copyright (c) 2026 elvin-li",
+            "No-Modification",
+            "Commercial Use",
+            "严禁商用",
+            "严禁修改",
+            "商业用途",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, root_license)
+        self.assertNotIn("Creating a GitHub fork", root_license)
+
+    def test_container_definitions_carry_oci_license_and_stage_file(self) -> None:
+        for rel in ("Dockerfile", "xiaomihub/Dockerfile", "Containerfile.apple"):
+            with self.subTest(file=rel):
+                text = (ROOT / rel).read_text(encoding="utf-8")
+                self.assertIn(self._OCI_LICENSE, text)
+        apple_up = (ROOT / "scripts" / "apple-up.sh").read_text(encoding="utf-8")
+        self.assertIn('cp "$ROOT/LICENSE" "$STAGE/LICENSE"', apple_up)
+
+    def test_docs_and_web_ui_declare_non_commercial_no_modification(self) -> None:
+        checks = (
+            ("README.md", ("严禁商用", "严禁修改", "License")),
+            ("README_EN.md", ("Non-Commercial", "No-Modification", "commercial")),
+            ("xiaomihub/DOCS.md", ("严禁任何商业用途", "严禁修改代码", "modification")),
+            ("luci/luci_shim.py", ("2026 elvin-li", "严禁任何商业用途与代码修改", "LICENSE")),
+        )
+        for rel, markers in checks:
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            with self.subTest(file=rel):
+                for marker in markers:
+                    self.assertIn(marker, text)
+
+
 if __name__ == "__main__":
     unittest.main()

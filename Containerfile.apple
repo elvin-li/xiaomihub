@@ -15,6 +15,10 @@ RUN tar -xf /tmp/armv7_image.tar -C /opt/miot_rootfs \
 # Stage 2: runtime image (~95 MB PSS with full de-shelled central_software_pack).
 FROM public.ecr.aws/docker/library/alpine:3.20
 
+LABEL org.opencontainers.image.title="XiaomiHub" \
+      org.opencontainers.image.source="https://github.com/elvin-li/xiaomihub" \
+      org.opencontainers.image.licenses="LicenseRef-XiaomiHub-NonCommercial-NoModification"
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONOPTIMIZE=2 \
     MALLOC_ARENA_MAX=2
@@ -41,6 +45,7 @@ RUN apk add --no-cache \
 
 COPY --from=rootfs-prune /opt/miot_rootfs /opt/miot_rootfs
 
+COPY LICENSE /usr/local/share/xiaomihub/LICENSE
 COPY scripts/apple-container-init.sh /usr/local/bin/xiaomihub-apple-init.sh
 RUN chmod +x /usr/local/bin/xiaomihub-apple-init.sh
 

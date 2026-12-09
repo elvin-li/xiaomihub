@@ -98,8 +98,10 @@ XiaomiHub 是运行在 Home Assistant OS 上的小米中枢**备网关、容灾�
 
 - 仓库主页：<https://github.com/elvin-li/xiaomihub>
 - 更新记录：见加载项 **Changelog** 标签页或 [CHANGELOG.md](CHANGELOG.md)。
-- 许可协议：Copyright (c) 2026 elvin-li. 本项目为**源码公开・仅限个人非商用原样自用**（非开源软件），未经书面许可禁止复制代码、修改衍生、再分发及任何商业用途，完整条款见仓库根目录 `LICENSE`。
+- 许可协议：Copyright (c) 2026 elvin-li. 本项目为**源码公开・仅限个人非商用原样自用（严禁商用、严禁修改）**（非开源软件），未经书面许可严禁任何商业用途、严禁修改代码或制作/运行修改版本，亦禁止复制及再分发，完整条款见 [LICENSE](LICENSE)。
 
 ## English Summary
 
 XiaomiHub runs as a unified standby Xiaomi Central Hub & failover add-on on Home Assistant OS (`aarch64`, `armv7`, `amd64`). Open `http://<HAOS-IP>:18088/identity` to import a **spare** router identity (never your live primary router) and configure the BLE gateway, Mesh 2.0 GATT Proxy, UniHome Link (`:18089` / `/tmp/xiaomihub/link.sock`), and optional HA MQTT Discovery with live reload. Place your own `miio_client` / `armv7_image.tar` under `/share/xiaomihub/` if needed for Cloud OT and official pack failover.
+
+License: Copyright (c) 2026 elvin-li. Source-Available for personal non-commercial use of unmodified releases only — commercial use, modification, derivative works, and redistribution are strictly prohibited; see [LICENSE](LICENSE).

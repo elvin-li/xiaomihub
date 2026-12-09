@@ -13,14 +13,14 @@
 [![GHCR Multi-Arch](https://img.shields.io/github/actions/workflow/status/elvin-li/xiaomihub/docker-publish.yml?branch=main&style=flat-square&label=GHCR%20multi-arch)](https://github.com/elvin-li/xiaomihub/actions/workflows/docker-publish.yml)
 ![Arch](https://img.shields.io/badge/arch-arm64%20%7C%20armv7%20%7C%20amd64-4c8bf5?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-HAOS%20%7C%20Docker%20%7C%20macOS-2ea44f?style=flat-square)
-[![License](https://img.shields.io/badge/license-Source--Available%20(Personal%20Non--Commercial)-d97706?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/license-Source--Available%20(Non--Commercial%20%C2%B7%20No--Modification)-d97706?style=flat-square)](LICENSE)
 
 [简体中文](README.md) · **English** · [Changelog](xiaomihub/CHANGELOG.md) · [HAOS Add-on Docs](xiaomihub/DOCS.md)
 
 </div>
 
 > [!IMPORTANT]
-> **License Notice**: This repository is **Source-Available, Personal Non-Commercial, No-Derivatives**, **NOT open-source software**. Without prior written permission from `elvin-li`, copying code, creating derivatives, redistributing, publishing third-party container images/add-on repositories, or any commercial use is strictly prohibited. See [LICENSE](LICENSE) for full terms.
+> **License Notice**: This repository is **Source-Available, Personal Non-Commercial, No-Modification**, **NOT open-source software**. Without prior written permission from `elvin-li`, any commercial use, any modification (including private patches, rebranding, or running modified versions), copying, derivative works, redistribution, or publishing third-party container images/add-on repositories is strictly prohibited. See [LICENSE](LICENSE) for full terms.
 
 **XiaomiHub** is a lightweight **standby Xiaomi Central Hub, failover gateway, and local-first BLE / Mesh 2.0 bridge** for **Home Assistant OS (HAOS)**, **generic Linux (ARM / x86_64 Docker)**, and **macOS (Apple Silicon `container`)**. The entire runtime is consolidated into a single-process Python 3 unified supervisor (`scripts/supervisor.py`), delivering seamless interoperability with the Xiaomi Central Hub ecosystem and fully offline local control at minimal resource cost.
 
@@ -199,4 +199,4 @@ bash scripts/test-init.sh   # Startup config, container initialization & role po
 
 Copyright (c) 2026 elvin-li. All rights reserved.
 
-This project is **Source-Available for Personal Non-Commercial Use Only** (No-Derivatives), **NOT open-source software**. Without prior written permission from the copyright holder, you may not copy, modify, create derivative works from, redistribute, publish third-party container images or add-on repositories for, or use the Software commercially (including hardware pre-installation or paid setup services). See [LICENSE](LICENSE) for full terms.
+This project is **Source-Available for Personal Non-Commercial Use Only** (No-Modification), **NOT open-source software**. Without prior written permission from the copyright holder, you may not use the Software for any commercial purpose (including hardware pre-installation, paid setup services, hosted/SaaS offerings, or commercial promotion), modify or alter any part of it (whether for private/internal use or redistribution, or run any modified version), copy or extract code, create derivative works, redistribute, or publish third-party container images or add-on repositories. See [LICENSE](LICENSE) for full terms.
