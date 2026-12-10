@@ -41,4 +41,4 @@ def is_hello(data: bytes) -> bool:
         return False
     if data[0] != 0x21 or data[1] != 0x31:
         return False
-    return data == HELLO or memoryview(data)[4:] == _FF28
+    return data == HELLO or data[4:] == _FF28

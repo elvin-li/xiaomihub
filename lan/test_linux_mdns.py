@@ -381,6 +381,48 @@ class MdnsWireAndFamilyMidTests(unittest.TestCase):
                 linux_mdns._write_negotiated(root, peer_prod, "192.0.2.10")
                 self.assertEqual(seen_calls, ["192.0.2.10"])
 
+    def test_profile_mid_ignores_placeholder_and_unset(self):
+        with unittest.mock.patch.object(linux_mdns.mdns_common.hubconf, "get", return_value=""):
+            self.assertEqual(linux_mdns.mdns_common.profile_mid(), b"")
+        with unittest.mock.patch.object(
+            linux_mdns.mdns_common.hubconf, "get", return_value="0102030405060708"
+        ):
+            self.assertEqual(linux_mdns.mdns_common.profile_mid(), b"")
+        with unittest.mock.patch.object(
+            linux_mdns.mdns_common.hubconf, "get", return_value="a1b2c3d4e5f60708"
+        ):
+            self.assertEqual(
+                linux_mdns.mdns_common.profile_mid(),
+                bytes.fromhex("a1b2c3d4e5f60708"),
+            )
+
+    def test_negotiator_normalizes_case_and_prefers_type_a_over_repeater_src(self):
+        mid_hex = "aabbccddeeff0011"
+        mid = bytes.fromhex(mid_hex)
+        prof = _make_profile(0x14, 100000001, mid_hex, (192, 0, 0))
+        state = linux_mdns.NegotiatorState(
+            own_mid=mid, own_inst="XIAOMI-GATEWAY-HUB1-0002", self_ip="192.168.1.206"
+        )
+        pkt = _make_central_announcement(
+            "XIAOMI-GATEWAY-HUB1-0001",
+            "MiHub-0001.local",
+            18883,
+            "192.168.1.202",
+            prof,
+        )
+        # mDNS repeater delivers the packet from 192.168.1.1; unique TYPE_A IP must win.
+        _, recs = linux_mdns.parse_packet(pkt)
+        state.ingest_records(recs, now=10.0, src_ip="192.168.1.1")
+        peers = state.peers()
+        self.assertIn("xiaomi-gateway-hub1-0001", peers)
+        self.assertEqual(peers["xiaomi-gateway-hub1-0001"].ip, "192.168.1.202")
+        self.assertTrue(state.heard_since("XIAOMI-GATEWAY-HUB1-0001", 9.0))
+        primary = linux_mdns.mdns_common.select_primary(
+            peers, mid, "xiaomi-gateway-hub1-0002", "192.168.1.206"
+        )
+        self.assertIsNotNone(primary)
+        self.assertEqual(primary.ip, "192.168.1.202")
+
 
 if __name__ == "__main__":
     unittest.main()

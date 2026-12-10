@@ -1246,5 +1246,60 @@ class UsageWithNoSinkTests(unittest.TestCase):
                     f"a sink that has gone replaces the status it returns")
 
 
+class LogFileCapAtomicRotationTests(unittest.TestCase):
+    def test_atomic_rotation_never_leaves_target_missing_and_updates_fds(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log_path = os.path.join(td, "service.log")
+            fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+            alias_fd = os.open(log_path, os.O_WRONLY | os.O_APPEND)
+            try:
+                os.write(fd, b"x" * 2048)
+                cap = loglimit.LogFileCap(log_path, cap=512, fd=fd)
+                cap.alias_fds = (alias_fd,)
+                missing: list[BaseException] = []
+                stop = threading.Event()
+
+                def _stat_loop() -> None:
+                    while not stop.is_set():
+                        try:
+                            os.stat(log_path)
+                        except OSError as exc:
+                            missing.append(exc)
+                            return
+
+                t = threading.Thread(target=_stat_loop, daemon=True)
+                t.start()
+                try:
+                    self.assertTrue(cap.rotate_if_needed())
+                finally:
+                    stop.set()
+                    t.join(timeout=2.0)
+
+                self.assertEqual(missing, [])
+                self.assertTrue(os.path.exists(f"{log_path}.1"))
+                self.assertEqual(os.stat(f"{log_path}.1").st_size, 2048)
+                self.assertEqual(os.fstat(fd).st_ino, os.stat(log_path).st_ino)
+                self.assertEqual(os.fstat(alias_fd).st_ino, os.stat(log_path).st_ino)
+                leftovers = [n for n in os.listdir(td) if ".rot." in n or ".bak." in n]
+                self.assertEqual(leftovers, [])
+            finally:
+                os.close(fd)
+                os.close(alias_fd)
+
+    def test_rotation_fallback_when_hardlink_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log_path = os.path.join(td, "fallback.log")
+            fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+            try:
+                os.write(fd, b"y" * 1024)
+                cap = loglimit.LogFileCap(log_path, cap=256, fd=fd)
+                with unittest.mock.patch.object(loglimit.os, "link", side_effect=OSError("EXDEV")):
+                    self.assertTrue(cap.rotate_if_needed())
+                self.assertTrue(os.path.exists(f"{log_path}.1"))
+                self.assertEqual(os.fstat(fd).st_ino, os.stat(log_path).st_ino)
+            finally:
+                os.close(fd)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -15,6 +15,7 @@ import json
 import os
 import re
 import selectors
+import signal
 import socket
 import stat
 import struct
@@ -31,6 +32,7 @@ for _p in (ROOT / "lib", ROOT / "ot", ROOT):
 
 import hubconf
 from loglimit import KeyedRateLimiter, write_line
+from net import wake_loop
 import safeio
 
 USAGE = """usage: dnssd_bridge.py   (takes no arguments)
@@ -188,7 +190,17 @@ def load_live_peers_checked(data_dir: Path) -> tuple[dict[str, dict], str | None
             inst = str(item.get("instance") or "").replace("\x00", "").strip()
             ip = str(item.get("ip") or "").strip()
             port = item.get("port", 18883)
-            if inst and ip and not _valid_port(port):
+            ip_ok = False
+            if ip:
+                try:
+                    ipaddress.IPv4Address(ip)
+                    ip_ok = True
+                except ValueError:
+                    ip_ok = False
+            if inst and ip and not ip_ok:
+                if bad is None:
+                    bad = "live-primary.json has an invalid ip"
+            elif inst and ip and not _valid_port(port):
                 bad = "live-primary.json has an invalid port"
             elif inst and ip:
                 peers[inst] = _peer_entry(item, inst, ip, port)
@@ -259,7 +271,10 @@ def _peer_sig(peer: dict) -> tuple[str, int, str]:
     )
 
 
-@dataclass
+_DC_SLOTS = {"slots": True} if sys.version_info >= (3, 10) else {}
+
+
+@dataclass(**_DC_SLOTS)
 class _BrowseSub:
     ctx: bytes
     regtype: str
@@ -267,7 +282,7 @@ class _BrowseSub:
     known: dict[str, tuple[str, int, str]] = field(default_factory=dict)
 
 
-@dataclass
+@dataclass(**_DC_SLOTS)
 class _ClientConn:
     sock: socket.socket
     conn_id: int
@@ -288,9 +303,10 @@ class DnssdBridgeServer:
         self.data_dir = data_dir if data_dir is not None else safeio.data_dir(ROOT)
         self.ifindex = _eth0_ifindex()
         self._srv: socket.socket | None = None
-        self._wake_r, self._wake_w = socket.socketpair()
-        self._wake_r.setblocking(False)
-        self._wake_w.setblocking(False)
+        self._wake_lock = threading.Lock()
+        self._wake_r: socket.socket | None = None
+        self._wake_w: socket.socket | None = None
+        self._closed = False
         self._clients: dict[int, _ClientConn] = {}
         self._next_id = 1
         self._reg_owner: tuple[int, bytes] | None = None
@@ -306,10 +322,14 @@ class DnssdBridgeServer:
         return self.data_dir / "local" / "central-register.json"
 
     def close(self) -> None:
-        try:
-            self._wake_w.send(b"\x01")
-        except OSError:
-            pass
+        with self._wake_lock:
+            self._closed = True
+            wake_w = self._wake_w
+        if wake_w is not None:
+            try:
+                wake_w.send(b"\x01")
+            except OSError:
+                pass
 
     def _send_quiet(self, client: _ClientConn, data: bytes) -> bool:
         """Send without ever blocking the event loop; what the socket does not take is queued."""
@@ -694,6 +714,10 @@ class DnssdBridgeServer:
                     return
                 if fds:
                     err_fd = fds[0]
+                    try:
+                        os.set_blocking(err_fd, False)
+                    except OSError:
+                        pass
                     for extra in fds[1:]:
                         _close_fd(extra)
                 payload = bytes(client.buf[HDR_LEN:pre_len]) + last_byte
@@ -721,24 +745,43 @@ class DnssdBridgeServer:
     def serve(self, stop: threading.Event | None = None) -> int:
         if not hasattr(socket, "AF_UNIX"):
             return 0
-        # A new bridge owns no registration yet. A file left by a bridge that
-        # was killed (container SIGKILL, crash, VM pause) describes a
-        # central_service that is gone; hostd would publish it on the LAN.
+        wake_r, wake_w = socket.socketpair()
+        wake_r.setblocking(False)
+        wake_w.setblocking(False)
+        with self._wake_lock:
+            if self._closed or (stop is not None and stop.is_set()):
+                with contextlib.suppress(OSError):
+                    wake_r.close()
+                with contextlib.suppress(OSError):
+                    wake_w.close()
+                return 0
+            self._wake_r = wake_r
+            self._wake_w = wake_w
+        unbind_stop = (
+            wake_loop.bind_stop_wake(stop, self.close, name="xh-dnssd-stop")
+            if stop is not None
+            else None
+        )
+        srv: socket.socket | None = None
+        sel: selectors.BaseSelector | None = None
         try:
-            if self.reg_file.is_symlink() or self.reg_file.exists():
-                self.reg_file.unlink()
-                log("removed central-register.json left by a previous bridge")
-        except OSError:
-            pass
-        self.uds_path.parent.mkdir(parents=True, exist_ok=True)
-        if self.uds_path.is_symlink() or self.uds_path.exists():
+            # A new bridge owns no registration yet. A file left by a bridge that
+            # was killed (container SIGKILL, crash, VM pause) describes a
+            # central_service that is gone; hostd would publish it on the LAN.
             try:
-                self.uds_path.unlink()
+                if self.reg_file.is_symlink() or self.reg_file.exists():
+                    self.reg_file.unlink()
+                    log("removed central-register.json left by a previous bridge")
             except OSError:
                 pass
-        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sel = selectors.DefaultSelector()
-        try:
+            self.uds_path.parent.mkdir(parents=True, exist_ok=True)
+            if self.uds_path.is_symlink() or self.uds_path.exists():
+                try:
+                    self.uds_path.unlink()
+                except OSError:
+                    pass
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sel = selectors.DefaultSelector()
             srv.bind(str(self.uds_path))
             try:
                 os.chmod(self.uds_path, 0o666)
@@ -750,7 +793,7 @@ class DnssdBridgeServer:
             log(f"listening unix:{self.uds_path} (ifindex={self.ifindex})")
 
             sel.register(srv, selectors.EVENT_READ, data="accept")
-            sel.register(self._wake_r, selectors.EVENT_READ, data="wake")
+            sel.register(wake_r, selectors.EVENT_READ, data="wake")
             self._sel = sel
             last_poll = time.monotonic()
             while stop is None or not stop.is_set():
@@ -763,7 +806,7 @@ class DnssdBridgeServer:
                         has_pending_io = True
                     if has_browsers and has_pending_io:
                         break
-                wait_s = _PEER_POLL_S if (has_browsers or has_pending_io) else None
+                wait_s = min(_PEER_POLL_S, _STALL_S) if (has_browsers or has_pending_io) else None
                 try:
                     events = sel.select(timeout=wait_s)
                 except (OSError, ValueError):
@@ -816,19 +859,26 @@ class DnssdBridgeServer:
                                     self._drop_client(sel, c)
                                     break
         finally:
+            if unbind_stop is not None:
+                unbind_stop()
             self._sel = None
-            for c in list(self._clients.values()):
-                self._drop_client(sel, c)
-            with contextlib.suppress(Exception):
-                sel.close()
-            with contextlib.suppress(OSError):
-                srv.close()
+            if sel is not None:
+                for c in list(self._clients.values()):
+                    self._drop_client(sel, c)
+                with contextlib.suppress(Exception):
+                    sel.close()
+            if srv is not None:
+                with contextlib.suppress(OSError):
+                    srv.close()
             with contextlib.suppress(OSError):
                 self.uds_path.unlink(missing_ok=True)
+            with self._wake_lock:
+                self._wake_r = None
+                self._wake_w = None
             with contextlib.suppress(OSError):
-                self._wake_r.close()
+                wake_r.close()
             with contextlib.suppress(OSError):
-                self._wake_w.close()
+                wake_w.close()
         return 0
 
 
@@ -866,6 +916,14 @@ def main(argv: list[str] | None = None) -> int:
         write_line(sys.stderr, USAGE + "\n")
         return 2
     stop = threading.Event()
+
+    def _on_signal(_signum: int, _frame) -> None:
+        stop.set()
+        close()
+
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, _on_signal)
+        signal.signal(signal.SIGINT, _on_signal)
     return serve_forever(stop)
 
 

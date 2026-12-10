@@ -2004,7 +2004,7 @@ class ConnectionLimitTests(unittest.TestCase):
     def test_the_helpers_connection_is_never_refused_for_being_idle(self):
         # The real helper opens one connection per port and can be quiet on
         # it for hours; only the pre-request timeout may close a session.
-        self.mod.LineHandler.timeout = 0.2
+        self.mod.LineHandler.timeout = 0.5
         self.addCleanup(setattr, self.mod.LineHandler, "timeout",
                         self.mod._HANDSHAKE_TIMEOUT)
         with _captured_log():
@@ -2014,7 +2014,8 @@ class ConnectionLimitTests(unittest.TestCase):
             fh.write(b'{"method":"local.info","id":1}\n')
             fh.flush()
             self.assertEqual(json.loads(fh.readline())["id"], 1)
-            time.sleep(0.6)  # three handshake windows of silence
+            self.mod.LineHandler.timeout = self.mod._HANDSHAKE_TIMEOUT
+            time.sleep(1.1)  # more than two handshake windows of silence
             fh.write(b'{"method":"local.info","id":2}\n')
             fh.flush()
             self.assertEqual(json.loads(fh.readline())["id"], 2)
@@ -2077,12 +2078,14 @@ class ConnectionLimitTests(unittest.TestCase):
         self.addCleanup(setattr, self.mod.LineHandler, "timeout",
                         self.mod._HANDSHAKE_TIMEOUT)
         with _captured_log():
-            for _ in range(self.srv.max_connections):
-                self._partial_speaker()
+            socks = [self._partial_speaker() for _ in range(self.srv.max_connections)]
+            for s in socks:
+                self.assertEqual(s.recv(4096), b"")
             deadline = time.monotonic() + 5.0
             while self.srv.live_connections and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertEqual(self.srv.live_connections, 0)
+            self.mod.LineHandler.timeout = self.mod._HANDSHAKE_TIMEOUT
             # The slots came back, so the helper is served rather than refused.
             helper = socket.create_connection(self.addr, timeout=5)
             self.addCleanup(helper.close)
@@ -2168,13 +2171,18 @@ class ConnectionLimitTests(unittest.TestCase):
         self.addCleanup(setattr, self.mod.LineHandler, "timeout",
                         self.mod._HANDSHAKE_TIMEOUT)
         with _captured_log():
+            socks = []
             for _ in range(self.srv.max_connections):
                 sock = self._partial_speaker(b"\n")
                 sock.settimeout(5)
+                socks.append(sock)
+            for s in socks:
+                self.assertEqual(s.recv(4096), b"")
             deadline = time.monotonic() + 5.0
             while self.srv.live_connections and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertEqual(self.srv.live_connections, 0)
+            self.mod.LineHandler.timeout = self.mod._HANDSHAKE_TIMEOUT
             helper = socket.create_connection(self.addr, timeout=5)
             self.addCleanup(helper.close)
             fh = helper.makefile("rwb")

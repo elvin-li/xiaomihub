@@ -1470,5 +1470,71 @@ class OpenWrtStubTests(OfflineCase):
         self.assertIn("does not change any gateway configuration", msg)
 
 
+class ThreadJoinAndStderrTests(OfflineCase):
+    def test_serve_after_up_joins_listener_threads_with_2s_timeout(self):
+        import threading
+        from mesh.meshctl import _serve_after_up
+
+        stop = threading.Event()
+        stop.set()
+        fake_server = MagicMock()
+        t1 = MagicMock()
+        t2 = MagicMock()
+        rc = _serve_after_up(stop, fake_server, t1, None, t2)
+        self.assertEqual(rc, 0)
+        fake_server.close.assert_called_once()
+        t1.join.assert_called_once_with(timeout=2.0)
+        t2.join.assert_called_once_with(timeout=2.0)
+
+    def test_up_failure_joins_threads_with_2s_timeout(self):
+        fake = MagicMock()
+        fake.join.side_effect = RuntimeError("boom")
+        fake_server = MagicMock()
+        fake_server.bind_host = "127.0.0.1"
+        fake_server.port = 0
+        mqtt_t = MagicMock()
+        apinfo_t = MagicMock()
+        created_threads = []
+        real_thread = __import__("threading").Thread
+
+        def spy_thread(*args, **kwargs):
+            t = real_thread(*args, **kwargs)
+            t.join = MagicMock(wraps=t.join)
+            created_threads.append(t)
+            return t
+
+        with patch("mesh.meshctl.lanplane.open_gate", return_value=True):
+            with patch("mesh.meshctl._backend", return_value=fake):
+                with patch("mesh.tbus_netapi.NetapiServer", return_value=fake_server):
+                    with patch("mesh.mqtt_whc.install_signal_handlers"):
+                        with patch("mesh.mqtt_whc.start_mqtt_thread", return_value=mqtt_t):
+                            with patch("mesh.tbus_apinfo.start_apinfo_thread", return_value=apinfo_t):
+                                with patch("mesh.meshctl.threading.Thread", side_effect=spy_thread):
+                                    rc, out, err = self.run_cli(["--host", "192.0.2.1", "up", "--join"])
+        self.assertEqual(rc, 3)
+        self.assertEqual(out, "")
+        self.assertIn("join failed", err)
+        self.assertEqual(len(created_threads), 1)
+        created_threads[0].join.assert_called_once_with(timeout=2.0)
+        mqtt_t.join.assert_called_once_with(timeout=2.0)
+        apinfo_t.join.assert_called_once_with(timeout=2.0)
+
+    def test_join_xh_mesh_serve_joins_mqtt_thread_with_2s_timeout(self):
+        fake = MagicMock()
+        fake.join.return_value = None
+        mqtt_t = MagicMock()
+        with patch.dict(os.environ, {"XH_MESH_SERVE": "1"}, clear=False):
+            with patch("mesh.meshctl.lanplane.open_gate", return_value=True):
+                with patch("mesh.meshctl._backend", return_value=fake):
+                    with patch("mesh.mqtt_whc.start_mqtt_thread", return_value=mqtt_t):
+                        with patch("mesh.tbus_netapi.main", return_value=0):
+                            rc, out, err = self.run_cli(["--host", "192.0.2.1", "join", "--backend", "xiaomi_cab"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(out)
+        self.assertEqual(payload["stage"], "sync_reply_sent")
+        self.assertIn("XH_MESH_SERVE", err)
+        mqtt_t.join.assert_called_once_with(timeout=2.0)
+
+
 if __name__ == "__main__":
     unittest.main()

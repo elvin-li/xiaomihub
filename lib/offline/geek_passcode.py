@@ -5,6 +5,7 @@ import contextlib
 import json
 import os
 import re
+import secrets
 import socket
 import stat
 import sys
@@ -84,7 +85,7 @@ def request_geek_passcode(
 ) -> dict:
     """Query local ``autoWebConfig_service`` via MIPS for the 6-digit Geek UI passcode."""
     reply_topic = f"local/xh_passcode_{os.getpid()}/rpcReply"
-    cid = f"xh_pass_{os.getpid()}"
+    cid = f"xh_geek_{os.getpid()}_{secrets.token_hex(3)}"
     req1 = int(time.monotonic() * 1000) & 0x7FFFFFFF or 1001
     req2 = (req1 + 1) & 0x7FFFFFFF or 1002
     sock = None

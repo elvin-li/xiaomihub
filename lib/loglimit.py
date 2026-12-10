@@ -343,15 +343,50 @@ class LogFileCap:
             if cur.st_size <= self.cap or (cur.st_dev, cur.st_ino) != (path_st.st_dev, path_st.st_ino):
                 return False
             follow = self._matching_also_fds((cur.st_dev, cur.st_ino))
-            os.replace(self.path, f"{self.path}.1")
-            new_fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
         except OSError:
             return False
+
+        parent = os.path.dirname(self.path) or "."
+        pid = os.getpid()
+        tmp_new = ""
+        tmp_bak = ""
+        new_fd = -1
         try:
-            try:
-                os.dup2(new_fd, self.fd)
-            except OSError:
+            for seq in range(64):
+                cand = os.path.join(parent, f".{os.path.basename(self.path)}.rot.{pid}.{seq}")
+                try:
+                    new_fd = os.open(cand, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND, 0o644)
+                    tmp_new = cand
+                    break
+                except FileExistsError:
+                    continue
+            if new_fd < 0:
                 return False
+
+            linked_bak = False
+            for seq in range(64):
+                cand_bak = os.path.join(parent, f".{os.path.basename(self.path)}.bak.{pid}.{seq}")
+                try:
+                    os.link(self.path, cand_bak)
+                    tmp_bak = cand_bak
+                    linked_bak = True
+                    break
+                except FileExistsError:
+                    continue
+                except OSError:
+                    break
+
+            if linked_bak:
+                os.replace(tmp_bak, f"{self.path}.1")
+                tmp_bak = ""
+                os.replace(tmp_new, self.path)
+                tmp_new = ""
+            else:
+                os.replace(self.path, f"{self.path}.1")
+                os.replace(tmp_new, self.path)
+                tmp_new = ""
+
+            os.dup2(new_fd, self.fd)
             for afd in dict.fromkeys((*follow, *self.alias_fds)):
                 if afd == self.fd:
                     continue
@@ -359,9 +394,21 @@ class LogFileCap:
                     os.dup2(new_fd, afd)
                 except OSError:
                     pass
+            return True
+        except OSError:
+            return False
         finally:
-            os.close(new_fd)
-        return True
+            if new_fd >= 0:
+                try:
+                    os.close(new_fd)
+                except OSError:
+                    pass
+            for leftover in (tmp_new, tmp_bak):
+                if leftover:
+                    try:
+                        os.unlink(leftover)
+                    except OSError:
+                        pass
 
     def serve(self, stop: threading.Event, interval: float = 60.0, on_tick=None) -> None:
         while not stop.wait(interval):

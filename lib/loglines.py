@@ -62,6 +62,10 @@ _MARKERS = (
 )
 _MARKER_RE = re.compile("|".join(re.escape(m) for m in _MARKERS))
 _OTA_RE = re.compile(r"\b(?:ota|exit)\b")
+_ANY_CANDIDATE_RE = re.compile(
+    r" HTTP/|(?:" + "|".join(re.escape(m) for m in _MARKERS) + r"|\b(?:ota|exit)\b)",
+    re.IGNORECASE,
+)
 
 # `key=value` fields that carry a marker word as their NAME. `demoted=N` is the
 # BLE keepalive ack's count of filtered devices ("keepalive ack count=3 intvl=60
@@ -90,7 +94,7 @@ _ACCESS_RE = re.compile(r'"[A-Z]{3,7} \S* HTTP/\d(?:\.\d)?" (\d{3}) ')
 
 def is_important(line: str) -> bool:
     """True for a line that must outlive a restart (see the module docstring)."""
-    if not line:
+    if not line or _ANY_CANDIDATE_RE.search(line) is None:
         return False
     if " HTTP/" in line:
         m = _ACCESS_RE.search(line)
@@ -665,11 +669,7 @@ class LogServer:
             except FileNotFoundError:
                 pass
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            old = os.umask(0o177)
-            try:
-                srv.bind(self.path)
-            finally:
-                os.umask(old)
+            srv.bind(self.path)
             os.chmod(self.path, 0o600)
             self._ino = os.lstat(self.path).st_ino
             srv.listen(8)

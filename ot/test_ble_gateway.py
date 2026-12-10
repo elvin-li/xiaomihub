@@ -1699,5 +1699,199 @@ class BinaryDatagramAndMeshIndicationAckTests(unittest.TestCase):
         self.assertEqual(gw.pending_proxy_tx, [])
 
 
+class Mesh2EnhancementsAndGatewayHardeningTests(unittest.TestCase):
+    """Verify Mesh 2.0 HSL/8260/OnOff/provisioner/dedup and MiBeacon v2/v3/EID hardening."""
+
+    def _make_mesh_pair(self) -> tuple[bmp.BleMeshProxyState, bmp.BleMeshProxyState]:
+        nk = "f7a2a44f8e8a8029064f173ddc1e2b00"
+        ak = "3216d1509884b533248541792b877f98"
+        ctl = {
+            "iv_index": "00000012",
+            "uni_address": 0x0001,
+            "ctl_group_address": 0xC000,
+            "primary_netkey": {"id": "0", "key": nk},
+            "ctl_appkey": {"id": "0", "key": ak, "bind_id": "0"},
+        }
+        gw = bmp.BleMeshProxyState()
+        node = bmp.BleMeshProxyState()
+        self.assertTrue(gw.load_ctl_info(ctl, seq_seed=100))
+        self.assertTrue(node.load_ctl_info({**ctl, "uni_address": 0x0050}, seq_seed=200))
+        return gw, node
+
+    def test_hsl_8278_typed_c3_onoff_target_8260_collision_and_elem1_ctl(self):
+        gw, _node = self._make_mesh_pair()
+        dev = gw.register_device(
+            {"did": "200001", "mac": "AA:BB:CC:DD:EE:01", "pdid": 9101, "pri_address": 0x0050, "ele_num": 2},
+            now=10.0,
+        )
+        self.assertIsNotNone(dev)
+        gw.load_format_rules(
+            {
+                "pdid": 9101,
+                "key": ["siid", "piid", "format", "intvl", "delta", "index", "notify"],
+                "value": [
+                    [2, 2, "uint8", 86400, 1, 0, "8260"],
+                    [2, 3, "uint16", 86400, 1, 0, "8260"],
+                    [2, 4, "uint32", 86400, 1, 0, "8278"],
+                ],
+            }
+        )
+        # Provisioner / reserved controller unicast addresses are excluded
+        self.assertIsNone(
+            gw.register_device({"did": "200002", "mac": "AA:BB:CC:DD:EE:02", "pdid": 9101, "pri_address": 0x0001}, now=10.0)
+        )
+        self.assertIsNone(
+            gw.register_device({"did": "200003", "mac": "AA:BB:CC:DD:EE:03", "pdid": 9101, "pri_address": 0x7F00}, now=10.0)
+        )
+
+        # 8278 RGB -> HSL -> RGB round-trip
+        hue16, sat16, light16 = bmp.rgb24_to_hsl16(0xFF8000)
+        self.assertEqual(bmp.hsl16_to_rgb24(hue16, sat16, light16), 0xFF8000)
+        hsl_rule = gw.get_rule(9101, 2, 4)
+        pdu_hsl = bmp.encode_property_set(hsl_rule, 2, 4, 0xFF8000, tid=3, ack=True)
+        self.assertIsNotNone(pdu_hsl)
+        assert pdu_hsl is not None
+        self.assertTrue(pdu_hsl.startswith(bmp.OP_LIGHT_HSL_SET))
+        dec_hsl = bmp.decode_access_message(0x0050, 0x0001, bmp.OP_LIGHT_HSL_STATUS + struct.pack("<HHH", light16, hue16, sat16))
+        self.assertIsNotNone(dec_hsl)
+        assert dec_hsl is not None
+        _d, props_hsl, _ = gw.resolve_decoded_event(dec_hsl, now=11.0, wall_ts=1700000011)
+        self.assertEqual(props_hsl, [{"did": "200001", "siid": 2, "piid": 4, "value": 0xFF8000}])
+
+        # 8260 list collision preserves BOTH brightness (2,2) and color_temp (2,3)
+        dec_ctl = bmp.decode_access_message(0x0050, 0x0001, bmp.OP_CTL_STATUS + struct.pack("<HH", 32768, 4500))
+        assert dec_ctl is not None
+        _d, props_ctl, _ = gw.resolve_decoded_event(dec_ctl, now=12.0, wall_ts=1700000012)
+        self.assertEqual(
+            props_ctl,
+            [
+                {"did": "200001", "siid": 2, "piid": 2, "value": 50},
+                {"did": "200001", "siid": 2, "piid": 3, "value": 4500},
+            ],
+        )
+
+        # Element-1 CTL Temp (0x0051) maps back to primary light (siid=2, piid=3)
+        dec_e1 = bmp.decode_access_message(0x0051, 0x0001, bmp.OP_CTL_TEMP_STATUS + struct.pack("<H", 5200))
+        assert dec_e1 is not None
+        _d, props_e1, _ = gw.resolve_decoded_event(dec_e1, now=13.0, wall_ts=1700000013)
+        self.assertEqual(props_e1, [{"did": "200001", "siid": 2, "piid": 3, "value": 5200}])
+
+        # Generic OnOff 3-byte transitional uses target_onoff when remaining_time > 0
+        dec_on = bmp.decode_access_message(0x0050, 0x0001, bmp.OP_GEN_ONOFF_STATUS + bytes([0, 1, 5]))
+        assert dec_on is not None
+        _d, props_on, _ = gw.resolve_decoded_event(dec_on, now=14.0, wall_ts=1700000014)
+        self.assertEqual(props_on, [{"did": "200001", "siid": 2, "piid": 1, "value": True}])
+
+        # Typed C3/C5 carries raw_val bytes without hex->fromhex round-trip
+        dec_c5 = bmp.decode_access_message(
+            0x0050, 0x0001, bmp.OP_MIOT_STATUS + bytes([3, 1, 42, 0, 0, 0, 7, bmp.MIOT_TYPE_NUMBER])
+        )
+        assert dec_c5 is not None
+        self.assertIsInstance(dec_c5.get("raw_val"), bytes)
+        _d, props_c5, _ = gw.resolve_decoded_event(dec_c5, now=15.0, wall_ts=1700000015)
+        self.assertEqual(props_c5, [{"did": "200001", "siid": 3, "piid": 1, "value": 42}])
+
+        # aszmic=1 forces segmented transport even when enc_access <= 15 bytes
+        seg_chunks = gw.build_mesh_access_tx(0x0050, bmp.OP_GEN_ONOFF_GET, mtu=69, aszmic=1)
+        self.assertEqual(len(seg_chunks), 1)
+        # Second-to-unsegmented check: header bit 7 of Lower Transport PDU is SEG=1
+        dec_seg_net = bmp.decrypt_network_pdu(
+            seg_chunks[0][1:],
+            nid=gw.nid,
+            enc_key=gw.enc_key,
+            priv_key=gw.priv_key,
+            iv_index=gw.iv_index,
+        )
+        assert dec_seg_net is not None
+        self.assertTrue(bool(dec_seg_net.transport_pdu[0] & 0x80))
+
+    def test_raw_pdu_dedup_and_seg_expiry(self):
+        gw, node = self._make_mesh_pair()
+        chunks = node.build_mesh_access_tx(0x0001, bmp.OP_MIOT_STATUS + bytes([2, 1, 1]), mtu=69)
+        self.assertEqual(len(chunks), 1)
+        self.assertEqual(len(gw.ingest_proxy_chunk(chunks[0])), 1)
+        # Exact duplicate raw PDU is skipped
+        self.assertEqual(gw.ingest_proxy_chunk(chunks[0]), [])
+
+    def test_legacy_v3_ctr_tlv_placeholder_and_udp_rssi_filter(self):
+        key12 = bytes.fromhex("11223344556677889900aabb")
+        key16 = bg.expand_legacy_beaconkey(key12)
+        mac_str = "AA:BB:CC:DD:EE:11"
+        mac_le = bytes.fromhex(mac_str.replace(":", ""))[::-1]
+        fctrl = 0x3058  # version=3, encrypted + mac + object
+        pdid = 0x055B
+        fcnt = 9
+        ext_cnt = bytes([0x01, 0x02, 0x00])
+        plain = struct.pack("<HB", 0x1004, 2) + struct.pack("<h", 245)
+        nonce = struct.pack("<HHB", fctrl, pdid, fcnt) + ext_cnt + mac_le[:5]
+        ct = bg._ccm_keystream_xor(key16, nonce, plain)
+        assert ct is not None
+        raw = struct.pack("<HHB", fctrl, pdid, fcnt) + mac_le + ct + ext_cnt + b"\x00"
+        frame = bg.parse_mibeacon(raw, rssi=-62)
+        assert frame is not None
+
+        # Valid 12-byte key decrypts v3 CTR frame cleanly
+        dec = bg.decrypt_mibeacon(frame, key12)
+        self.assertEqual(dec, (plain, 9 | (1 << 8) | (2 << 16)))
+
+        # Wrong 12-byte key fails TLV boundary check
+        self.assertIsNone(bg.decrypt_mibeacon(frame, bytes.fromhex("ffeeddccbbaa998877665544")))
+        # All-zero and all-F placeholder keys are rejected
+        self.assertIsNone(bg.decrypt_mibeacon(frame, b"\x00" * 12))
+        self.assertIsNone(bg.decrypt_mibeacon(frame, b"\xff" * 16))
+        self.assertTrue(bg.is_placeholder_beaconkey("0" * 32))
+        self.assertTrue(bg.is_placeholder_beaconkey("F" * 24))
+
+        # Preserve valid prev.beaconkey when re-auth response carries empty or placeholder key
+        gw = bg.BleGatewayState()
+        rid = gw.next_id()
+        gw._inflight[rid] = ("query_dev_list", 1)
+        gw.handle_downlink(
+            {"id": rid, "result": {"authed_devs": [{"mac": mac_str, "did": "d1", "pdid": pdid, "beaconkey": key12.hex(), "ttl": 600}]}},
+            now=10.0,
+            wall_ts=1700000010,
+        )
+        rid2 = gw.next_id()
+        gw._inflight[rid2] = ("query_dev_list", 1)
+        gw.handle_downlink(
+            {"id": rid2, "result": {"authed_devs": [{"mac": mac_str, "did": "d1", "pdid": pdid, "beaconkey": "0" * 24, "ttl": 600}]}},
+            now=20.0,
+            wall_ts=1700000020,
+        )
+        self.assertEqual(gw.authed[mac_str].beaconkey, key12)
+
+        # Zero-alloc RSSI early drop on binary 0x95 & JSON datagrams + reject bool rssi
+        bin_dgram = struct.pack("<BBbH6s", 0x95, 0x01, -92, pdid, mac_le) + raw
+        self.assertIsNone(bg.decode_udp_datagram(bin_dgram, rssi_min=-80))
+        self.assertIsNotNone(bg.decode_udp_datagram(bin_dgram, rssi_min=-95))
+        json_bool_rssi = json.dumps({"m": mac_str, "p": pdid, "r": True, "d": raw.hex()}).encode()
+        fr_bool = bg.decode_udp_datagram(json_bool_rssi, rssi_min=-80)
+        assert fr_bool is not None
+        self.assertEqual(fr_bool.rssi, -70)
+
+    def test_decode_mibeacon_eid_v5_and_lock_and_nan(self):
+        self.assertEqual(bg.decode_mibeacon_eid(0x4801, struct.pack("<f", float("nan"))), [])
+        self.assertEqual(bg.decode_mibeacon_eid(0x4801, struct.pack("<f", 24.3)), [("temperature", 24.3, "sensor", {})])
+        self.assertEqual(bg.decode_mibeacon_eid(0x560E, b"\x00"), [("action", "long", "sensor", {})])
+        lock_out = bg.decode_mibeacon_eid(0x000B, bytes([0x20]) + struct.pack("<II", 7, 1700000000))
+        self.assertEqual(lock_out[0][:3], ("lock_action", "unlock_outside", "sensor"))
+        self.assertEqual(lock_out[0][3]["method"], "fingerprint")
+        self.assertEqual(lock_out[1][:3], ("lock", "UNLOCK", "lock"))
+
+    def test_mesh_cli_healthy_check(self):
+        import socket
+
+        a, b = socket.socketpair()
+        try:
+            a.setblocking(False)
+            b.setblocking(False)
+            self.assertTrue(bg._mesh_cli_healthy(a))
+            b.close()
+            self.assertFalse(bg._mesh_cli_healthy(a))
+        finally:
+            a.close()
+            b.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -13,12 +13,16 @@ Security invariants:
 """
 from __future__ import annotations
 
+import colorsys
 import hmac
 import math
 import re
 import struct
 import sys
+import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 _DC_SLOTS = {"slots": True} if sys.version_info >= (3, 10) else {}
 _MAX_DEV_PROPS = 128
@@ -76,8 +80,15 @@ OP_CTL_TEMP_SET = b"\x82\x64"
 OP_CTL_TEMP_SET_UNACK = b"\x82\x65"
 OP_CTL_TEMP_STATUS = b"\x82\x66"
 
+OP_LIGHT_HSL_GET = b"\x82\x6d"
+OP_LIGHT_HSL_SET = b"\x82\x76"
+OP_LIGHT_HSL_SET_UNACK = b"\x82\x77"
+OP_LIGHT_HSL_STATUS = b"\x82\x78"
+
 _MAX_SAR_BYTES = 1024
 _MAX_SEG_SESSIONS = 32
+_SEG_TTL_S = 10.0
+_RAW_DEDUP_MAX = 512
 _MAX_MESH_DEVS = 256
 _MAX_MESH_PRODS = 64
 _MAX_RULES_PER_PROD = 256
@@ -132,8 +143,28 @@ def aes_ecb(key: bytes, block16: bytes, *, cipher_obj=None, encryptor_obj=None) 
     return enc.update(block16) + enc.finalize()
 
 
+_S1_CACHE: dict[bytes, bytes] = {}
+
+
 def s1(m: bytes) -> bytes:
-    return aes_cmac(b"\x00" * 16, m)
+    mb = bytes(m)
+    cached = _S1_CACHE.get(mb)
+    if cached is not None:
+        return cached
+    res = aes_cmac(b"\x00" * 16, mb)
+    if len(_S1_CACHE) < 32:
+        _S1_CACHE[mb] = res
+    return res
+
+
+@lru_cache(maxsize=64)
+def _verify_secure_beacon_cached(beacon22: bytes, network_id: bytes, bkey: bytes) -> int | None:
+    if len(beacon22) < 22 or beacon22[0] != 0x01 or beacon22[2:10] != network_id or len(bkey) != 16:
+        return None
+    expected_auth = aes_cmac(bkey, beacon22[1:14])[:8]
+    if not hmac.compare_digest(expected_auth, beacon22[14:22]):
+        return None
+    return _ST_BEACON_IV.unpack_from(beacon22, 10)[0]
 
 
 def k1(n: bytes, salt: bytes, p: bytes) -> bytes:
@@ -199,6 +230,7 @@ def sar_encode(msg_type: int, payload: bytes, mtu: int = 23) -> list[bytes]:
 _ST_BEACON_IV = struct.Struct(">I")
 _ST_U16_BE = struct.Struct(">H")
 _ST_HHI_BE = struct.Struct(">HHI")
+_ST_ACC_NONCE = struct.Struct(">BBBHHHI")
 _ST_U8_LE = struct.Struct("<B")
 _ST_I8_LE = struct.Struct("<b")
 _ST_U16_LE = struct.Struct("<H")
@@ -210,6 +242,8 @@ _ST_hB_LE = struct.Struct("<hB")
 _ST_HB_LE = struct.Struct("<HB")
 _ST_HhB_LE = struct.Struct("<HhB")
 _ST_HHhB_LE = struct.Struct("<HHhB")
+_ST_HHH_LE = struct.Struct("<HHH")
+_ST_3HB_LE = struct.Struct("<HHHB")
 _ST_CTL_STATUS = struct.Struct("<HH")
 _FIVE_ZEROS = b"\x00" * 5
 
@@ -282,17 +316,20 @@ def encrypt_network_pdu(
 ) -> bytes:
     """Encrypt & obfuscate a SIG Mesh Network PDU or Proxy Configuration PDU."""
     ctl_ttl = (0x80 if ctl else 0) | (ttl & 0x7F)
-    seq_b = _pack_u24(seq & 0xFFFFFF)
-    src_b = _ST_U16_BE.pack(src & 0xFFFF)
+    seq24 = seq & 0xFFFFFF
+    src16 = src & 0xFFFF
     dst_b = _ST_U16_BE.pack(dst & 0xFFFF)
-    iv_b = _ST_BEACON_IV.pack(iv_index & 0xFFFFFFFF)
+    iv32 = iv_index & 0xFFFFFFFF
+    iv_b = _ST_BEACON_IV.pack(iv32)
 
     if is_proxy_config:
-        nonce = b"\x03\x00" + seq_b + src_b + b"\x00\x00" + iv_b
+        nonce = _ST_ACC_NONCE.pack(0x03, 0x00, (seq24 >> 16) & 0xFF, seq24 & 0xFFFF, src16, 0, iv32)
         tag_len = 8
     else:
-        nonce = bytes((0x00, ctl_ttl)) + seq_b + src_b + b"\x00\x00" + iv_b
+        nonce = _ST_ACC_NONCE.pack(0x00, ctl_ttl, (seq24 >> 16) & 0xFF, seq24 & 0xFFFF, src16, 0, iv32)
         tag_len = 8 if ctl else 4
+    seq_b = _pack_u24(seq24)
+    src_b = _ST_U16_BE.pack(src16)
 
     if aesccm_obj is None:
         mod = _crypto()
@@ -386,10 +423,10 @@ def decrypt_network_pdu(
     src = _ST_U16_BE.unpack(src_b)[0]
 
     if is_proxy_config:
-        nonce = b"\x03\x00" + seq_b + src_b + b"\x00\x00" + iv_b
+        nonce = _ST_ACC_NONCE.pack(0x03, 0x00, (seq >> 16) & 0xFF, seq & 0xFFFF, src, 0, eff_iv & 0xFFFFFFFF)
         tag_len = 8
     else:
-        nonce = bytes((0x00, ctl_ttl)) + seq_b + src_b + b"\x00\x00" + iv_b
+        nonce = _ST_ACC_NONCE.pack(0x00, ctl_ttl, (seq >> 16) & 0xFF, seq & 0xFFFF, src, 0, eff_iv & 0xFFFFFFFF)
         tag_len = 8 if ctl else 4
     if len(enc_payload) < 2 + tag_len:
         return None
@@ -433,10 +470,14 @@ def encrypt_access_payload(
         if mod is None:
             raise RuntimeError("cryptography unavailable")
         aesccm_obj = mod[4](app_key, tag_length=8 if aszmic else 4)
-    nonce = (
-        bytes((0x01, (aszmic & 1) << 7))
-        + _pack_u24(seq & 0xFFFFFF)
-        + _ST_HHI_BE.pack(src & 0xFFFF, dst & 0xFFFF, iv_index & 0xFFFFFFFF)
+    nonce = _ST_ACC_NONCE.pack(
+        0x01,
+        (aszmic & 1) << 7,
+        (seq >> 16) & 0xFF,
+        seq & 0xFFFF,
+        src & 0xFFFF,
+        dst & 0xFFFF,
+        iv_index & 0xFFFFFFFF,
     )
     return aesccm_obj.encrypt(nonce, access_payload, b"")
 
@@ -461,10 +502,14 @@ def decrypt_access_payload(
         if mod is None:
             return None
         aesccm_obj = mod[4](app_key, tag_length=tag_len)
-    nonce = (
-        bytes((0x01, (aszmic & 1) << 7))
-        + _pack_u24(seq & 0xFFFFFF)
-        + _ST_HHI_BE.pack(src & 0xFFFF, dst & 0xFFFF, iv_index & 0xFFFFFFFF)
+    nonce = _ST_ACC_NONCE.pack(
+        0x01,
+        (aszmic & 1) << 7,
+        (seq >> 16) & 0xFF,
+        seq & 0xFFFF,
+        src & 0xFFFF,
+        dst & 0xFFFF,
+        iv_index & 0xFFFFFFFF,
     )
     try:
         return aesccm_obj.decrypt(nonce, enc_access, b"")
@@ -549,6 +594,7 @@ _GET_OPCODE_BY_NOTIFY: dict[str, bytes] = {
     "824E": OP_LIGHTNESS_GET,
     "8260": OP_CTL_GET,
     "8266": OP_CTL_TEMP_GET,
+    "8278": OP_LIGHT_HSL_GET,
 }
 
 
@@ -597,7 +643,11 @@ def encode_miot_typed_value(fmt: str, value: object) -> tuple[bytes, int] | None
             f = "string"
     try:
         if f == "bool":
-            return (b"\x01\x00\x00\x00" if bool(value) else b"\x00\x00\x00\x00"), MIOT_TYPE_BOOL
+            if isinstance(value, str):
+                bval = value.strip().lower() in ("1", "true", "on", "yes")
+            else:
+                bval = bool(value)
+            return (b"\x01\x00\x00\x00" if bval else b"\x00\x00\x00\x00"), MIOT_TYPE_BOOL
         spec = _TYPED_INT_SPECS.get(f)
         if spec is not None:
             st, lo, hi = spec
@@ -658,6 +708,44 @@ def _lightness_to_spec(raw_u16: int, fmt: str) -> int:
     if fmt in ("uint8", ""):
         return 0 if raw_u16 == 0 else max(1, min(100, int(round(raw_u16 * 100 / 65535))))
     return raw_u16
+
+
+def rgb_to_hsl16(r: int, g: int, b: int) -> tuple[int, int, int]:
+    """Convert 8-bit `(r, g, b)` into SIG Mesh `(hue16, sat16, light16)`."""
+    rr = max(0, min(255, int(r))) / 255.0
+    gg = max(0, min(255, int(g))) / 255.0
+    bb = max(0, min(255, int(b))) / 255.0
+    h, lv, s = colorsys.rgb_to_hls(rr, gg, bb)
+    return (
+        round(h * 65536.0) & 0xFFFF,
+        max(0, min(65535, round(s * 65535.0))),
+        max(0, min(65535, round(lv * 65535.0))),
+    )
+
+
+def hsl16_to_rgb(hue16: int, sat16: int, light16: int) -> tuple[int, int, int]:
+    """Convert SIG Mesh `(hue16, sat16, light16)` into 8-bit `(r, g, b)`."""
+    h = (int(hue16) & 0xFFFF) / 65536.0
+    s = max(0, min(65535, int(sat16))) / 65535.0
+    lv = max(0, min(65535, int(light16))) / 65535.0
+    r, g, b = colorsys.hls_to_rgb(h, lv, s)
+    return (
+        max(0, min(255, round(r * 255.0))),
+        max(0, min(255, round(g * 255.0))),
+        max(0, min(255, round(b * 255.0))),
+    )
+
+
+def rgb24_to_hsl16(rgb24: int) -> tuple[int, int, int]:
+    """Convert packed 24-bit `0xRRGGBB` into SIG Mesh `(hue16, sat16, light16)`."""
+    v = int(rgb24) & 0xFFFFFF
+    return rgb_to_hsl16((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF)
+
+
+def hsl16_to_rgb24(hue16: int, sat16: int, light16: int) -> int:
+    """Convert SIG Mesh `(hue16, sat16, light16)` into packed 24-bit `0xRRGGBB`."""
+    r, g, b = hsl16_to_rgb(hue16, sat16, light16)
+    return (r << 16) | (g << 8) | b
 
 
 def encode_miot_get_property(siid: int, piid: int) -> bytes:
@@ -724,8 +812,18 @@ def encode_property_set(
             return op + _ST_HhB_LE.pack(kelvin, 0, t)
         if notify == "8260":
             op = OP_CTL_SET if ack else OP_CTL_SET_UNACK
+            if rule is not None and (rule.piid == 2 or rule.fmt == "uint8"):
+                u16 = _pct_to_lightness(int(value), fmt)  # type: ignore[arg-type]
+                return op + _ST_HHhB_LE.pack(u16, 0xFFFF, 0, t)
             kelvin = max(800, min(20000, int(value)))  # type: ignore[arg-type]
             return op + _ST_HHhB_LE.pack(0xFFFF, kelvin, 0, t)
+        if notify == "8278":
+            op = OP_LIGHT_HSL_SET if ack else OP_LIGHT_HSL_SET_UNACK
+            if isinstance(value, (tuple, list)) and len(value) >= 3:
+                hue16, sat16, light16 = rgb_to_hsl16(int(value[0]), int(value[1]), int(value[2]))
+            else:
+                hue16, sat16, light16 = rgb24_to_hsl16(int(value))  # type: ignore[arg-type]
+            return op + _ST_3HB_LE.pack(light16, hue16, sat16, t)
     except (TypeError, ValueError, OverflowError, struct.error):
         return None
 
@@ -748,7 +846,7 @@ def decode_access_message(src: int, dst: int, access: bytes) -> dict | None:
         if op3[1:3] == XIAOMI_COMPANY_LE:
             if op3 in (OP_MIOT_STATUS, OP_MIOT_INDICATION) and len(params) >= 2:
                 typed_hdr = len(params) == 8 and params[7] in (MIOT_TYPE_NUMBER, MIOT_TYPE_BOOL, MIOT_TYPE_FLOAT)
-                raw_val = params[2:6] if typed_hdr else params[2:]
+                raw_val = bytes(params[2:6] if typed_hdr else params[2:])
                 out_msg: dict[str, object] = {
                     "kind": "miot_status",
                     "notify": "C5",
@@ -756,6 +854,7 @@ def decode_access_message(src: int, dst: int, access: bytes) -> dict | None:
                     "dst": dst,
                     "siid": params[0],
                     "piid": params[1],
+                    "raw_val": raw_val,
                     "data_hex": raw_val.hex(),
                 }
                 if typed_hdr:
@@ -797,13 +896,18 @@ def decode_access_message(src: int, dst: int, access: bytes) -> dict | None:
         op2 = access[:2]
         params = access[2:]
         if op2 == OP_GEN_ONOFF_STATUS and len(params) >= 1:
-            return {
+            present_on = int(params[0] != 0)
+            out_on: dict[str, object] = {
                 "kind": "gen_onoff_status",
                 "notify": "8204",
                 "src": src,
                 "dst": dst,
-                "present_onoff": int(params[0] != 0),
+                "present_onoff": present_on,
             }
+            if len(params) >= 3:
+                out_on["target_onoff"] = int(params[1] != 0)
+                out_on["remaining_time"] = int(params[2])
+            return out_on
         if op2 == OP_GEN_LEVEL_STATUS and len(params) >= 2:
             return {
                 "kind": "gen_level_status",
@@ -838,6 +942,19 @@ def decode_access_message(src: int, dst: int, access: bytes) -> dict | None:
                 "dst": dst,
                 "present_temperature": _ST_U16_LE.unpack_from(params, 0)[0],
             }
+        if op2 == OP_LIGHT_HSL_STATUS and len(params) >= 6:
+            li, hue, sat = _ST_HHH_LE.unpack_from(params, 0)
+            rgb24 = hsl16_to_rgb24(hue, sat, li if 0 < li < 65535 else 32768)
+            return {
+                "kind": "light_hsl_status",
+                "notify": "8278",
+                "src": src,
+                "dst": dst,
+                "present_lightness": li,
+                "present_hue": hue,
+                "present_saturation": sat,
+                "rgb": rgb24,
+            }
         return {
             "kind": "sig_2b",
             "src": src,
@@ -864,6 +981,7 @@ class _SegBuffer:
     szmic: int
     seg_n: int
     parts: dict[int, bytes] = field(default_factory=dict)
+    created_at: float = 0.0
 
 
 class BleMeshProxyState:
@@ -900,6 +1018,7 @@ class BleMeshProxyState:
         self.last_error: str = ""
         self._sar = ProxySarAssembler()
         self._segs: dict[tuple[int, int], _SegBuffer] = {}
+        self._raw_pdu_dedup: OrderedDict[bytes, None] = OrderedDict()
         # Device table: did <-> pri_address (elements indexed)
         self.devices_by_did: dict[str, MeshDevice] = {}
         self.devices_by_mac: dict[str, MeshDevice] = {}
@@ -908,7 +1027,7 @@ class BleMeshProxyState:
         self.unprov_devs: dict[str, UnprovMeshDevice] = {}
         # Product spec rules from _sync.ble_mesh_format_rules
         self.rules_by_pdid: dict[int, dict[tuple[int, int], MeshSpecRule]] = {}
-        self.rules_by_notify: dict[tuple[int, int, str], MeshSpecRule] = {}
+        self.rules_by_notify: dict[tuple[int, int, str], list[MeshSpecRule]] = {}
         self._ecb_cipher = None
         self._ecb_enc = None
         self._enc_ccm4 = None
@@ -937,6 +1056,10 @@ class BleMeshProxyState:
             self._tid = 1
         return val
 
+    def is_provisioner_address(self, addr: int) -> bool:
+        """Return True if `addr` belongs to the local provisioner or reserved controller range."""
+        return addr == 0x0001 or (self.uni_address > 0 and addr == self.uni_address) or (0x7F00 <= addr <= 0x7FFF)
+
     def register_device(self, result: dict, *, now: float, rssi: int = -75) -> MeshDevice | None:
         """Index one Mesh device returned by `_sync.ble_mesh_query_dev`."""
         if not isinstance(result, dict):
@@ -951,7 +1074,7 @@ class BleMeshProxyState:
         mesh_type = result.get("mesh_type", 0)
         if not did or not isinstance(pdid, int) or isinstance(pdid, bool):
             return None
-        if not isinstance(pri, int) or isinstance(pri, bool) or not (1 <= pri <= 0x7FFF):
+        if not isinstance(pri, int) or isinstance(pri, bool) or not (1 <= pri <= 0x7FFF) or self.is_provisioner_address(pri):
             return None
         n_ele = int(ele_num) if isinstance(ele_num, int) and 1 <= ele_num <= 16 else 1
         mtype = int(mesh_type) if isinstance(mesh_type, int) and not isinstance(mesh_type, bool) else 0
@@ -999,7 +1122,7 @@ class BleMeshProxyState:
             self.unprov_devs.pop(dev.mac, None)
         for off in range(dev.ele_num):
             addr = dev.pri_address + off
-            if addr <= 0x7FFF:
+            if addr <= 0x7FFF and not self.is_provisioner_address(addr):
                 self.addr_to_dev[addr] = (dev, off)
         return dev
 
@@ -1137,13 +1260,39 @@ class BleMeshProxyState:
             )
             if (siid, piid) not in bucket and len(bucket) >= _MAX_RULES_PER_PROD:
                 evicted = bucket.pop(next(iter(bucket)), None)
-                if evicted is not None and evicted.notify != "C5":
-                    self.rules_by_notify.pop((pdid, evicted.index, evicted.notify), None)
+                if evicted is not None:
+                    self._drop_notify_rule(pdid, evicted)
+            old_rule = bucket.get((siid, piid))
+            if old_rule is not None and (old_rule.index, old_rule.notify) != (rule.index, rule.notify):
+                self._drop_notify_rule(pdid, old_rule)
             bucket[(siid, piid)] = rule
             if rule.notify != "C5":
-                self.rules_by_notify[(pdid, rule.index, rule.notify)] = rule
+                nkey = (pdid, rule.index, rule.notify)
+                lst = self.rules_by_notify.setdefault(nkey, [])
+                for idx_r, existing_r in enumerate(lst):
+                    if (existing_r.siid, existing_r.piid) == (siid, piid):
+                        lst[idx_r] = rule
+                        break
+                else:
+                    lst.append(rule)
         tot_n = int(total) if isinstance(total, int) else len(bucket)
         return len(bucket), tot_n
+
+    def _drop_notify_rule(self, pdid: int, rule: MeshSpecRule) -> None:
+        if rule.notify == "C5":
+            return
+        nkey = (pdid, rule.index, rule.notify)
+        lst = self.rules_by_notify.get(nkey)
+        if not lst:
+            return
+        kept = [r for r in lst if (r.siid, r.piid) != (rule.siid, rule.piid)]
+        if kept:
+            self.rules_by_notify[nkey] = kept
+        else:
+            self.rules_by_notify.pop(nkey, None)
+
+    def _get_notify_rules(self, pdid: int, elem_idx: int, notify: str) -> list[MeshSpecRule]:
+        return self.rules_by_notify.get((pdid, elem_idx, notify), [])
 
     def get_rule(self, pdid: int, siid: int, piid: int) -> MeshSpecRule | None:
         return self.rules_by_pdid.get(pdid, {}).get((siid, piid))
@@ -1242,10 +1391,14 @@ class BleMeshProxyState:
         if kind == "miot_status":
             siid = evt.get("siid")
             piid = evt.get("piid")
-            try:
-                raw = bytes.fromhex(str(evt.get("data_hex") or ""))
-            except ValueError:
-                raw = b""
+            raw_obj = evt.get("raw_val")
+            if isinstance(raw_obj, (bytes, bytearray)):
+                raw = bytes(raw_obj)
+            else:
+                try:
+                    raw = bytes.fromhex(str(evt.get("data_hex") or ""))
+                except ValueError:
+                    raw = b""
             if isinstance(siid, int) and isinstance(piid, int):
                 rule = self.get_rule(dev.pdid, siid, piid)
                 fmt = rule.fmt if rule is not None else ""
@@ -1261,37 +1414,70 @@ class BleMeshProxyState:
                 if val is not None:
                     _emit(siid, piid, val)
         elif kind == "gen_onoff_status":
-            rule = self.rules_by_notify.get((dev.pdid, elem_idx, "8204"))
+            rules = self._get_notify_rules(dev.pdid, elem_idx, "8204")
+            rule = rules[0] if rules else None
+            rem = int(evt.get("remaining_time") or 0)
+            on_val = (
+                bool(evt["target_onoff"])
+                if (rem & 0x3F) > 0 and "target_onoff" in evt
+                else bool(evt.get("present_onoff"))
+            )
             _emit(
                 rule.siid if rule is not None else (2 + elem_idx),
                 rule.piid if rule is not None else 1,
-                bool(evt.get("present_onoff")),
+                on_val,
             )
         elif kind == "lightness_status":
-            rule = self.rules_by_notify.get((dev.pdid, elem_idx, "824E"))
+            rules = self._get_notify_rules(dev.pdid, elem_idx, "824E")
+            rule = rules[0] if rules else None
             _emit(
                 rule.siid if rule is not None else (2 + elem_idx),
                 rule.piid if rule is not None else 2,
                 _lightness_to_spec(int(evt.get("present_lightness") or 0), rule.fmt if rule is not None else "uint8"),
             )
         elif kind == "ctl_temp_status":
-            rule = self.rules_by_notify.get((dev.pdid, elem_idx, "8266"))
+            rules = self._get_notify_rules(dev.pdid, elem_idx, "8266") or self._get_notify_rules(
+                dev.pdid, elem_idx, "8260"
+            )
+            if not rules and elem_idx == 1:
+                rules = self._get_notify_rules(dev.pdid, 0, "8266") or self._get_notify_rules(dev.pdid, 0, "8260")
+            rule = next((r for r in rules if r.piid == 3 or r.fmt != "uint8"), None)
+            default_siid = 2 if elem_idx == 1 else (2 + elem_idx)
             _emit(
-                rule.siid if rule is not None else (2 + elem_idx),
+                rule.siid if rule is not None else default_siid,
                 rule.piid if rule is not None else 3,
                 int(evt.get("present_temperature") or 0),
             )
         elif kind == "ctl_status":
-            r_l = self.rules_by_notify.get((dev.pdid, elem_idx, "824E"))
-            r_t = self.rules_by_notify.get((dev.pdid, elem_idx, "8266")) or self.rules_by_notify.get(
-                (dev.pdid, elem_idx, "8260")
+            rules_60 = self._get_notify_rules(dev.pdid, elem_idx, "8260")
+            rules_l = self._get_notify_rules(dev.pdid, elem_idx, "824E")
+            rules_t = self._get_notify_rules(dev.pdid, elem_idx, "8266")
+            r_l = rules_l[0] if rules_l else next((r for r in rules_60 if r.piid == 2 or r.fmt == "uint8"), None)
+            r_t = rules_t[0] if rules_t else next(
+                (r for r in rules_60 if r is not r_l and (r.piid == 3 or r.fmt != "uint8")),
+                None,
             )
+            if r_t is None and elem_idx == 1:
+                e0_t = self._get_notify_rules(dev.pdid, 0, "8266") or self._get_notify_rules(dev.pdid, 0, "8260")
+                r_t = next((r for r in e0_t if r.piid == 3 or r.fmt != "uint8"), None)
             if r_l is not None:
                 _emit(r_l.siid, r_l.piid, _lightness_to_spec(int(evt.get("present_lightness") or 0), r_l.fmt))
             if r_t is not None:
                 _emit(r_t.siid, r_t.piid, int(evt.get("present_temperature") or 0))
+        elif kind == "light_hsl_status":
+            rules = self._get_notify_rules(dev.pdid, elem_idx, "8278")
+            if not rules and elem_idx == 1:
+                rules = self._get_notify_rules(dev.pdid, 0, "8278")
+            rule = next((r for r in rules if r.piid == 4), None) or (rules[0] if rules else None)
+            default_siid = 2 if elem_idx == 1 else (2 + elem_idx)
+            _emit(
+                rule.siid if rule is not None else default_siid,
+                rule.piid if rule is not None else 4,
+                int(evt.get("rgb") or 0),
+            )
         elif kind == "gen_level_status":
-            rule = self.rules_by_notify.get((dev.pdid, elem_idx, "8208"))
+            rules = self._get_notify_rules(dev.pdid, elem_idx, "8208")
+            rule = rules[0] if rules else None
             if rule is not None:
                 _emit(rule.siid, rule.piid, int(evt.get("present_level") or 0))
         elif kind == "miot_event":
@@ -1418,10 +1604,12 @@ class BleMeshProxyState:
         *,
         ttl: int = 7,
         mtu: int = 23,
+        aszmic: int = 0,
     ) -> list[bytes]:
         """Encrypt an Access message and split into GATT Proxy `0x2ADD` SAR chunks."""
         if not self.keys_ready or not access_payload or not (1 <= dst <= 0xFFFF):
             return []
+        szmic_bit = 1 if aszmic else 0
         seq0 = self._next_seq()
         enc_access = encrypt_access_payload(
             app_key=self.app_key,
@@ -1430,11 +1618,11 @@ class BleMeshProxyState:
             src=self.uni_address,
             dst=dst,
             access_payload=access_payload,
-            aszmic=0,
-            aesccm_obj=self._app_ccm4,
+            aszmic=szmic_bit,
+            aesccm_obj=self._app_ccm8 if szmic_bit else self._app_ccm4,
         )
         chunks: list[bytes] = []
-        if len(enc_access) <= 15:
+        if not szmic_bit and len(enc_access) <= 15:
             lt_pdu = bytes([0x40 | (self.aid & 0x3F)]) + enc_access
             net_pdu = encrypt_network_pdu(
                 nid=self.nid,
@@ -1462,7 +1650,7 @@ class BleMeshProxyState:
         seq_zero = seq0 & 0x1FFF
         for seg_o, seg_body in enumerate(segs):
             seg_seq = seq0 if seg_o == 0 else self._next_seq()
-            hdr24 = (0 << 23) | (seq_zero << 10) | ((seg_o & 0x1F) << 5) | (seg_n & 0x1F)
+            hdr24 = (szmic_bit << 23) | (seq_zero << 10) | ((seg_o & 0x1F) << 5) | (seg_n & 0x1F)
             lt_pdu = bytes([0xC0 | (self.aid & 0x3F)]) + _pack_u24(hdr24) + seg_body
             net_pdu = encrypt_network_pdu(
                 nid=self.nid,
@@ -1500,11 +1688,12 @@ class BleMeshProxyState:
                 and payload[2:10] == self.network_id
                 and len(self.beacon_key) == 16
             ):
-                expected_auth = aes_cmac(self.beacon_key, payload[1:14])[:8]
-                if not hmac.compare_digest(expected_auth, payload[14:22]):
+                beacon_iv = _verify_secure_beacon_cached(bytes(payload[:22]), self.network_id, self.beacon_key)
+                if beacon_iv is None:
                     return []
-                beacon_iv = _ST_BEACON_IV.unpack_from(payload, 10)[0]
                 if self.iv_index <= beacon_iv <= self.iv_index + 42:
+                    if beacon_iv > self.iv_index:
+                        self._raw_pdu_dedup.clear()
                     self.iv_index = beacon_iv
                     return [{"kind": "mesh_beacon", "iv_index": self.iv_index}]
             return []
@@ -1529,8 +1718,17 @@ class BleMeshProxyState:
 
         if mtype != PROXY_MSG_NETWORK:
             return []
+        if len(payload) < 14 or (payload[0] & 0x7F) != (self.nid & 0x7F):
+            return []
+        raw_key = bytes(payload)
+        if raw_key in self._raw_pdu_dedup:
+            self._raw_pdu_dedup.move_to_end(raw_key)
+            return []
+        self._raw_pdu_dedup[raw_key] = None
+        if len(self._raw_pdu_dedup) > _RAW_DEDUP_MAX:
+            self._raw_pdu_dedup.popitem(last=False)
         dec = decrypt_network_pdu(
-            payload,
+            raw_key,
             nid=self.nid,
             enc_key=self.enc_key,
             priv_key=self.priv_key,
@@ -1576,10 +1774,16 @@ class BleMeshProxyState:
         if seg_o > seg_n:
             return []
         key = (dec.src, seq_zero)
+        now_m = time.monotonic()
+        if self._segs:
+            expired = [k for k, s in self._segs.items() if now_m - s.created_at > _SEG_TTL_S]
+            for k in expired:
+                self._segs.pop(k, None)
         buf = self._segs.get(key)
         if buf is None:
             if len(self._segs) >= _MAX_SEG_SESSIONS:
-                self._segs.pop(next(iter(self._segs)), None)
+                oldest_k = min(self._segs, key=lambda k: self._segs[k].created_at)
+                self._segs.pop(oldest_k, None)
             seq_auth = (dec.seq & ~0x1FFF) | seq_zero
             if seq_auth > dec.seq:
                 seq_auth = max(0, seq_auth - 0x2000)
@@ -1591,6 +1795,7 @@ class BleMeshProxyState:
                 aid=aid,
                 szmic=szmic,
                 seg_n=seg_n,
+                created_at=now_m,
             )
             self._segs[key] = buf
         elif seg_n != buf.seg_n or seg_o > buf.seg_n or szmic != buf.szmic or dec.dst != buf.dst:

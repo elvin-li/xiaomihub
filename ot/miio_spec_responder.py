@@ -207,7 +207,7 @@ class SpecSession:
             did = str(item.get("did") or "").strip()
             siid = item.get("siid")
             piid = item.get("piid")
-            if did != local_did or not isinstance(siid, int) or not isinstance(piid, int):
+            if did != local_did or not isinstance(siid, int) or isinstance(siid, bool) or not isinstance(piid, int) or isinstance(piid, bool):
                 return None
             if siid == 7:
                 # siid 7 belongs to miot_central (etc/config/miio_spec ignore=1)
@@ -268,7 +268,7 @@ class SpecSession:
 
 def _valid_req_id(val: object) -> bool:
     if isinstance(val, int):
-        return True
+        return not isinstance(val, bool)
     if isinstance(val, str):
         return True
     if isinstance(val, float):
@@ -405,7 +405,7 @@ def _run_on_demand_ota(req: dict, host: str, port: int) -> None:
 
         sock_file.parent.mkdir(parents=True, exist_ok=True)
         reused_mosq = _unix_sock_alive(sock_file)
-        if not reused_mosq:
+        if mosq_proc is not None and not reused_mosq:
             try:
                 sock_file.unlink()
             except OSError:
@@ -522,7 +522,7 @@ def _run_on_demand_ota(req: dict, host: str, port: int) -> None:
                     mosq_proc.wait(timeout=1.0)
                 except Exception:
                     pass
-        if not reused_mosq:
+        if mosq_proc is not None and not reused_mosq:
             try:
                 sock_file.unlink()
             except OSError:
@@ -574,7 +574,6 @@ def serve_forever(
     stop = shutdown if shutdown is not None else _SHUTDOWN
     session = SpecSession(store)
     native_ota = _native_ota_enabled()
-    announced = False
     wake = wake_loop.WakePipe()
     with _ACTIVE_WAKE_LOCK:
         _ACTIVE_WAKE = wake
@@ -589,6 +588,7 @@ def serve_forever(
             sock = None
             sel = None
             handled = False
+            announced = False
             wr = wake.r
             try:
                 sock = socket.create_connection((host, port), timeout=5.0)
@@ -636,10 +636,9 @@ def serve_forever(
                     if not chunk:
                         break
                     buf = chunk if not buf else buf + chunk
+                    msgs, buf = _extract_objects(buf)
                     if len(buf) > _MAX_LINE:
                         buf = b""
-                        continue
-                    msgs, buf = _extract_objects(buf)
                     for req in msgs:
                         if not _valid_req_id(req.get("id")):
                             continue

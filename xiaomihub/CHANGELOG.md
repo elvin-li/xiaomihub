@@ -2,6 +2,28 @@
 
 记录本仓库面向用户的核心功能演进与修复摘要；加载项版本号对应 `xiaomihub/config.yaml` 中的 `version`。
 
+## 0.4.6 - 2026-12-10
+
+### Changed & Optimized (0.4.x 收口全域重构、跨项目优化吸收与控制台升级)
+
+- **小米原生 `central_software_pack` 解包与运行期确定性补丁（`ot/linux_ota_apply.py`、`ot/central_pack_runtime.py`）**：
+  - 自动阻断 `basegw_service` 可能触发的清库与宿主重启脚本（`basegw_system_restore*.sh` / `basegw_system_clear_*.sh`），并修正 `persist.http.expire_time` 属性错写；
+  - 补齐缺失的 `#!/bin/sh` 解释器声明与 POSIX `$RANDOM` 空值兜底（修复 `miio_ota_on_online.sh` 非法 JSON），修复 `get_autowebconfig_url.sh` 错失 `"$@"` 的 `reply_error`、精确化 `mgetconfig.sh` 键解析并加固 `diag_ping.sh`、`othook_config.json` 与 `mosquitto.conf`（`127.0.0.1:8884` + `notifications false`）；
+  - 进一步清理 16 个损坏的 `procps-ng` ELF 与 `libmosquittopp.so*`（再减 ~1.78 MiB），为常用运维命令重建 BusyBox 软链，重新映射 `etc/ssl/certs/<hash>.0` 与 `cert.pem` 至 `ca-certificates.crt` 恢复 `libcurl` TLS 校验，并自动将当前路由器 `model` 加入 `acl.json`。
+- **吸收 `unihome` (`v0.2.8..v0.3.0`) 与 `esphome-xiaomi-mesh` (`v0.9.2..v0.11.1`) 协议与性能优化**：
+  - `lib/unihome_link.py` 对齐 `4 MiB` 帧上限（鉴权前限制 `4096 B`）、1 字节 varint / `FrameDecoder` 零拷贝快路径、512 KiB `SUB` 分片、`_state_rev` 缓存与 `PROPS` 属性去重，支持无 `devInfo.db` 时直接加载独立 `offline-keys.json` 并把 `devInfo.db-wal` 纳入签名；
+  - `ot/ble_mesh_proxy.py`、`ot/ble_gateway.py` 与 `lib/offline/xiaomi_cloud.py` 新增小米 `0x038F` `OP_MIOT_INDICATION`/`ACK`、`C3`/`C4`/`C5`/`CE` 强类型载荷、SIG Light HSL (`826D`/`8276`–`8278`)、OnOff 过渡态、`rules_by_notify` 多规则共存、Provisioner 地址过滤、MiBeacon 零分配 RSSI 早筛、占位 `beaconkey` 拦截、完整 v5 EID 表及扫码次级 `NetKey`/`AppKey` 对账；
+  - `lan/esphome/` 与 `lan/ble_scanner.py` 修复非请求态断连僵尸 GATT 会话、重订阅冲突上限、Noise 帧边界检查、零分配原始广播解析与 `adv_tx` 回退。
+- **Web 门户页、`/identity` 控制台与部署体验升级（`luci/luci_shim.py`、`scripts/`、`xiaomihub/`）**：
+  - `GET /` 升级为 `2,066 B` 明暗双色网关门户卡片，新增 1-RTT `/api/bootstrap` 聚合接口并将 `IDENTITY_HTML` 精简至 `~54.3 KB`；新增吸顶角色/会话栏、4 宫格运行总览与一键脱敏诊断复制、双路径部署向导、密码显隐开关、HTTP 剪贴板回退及高级参数折叠；
+  - 修复 HAOS `xiaomihub/build.yaml` 指向多架构预编译镜像并直连 `webui` 至 `/identity`；升级 `detect_lan_ip()` 自动跳过 `tun*`/`wg*`/`tailscale*`/`docker*`/`100.64.0.0/10` 虚拟网卡，并为 `scripts/apple-up.sh` / `Containerfile.apple` 增加 `docker.io` 回退镜像支持。
+- **线程、内存与非商业不可修改许可加固**：
+  - `lib/net/tcp_splice.py` 重构为单线程双向 `selectors` 多路复用；`scripts/supervisor.py` 合并守护循环并将 `gc.freeze()` 前移至工作线程启动前（容器 PSS `~100.9 MB`，`PID 1` 常驻线程降至 `16`）；全仓、容器元数据与控制台统一声明严格非商业且禁止修改许可。
+
+### Fixed
+
+- 移除 `lan/mdns_common.py` 硬编码个人 `mid`，修复多用户局域网 `0x14` 主中枢自动认领；加固 `lan/linux_mdns.py` 启动保护期与故障切换；修复 `lib/identity_store.py` 瞬时读错抹除、`lib/offline/store.py` 批提交死锁、`lib/ha_mqtt.py` QoS>0 `PUBLISH` 偏移与 `rbuf` 失步、`lan/central_secondary.py` TLS 1.3 Ticket 阻塞、`lan/geek_ui.py` 坏 Gzip 连接泄漏、`ot/mock_ot.py` 二进制 `0x7b` 帧头卡死、`ot/dnssd_bridge.py` `SCM_RIGHTS` 阻塞写、`mesh/mqtt_whc.py` 半包卡顿及 `lib/test_mock_ot.py` / `lib/test_luci_shim_security.py` 并发测试竞争。
+
 ## 0.4.5 - 2026-12-09
 
 ### Fixed

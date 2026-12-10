@@ -47,10 +47,12 @@ _LOCK = threading.Lock()
 _WRITE_LOCK = threading.RLock()
 _FLOCK_TLS = threading.local()
 _GROUP_COND = threading.Condition()
+_BATCH_COND = _GROUP_COND
 _ACTIVE_WRITERS: set[str] = set()
 _PENDING_DELTAS: dict[str, list[tuple[int, dict]]] = {}
 _NEXT_DELTA_GEN: int = 0
-_DONE_DELTA_GEN: dict[str, int] = {}
+_DELTA_DONE: dict[int, bool] = {}
+_DELTA_ERR: dict[int, BaseException] = {}
 _DELTA_CHANGED: dict[int, bool] = {}
 _LAST_SWEEP_AT: float = -999.0
 _BUNDLE_CACHE: tuple[str, tuple[int, int, int] | None, dict] | None = None
@@ -69,27 +71,24 @@ def _flock_bundle(bpath: Path):
     if lock_key in held:
         yield
         return
-    fd = -1
+    bpath.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, flags, 0o600)
     try:
-        bpath.parent.mkdir(parents=True, exist_ok=True)
-        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(lock_path, flags, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX)
-    except OSError:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-            fd = -1
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
     held.add(lock_key)
     try:
         yield
     finally:
         held.discard(lock_key)
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            with contextlib.suppress(OSError):
-                os.close(fd)
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 def _repo_root() -> Path:
@@ -410,14 +409,22 @@ def load_offline_bundle(path: Path | None = None) -> dict:
     return _copy_bundle(_load_offline_bundle_ref(path))
 
 
+def _clone_json(val):
+    if isinstance(val, dict):
+        return {k: _clone_json(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_clone_json(x) for x in val]
+    return val
+
+
 def _copy_bundle(b: dict) -> dict:
     return {
-        "mesh_ctl": dict(b["mesh_ctl"]),
-        "ble_devices": [dict(x) for x in b["ble_devices"]],
-        "ble_prods": [dict(x) for x in b["ble_prods"]],
-        "mesh_devices": [dict(x) for x in b["mesh_devices"]],
-        "mesh_rules": [dict(x) for x in b["mesh_rules"]],
-        "catalog": {k: dict(v) for k, v in b["catalog"].items()},
+        "mesh_ctl": _clone_json(b["mesh_ctl"]),
+        "ble_devices": _clone_json(b["ble_devices"]),
+        "ble_prods": _clone_json(b["ble_prods"]),
+        "mesh_devices": _clone_json(b["mesh_devices"]),
+        "mesh_rules": _clone_json(b["mesh_rules"]),
+        "catalog": _clone_json(b["catalog"]),
     }
 
 
@@ -879,18 +886,18 @@ def _load_bt_rpc_db_ref(db_path: Path | None = None) -> dict:
 
 def load_bt_rpc_db_full(db_path: Path | None = None) -> dict:
     """Read all 5 BLE / Mesh cache tables from ``bt_service_rpc.db`` (read-only)."""
-    return dict(_load_bt_rpc_db_ref(db_path))
+    return _clone_json(_load_bt_rpc_db_ref(db_path))
 
 
 def _merge_by_key(db_items: list[dict], bnd_items: list[dict], key: str, limit: int) -> list[dict]:
     if not bnd_items:
-        return list(db_items[:limit])
+        return _clone_json(db_items[:limit])
     if not db_items:
-        return list(bnd_items[:limit])
+        return _clone_json(bnd_items[:limit])
     merged = {x[key]: x for x in db_items}
     for item in bnd_items:
         merged[item[key]] = item
-    return list(merged.values())[:limit]
+    return _clone_json(list(merged.values())[:limit])
 
 
 def load_merged_offline_state(
@@ -911,13 +918,13 @@ def load_merged_offline_state(
         mesh_src = "bt_service_rpc.db"
 
     return {
-        "mesh_ctl": dict(mesh_ctl) if mesh_ctl else {},
+        "mesh_ctl": _clone_json(mesh_ctl) if mesh_ctl else {},
         "mesh_keys_source": mesh_src,
         "ble_devices": _merge_by_key(db["ble_devices"], bnd["ble_devices"], "mac", _MAX_BLE_DEVS),
         "ble_prods": _merge_by_key(db["ble_prods"], bnd["ble_prods"], "pdid", _MAX_BLE_PRODS),
         "mesh_devices": _merge_by_key(db["mesh_devices"], bnd["mesh_devices"], "did", _MAX_MESH_DEVS),
         "mesh_rules": _merge_by_key(db["mesh_rules"], bnd["mesh_rules"], "pdid", _MAX_MESH_RULES),
-        "catalog": dict(bnd["catalog"]),
+        "catalog": _clone_json(bnd["catalog"]),
         "db_present": bool(db["db_present"]),
     }
 
@@ -931,7 +938,7 @@ def load_mesh_cache_only(
     bnd = _load_offline_bundle_ref(bundle_path)
     mesh_ctl = bnd["mesh_ctl"] or db["mesh_ctl"]
     return {
-        "mesh_ctl": dict(mesh_ctl) if mesh_ctl else {},
+        "mesh_ctl": _clone_json(mesh_ctl) if mesh_ctl else {},
         "mesh_devices": _merge_by_key(db["mesh_devices"], bnd["mesh_devices"], "did", _MAX_MESH_DEVS),
         "mesh_rules": _merge_by_key(db["mesh_rules"], bnd["mesh_rules"], "pdid", _MAX_MESH_RULES),
     }
@@ -939,7 +946,7 @@ def load_mesh_cache_only(
 
 def load_offline_catalog(path: Path | None = None) -> dict[str, dict[str, object]]:
     """Return non-secret catalog metadata from ``offline-keys.json``."""
-    return {k: dict(v) for k, v in (_load_offline_bundle_ref(path).get("catalog") or {}).items()}
+    return _clone_json(_load_offline_bundle_ref(path).get("catalog") or {})
 
 
 def _persist_allowed(explicit_path: Path | None) -> bool:
@@ -1034,64 +1041,91 @@ def persist_learned_batch(
         "mesh_devs": mesh_devs,
         "mesh_rules": mesh_rules,
     }
-    with _GROUP_COND:
+    with _BATCH_COND:
         _NEXT_DELTA_GEN += 1
         my_gen = _NEXT_DELTA_GEN
         _PENDING_DELTAS.setdefault(key, []).append((my_gen, delta))
         if key in _ACTIVE_WRITERS:
-            while _DONE_DELTA_GEN.get(key, 0) < my_gen:
-                _GROUP_COND.wait()
-            return bool(_DELTA_CHANGED.pop(my_gen, False))
+            while not _DELTA_DONE.get(my_gen, False):
+                _BATCH_COND.wait()
+            _DELTA_DONE.pop(my_gen, None)
+            err = _DELTA_ERR.pop(my_gen, None)
+            changed = bool(_DELTA_CHANGED.pop(my_gen, False))
+            if err is not None:
+                raise err
+            return changed
         _ACTIVE_WRITERS.add(key)
 
+    last_err: BaseException | None = None
     try:
         while True:
-            with _GROUP_COND:
+            with _BATCH_COND:
                 batch = _PENDING_DELTAS.get(key) or []
                 if not batch:
-                    break
-                _PENDING_DELTAS[key] = []
-            max_gen = batch[-1][0]
-            with _WRITE_LOCK, _flock_bundle(bpath):
-                bundle = _copy_bundle(_load_offline_bundle_ref(path))
-                by_mac = {x["mac"]: x for x in bundle["ble_devices"]}
-                by_prod = {x["pdid"]: x for x in bundle["ble_prods"]}
-                by_did = {x["did"]: x for x in bundle["mesh_devices"]}
-                by_rule = {x["pdid"]: x for x in bundle["mesh_rules"]}
-                any_changed = False
-                per_gen: list[tuple[int, bool]] = []
-                for gen, d_item in batch:
-                    c = _apply_learned_delta_in_place(
-                        bundle,
-                        d_item,
-                        by_mac=by_mac,
-                        by_prod=by_prod,
-                        by_did=by_did,
-                        by_rule=by_rule,
-                    )
-                    per_gen.append((gen, c))
-                    any_changed = any_changed or c
-                if any_changed:
-                    bundle["ble_devices"] = list(by_mac.values())[:_MAX_BLE_DEVS]
-                    bundle["ble_prods"] = list(by_prod.values())[:_MAX_BLE_PRODS]
-                    bundle["mesh_devices"] = list(by_did.values())[:_MAX_MESH_DEVS]
-                    bundle["mesh_rules"] = list(by_rule.values())[:_MAX_MESH_RULES]
-                    save_offline_bundle(bundle, path=path, sync=False)
-            with _GROUP_COND:
-                _DELTA_CHANGED.update(per_gen)
-                _DONE_DELTA_GEN[key] = max_gen
-                _GROUP_COND.notify_all()
-                if not _PENDING_DELTAS.get(key):
                     _ACTIVE_WRITERS.discard(key)
                     break
-    except BaseException:
-        with _GROUP_COND:
+                _PENDING_DELTAS[key] = []
+            per_gen: list[tuple[int, bool]] = []
+            batch_err: BaseException | None = None
+            try:
+                with _WRITE_LOCK, _flock_bundle(bpath):
+                    bundle = _copy_bundle(_load_offline_bundle_ref(path))
+                    by_mac = {x["mac"]: x for x in bundle["ble_devices"]}
+                    by_prod = {x["pdid"]: x for x in bundle["ble_prods"]}
+                    by_did = {x["did"]: x for x in bundle["mesh_devices"]}
+                    by_rule = {x["pdid"]: x for x in bundle["mesh_rules"]}
+                    any_changed = False
+                    for gen, d_item in batch:
+                        c = _apply_learned_delta_in_place(
+                            bundle,
+                            d_item,
+                            by_mac=by_mac,
+                            by_prod=by_prod,
+                            by_did=by_did,
+                            by_rule=by_rule,
+                        )
+                        per_gen.append((gen, c))
+                        any_changed = any_changed or c
+                    if any_changed:
+                        bundle["ble_devices"] = list(by_mac.values())[:_MAX_BLE_DEVS]
+                        bundle["ble_prods"] = list(by_prod.values())[:_MAX_BLE_PRODS]
+                        bundle["mesh_devices"] = list(by_did.values())[:_MAX_MESH_DEVS]
+                        bundle["mesh_rules"] = list(by_rule.values())[:_MAX_MESH_RULES]
+                        save_offline_bundle(bundle, path=path, sync=False)
+            except BaseException as exc:
+                batch_err = exc
+                last_err = exc
+            finally:
+                with _BATCH_COND:
+                    if batch_err is not None:
+                        for gen, _ in batch:
+                            _DELTA_ERR[gen] = batch_err
+                            _DELTA_DONE[gen] = True
+                    else:
+                        _DELTA_CHANGED.update(per_gen)
+                        for gen, _ in batch:
+                            _DELTA_DONE[gen] = True
+                    _BATCH_COND.notify_all()
+            if batch_err is not None:
+                break
+    finally:
+        with _BATCH_COND:
             _ACTIVE_WRITERS.discard(key)
-            _DONE_DELTA_GEN[key] = max(_DONE_DELTA_GEN.get(key, 0), my_gen)
-            _GROUP_COND.notify_all()
-        raise
-    with _GROUP_COND:
-        return bool(_DELTA_CHANGED.pop(my_gen, False))
+            leftover = _PENDING_DELTAS.pop(key, None) or []
+            for gen, _ in leftover:
+                if last_err is not None:
+                    _DELTA_ERR[gen] = last_err
+                _DELTA_DONE[gen] = True
+            _DELTA_DONE.setdefault(my_gen, True)
+            _BATCH_COND.notify_all()
+
+    with _BATCH_COND:
+        _DELTA_DONE.pop(my_gen, None)
+        my_err = _DELTA_ERR.pop(my_gen, None)
+        my_changed = bool(_DELTA_CHANGED.pop(my_gen, False))
+    if my_err is not None:
+        raise my_err
+    return my_changed
 
 
 def persist_learned_mesh_ctl(ctl: dict, *, path: Path | None = None) -> bool:

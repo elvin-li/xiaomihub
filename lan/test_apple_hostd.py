@@ -236,6 +236,90 @@ class AppleHostdTests(unittest.TestCase):
                 hd._write_negotiated(root, prod, "192.168.1.202")
                 mock_seen.assert_called_once_with("192.168.1.202")
 
+    def test_beacon_bridge_primary_takeover_requires_explicit_primary_role(self):
+        import json
+        import socket
+        import tempfile
+
+        self.assertFalse(hd.BeaconBridge._is_primary_takeover(""))
+        self.assertFalse(hd.BeaconBridge._is_primary_takeover("secondary"))
+        self.assertFalse(hd.BeaconBridge._is_primary_takeover("unbind"))
+        self.assertTrue(hd.BeaconBridge._is_primary_takeover("primary"))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "data" / "local").mkdir(parents=True, exist_ok=True)
+            (root / "data" / "local" / "gw_role").write_text("")
+            (root / "data" / "local" / "live-peers.json").write_text(
+                json.dumps(
+                    {
+                        "peers": [
+                            {
+                                "did": 200000003,
+                                "instance": "xiaomi-gateway-hub1-0003",
+                                "ip": "192.168.1.51",
+                                "port": 18883,
+                                "priority": "209.0.0",
+                                "profile": "FAAAAAAL68IDAQIDBAUGBwjRAAAQAAI=",
+                            }
+                        ]
+                    }
+                )
+            )
+            rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            rx.bind(("127.0.0.1", 0))
+            rx.settimeout(0.1)
+            bb = hd.BeaconBridge(
+                root,
+                "127.0.0.1",
+                lan_port=0,
+                vm_port=rx.getsockname()[1],
+                lan_bind="127.0.0.1",
+            )
+            try:
+                bb._sync_peer_beacons(100.0, role="")
+                with self.assertRaises((TimeoutError, BlockingIOError, OSError)):
+                    rx.recvfrom(128)
+            finally:
+                bb.close()
+                rx.close()
+
+    def test_run_dnssd_brief_terminates_fast_on_wake(self):
+        import subprocess
+        import threading
+        import time
+
+        wake = hd.wake_loop.WakePipe()
+        stop = threading.Event()
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            timer = threading.Timer(0.08, lambda: (stop.set(), wake.poke()))
+            timer.start()
+            t0 = time.monotonic()
+            try:
+                with mock.patch.object(hd.subprocess, "Popen", return_value=proc):
+                    out = hd._run_dnssd_brief(
+                        ["-B", "_miot-central._tcp", "local."],
+                        timeout=5.0,
+                        stop=stop,
+                        wake=wake,
+                    )
+            finally:
+                timer.cancel()
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(out, "")
+            self.assertLess(elapsed, 1.5)
+            self.assertEqual(len(hd._ACTIVE_DNSSD_PROCS), 0)
+        finally:
+            wake.close()
+
 
 if __name__ == "__main__":
     unittest.main()

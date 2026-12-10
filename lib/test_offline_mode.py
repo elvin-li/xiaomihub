@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 import http.client
 import json
 import os
@@ -263,7 +262,9 @@ class OfflineStoreAndPreloadTests(unittest.TestCase):
         svc = _mibeacon_v5_encrypted(mac_le, 152, 7, bytes.fromhex(bkey_hex), 0x1004, struct.pack("<H", 245))
         frame = bg.parse_mibeacon(svc, rssi=-55, fallback_mac="AA:BB:CC:11:22:33")
         self.assertIsNotNone(frame)
-        with mock.patch.object(ha_mqtt.bridge(), "publish_mibeacon") as m_pub:
+        with mock.patch.object(ha_mqtt.bridge(), "is_active", return_value=True), mock.patch.object(
+            ha_mqtt.bridge(), "publish_mibeacon"
+        ) as m_pub:
             rpcs = st.ingest_frame(frame, 101.0, 1700000001)
             self.assertEqual(rpcs, [])  # offline_mode suppresses all _sync/_async cloud RPCs!
             m_pub.assert_called_once()

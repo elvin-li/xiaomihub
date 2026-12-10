@@ -130,6 +130,30 @@ class BleScannerTests(unittest.TestCase):
         finally:
             loop.close()
 
+    def test_extract_network_pdus_and_wait_event_wake(self) -> None:
+        import asyncio as _aio
+
+        # Proxy PDU packing: SAR=00 (complete), SAR=01/11 (segmented), msg_type=0x00 (Network PDU >= 14B)
+        pdu1 = bytes(range(1, 16))
+        pdu2 = bytes(range(20, 36))
+        chunks = [
+            b"\x00" + pdu1,
+            b"\x40" + pdu2[:8],
+            b"\xC0" + pdu2[8:],
+            b"\x02\xAA\xBB\xCC",  # non-network proxy configuration PDU ignored
+        ]
+        self.assertEqual(bs._extract_network_pdus_from_proxy_chunks(chunks), [pdu1, pdu2])
+
+        async def _check_wake() -> None:
+            ev = _aio.Event()
+            loop = _aio.get_running_loop()
+            loop.call_later(0.03, ev.set)
+            t0 = loop.time()
+            await bs._wait_event_or_sleep(ev, 5.0)
+            self.assertLess(loop.time() - t0, 1.0)
+
+        _aio.run(_check_wake())
+
 
 if __name__ == "__main__":
     unittest.main()

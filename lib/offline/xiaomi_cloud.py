@@ -34,6 +34,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
+from collections import Counter
 from pathlib import Path
 
 _LIB = Path(__file__).resolve().parents[1]
@@ -70,6 +71,7 @@ _ALLOWED_CLOUD_HOSTS = frozenset(
 )
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
 _MAX_PNG_BYTES = 1024 * 1024
+_MAX_HTTP_BYTES = 4 * 1024 * 1024
 _MAX_RAW_IMAGE_BYTES = 4 * 1024 * 1024
 _MAX_QR_DIM = 1024
 _MAX_SESSIONS = 8
@@ -78,9 +80,190 @@ _MAX_DEVICES_QUERY = 200
 _GRAY8_TRANS = b"1" * 128 + b"0" * 128
 _DID_CLEAN_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _SPLIT_DID_RE = re.compile(r"^(.+)\.s(\d+)$")
+_HEX24_OR_32_RE = re.compile(r"^(?:[0-9a-f]{24}|[0-9a-f]{32})$")
+_HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 _SET_COOKIE_TOKEN_RE = re.compile(r"(?:^|[,;\s])(serviceToken|yetAnotherServiceToken)=([^;,\s]+)")
 _UA_LOWER = string.ascii_lowercase
 _UA_UPPER = string.ascii_uppercase
+
+_AES_SBOX = (
+    0x63, 0x7C, 0x77, 0x7B, 0xF2, 0x6B, 0x6F, 0xC5, 0x30, 0x01, 0x67, 0x2B, 0xFE, 0xD7, 0xAB, 0x76,
+    0xCA, 0x82, 0xC9, 0x7D, 0xFA, 0x59, 0x47, 0xF0, 0xAD, 0xD4, 0xA2, 0xAF, 0x9C, 0xA4, 0x72, 0xC0,
+    0xB7, 0xFD, 0x93, 0x26, 0x36, 0x3F, 0xF7, 0xCC, 0x34, 0xA5, 0xE5, 0xF1, 0x71, 0xD8, 0x31, 0x15,
+    0x04, 0xC7, 0x23, 0xC3, 0x18, 0x96, 0x05, 0x9A, 0x07, 0x12, 0x80, 0xE2, 0xEB, 0x27, 0xB2, 0x75,
+    0x09, 0x83, 0x2C, 0x1A, 0x1B, 0x6E, 0x5A, 0xA0, 0x52, 0x3B, 0xD6, 0xB3, 0x29, 0xE3, 0x2F, 0x84,
+    0x53, 0xD1, 0x00, 0xED, 0x20, 0xFC, 0xB1, 0x5B, 0x6A, 0xCB, 0xBE, 0x39, 0x4A, 0x4C, 0x58, 0xCF,
+    0xD0, 0xEF, 0xAA, 0xFB, 0x43, 0x4D, 0x33, 0x85, 0x45, 0xF9, 0x02, 0x7F, 0x50, 0x3C, 0x9F, 0xA8,
+    0x51, 0xA3, 0x40, 0x8F, 0x92, 0x9D, 0x38, 0xF5, 0xBC, 0xB6, 0xDA, 0x21, 0x10, 0xFF, 0xF3, 0xD2,
+    0xCD, 0x0C, 0x13, 0xEC, 0x5F, 0x97, 0x44, 0x17, 0xC4, 0xA7, 0x7E, 0x3D, 0x64, 0x5D, 0x19, 0x73,
+    0x60, 0x81, 0x4F, 0xDC, 0x22, 0x2A, 0x90, 0x88, 0x46, 0xEE, 0xB8, 0x14, 0xDE, 0x5E, 0x0B, 0xDB,
+    0xE0, 0x32, 0x3A, 0x0A, 0x49, 0x06, 0x24, 0x5C, 0xC2, 0xD3, 0xAC, 0x62, 0x91, 0x95, 0xE4, 0x79,
+    0xE7, 0xC8, 0x37, 0x6D, 0x8D, 0xD5, 0x4E, 0xA9, 0x6C, 0x56, 0xF4, 0xEA, 0x65, 0x7A, 0xAE, 0x08,
+    0xBA, 0x78, 0x25, 0x2E, 0x1C, 0xA6, 0xB4, 0xC6, 0xE8, 0xDD, 0x74, 0x1F, 0x4B, 0xBD, 0x8B, 0x8A,
+    0x70, 0x3E, 0xB5, 0x66, 0x48, 0x03, 0xF6, 0x0E, 0x61, 0x35, 0x57, 0xB9, 0x86, 0xC1, 0x1D, 0x9E,
+    0xE1, 0xF8, 0x98, 0x11, 0x69, 0xD9, 0x8E, 0x94, 0x9B, 0x1E, 0x87, 0xE9, 0xCE, 0x55, 0x28, 0xDF,
+    0x8C, 0xA1, 0x89, 0x0D, 0xBF, 0xE6, 0x42, 0x68, 0x41, 0x99, 0x2D, 0x0F, 0xB0, 0x54, 0xBB, 0x16,
+)
+_AES_RCON = (0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36)
+
+
+def _xtime(b: int) -> int:
+    return ((b << 1) ^ 0x1B) & 0xFF if (b & 0x80) else ((b << 1) & 0xFF)
+
+
+def _aes128_ecb_block(key: bytes, block: bytes) -> bytes:
+    """Encrypt one 16-byte block with AES-128 in pure Python (no external deps)."""
+    rk = list(key)
+    for r in range(10):
+        t = [rk[-4], rk[-3], rk[-2], rk[-1]]
+        t = [_AES_SBOX[t[1]] ^ _AES_RCON[r], _AES_SBOX[t[2]], _AES_SBOX[t[3]], _AES_SBOX[t[0]]]
+        for _i in range(4):
+            prev_i = len(rk) - 16
+            for j in range(4):
+                rk.append(rk[prev_i + j] ^ t[j])
+            t = rk[-4:]
+    s = [block[i] ^ rk[i] for i in range(16)]
+    for rnd in range(1, 11):
+        s = [_AES_SBOX[b] for b in s]
+        s = [
+            s[0], s[5], s[10], s[15],
+            s[4], s[9], s[14], s[3],
+            s[8], s[13], s[2], s[7],
+            s[12], s[1], s[6], s[11],
+        ]
+        if rnd < 10:
+            ns = [0] * 16
+            for c in range(0, 16, 4):
+                a0, a1, a2, a3 = s[c], s[c + 1], s[c + 2], s[c + 3]
+                t = a0 ^ a1 ^ a2 ^ a3
+                ns[c] = a0 ^ t ^ _xtime(a0 ^ a1)
+                ns[c + 1] = a1 ^ t ^ _xtime(a1 ^ a2)
+                ns[c + 2] = a2 ^ t ^ _xtime(a2 ^ a3)
+                ns[c + 3] = a3 ^ t ^ _xtime(a3 ^ a0)
+            s = ns
+        off = rnd * 16
+        s = [s[i] ^ rk[off + i] for i in range(16)]
+    return bytes(s)
+
+
+def _cmac_subkeys(key: bytes) -> tuple[bytes, bytes]:
+    def _dbl(block: bytes) -> bytes:
+        val = (int.from_bytes(block, "big") << 1) & ((1 << 128) - 1)
+        if block[0] & 0x80:
+            val ^= 0x87
+        return val.to_bytes(16, "big")
+
+    zero_enc = _aes128_ecb_block(key, b"\x00" * 16)
+    k1 = _dbl(zero_enc)
+    k2 = _dbl(k1)
+    return k1, k2
+
+
+def _aes_cmac(key: bytes, msg: bytes) -> bytes:
+    """Compute RFC 4493 AES-128-CMAC using stdlib-only AES."""
+    k1, k2 = _cmac_subkeys(key)
+    n = max(1, (len(msg) + 15) // 16)
+    complete = len(msg) > 0 and (len(msg) % 16 == 0)
+    last_start = (n - 1) * 16
+    raw_last = msg[last_start:]
+    if complete:
+        m_last = bytes(raw_last[i] ^ k1[i] for i in range(16))
+    else:
+        padded = raw_last + b"\x80" + b"\x00" * (15 - len(raw_last))
+        m_last = bytes(padded[i] ^ k2[i] for i in range(16))
+    state = b"\x00" * 16
+    for idx in range(n - 1):
+        blk = msg[idx * 16 : (idx + 1) * 16]
+        state = _aes128_ecb_block(key, bytes(state[i] ^ blk[i] for i in range(16)))
+    return _aes128_ecb_block(key, bytes(state[i] ^ m_last[i] for i in range(16)))
+
+
+def _mesh_k3(net_key: bytes) -> bytes:
+    """Bluetooth Mesh Profile k3(N) derivation yielding the 8-byte Network ID."""
+    salt = _aes_cmac(b"\x00" * 16, b"smk3")
+    t = _aes_cmac(salt, net_key)
+    return _aes_cmac(t, b"id64\x01")[8:]
+
+
+def _parse_hex_key(raw: object, pat: re.Pattern[str]) -> str:
+    s = str(raw or "").strip().lower()
+    return s if pat.fullmatch(s) else ""
+
+
+def _is_placeholder_hex_key(raw: object) -> bool:
+    s = str(raw or "").strip().lower()
+    return bool(s) and _HEX24_OR_32_RE.fullmatch(s) is not None and s[0] in ("0", "f") and all(ch == s[0] for ch in s)
+
+
+def _extract_row_pdid(row: dict) -> int:
+    extra = row.get("extra")
+    for cand in (row.get("pdid"), extra.get("pdid") if isinstance(extra, dict) else None):
+        if isinstance(cand, int) and not isinstance(cand, bool) and cand > 0:
+            return cand
+        if isinstance(cand, str) and cand.strip().isdigit():
+            val = int(cand.strip())
+            if val > 0:
+                return val
+    return 0
+
+
+def _norm_key_id(raw: object) -> str:
+    return str(raw or "").strip().lower()
+
+
+def _collect_key_map(
+    items: object,
+    *,
+    primary_obj: object = None,
+    id_field: str = "id",
+    bind_field: str = "",
+) -> dict[str, tuple[str, str]]:
+    """Index validated 32-hex Mesh keys as ``{id_str: (key_hex, bind_id_str)}``."""
+    out: dict[str, tuple[str, str]] = {}
+
+    def _add(obj: object, *, fallback_id: str = "") -> None:
+        if not isinstance(obj, dict):
+            return
+        khex = _parse_hex_key(obj.get("key"), _HEX32_RE)
+        if not khex:
+            return
+        kid = _norm_key_id(obj.get(id_field)) or fallback_id
+        bind_val = _norm_key_id(obj.get(bind_field)) if bind_field else ""
+        if kid and kid not in out:
+            out[kid] = (khex, bind_val)
+
+    _add(primary_obj, fallback_id="primary")
+    if isinstance(items, list):
+        for idx, item in enumerate(items):
+            if isinstance(item, dict):
+                _add(item, fallback_id=f"#{idx}")
+            else:
+                khex = _parse_hex_key(item, _HEX32_RE)
+                if khex:
+                    out.setdefault(f"#{idx}", (khex, ""))
+    return out
+
+
+def _parse_hex_int(s: str) -> int | None:
+    try:
+        return int(s, 16)
+    except ValueError:
+        return None
+
+
+def _lookup_mapped_key(key_map: dict[str, tuple[str, str]], target_id: str) -> tuple[str, str] | None:
+    if not key_map or not target_id:
+        return None
+    norm = _norm_key_id(target_id)
+    if norm in key_map:
+        return key_map[norm]
+    target_num = _parse_hex_int(norm)
+    if target_num is None:
+        return None
+    for kid, pair in key_map.items():
+        if _parse_hex_int(kid) == target_num:
+            return pair
+    return None
 
 _SESSION_LOCK = threading.Lock()
 _QR_SESSIONS: dict[str, dict[str, object]] = {}
@@ -279,6 +462,15 @@ def decode_png_to_qr_rows(png_bytes: bytes, max_dim: int = 80) -> list[str]:
 
     dec = zlib.decompressobj()
     raw = dec.decompress(b"".join(idat_parts), _MAX_RAW_IMAGE_BYTES + 1)
+    if len(raw) <= _MAX_RAW_IMAGE_BYTES and not dec.eof:
+        rem = (_MAX_RAW_IMAGE_BYTES + 1) - len(raw)
+        if dec.unconsumed_tail and rem > 0:
+            raw += dec.decompress(dec.unconsumed_tail, rem)
+            rem = (_MAX_RAW_IMAGE_BYTES + 1) - len(raw)
+        if rem > 0:
+            tail = dec.flush(rem)
+            if tail:
+                raw += tail
     if len(raw) < expected or len(raw) > _MAX_RAW_IMAGE_BYTES:
         raise ValueError("unexpected PNG scanline size")
 
@@ -429,10 +621,15 @@ class _CloudOpener:
                 return super().redirect_request(req, fp, code, msg, headers, abs_url)
 
         self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
             urllib.request.HTTPSHandler(context=ctx),
             urllib.request.HTTPCookieProcessor(self._jar),
             _SafeRedirect(),
         )
+
+    def clear(self) -> None:
+        self._jar.clear()
+        self._captured_tokens.clear()
 
     def fetch(
         self,
@@ -446,7 +643,9 @@ class _CloudOpener:
         req = urllib.request.Request(safe_url, data=data, headers=dict(headers or {}))
         try:
             with self._opener.open(req, timeout=timeout) as resp:
-                body = resp.read(_MAX_PNG_BYTES)
+                body = resp.read(_MAX_HTTP_BYTES + 1)
+                if len(body) > _MAX_HTTP_BYTES:
+                    raise ValueError("HTTP response exceeds 4 MiB limit")
                 tok = _extract_set_cookie_token(resp.headers)
                 if tok:
                     self._captured_tokens.append(tok)
@@ -480,13 +679,27 @@ def _strip_xssi(body: bytes) -> dict:
     return doc
 
 
+def _clear_session_secrets(sess: object) -> None:
+    if not isinstance(sess, dict):
+        return
+    sess["qr_data_uri"] = ""
+    op = sess.pop("opener", None)
+    if op is not None:
+        clr = getattr(op, "clear", None)
+        if callable(clr):
+            clr()
+        jar = getattr(op, "_jar", None)
+        if jar is not None and callable(getattr(jar, "clear", None)):
+            jar.clear()
+
+
 def _prune_sessions_locked(now: float) -> None:
     expired = [k for k, v in _QR_SESSIONS.items() if now - float(v["created_mono"]) > _SESSION_TTL_S]
     for k in expired:
-        _QR_SESSIONS.pop(k, None)
+        _clear_session_secrets(_QR_SESSIONS.pop(k, None))
     while len(_QR_SESSIONS) >= _MAX_SESSIONS:
         oldest = min(_QR_SESSIONS, key=lambda k: float(_QR_SESSIONS[k]["created_mono"]))
-        _QR_SESSIONS.pop(oldest, None)
+        _clear_session_secrets(_QR_SESSIONS.pop(oldest, None))
 
 
 def start_qr_login(region: str = "cn", *, opener=None) -> dict:
@@ -520,6 +733,8 @@ def start_qr_login(region: str = "cn", *, opener=None) -> dict:
     validate_cloud_url(lp_url)
 
     _qstat, _qhdrs, png_bytes, _qcookies = cli.fetch(qr_url, headers={"User-Agent": ua}, timeout=10.0)
+    if len(png_bytes) > _MAX_PNG_BYTES:
+        raise ValueError("PNG size exceeds 1 MiB limit")
     rows = decode_png_to_qr_rows(png_bytes)
 
     sid = os.urandom(16).hex()
@@ -532,6 +747,8 @@ def start_qr_login(region: str = "cn", *, opener=None) -> dict:
             "created_mono": now,
             "ua": ua,
             "opener": cli,
+            "in_flight": False,
+            "qr_data_uri": "",
         }
     return {
         "code": 0,
@@ -648,14 +865,35 @@ def sync_account_keys(
 
     raw_rows: list[dict] = []
     seen_dids: set[str] = set()
+    owned_home_dids: set[str] = set()
+    shared_home_dids: dict[str, str] = {}
+    dev_list_shared_dids: set[str] = set()
+    uid_norm = str(user_id or "").strip()
 
-    def _append_rows(items: object) -> None:
+    def _append_rows(
+        items: object,
+        *,
+        home_is_shared: bool | None = None,
+        home_name: str = "",
+    ) -> None:
         if not isinstance(items, list):
             return
         for row in items:
             if not isinstance(row, dict):
                 continue
             d = str(row.get("did") or "").strip()
+            if d:
+                item_uid = str(row.get("uid") or "").strip()
+                item_shared = bool(row.get("isShared") or row.get("share_flag"))
+                if home_is_shared is True:
+                    shared_home_dids.setdefault(d, home_name)
+                elif home_is_shared is False:
+                    if item_shared:
+                        shared_home_dids.setdefault(d, home_name)
+                    else:
+                        owned_home_dids.add(d)
+                elif item_shared or (uid_norm and item_uid and item_uid != uid_norm):
+                    dev_list_shared_dids.add(d)
             if d and d in seen_dids:
                 continue
             if d:
@@ -669,7 +907,7 @@ def sync_account_keys(
             {"fg": True, "fetch_share": True, "fetch_share_dev": True, "limit": 300, "app_ver": 7},
         )
         home_list = (homes.get("result") or {}).get("homelist") or []
-        for home in home_list[:8]:
+        for home in home_list[:12]:
             if not isinstance(home, dict):
                 continue
             for room in home.get("roomlist") or []:
@@ -680,6 +918,8 @@ def sync_account_keys(
             hid = home.get("id")
             owner = home.get("uid")
             if hid and owner:
+                hm_name = str(home.get("name") or "").strip()
+                is_shared_hm = bool(uid_norm and str(owner).strip() != uid_norm)
                 try:
                     hdevs = _call(
                         "/v2/home/home_device_list",
@@ -691,7 +931,11 @@ def sync_account_keys(
                             "support_smart_home": True,
                         },
                     )
-                    _append_rows((hdevs.get("result") or {}).get("list"))
+                    _append_rows(
+                        (hdevs.get("result") or {}).get("list"),
+                        home_is_shared=is_shared_hm,
+                        home_name=hm_name,
+                    )
                 except Exception:
                     pass
     except Exception:
@@ -715,19 +959,55 @@ def sync_account_keys(
             continue
         real_rows.append(item)
 
+    def _did_is_shared(did_s: str) -> bool:
+        return (did_s in shared_home_dids or did_s in dev_list_shared_dids) and did_s not in owned_home_dids
+
     mesh_ctl: dict = {}
+    primary_net_id = ""
+    primary_app_id = ""
+    netkey_map: dict[str, tuple[str, str]] = {}
+    appkey_map: dict[str, tuple[str, str]] = {}
+    net_key = ""
+    app_key = ""
+    ctl_err = ""
     try:
         ctl_resp = _call("/v2/blemesh/ctl_info", {})
         res = ctl_resp.get("result")
-        if isinstance(res, dict) and res.get("primary_netkey") and res.get("ctl_appkey"):
-            mesh_ctl = res
-    except Exception:
-        pass
+        if isinstance(res, dict):
+            mesh_ctl = dict(res)
+            pn_obj = res.get("primary_netkey")
+            ca_obj = res.get("ctl_appkey")
+            if isinstance(pn_obj, dict):
+                primary_net_id = _norm_key_id(pn_obj.get("id"))
+                net_key = _parse_hex_key(pn_obj.get("key"), _HEX32_RE)
+            if isinstance(ca_obj, dict):
+                primary_app_id = _norm_key_id(ca_obj.get("id"))
+                app_key = _parse_hex_key(ca_obj.get("key"), _HEX32_RE)
+            netkey_map = _collect_key_map(
+                res.get("net_keys") or res.get("netkey_list"),
+                primary_obj=pn_obj,
+            )
+            appkey_map = _collect_key_map(
+                res.get("app_keys") or res.get("appkey_list"),
+                primary_obj=ca_obj,
+                bind_field="bind_id",
+            )
+            if not net_key and netkey_map:
+                net_key = next(iter(netkey_map.values()))[0]
+            if not app_key and appkey_map:
+                app_key = next(iter(appkey_map.values()))[0]
+        else:
+            ctl_err = str(ctl_resp.get("message") or ctl_resp.get("desc") or "").strip()
+    except Exception as exc:
+        ctl_err = str(exc)
 
     imported_devs: list[dict] = []
     mesh_rules: list[dict] = []
     seen_pdids: set[int] = set()
     queried = 0
+    placeholder_bkey_labels: list[str] = []
+    mesh_dids: list[str] = []
+    mesh_appkey_pairs: dict[str, list[tuple[str, str]]] = {}
 
     for item in real_rows:
         did = str(item.get("did") or "").strip()
@@ -758,18 +1038,51 @@ def sync_account_keys(
         if did in split_nums and not entry.get("ele_num"):
             entry["ele_num"] = max(split_nums[did])
 
+        row_bkey_placeholder = False
+        raw_row_bk = _parse_hex_key(
+            item.get("beaconkey")
+            or item.get("bindkey")
+            or (extra.get("beaconkey") if isinstance(extra, dict) else None)
+            or (extra.get("bindkey") if isinstance(extra, dict) else None),
+            _HEX24_OR_32_RE,
+        )
+        if _is_placeholder_hex_key(raw_row_bk):
+            row_bkey_placeholder = True
+        elif raw_row_bk:
+            entry["beaconkey"] = raw_row_bk
+
+        is_mesh = pid in (16, "16") or "mesh" in model.lower()
         is_ble = did.startswith("blt.") or pid in (6, 16, "6", "16") or bool(mac)
         if is_ble and queried < _MAX_DEVICES_QUERY:
             queried += 1
-            try:
-                bk_resp = _call("/v2/device/blt_get_beaconkey", {"did": did, "pdid": 1})
-                bk_res = bk_resp.get("result") or {}
-                bkey = bk_res.get("beaconkey")
-                if isinstance(bkey, str) and bkey.strip():
-                    entry["beaconkey"] = bkey.strip()
-            except Exception:
-                pass
-            if pid in (16, "16") or "mesh" in model.lower():
+            if not entry.get("beaconkey"):
+                try:
+                    bk_resp = _call("/v2/device/blt_get_beaconkey", {"did": did, "pdid": 1})
+                    bk_res = bk_resp.get("result") or {}
+                    bkey = _parse_hex_key(bk_res.get("beaconkey"), _HEX24_OR_32_RE)
+                    if _is_placeholder_hex_key(bkey):
+                        row_bkey_placeholder = True
+                    elif bkey:
+                        entry["beaconkey"] = bkey
+                        row_bkey_placeholder = False
+                except Exception:
+                    pass
+                if not entry.get("beaconkey"):
+                    row_pdid = _extract_row_pdid(item)
+                    if row_pdid > 1:
+                        try:
+                            bk_retry = _call("/v2/device/blt_get_beaconkey", {"did": did, "pdid": row_pdid})
+                            bk_res2 = bk_retry.get("result") or {}
+                            bkey2 = _parse_hex_key(bk_res2.get("beaconkey"), _HEX24_OR_32_RE)
+                            if _is_placeholder_hex_key(bkey2):
+                                row_bkey_placeholder = True
+                            elif bkey2:
+                                entry["beaconkey"] = bkey2
+                                row_bkey_placeholder = False
+                        except Exception:
+                            pass
+            if is_mesh:
+                mesh_dids.append(did)
                 try:
                     m_resp = _call("/v2/blemesh/query_dev", {"did": did})
                     m_res = m_resp.get("result")
@@ -777,6 +1090,24 @@ def sync_account_keys(
                         for mk in ("pri_address", "ele_num", "mesh_type", "pdid", "mac"):
                             if mk in m_res and m_res[mk]:
                                 entry[mk] = m_res[mk]
+                        ak_list = m_res.get("appkey_id_list")
+                        if isinstance(ak_list, list):
+                            pairs: list[tuple[str, str]] = []
+                            for ak_entry in ak_list:
+                                if not isinstance(ak_entry, dict):
+                                    continue
+                                nid_s = _norm_key_id(ak_entry.get("net_id") or ak_entry.get("netkey_id"))
+                                aid_s = _norm_key_id(ak_entry.get("app_id") or ak_entry.get("appkey_id"))
+                                if nid_s or aid_s:
+                                    pairs.append((nid_s, aid_s))
+                            if pairs:
+                                mesh_appkey_pairs[did] = pairs
+                        q_bk = _parse_hex_key(m_res.get("beaconkey"), _HEX24_OR_32_RE)
+                        if _is_placeholder_hex_key(q_bk):
+                            row_bkey_placeholder = True
+                        elif q_bk and not entry.get("beaconkey"):
+                            entry["beaconkey"] = q_bk
+                            row_bkey_placeholder = False
                 except Exception:
                     pass
                 eff_pdid = entry.get("pdid")
@@ -797,15 +1128,140 @@ def sync_account_keys(
                             mesh_rules.append({"pdid": eff_pdid, **r_res})
                     except Exception:
                         pass
+        if not entry.get("beaconkey") and row_bkey_placeholder and (did.startswith("blt.") or mac):
+            label = name or mac or did
+            if model:
+                label = f"{label} ({model})"
+            placeholder_bkey_labels.append(label)
         imported_devs.append(entry)
 
+    # Reconcile secondary NetKey / AppKey references from query_dev (appkey_id_list)
+    pair_counts: Counter[tuple[str, str]] = Counter()
+    own_mesh_dids = [d for d in mesh_dids if not _did_is_shared(d)]
+    for did in own_mesh_dids or mesh_dids:
+        for pair in mesh_appkey_pairs.get(did, ()):
+            pair_counts[pair] += 1
+    target_net_id, target_app_id = pair_counts.most_common(1)[0][0] if pair_counts else ("", "")
+    differs_from_primary = bool(
+        (target_net_id and primary_net_id and target_net_id != primary_net_id)
+        or (target_app_id and primary_app_id and target_app_id != primary_app_id)
+    )
+    if mesh_dids and (not (net_key and app_key) or differs_from_primary):
+        need_net_rpc = (not net_key) or (bool(target_net_id) and _lookup_mapped_key(netkey_map, target_net_id) is None)
+        need_app_rpc = (not app_key) or (bool(target_app_id) and _lookup_mapped_key(appkey_map, target_app_id) is None)
+        if need_net_rpc:
+            try:
+                n_resp = _call("/v2/blemesh/ctl_netkey_get", {"offset": 0, "limit": 20})
+                n_res = n_resp.get("result")
+                if isinstance(n_res, dict):
+                    netkey_map.update(_collect_key_map(n_res.get("netkey_list") or n_res.get("net_keys")))
+            except Exception:
+                pass
+        if need_app_rpc:
+            try:
+                a_resp = _call("/v2/blemesh/ctl_appkey_get", {"offset": 0, "limit": 20})
+                a_res = a_resp.get("result")
+                if isinstance(a_res, dict):
+                    appkey_map.update(
+                        _collect_key_map(a_res.get("appkey_list") or a_res.get("app_keys"), bind_field="bind_id")
+                    )
+            except Exception:
+                pass
+
+        cand_nk = ""
+        cand_ak = ""
+        if target_net_id:
+            nk_pair = _lookup_mapped_key(netkey_map, target_net_id)
+            if nk_pair is not None:
+                cand_nk = nk_pair[0]
+        elif netkey_map:
+            cand_nk = next(iter(netkey_map.values()))[0]
+        elif net_key:
+            cand_nk = net_key
+
+        if target_app_id:
+            ak_pair = _lookup_mapped_key(appkey_map, target_app_id)
+            if ak_pair is not None:
+                cand_ak = ak_pair[0]
+        if not cand_ak and target_net_id:
+            for ak_hex, bind_id in appkey_map.values():
+                if bind_id == target_net_id:
+                    cand_ak = ak_hex
+                    break
+        if not cand_ak and not target_app_id:
+            if appkey_map:
+                cand_ak = next(iter(appkey_map.values()))[0]
+            elif app_key:
+                cand_ak = app_key
+
+        if cand_nk and cand_ak:
+            net_key = cand_nk
+            app_key = cand_ak
+            mesh_ctl = {
+                **mesh_ctl,
+                "primary_netkey": {"id": target_net_id or primary_net_id or "0", "key": net_key},
+                "ctl_appkey": {"id": target_app_id or primary_app_id or "0", "key": app_key},
+            }
+
+    mesh_own_cnt = sum(1 for d in mesh_dids if not _did_is_shared(d))
+    mesh_shared_cnt = len(mesh_dids) - mesh_own_cnt
+    network_id_hex = _mesh_k3(bytes.fromhex(net_key)).hex() if _HEX32_RE.fullmatch(net_key) else ""
+
     payload: dict[str, object] = {"devices": imported_devs}
-    if mesh_ctl:
+    if mesh_ctl and net_key and app_key:
+        if not isinstance(mesh_ctl.get("primary_netkey"), dict) or not _HEX32_RE.fullmatch(
+            str((mesh_ctl.get("primary_netkey") or {}).get("key") or "").lower()
+        ):
+            mesh_ctl["primary_netkey"] = {"id": primary_net_id or "0", "key": net_key}
+        if not isinstance(mesh_ctl.get("ctl_appkey"), dict) or not _HEX32_RE.fullmatch(
+            str((mesh_ctl.get("ctl_appkey") or {}).get("key") or "").lower()
+        ):
+            mesh_ctl["ctl_appkey"] = {"id": primary_app_id or "0", "key": app_key}
         payload["mesh_ctl"] = mesh_ctl
     if mesh_rules:
         payload["mesh_rules"] = mesh_rules
     stats = store.import_key_payload(payload, path=bundle_path, merge=True)
-    return {"code": 0, "status": "synced", **stats}
+    result: dict[str, object] = {
+        "code": 0,
+        "status": "synced",
+        **stats,
+        "network_id": network_id_hex,
+        "own_mesh_devices": mesh_own_cnt,
+        "shared_mesh_devices": mesh_shared_cnt,
+    }
+    if not (net_key and app_key) and mesh_dids:
+        if mesh_shared_cnt > 0 and mesh_own_cnt == 0:
+            result["warning"] = (
+                f"已提取 {mesh_shared_cnt} 台他人共享家庭的 Mesh 设备，但米家云端仅向家庭创建者（房主）账号返回 NetKey/AppKey；"
+                "请改用家庭创建者账号扫码提取，或从原家庭导出导入真实 NetKey/AppKey"
+            )
+        else:
+            result["warning"] = (
+                f"已提取 {len(mesh_dids)} 台 Mesh 设备，但云端未返回 NetKey/AppKey"
+                + (f"（{ctl_err}）" if ctl_err else "")
+                + "；请在设备配置中导入家庭 NetKey/AppKey"
+            )
+    elif mesh_shared_cnt > 0 and mesh_own_cnt == 0:
+        result["warning"] = (
+            f"检测到的 {mesh_shared_cnt} 台 Mesh 设备来自他人共享家庭；米家云端仅向家庭创建者（房主）账号返回该家庭真实的 NetKey/AppKey，"
+            f"当前账号提取的密钥（NetworkID: {network_id_hex or '--'}）可能与实际开关不匹配，请使用家庭创建者账号扫码提取"
+        )
+    elif mesh_shared_cnt > 0 and mesh_own_cnt > 0:
+        result["warning"] = (
+            f"其中 {mesh_shared_cnt} 台 Mesh 设备来自他人共享家庭（仅家庭创建者账号可提取该共享家庭的 NetKey/AppKey），"
+            f"本账号自身 {mesh_own_cnt} 台设备不受影响"
+        )
+    if placeholder_bkey_labels:
+        result["placeholder_beaconkey_devices"] = placeholder_bkey_labels
+        preview = "、".join(placeholder_bkey_labels[:4])
+        if len(placeholder_bkey_labels) > 4:
+            preview += f" 等 {len(placeholder_bkey_labels)} 台"
+        mb_warn = (
+            f"云端对 {preview} 返回了全 f 占位符 BeaconKey（常见于部分高安全蓝牙门锁或共享设备），已自动置空；"
+            "请从已绑定的多模网关本地缓存、抓包工具或房主账号获取真实 32 位 Hex 密钥后，在 MiBeacon 设备配置中手动填入"
+        )
+        result["warning"] = f"{result['warning']}；{mb_warn}" if result.get("warning") else mb_warn
+    return result
 
 
 def poll_qr_and_sync(
@@ -822,75 +1278,92 @@ def poll_qr_and_sync(
     with _SESSION_LOCK:
         _prune_sessions_locked(now)
         sess = _QR_SESSIONS.get(sid)
-    if sess is None:
-        return {"code": 404, "status": "expired", "error": "二维码会话不存在或已过期，请重新生成"}
+        if sess is None:
+            return {"code": 404, "status": "expired", "error": "二维码会话不存在或已过期，请重新生成"}
+        if sess.get("in_flight"):
+            return {"code": 0, "status": "waiting"}
+        sess["in_flight"] = True
 
     cli = opener if opener is not None else sess.get("opener") or _CloudOpener()
     lp_url = str(sess["lp_url"])
     region = str(sess["region"])
     ua = str(sess.get("ua") or _mihome_ua())
+    terminal = False
     try:
-        _st, _hdrs, raw, _cookies = cli.fetch(lp_url, headers={"User-Agent": ua}, timeout=8.0)
-    except (TimeoutError, socket.timeout):
-        return {"code": 0, "status": "waiting"}
-    except urllib.error.URLError as exc:
-        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+        try:
+            _st, _hdrs, raw, _cookies = cli.fetch(lp_url, headers={"User-Agent": ua}, timeout=8.0)
+        except (TimeoutError, socket.timeout):
             return {"code": 0, "status": "waiting"}
-        return {"code": 502, "status": "error", "error": f"轮询扫码状态失败: {type(exc).__name__}"}
-    except OSError as exc:
-        return {"code": 502, "status": "error", "error": f"网络异常: {type(exc).__name__}"}
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+                return {"code": 0, "status": "waiting"}
+            return {"code": 502, "status": "error", "error": f"轮询扫码状态失败: {type(exc).__name__}"}
+        except OSError as exc:
+            return {"code": 502, "status": "error", "error": f"网络异常: {type(exc).__name__}"}
 
-    try:
-        doc = _strip_xssi(raw)
-    except ValueError:
-        return {"code": 502, "status": "error", "error": "小米账号返回格式异常"}
+        try:
+            doc = _strip_xssi(raw)
+        except ValueError:
+            return {"code": 502, "status": "error", "error": "小米账号返回格式异常"}
 
-    notif = str(doc.get("notificationUrl") or "").strip()
-    if notif:
+        notif = str(doc.get("notificationUrl") or "").strip()
+        if notif:
+            terminal = True
+            return {"code": 403, "status": "error", "error": "小米账号触发安全验证，请先确认账号风控状态后重试"}
+
+        code = doc.get("code", 0)
+        if code not in (0, None):
+            desc = str(doc.get("desc") or doc.get("description") or "").strip()
+            if code in (70016, 87001, 10002) or "expired" in desc.lower() or "timeout" in desc.lower():
+                terminal = True
+                return {"code": 404, "status": "expired", "error": "二维码已过期，请重新生成"}
+            return {"code": 0, "status": "waiting"}
+
+        ssecurity = str(doc.get("ssecurity") or "")
+        location = str(doc.get("location") or "")
+        user_id = str(doc.get("userId") or "")
+        if not ssecurity or not location or not user_id:
+            return {"code": 0, "status": "waiting"}
+
+        terminal = True
         with _SESSION_LOCK:
-            _QR_SESSIONS.pop(sid, None)
-        return {"code": 403, "status": "error", "error": "小米账号触发安全验证，请先确认账号风控状态后重试"}
+            _clear_session_secrets(_QR_SESSIONS.pop(sid, None))
 
-    code = doc.get("code", 0)
-    if code not in (0, None):
-        desc = str(doc.get("desc") or doc.get("description") or "").strip()
-        if code in (70016, 87001, 10002) or "expired" in desc.lower() or "timeout" in desc.lower():
-            with _SESSION_LOCK:
-                _QR_SESSIONS.pop(sid, None)
-            return {"code": 404, "status": "expired", "error": "二维码已过期，请重新生成"}
-        return {"code": 0, "status": "waiting"}
-
-    ssecurity = str(doc.get("ssecurity") or "")
-    location = str(doc.get("location") or "")
-    user_id = str(doc.get("userId") or "")
-    if not ssecurity or not location or not user_id:
-        return {"code": 0, "status": "waiting"}
-
-    with _SESSION_LOCK:
-        removed = _QR_SESSIONS.pop(sid, None)
-    if isinstance(removed, dict):
-        removed.pop("opener", None)
-
-    service_token = ""
-    try:
-        _lst, lhdrs, _lbody, cookies = cli.fetch(location, headers={"User-Agent": ua}, timeout=12.0)
-        service_token = str(cookies.get("serviceToken") or cookies.get("yetAnotherServiceToken") or "")
-        if not service_token:
-            service_token = _extract_set_cookie_token(lhdrs)
-        if not service_token:
-            return {"code": 502, "status": "error", "error": "未能获取 serviceToken"}
-        return sync_account_keys(
-            user_id,
-            ssecurity,
-            service_token,
-            region,
-            opener=cli,
-            bundle_path=bundle_path,
-            user_agent=ua,
-        )
-    except Exception as exc:
-        return {"code": 502, "status": "error", "error": f"拉取设备密钥失败: {exc}"}
-    finally:
-        ssecurity = ""
         service_token = ""
-        user_id = ""
+        try:
+            _lst, lhdrs, _lbody, cookies = cli.fetch(location, headers={"User-Agent": ua}, timeout=12.0)
+            service_token = str(cookies.get("serviceToken") or cookies.get("yetAnotherServiceToken") or "")
+            if not service_token:
+                service_token = _extract_set_cookie_token(lhdrs)
+            if not service_token:
+                return {"code": 502, "status": "error", "error": "未能获取 serviceToken"}
+            return sync_account_keys(
+                user_id,
+                ssecurity,
+                service_token,
+                region,
+                opener=cli,
+                bundle_path=bundle_path,
+                user_agent=ua,
+            )
+        except Exception as exc:
+            return {"code": 502, "status": "error", "error": f"拉取设备密钥失败: {exc}"}
+        finally:
+            ssecurity = ""
+            service_token = ""
+            user_id = ""
+    finally:
+        with _SESSION_LOCK:
+            if terminal:
+                _clear_session_secrets(_QR_SESSIONS.pop(sid, None))
+            else:
+                cur = _QR_SESSIONS.get(sid)
+                if cur is sess:
+                    cur["in_flight"] = False
+        if terminal:
+            clr = getattr(cli, "clear", None)
+            if callable(clr):
+                clr()
+            jar = getattr(cli, "_jar", None)
+            if jar is not None and callable(getattr(jar, "clear", None)):
+                jar.clear()

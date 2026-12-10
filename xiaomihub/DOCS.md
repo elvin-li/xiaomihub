@@ -17,8 +17,9 @@ XiaomiHub 是运行在 Home Assistant OS 上的小米中枢**备网关、容灾�
 
    [![Open your Home Assistant instance and show the add add-on repository dialog with a specific repository URL pre-filled.](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Felvin-li%2Fxiaomihub)
 2. 刷新商店并安装 **XiaomiHub (小米中枢备网关)**。
-3. （推荐）在加载项「配置」页将正在服役的主路由 DID 填入 `production_did`，身份面板会自动拒绝导入该 DID，防止云端互挤掉线。
-4. 启动加载项后，浏览器打开 `http://<HAOS-IP>:18088/identity` 导入备用路由器身份并按需开启各本地模块；极客版页面位于 `http://<HAOS-IP>:18086`。
+3. 启动加载项后，直接点击 HAOS 侧边栏「打开 Web UI」即可进入一体化中枢管理台 `http://<HAOS-IP>:18088/identity`（`http://<HAOS-IP>:18088/` 门户页同样提供跳转入口；极客版自动化面板位于 `http://<HAOS-IP>:18086`），按页面顶部的**快速部署向导**二选一完成初始化：
+   - **路径 A（零备用路由器 / 纯离线主中枢）**：在「离线模式与本地密钥」开启纯离线与独立升主，点击「米家扫码提取密钥」，扫码获取 BLE `beaconkey` 与 Mesh 密钥后即焚凭据并本地接管。
+   - **路径 B（闲置小米路由器 / 主备容灾）**：在配置页填好 `production_did` 后，将备用路由器身份写入管理台，并按需在 `/share/xiaomihub/` 放置自备 `miio_client` 与 `armv7_image.tar`。
 
 ## 网页与端口
 
@@ -26,8 +27,8 @@ XiaomiHub 是运行在 Home Assistant OS 上的小米中枢**备网关、容灾�
 
 | 端口 / 路径 | 用途 |
 | --- | --- |
-| `18086/tcp` | 内置原生极客版 Web UI 与 `/centrallinkws/` 服务（加载项侧边栏 Web UI 指向此处） |
-| `18088/tcp` | LuCI 兼容接口与一体化控制台 `/identity` |
+| `18086/tcp` | 内置原生极客版自动化面板与 `/centrallinkws/` 服务 |
+| `18088/tcp` | 加载项默认 Web UI：网关门户页 `/`、一体化中枢管理台 `/identity` 与 LuCI 兼容接口 |
 | `18089/tcp` & `/tmp/xiaomihub/link.sock` | **UniHome Link v1** 本地二进制直连通道（免 MQTT Broker，在 `:18088/identity` 开启与配置） |
 | `18883/tcp` | 备中枢模式下自动透传至主中枢 `:18883`；升主接管时对外提供中枢 MQTT 服务 |
 | `54321/udp` | miIO 局域网发现与本地握手 |
@@ -102,6 +103,6 @@ XiaomiHub 是运行在 Home Assistant OS 上的小米中枢**备网关、容灾�
 
 ## English Summary
 
-XiaomiHub runs as a unified standby Xiaomi Central Hub & failover add-on on Home Assistant OS (`aarch64`, `armv7`, `amd64`). Open `http://<HAOS-IP>:18088/identity` to import a **spare** router identity (never your live primary router) and configure the BLE gateway, Mesh 2.0 GATT Proxy, UniHome Link (`:18089` / `/tmp/xiaomihub/link.sock`), and optional HA MQTT Discovery with live reload. Place your own `miio_client` / `armv7_image.tar` under `/share/xiaomihub/` if needed for Cloud OT and official pack failover.
+XiaomiHub runs as a unified Xiaomi Central Hub & local BLE/Mesh gateway add-on on Home Assistant OS (`aarch64`, `armv7`, `amd64`). Click **Open Web UI** (`http://<HAOS-IP>:18088/identity`) to follow the built-in two-path onboarding guide: **Path A** (offline standalone primary via one-shot MiHome QR key sync, zero spare router needed) or **Path B** (import a **spare** router identity for HA/failover alongside your live primary router). Configure the BLE gateway, Mesh 2.0 GATT Proxy, UniHome Link (`:18089` / `/tmp/xiaomihub/link.sock`), and optional HA MQTT Discovery with live reload; open Geek UI at `:18086`. Place your own `miio_client` / `armv7_image.tar` under `/share/xiaomihub/` if needed for Cloud OT and official pack failover.
 
 License: Copyright (c) 2026 elvin-li. Source-Available for personal non-commercial use of unmodified releases only — commercial use, modification, derivative works, and redistribution are strictly prohibited; see [LICENSE](LICENSE).

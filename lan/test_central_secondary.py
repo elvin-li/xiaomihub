@@ -339,6 +339,62 @@ class CentralSecondaryTests(unittest.TestCase):
         self.assertEqual(fwd.reply_topic, "200000002/bt/rpcAckGw")
         self.assertEqual(relay_results["downlink"][0], "local/btGw/rpcReq")
 
+    def test_tls_want_read_suback_early_publish_and_empty_live_primary_exit(self) -> None:
+        import ssl
+
+        # 1. _recv_nonblocking returns True cleanly on SSLWantReadError without stalling
+        class _WantReadSock:
+            def recv(self, _n: int) -> bytes:
+                raise ssl.SSLWantReadError("TLS 1.3 ticket")
+
+            def pending(self) -> int:
+                return 0
+
+            def gettimeout(self) -> float:
+                return 0.0
+
+        buf = bytearray()
+        self.assertTrue(cs._recv_nonblocking(_WantReadSock(), buf))
+        self.assertEqual(buf, bytearray())
+
+        # 2. _read_until_suback acknowledges QoS-1 PUBLISH delivered before SUBACK
+        topic = b"200000002/bt/rpcReq"
+        pub_body = struct.pack("!H", len(topic)) + topic + struct.pack("!H", 42) + b"{}"
+        pub_pkt = bytes([0x32]) + cs.encode_remaining_length(len(pub_body)) + pub_body
+        suback_pkt = bytes([0x90, 3, 0, 1, 1])
+
+        class _SeqSock:
+            def __init__(self, chunks: list[bytes]) -> None:
+                self._chunks = list(chunks)
+                self.sent: list[bytes] = []
+
+            def recv(self, _n: int) -> bytes:
+                return self._chunks.pop(0) if self._chunks else b""
+
+            def send(self, data: memoryview | bytes) -> int:
+                self.sent.append(bytes(data))
+                return len(data)
+
+            def gettimeout(self) -> float:
+                return 1.0
+
+            def settimeout(self, _t: float) -> None:
+                pass
+
+        sq = _SeqSock([pub_pkt + suback_pkt])
+        rc, early = cs._read_until_suback(sq, bytearray())
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(early), 1)
+        self.assertEqual(sq.sent, [cs.build_puback_packet(42)])
+
+        # 3. Empty live-primary.ip returns ("", port) without falling back to production.host
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "data" / "local").mkdir(parents=True)
+            (root / "data" / "local" / "live-primary.ip").write_text("")
+            with mock.patch.object(cs.hubconf, "get", return_value="192.168.1.202"):
+                self.assertEqual(cs.resolve_primary_endpoint(root), ("", cs._DEFAULT_PORT))
+
 
 if __name__ == "__main__":
     unittest.main()

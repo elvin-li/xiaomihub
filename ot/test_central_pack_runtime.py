@@ -1,6 +1,7 @@
 """Offline unit tests for de-shelled ot/central_pack_runtime.py."""
 from __future__ import annotations
 
+import json
 import os
 import types
 import subprocess
@@ -81,6 +82,44 @@ class CentralPackRuntimeTests(unittest.TestCase):
             self.assertTrue((data_dir / "local" / "central_service" / "acl.json").is_file())
             self.assertFalse((rootfs / "bin" / "netstat").is_symlink())
             self.assertIn('/proc/$pid/cmdline', (rootfs / "bin" / "netstat").read_text(encoding="utf-8"))
+
+    def test_prepare_rootfs_injects_configured_model_acl_and_patches_mosq(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            rootfs = base / "rootfs"
+            data_dir = base / "data"
+            (rootfs / "etc" / "central_service").mkdir(parents=True)
+            (rootfs / "etc" / "mqtt_server_service").mkdir(parents=True)
+            (rootfs / "etc" / "central_service" / "acl.json").write_text(
+                json.dumps({"version": 46, "model": {"xiaomi.router.rd08": {"role": 2, "acl": [1, 2, 3, 7]}}}),
+                encoding="utf-8",
+            )
+            (rootfs / "etc" / "mqtt_server_service" / "mosquitto.conf").write_text(
+                "listener 8883 0.0.0.0\nconnection remote-broker\naddress localhost:8884\ntopic # both 0\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(cpr.hubconf, "get", side_effect=lambda k, d=None: "xiaomi.custom.hub" if k == "production.model" else d):
+                cpr.prepare_rootfs(rootfs, data_dir, "192.168.1.206")
+            acl_obj = json.loads((data_dir / "local" / "central_service" / "acl.json").read_text(encoding="utf-8"))
+            self.assertEqual(acl_obj["model"]["xiaomi.custom.hub"], {"role": 2, "acl": [1, 2, 3, 7]})
+            mosq_txt = (rootfs / "etc" / "mqtt_server_service" / "mosquitto.conf").read_text(encoding="utf-8")
+            self.assertIn("address 127.0.0.1:8884", mosq_txt)
+            self.assertIn("notifications false", mosq_txt)
+
+    def test_want_offline_primary_stat_caches_ble_config(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            data_dir = base / "data"
+            (data_dir / "local").mkdir(parents=True)
+            cfg_path = data_dir / "local" / "ble-gateway.json"
+            cfg_path.write_text('{"offline_mode":true,"offline_standalone_primary":true}\n', encoding="utf-8")
+            cpr._OFFLINE_FLAGS_CACHE = None
+            with mock.patch.object(cpr.ble_config, "config_path", return_value=cfg_path), mock.patch.object(
+                cpr.ble_config, "load_offline_flags", return_value=(True, True)
+            ) as loader:
+                self.assertTrue(cpr._want_offline_primary(data_dir, "192.168.1.206"))
+                self.assertTrue(cpr._want_offline_primary(data_dir, "192.168.1.206"))
+                self.assertEqual(loader.call_count, 1)
 
     def test_runlevel_supervisor_preserves_shared_daemons_across_transitions(self) -> None:
         with tempfile.TemporaryDirectory() as td:

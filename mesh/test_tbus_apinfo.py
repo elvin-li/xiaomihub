@@ -48,6 +48,7 @@ from mesh.tbus_apinfo import (
     TRAFFICD_OBJID,
     TRAFFICD_PEER,
     TRAFFICD_SEQ,
+    _drain,
     apinfo_period,
     apinfo_timeout,
     connect_target,
@@ -468,6 +469,94 @@ class SocketpairTests(unittest.TestCase):
             with self.assertRaises((RuntimeError, OSError)):
                 send_once(TEST_IDENT, sock=client, sn="")
         conn.assert_not_called()
+
+    def test_drain_bounds_frames_per_tick_and_raises_on_eof(self):
+        class FloodConn:
+            def __init__(self):
+                self.recvs = 0
+                self.blocking = True
+                self.timeout = None
+
+            def setblocking(self, flag):
+                self.blocking = flag
+
+            def settimeout(self, t):
+                self.timeout = t
+
+            def recv(self, _n):
+                self.recvs += 1
+                return b"x"
+
+        fc = FloodConn()
+        _drain(fc, max_frames=32, timeout=4.0)
+        self.assertEqual(fc.recvs, 32)
+        self.assertEqual(fc.timeout, 4.0)
+
+        client, server = self._pair()
+        server.close()
+        with self.assertRaises(ConnectionResetError):
+            _drain(client, max_frames=32, timeout=2.0)
+
+    def test_run_loop_reconnects_immediately_on_eof_or_broken_pipe(self):
+        stop = threading.Event()
+        conns = []
+
+        class FakeConn:
+            def __init__(self, idx, fail_on_drain=False):
+                self.idx = idx
+                self.fail_on_drain = fail_on_drain
+                self.sent = 0
+                self.closed = False
+                self.blocking = True
+                self.timeout = 2.0
+
+            def setblocking(self, flag):
+                self.blocking = flag
+
+            def settimeout(self, t):
+                self.timeout = t
+
+            def recv(self, _n):
+                if self.fail_on_drain:
+                    return b""  # EOF on reused connection
+                raise BlockingIOError
+
+            def sendall(self, data):
+                self.sent += 1
+                if self.idx == 2:
+                    stop.set()
+
+            def close(self):
+                self.closed = True
+
+        def fake_open(**_kw):
+            idx = len(conns) + 1
+            conn = FakeConn(idx, fail_on_drain=(idx == 1))
+            conns.append(conn)
+            return conn, True
+
+        def fake_hello(conn, payload):
+            conn.sendall(payload)
+
+        with patch("mesh.tbus_apinfo.connect_target", return_value=("127.0.0.1", 784)):
+            with patch("mesh.tbus_apinfo.open_connection", side_effect=fake_open):
+                with patch("mesh.tbus_apinfo._send_after_hello", side_effect=fake_hello):
+                    with patch("mesh.tbus_apinfo.apinfo_period", return_value=0.05):
+                        with patch.object(stop, "wait", wraps=stop.wait) as wait_spy:
+                            rc = run_loop(
+                                stop,
+                                TEST_IDENT,
+                                once=False,
+                                sn="",
+                                bound=False,
+                                did="",
+                            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(conns), 2)
+        self.assertTrue(conns[0].closed)
+        self.assertEqual(conns[1].sent, 1)
+        # Reconnect happened in the same tick without waiting an extra failure backoff.
+        self.assertEqual(wait_spy.call_count, 1)
 
 
 if __name__ == "__main__":

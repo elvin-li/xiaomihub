@@ -157,10 +157,9 @@ def _emit_join_outcome(outcome: object) -> None:
     payload = _join_payload(outcome)
     _emit(payload)
     if not payload.get("topology_verified"):
-        print(
+        _stderr_print(
             "join: frames written; CAP topology is unverified "
-            "(this is not proof the node is on the CAP)",
-            file=sys.stderr,
+            "(this is not proof the node is on the CAP)"
         )
 
 
@@ -222,21 +221,18 @@ def cmd_join(args: argparse.Namespace) -> int:
     if serve_after_join():
         from mesh.mqtt_whc import start_mqtt_thread
 
-        print(
+        _stderr_print(
             "join: starting tbus netapi serve (XH_MESH_SERVE=1). "
-            "Ctrl-C stops the listener.",
-            file=sys.stderr,
+            "Ctrl-C stops the listener."
         )
         mqtt_stop = threading.Event()
-        start_mqtt_thread(mqtt_stop)
+        mqtt_thread = start_mqtt_thread(mqtt_stop)
         try:
             return cmd_serve(args)
         finally:
             mqtt_stop.set()
-    print(
-        "join: run `xh mesh serve` in parallel for CAP tbus netapi init.",
-        file=sys.stderr,
-    )
+            _join_threads(mqtt_thread)
+    _stderr_print("join: run `xh mesh serve` in parallel for CAP tbus netapi init.")
     return 0
 
 
@@ -276,14 +272,26 @@ def cmd_cap(_: argparse.Namespace) -> int:
     return 0
 
 
-def _serve_after_up(stop: threading.Event, server) -> int:
+def _join_threads(*threads: threading.Thread | None) -> None:
+    for t in threads:
+        if t is not None:
+            t.join(timeout=2.0)
+
+
+def _serve_after_up(
+    stop: threading.Event,
+    server,
+    *threads: threading.Thread | None,
+) -> int:
     try:
         stop.wait()
     except KeyboardInterrupt:
         stop.set()
     finally:
+        stop.set()
         if server is not None:
             server.close()
+        _join_threads(*threads)
     return 0
 
 
@@ -322,8 +330,9 @@ def cmd_up(args: argparse.Namespace) -> int:
     )
     tbus_thread.start()
     _stderr_print(f"up: tbus netapi on {server.bind_host}:{server.port}")
-    start_mqtt_thread(stop)
-    start_apinfo_thread(stop)
+    mqtt_thread = start_mqtt_thread(stop)
+    apinfo_thread = start_apinfo_thread(stop)
+    threads = (tbus_thread, mqtt_thread, apinfo_thread)
 
     if not getattr(args, "join", False):
         if getattr(args, "no_join", False):
@@ -334,7 +343,7 @@ def cmd_up(args: argparse.Namespace) -> int:
             f"up: {why}. "
             "Serving until SIGTERM/SIGINT. Does not edit hub.yaml."
         )
-        return _serve_after_up(stop, server)
+        return _serve_after_up(stop, server, *threads)
 
     backend_name = getattr(args, "backend", None) or XiaomiCabBackend.name
     try:
@@ -342,16 +351,18 @@ def cmd_up(args: argparse.Namespace) -> int:
     except NotImplementedError as exc:
         stop.set()
         server.close()
+        _join_threads(*threads)
         _stderr_print(f"join failed: {exc}")
         return 3
     except (RuntimeError, OSError) as exc:
         stop.set()
         server.close()
+        _join_threads(*threads)
         _stderr_print(f"join failed: {type(exc).__name__}: {exc}")
         return 3
     _emit_join_outcome(outcome)
     _stderr_print("up: serving until SIGTERM/SIGINT. Does not edit hub.yaml.")
-    return _serve_after_up(stop, server)
+    return _serve_after_up(stop, server, *threads)
 
 
 def _join_payload(outcome: object) -> dict:

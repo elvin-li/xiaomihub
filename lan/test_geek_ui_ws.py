@@ -143,6 +143,27 @@ class PerPeerCapTests(_WsBase):
                 self.assertTrue(self.wait_closed(s, 3.0))
         self.assertEqual(self.srv._ws_by_peer, {})
 
+    def test_missing_or_invalid_websocket_key_returns_400(self) -> None:
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+        c.request(
+            "GET",
+            "/centrallinkws/",
+            headers={"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Key": "invalid"},
+        )
+        r = c.getresponse()
+        r.read(64)
+        self.assertEqual(r.status, 400)
+        c.close()
+
+    def test_total_ws_cap_reserves_http_slots(self) -> None:
+        self.assertGreater(gu.MAX_CONNECTIONS, gu.MAX_WS_TOTAL)
+        with mock.patch.object(gu, "MAX_WS_TOTAL", 2):
+            self.assertTrue(self.srv.ws_acquire("10.0.0.1"))
+            self.assertTrue(self.srv.ws_acquire("10.0.0.2"))
+            self.assertFalse(self.srv.ws_acquire("10.0.0.3"))
+            self.srv.ws_release("10.0.0.1")
+            self.srv.ws_release("10.0.0.2")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,4 @@
 build_from:
-  aarch64: public.ecr.aws/docker/library/alpine:3.20
-  armv7: public.ecr.aws/docker/library/alpine:3.20
-  amd64: public.ecr.aws/docker/library/alpine:3.20
+  aarch64: ghcr.io/elvin-li/xiaomihub-addon-aarch64:0.4.6
+  armv7: ghcr.io/elvin-li/xiaomihub-addon-armv7:0.4.6
+  amd64: ghcr.io/elvin-li/xiaomihub-addon-amd64:0.4.6

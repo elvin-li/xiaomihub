@@ -94,7 +94,10 @@ build_image() {
     case "${_f##*/}" in test_*) ;; *) cp "$_f" "$STAGE/lib/" ;; esac
   done
   echo "apple-up: building $IMAGE (linux/arm64 + qemu-arm + miot_central rootfs)..."
-  container build --arch arm64 -t "$IMAGE" -f "$STAGE/Containerfile" "$STAGE"
+  if ! container build --arch arm64 -t "$IMAGE" -f "$STAGE/Containerfile" "$STAGE"; then
+    echo "apple-up: primary Alpine mirror pull failed; retrying build with docker.io/library/alpine:3.20..."
+    container build --arch arm64 --build-arg BUILD_FROM=docker.io/library/alpine:3.20 -t "$IMAGE" -f "$STAGE/Containerfile" "$STAGE"
+  fi
   rm -rf "$STAGE"
   trap - HUP INT TERM EXIT
 }

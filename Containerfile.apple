@@ -1,6 +1,8 @@
+ARG BUILD_FROM=public.ecr.aws/docker/library/alpine:3.20
+
 # Stage 1: extract armv7 pack and prune to exact on-demand miio_ota + busybox deps (~8 MB vs 49 MB),
 # keeping the 30 MB tarball out of the final image layers.
-FROM public.ecr.aws/docker/library/alpine:3.20 AS rootfs-prune
+FROM ${BUILD_FROM} AS rootfs-prune
 
 RUN apk add --no-cache python3 \
     && mkdir -p /opt/miot_rootfs
@@ -10,10 +12,10 @@ COPY ot/ /tmp/prune/ot/
 COPY lib/ /tmp/prune/lib/
 
 RUN tar -xf /tmp/armv7_image.tar -C /opt/miot_rootfs \
-    && PYTHONPATH=/tmp/prune/ot:/tmp/prune/lib python3 -c "from pathlib import Path; import linux_ota_apply as m; p = Path('/opt/miot_rootfs'); n = m.prune_miot_rootfs(p); s = m.patch_rootfs_shebangs(p); print(f'pruned {n} unused entries, patched {s} shebangs in /opt/miot_rootfs')"
+    && PYTHONPATH=/tmp/prune/ot:/tmp/prune/lib python3 -c "from pathlib import Path; import linux_ota_apply as m; p = Path('/opt/miot_rootfs'); n = m.prune_miot_rootfs(p); s = m.patch_rootfs_shebangs(p); b = m.patch_miot_rootfs_bugs(p); print(f'pruned {n} unused entries, patched {s} shebangs and {b} scripts in /opt/miot_rootfs')"
 
 # Stage 2: runtime image (~95 MB PSS with full de-shelled central_software_pack).
-FROM public.ecr.aws/docker/library/alpine:3.20
+FROM ${BUILD_FROM}
 
 LABEL org.opencontainers.image.title="XiaomiHub" \
       org.opencontainers.image.source="https://github.com/elvin-li/xiaomihub" \

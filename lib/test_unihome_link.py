@@ -188,9 +188,18 @@ class TestUnihomeLinkServer(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory(prefix="xh_link_srv_")
         self._env = mock.patch.dict(
             os.environ,
-            {"XH_OFFLINE": "", "XH_UNIHOME_LINK_OFFLINE": "", "XH_DEVINFO_DB_PATH": ""},
+            {
+                "XH_OFFLINE": "",
+                "XH_UNIHOME_LINK_OFFLINE": "",
+                "XH_DEVINFO_DB_PATH": "",
+                "XH_DATA_DIR": self._tmp.name,
+            },
         )
         self._env.start()
+        with ul.ha_mqtt._DEVINFO_CACHE_LOCK:
+            ul.ha_mqtt._DEVINFO_CACHE_KEY = None
+            ul.ha_mqtt._DEVINFO_CACHE_DATA = {}
+            ul.ha_mqtt._DEVINFO_LAST_STAT_AT = 0.0
         self._logs = mock.patch.object(ul, "_link_log", lambda _m: None)
         self._logs.start()
 
@@ -956,6 +965,147 @@ class TestUnihomeLinkServer(unittest.TestCase):
                 self.assertEqual(ft_p, ul.PROPS)
                 total_props += len(more_p)
             self.assertEqual(total_props, 9600)
+
+    def test_preauth_4k_cap_prop_diffing_standalone_offline_keys_and_512k_chunks(self) -> None:
+        from offline import store as offline_store
+        import ble_config
+
+        # Standalone offline-keys.json loads BLE devices even with no devInfo.db
+        offline_store.import_key_payload(
+            {
+                "devices": [
+                    {
+                        "did": "blt.3.standalone1",
+                        "mac": "AA:BB:CC:DD:EE:01",
+                        "pdid": 152,
+                        "name": "StandTemp",
+                        "model": "miaomiaoce.sensor_ht.t2",
+                        "beaconkey": "11" * 16,
+                    }
+                ]
+            },
+            merge=False,
+        )
+        srv = ul.UniHomeLinkServer({
+            "enabled": True,
+            "host": "127.0.0.1",
+            "tcp_port": 0,
+            "_allow_ephemeral_port": True,
+            "socket_path": "",
+            "key": "",
+            "require_auth_on_unix": False,
+            "server_name": "xh-upgrade",
+            "devinfo_db": str(Path(self._tmp.name) / "nonexistent_devInfo.db"),
+        })
+        self.assertFalse(srv.is_active())
+        self.addCleanup(srv.stop)
+        self.assertTrue(srv.start())
+        self.assertTrue(srv.is_active())
+
+        # ble_config change listener wakes running server cleanly
+        with mock.patch.object(srv, "_wake") as m_wake, mock.patch.object(ble_config.lanplane, "open_gate", return_value=False):
+            ble_config.save_config({"rssi_min": -88})
+            m_wake.assert_called()
+
+        with socket.create_connection(("127.0.0.1", srv.bound_tcp_port), timeout=2.0) as s:
+            dec = ul.FrameDecoder(max_frame=ul.MAX_FRAME)
+            cnonce = secrets.token_bytes(ul.NONCE_LEN)
+            s.sendall(ul.encode_frame(ul.HELLO, 0, [ul.VERSION, "cli", cnonce, 0]))
+            _recv_frame(s, dec)
+            s.sendall(ul.encode_frame(ul.AUTH, 0, [b""]))
+            _recv_frame(s, dec)
+
+            # Standalone BLE device loaded and SUB cache hit on identical _state_rev
+            s.sendall(ul.encode_frame(ul.SUB, 1, None))
+            ft, sq, snap = _recv_frame(s, dec)
+            self.assertEqual((ft, sq), (ul.RESULT, 1))
+            dids = {rec[1]: rec[0] for rec in snap["devices"]}
+            self.assertIn("blt.3.standalone1", dids)
+            ref = dids["blt.3.standalone1"]
+
+            # PROPS value diffing: first temp pushes, duplicate temp skips, action always pushes, RSSI doesn't dirty devices
+            srv.publish_mibeacon(did="blt.3.standalone1", pdid=152, rssi=-60, objs=[(0x1004, struct.pack("<H", 235))])
+            f_temp = _recv_frame(s, dec)
+            self.assertEqual(f_temp[0], ul.PROPS)
+            self.assertIn([ref, 90, 1, 23.5], f_temp[2])
+
+            # Same temp + same rssi -> no PROPS frame pushed
+            srv.publish_mibeacon(did="blt.3.standalone1", pdid=152, rssi=-60, objs=[(0x1004, struct.pack("<H", 235))])
+            # Volatile rssi update does NOT set _devices_dirty
+            srv.publish_mibeacon(did="blt.3.standalone1", pdid=152, rssi=-62, objs=[(0x1004, struct.pack("<H", 235))])
+            f_rssi_only = _recv_frame(s, dec)
+            self.assertEqual(f_rssi_only, (ul.PROPS, 0, [[ref, 90, 11, -62]]))
+            with srv._lock:
+                self.assertFalse(srv._devices_dirty)
+
+            # Stateless action ALWAYS pushes even with identical payload
+            srv.publish_mibeacon(did="blt.3.standalone1", pdid=152, rssi=-62, objs=[(0x4E01, b"\x01")])
+            f_act1 = _recv_frame(s, dec)
+            srv.publish_mibeacon(did="blt.3.standalone1", pdid=152, rssi=-62, objs=[(0x4E01, b"\x01")])
+            f_act2 = _recv_frame(s, dec)
+            self.assertEqual(f_act1[2], [[ref, 90, 10, "single"]])
+            self.assertEqual(f_act2[2], [[ref, 90, 10, "single"]])
+
+            # SUB snapshot cache hit skips encode_value
+            rev_before = srv._state_rev
+            s.sendall(ul.encode_frame(ul.SUB, 2, None))
+            ft2, sq2, snap2 = _recv_frame(s, dec)
+            self.assertEqual((ft2, sq2), (ul.RESULT, 2))
+            self.assertEqual(srv._state_rev, rev_before)
+            self.assertIsNotNone(srv._sub_cache)
+
+        # Pre-auth frame > 4096 bytes is rejected with E_PROTOCOL
+        with socket.create_connection(("127.0.0.1", srv.bound_tcp_port), timeout=2.0) as s_bad:
+            dec_bad = ul.FrameDecoder()
+            oversized_preauth = ul.encode_frame(ul.HELLO, 0, [ul.VERSION, "x" * 5000, secrets.token_bytes(16), 0])
+            self.assertGreater(len(oversized_preauth), 4096)
+            s_bad.sendall(oversized_preauth)
+            ft_err, _sq_err, err_body = _recv_frame(s_bad, dec_bad)
+            self.assertEqual(ft_err, ul.ERROR)
+            self.assertEqual(err_body[0], ul.E_PROTOCOL)
+
+        # Large >512 KiB SUB snapshot chunks every frame <= 512 KiB
+        big_props = [[1, 2, i, "x" * 1000] for i in range(700)]
+        head_b, tail_b = ul._encode_sub_snapshot(True, [[1, "d", "m", "n", "mesh", True, {}]], big_props)
+        head_frame = ul._encode_frame_preencoded(ul.RESULT, 9, head_b)
+        self.assertLessEqual(len(head_frame), ul._SUB_FRAME_MAX_BYTES)
+        self.assertTrue(tail_b)
+        chunk_dec = ul.FrameDecoder()
+        raw_frames = chunk_dec.feed(head_frame + tail_b)
+        self.assertGreaterEqual(len(raw_frames), 2)
+        for off_idx in range(len(raw_frames)):
+            self.assertIn(raw_frames[off_idx][0], (ul.RESULT, ul.PROPS))
+
+        # Concurrent _drain_outbound vs dict mutation never raises RuntimeError
+        srv.register_mesh_device(did="20001", pdid=6657, rssi=-50)
+        with srv._lock:
+            dev = srv._devices["20001"]
+            dev.extra["k0"] = 0
+        errors: list[BaseException] = []
+        stop_race = threading.Event()
+
+        def _mutator() -> None:
+            i = 0
+            while not stop_race.is_set() and i < 500:
+                with srv._lock:
+                    dev.extra[f"k{i % 20}"] = i
+                    srv._devices_dirty = True
+                    srv._devices_dirty_since = 0.0
+                    srv._subscribed_count = 1
+                i += 1
+
+        mt = threading.Thread(target=_mutator, daemon=True)
+        mt.start()
+        try:
+            for _ in range(200):
+                try:
+                    srv._drain_outbound(time.monotonic(), allow_wait=False)
+                except BaseException as exc:
+                    errors.append(exc)
+        finally:
+            stop_race.set()
+            mt.join(timeout=2.0)
+        self.assertEqual(errors, [])
 
 
 if __name__ == "__main__":

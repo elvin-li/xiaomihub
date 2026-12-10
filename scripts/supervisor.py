@@ -581,7 +581,6 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
         lambda: _close_if_loaded("unihome_link"),
     ]
     threads: list[threading.Thread] = []
-    started_threads: list[threading.Thread] = []
     miio_proc_box: list = [None]
     mesh_server = None
 
@@ -590,11 +589,9 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
         raw_geek = str(hubconf.get("local.geek_ui_port", "18086") or "18086").strip()
     geek_port = int(raw_geek) if raw_geek.isascii() and raw_geek.isdigit() and 0 <= int(raw_geek) <= 65535 else 18086
 
-    # Apple container: every log file this process writes must not grow for ever:
-    # the tmpfs copy, and data/log/apple-supervisor.log while fd 2 is still on it
-    # (no tmpfs available, or the RAM log could not be installed).
+    # Apple container: trim bounded tmpfs/disk logs at start and rotate from MainThread.
     reaper = _OrphanZombieReaper() if os.getpid() == 1 else None
-    reaper_attached = False
+    log_caps: list[StderrLogCap] = []
     for log_cap in (ram_cap, log_cap_for_stderr(os.environ)):
         if log_cap is None:
             continue
@@ -602,25 +599,7 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
             log_cap.trim_at_start()
         except OSError as exc:
             log(f"log cap: cannot trim {log_cap.path}: {exc}")
-        on_tick = None
-        if reaper is not None and not reaper_attached:
-            on_tick = reaper.sweep
-            reaper_attached = True
-        threads.append(
-            threading.Thread(
-                target=log_cap.serve,
-                args=(stop,),
-                kwargs={"interval": _LOG_CAP_CHECK_S, "on_tick": on_tick},
-                name="log-cap",
-                daemon=True,
-            )
-        )
-    if reaper is not None and not reaper_attached:
-        def _reap_loop() -> None:
-            while not stop.wait(_LOG_CAP_CHECK_S):
-                reaper.sweep()
-
-        threads.append(threading.Thread(target=_reap_loop, name="zombie-reaper", daemon=True))
+        log_caps.append(log_cap)
 
     try:
         # 1. OT plane (real aarch64 miio_client + helper + spec responder, or mock_ot)
@@ -718,12 +697,12 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
 
         # 3. WHC Mesh RE plane (tbus :784 + MQTT WHC :8883 + tbus_apinfo)
         if lanplane.open_gate("cab_meshd_join"):
-            from mesh.mqtt_whc import start_mqtt_thread
-            from mesh.tbus_apinfo import start_apinfo_thread
+            from mesh import mqtt_whc, tbus_apinfo
             from mesh.tbus_netapi import NetapiServer, load_identity
 
             try:
-                mesh_server = NetapiServer(identity=load_identity())
+                mesh_ident = load_identity()
+                mesh_server = NetapiServer(identity=mesh_ident)
                 threads.append(
                     threading.Thread(
                         target=mesh_server.serve_forever,
@@ -732,10 +711,30 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
                         daemon=True,
                     )
                 )
-                mqtt_th = start_mqtt_thread(stop)
-                if mqtt_th is not None:
-                    started_threads.append(mqtt_th)
-                started_threads.append(start_apinfo_thread(stop))
+                mqtt_creds = mqtt_whc.load_creds()
+                if mqtt_creds is None:
+                    log(
+                        f"WHC MQTT idle: missing creds "
+                        f"({mqtt_whc.CRED_ENV_USER}/{mqtt_whc.CRED_ENV_SECRET} "
+                        f"or {mqtt_whc.CRED_PROFILE_USER}/{mqtt_whc.CRED_PROFILE_SECRET})"
+                    )
+                else:
+                    threads.append(
+                        threading.Thread(
+                            target=mqtt_whc.serve_in_thread,
+                            args=(stop, mqtt_creds),
+                            name="mqtt-whc",
+                            daemon=True,
+                        )
+                    )
+                threads.append(
+                    threading.Thread(
+                        target=_run_worker,
+                        args=(lambda: tbus_apinfo.run_loop(stop, mesh_ident), "tbus-apinfo", stop),
+                        name="tbus-apinfo",
+                        daemon=True,
+                    )
+                )
                 log(f"mesh RE plane started (tbus {mesh_server.bind_host}:{mesh_server.port} + mqtt_whc)")
             except Exception as exc:
                 log(f"mesh RE plane skipped: {type(exc).__name__}: {exc}")
@@ -848,32 +847,15 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
                     )
                 )
 
-        # 6. In-container OTA rootfs swap watcher (Linux Docker / HAOS only; lazy-imports tarfile/ota on request)
+        # 6. In-container OTA rootfs swap target (polled on MainThread, lazy-imports tarfile/ota on request)
         want_ota = safeio.env_flag("XH_OTA_APPLY", default=True)
+        ota_target = None
         if linux_host_mode and want_ota:
             data_dir = Path((os.environ.get("XH_DATA_DIR") or "/data").strip() or "/data")
             rootfs_dir = Path((os.environ.get("XH_MIOT_ROOTFS") or str(data_dir / "miot_rootfs")).strip())
             ext_raw = (os.environ.get("EXTERNAL_DIR") or "").strip()
             ext_dir = Path(ext_raw) if ext_raw else (data_dir / "external")
-
-            def _watch_ota_lazy() -> None:
-                ota_req = ext_dir / "ota-apply.request"
-                while not stop.is_set():
-                    if ota_req.exists() or ota_req.is_symlink():
-                        import linux_ota_apply
-
-                        linux_ota_apply.watch_forever(stop, data_dir, rootfs_dir, ext_dir)
-                        return
-                    stop.wait(15.0)
-
-            threads.append(
-                threading.Thread(
-                    target=_run_worker,
-                    args=(_watch_ota_lazy, "linux_ota_apply", stop),
-                    name="linux_ota_apply",
-                    daemon=True,
-                )
-            )
+            ota_target = (data_dir, rootfs_dir, ext_dir, ext_dir / "ota-apply.request")
 
         # 7. Native Geek UI + /centrallinkws/ HTTP server (zero nginx process)
         if geek_port > 0:
@@ -926,16 +908,88 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
 
         with contextlib.suppress(ValueError, AttributeError):
             gc.set_threshold(5000, 20, 20)
+        # Collect and freeze startup singletons before worker threads begin mutating objects.
+        gc.collect()
+        if hasattr(gc, "freeze"):
+            gc.freeze()
         for t in threads:
             t.start()
-        # Let worker threads finish binding & singleton setup before freezing permanent objects.
-        if not stop.wait(2.5):
-            gc.collect()
-            if hasattr(gc, "freeze"):
-                gc.freeze()
 
-        # Block with zero polling wakeups until SIGTERM/SIGINT or fatal worker exit.
-        stop.wait()
+        if reaper is None and not log_caps and ota_target is None:
+            # Block with zero polling wakeups until SIGTERM/SIGINT or fatal worker exit.
+            stop.wait()
+        else:
+            wake_r = wake_w = sel = None
+            prev_sigchld = None
+            sigchld_hooked = False
+            unbind_wake = lambda: None
+            try:
+                if reaper is not None and hasattr(signal, "SIGCHLD") and hasattr(stop, "add_wake"):
+                    wake_r, wake_w = socket.socketpair()
+                    wake_r.setblocking(False)
+                    wake_w.setblocking(False)
+
+                    def _poke(*_args) -> None:
+                        with contextlib.suppress(OSError):
+                            wake_w.send(b"\x01")
+
+                    stop.add_wake(_poke)
+                    unbind_wake = lambda: stop.remove_wake(_poke)
+                    with contextlib.suppress(ValueError, OSError):
+                        prev_sigchld = signal.signal(signal.SIGCHLD, _poke)
+                        sigchld_hooked = True
+                    sel = selectors.DefaultSelector()
+                    sel.register(wake_r, selectors.EVENT_READ)
+
+                now = time.monotonic()
+                next_log = now + _LOG_CAP_CHECK_S
+                next_reap = now + 15.0
+                next_ota = now
+                while not stop.is_set():
+                    now = time.monotonic()
+                    if reaper is not None and (sigchld_hooked or now >= next_reap):
+                        reaper.sweep()
+                        next_reap = now + 15.0
+                    if log_caps and now >= next_log:
+                        for log_cap in log_caps:
+                            log_cap.rotate_if_needed()
+                        next_log = now + _LOG_CAP_CHECK_S
+                    if ota_target is not None and now >= next_ota:
+                        data_dir, rootfs_dir, ext_dir, ota_req = ota_target
+                        if ota_req.exists() or ota_req.is_symlink():
+                            import linux_ota_apply
+
+                            linux_ota_apply.watch_forever(stop, data_dir, rootfs_dir, ext_dir)
+                            break
+                        next_ota = now + 15.0
+
+                    deadlines: list[float] = []
+                    if log_caps:
+                        deadlines.append(next_log)
+                    if reaper is not None:
+                        deadlines.append(next_reap)
+                    if ota_target is not None:
+                        deadlines.append(next_ota)
+                    wait_s = max(0.05, min(deadlines) - time.monotonic())
+                    if sel is not None and wake_r is not None:
+                        if sel.select(timeout=wait_s):
+                            with contextlib.suppress(BlockingIOError, OSError):
+                                while wake_r.recv(1024):
+                                    pass
+                    else:
+                        stop.wait(wait_s)
+            finally:
+                if sigchld_hooked and prev_sigchld is not None:
+                    with contextlib.suppress(ValueError, OSError):
+                        signal.signal(signal.SIGCHLD, prev_sigchld)
+                unbind_wake()
+                if sel is not None:
+                    with contextlib.suppress(OSError, KeyError):
+                        sel.close()
+                for s in (wake_r, wake_w):
+                    if s is not None:
+                        with contextlib.suppress(OSError):
+                            s.close()
     except KeyboardInterrupt:
         stop.set()
     finally:
@@ -947,9 +1001,13 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
         if mesh_server is not None:
             with contextlib.suppress(Exception):
                 mesh_server.close()
-        for t in (*threads, *started_threads):
+        join_deadline = time.monotonic() + 4.0
+        for t in threads:
             if t.ident is not None:  # a start-up failure leaves some never started
-                t.join(timeout=2.0)
+                rem = join_deadline - time.monotonic()
+                if rem <= 0.0:
+                    break
+                t.join(timeout=rem)
         ot_run._stop_proc(miio_proc_box[0])
         log("stopped")
     return 1 if failed.is_set() else 0

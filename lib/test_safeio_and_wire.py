@@ -101,6 +101,44 @@ class TcpSpliceTests(unittest.TestCase):
             tcp_splice.close_sock(b1)
             tcp_splice.close_sock(b2)
 
+    def test_splice_spawns_zero_helper_threads_and_wakes_via_wakeable_event(self) -> None:
+        a1, a2 = socket.socketpair()
+        b1, b2 = socket.socketpair()
+        stop = wake_loop.WakeableEvent()
+        threads_observed: list[int] = []
+        try:
+            a1.settimeout(2.0)
+            b2.settimeout(2.0)
+            baseline = threading.active_count()
+
+            def _run() -> None:
+                tcp_splice.splice(a2, b1, stop, abort_on_eof=False, half_close_timeout=2.0)
+
+            t = threading.Thread(target=_run, daemon=True)
+            t.start()
+            # Give selector loop time to enter sel.select(); count must equal baseline + 1 (only t itself!)
+            time.sleep(0.05)
+            threads_observed.append(threading.active_count())
+            self.assertEqual(threads_observed[0], baseline + 1)
+
+            a1.sendall(b"ping")
+            self.assertEqual(b2.recv(16), b"ping")
+            a1.shutdown(socket.SHUT_WR)
+            self.assertEqual(b2.recv(16), b"")  # SHUT_WR half-close propagated
+            b2.sendall(b"pong")
+            self.assertEqual(a1.recv(16), b"pong")
+
+            t0 = time.monotonic()
+            stop.set()
+            t.join(timeout=1.5)
+            self.assertFalse(t.is_alive())
+            self.assertLess(time.monotonic() - t0, 1.0)
+        finally:
+            tcp_splice.close_sock(a1)
+            tcp_splice.close_sock(a2)
+            tcp_splice.close_sock(b1)
+            tcp_splice.close_sock(b2)
+
 
 class _DummyHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format, *args):  # noqa: A002

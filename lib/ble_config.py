@@ -122,6 +122,8 @@ def _read_json_capped(path: Path, max_bytes: int = _MAX_FILE_BYTES) -> dict | No
 
 _CACHE_LOCK = threading.Lock()
 _CFG_WRITE_LOCK = threading.Lock()
+_LISTENERS_LOCK = threading.Lock()
+_CHANGE_LISTENERS: list = []
 _CFG_CACHE: tuple[str, tuple[int, int, int] | None, bool, bool, dict] | None = None
 _STATUS_CACHE: tuple[tuple, dict] | None = None
 _MEM_GW_STATUS: tuple[str, tuple[int, int, int] | None, dict] | None = None
@@ -208,7 +210,9 @@ def _validate_noise_psk(raw: object) -> str:
 
 def _normalize_proxy_entry(item: dict, prev_psks: dict[tuple[str, int], str]) -> dict:
     host = _CTRL_RE.sub("", str(item.get("host") or "")).strip()
-    if not host or not _SAFE_HOST_RE.fullmatch(host) or host == "0.0.0.0":
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1].strip()
+    if not host or "[" in host or "]" in host or not _SAFE_HOST_RE.fullmatch(host) or host == "0.0.0.0":
         raise ValueError("invalid esphome proxy host")
     raw_port = item.get("port", 6053)
     port = _parse_int_in_range(raw_port if raw_port not in ("", None) else 6053, 1, 65535)
@@ -217,8 +221,33 @@ def _normalize_proxy_entry(item: dict, prev_psks: dict[tuple[str, int], str]) ->
     psk = _validate_noise_psk(item.get("noise_psk", ""))
     if psk == "***":
         psk = prev_psks.get((host, port), "")
-    name = _clean_text(item.get("name", ""), 64) or f"{host}:{port}"
+    default_name = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    name = _clean_text(item.get("name", ""), 64) or default_name
     return {"host": host, "port": port, "noise_psk": psk, "name": name}
+
+
+def _split_proxy_host_port(host_port: str, default_port: int = 6053) -> tuple[str, int]:
+    if host_port.startswith("["):
+        end = host_port.find("]")
+        if end <= 1:
+            raise ValueError("invalid esphome proxy host")
+        host = host_port[1:end].strip()
+        rest = host_port[end + 1 :].strip()
+        if not rest:
+            return host, default_port
+        if not rest.startswith(":"):
+            raise ValueError("invalid esphome proxy port in text")
+        p_val = _parse_int_in_range(rest[1:].strip(), 1, 65535)
+        if p_val is None:
+            raise ValueError("invalid esphome proxy port in text")
+        return host, p_val
+    if host_port.count(":") == 1:
+        h_s, p_s = host_port.rsplit(":", 1)
+        p_val = _parse_int_in_range(p_s, 1, 65535)
+        if p_val is None:
+            raise ValueError("invalid esphome proxy port in text")
+        return h_s.strip(), p_val
+    return host_port, default_port
 
 
 def _parse_esphome_proxies_text(text: object, prev_psks: dict[tuple[str, int], str]) -> list[dict]:
@@ -238,15 +267,7 @@ def _parse_esphome_proxies_text(text: object, prev_psks: dict[tuple[str, int], s
         host_port = parts[0]
         psk_part = parts[1] if len(parts) > 1 else ""
         name_part = parts[2] if len(parts) > 2 else ""
-        host = host_port
-        port = 6053
-        if ":" in host_port and not host_port.startswith("["):
-            h_s, p_s = host_port.rsplit(":", 1)
-            host = h_s.strip()
-            p_val = _parse_int_in_range(p_s, 1, 65535)
-            if p_val is None:
-                raise ValueError("invalid esphome proxy port in text")
-            port = p_val
+        host, port = _split_proxy_host_port(host_port, 6053)
         entry = _normalize_proxy_entry({"host": host, "port": port, "noise_psk": psk_part, "name": name_part}, prev_psks)
         key = (entry["host"], entry["port"])
         if key not in seen:
@@ -287,13 +308,19 @@ def _format_masked_proxies_text(proxies: list[dict]) -> str:
         port = int(item.get("port") or 6053)
         name = str(item.get("name") or "").strip()
         has_psk = bool(item.get("noise_psk") or item.get("has_psk"))
-        hp = f"{host}:{port}" if port != 6053 else host
-        if has_psk and name and name != f"{host}:{port}":
-            lines.append(f"{hp},***,{name}")
+        if ":" in host and not host.startswith("["):
+            hp = f"[{host}]:{port}" if port != 6053 else f"[{host}]"
+            default_names = {f"[{host}]:{port}", f"{host}:{port}"}
+        else:
+            hp = f"{host}:{port}" if port != 6053 else host
+            default_names = {f"{host}:{port}"}
+        custom_name = name if (name and name not in default_names) else ""
+        if has_psk and custom_name:
+            lines.append(f"{hp},***,{custom_name}")
         elif has_psk:
             lines.append(f"{hp},***")
-        elif name and name != f"{host}:{port}":
-            lines.append(f"{hp},,{name}")
+        elif custom_name:
+            lines.append(f"{hp},,{custom_name}")
         else:
             lines.append(hp)
     return "\n".join(lines)
@@ -453,6 +480,38 @@ def validate_config(body: dict, *, base: dict | None = None) -> dict:
     return out
 
 
+def add_change_listener(cb) -> None:
+    """Register a zero-arg callback invoked when ``save_config()`` persists changes."""
+    if not callable(cb):
+        raise TypeError("change listener must be callable")
+    with _LISTENERS_LOCK:
+        if cb not in _CHANGE_LISTENERS:
+            _CHANGE_LISTENERS.append(cb)
+
+
+def remove_change_listener(cb) -> None:
+    """Unregister a previously added config change listener."""
+    with _LISTENERS_LOCK:
+        try:
+            _CHANGE_LISTENERS.remove(cb)
+        except ValueError:
+            pass
+
+
+def _call_listener_quiet(cb) -> None:
+    try:
+        cb()
+    except Exception:
+        pass
+
+
+def _notify_change_listeners() -> None:
+    with _LISTENERS_LOCK:
+        listeners = list(_CHANGE_LISTENERS)
+    for cb in listeners:
+        _call_listener_quiet(cb)
+
+
 def save_config(body: dict) -> dict:
     """Validate and atomically persist BLE + Mesh 2.0 config to ``ble-gateway.json``."""
     global _CFG_CACHE
@@ -472,7 +531,8 @@ def save_config(body: dict) -> dict:
                 if sig is not None and sig[0] != -1
                 else None
             )
-        return clean_out
+    _notify_change_listeners()
+    return clean_out
 
 
 def _safe_nonneg_int(val: object) -> int:

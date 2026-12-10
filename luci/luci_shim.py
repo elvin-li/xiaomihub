@@ -117,6 +117,7 @@ import ble_config
 import ha_mqtt
 import mesh_role
 import offline
+import safeio
 import unihome_link
 
 
@@ -1435,9 +1436,24 @@ _MESH_SCAN = {
 
 
 HOME_HTML = (
-    "<!DOCTYPE html><html lang=\"zh-cn\"><head>"
-    "<meta charset=\"utf-8\"><title>小米路由器</title></head>"
-    "<body></body></html>"
+    '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">'
+    '<meta name="viewport" content="width=device-width,initial-scale=1">'
+    '<title>小米路由器</title><style>'
+    ':root{color-scheme:light dark;--bg:#f3f5f9;--card:#fff;--text:#18202c;--muted:#556070;--line:#c9d1dc;--accent:#1457c8;--ink:#fff;--soft:#eef1f6}'
+    '@media(prefers-color-scheme:dark){:root{--bg:#0e1319;--card:#161c25;--text:#e8edf4;--muted:#9ba8ba;--line:#364152;--accent:#7db0ff;--ink:#0a1626;--soft:#1d2530}}'
+    '*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:16px;font:15px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;background:var(--bg);color:var(--text)}'
+    '.c{width:100%;max-width:28rem;padding:22px;border-radius:14px;border:1px solid var(--line);background:var(--card)}'
+    'h1{margin:0 0 6px;font-size:1.2rem}p{margin:0 0 14px;color:var(--muted);font-size:13px}'
+    '.a{display:grid;gap:10px}.b{display:flex;align-items:center;justify-content:center;min-height:44px;padding:9px 14px;border-radius:10px;border:1px solid var(--line);background:var(--soft);color:var(--text);text-decoration:none;font-weight:600;font-size:14px}'
+    '.b.p{background:var(--accent);border-color:var(--accent);color:var(--ink)}.b:hover{filter:brightness(1.06)}'
+    'footer{margin-top:14px;padding-top:10px;border-top:1px solid var(--line);color:var(--muted);font-size:12px;text-align:center}'
+    '</style></head><body><main class="c"><h1>Xiaomi Hub 中枢网关</h1>'
+    '<p>本地蓝牙 / BLE Mesh 2.0 / Home Assistant 与主备容灾接入节点。</p>'
+    '<div class="a"><a class="b p" href="/identity">进入中枢管理台 (/identity)</a>'
+    '<a class="b" id="gp" href="/identity#sec-offline">极客版自动化面板 (:18086)</a></div>'
+    '<footer>&copy; 2026 elvin-li &middot; 源码公开・仅限个人非商用原样自用，未经书面许可严禁任何商业用途与代码修改（详见 LICENSE）</footer>'
+    '</main><script>(function(){var a=document.getElementById("gp");if(a){a.href=location.protocol+"//"+location.hostname+":18086/";a.target="_blank";a.rel="noopener";}})();</script>'
+    '</body></html>'
 )
 
 # GET / and luci web shells (no stok). Tiny page, not 202's UI.
@@ -1587,446 +1603,377 @@ def save_unihome_link(body: dict) -> dict:
     return unihome_link.save_config(body)
 
 
+_local_scalar_lock = threading.Lock()
+_local_scalar_cache: dict[str, tuple[str, tuple | None, str]] = {}
+
+
+def _read_local_scalar(name: str, cap: int = 64) -> str:
+    """Read a short local state file under data/local, cached by st_mtime_ns stat key."""
+    path = safeio.data_dir(ROOT) / "local" / name
+    key = _stat_key(path)
+    path_str = str(path)
+    with _local_scalar_lock:
+        cached = _local_scalar_cache.get(name)
+        if cached is not None and cached[0] == path_str and cached[1] == key:
+            return cached[2]
+    val = ""
+    if key is not None:
+        blob = _read_capped(path, cap)
+        if blob:
+            val = _LOG_CTRL_RE.sub("", blob.decode("utf-8", "replace")).strip()
+    if _stat_key(path) == key:
+        with _local_scalar_lock:
+            _local_scalar_cache[name] = (path_str, key, val)
+    return val
+
+
+def _geek_ui_port() -> int:
+    raw = (os.environ.get("XH_GEEK_NGINX_PORT") or "").strip()
+    if not raw:
+        raw = str(get("local.geek_ui_port", "18086") or "18086").strip()
+    if raw.isascii() and raw.isdigit() and 0 <= int(raw) <= 65535:
+        return int(raw)
+    return 18086
+
+
+def hub_lan_state(st: dict | None = None) -> dict:
+    """Return non-secret LAN, role, and port metadata for 1-RTT panel bootstrap."""
+    state = st if isinstance(st, dict) else public_state()
+    raw_role = _read_local_scalar("gw_role").lower()
+    gw_role = raw_role if raw_role in ("primary", "secondary", "bind", "unbind", "none") else "secondary"
+    return {
+        "lan_ip": advertise_lan_ip(),
+        "production_host": PROD_HOST,
+        "luci_port": PORT,
+        "geek_ui_port": _geek_ui_port(),
+        "gw_role": gw_role,
+        "live_primary_ip": _read_local_scalar("live-primary.ip"),
+        "mesh_role": state.get("mesh_role") or "alone",
+        "mesh_reason": state.get("mesh_reason") or "",
+        "cap_detected": bool(state.get("cap_detected")),
+        "join_gate": bool(state.get("join_gate")),
+    }
+
+
+def bootstrap_state() -> dict:
+    """Return aggregated non-secret panel state for 1-RTT /identity bootstrap."""
+    st = public_state()
+    return {
+        "ok": True,
+        "identity": st,
+        "state": st,
+        "ble": ble_gateway_state(),
+        "ha": ha_bridge_state(),
+        "link": unihome_link_state(),
+        "offline": offline_keys_state(),
+        "hub_lan": hub_lan_state(st),
+    }
+
+
 IDENTITY_HTML = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Xiaomi Hub 管理 · 身份与蓝牙配置</title>
 <style>
-  :root { color-scheme: light dark; --bg:#f3f5f9; --card:#fff; --text:#18202c; --muted:#556070; --line:#c9d1dc; --edge:#7a8595; --accent:#1457c8; --ink:#fff; --ok:#16692f; --ok-bg:#e7f6ec; --err:#b3261e; --err-bg:#fdecea; --warn:#6f3a00; --warn-bg:#fff3dc; --soft:#eef1f6; --track:#6f7a8b; --focus:#b54708; }
-  @media (prefers-color-scheme: dark) {
-    :root { --bg:#0e1319; --card:#161c25; --text:#e8edf4; --muted:#9ba8ba; --line:#364152; --edge:#66758a; --accent:#7db0ff; --ink:#0a1626; --ok:#6fd696; --ok-bg:#12281b; --err:#ff9a8f; --err-bg:#321816; --warn:#f5cd84; --warn-bg:#2a2110; --soft:#1d2530; --track:#7d8a9d; --focus:#ffb454; }
-  }
-  * { box-sizing: border-box; }
-  body { font: 15px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; margin: 0; background: var(--bg); color: var(--text); -webkit-text-size-adjust: 100%; }
-  .wrap { max-width: 50rem; margin: 0 auto; padding: 0 16px 48px; }
-  .top { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 22px 0 6px; }
-  .brand { display: flex; align-items: center; gap: 10px; font-size: 1.15rem; font-weight: 700; margin: 0; }
-  .brand small { display: block; font-size: 13px; font-weight: 400; color: var(--muted); }
-  .top nav { display: flex; gap: 6px; flex-wrap: wrap; margin-left: auto; }
-  .top nav a { color: var(--accent); font-size: 13px; text-decoration: none; padding: 5px 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--card); }
-  .top nav a:hover { border-color: var(--accent); }
-  svg { width: 20px; height: 20px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-  .brand svg { width: 34px; height: 34px; padding: 6px; border-radius: 10px; background: var(--accent); color: var(--ink); }
-  h1, h2 { font-size: 1.15rem; font-weight: 650; margin: 0 0 4px; display: flex; align-items: center; gap: 8px; }
-  h1 svg, h2 svg { color: var(--accent); }
-  p, label, legend { color: var(--text); }
-  code { font-size: .92em; padding: 1px 5px; border-radius: 4px; background: var(--soft); overflow-wrap: anywhere; }
-  .hint { color: var(--muted); font-size: 13px; margin: 0 0 14px; }
-  .card { margin-top: 18px; padding: 20px; border-radius: 14px; border: 1px solid var(--line); background: var(--card); box-shadow: 0 1px 2px rgba(0,0,0,.04); }
-  .auth-bar { margin-top: 18px; padding: 16px 20px; border-radius: 14px; border: 2px solid var(--accent); background: var(--card); }
-  .auth-bar[hidden] { display: none; }
-  .warn { font-size: 13px; margin: 4px 0 12px; padding: 10px 12px; border-radius: 8px; color: var(--warn); border: 1px solid var(--warn); background: var(--warn-bg); }
-  form { display: grid; gap: 14px; }
-  fieldset { display: grid; gap: 12px; margin: 0; padding: 14px; min-width: 0; border-radius: 10px; border: 1px solid var(--line); background: var(--soft); }
-  legend { font-size: 13px; font-weight: 650; padding: 0 6px; }
-  .field { display: grid; gap: 4px; align-content: start; min-width: 0; font-size: 13px; }
-  .field-hint { color: var(--muted); font-size: 12px; }
-  label { font-size: 13px; font-weight: 500; }
-  input[type=text], input[type=password], input[type=number], select, textarea { font: inherit; font-size: max(1rem, 1em); width: 100%; min-height: 42px; padding: 8px 10px; border: 1px solid var(--edge); border-radius: 8px; background: var(--card); color: var(--text); }
-  textarea { resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
-  input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
-  input:hover, select:hover, textarea:hover { border-color: var(--text); }
-  :is(input, select, textarea, button, a):focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
-  input:user-invalid { border-color: var(--err); }
-  input[type=checkbox] { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); cursor: pointer; flex: none; }
-  input[switch] { appearance: none; -webkit-appearance: none; width: 42px; height: 24px; border-radius: 12px; background: var(--track); position: relative; transition: background .15s; }
-  input[switch]::before { content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: #fff; transition: transform .15s; }
-  input[switch]:checked { background: var(--accent); }
-  input[switch]:checked::before { transform: translateX(18px); background: var(--ink); }
-  .switch-row { display: flex; gap: 12px; align-items: center; }
-  .switch-row label, .check { font-size: 14px; font-weight: 500; cursor: pointer; display: flex; gap: 10px; align-items: center; }
-  .grid-2 { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); }
-  .g3 { grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); }
-  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-  .full { grid-column: 1 / -1; }
-  .grow { flex: 1 1 14rem; }
-  .end { align-self: end; }
-  button { font: inherit; font-size: max(1rem, 1em); font-weight: 500; padding: 8px 16px; min-height: 42px; border-radius: 8px; border: 1px solid var(--edge); background: var(--card); color: var(--text); cursor: pointer; }
-  button:hover { border-color: var(--text); }
-  button.primary { background: var(--accent); color: var(--ink); border-color: var(--accent); }
-  button.primary:hover { filter: brightness(1.08); }
-  button.danger { color: var(--err); border-color: var(--err); }
-  button:disabled { opacity: .55; cursor: wait; }
-  .status { margin: 0; padding: 8px 12px; border-radius: 8px; border-left: 4px solid var(--accent); background: var(--soft); color: var(--text); font-size: 13px; overflow-wrap: anywhere; }
-  .status:empty { padding: 0; border: 0; }
-  /* the script replaces className with "ok" or "err" (or ""), so never rely on a second class */
-  .msg, p.ok, p.err { margin: 0; padding: 8px 12px; border-radius: 8px; font-size: 14px; overflow-wrap: anywhere; }
-  .msg:empty, p.ok:empty, p.err:empty { padding: 0; }
-  p.ok { color: var(--ok); background: var(--ok-bg); }
-  p.err { color: var(--err); background: var(--err-bg); }
-  p.ok::before { content: "\\2713\\00a0"; }
-  p.err::before { content: "\\26A0\\00a0"; }
-  @media (max-width: 520px) {
-    .wrap { padding: 0 12px 40px; }
-    .card, .auth-bar { padding: 16px 14px; }
-    .top nav { margin-left: 0; }
-    .row > button { flex: 1 1 auto; }
-  }
-  @media (pointer: coarse) { button, input[type=text], input[type=password], input[type=number] { min-height: 46px; } }
-  @media (prefers-reduced-motion: reduce) { input[switch], input[switch]::before { transition: none; } }
-  #sec-ble, #sec-mesh2, #sec-link, #sec-offline, #sec-ha { content-visibility: auto; contain-intrinsic-size: auto 320px; }
-  @supports not (content-visibility: auto) { #sec-ble, #sec-mesh2, #sec-link, #sec-offline, #sec-ha { contain: layout style paint; } }
-  footer.hint { text-align: center; margin: 16px 0 4px; }
+:root { color-scheme: light dark; --bg:#f3f5f9; --card:#fff; --text:#18202c; --muted:#556070; --line:#c9d1dc; --edge:#7a8595; --accent:#1457c8; --ink:#fff; --ok:#16692f; --ok-bg:#e7f6ec; --err:#b3261e; --err-bg:#fdecea; --warn:#6f3a00; --warn-bg:#fff3dc; --soft:#eef1f6; --track:#6f7a8b; --focus:#b54708; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg:#0e1319; --card:#161c25; --text:#e8edf4; --muted:#9ba8ba; --line:#364152; --edge:#66758a; --accent:#7db0ff; --ink:#0a1626; --ok:#6fd696; --ok-bg:#12281b; --err:#ff9a8f; --err-bg:#321816; --warn:#f5cd84; --warn-bg:#2a2110; --soft:#1d2530; --track:#7d8a9d; --focus:#ffb454; }
+}
+*{box-sizing:border-box}
+body{font:15px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;margin:0;background:var(--bg);color:var(--text);-webkit-text-size-adjust:100%}
+.wrap{max-width:52rem;margin:0 auto;padding:0 16px 48px}
+.top{position:sticky;top:0;z-index:20;display:grid;gap:8px;padding:10px 16px;margin:0 -16px 6px;background:var(--card);border-bottom:1px solid var(--line);box-shadow:0 2px 8px rgba(0,0,0,.05)}
+.top-row,.top-acts,.top nav,.row,.switch-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.top-acts{margin-left:auto}
+.brand{display:flex;align-items:center;gap:10px;font-size:1.1rem;font-weight:700;margin:0}
+.brand small{display:block;font-size:12px;font-weight:400;color:var(--muted)}
+.top nav a{color:var(--accent);font-size:12px;text-decoration:none;padding:3px 9px;border-radius:999px;border:1px solid var(--line);background:var(--soft)}
+.top nav a:hover{border-color:var(--accent)}
+svg{width:20px;height:20px;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.brand svg{width:32px;height:32px;padding:6px;border-radius:10px;background:var(--accent);color:var(--ink)}
+h1,h2{font-size:1.1rem;font-weight:650;margin:0 0 4px;display:flex;align-items:center;gap:8px}
+h1 svg,h2 svg{color:var(--accent)}
+p,label,legend{color:var(--text)}
+code{font-size:.9em;padding:1px 5px;border-radius:4px;background:var(--soft);overflow-wrap:anywhere}
+.hint{color:var(--muted);font-size:13px;margin:0 0 10px}
+.card{margin-top:14px;padding:16px;border-radius:14px;border:1px solid var(--line);background:var(--card);box-shadow:0 1px 2px rgba(0,0,0,.04)}
+.auth-bar{margin-top:14px;padding:14px 16px;border-radius:14px;border:2px solid var(--accent);background:var(--card)}
+.auth-bar[hidden],#toast[hidden]{display:none}
+.warn{font-size:13px;margin:4px 0 10px;padding:8px 12px;border-radius:8px;color:var(--warn);border:1px solid var(--warn);background:var(--warn-bg)}
+.badge{display:inline-flex;align-items:center;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid var(--line);background:var(--soft);color:var(--text)}
+.badge.ok{color:var(--ok);background:var(--ok-bg);border-color:var(--ok)}
+.badge.warn{color:var(--warn);background:var(--warn-bg);border-color:var(--warn)}
+.badge.err{color:var(--err);background:var(--err-bg);border-color:var(--err)}
+.tiles{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(10.5rem,1fr));margin-top:10px}
+.tile{padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--soft);display:grid;gap:4px;align-content:start}
+.tile b{font-size:12px;color:var(--muted);font-weight:600}
+.guide summary,.adv summary{cursor:pointer;font-weight:600;font-size:14px;list-style:none;display:flex;align-items:center;justify-content:space-between;gap:8px}
+.guide summary::after,.adv summary::after{content:"+";font-weight:700;color:var(--accent)}
+.guide[open] summary::after,.adv[open] summary::after{content:"-"}
+.guide-grid{margin-top:10px}
+.path-card{padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--soft);font-size:13px}
+.path-card h3{margin:0 0 6px;font-size:14px;color:var(--accent)}
+.path-card ol{margin:0;padding-left:18px;display:grid;gap:4px}
+.adv{border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:var(--soft)}
+.adv fieldset{border:0;padding:10px 0 0;background:transparent}
+form{display:grid;gap:12px}
+fieldset{display:grid;gap:10px;margin:0;padding:12px;min-width:0;border-radius:10px;border:1px solid var(--line);background:var(--soft)}
+legend{font-size:13px;font-weight:650;padding:0 6px}
+.field{display:grid;gap:4px;align-content:start;min-width:0;font-size:13px}
+.field-hint{color:var(--muted);font-size:12px}
+label{font-size:13px;font-weight:500}
+input[type=text],input[type=password],input[type=number],select,textarea{font:inherit;font-size:max(1rem,1em);width:100%;min-height:40px;padding:7px 10px;border:1px solid var(--edge);border-radius:8px;background:var(--card);color:var(--text)}
+.pw-wrap{position:relative;display:flex;align-items:center}
+.pw-wrap input{padding-right:42px}
+.pw-btn{position:absolute;right:4px;min-height:32px;min-width:34px;padding:2px 6px;border:0;background:transparent;color:var(--muted);font-size:14px}
+textarea{resize:vertical;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}
+input::placeholder,textarea::placeholder{color:var(--muted);opacity:1}
+input:hover,select:hover,textarea:hover{border-color:var(--text)}
+:is(input,select,textarea,button,a,summary):focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+input:user-invalid{border-color:var(--err)}
+input[type=checkbox]{width:18px;height:18px;margin:0;accent-color:var(--accent);cursor:pointer;flex:none}
+input[switch]{appearance:none;-webkit-appearance:none;width:42px;height:24px;border-radius:12px;background:var(--track);position:relative;transition:background .15s}
+input[switch]::before{content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;transition:transform .15s}
+input[switch]:checked{background:var(--accent)}
+input[switch]:checked::before{transform:translateX(18px);background:var(--ink)}
+.switch-row label,.check{font-size:14px;font-weight:500;cursor:pointer;display:flex;gap:10px;align-items:center}
+.grid-2{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(14.5rem,1fr))}
+.g3{grid-template-columns:repeat(auto-fit,minmax(10.5rem,1fr))}
+.full{grid-column:1 / -1}
+.grow{flex:1 1 14rem}
+.end{align-self:end}
+button{font:inherit;font-size:max(1rem,1em);font-weight:500;padding:7px 14px;min-height:40px;border-radius:8px;border:1px solid var(--edge);background:var(--card);color:var(--text);cursor:pointer}
+button.sm{font-size:12px;min-height:30px;padding:4px 10px;border-radius:999px}
+button:hover{border-color:var(--text)}
+button.primary{background:var(--accent);color:var(--ink);border-color:var(--accent)}
+button.primary:hover{filter:brightness(1.08)}
+button.danger{color:var(--err);border-color:var(--err)}
+button:disabled{opacity:.55;cursor:wait}
+.status{margin:0;padding:8px 12px;border-radius:8px;border-left:4px solid var(--accent);background:var(--soft);color:var(--text);font-size:13px;overflow-wrap:anywhere}
+.status:empty,.msg:empty,p.ok:empty,p.err:empty{padding:0;border:0}
+.msg,p.ok,p.err{margin:0;padding:8px 12px;border-radius:8px;font-size:14px;overflow-wrap:anywhere}
+p.ok{color:var(--ok);background:var(--ok-bg)}
+p.err{color:var(--err);background:var(--err-bg)}
+p.ok::before{content:"\\2713\\00a0"}
+p.err::before{content:"\\26A0\\00a0"}
+.toast{position:fixed;right:16px;bottom:16px;z-index:40;max-width:24rem;padding:10px 14px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--text);font-size:13px;box-shadow:0 6px 20px rgba(0,0,0,.18)}
+.toast.ok{border-color:var(--ok);color:var(--ok);background:var(--ok-bg)}
+.toast.err{border-color:var(--err);color:var(--err);background:var(--err-bg)}
+@media (max-width:520px){.wrap{padding:0 12px 40px}.top{margin:0 -12px 4px;padding:10px 12px}.card,.auth-bar{padding:14px}.top-acts{margin-left:0}.row>button{flex:1 1 auto}}
+@media (pointer:coarse){button,input[type=text],input[type=password],input[type=number]{min-height:44px}button.sm{min-height:34px}.pw-btn{min-height:38px}}
+@media (prefers-reduced-motion:reduce){input[switch],input[switch]::before{transition:none}}
+#sec-ble,#sec-mesh2,#sec-link,#sec-offline,#sec-ha{content-visibility:auto;contain-intrinsic-size:auto 320px}
+@supports not (content-visibility:auto){#sec-ble,#sec-mesh2,#sec-link,#sec-offline,#sec-ha{contain:layout style paint}}
+footer.hint{text-align:center;margin:16px 0 4px}
 </style>
 </head>
 <body>
 <div class="wrap">
 <header class="top">
-  <p class="brand"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="2.5"/><path d="M12 3v6.5M12 14.5V21M3.5 8l6.3 3.6M14.2 12.4l6.3 3.6M20.5 8l-6.3 3.6M9.8 12.4L3.5 16"/></svg><span>Xiaomi Hub 管理<small>身份 · Mesh · 蓝牙网关 · Home Assistant</small></span></p>
-  <nav aria-label="页面分区">
-    <a href="#sec-identity">身份</a>
-    <a href="#sec-mesh">Mesh</a>
-    <a href="#sec-ble">蓝牙网关</a>
-    <a href="#sec-mesh2">Mesh 2.0</a>
-    <a href="#sec-link">UniHome Link</a>
-    <a href="#sec-offline">离线模式</a>
-    <a href="#sec-ha">HA MQTT</a>
-  </nav>
+<div class="top-row">
+<p class="brand"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="2.5"/><path d="M12 3v6.5M12 14.5V21M3.5 8l6.3 3.6M14.2 12.4l6.3 3.6M20.5 8l-6.3 3.6M9.8 12.4L3.5 16"/></svg><span>Xiaomi Hub 管理<small>身份 · Mesh · 蓝牙网关 · HA</small></span></p>
+<div class="top-acts">
+<span id="hdr-role" class="badge warn">加载中</span>
+<span id="hdr-auth" class="badge">未解锁</span>
+<button type="button" id="logout-btn" class="sm" hidden>退出会话</button>
+<button type="button" id="geek-btn" class="sm">打开极客版 (:18086)</button>
+</div>
+</div>
+<nav aria-label="页面分区">
+<a href="#sec-identity">身份</a><a href="#sec-mesh">Mesh</a><a href="#sec-ble">蓝牙网关</a><a href="#sec-mesh2">Mesh 2.0</a><a href="#sec-link">UniHome Link</a><a href="#sec-offline">离线模式</a><a href="#sec-ha">HA MQTT</a>
+</nav>
 </header>
 
+<section class="card" id="health-strip" aria-labelledby="health-heading">
+<div class="top-row"><h2 id="health-heading">运行总览</h2><div class="top-acts"><button type="button" id="diag-copy" class="sm">复制诊断摘要</button></div></div>
+<div class="tiles">
+<div class="tile"><b>中枢角色与主网关</b><span id="tile-role" class="badge warn">加载中</span><span class="field-hint" id="tile-role-sub"></span></div>
+<div class="tile"><b>身份与云状态</b><span id="tile-id" class="badge warn">加载中</span><span class="field-hint" id="tile-id-sub"></span></div>
+<div class="tile"><b>BLE / Mesh 设备与扫描源</b><span id="tile-ble" class="badge warn">加载中</span><span class="field-hint" id="tile-ble-sub"></span></div>
+<div class="tile"><b>Home Assistant 联动</b><span id="tile-ha" class="badge warn">加载中</span><span class="field-hint" id="tile-ha-sub"></span></div>
+</div>
+</section>
+
+<details class="card guide" id="guide-box">
+<summary>快速部署向导（Path A 扫码/纯离线主中枢 vs Path B 闲置小米路由器主备容灾）</summary>
+<div class="grid-2 guide-grid">
+<div class="path-card"><h3>Path A：扫码 / 纯离线主中枢</h3><ol><li>无硬件主中枢时在 <a href="#sec-offline">离线模式</a> 开启纯离线与独立升主。</li><li>扫码一次性拉取密钥（用后即焚）或导入 JSON/BindKey。</li><li>在 <a href="#sec-ha">HA MQTT</a> 或 <a href="#sec-link">UniHome Link</a> 本地直连。</li></ol></div>
+<div class="path-card"><h3>Path B：闲置小米路由器主备容灾</h3><ol><li>家有现网主中枢时在 <a href="#sec-identity">填写身份</a> 导入备用路由 DID/密钥。</li><li>蓝牙网关保持 <code>auto</code> 模式，主中枢在线时作从扫描源。</li><li>主中枢离线时自动升主接管，回归后自动交还。</li></ol></div>
+</div>
+</details>
+
 <section class="auth-bar" id="auth-box" hidden aria-labelledby="auth-heading">
-  <h2 id="auth-heading"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>管理密码解锁</h2>
-  <p class="hint">通过局域网或容器端口映射保存配置时，需先用管理密码解锁当前标签页（默认见 hub.yaml <code>identity.default_admin_password</code>）。</p>
-  <form id="auth-form" method="POST" aria-labelledby="auth-heading">
-    <div class="row">
-      <div class="field grow">
-        <label for="auth-pwd">管理密码</label>
-        <input id="auth-pwd" name="admin_password" type="password" autocomplete="current-password" required>
-      </div>
-      <button class="primary end" type="submit" id="auth-btn">解锁</button>
-    </div>
-    <p id="auth-msg" class="msg" role="status" aria-live="polite"></p>
-  </form>
+<h2 id="auth-heading">管理密码解锁</h2>
+<p class="hint">跨网段保存配置需先用管理密码解锁当前标签页（默认见 hub.yaml <code>identity.default_admin_password</code>）。</p>
+<form id="auth-form" method="POST" aria-labelledby="auth-heading">
+<div class="row">
+<div class="field grow"><label for="auth-pwd">管理密码</label><div class="pw-wrap"><input id="auth-pwd" name="admin_password" type="password" autocomplete="current-password" required><button type="button" class="pw-btn" id="pw-auth" data-pw="auth-pwd" aria-label="显示密码">👁</button></div></div>
+<button class="primary end" type="submit" id="auth-btn">解锁</button>
+</div>
+<p id="auth-msg" class="msg" role="status" aria-live="polite"></p>
+</form>
 </section>
 
 <section class="card" id="sec-identity" aria-labelledby="identity-heading">
-  <h1 id="identity-heading"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="11" r="2"/><path d="M14 10h4M14 14h4M6.5 16c.6-1.3 4.4-1.3 5 0"/></svg>填写身份</h1>
-  <p class="hint">本机 miio_client 的身份，只写入本机 sidecar 的身份槽，供 ot_service 的 <code>request_dinfo</code> 读取。密钥不会在页面中回显。</p>
-  <p class="warn">请填写独立备用路由器的身份，切勿填写正在服役的主路由 DID / 密钥。</p>
-  <form id="f" action="/api/save" method="POST" aria-labelledby="identity-heading">
-    <div class="grid-2">
-      <div class="field"><label for="id-did">DID</label><input id="id-did" name="did" type="text" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="备用路由的 DID（勿填生产主路由 DID）"></div>
-      <div class="field"><label for="id-mac">WAN MAC</label><input id="id-mac" name="mac" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="aa:bb:cc:dd:ee:ff"></div>
-      <div class="field"><label for="id-model">型号</label><input id="id-model" name="model" type="text" value="xiaomi.router.rd08" autocorrect="off" autocapitalize="none" spellcheck="false"></div>
-      <div class="field"><label for="id-vendor">厂商</label><input id="id-vendor" name="vendor" type="text" value="xiaomi" autocorrect="off" autocapitalize="none" spellcheck="false"></div>
-      <div class="field full"><label for="id-source-host">来源主机</label><input id="id-source-host" name="source_host" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="备用路由 IP（勿填生产主路由 IP）"></div>
-    </div>
-    <fieldset>
-      <legend>密钥与口令</legend>
-      <div class="grid-2">
-        <div class="field"><label for="id-miot-key">miot_key（出厂密钥）</label><input id="id-miot-key" name="miot_key" type="password" autocomplete="new-password" aria-describedby="id-miot-key-hint"><span id="id-miot-key-hint" class="field-hint">留空则保持原值。</span></div>
-        <div class="field"><label for="id-token">token</label><input id="id-token" name="token" type="password" autocomplete="new-password" aria-describedby="id-token-hint"><span id="id-token-hint" class="field-hint">留空则保持原值。</span></div>
-        <div class="field full"><label for="id-luci-pwd">管理密码</label><input id="id-luci-pwd" name="luci_password" type="password" autocomplete="new-password" aria-describedby="id-luci-pwd-hint"><span id="id-luci-pwd-hint" class="field-hint">米家绑定时填写此项；留空则保持原值；默认值见 hub.yaml 的 <code>identity.default_admin_password</code>。</span></div>
-      </div>
-    </fieldset>
-    <div class="row"><label class="check" for="id-bound"><input id="id-bound" name="bound" type="checkbox"> 已绑定米家</label></div>
-    <p class="status" id="flags"></p>
-    <fieldset id="sec-mesh">
-      <legend>Mesh 角色</legend>
-      <p class="status" id="mesh-flags"></p>
-      <div class="row"><button type="button" id="mesh-reset" class="danger">重置 Mesh</button></div>
-    </fieldset>
-    <div class="row">
-      <button class="primary" type="submit" id="id-save">写入 identity/current</button>
-      <button type="button" id="reload">重新载入</button>
-      <button type="button" id="show-auth">管理解锁</button>
-    </div>
-    <p id="msg" class="msg" role="status" aria-live="polite"></p>
-  </form>
+<h1 id="identity-heading">填写身份</h1>
+<p class="hint">写入 <code>identity/current</code> 供 <code>request_dinfo</code> 读取，密钥绝不在网页回显。</p>
+<p class="warn">请填写独立备用路由器的身份，切勿填写正在服役的主路由 DID / 密钥。</p>
+<form id="f" action="/api/save" method="POST" aria-labelledby="identity-heading">
+<div class="grid-2">
+<div class="field"><label for="id-did">DID</label><input id="id-did" name="did" type="text" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="备用路由 DID"></div>
+<div class="field"><label for="id-mac">WAN MAC</label><input id="id-mac" name="mac" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="aa:bb:cc:dd:ee:ff"></div>
+<div class="field"><label for="id-model">型号</label><input id="id-model" name="model" type="text" value="xiaomi.router.rd08" autocorrect="off" autocapitalize="none" spellcheck="false"></div>
+<div class="field"><label for="id-vendor">厂商</label><input id="id-vendor" name="vendor" type="text" value="xiaomi" autocorrect="off" autocapitalize="none" spellcheck="false"></div>
+<div class="field full"><label for="id-source-host">来源主机</label><input id="id-source-host" name="source_host" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="备用路由 IP"></div>
+</div>
+<fieldset><legend>密钥与口令</legend>
+<div class="grid-2">
+<div class="field"><label for="id-miot-key">miot_key（出厂密钥）</label><div class="pw-wrap"><input id="id-miot-key" name="miot_key" type="password" autocomplete="new-password" aria-describedby="id-miot-key-hint"><button type="button" class="pw-btn" id="pw-key" data-pw="id-miot-key" aria-label="显示密码">👁</button></div><span id="id-miot-key-hint" class="field-hint">留空保持原值。</span></div>
+<div class="field"><label for="id-token">token</label><div class="pw-wrap"><input id="id-token" name="token" type="password" autocomplete="new-password" aria-describedby="id-token-hint"><button type="button" class="pw-btn" id="pw-tok" data-pw="id-token" aria-label="显示密码">👁</button></div><span id="id-token-hint" class="field-hint">留空保持原值。</span></div>
+<div class="field full"><label for="id-luci-pwd">管理密码</label><div class="pw-wrap"><input id="id-luci-pwd" name="luci_password" type="password" autocomplete="new-password" aria-describedby="id-luci-pwd-hint"><button type="button" class="pw-btn" id="pw-luci" data-pw="id-luci-pwd" aria-label="显示密码">👁</button></div><span id="id-luci-pwd-hint" class="field-hint">留空保持原值；默认见 hub.yaml <code>identity.default_admin_password</code>。</span></div>
+</div></fieldset>
+<div class="row"><label class="check" for="id-bound"><input id="id-bound" name="bound" type="checkbox"> 已绑定米家</label></div>
+<p class="status" id="flags"></p>
+<fieldset id="sec-mesh"><legend>Mesh 角色</legend><p class="status" id="mesh-flags"></p><div class="row"><button type="button" id="mesh-reset" class="danger">重置 Mesh</button></div></fieldset>
+<div class="row"><button class="primary" type="submit" id="id-save">写入 identity/current</button><button type="button" id="reload">重新载入</button><button type="button" id="show-auth">管理解锁</button></div>
+<p id="msg" class="msg" role="status" aria-live="polite"></p>
+</form>
 </section>
 
 <section class="card" id="sec-ble" aria-labelledby="ble-heading">
-  <h2 id="ble-heading"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M7 7l10 10-5 4V3l5 4L7 17"/></svg>蓝牙网关与 BLE Mesh 1.0 / 2.0</h2>
-  <p class="hint">保存后实时生效，无需重启容器；只写入 <code>data/local/ble-gateway.json</code>，不改写 <code>hub.yaml</code>。普通蓝牙广播补盲默认开启，BLE Mesh 代理与代配网默认关闭。</p>
-  <form id="ble-form" action="/api/ble-gateway" method="POST" aria-labelledby="ble-heading">
-    <div class="switch-row">
-      <input id="ble-enabled" name="enabled" type="checkbox" switch checked>
-      <label for="ble-enabled">启用普通蓝牙广播网关（MiBeacon 传感器补盲，默认开启）</label>
-    </div>
-    <fieldset>
-      <legend>运行角色与分布式蓝牙源（本机蓝牙 + ESP32 代理池）</legend>
-      <div class="field">
-        <label for="ble-gw-mode">运行模式（中枢从网关 / 平行直连）</label>
-        <select id="ble-gw-mode" name="gateway_mode" aria-describedby="ble-gw-mode-hint">
-          <option value="auto">自动协同（检测到小米中枢即作从网关，离线自动切平行直连）</option>
-          <option value="central_slave">强制中枢从网关（由主中枢统一调度 Mesh 与上报米家）</option>
-          <option value="parallel">强制平行直连（独立运行，直接服务 HA / UniHome）</option>
-        </select>
-        <span id="ble-gw-mode-hint" class="field-hint">自动模式下连上主中枢 :18883 时会将所有本机与 ESP32 探头收到的事件同步至主中枢；主中枢离线自动交由本地 HA/UniHome 直控。</span>
-      </div>
-      <div class="switch-row">
-        <input id="ble-local-en" name="local_ble_enabled" type="checkbox" switch checked>
-        <label for="ble-local-en">使用本机 / 盒子自带蓝牙</label>
-      </div>
-      <div class="switch-row">
-        <input id="esp-enabled" name="esphome_enabled" type="checkbox" switch checked>
-        <label for="esp-enabled">接入 ESPHome ESP32 蓝牙代理池（扩展全屋从网关触角）</label>
-      </div>
-      <div class="field">
-        <label for="esp-proxies">ESP32 蓝牙代理列表（每行一个：host[:port][,noise_psk[,名称]]）</label>
-        <textarea id="esp-proxies" name="esphome_proxies_text" rows="3" maxlength="4096" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="esp-proxies-hint" placeholder="10.0.0.51:6053,base64psk==,客厅探头"></textarea>
-        <span id="esp-proxies-hint" class="field-hint">支持多个 ESP32 bluetooth_proxy 节点；无密或留空 PSK 则明文连接，已保存 PSK 显示为 ***（留 *** 保持不变）。</span>
-      </div>
-    </fieldset>
-    <fieldset>
-      <legend>普通蓝牙（MiBeacon）参数</legend>
-      <div class="grid-2 g3">
-        <div class="field">
-          <label for="ble-rssi">最小信号阈值 RSSI (dBm)</label>
-          <input id="ble-rssi" name="rssi_min" type="number" inputmode="numeric" min="-120" max="-30" step="1" value="-95" aria-describedby="ble-rssi-hint" required>
-          <span id="ble-rssi-hint" class="field-hint">范围 -120 ~ -30，默认 -95</span>
-        </div>
-        <div class="field">
-          <label for="ble-ka">心跳间隔 (秒)</label>
-          <input id="ble-ka" name="keepalive_s" type="number" inputmode="numeric" min="30" max="600" step="1" value="60" aria-describedby="ble-ka-hint" required>
-          <span id="ble-ka-hint" class="field-hint">范围 30 ~ 600，默认 60</span>
-        </div>
-        <div class="field">
-          <label for="ble-off">离线超时 (秒)</label>
-          <input id="ble-off" name="offline_s" type="number" inputmode="numeric" min="300" max="7200" step="1" value="7200" aria-describedby="ble-off-hint" required>
-          <span id="ble-off-hint" class="field-hint">范围 300 ~ 7200，默认 7200</span>
-        </div>
-      </div>
-    </fieldset>
-
-    <div id="sec-mesh2" class="switch-row">
-      <input id="mesh-enabled" name="mesh_enabled" type="checkbox" switch>
-      <label for="mesh-enabled">启用 BLE Mesh 1.0 / 2.0 代理通道（实验性 GATT Proxy 0x1828，默认关闭）</label>
-    </div>
-    <p class="warn">默认关闭。开启后将向云端拉取本家 Mesh NetKey/AppKey（仅驻内存、绝不落盘），按 <code>k3(NetKey)</code> 校验本家网络后经 GATT Proxy 长连一台常供电节点，并自动映射子设备与 MIoT/SIG 控制指令。注意：多数 Mesh 设备仅支持单 GATT 连接槽，家里已有硬件小米中枢路由时建议保持关闭。</p>
-    <fieldset>
-      <legend>BLE Mesh 1.0 / 2.0 代理参数</legend>
-      <div class="grid-2">
-        <div class="field">
-          <label for="mesh-rssi">代理节点最小信号阈值 RSSI (dBm)</label>
-          <input id="mesh-rssi" name="mesh_proxy_rssi_min" type="number" inputmode="numeric" min="-110" max="-30" step="1" value="-85" aria-describedby="mesh-rssi-hint" required>
-          <span id="mesh-rssi-hint" class="field-hint">范围 -110 ~ -30，默认 -85</span>
-        </div>
-        <div class="field">
-          <label for="mesh-reconn">代理重连间隔 (秒)</label>
-          <input id="mesh-reconn" name="mesh_reconnect_s" type="number" inputmode="numeric" min="10" max="300" step="1" value="30" aria-describedby="mesh-reconn-hint" required>
-          <span id="mesh-reconn-hint" class="field-hint">范围 10 ~ 300，默认 30</span>
-        </div>
-      </div>
-      <div class="field">
-        <label for="mesh-filter">指定代理节点过滤（可选）</label>
-        <input id="mesh-filter" name="mesh_proxy_filter" type="text" maxlength="64" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="mesh-filter-hint" placeholder="留空自动选择信号最强的本家 0x1828 代理节点">
-        <span id="mesh-filter-hint" class="field-hint">可填代理设备名称或本地标识子串（最多 64 字符），留空自动选择。</span>
-      </div>
-      <div class="switch-row">
-        <input id="mesh-prov-enabled" name="mesh_prov_enabled" type="checkbox" switch>
-        <label for="mesh-prov-enabled">允许网关代理新 Mesh 设备入网（实验性 0xFE95 GATT 安全配网，默认关闭）</label>
-      </div>
-      <p class="field-hint">需同时开启 BLE Mesh 代理通道。支持标准 GATT 安全认证（pb_type=2）的 Mesh 1.0/2.0 灯具与开关；macOS 不支持纯广播 PSK 配网（pb_type=1）。家里已有硬件中枢时建议保持关闭。</p>
-    </fieldset>
-
-    <p class="status" id="ble-status" role="status" aria-live="polite"></p>
-    <p class="status" id="mesh-status" role="status" aria-live="polite"></p>
-    <div class="row">
-      <button class="primary" type="submit" id="ble-save">保存蓝牙配置</button>
-      <button type="button" id="ble-reload">刷新蓝牙状态</button>
-    </div>
-    <p id="ble-msg" class="msg" role="status" aria-live="polite"></p>
-  </form>
+<h2 id="ble-heading">蓝牙网关与 BLE Mesh 1.0 / 2.0</h2>
+<p class="hint">保存后热生效（<code>data/local/ble-gateway.json</code>）。普通蓝牙默认开启，Mesh 代理默认关闭。</p>
+<form id="ble-form" action="/api/ble-gateway" method="POST" aria-labelledby="ble-heading">
+<div class="switch-row"><input id="ble-enabled" name="enabled" type="checkbox" switch checked><label for="ble-enabled">启用普通蓝牙广播网关（MiBeacon 传感器补盲，默认开启）</label></div>
+<fieldset><legend>运行角色与分布式蓝牙源（本机蓝牙 + ESP32 代理池）</legend>
+<div class="field"><label for="ble-gw-mode">运行模式（中枢从网关 / 平行直连）</label><select id="ble-gw-mode" name="gateway_mode" aria-describedby="ble-gw-mode-hint"><option value="auto">自动协同（检测到小米中枢即作从网关，离线自动切平行直连）</option><option value="central_slave">强制中枢从网关（由主中枢统一调度上报）</option><option value="parallel">强制平行直连（直接服务 HA / UniHome）</option></select><span id="ble-gw-mode-hint" class="field-hint">auto 连上主中枢 :18883 时同步本机与 ESP32 事件；离线交由本地直控。</span></div>
+<div class="switch-row"><input id="ble-local-en" name="local_ble_enabled" type="checkbox" switch checked><label for="ble-local-en">使用本机 / 盒子自带蓝牙</label></div>
+<div class="switch-row"><input id="esp-enabled" name="esphome_enabled" type="checkbox" switch checked><label for="esp-enabled">接入 ESPHome ESP32 蓝牙代理池</label></div>
+<div class="field"><label for="esp-proxies">ESP32 蓝牙代理列表（每行：host[:port][,noise_psk[,名称]]）</label><textarea id="esp-proxies" name="esphome_proxies_text" rows="3" maxlength="4096" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="esp-proxies-hint" placeholder="10.0.0.51:6053,base64psk==,客厅探头"></textarea><span id="esp-proxies-hint" class="field-hint">留空 PSK 明文连接，已存 PSK 显示 ***（留 *** 不变）。</span></div>
+</fieldset>
+<details class="adv" id="ble-adv"><summary>高级射频与轮询参数（RSSI / 心跳 / 离线超时）</summary>
+<fieldset><div class="grid-2 g3">
+<div class="field"><label for="ble-rssi">最小信号阈值 RSSI (dBm)</label><input id="ble-rssi" name="rssi_min" type="number" inputmode="numeric" min="-120" max="-30" step="1" value="-95" aria-describedby="ble-rssi-hint" required><span id="ble-rssi-hint" class="field-hint">-120 ~ -30，默认 -95</span></div>
+<div class="field"><label for="ble-ka">心跳间隔 (秒)</label><input id="ble-ka" name="keepalive_s" type="number" inputmode="numeric" min="30" max="600" step="1" value="60" aria-describedby="ble-ka-hint" required><span id="ble-ka-hint" class="field-hint">30 ~ 600，默认 60</span></div>
+<div class="field"><label for="ble-off">离线超时 (秒)</label><input id="ble-off" name="offline_s" type="number" inputmode="numeric" min="300" max="7200" step="1" value="7200" aria-describedby="ble-off-hint" required><span id="ble-off-hint" class="field-hint">300 ~ 7200，默认 7200</span></div>
+</div></fieldset>
+</details>
+<div id="sec-mesh2" class="switch-row"><input id="mesh-enabled" name="mesh_enabled" type="checkbox" switch><label for="mesh-enabled">启用 BLE Mesh 1.0 / 2.0 代理通道（GATT Proxy 0x1828，默认关闭）</label></div>
+<p class="warn">默认关闭。按 <code>k3(NetKey)</code> 校验本家网络并长连代理节点控制子设备。已有硬件小米中枢时建议保持关闭。</p>
+<details class="adv" id="mesh-adv"><summary>高级 Mesh 代理与代配网参数（RSSI / 重连 / 过滤 / 0xFE95 入网）</summary>
+<fieldset><div class="grid-2">
+<div class="field"><label for="mesh-rssi">代理最小信号 RSSI (dBm)</label><input id="mesh-rssi" name="mesh_proxy_rssi_min" type="number" inputmode="numeric" min="-110" max="-30" step="1" value="-85" aria-describedby="mesh-rssi-hint" required><span id="mesh-rssi-hint" class="field-hint">-110 ~ -30，默认 -85</span></div>
+<div class="field"><label for="mesh-reconn">重连间隔 (秒)</label><input id="mesh-reconn" name="mesh_reconnect_s" type="number" inputmode="numeric" min="10" max="300" step="1" value="30" aria-describedby="mesh-reconn-hint" required><span id="mesh-reconn-hint" class="field-hint">10 ~ 300，默认 30</span></div>
+</div>
+<div class="field"><label for="mesh-filter">指定代理节点过滤（可选）</label><input id="mesh-filter" name="mesh_proxy_filter" type="text" maxlength="64" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="mesh-filter-hint" placeholder="留空自动选择最强 0x1828 代理"><span id="mesh-filter-hint" class="field-hint">名称或标识子串，最多 64 字符。</span></div>
+<div class="switch-row"><input id="mesh-prov-enabled" name="mesh_prov_enabled" type="checkbox" switch><label for="mesh-prov-enabled">允许代理新 Mesh 设备入网（0xFE95 GATT 安全配网）</label></div>
+</fieldset>
+</details>
+<p class="status" id="ble-status" role="status" aria-live="polite"></p>
+<p class="status" id="mesh-status" role="status" aria-live="polite"></p>
+<div class="row"><button class="primary" type="submit" id="ble-save">保存蓝牙配置</button><button type="button" id="ble-reload">刷新蓝牙状态</button></div>
+<p id="ble-msg" class="msg" role="status" aria-live="polite"></p>
+</form>
 </section>
 
 <section class="card" id="sec-link" aria-labelledby="link-heading">
-  <h2 id="link-heading"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>UniHome Link 本地直连（link-tcp / Unix Socket）</h2>
-  <p class="hint">原生二进制长连接通道（v1），供 UniHome / Home Assistant 无需安装额外中间件、不经过 MQTT Broker 亚毫秒级直连同步 BLE / BLE Mesh 2.0 设备与反向控制。</p>
-  <form id="link-form" action="/api/unihome-link" method="POST" aria-labelledby="link-heading">
-    <div class="switch-row">
-      <input id="link-enabled" name="enabled" type="checkbox" switch>
-      <label for="link-enabled">启用 UniHome Link 服务（TCP 18089 / Unix Socket）</label>
-    </div>
-    <fieldset>
-      <legend>监听与传输参数</legend>
-      <div class="grid-2">
-        <div class="field">
-          <label for="link-host">TCP 监听地址</label>
-          <input id="link-host" name="host" type="text" maxlength="253" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="link-host-hint" placeholder="0.0.0.0 或 127.0.0.1">
-          <span id="link-host-hint" class="field-hint">容器端口映射推荐 <code>0.0.0.0</code>；宿主机直跑可用 <code>127.0.0.1</code>。</span>
-        </div>
-        <div class="field">
-          <label for="link-port">TCP 端口</label>
-          <input id="link-port" name="tcp_port" type="number" inputmode="numeric" min="0" max="65535" step="1" value="18089" aria-describedby="link-port-hint" required>
-          <span id="link-port-hint" class="field-hint">默认 <code>18089</code>，填 <code>0</code> 关闭 TCP 监听。</span>
-        </div>
-        <div class="field">
-          <label for="link-sock">Unix Socket 路径（可选）</label>
-          <input id="link-sock" name="socket_path" type="text" maxlength="103" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="link-sock-hint" placeholder="/tmp/xiaomihub/link.sock">
-          <span id="link-sock-hint" class="field-hint">同机零开销通道；留空则关闭 Unix Socket。</span>
-        </div>
-        <div class="field">
-          <label for="link-key">共享密钥（可选，留空保持原值）</label>
-          <input id="link-key" name="key" type="password" maxlength="256" autocomplete="new-password" aria-describedby="link-key-hint">
-          <span id="link-key-hint" class="field-hint">HMAC-SHA256 双向认证密钥，以 0600 权限本地保存。</span>
-        </div>
-      </div>
-      <div class="switch-row">
-        <input id="link-unix-auth" name="require_auth_on_unix" type="checkbox" switch>
-        <label for="link-unix-auth">Unix Socket 同样要求共享密钥认证</label>
-      </div>
-      <div class="switch-row">
-        <input id="link-clear-key" name="clear_key" type="checkbox">
-        <label for="link-clear-key">保存时清除已保存的共享密钥（恢复无密钥模式）</label>
-      </div>
-    </fieldset>
-    <p class="status" id="link-status" role="status" aria-live="polite"></p>
-    <div class="row">
-      <button class="primary" type="submit" id="link-save">保存 Link 配置</button>
-      <button type="button" id="link-reload">刷新 Link 状态</button>
-    </div>
-    <p id="link-msg" class="msg" role="status" aria-live="polite"></p>
-  </form>
+<h2 id="link-heading">UniHome Link 本地直连（link-tcp / Unix Socket）</h2>
+<p class="hint">原生二进制长连接（v1），供 UniHome / HA 免 Broker 亚毫秒级同步 BLE / Mesh 2.0 设备。</p>
+<form id="link-form" action="/api/unihome-link" method="POST" aria-labelledby="link-heading">
+<div class="switch-row"><input id="link-enabled" name="enabled" type="checkbox" switch><label for="link-enabled">启用 UniHome Link 服务（TCP 18089 / Unix Socket）</label></div>
+<fieldset><legend>监听与传输参数</legend>
+<div class="grid-2">
+<div class="field"><label for="link-host">TCP 监听地址</label><input id="link-host" name="host" type="text" maxlength="253" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="link-host-hint" placeholder="0.0.0.0 或 127.0.0.1"><span id="link-host-hint" class="field-hint">容器推荐 <code>0.0.0.0</code>；宿主机可用 <code>127.0.0.1</code>。</span></div>
+<div class="field"><label for="link-port">TCP 端口</label><input id="link-port" name="tcp_port" type="number" inputmode="numeric" min="0" max="65535" step="1" value="18089" aria-describedby="link-port-hint" required><span id="link-port-hint" class="field-hint">默认 18089，填 0 关闭 TCP。</span></div>
+<div class="field"><label for="link-sock">Unix Socket 路径（可选）</label><input id="link-sock" name="socket_path" type="text" maxlength="103" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="link-sock-hint" placeholder="/tmp/xiaomihub/link.sock"><span id="link-sock-hint" class="field-hint">留空关闭 Unix Socket。</span></div>
+<div class="field"><label for="link-key">共享密钥（留空保持原值）</label><div class="pw-wrap"><input id="link-key" name="key" type="password" maxlength="256" autocomplete="new-password" aria-describedby="link-key-hint"><button type="button" class="pw-btn" id="pw-link" data-pw="link-key" aria-label="显示密码">👁</button></div><span id="link-key-hint" class="field-hint">HMAC-SHA256 认证密钥，0600 保存。</span></div>
+</div>
+<div class="switch-row"><input id="link-unix-auth" name="require_auth_on_unix" type="checkbox" switch><label for="link-unix-auth">Unix Socket 同样要求共享密钥认证</label></div>
+<div class="switch-row"><input id="link-clear-key" name="clear_key" type="checkbox"><label for="link-clear-key">保存时清除共享密钥（恢复无密钥模式）</label></div>
+</fieldset>
+<p class="status" id="link-status" role="status" aria-live="polite"></p>
+<div class="row"><button class="primary" type="submit" id="link-save">保存 Link 配置</button><button type="button" id="link-reload">刷新 Link 状态</button></div>
+<p id="link-msg" class="msg" role="status" aria-live="polite"></p>
+</form>
 </section>
 
 <section class="card" id="sec-ha" aria-labelledby="ha-heading">
-  <h2 id="ha-heading"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 11l8-7 8 7v8a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1z"/></svg>Home Assistant 本地直连（MQTT 自动发现）</h2>
-  <p class="hint">可选开启。将本机解密后的米家蓝牙传感器/无线开关事件在局域网内 &lt;5ms 直接推送到 Home Assistant（支持 MQTT Auto-Discovery 自动建实体与 BLE Mesh 2.0 本地反向控制），断外网同样可用。默认关闭（零线程、零连接）。</p>
-  <form id="ha-form" action="/api/ha-bridge" method="POST" aria-labelledby="ha-heading">
-    <div class="switch-row">
-      <input id="ha-enabled" name="enabled" type="checkbox" switch>
-      <label for="ha-enabled">启用 Home Assistant MQTT 自动发现与本地直控桥接（默认关闭）</label>
-    </div>
-    <fieldset>
-      <legend>MQTT Broker 连接参数</legend>
-      <div class="grid-2">
-        <div class="field">
-          <label for="ha-host">Broker 地址</label>
-          <input id="ha-host" name="host" type="text" maxlength="253" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="ha-host-hint" placeholder="例如 192.168.1.10 或 core-mosquitto">
-          <span id="ha-host-hint" class="field-hint">Home Assistant 中 Mosquitto 的 IP 或主机名。</span>
-        </div>
-        <div class="field">
-          <label for="ha-port">端口</label>
-          <input id="ha-port" name="port" type="number" inputmode="numeric" min="1" max="65535" step="1" value="1883" aria-describedby="ha-port-hint" required>
-          <span id="ha-port-hint" class="field-hint">默认 1883（TLS 常为 8883）。</span>
-        </div>
-        <div class="field">
-          <label for="ha-user">用户名（可选）</label>
-          <input id="ha-user" name="username" type="text" maxlength="128" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false">
-        </div>
-        <div class="field">
-          <label for="ha-pass">密码（留空保持原值）</label>
-          <input id="ha-pass" name="password" type="password" maxlength="256" autocomplete="new-password" aria-describedby="ha-pass-hint">
-          <span id="ha-pass-hint" class="field-hint">以 0600 权限本地保存，绝不回显到网页。</span>
-        </div>
-      </div>
-      <div class="switch-row">
-        <input id="ha-tls" name="tls" type="checkbox" switch>
-        <label for="ha-tls">启用 TLS 加密连接</label>
-      </div>
-    </fieldset>
-    <fieldset>
-      <legend>自动发现与控制主题前缀</legend>
-      <div class="grid-2">
-        <div class="field">
-          <label for="ha-disc">HA Discovery 前缀</label>
-          <input id="ha-disc" name="discovery_prefix" type="text" maxlength="64" value="homeassistant" pattern="[A-Za-z0-9_-]{1,64}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" required>
-        </div>
-        <div class="field">
-          <label for="ha-topic">状态与 Mesh 控制前缀</label>
-          <input id="ha-topic" name="topic_prefix" type="text" maxlength="64" value="xiaomihub" pattern="[A-Za-z0-9_-]{1,64}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" required>
-        </div>
-      </div>
-    </fieldset>
-    <p class="status" id="ha-status" role="status" aria-live="polite"></p>
-    <div class="row">
-      <button class="primary" type="submit" id="ha-save">保存 HA 桥接配置</button>
-      <button type="button" id="ha-reload">刷新 HA 状态</button>
-    </div>
-    <p id="ha-msg" class="msg" role="status" aria-live="polite"></p>
-  </form>
+<h2 id="ha-heading">Home Assistant 本地直连（MQTT 自动发现）</h2>
+<p class="hint">将本机蓝牙/开关事件推送到 HA（Auto-Discovery 与 Mesh 2.0 控制），默认关闭。</p>
+<form id="ha-form" action="/api/ha-bridge" method="POST" aria-labelledby="ha-heading">
+<div class="switch-row"><input id="ha-enabled" name="enabled" type="checkbox" switch><label for="ha-enabled">启用 Home Assistant MQTT 自动发现与本地直控桥接</label></div>
+<fieldset><legend>MQTT Broker 连接参数</legend>
+<div class="grid-2">
+<div class="field"><label for="ha-host">Broker 地址</label><input id="ha-host" name="host" type="text" maxlength="253" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="ha-host-hint" placeholder="192.168.1.10 或 core-mosquitto"><span id="ha-host-hint" class="field-hint">Mosquitto IP 或主机名。</span></div>
+<div class="field"><label for="ha-port">端口</label><input id="ha-port" name="port" type="number" inputmode="numeric" min="1" max="65535" step="1" value="1883" aria-describedby="ha-port-hint" required><span id="ha-port-hint" class="field-hint">默认 1883（TLS 8883）。</span></div>
+<div class="field"><label for="ha-user">用户名（可选）</label><input id="ha-user" name="username" type="text" maxlength="128" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false"></div>
+<div class="field"><label for="ha-pass">密码（留空保持原值）</label><div class="pw-wrap"><input id="ha-pass" name="password" type="password" maxlength="256" autocomplete="new-password" aria-describedby="ha-pass-hint"><button type="button" class="pw-btn" id="pw-ha" data-pw="ha-pass" aria-label="显示密码">👁</button></div><span id="ha-pass-hint" class="field-hint">0600 本地保存，绝不回显。</span></div>
+</div>
+<div class="switch-row"><input id="ha-tls" name="tls" type="checkbox" switch><label for="ha-tls">启用 TLS 加密连接</label></div>
+</fieldset>
+<fieldset><legend>自动发现与控制主题前缀</legend>
+<div class="grid-2">
+<div class="field"><label for="ha-disc">HA Discovery 前缀</label><input id="ha-disc" name="discovery_prefix" type="text" maxlength="64" value="homeassistant" pattern="[A-Za-z0-9_-]{1,64}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" required></div>
+<div class="field"><label for="ha-topic">状态与 Mesh 控制前缀</label><input id="ha-topic" name="topic_prefix" type="text" maxlength="64" value="xiaomihub" pattern="[A-Za-z0-9_-]{1,64}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" required></div>
+</div></fieldset>
+<p class="status" id="ha-status" role="status" aria-live="polite"></p>
+<div class="row"><button class="primary" type="submit" id="ha-save">保存 HA 桥接配置</button><button type="button" id="ha-reload">刷新 HA 状态</button></div>
+<p id="ha-msg" class="msg" role="status" aria-live="polite"></p>
+</form>
 </section>
 
 <section class="card" id="sec-offline" aria-labelledby="off-heading">
-  <h2 id="off-heading"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/></svg>离线模式与本地密钥</h2>
-  <p class="hint">脱离小米云纯本地运行：支持扫码一次性拉取蓝牙 <code>beaconkey</code> 与 Mesh 密钥，或离线导入 JSON / ESPHome YAML，支持极客版免输 6 位连接码自动登录。</p>
-  <form id="off-form" action="/api/offline-keys" method="POST" aria-labelledby="off-heading">
-    <div class="switch-row">
-      <input id="off-mode" name="offline_mode" type="checkbox" switch>
-      <label for="off-mode">纯本地离线模式（停止 miio_client 与云端上报，仅本地解密与 HA/UniHome 局域网控制）</label>
-    </div>
-    <div class="switch-row">
-      <input id="off-promote" name="offline_standalone_primary" type="checkbox" switch>
-      <label for="off-promote">离线独立升主（无外部主中枢时本地自签证书并拉起自动化与极客版服务）</label>
-    </div>
-    <div class="switch-row">
-      <input id="off-geek-auto" name="geek_auto_login" type="checkbox" switch>
-      <label for="off-geek-auto">极客版免输 6 位连接码自动登录（从本地 MIPS 实时获取连接码并自动完成 EC-JPAKE 握手）</label>
-    </div>
-    <fieldset>
-      <legend>扫码拉取账号密钥（用后即焚，不保存云端 Token）</legend>
-      <div class="row">
-        <div class="field">
-          <label for="off-region">区域（cn / de / us / sg）</label>
-          <input id="off-region" name="region" type="text" maxlength="8" value="cn" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
-        </div>
-        <button type="button" id="off-qr-btn" class="end">扫码获取蓝牙/Mesh密钥</button>
-        <button type="button" id="off-passcode-btn" class="end">获取极客版本地连接码</button>
-        <button type="button" id="off-ota-btn" class="end">应用本地固件包更新</button>
-      </div>
-      <div id="off-qr-box" hidden>
-        <canvas id="off-qr-canvas" width="196" height="196"></canvas>
-      </div>
-    </fieldset>
-    <fieldset>
-      <legend>手动 / 离线粘贴密钥包（支持原生 JSON、token-extractor 或 ESPHome bindkey）</legend>
-      <div class="grid-2">
-        <div class="field">
-          <label for="off-netkey">Mesh NetKey（32 位 hex，留空不变）</label>
-          <input id="off-netkey" name="net_key" type="password" maxlength="32" autocomplete="new-password">
-        </div>
-        <div class="field">
-          <label for="off-appkey">Mesh AppKey（32 位 hex，留空不变）</label>
-          <input id="off-appkey" name="app_key" type="password" maxlength="32" autocomplete="new-password">
-        </div>
-        <div class="field">
-          <label for="off-iv">IV Index（默认 00000000）</label>
-          <input id="off-iv" name="iv_index" type="text" maxlength="10" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
-        </div>
-        <div class="field">
-          <label for="off-uni">本地控制单播地址（1–32767）</label>
-          <input id="off-uni" name="uni_address" type="number" inputmode="numeric" min="1" max="32767" step="1" value="1">
-        </div>
-        <div class="field full">
-          <label for="off-json">批量导入 JSON / ESPHome bindkey 文本（0600 保存，绝不回显）</label>
-          <input id="off-json" name="import_json" type="text" maxlength="524288" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
-        </div>
-      </div>
-      <label class="check" for="off-clear">
-        <input id="off-clear" name="clear_keys" type="checkbox">
-        保存时清空已导入的本地离线密钥包
-      </label>
-    </fieldset>
-    <p class="status" id="off-status" role="status" aria-live="polite"></p>
-    <div class="row">
-      <button class="primary" type="submit" id="off-save">保存离线设置并应用密钥</button>
-      <button type="button" id="off-reload">刷新离线状态</button>
-    </div>
-    <p id="off-msg" class="msg" role="status" aria-live="polite"></p>
-  </form>
+<h2 id="off-heading">离线模式与本地密钥</h2>
+<p class="hint">支持扫码一次性拉取密钥（用后即焚）、离线导入 JSON / ESPHome YAML 与极客版免码登录。</p>
+<form id="off-form" action="/api/offline-keys" method="POST" aria-labelledby="off-heading">
+<div class="switch-row"><input id="off-mode" name="offline_mode" type="checkbox" switch><label for="off-mode">纯本地离线模式（停止 miio_client 与云端上报）</label></div>
+<div class="switch-row"><input id="off-promote" name="offline_standalone_primary" type="checkbox" switch><label for="off-promote">离线独立升主（本地自签证书并拉起自动化与极客版）</label></div>
+<div class="switch-row"><input id="off-geek-auto" name="geek_auto_login" type="checkbox" switch><label for="off-geek-auto">极客版免输 6 位连接码自动登录</label></div>
+<fieldset><legend>扫码拉取账号密钥（用后即焚）</legend>
+<div class="row">
+<div class="field"><label for="off-region">区域（cn / de / us / sg）</label><input id="off-region" name="region" type="text" maxlength="8" value="cn" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"></div>
+<button type="button" id="off-qr-btn" class="end">扫码获取蓝牙/Mesh密钥</button>
+<button type="button" id="off-passcode-btn" class="end">获取极客版本地连接码</button>
+<button type="button" id="off-ota-btn" class="end">应用本地固件包更新</button>
+</div>
+<div id="off-qr-box" hidden><canvas id="off-qr-canvas" width="196" height="196"></canvas></div>
+</fieldset>
+<fieldset><legend>手动 / 离线导入密钥包</legend>
+<div class="grid-2">
+<div class="field"><label for="off-netkey">Mesh NetKey（32 位 hex）</label><div class="pw-wrap"><input id="off-netkey" name="net_key" type="password" maxlength="32" autocomplete="new-password"><button type="button" class="pw-btn" id="pw-net" data-pw="off-netkey" aria-label="显示密码">👁</button></div></div>
+<div class="field"><label for="off-appkey">Mesh AppKey（32 位 hex）</label><div class="pw-wrap"><input id="off-appkey" name="app_key" type="password" maxlength="32" autocomplete="new-password"><button type="button" class="pw-btn" id="pw-app" data-pw="off-appkey" aria-label="显示密码">👁</button></div></div>
+<div class="field"><label for="off-iv">IV Index（默认 00000000）</label><input id="off-iv" name="iv_index" type="text" maxlength="10" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"></div>
+<div class="field"><label for="off-uni">本地控制单播地址（1–32767）</label><input id="off-uni" name="uni_address" type="number" inputmode="numeric" min="1" max="32767" step="1" value="1"></div>
+<div class="field full"><label for="off-json">批量导入 JSON / ESPHome bindkey（0600 保存，绝不回显）</label><input id="off-json" name="import_json" type="text" maxlength="524288" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"></div>
+</div>
+<label class="check" for="off-clear"><input id="off-clear" name="clear_keys" type="checkbox"> 保存时清空已导入的本地离线密钥包</label>
+</fieldset>
+<p class="status" id="off-status" role="status" aria-live="polite"></p>
+<div class="row"><button class="primary" type="submit" id="off-save">保存离线设置并应用密钥</button><button type="button" id="off-reload">刷新离线状态</button></div>
+<p id="off-msg" class="msg" role="status" aria-live="polite"></p>
+</form>
 </section>
 <footer class="hint">&copy; 2026 elvin-li &middot; 源码公开・仅限个人非商用原样自用，未经书面许可严禁任何商业用途与代码修改（详见 LICENSE）</footer>
 </div>
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
 <script>
-const _domCache = Object.create(null);
-const $ = (n) => _domCache[n] || (_domCache[n] = document.querySelector(n));
-const XQ_KEY = 'a2ffa5c9be07488bbb04a3a47d3c5f6a';
-const _reloadTimers = {};
-let stok = '';
-try { stok = sessionStorage.getItem('xh_stok') || ''; } catch (_) {}
+const _dom=Object.create(null);
+const $=(n)=>_dom[n]||(_dom[n]=document.querySelector(n));
+const on=(s,e,f)=>$(s).addEventListener(e,f);
+const XQ_KEY='a2ffa5c9be07488bbb04a3a47d3c5f6a';
+const _rt={};
+const _snap={st:null,ble:null,ha:null,link:null,off:null,lan:null};
+let stok='';
+try{stok=sessionStorage.getItem('xh_stok')||'';}catch(_){}
 
 function apiUrl(path) {
   return stok ? '/;stok=' + encodeURIComponent(stok) + path : path;
 }
 
-function scheduleReload(key, fn, delayMs) {
-  clearTimeout(_reloadTimers[key]);
-  _reloadTimers[key] = setTimeout(() => fn().catch(() => {}), delayMs);
-}
+function sched(k,fn,ms){clearTimeout(_rt[k]);_rt[k]=setTimeout(()=>fn().catch(()=>{}),ms);}
 
 // Pure-JS SHA-256 (FIPS 180-4) so login works on plain HTTP LAN origins where crypto.subtle is absent.
 function sha256Hex(str) {
@@ -2075,676 +2022,255 @@ function sha256Hex(str) {
   return H.map((v) => v.toString(16).padStart(8, '0')).join('');
 }
 
-function promptAuth(reason) {
-  stok = '';
-  try { sessionStorage.removeItem('xh_stok'); } catch (_) {}
-  $('#auth-box').hidden = false;
-  $('#auth-msg').className = 'err';
-  $('#auth-msg').textContent = reason || '请先输入管理密码解锁。';
-  $('#auth-pwd').focus();
-}
+let _tt=0;
+function toast(t,c){const el=$('#toast');el.className='toast'+(c?' '+c:'');el.textContent=t;el.hidden=false;clearTimeout(_tt);_tt=setTimeout(()=>{el.hidden=true;},2600);}
+function setMsg(s,t,c){const el=$(s);el.className=c||'';el.textContent=t;}
+function setBadge(el,t,k){el.className='badge'+(k?' '+k:'');el.textContent=t;}
+function syncAuth(){const p=$('#hdr-auth'),o=$('#logout-btn');setBadge(p,stok?'会话已解锁':'只读/需解锁',stok?'ok':'warn');o.hidden=!stok;}
+function promptAuth(r){stok='';try{sessionStorage.removeItem('xh_stok');}catch(_){}syncAuth();$('#auth-box').hidden=false;setMsg('#auth-msg',r||'请先输入管理密码解锁。','err');$('#auth-pwd').focus();}
 
-function meshLine(s) {
-  return 'Mesh 角色 ' + (s.mesh_role || '') + ' · ' + (s.mesh_reason || '') +
-    ' · CAP ' + (s.cap_detected ? 'detected' : 'no') +
-    ' · join_gate ' + (s.join_gate ? 'on' : 'off');
-}
-
-function renderBleStatus(b) {
-  const st = b.status || {};
-  const modeLabel = st.gateway_mode_effective === 'central_slave'
-    ? ('中枢从网关' + (st.central_bt_connected ? '（已连主中枢）' : '（等待主中枢）'))
-    : '平行直连（HA/本地优先）';
-  const espPart = (st.esphome_configured || 0) > 0
-    ? (' · ESP32 探头 ' + (st.esphome_connected || 0) + '/' + st.esphome_configured + ' 在线' +
-       ((st.esphome_conflict || 0) > 0 ? (' [冲突 ' + st.esphome_conflict + ']') : '') +
-       ((st.esphome_adv_tx || 0) > 0 ? (' [ADV TX ' + st.esphome_adv_tx + ']') : ''))
-    : '';
-  const bleText = b.enabled
-    ? ('普通蓝牙: ' + (st.running ? (st.connected ? '运行中（已连 miio_client）' : (st.offline_mode ? '运行中（纯本地离线模式）' : '运行中（等待 miio_client）')) : '启动中') +
-       ' · 模式: ' + modeLabel +
-       ' · 已授权 ' + (st.authed_count || 0) + ' 个子设备 · 事件 ' + (st.events_sent || 0) +
-       ' · 心跳 ' + (st.keepalives_sent || 0) +
-       ' · 扫描器 ' + (st.scanner_active ? ('在线 (转发 ' + (st.scanner_frames_tx || 0) + ' 帧)') :
-         (st.bleak_available === false ? '待机/未安装 bleak' : '待机')) + espPart)
-    : '普通蓝牙: 已关闭';
-  $('#ble-status').textContent = bleText + (st.scanner_error ? (' · 扫描提示: ' + st.scanner_error) : '');
-
-  let meshText = 'BLE Mesh 1.0/2.0: 已关闭（默认）';
-  if ((st.mesh_unprov_count || 0) > 0 && !b.mesh_enabled) {
-    meshText += ' · 附近待入网 ' + st.mesh_unprov_count + ' 台';
+function renderOverview(){
+  const s=_snap.st,b=_snap.ble,h=_snap.ha,l=_snap.link,o=_snap.off,n=_snap.lan;
+  if(n||s){
+    const pri=(n&&n.gw_role)==='primary';
+    const rt=pri?'主中枢 (Primary)':'备中枢 (Secondary)';
+    setBadge($('#hdr-role'),rt,pri?'ok':'warn');
+    setBadge($('#tile-role'),rt,pri?'ok':'warn');
+    $('#tile-role-sub').textContent='Mesh:'+((s&&s.mesh_role)||'alone')+' · 主:'+((n&&(n.live_primary_ip||n.production_host))||'-')+(n&&n.lan_ip?' · 本机:'+n.lan_ip:'');
+    if(n&&n.geek_ui_port>0)$('#geek-btn').textContent='打开极客版 (:'+n.geek_ui_port+')';
   }
-  if (b.mesh_enabled) {
-    const keyPart = st.mesh_keys_ready ? '密钥已就绪' : (st.offline_mode ? '等待导入本地密钥' : '等待云端密钥');
-    const proxyPart = st.mesh_proxy_connected
-      ? ('GATT 代理已连接 (' + (st.mesh_proxy_rssi || 0) + ' dBm)')
-      : ('未连接代理 (发现 ' + (st.mesh_proxy_count || 0) + ' 个本家候选)');
-    const provPart = b.mesh_prov_enabled
-      ? (' · 代配网已开启 (完成 ' + (st.mesh_prov_count || 0) + ' 台, 状态 ' + (st.mesh_prov_stage || 'idle') + ')')
-      : ' · 代配网关闭';
-    meshText = 'BLE Mesh 1.0/2.0: 已开启 · ' + keyPart + ' · ' + proxyPart +
-      ' · 已映射 ' + (st.mesh_dev_count || 0) + ' 个子设备 · 附近待入网 ' + (st.mesh_unprov_count || 0) +
-      ' 台 · 控制 ' + (st.mesh_cmds_sent || 0) + ' 次 · 上报 ' + (st.mesh_events_sent || 0) +
-      ' 次 · 收 ' + (st.mesh_rx_pdus || 0) + ' / 发 ' + (st.mesh_tx_pdus || 0) + ' 包' + provPart;
-    if (st.mesh_error) meshText += ' · ' + st.mesh_error;
-    if (st.mesh_prov_error) meshText += ' · 配网提示: ' + st.mesh_prov_error;
+  if(s||o){
+    const om=!!(o&&o.offline_mode),hd=!!(s&&s.did);
+    setBadge($('#tile-id'),om?'纯离线模式':(hd?(s.bound?'已绑定备用身份':'已存身份(未绑定)'):'未导入身份'),om||hd?'ok':'warn');
+    $('#tile-id-sub').textContent='密钥:'+(s&&s.has_key?'有':'无')+' · Mesh密钥:'+(o&&o.has_mesh_keys?'就绪':'无')+' · BLE:'+((o&&o.ble_key_count)||0);
   }
-  $('#mesh-status').textContent = meshText;
+  if(b){
+    const st=b.status||{};
+    setBadge($('#tile-ble'),b.enabled?(st.running?'蓝牙运行中':'蓝牙启动中'):'蓝牙已关闭',b.enabled?(st.running?'ok':'warn'):'err');
+    $('#tile-ble-sub').textContent='授权 '+(st.authed_count||0)+' · Mesh '+(st.mesh_dev_count||0)+' · ESP32 '+(st.esphome_connected||0)+'/'+(st.esphome_configured||0);
+  }
+  if(h||l){
+    const hs=(h&&h.status)||{},ls=(l&&l.status)||{},ho=!!(h&&h.enabled),lo=!!(l&&l.enabled),ok=(ho&&hs.connected)||(lo&&ls.running);
+    setBadge($('#tile-ha'),ok?'HA / Link 就绪':((ho||lo)?'连接中/待机':'未启用'),ok?'ok':((ho||lo)?'warn':''));
+    $('#tile-ha-sub').textContent='MQTT:'+(ho?(hs.connected?'已连':'重连'):'关')+' · Link:'+(lo?(ls.running?'运行':'待机'):'关');
+  }
 }
 
-async function load() {
-  const s = await (await fetch('/api/state')).json();
-  for (const k of ['did','model','vendor','mac','source_host']) $('[name='+k+']').value = s[k] || '';
-  $('[name=bound]').checked = !!s.bound;
-  $('[name=miot_key]').value = '';
-  $('[name=token]').value = '';
-  $('[name=luci_password]').value = '';
-  $('#flags').textContent = '密钥: ' + (s.has_key ? '已存' : '无') + ' · token: ' + (s.has_token ? '已存' : '无') + ' · 管理密码: ' + (s.has_luci_password ? '已存' : '无') + ' · 生产主路由 DID 默认拒绝';
-  $('#mesh-flags').textContent = meshLine(s);
+function applyState(s){
+  _snap.st=s;
+  for(const k of ['did','model','vendor','mac','source_host'])$('[name='+k+']').value=s[k]||'';
+  $('[name=bound]').checked=!!s.bound;
+  for(const k of ['miot_key','token','luci_password'])$('[name='+k+']').value='';
+  $('#flags').textContent='密钥:'+(s.has_key?'已存':'无')+' · token:'+(s.has_token?'已存':'无')+' · 管理密码:'+(s.has_luci_password?'已存':'无')+' · 生产主路由默认拒绝';
+  $('#mesh-flags').textContent='Mesh '+(s.mesh_role||'')+' · '+(s.mesh_reason||'')+' · CAP '+(s.cap_detected?'detected':'no')+' · gate '+(s.join_gate?'on':'off');
+  renderOverview();
 }
 
-async function loadBle() {
-  const b = await (await fetch('/api/ble-gateway')).json();
-  $('#ble-enabled').checked = !!b.enabled;
-  $('#ble-gw-mode').value = b.gateway_mode || 'auto';
-  $('#ble-local-en').checked = b.local_ble_enabled !== false;
-  $('#esp-enabled').checked = b.esphome_enabled !== false;
-  $('#esp-proxies').value = b.esphome_proxies_text || '';
-  $('#ble-rssi').value = b.rssi_min ?? -95;
-  $('#ble-ka').value = b.keepalive_s ?? 60;
-  $('#ble-off').value = b.offline_s ?? 7200;
-  $('#mesh-enabled').checked = !!b.mesh_enabled;
-  $('#mesh-prov-enabled').checked = !!b.mesh_prov_enabled;
-  $('#mesh-rssi').value = b.mesh_proxy_rssi_min ?? -85;
-  $('#mesh-reconn').value = b.mesh_reconnect_s ?? 30;
-  $('#mesh-filter').value = b.mesh_proxy_filter || '';
+function renderBleStatus(b){
+  _snap.ble=b;
+  const st=b.status||{};
+  const ml=st.gateway_mode_effective==='central_slave'?('中枢从网关'+(st.central_bt_connected?'(已连主)':'(待主)')):'平行直连';
+  const ep=(st.esphome_configured||0)>0?' · ESP32 '+(st.esphome_connected||0)+'/'+st.esphome_configured+((st.esphome_conflict||0)>0?'[冲突'+st.esphome_conflict+']':'')+((st.esphome_adv_tx||0)>0?'[TX '+st.esphome_adv_tx+']':''):'';
+  const bt=b.enabled?'蓝牙:'+(st.running?(st.connected?'运行(已连OT)':(st.offline_mode?'运行(纯离线)':'运行(待OT)')):'启动中')+' · '+ml+' · 授权'+(st.authed_count||0)+' · 事件'+(st.events_sent||0)+' · 心跳'+(st.keepalives_sent||0)+' · 扫描'+(st.scanner_active?'在线('+(st.scanner_frames_tx||0)+'帧)':(st.bleak_available===false?'无bleak':'待机'))+ep:'蓝牙:已关闭';
+  $('#ble-status').textContent=bt+(st.scanner_error?' · '+st.scanner_error:'');
+  let mt='BLE Mesh:已关闭';
+  if((st.mesh_unprov_count||0)>0&&!b.mesh_enabled)mt+=' · 待入网'+st.mesh_unprov_count;
+  if(b.mesh_enabled){
+    mt='BLE Mesh:开启 · '+(st.mesh_keys_ready?'密钥就绪':(st.offline_mode?'待导密钥':'待云密钥'))+' · '+(st.mesh_proxy_connected?'GATT已连('+(st.mesh_proxy_rssi||0)+'dBm)':'未连(候选'+(st.mesh_proxy_count||0)+')')+' · 设备'+(st.mesh_dev_count||0)+' · 待入网'+(st.mesh_unprov_count||0)+' · 控'+(st.mesh_cmds_sent||0)+'/报'+(st.mesh_events_sent||0)+' · 包'+(st.mesh_rx_pdus||0)+'/'+(st.mesh_tx_pdus||0)+(b.mesh_prov_enabled?' · 代配网('+(st.mesh_prov_count||0)+','+(st.mesh_prov_stage||'idle')+')':'');
+    if(st.mesh_error)mt+=' · '+st.mesh_error;
+    if(st.mesh_prov_error)mt+=' · 配网:'+st.mesh_prov_error;
+  }
+  $('#mesh-status').textContent=mt;
+  renderOverview();
+}
+
+function applyBle(b){
+  $('#ble-enabled').checked=!!b.enabled;$('#ble-gw-mode').value=b.gateway_mode||'auto';
+  $('#ble-local-en').checked=b.local_ble_enabled!==false;$('#esp-enabled').checked=b.esphome_enabled!==false;
+  $('#esp-proxies').value=b.esphome_proxies_text||'';$('#ble-rssi').value=b.rssi_min??-95;$('#ble-ka').value=b.keepalive_s??60;$('#ble-off').value=b.offline_s??7200;
+  $('#mesh-enabled').checked=!!b.mesh_enabled;$('#mesh-prov-enabled').checked=!!b.mesh_prov_enabled;
+  $('#mesh-rssi').value=b.mesh_proxy_rssi_min??-85;$('#mesh-reconn').value=b.mesh_reconnect_s??30;$('#mesh-filter').value=b.mesh_proxy_filter||'';
+  syncSwitchAria();renderBleStatus(b);
+}
+
+function renderHaStatus(h){
+  _snap.ha=h;const st=h.status||{};
+  let line=h.enabled?'HA:'+(st.connected?'已连':'重连')+' '+(h.host||'')+':'+(h.port||1883)+' · 实体'+(st.entities_discovered||0)+' · 推送'+(st.published||0)+' · 控制'+(st.commands_rx||0)+' · 密:'+(h.has_password?'有':'无'):'HA:已关闭 · 密:'+(h.has_password?'有':'无');
+  if(h.enabled&&st.error)line+=' · '+st.error;
+  $('#ha-status').textContent=line;renderOverview();
+}
+
+function applyHa(h){
+  $('#ha-enabled').checked=!!h.enabled;$('#ha-host').value=h.host||'';$('#ha-port').value=h.port??1883;$('#ha-user').value=h.username||'';
+  $('#ha-pass').value='';$('#ha-tls').checked=!!h.tls;$('#ha-disc').value=h.discovery_prefix||'homeassistant';$('#ha-topic').value=h.topic_prefix||'xiaomihub';
+  syncSwitchAria();renderHaStatus(h);
+}
+
+function renderLinkStatus(l){
+  _snap.link=l;const st=l.status||{};
+  let line='状态:'+(l.enabled?(st.running?'运行中':'待启动'):'已关闭')+' · 客户端:'+(st.clients??0)+' · 设备:'+(st.devices??0)+' · 控制:'+(st.commands_rx??0)+' · 帧:'+(st.frames_tx??0)+' · 密:'+(l.has_key?'有':'无');
+  if(st.error)line+=' · '+st.error;
+  $('#link-status').textContent=line;renderOverview();
+}
+
+function applyLink(l){
+  $('#link-enabled').checked=!!l.enabled;$('#link-host').value=l.host||'';$('#link-port').value=l.tcp_port??18089;$('#link-sock').value=l.socket_path||'';
+  $('#link-key').value='';$('#link-clear-key').checked=false;$('#link-unix-auth').checked=!!l.require_auth_on_unix;
+  syncSwitchAria();renderLinkStatus(l);
+}
+
+function renderOff(j){
+  _snap.off=j;
+  $('#off-mode').checked=!!j.offline_mode;$('#off-promote').checked=!!j.offline_standalone_primary;$('#off-geek-auto').checked=!!j.geek_auto_login;
   syncSwitchAria();
-  renderBleStatus(b);
+  $('#off-status').textContent='离线:'+(j.offline_mode?'开':'关')+' · 升主:'+(j.offline_standalone_primary?'开':'关')+' · 免码:'+(j.geek_auto_login?'开':'关')+' · Mesh密:'+(j.has_mesh_keys?(j.mesh_keys_source||'local'):'无')+' · BLE'+(j.ble_key_count||0)+' · Mesh'+(j.mesh_dev_count||0)+' · 规则'+(j.mesh_rule_count||0)+' · 目录'+(j.catalog_count||0)+' · db:'+(j.db_present?'有':'无')+' · 缓存:'+(j.geek_cached_count||0)+' · 固件:'+(j.pack_version||'无')+(j.ota_staged?'(待更新)':'');
+  renderOverview();
 }
 
-$('#show-auth').addEventListener('click', () => {
-  $('#auth-box').hidden = !$('#auth-box').hidden;
-  if (!$('#auth-box').hidden) $('#auth-pwd').focus();
+async function load(){applyState(await(await fetch('/api/state')).json());}
+async function loadBle(){applyBle(await(await fetch('/api/ble-gateway')).json());}
+async function loadHa(){applyHa(await(await fetch('/api/ha-bridge')).json());}
+async function loadLink(){applyLink(await(await fetch('/api/unihome-link')).json());}
+async function loadOff(){renderOff(await(await fetch('/api/offline-keys')).json());}
+async function loadBootstrap(){
+  const j=await(await fetch('/api/bootstrap')).json();
+  if(j.hub_lan)_snap.lan=j.hub_lan;
+  if(j.identity)applyState(j.identity);
+  if(j.ble)applyBle(j.ble);
+  if(j.ha)applyHa(j.ha);
+  if(j.link)applyLink(j.link);
+  if(j.offline)renderOff(j.offline);
+}
+
+async function postJson(path,body,msgSel,btnSel,waitTxt,authTxt,okTxt,onOk){
+  const btn=$(btnSel);btn.disabled=true;setMsg(msgSel,waitTxt,'');
+  try{
+    const o=body===null?{method:'POST'}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)};
+    const r=await fetch(apiUrl(path),o);const j=await r.json();
+    if(j.code===401){setMsg(msgSel,'需要管理密码解锁。','err');promptAuth(authTxt);return;}
+    const ok=r.ok&&!j.error&&j.code!==403&&j.code!==503;
+    const m=ok?(typeof okTxt==='function'?okTxt(j):okTxt):(j.error||j.msg||'失败');
+    setMsg(msgSel,m,ok?'ok':'err');toast(m,ok?'ok':'err');
+    if(ok&&onOk)onOk(j);
+  }catch(e){setMsg(msgSel,String(e),'err');toast(String(e),'err');}finally{btn.disabled=false;}
+}
+
+const _sp=!('switch' in HTMLInputElement.prototype);
+function syncSwitchAria(){if(_sp)document.querySelectorAll('input[type="checkbox"][switch]').forEach((e)=>e.setAttribute('aria-checked',e.checked?'true':'false'));}
+if(_sp){document.querySelectorAll('input[type="checkbox"][switch]').forEach((e)=>{e.setAttribute('role','switch');e.addEventListener('change',()=>e.setAttribute('aria-checked',e.checked?'true':'false'));});syncSwitchAria();}
+
+document.addEventListener('click',(ev)=>{const b=ev.target.closest('.pw-btn');if(!b)return;const i=document.getElementById(b.getAttribute('data-pw'));if(!i)return;const s=i.type==='password';i.type=s?'text':'password';b.textContent=s?'🙈':'👁';});
+document.addEventListener('invalid',(ev)=>{const d=ev.target&&ev.target.closest&&ev.target.closest('details');if(d)d.open=true;},true);
+
+async function copyText(t){
+  if(navigator.clipboard&&window.isSecureContext){await navigator.clipboard.writeText(t);return;}
+  const a=document.createElement('textarea');a.value=t;a.style.position='fixed';a.style.opacity='0';document.body.appendChild(a);a.select();
+  const ok=document.execCommand('copy');document.body.removeChild(a);if(!ok)throw new Error('剪贴板写入被拒绝');
+}
+
+on('#diag-copy','click',()=>{
+  const s=_snap.st||{},b=_snap.ble||{},bs=b.status||{},h=_snap.ha||{},hs=h.status||{},l=_snap.link||{},ls=l.status||{},o=_snap.off||{},n=_snap.lan||{};
+  const txt=[
+    'Xiaomi Hub Diagnostic Summary (sanitized)',
+    'gw='+(n.gw_role||'-')+' mesh='+(s.mesh_role||'-')+' ip='+(n.lan_ip||'-')+' pri='+(n.live_primary_ip||n.production_host||'-'),
+    'id='+(!!s.did)+' bound='+(!!s.bound)+' key='+(!!s.has_key)+' tok='+(!!s.has_token)+' pw='+(!!s.has_luci_password),
+    'ble='+(!!b.enabled)+' run='+(!!bs.running)+' mode='+(bs.gateway_mode_effective||b.gateway_mode||'-')+' auth='+(bs.authed_count||0)+' esp='+(bs.esphome_connected||0)+'/'+(bs.esphome_configured||0),
+    'mesh2='+(!!b.mesh_enabled)+' devs='+(bs.mesh_dev_count||0)+' proxy='+(!!bs.mesh_proxy_connected),
+    'ha='+(!!h.enabled)+' ha_conn='+(!!hs.connected)+' link='+(!!l.enabled)+' link_run='+(!!ls.running),
+    'offline='+(!!o.offline_mode)+' pri='+(!!o.offline_standalone_primary)+' mkeys='+(!!o.has_mesh_keys)+' bkeys='+(o.ble_key_count||0)+' pack='+(o.pack_version||'-'),
+  ].join('\\n');
+  copyText(txt).then(()=>toast('已复制脱敏诊断摘要','ok'),(e)=>toast('复制失败: '+e,'err'));
 });
 
-$('#auth-form').addEventListener('submit', async (ev) => {
+on('#logout-btn','click',()=>{stok='';try{sessionStorage.removeItem('xh_stok');}catch(_){}syncAuth();toast('已退出管理会话','ok');});
+on('#geek-btn','click',()=>{const p=(_snap.lan&&_snap.lan.geek_ui_port>0)?_snap.lan.geek_ui_port:18086;window.open(location.protocol+'//'+location.hostname+':'+p+'/','_blank','noopener');});
+on('#show-auth','click',()=>{$('#auth-box').hidden=!$('#auth-box').hidden;if(!$('#auth-box').hidden)$('#auth-pwd').focus();});
+
+on('#auth-form','submit',async(ev)=>{
+  ev.preventDefault();const btn=$('#auth-btn'),pwd=$('#auth-pwd').value;if(!pwd)return;
+  btn.disabled=true;setMsg('#auth-msg','验证中…','');
+  try{
+    const nonce='0_'+Math.floor(Date.now()/1000)+'_'+Math.floor(Math.random()*1000000),hash=sha256Hex(nonce+sha256Hex(pwd+XQ_KEY));
+    const r=await fetch('/cgi-bin/luci/api/xqsystem/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:'admin',nonce,password:hash})});
+    const j=await r.json();
+    if(r.ok&&j.code===0&&j.token){stok=j.token;try{sessionStorage.setItem('xh_stok',stok);}catch(_){}$('#auth-pwd').value='';setMsg('#auth-msg','已解锁。','ok');$('#auth-box').hidden=true;syncAuth();toast('管理会话已解锁','ok');}
+    else setMsg('#auth-msg',j.msg||'密码错误','err');
+  }catch(e){setMsg('#auth-msg',String(e),'err');}finally{btn.disabled=false;}
+});
+
+on('#reload','click',()=>load().catch((e)=>setMsg('#msg',e,'err')));
+on('#ble-reload','click',()=>loadBle().catch((e)=>setMsg('#ble-msg',e,'err')));
+on('#ha-reload','click',()=>loadHa().catch(()=>{}));
+on('#link-reload','click',()=>loadLink().catch(()=>{}));
+on('#off-reload','click',()=>loadOff().catch(()=>{}));
+on('#mesh-reset','click',()=>postJson('/api/mesh-reset',null,'#msg','#mesh-reset','重置 Mesh…','请先解锁管理密码。','已重置 Mesh 角色（DID 保留）。',()=>load().catch(()=>{})));
+
+on('#f','submit',(ev)=>{
+  ev.preventDefault();const fd=new FormData(ev.target),body=Object.fromEntries(fd.entries());body.bound=fd.has('bound');
+  postJson('/api/save',body,'#msg','#id-save','保存中…','请先解锁管理密码。','已写入 identity/current。',()=>load().catch(()=>{}));
+});
+
+on('#ble-form','submit',(ev)=>{
+  ev.preventDefault();if(!ev.target.reportValidity())return;
+  const payload={enabled:$('#ble-enabled').checked,gateway_mode:$('#ble-gw-mode').value,local_ble_enabled:$('#ble-local-en').checked,esphome_enabled:$('#esp-enabled').checked,esphome_proxies_text:$('#esp-proxies').value,rssi_min:Number($('#ble-rssi').value),keepalive_s:Number($('#ble-ka').value),offline_s:Number($('#ble-off').value),mesh_enabled:$('#mesh-enabled').checked,mesh_prov_enabled:$('#mesh-prov-enabled').checked,mesh_proxy_rssi_min:Number($('#mesh-rssi').value),mesh_reconnect_s:Number($('#mesh-reconn').value),mesh_proxy_filter:$('#mesh-filter').value.trim()};
+  postJson('/api/ble-gateway',payload,'#ble-msg','#ble-save','保存中…','请先解锁管理密码。','已保存，约 2 秒内热生效。',(j)=>{renderBleStatus(j);sched('ble',loadBle,2500);});
+});
+
+on('#ha-enabled','change',()=>$('#ha-host').setCustomValidity(''));
+on('#ha-host','input',()=>$('#ha-host').setCustomValidity(''));
+on('#ha-form','submit',(ev)=>{
+  ev.preventDefault();const hi=$('#ha-host');hi.setCustomValidity('');if($('#ha-enabled').checked&&!hi.value.trim())hi.setCustomValidity('请填写 MQTT Broker 地址。');if(!ev.target.reportValidity())return;
+  const payload={enabled:$('#ha-enabled').checked,host:hi.value.trim(),port:Number($('#ha-port').value),username:$('#ha-user').value.trim(),password:$('#ha-pass').value,tls:$('#ha-tls').checked,discovery_prefix:$('#ha-disc').value.trim(),topic_prefix:$('#ha-topic').value.trim()};
+  postJson('/api/ha-bridge',payload,'#ha-msg','#ha-save','保存中…','请先解锁管理密码。','已保存并即时生效。',(j)=>{$('#ha-pass').value='';renderHaStatus(j);sched('ha',loadHa,2000);});
+});
+
+on('#link-enabled','change',()=>$('#link-host').setCustomValidity(''));
+on('#link-host','input',()=>$('#link-host').setCustomValidity(''));
+on('#link-port','input',()=>$('#link-host').setCustomValidity(''));
+on('#link-sock','input',()=>$('#link-host').setCustomValidity(''));
+on('#link-key','input',()=>{if($('#link-key').value)$('#link-clear-key').checked=false;});
+on('#link-clear-key','change',()=>{if($('#link-clear-key').checked)$('#link-key').value='';});
+on('#link-form','submit',(ev)=>{
+  ev.preventDefault();const hi=$('#link-host');hi.setCustomValidity('');const rp=$('#link-port').value.trim(),tp=rp===''?0:Number(rp);
+  if($('#link-enabled').checked&&!((hi.value.trim()&&tp>0)||$('#link-sock').value.trim()))hi.setCustomValidity('请配置有效 TCP 地址+端口或 Unix Socket 路径。');
+  if(!ev.target.reportValidity())return;
+  const payload={enabled:$('#link-enabled').checked,host:hi.value.trim(),tcp_port:tp,socket_path:$('#link-sock').value.trim(),key:$('#link-key').value,clear_key:$('#link-clear-key').checked,require_auth_on_unix:$('#link-unix-auth').checked};
+  postJson('/api/unihome-link',payload,'#link-msg','#link-save','保存中…','请先解锁管理密码。','已保存并即时生效。',(j)=>{$('#link-key').value='';$('#link-clear-key').checked=false;renderLinkStatus(j);sched('link',loadLink,1500);});
+});
+
+let _qt=null;
+function drawQrRows(rows){
+  const cv=$('#off-qr-canvas'),ctx=cv.getContext('2d'),n=rows.length,pad=4,tot=n+pad*2,sc=Math.max(1,Math.floor(cv.width/tot)),sz=tot*sc;
+  cv.width=sz;cv.height=sz;ctx.fillStyle='#fff';ctx.fillRect(0,0,sz,sz);ctx.fillStyle='#000';
+  for(let y=0;y<n;y++){const r=rows[y];for(let x=0;x<r.length;x++)if(r[x]==='1')ctx.fillRect((x+pad)*sc,(y+pad)*sc,sc,sc);}
+  $('#off-qr-box').hidden=false;
+}
+
+async function pollQr(sid,left){
+  if(left<=0){setMsg('#off-msg','扫码超时，请重新生成。','err');$('#off-qr-box').hidden=true;return;}
+  try{
+    const r=await fetch(apiUrl('/api/offline-qr'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'poll',session_id:sid})});
+    const j=await r.json();
+    if(!r.ok||j.status==='expired'||j.status==='error'){setMsg('#off-msg',j.error||j.msg||'扫码拉取失败','err');$('#off-qr-box').hidden=true;return;}
+    if(j.status==='synced'){$('#off-qr-box').hidden=true;const m='已提取 BLE '+((j.ble_key_count)||0)+' 条，Mesh '+((j.mesh_dev_count)||0)+' 个，凭据已销毁。';setMsg('#off-msg',m,'ok');toast(m,'ok');loadOff().catch(()=>{});loadBle().catch(()=>{});return;}
+    _qt=setTimeout(()=>pollQr(sid,left-1),2200);
+  }catch(e){setMsg('#off-msg',String(e),'err');}
+}
+
+on('#off-qr-btn','click',()=>{
+  clearTimeout(_qt);
+  postJson('/api/offline-qr',{action:'start',region:($('#off-region').value||'cn').trim()},'#off-msg','#off-qr-btn','获取二维码…','请先解锁管理密码。','请用米家扫码确认（仅保存本地密钥）。',(j)=>{if(j.qr_rows&&j.session_id){drawQrRows(j.qr_rows);_qt=setTimeout(()=>pollQr(j.session_id,60),2000);}});
+});
+on('#off-passcode-btn','click',()=>postJson('/api/geek-passcode',null,'#off-msg','#off-passcode-btn','读取连接码…','请先解锁管理密码。',(j)=>'极客版 6 位连接码: '+j.passcode+(j.url?' · '+j.url:''),null));
+on('#off-ota-btn','click',()=>postJson('/api/offline-ota',null,'#off-msg','#off-ota-btn','提交固件更新…','请先解锁管理密码。',(j)=>'已安排本地 OTA（当前 '+(j.pack_version||'未安装')+'），将自动验签重启。',null));
+on('#off-form','submit',(ev)=>{
   ev.preventDefault();
-  const btn = $('#auth-btn');
-  const pwd = $('#auth-pwd').value;
-  if (!pwd) return;
-  btn.disabled = true;
-  $('#auth-msg').className = '';
-  $('#auth-msg').textContent = '验证中…';
-  try {
-    const nonce = '0_' + Math.floor(Date.now() / 1000) + '_' + Math.floor(Math.random() * 1000000);
-    const hash = sha256Hex(nonce + sha256Hex(pwd + XQ_KEY));
-    const r = await fetch('/cgi-bin/luci/api/xqsystem/login', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ username: 'admin', nonce, password: hash }),
-    });
-    const j = await r.json();
-    if (r.ok && j.code === 0 && j.token) {
-      stok = j.token;
-      try { sessionStorage.setItem('xh_stok', stok); } catch (_) {}
-      $('#auth-pwd').value = '';
-      $('#auth-msg').className = 'ok';
-      $('#auth-msg').textContent = '已解锁（当前标签页有效）。现在可以直接保存配置。';
-      $('#auth-box').hidden = true;
-    } else {
-      $('#auth-msg').className = 'err';
-      $('#auth-msg').textContent = j.msg || '密码错误，解锁失败';
-    }
-  } catch (e) {
-    $('#auth-msg').className = 'err';
-    $('#auth-msg').textContent = String(e);
-  } finally {
-    btn.disabled = false;
-  }
+  const payload={offline_mode:$('#off-mode').checked,offline_standalone_primary:$('#off-promote').checked,geek_auto_login:$('#off-geek-auto').checked,net_key:$('#off-netkey').value.trim(),app_key:$('#off-appkey').value.trim(),iv_index:$('#off-iv').value.trim(),uni_address:Number($('#off-uni').value||1),import_json:$('#off-json').value.trim(),clear_keys:$('#off-clear').checked};
+  postJson('/api/offline-keys',payload,'#off-msg','#off-save','保存中…','请先解锁管理密码。','已保存并热重载离线密钥。',(j)=>{$('#off-netkey').value='';$('#off-appkey').value='';$('#off-json').value='';$('#off-clear').checked=false;renderOff(j);sched('ble',loadBle,1500);});
 });
 
-$('#reload').addEventListener('click', () => load().catch((e) => { $('#msg').className = 'err'; $('#msg').textContent = e; }));
-$('#ble-reload').addEventListener('click', () => loadBle().catch((e) => { $('#ble-msg').className = 'err'; $('#ble-msg').textContent = e; }));
-
-$('#mesh-reset').addEventListener('click', async () => {
-  const btn = $('#mesh-reset');
-  btn.disabled = true;
-  $('#msg').className = '';
-  $('#msg').textContent = '重置 Mesh…';
-  try {
-    const r = await fetch(apiUrl('/api/mesh-reset'), { method: 'POST' });
-    const j = await r.json();
-    if (j.code === 401) {
-      $('#msg').className = 'err';
-      $('#msg').textContent = '需要管理密码解锁后才能重置 Mesh。';
-      promptAuth('请先输入管理密码解锁，再点击重置 Mesh。');
-      return;
-    }
-    const ok = r.ok && !j.error && j.code !== 403 && j.code !== 503;
-    $('#msg').className = ok ? 'ok' : 'err';
-    $('#msg').textContent = ok ? '已重置 Mesh 角色（DID 保留）。' : (j.error || j.msg || '失败');
-    if (ok) load().catch(() => {});
-  } catch (e) {
-    $('#msg').className = 'err';
-    $('#msg').textContent = e;
-  } finally {
-    btn.disabled = false;
-  }
-});
-
-$('#f').addEventListener('submit', async (ev) => {
-  ev.preventDefault();
-  const btn = $('#id-save');
-  const fd = new FormData(ev.target);
-  const body = Object.fromEntries(fd.entries());
-  body.bound = fd.has('bound');
-  btn.disabled = true;
-  $('#msg').className = '';
-  $('#msg').textContent = '保存中…';
-  try {
-    const r = await fetch(apiUrl('/api/save'), {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(body),
-    });
-    const j = await r.json();
-    if (j.code === 401) {
-      $('#msg').className = 'err';
-      $('#msg').textContent = '需要管理密码解锁后才能写入身份。';
-      promptAuth('请先输入管理密码解锁，再重新提交。');
-      return;
-    }
-    const ok = r.ok && !j.error;
-    $('#msg').className = ok ? 'ok' : 'err';
-    $('#msg').textContent = ok ? '已写入。ot_host 下次 request_dinfo 会读到（不含密钥明文）。' : (j.error || j.msg || '失败');
-    if (ok) load().catch(() => {});
-  } catch (e) {
-    $('#msg').className = 'err';
-    $('#msg').textContent = String(e);
-  } finally {
-    btn.disabled = false;
-  }
-});
-
-$('#ble-form').addEventListener('submit', async (ev) => {
-  ev.preventDefault();
-  const form = ev.target;
-  if (!form.reportValidity()) return;
-  const btn = $('#ble-save');
-  const payload = {
-    enabled: $('#ble-enabled').checked,
-    gateway_mode: $('#ble-gw-mode').value,
-    local_ble_enabled: $('#ble-local-en').checked,
-    esphome_enabled: $('#esp-enabled').checked,
-    esphome_proxies_text: $('#esp-proxies').value,
-    rssi_min: Number($('#ble-rssi').value),
-    keepalive_s: Number($('#ble-ka').value),
-    offline_s: Number($('#ble-off').value),
-    mesh_enabled: $('#mesh-enabled').checked,
-    mesh_prov_enabled: $('#mesh-prov-enabled').checked,
-    mesh_proxy_rssi_min: Number($('#mesh-rssi').value),
-    mesh_reconnect_s: Number($('#mesh-reconn').value),
-    mesh_proxy_filter: $('#mesh-filter').value.trim(),
-  };
-  btn.disabled = true;
-  $('#ble-msg').className = '';
-  $('#ble-msg').textContent = '保存蓝牙配置中…';
-  try {
-    const r = await fetch(apiUrl('/api/ble-gateway'), {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(payload),
-    });
-    const j = await r.json();
-    if (j.code === 401) {
-      $('#ble-msg').className = 'err';
-      $('#ble-msg').textContent = '需要管理密码解锁后才能保存蓝牙配置。';
-      promptAuth('请先输入管理密码解锁，再点击「保存蓝牙配置」。');
-      return;
-    }
-    const ok = r.ok && !j.error;
-    $('#ble-msg').className = ok ? 'ok' : 'err';
-    $('#ble-msg').textContent = ok
-      ? '已保存，约 2 秒内热生效（无需重启容器）。'
-      : (j.error || j.msg || '保存失败');
-    if (ok) {
-      renderBleStatus(j);
-      scheduleReload('ble', loadBle, 2500);
-    }
-  } catch (e) {
-    $('#ble-msg').className = 'err';
-    $('#ble-msg').textContent = String(e);
-  } finally {
-    btn.disabled = false;
-  }
-});
-
-function renderHaStatus(h) {
-  const st = h.status || {};
-  if (!h.enabled) {
-    $('#ha-status').textContent = 'HA 本地桥接: 已关闭（默认） · 密码: ' + (h.has_password ? '已存' : '无');
-    return;
-  }
-  const connText = st.connected
-    ? ('已连接 ' + (h.host || '') + ':' + (h.port || 1883))
-    : ('连接中 / 待重连 (' + (h.host || '') + ':' + (h.port || 1883) + ')');
-  let line = 'HA 本地桥接: ' + connText +
-    ' · 已自动注册 ' + (st.entities_discovered || 0) + ' 个实体' +
-    ' · 推送 ' + (st.published || 0) + ' 条' +
-    ' · 接收控制 ' + (st.commands_rx || 0) + ' 次' +
-    ' · 密码: ' + (h.has_password ? '已存' : '无');
-  if (st.error) line += ' · 提示: ' + st.error;
-  $('#ha-status').textContent = line;
-}
-
-async function loadHa() {
-  const h = await (await fetch('/api/ha-bridge')).json();
-  $('#ha-enabled').checked = !!h.enabled;
-  $('#ha-host').value = h.host || '';
-  $('#ha-port').value = h.port ?? 1883;
-  $('#ha-user').value = h.username || '';
-  $('#ha-pass').value = '';
-  $('#ha-tls').checked = !!h.tls;
-  $('#ha-disc').value = h.discovery_prefix || 'homeassistant';
-  $('#ha-topic').value = h.topic_prefix || 'xiaomihub';
-  syncSwitchAria();
-  renderHaStatus(h);
-}
-
-const _switchPolyfill = !('switch' in HTMLInputElement.prototype);
-function syncSwitchAria() {
-  if (!_switchPolyfill) return;
-  document.querySelectorAll('input[type="checkbox"][switch]').forEach((el) => {
-    el.setAttribute('aria-checked', el.checked ? 'true' : 'false');
-  });
-}
-if (_switchPolyfill) {
-  document.querySelectorAll('input[type="checkbox"][switch]').forEach((el) => {
-    el.setAttribute('role', 'switch');
-    el.addEventListener('change', () => {
-      el.setAttribute('aria-checked', el.checked ? 'true' : 'false');
-    });
-  });
-  syncSwitchAria();
-}
-
-$('#ha-enabled').addEventListener('change', () => $('#ha-host').setCustomValidity(''));
-$('#ha-host').addEventListener('input', () => $('#ha-host').setCustomValidity(''));
-$('#ha-reload').addEventListener('click', () => loadHa().catch(() => {}));
-
-$('#ha-form').addEventListener('submit', async (ev) => {
-  ev.preventDefault();
-  const hostInput = $('#ha-host');
-  hostInput.setCustomValidity('');
-  if ($('#ha-enabled').checked && !hostInput.value.trim()) {
-    hostInput.setCustomValidity('启用前请填写 Home Assistant MQTT Broker 地址。');
-  }
-  const form = ev.target;
-  if (!form.reportValidity()) return;
-  const btn = $('#ha-save');
-  const payload = {
-    enabled: $('#ha-enabled').checked,
-    host: hostInput.value.trim(),
-    port: Number($('#ha-port').value),
-    username: $('#ha-user').value.trim(),
-    password: $('#ha-pass').value,
-    tls: $('#ha-tls').checked,
-    discovery_prefix: $('#ha-disc').value.trim(),
-    topic_prefix: $('#ha-topic').value.trim(),
-  };
-  btn.disabled = true;
-  $('#ha-msg').className = '';
-  $('#ha-msg').textContent = '保存 HA 桥接配置中…';
-  try {
-    const r = await fetch(apiUrl('/api/ha-bridge'), {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(payload),
-    });
-    const j = await r.json();
-    if (j.code === 401) {
-      $('#ha-msg').className = 'err';
-      $('#ha-msg').textContent = '需要管理密码解锁后才能保存 HA 桥接配置。';
-      promptAuth('请先输入管理密码解锁，再点击「保存 HA 桥接配置」。');
-      return;
-    }
-    const ok = r.ok && !j.error;
-    $('#ha-msg').className = ok ? 'ok' : 'err';
-    $('#ha-msg').textContent = ok
-      ? '已保存并即时生效（无需重启容器）。'
-      : (j.error || j.msg || '保存失败');
-    if (ok) {
-      $('#ha-pass').value = '';
-      renderHaStatus(j);
-      scheduleReload('ha', loadHa, 2000);
-    }
-  } catch (e) {
-    $('#ha-msg').className = 'err';
-    $('#ha-msg').textContent = String(e);
-  } finally {
-    btn.disabled = false;
-  }
-});
-
-function renderLinkStatus(l) {
-  const st = l.status || {};
-  let line = '状态: ' + (l.enabled ? (st.running ? '运行中' : '已启用（待启动）') : '已关闭') +
-    ' · 已连客户端: ' + (st.clients ?? 0) +
-    ' · 已注册设备: ' + (st.devices ?? 0) +
-    ' · 接收控制: ' + (st.commands_rx ?? 0) +
-    ' · 发送帧: ' + (st.frames_tx ?? 0) +
-    ' · 密钥: ' + (l.has_key ? '已存' : '无');
-  if (st.error) line += ' · 提示: ' + st.error;
-  $('#link-status').textContent = line;
-}
-
-async function loadLink() {
-  const l = await (await fetch('/api/unihome-link')).json();
-  $('#link-enabled').checked = !!l.enabled;
-  $('#link-host').value = l.host || '';
-  $('#link-port').value = l.tcp_port ?? 18089;
-  $('#link-sock').value = l.socket_path || '';
-  $('#link-key').value = '';
-  $('#link-clear-key').checked = false;
-  $('#link-unix-auth').checked = !!l.require_auth_on_unix;
-  syncSwitchAria();
-  renderLinkStatus(l);
-}
-
-$('#link-enabled').addEventListener('change', () => $('#link-host').setCustomValidity(''));
-$('#link-host').addEventListener('input', () => $('#link-host').setCustomValidity(''));
-$('#link-port').addEventListener('input', () => $('#link-host').setCustomValidity(''));
-$('#link-sock').addEventListener('input', () => $('#link-host').setCustomValidity(''));
-$('#link-key').addEventListener('input', () => {
-  if ($('#link-key').value) $('#link-clear-key').checked = false;
-});
-$('#link-clear-key').addEventListener('change', () => {
-  if ($('#link-clear-key').checked) $('#link-key').value = '';
-});
-$('#link-reload').addEventListener('click', () => loadLink().catch(() => {}));
-
-$('#link-form').addEventListener('submit', async (ev) => {
-  ev.preventDefault();
-  const hostInput = $('#link-host');
-  hostInput.setCustomValidity('');
-  const rawPort = $('#link-port').value.trim();
-  const tcpPort = rawPort === '' ? 0 : Number(rawPort);
-  if ($('#link-enabled').checked && !((hostInput.value.trim() && tcpPort > 0) || $('#link-sock').value.trim())) {
-    hostInput.setCustomValidity('启用前请配置有效的 TCP 地址+端口，或 Unix Socket 路径。');
-  }
-  const form = ev.target;
-  if (!form.reportValidity()) return;
-  const btn = $('#link-save');
-  const payload = {
-    enabled: $('#link-enabled').checked,
-    host: hostInput.value.trim(),
-    tcp_port: tcpPort,
-    socket_path: $('#link-sock').value.trim(),
-    key: $('#link-key').value,
-    clear_key: $('#link-clear-key').checked,
-    require_auth_on_unix: $('#link-unix-auth').checked,
-  };
-  btn.disabled = true;
-  $('#link-msg').className = '';
-  $('#link-msg').textContent = '保存 Link 配置中…';
-  try {
-    const r = await fetch(apiUrl('/api/unihome-link'), {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(payload),
-    });
-    const j = await r.json();
-    if (j.code === 401) {
-      $('#link-msg').className = 'err';
-      $('#link-msg').textContent = '需要管理密码解锁后才能保存 Link 配置。';
-      promptAuth('请先输入管理密码解锁，再点击「保存 Link 配置」。');
-      return;
-    }
-    const ok = r.ok && !j.error;
-    $('#link-msg').className = ok ? 'ok' : 'err';
-    $('#link-msg').textContent = ok
-      ? '已保存并即时生效（无需重启容器）。'
-      : (j.error || j.msg || '保存失败');
-    if (ok) {
-      $('#link-key').value = '';
-      $('#link-clear-key').checked = false;
-      renderLinkStatus(j);
-      scheduleReload('link', loadLink, 1500);
-    }
-  } catch (e) {
-    $('#link-msg').className = 'err';
-    $('#link-msg').textContent = String(e);
-  } finally {
-    btn.disabled = false;
-  }
-});
-
-let _qrTimer = null;
-function renderOff(j) {
-  $('#off-mode').checked = !!j.offline_mode;
-  $('#off-promote').checked = !!j.offline_standalone_primary;
-  $('#off-geek-auto').checked = !!j.geek_auto_login;
-  syncSwitchAria();
-  $('#off-status').textContent = '离线模式: ' + (j.offline_mode ? '已开启' : '未开启') +
-    ' · 独立升主: ' + (j.offline_standalone_primary ? '开' : '关') +
-    ' · 极客免码: ' + (j.geek_auto_login ? '开' : '关') +
-    ' · Mesh密钥: ' + (j.has_mesh_keys ? ('就绪 (' + (j.mesh_keys_source || 'local') + ')') : '无') +
-    ' · BLE密钥 ' + (j.ble_key_count || 0) + ' 条 · Mesh节点 ' + (j.mesh_dev_count || 0) +
-    ' · 规则 ' + (j.mesh_rule_count || 0) + ' · 目录 ' + (j.catalog_count || 0) +
-    ' · bt_db: ' + (j.db_present ? '有' : '无') + ' · 极客缓存: ' + (j.geek_cached_count || 0) +
-    ' · 固件: ' + (j.pack_version || '未安装') + (j.ota_staged ? ' (待更新包已就绪)' : '');
-}
-
-async function loadOff() {
-  const j = await (await fetch('/api/offline-keys')).json();
-  renderOff(j);
-}
-
-function drawQrRows(rows) {
-  const cv = $('#off-qr-canvas');
-  const ctx = cv.getContext('2d');
-  const n = rows.length;
-  const pad = 4;
-  const total = n + pad * 2;
-  const scale = Math.max(1, Math.floor(cv.width / total));
-  const size = total * scale;
-  cv.width = size;
-  cv.height = size;
-  ctx.fillStyle = '#fff';
-  ctx.fillRect(0, 0, size, size);
-  ctx.fillStyle = '#000';
-  for (let y = 0; y < n; y++) {
-    const row = rows[y];
-    for (let x = 0; x < row.length; x++) {
-      if (row[x] === '1') ctx.fillRect((x + pad) * scale, (y + pad) * scale, scale, scale);
-    }
-  }
-  $('#off-qr-box').hidden = false;
-}
-
-async function pollQr(sid, left) {
-  if (left <= 0) {
-    $('#off-msg').className = 'err';
-    $('#off-msg').textContent = '扫码超时，请重新生成二维码。';
-    $('#off-qr-box').hidden = true;
-    return;
-  }
-  try {
-    const r = await fetch(apiUrl('/api/offline-qr'), {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({action: 'poll', session_id: sid}),
-    });
-    const j = await r.json();
-    if (!r.ok || j.status === 'expired' || j.status === 'error') {
-      $('#off-msg').className = 'err';
-      $('#off-msg').textContent = j.error || j.msg || '扫码拉取失败';
-      $('#off-qr-box').hidden = true;
-      return;
-    }
-    if (j.status === 'synced') {
-      $('#off-qr-box').hidden = true;
-      $('#off-msg').className = 'ok';
-      $('#off-msg').textContent = '已一次性提取 BLE 密钥 ' + (j.ble_key_count || 0) + ' 条，Mesh 设备 ' + (j.mesh_dev_count || 0) + ' 个，云端凭据已销毁。';
-      loadOff().catch(() => {});
-      loadBle().catch(() => {});
-      return;
-    }
-    _qrTimer = setTimeout(() => pollQr(sid, left - 1), 2200);
-  } catch (e) {
-    $('#off-msg').className = 'err';
-    $('#off-msg').textContent = String(e);
-  }
-}
-
-$('#off-reload').addEventListener('click', () => loadOff().catch(() => {}));
-
-$('#off-qr-btn').addEventListener('click', async () => {
-  clearTimeout(_qrTimer);
-  const btn = $('#off-qr-btn');
-  btn.disabled = true;
-  $('#off-msg').className = '';
-  $('#off-msg').textContent = '获取小米扫码登录二维码中…';
-  try {
-    const r = await fetch(apiUrl('/api/offline-qr'), {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({action: 'start', region: ($('#off-region').value || 'cn').trim()}),
-    });
-    const j = await r.json();
-    if (j.code === 401) {
-      $('#off-msg').className = 'err';
-      $('#off-msg').textContent = '需要管理密码解锁后才能发起扫码拉取。';
-      promptAuth('请先输入管理密码解锁。');
-      return;
-    }
-    if (r.ok && j.code === 0 && j.qr_rows && j.session_id) {
-      drawQrRows(j.qr_rows);
-      $('#off-msg').className = 'ok';
-      $('#off-msg').textContent = '请用米家/小米账号扫码确认（完成后仅保存本地密钥）。';
-      _qrTimer = setTimeout(() => pollQr(j.session_id, 60), 2000);
-    } else {
-      $('#off-msg').className = 'err';
-      $('#off-msg').textContent = j.error || j.msg || '获取二维码失败';
-    }
-  } catch (e) {
-    $('#off-msg').className = 'err';
-    $('#off-msg').textContent = String(e);
-  } finally {
-    btn.disabled = false;
-  }
-});
-
-$('#off-passcode-btn').addEventListener('click', async () => {
-  const btn = $('#off-passcode-btn');
-  btn.disabled = true;
-  $('#off-msg').className = '';
-  $('#off-msg').textContent = '读取本地极客版连接码…';
-  try {
-    const r = await fetch(apiUrl('/api/geek-passcode'), { method: 'POST' });
-    const j = await r.json();
-    if (j.code === 401) {
-      $('#off-msg').className = 'err';
-      $('#off-msg').textContent = '需要管理密码解锁后才能查看连接码。';
-      promptAuth('请先输入管理密码解锁。');
-      return;
-    }
-    if (r.ok && j.code === 0 && j.passcode) {
-      $('#off-msg').className = 'ok';
-      $('#off-msg').textContent = '极客版 6 位连接码: ' + j.passcode + (j.url ? (' · 地址 ' + j.url) : '');
-    } else {
-      $('#off-msg').className = 'err';
-      $('#off-msg').textContent = j.error || j.msg || '未获取到连接码';
-    }
-  } catch (e) {
-    $('#off-msg').className = 'err';
-    $('#off-msg').textContent = String(e);
-  } finally {
-    btn.disabled = false;
-  }
-});
-
-$('#off-ota-btn').addEventListener('click', async () => {
-  const btn = $('#off-ota-btn');
-  btn.disabled = true;
-  $('#off-msg').className = '';
-  $('#off-msg').textContent = '提交本地固件包更新请求…';
-  try {
-    const r = await fetch(apiUrl('/api/offline-ota'), { method: 'POST' });
-    const j = await r.json();
-    if (j.code === 401) {
-      $('#off-msg').className = 'err';
-      $('#off-msg').textContent = '需要管理密码解锁后才能应用固件更新。';
-      promptAuth('请先输入管理密码解锁。');
-      return;
-    }
-    const ok = r.ok && j.code === 0;
-    $('#off-msg').className = ok ? 'ok' : 'err';
-    $('#off-msg').textContent = ok
-      ? ('已安排本地 OTA 更新（当前版本 ' + (j.pack_version || '未安装') + '），容器将自动验签替换并重启生效。')
-      : (j.error || j.msg || '未找到可应用的本地固件包');
-  } catch (e) {
-    $('#off-msg').className = 'err';
-    $('#off-msg').textContent = String(e);
-  } finally {
-    btn.disabled = false;
-  }
-});
-
-$('#off-form').addEventListener('submit', async (ev) => {
-  ev.preventDefault();
-  const btn = $('#off-save');
-  const payload = {
-    offline_mode: $('#off-mode').checked,
-    offline_standalone_primary: $('#off-promote').checked,
-    geek_auto_login: $('#off-geek-auto').checked,
-    net_key: $('#off-netkey').value.trim(),
-    app_key: $('#off-appkey').value.trim(),
-    iv_index: $('#off-iv').value.trim(),
-    uni_address: Number($('#off-uni').value || 1),
-    import_json: $('#off-json').value.trim(),
-    clear_keys: $('#off-clear').checked,
-  };
-  btn.disabled = true;
-  $('#off-msg').className = '';
-  $('#off-msg').textContent = '保存离线配置中…';
-  try {
-    const r = await fetch(apiUrl('/api/offline-keys'), {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(payload),
-    });
-    const j = await r.json();
-    if (j.code === 401) {
-      $('#off-msg').className = 'err';
-      $('#off-msg').textContent = '需要管理密码解锁后才能保存离线配置。';
-      promptAuth('请先输入管理密码解锁。');
-      return;
-    }
-    const ok = r.ok && !j.error;
-    $('#off-msg').className = ok ? 'ok' : 'err';
-    $('#off-msg').textContent = ok ? '已保存并即时热重载离线密钥。' : (j.error || j.msg || '保存失败');
-    if (ok) {
-      $('#off-netkey').value = '';
-      $('#off-appkey').value = '';
-      $('#off-json').value = '';
-      $('#off-clear').checked = false;
-      renderOff(j);
-      scheduleReload('ble', loadBle, 1500);
-    }
-  } catch (e) {
-    $('#off-msg').className = 'err';
-    $('#off-msg').textContent = String(e);
-  } finally {
-    btn.disabled = false;
-  }
-});
-
-load().catch(() => {});
-loadBle().catch(() => {});
-loadLink().catch(() => {});
-loadHa().catch(() => {});
-loadOff().catch(() => {});
+syncAuth();
+loadBootstrap().catch(()=>{load().catch(()=>{});loadBle().catch(()=>{});loadLink().catch(()=>{});loadHa().catch(()=>{});loadOff().catch(()=>{});});
 </script>
 </body>
 </html>
@@ -3283,6 +2809,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(_IDENTITY_HTML_GZIP, "text/html; charset=utf-8", 200, precompressed=True)
             else:
                 self._html(identity_page())
+            return
+        if api == "api/bootstrap" and not via_luci:
+            self._json(bootstrap_state())
             return
         if api == "api/state" and not via_luci:
             self._json(public_state())

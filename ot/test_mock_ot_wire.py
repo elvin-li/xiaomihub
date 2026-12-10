@@ -360,6 +360,41 @@ class FramingTests(unittest.TestCase):
         self.assertEqual(skipped2, b"")
         self.assertEqual(rest2, b"")
 
+    def test_take_request_skips_binary_0x7b_in_header_without_deadlock(self):
+        mod, _root = _fresh(self, dinfo={"did": DID})
+        wrapped = _mqtt_wrap({"id": 12, "method": "local.query_did"}, req_id=0x7B)
+        self.assertEqual(wrapped[5], 0x7B)
+        obj, rest, skipped = mod._take_request(wrapped)
+        self.assertIsNone(skipped)
+        self.assertEqual(rest, b"")
+        self.assertEqual(obj["method"], "local.query_did")
+        self.assertEqual(obj["id"], 12)
+
+    def test_take_request_does_not_smuggle_dict_inside_array_prefix(self):
+        mod, _root = _fresh(self, dinfo={"did": DID})
+        for payload in (
+            b'[{"method":"local.query_did","id":1}]\n',
+            b'[{"method":"local.query_did","id":1}',
+        ):
+            obj, _rest, skipped = mod._take_request(payload)
+            self.assertFalse(isinstance(obj, dict), f"smuggled dict from {payload!r}")
+            self.assertIsNone(skipped)
+
+        obj, rest, skipped = mod._take_request(b'[]\n{"method":"local.info","id":2}\n')
+        self.assertEqual(obj, [])
+        self.assertEqual(rest, b'\n{"method":"local.info","id":2}\n')
+        self.assertIsNone(skipped)
+
+    def test_main_honors_preset_shutdown_and_clears_in_finally(self):
+        mod, _root = _fresh(self, dinfo={"did": DID})
+        mod.PORTS = [0]
+        mod._SHUTDOWN.set()
+        with _captured_log() as buf:
+            rc = mod.main()
+        self.assertEqual(rc, 0)
+        self.assertFalse(mod._SHUTDOWN.is_set())
+        self.assertIn("stop signal arrived before startup", buf.getvalue())
+
 
 class SocketTests(unittest.TestCase):
     @contextlib.contextmanager

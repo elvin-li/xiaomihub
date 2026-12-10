@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import selectors
 import socket
 import stat
@@ -34,6 +35,7 @@ for _p in (_FILE_ROOT, _LIB):
         sys.path.insert(0, str(_p))
 
 from loglimit import RateLimitedLog, flush_all, write_line
+import ble_config
 from wire import mqtt as mqtt_wire
 import safeio
 from net import tcp_splice, wake_loop
@@ -132,12 +134,26 @@ def _unquote_devinfo(val: object, max_len: int = 128) -> str:
     return _CTRL_RE.sub("", s).strip()[:max_len]
 
 
+def _lstat_sig(path: Path | None) -> tuple[int, int, int] | None:
+    if path is None:
+        return None
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        return (-1, st.st_mode, 0)
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+
+
 def _load_devinfo_catalog_ref(
     db_path: Path | None = None,
     *,
     use_stat_ttl: bool = False,
     sqlite_timeout: float = 0.5,
-) -> tuple[tuple[int, int] | None, dict[str, dict[str, object]]]:
+) -> tuple[tuple | None, dict[str, dict[str, object]]]:
     global _DEVINFO_CACHE_KEY, _DEVINFO_CACHE_DATA, _DEVINFO_LAST_STAT_AT
     from offline import store as offline_store
 
@@ -151,26 +167,22 @@ def _load_devinfo_catalog_ref(
                 and _DEVINFO_CACHE_KEY[0] == path_str
                 and (now - _DEVINFO_LAST_STAT_AT) < _DEVINFO_STAT_TTL_S
             ):
-                eff = _DEVINFO_CACHE_KEY[3] if len(_DEVINFO_CACHE_KEY) > 3 else _DEVINFO_CACHE_KEY[1]
+                eff = _DEVINFO_CACHE_KEY[4] if len(_DEVINFO_CACHE_KEY) > 4 else _DEVINFO_CACHE_KEY[1]
                 return eff, _DEVINFO_CACHE_DATA
 
-    db_sig: tuple[int, int] | None = None
-    if path is not None:
-        try:
-            st = os.lstat(path)
-            if stat.S_ISLNK(st.st_mode):
-                return None, {}
-            if stat.S_ISREG(st.st_mode):
-                db_sig = (int(st.st_mtime_ns), int(st.st_size))
-        except OSError:
-            db_sig = None
+    db_sig = _lstat_sig(path)
+    if db_sig is not None and db_sig[0] == -1:
+        return None, {}
+    wal_sig = _lstat_sig(Path(f"{path}-wal")) if path is not None else None
+    if wal_sig is not None and wal_sig[0] == -1:
+        wal_sig = None
 
     off_sig = offline_store.bundle_stat_sig()
-    cache_key = (path_str, db_sig, off_sig)
+    cache_key = (path_str, db_sig, wal_sig, off_sig)
     with _DEVINFO_CACHE_LOCK:
-        if _DEVINFO_CACHE_KEY is not None and _DEVINFO_CACHE_KEY[:3] == cache_key:
+        if _DEVINFO_CACHE_KEY is not None and _DEVINFO_CACHE_KEY[:4] == cache_key:
             _DEVINFO_LAST_STAT_AT = now
-            return _DEVINFO_CACHE_KEY[3], _DEVINFO_CACHE_DATA
+            return _DEVINFO_CACHE_KEY[4], _DEVINFO_CACHE_DATA
 
     out: dict[str, dict[str, object]] = {}
     db_locked = False
@@ -232,9 +244,9 @@ def _load_devinfo_catalog_ref(
         }
 
     eff_sig = (
-        db_sig
-        if db_sig is not None
-        else ((off_sig[1], off_sig[2]) if (off_sig is not None and off_cat) else None)
+        (db_sig, wal_sig, off_sig)
+        if (db_sig is not None or wal_sig is not None or (off_sig is not None and off_cat))
+        else None
     )
     if db_locked:
         with _DEVINFO_CACHE_LOCK:
@@ -243,7 +255,7 @@ def _load_devinfo_catalog_ref(
         return None, out
 
     with _DEVINFO_CACHE_LOCK:
-        _DEVINFO_CACHE_KEY = (path_str, db_sig, off_sig, eff_sig)
+        _DEVINFO_CACHE_KEY = (path_str, db_sig, wal_sig, off_sig, eff_sig)
         _DEVINFO_CACHE_DATA = out
         _DEVINFO_LAST_STAT_AT = now
     return eff_sig, out
@@ -251,7 +263,7 @@ def _load_devinfo_catalog_ref(
 
 def load_devinfo_catalog(
     db_path: Path | None = None,
-) -> tuple[tuple[int, int] | None, dict[str, dict[str, object]]]:
+) -> tuple[tuple | None, dict[str, dict[str, object]]]:
     """Read non-secret device metadata (name, room, model, pdid, urn, connect_type, online)."""
     eff_sig, data = _load_devinfo_catalog_ref(db_path, use_stat_ttl=False)
     return eff_sig, dict(data)
@@ -576,9 +588,17 @@ def build_mqtt_subscribe(packet_id: int, topic_filter: str) -> bytes:
     return mqtt_wire.build_subscribe(packet_id, topic_filter, qos=0)
 
 
-def _parse_mqtt_packets(buf: bytearray) -> list[tuple[int, int, bytes]]:
+def _parse_mqtt_packets(buf: bytearray, *, raise_on_error: bool = False) -> list[tuple[int, int, bytes]]:
     """Extract complete ``(pkt_type, flags, body)`` frames from ``buf`` in-place."""
-    return mqtt_wire.drain_packets(buf, max_packet=_MAX_PACKET_BYTES, clear_on_error=True)
+    if not raise_on_error:
+        return mqtt_wire.drain_packets(buf, max_packet=_MAX_PACKET_BYTES, clear_on_error=True)
+    frames = mqtt_wire.drain_packets(buf, max_packet=_MAX_PACKET_BYTES, clear_on_error=False)
+    if len(buf) >= 2:
+        try:
+            mqtt_wire.decode_remaining_length(buf, 1, max_packet=_MAX_PACKET_BYTES)
+        except ValueError as exc:
+            raise ConnectionError(f"invalid MQTT remaining length: {exc}") from exc
+    return frames
 
 
 class HaMqttBridge:
@@ -650,6 +670,20 @@ class HaMqttBridge:
             self._ensure_worker()
         return self.public_state()
 
+    def is_active(self) -> bool:
+        """Return True while the MQTT bridge worker thread is running."""
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
+    def _on_ble_config_changed(self) -> None:
+        global _DEVINFO_LAST_STAT_AT
+        with _DEVINFO_CACHE_LOCK:
+            _DEVINFO_LAST_STAT_AT = 0.0
+        with self._lock:
+            wake = self._wake_pipe
+        if wake is not None:
+            wake.poke()
+
     def _ensure_worker(self) -> None:
         with self._lock:
             if not (self._cfg["enabled"] and self._cfg["host"]) or _is_offline():
@@ -662,11 +696,13 @@ class HaMqttBridge:
             wake = wake_loop.WakePipe()
             self._wake_pipe = wake
             self._discovered.clear()
+            ble_config.add_change_listener(self._on_ble_config_changed)
             t = threading.Thread(target=self._worker_loop, args=(self._stop, wake, gen), daemon=True, name="ha-mqtt")
             self._thread = t
             t.start()
 
     def stop_worker(self) -> None:
+        ble_config.remove_change_listener(self._on_ble_config_changed)
         with self._lock:
             self._worker_gen += 1
             self._stop.set()
@@ -1002,19 +1038,34 @@ class HaMqttBridge:
                 _bridge_log(f"ignored MQTT command ({why})")
 
     def _dispatch_publishes(
-        self, pkts: list[tuple[int, int, bytes]], top_prefix: str, *, log_errors: bool
-    ) -> None:
-        for ptype, _pflags, pbody in pkts:
-            if ptype == 3 and len(pbody) >= 2:  # PUBLISH (QoS 0)
-                tlen = struct.unpack_from(">H", pbody, 0)[0]
-                if 2 + tlen <= len(pbody):
-                    in_topic = pbody[2 : 2 + tlen].decode("utf-8", "replace")
-                    in_data = pbody[2 + tlen :]
-                    try:
-                        self._handle_incoming_publish(in_topic, in_data, top_prefix)
-                    except Exception as exc:  # isolate malformed command from bridge thread
-                        if log_errors:
-                            _bridge_log(f"dropped one incoming MQTT command ({type(exc).__name__})")
+        self,
+        pkts: list[tuple[int, int, bytes]],
+        top_prefix: str,
+        *,
+        log_errors: bool,
+        sock: socket.socket | None = None,
+    ) -> list[bytes]:
+        pubacks: list[bytes] = []
+        for ptype, pflags, pbody in pkts:
+            if ptype == 3:  # PUBLISH (QoS 0/1/2)
+                parsed = mqtt_wire.parse_publish_body((ptype << 4) | pflags, pbody)
+                if parsed is None:
+                    continue
+                in_topic, pkt_id, in_data = parsed
+                try:
+                    self._handle_incoming_publish(in_topic, in_data, top_prefix)
+                except Exception as exc:  # isolate malformed command from bridge thread
+                    if log_errors:
+                        _bridge_log(f"dropped one incoming MQTT command ({type(exc).__name__})")
+                qos = (pflags >> 1) & 0x03
+                if qos == 1 and pkt_id is not None:
+                    pubacks.append(mqtt_wire.build_puback(pkt_id))
+        if pubacks and sock is not None:
+            sock.setblocking(True)
+            sock.settimeout(5.0)
+            sock.sendall(b"".join(pubacks))
+            sock.setblocking(False)
+        return pubacks
 
     def _worker_loop(
         self,
@@ -1066,7 +1117,7 @@ class HaMqttBridge:
                                 self._sock = sock
 
                     avail_topic = f"{cfg['topic_prefix']}/bridge/availability"
-                    cid = f"xiaomihub_{os.getpid() & 0xFFFF:04x}"
+                    cid = f"xiaomihub_{os.getpid() & 0xFFFF:04x}_{secrets.token_hex(3)}"
                     sock.settimeout(5.0)
                     sock.sendall(
                         build_mqtt_connect(
@@ -1089,7 +1140,7 @@ class HaMqttBridge:
                         rbuf.extend(head)
                         if len(rbuf) > _MAX_PACKET_BYTES:
                             raise OSError("MQTT CONNACK too large")
-                        pkts = _parse_mqtt_packets(rbuf)
+                        pkts = _parse_mqtt_packets(rbuf, raise_on_error=True)
                     if pkts[0][0] != 2 or len(pkts[0][2]) < 2 or pkts[0][2][1] != 0:
                         rc = pkts[0][2][1] if pkts and len(pkts[0][2]) >= 2 else -1
                         raise OSError(f"MQTT CONNACK refused (code={rc})")
@@ -1113,7 +1164,7 @@ class HaMqttBridge:
                     log(f"connected Home Assistant MQTT broker {cfg['host']}:{cfg['port']} (tls={int(cfg['tls'])})")
                     backoff = _RECONNECT_S
 
-                    self._dispatch_publishes(pkts[1:], cfg["topic_prefix"], log_errors=False)
+                    self._dispatch_publishes(pkts[1:], cfg["topic_prefix"], log_errors=False, sock=sock)
 
                     last_ping = time.monotonic()
                     last_rx = last_ping
@@ -1149,12 +1200,14 @@ class HaMqttBridge:
                                     last_rx = time.monotonic()
                                     rbuf.extend(chunk)
                                     if len(rbuf) > _MAX_PACKET_BYTES * 2:
-                                        rbuf.clear()
-                                        break
+                                        raise ConnectionError("MQTT read buffer exceeded limit")
                                     if not (ssl_sock_type is not None and isinstance(sock, ssl_sock_type) and sock.pending() > 0):
                                         break
                                 self._dispatch_publishes(
-                                    _parse_mqtt_packets(rbuf), cfg["topic_prefix"], log_errors=True
+                                    _parse_mqtt_packets(rbuf, raise_on_error=True),
+                                    cfg["topic_prefix"],
+                                    log_errors=True,
+                                    sock=sock,
                                 )
 
                         now = time.monotonic()
@@ -1247,6 +1300,13 @@ def save_config(body: dict) -> dict:
 
 def public_payload() -> dict:
     return bridge().public_state()
+
+
+def is_active() -> bool:
+    """Return True if the global HA MQTT bridge worker is active."""
+    with _BRIDGE_LOCK:
+        b = _GLOBAL_BRIDGE
+    return b.is_active() if b is not None else False
 
 
 def close() -> None:

@@ -874,6 +874,26 @@ class TeeBufferAndTruncateTests(unittest.TestCase):
             self.assertNotIn(b"\x00", raw)
             self.assertEqual(raw, b"[b] error second line\n")
 
+    def test_is_important_precheck_and_no_umask_mutation(self):
+        from unittest import mock
+
+        self.assertFalse(loglines.is_important("keepalive ack count=3 intvl=60 demoted=2\n"))
+        self.assertFalse(loglines.is_important("ordinary debug message without markers\n"))
+        self.assertTrue(loglines.is_important("[gw] ERROR failed=2 timeout\n"))
+        self.assertTrue(loglines.is_important('"GET /identity HTTP/1.1" 503 -\n'))
+        self.assertFalse(loglines.is_important('"GET /error HTTP/1.1" 200 -\n'))
+
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = os.path.join(td, "no_umask.sock")
+            ring = LineRing()
+            srv = LogServer(ring, sock_path)
+            with mock.patch.object(loglines.os, "umask", side_effect=AssertionError("umask must not be modified")):
+                self.assertTrue(srv.start())
+            try:
+                self.assertEqual(os.stat(sock_path).st_mode & 0o777, 0o600)
+            finally:
+                srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()

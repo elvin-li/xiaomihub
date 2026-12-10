@@ -244,6 +244,28 @@ def send_once(
             _close_quietly(conn)
 
 
+def _drain(conn, max_frames: int = 32, *, timeout: float | None = None) -> None:
+    """Drain up to `max_frames` non-blocking chunks from `conn`; raise on EOF."""
+    setblocking = getattr(conn, "setblocking", None)
+    settimeout = getattr(conn, "settimeout", None)
+    if callable(setblocking):
+        setblocking(False)
+    try:
+        for _ in range(max_frames):
+            try:
+                drained = conn.recv(4096)
+            except BlockingIOError:
+                return
+            if not drained:
+                raise ConnectionResetError("CAP closed tbus apinfo session")
+    finally:
+        if timeout is not None and callable(settimeout):
+            try:
+                settimeout(timeout)
+            except OSError:
+                pass
+
+
 def run_loop(
     stop: threading.Event,
     identity: NetapiIdentity,
@@ -305,6 +327,12 @@ def run_loop(
                         next_target_at = now_m + _TARGET_CACHE_TTL_S
                     if live_conn is not None and live_target != cached_target:
                         _close_live()
+                    if live_conn is not None:
+                        try:
+                            _drain(live_conn, max_frames=32, timeout=budget)
+                            live_conn.sendall(frame)
+                        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, EOFError, OSError):
+                            _close_live()
                     if live_conn is None:
                         conn, _owned = open_connection(
                             host=host, port=port, timeout=timeout, resolved_target=cached_target
@@ -316,19 +344,6 @@ def run_loop(
                             raise
                         live_conn = conn
                         live_target = cached_target
-                    else:
-                        try:
-                            live_conn.setblocking(False)
-                            while True:
-                                drained = live_conn.recv(4096)
-                                if not drained:
-                                    raise ConnectionResetError("CAP closed tbus apinfo session")
-                        except BlockingIOError:
-                            pass
-                        finally:
-                            if live_conn is not None:
-                                live_conn.settimeout(budget)
-                        live_conn.sendall(frame)
                 if failures >= 3:
                     log(f"CAP:784 succeeds again after {failures} failure(s)")
                 failures = 0

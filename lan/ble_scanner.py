@@ -39,7 +39,7 @@ import ble_config
 import safeio
 from esphome import EspHomeGattTarget, EspHomeProxyEntry, EspHomeScannerPool
 from loglimit import RateLimitedLog, flush_all, write_line
-from net import tcp_splice
+from net import tcp_splice, wake_loop
 
 USAGE = """usage: ble_scanner.py   (takes no arguments)
 Passive Xiaomi 0xFE95 MiBeacon + optional Mesh 2.0 GATT Proxy scanner."""
@@ -60,7 +60,7 @@ PROV_CHAR_SECURE_AUTH_UUID = "00000016-0000-1000-8000-00805f9b34fb"
 _DEDUP_WINDOW_S = 10.0
 _MAX_DEDUP_ENTRIES = 2048
 _RETRY_SLEEP_S = 10.0
-_CONFIG_POLL_S = 5.0
+_CONFIG_POLL_S = 1.0
 _STATUS_FLUSH_S = 30.0
 # Rate-limit counter-only status writes; state changes bypass this up to _STATUS_STATE_MIN_S.
 _STATUS_FRAMES_S = 120.0
@@ -86,6 +86,7 @@ _proxy_try_log = RateLimitedLog(log, burst=1, window=60.0)
 _proxy_end_log = RateLimitedLog(log, burst=1, window=60.0)
 _prov_try_log = RateLimitedLog(log, burst=1, window=60.0)
 _prov_end_log = RateLimitedLog(log, burst=1, window=60.0)
+_mismatch_log = RateLimitedLog(log, burst=2, window=60.0)
 
 
 def _offline_env() -> str | None:
@@ -193,6 +194,44 @@ def match_network_id(proxy_svc_data: bytes | None, network_id: bytes) -> bool:
     if not proxy_svc_data or len(network_id) != 8:
         return False
     return proxy_svc_data[0] == 0x00 and len(proxy_svc_data) >= 9 and proxy_svc_data[1:9] == network_id
+
+
+def _extract_network_pdus_from_proxy_chunks(chunks: list[bytes]) -> list[bytes]:
+    """Reassemble complete Mesh Network PDUs (SAR type 0x00) from GATT Proxy chunks."""
+    out: list[bytes] = []
+    seg_buf = bytearray()
+    in_seg = False
+    for chunk in chunks:
+        if not chunk:
+            continue
+        hdr = chunk[0]
+        sar = (hdr >> 6) & 0x03
+        msg_type = hdr & 0x3F
+        if msg_type != 0:
+            in_seg = False
+            seg_buf.clear()
+            continue
+        body = chunk[1:]
+        if sar == 0:
+            in_seg = False
+            seg_buf.clear()
+            if len(body) >= 14:
+                out.append(body)
+        elif sar == 1:
+            seg_buf = bytearray(body)
+            in_seg = True
+        elif sar == 2 and in_seg:
+            seg_buf.extend(body)
+        elif sar == 3 and in_seg:
+            seg_buf.extend(body)
+            in_seg = False
+            if len(seg_buf) >= 14:
+                out.append(bytes(seg_buf))
+            seg_buf.clear()
+        else:
+            in_seg = False
+            seg_buf.clear()
+    return out
 
 
 class FrameDeduplicator:
@@ -416,6 +455,30 @@ async def _get_or_wake(queue: "asyncio.Queue", wake: asyncio.Event):
         await asyncio.gather(getter, waker, return_exceptions=True)
 
 
+async def _wait_event_or_sleep(ev: asyncio.Event, timeout: float) -> None:
+    """Wait until `ev` is set or `asyncio.sleep(timeout)` finishes."""
+    if ev.is_set():
+        return
+    sleep_task = asyncio.ensure_future(asyncio.sleep(timeout))
+    ev_task = asyncio.ensure_future(ev.wait())
+    woke = [False]
+
+    def _on_ev(_t: asyncio.Future) -> None:
+        woke[0] = True
+        if not sleep_task.done():
+            sleep_task.cancel()
+
+    ev_task.add_done_callback(_on_ev)
+    try:
+        await sleep_task
+    except asyncio.CancelledError:
+        if not woke[0]:
+            raise
+    finally:
+        if not ev_task.done():
+            ev_task.cancel()
+
+
 _HAS_BLEAK_CACHE: bool | None = None
 
 
@@ -486,6 +549,7 @@ async def _scan_once_with_sock(
         "connected": False,
         "proxy_rssi": 0,
         "error": "",
+        "mismatched_network_ids": {},
     }
     # key -> (BLEDevice, name, rssi, last_seen_monotonic)
     proxies: dict[str, tuple[object, str, int, float]] = {}
@@ -500,6 +564,9 @@ async def _scan_once_with_sock(
     # link, provisioning, or config state changes so sessions can wait cleanly on their queue.
     mesh_wake: set[asyncio.Event] = set()
     proxy_ready_ev = asyncio.Event()
+    bridge_wake_ev = asyncio.Event()
+    cfg_wake_ev = asyncio.Event()
+    loop = asyncio.get_running_loop()
 
     def _rx_put(msg: dict[str, object]) -> bool:
         try:
@@ -510,8 +577,21 @@ async def _scan_once_with_sock(
 
     def _wake_sessions() -> None:
         proxy_ready_ev.set()
+        bridge_wake_ev.set()
         for ev in list(mesh_wake):
             ev.set()
+
+    def _wake_loop_all() -> None:
+        _wake_sessions()
+        cfg_wake_ev.set()
+
+    def _wake_from_thread() -> None:
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(_wake_loop_all)
+
+    unbind_stop = wake_loop.bind_stop_wake(stop, _wake_from_thread, name="ble-scan-stop")
+    add_cfg_listener = getattr(ble_config, "add_change_listener", None)
+    unsub_cfg = add_cfg_listener(_wake_from_thread) if callable(add_cfg_listener) else None
 
     def _ingest_adv_bytes(
         addr: str,
@@ -561,17 +641,29 @@ async def _scan_once_with_sock(
                             pass
 
         # Layer 2: passive 0x1828 Mesh Proxy discovery (verified against k3(NetKey))
-        if psvc is not None and len(psvc) >= 9 and match_network_id(psvc, mesh_state["net_id"]):  # type: ignore[arg-type]
+        if psvc is not None and len(psvc) >= 9 and psvc[0] == 0x00 and mesh_state["net_id"]:
             if now is None:
                 now = time.monotonic()
-            pkey = addr or dev_name or str(id(dev_ref))
-            is_new = pkey not in proxies
-            if len(proxies) >= _MAX_PROXIES and is_new:
-                oldest = min(proxies, key=lambda k: proxies[k][3])
-                proxies.pop(oldest, None)
-            proxies[pkey] = (dev_ref, dev_name, rval, now)
-            if is_new:
-                proxy_ready_ev.set()
+            if match_network_id(psvc, mesh_state["net_id"]):  # type: ignore[arg-type]
+                pkey = addr or dev_name or str(id(dev_ref))
+                is_new = pkey not in proxies
+                if len(proxies) >= _MAX_PROXIES and is_new:
+                    oldest = min(proxies, key=lambda k: proxies[k][3])
+                    proxies.pop(oldest, None)
+                proxies[pkey] = (dev_ref, dev_name, rval, now)
+                if is_new:
+                    proxy_ready_ev.set()
+            else:
+                nid_hex = psvc[1:9].hex()
+                mismatches = mesh_state["mismatched_network_ids"]
+                if isinstance(mismatches, dict):
+                    if nid_hex not in mismatches and len(mismatches) >= 16:
+                        mismatches.pop(next(iter(mismatches)), None)
+                    mismatches[nid_hex] = now
+                pool.record_mismatched_network_id(nid_hex, dev_name or "ble")
+                _mismatch_log(
+                    f"0x1828 proxy NetworkID mismatch (saw={nid_hex}, expected={bytes(mesh_state['net_id']).hex()})"  # type: ignore[arg-type]
+                )
 
     def on_adv(dev, adv) -> None:
         sdata = getattr(adv, "service_data", None)
@@ -637,6 +729,15 @@ async def _scan_once_with_sock(
             last_esphome_entries = None
             await pool.close()
 
+    adv_tx_tasks: set[asyncio.Task] = set()
+
+    def _spawn_adv_tx(pdus: list[bytes]) -> None:
+        if not pdus or stop.is_set():
+            return
+        task = loop.create_task(pool.send_adv_pdus(pdus), name="esphome-adv-tx")
+        adv_tx_tasks.add(task)
+        task.add_done_callback(lambda t: adv_tx_tasks.discard(t))
+
     async def _mesh_bridge_task() -> None:
         """Maintain loopback TCP :15434 session with `ot/ble_gateway.py` ONLY when Mesh 2.0 is ON."""
         while not stop.is_set() and (cfg["enabled"] or cfg["mesh_enabled"]):
@@ -645,7 +746,10 @@ async def _scan_once_with_sock(
                 mesh_state["net_id"] = b""
                 proxies.clear()
                 _wake_sessions()
-                await asyncio.sleep(1.0)
+                bridge_wake_ev.clear()
+                if not stop.is_set() and not cfg["mesh_enabled"]:
+                    with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
+                        await asyncio.wait_for(bridge_wake_ev.wait(), timeout=30.0)
                 continue
             reader = writer = None
             try:
@@ -706,6 +810,10 @@ async def _scan_once_with_sock(
                                     nid = bytes.fromhex(nid_hex) if len(nid_hex) == 16 else b""
                                 except ValueError:
                                     nid = b""
+                                if nid != mesh_state["net_id"]:
+                                    mismatches = mesh_state["mismatched_network_ids"]
+                                    if isinstance(mismatches, dict):
+                                        mismatches.clear()
                                 mesh_state["net_id"] = nid
                                 if isinstance(obj.get("rssi_min"), int):
                                     mesh_state["rssi_min"] = int(obj["rssi_min"])
@@ -725,10 +833,27 @@ async def _scan_once_with_sock(
                                             except ValueError:
                                                 pass
                                     if parsed:
-                                        try:
-                                            tx_queue.put_nowait(parsed)
-                                        except asyncio.QueueFull:
-                                            pass
+                                        if mesh_state["connected"]:
+                                            try:
+                                                tx_queue.put_nowait(parsed)
+                                            except asyncio.QueueFull:
+                                                pass
+                                        elif _want_esphome(cfg) and pool.supports_adv_tx:
+                                            adv_pdus = _extract_network_pdus_from_proxy_chunks(parsed)
+                                            if adv_pdus:
+                                                _spawn_adv_tx(adv_pdus)
+                            elif op == "adv_tx":
+                                raw_pdus = obj.get("pdus") if isinstance(obj.get("pdus"), list) else obj.get("chunks")
+                                if isinstance(raw_pdus, list) and _want_esphome(cfg) and pool.supports_adv_tx:
+                                    adv_pdus = []
+                                    for item in raw_pdus[:32]:
+                                        if isinstance(item, str) and 2 <= len(item) <= 512:
+                                            try:
+                                                adv_pdus.append(bytes.fromhex(item))
+                                            except ValueError:
+                                                pass
+                                    if adv_pdus:
+                                        _spawn_adv_tx(adv_pdus)
                             elif op in ("prov_connect", "prov_write", "prov_disconnect"):
                                 try:
                                     prov_cmd_queue.put_nowait(obj)
@@ -743,7 +868,10 @@ async def _scan_once_with_sock(
                     except asyncio.CancelledError:
                         pass
             except Exception:
-                await asyncio.sleep(2.0)
+                bridge_wake_ev.clear()
+                if not stop.is_set():
+                    with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
+                        await asyncio.wait_for(bridge_wake_ev.wait(), timeout=2.0)
             finally:
                 mesh_state["gw_enabled"] = False
                 mesh_state["prov_enabled"] = False
@@ -792,11 +920,9 @@ async def _scan_once_with_sock(
                 mesh_state["connected"] = False
                 mesh_state["proxy_rssi"] = 0
                 proxy_ready_ev.clear()
-                if not (cfg["mesh_enabled"] and mesh_state["gw_enabled"] and mesh_state["net_id"]):
-                    try:
-                        await asyncio.wait_for(proxy_ready_ev.wait(), timeout=2.0)
-                    except asyncio.TimeoutError:
-                        pass
+                if not stop.is_set() and not (cfg["mesh_enabled"] and mesh_state["gw_enabled"] and mesh_state["net_id"]):
+                    with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
+                        await asyncio.wait_for(proxy_ready_ev.wait(), timeout=30.0)
                 continue
 
             now = time.monotonic()
@@ -810,10 +936,11 @@ async def _scan_once_with_sock(
             if picked is None:
                 _emit_proxy_state(False, len(proxies), 0, None, "")
                 proxy_ready_ev.clear()
-                try:
-                    await asyncio.wait_for(proxy_ready_ev.wait(), timeout=2.0)
-                except asyncio.TimeoutError:
-                    pass
+                next_cd = [exp - now for exp in proxy_cooldown.values() if exp > now]
+                idle_wait = max(0.5, min(30.0, min(next_cd))) if next_cd else 30.0
+                if not stop.is_set():
+                    with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
+                        await asyncio.wait_for(proxy_ready_ev.wait(), timeout=idle_wait)
                 continue
 
             _pkey, dev, prssi = picked
@@ -907,10 +1034,10 @@ async def _scan_once_with_sock(
                 now_w = time.monotonic()
                 has_other = any(proxy_cooldown.get(k, 0.0) <= now_w for k in proxies)
                 wait_s = 1 if has_other else max(5, int(mesh_state["reconnect_s"]))  # type: ignore[arg-type]
-                for _ in range(wait_s):
-                    if stop.is_set() or not cfg["mesh_enabled"]:
-                        break
-                    await asyncio.sleep(1.0)
+                proxy_ready_ev.clear()
+                if not stop.is_set() and cfg["mesh_enabled"]:
+                    with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
+                        await asyncio.wait_for(proxy_ready_ev.wait(), timeout=float(wait_s))
 
     async def _prov_gatt_task() -> None:
         """Opaque `0xFE95` GATT relay for `prov_mesh_secure` ONLY when `mesh_prov_enabled=True`."""
@@ -1058,41 +1185,42 @@ async def _scan_once_with_sock(
                 log(f"CoreBluetooth/BlueZ passive scan active -> {target[0]}:{target[1]}")
             if _want_esphome(cfg):
                 log(f"ESPHome Bluetooth Proxy pool active ({len(_to_proxy_entries(cfg))} node(s))")
-            last_cfg_ts = time.monotonic()
             gate = _StatusGate()
             while not stop.is_set():
-                await asyncio.sleep(1.0)
+                cfg_poll_s = _CONFIG_POLL_S
+                cfg_wake_ev.clear()
+                if not stop.is_set():
+                    await _wait_event_or_sleep(cfg_wake_ev, cfg_poll_s)
+                if stop.is_set():
+                    break
                 if scanner is not None:
                     _trim_seen_devices(scanner)
                 now = time.monotonic()
-                cfg_poll_s = 2.0 if cfg.get("mesh_prov_enabled") else _CONFIG_POLL_S
-                if (now - last_cfg_ts) >= cfg_poll_s:
-                    last_cfg_ts = now
-                    prev_mesh = bool(cfg["mesh_enabled"])
-                    prev_prov = bool(cfg.get("mesh_prov_enabled"))
-                    cfg = ble_config.load_config()
-                    if not (cfg["enabled"] or cfg["mesh_enabled"]):
-                        log("both BLE and Mesh disabled via :18088; stopping scan")
-                        break
-                    want_local_now = bool(cfg.get("local_ble_enabled", True)) and _has_bleak()
-                    if not want_local_now and not _want_esphome(cfg):
-                        log("both local BLE and ESPHome proxies disabled; stopping scan")
-                        break
-                    if want_local_now != local_active:
-                        log("local BLE toggle changed; cycling scanner session")
-                        break
-                    await _sync_esphome_pool(cfg)
-                    if bool(cfg["mesh_enabled"]) != prev_mesh:
-                        await _sync_mesh_tasks(bool(cfg["mesh_enabled"]))
-                        status_dirty = True
-                    if bool(cfg.get("mesh_prov_enabled")) != prev_prov:
-                        _wake_sessions()
-                    if not cfg.get("mesh_prov_enabled"):
-                        fe95_devices.clear()
-                    elif fe95_devices:
-                        cutoff = now - _FE95_DEV_STALE_S
-                        for m in [k for k, v in fe95_devices.items() if v[1] < cutoff]:
-                            fe95_devices.pop(m, None)
+                prev_mesh = bool(cfg["mesh_enabled"])
+                prev_prov = bool(cfg.get("mesh_prov_enabled"))
+                cfg = ble_config.load_config()
+                if not (cfg["enabled"] or cfg["mesh_enabled"]):
+                    log("both BLE and Mesh disabled via :18088; stopping scan")
+                    break
+                want_local_now = bool(cfg.get("local_ble_enabled", True)) and _has_bleak()
+                if not want_local_now and not _want_esphome(cfg):
+                    log("both local BLE and ESPHome proxies disabled; stopping scan")
+                    break
+                if want_local_now != local_active:
+                    log("local BLE toggle changed; cycling scanner session")
+                    break
+                await _sync_esphome_pool(cfg)
+                if bool(cfg["mesh_enabled"]) != prev_mesh:
+                    await _sync_mesh_tasks(bool(cfg["mesh_enabled"]))
+                    status_dirty = True
+                if bool(cfg.get("mesh_prov_enabled")) != prev_prov:
+                    _wake_sessions()
+                if not cfg.get("mesh_prov_enabled"):
+                    fe95_devices.clear()
+                elif fe95_devices:
+                    cutoff = now - _FE95_DEV_STALE_S
+                    for m in [k for k, v in fe95_devices.items() if v[1] < cutoff]:
+                        fe95_devices.pop(m, None)
                 esp_stats = pool.stats()
                 frames_tx = gate.due(
                     now,
@@ -1116,6 +1244,12 @@ async def _scan_once_with_sock(
                     )
                     status_dirty = False
     finally:
+        unbind_stop()
+        if callable(unsub_cfg):
+            with contextlib.suppress(Exception):
+                unsub_cfg()
+        for t in list(adv_tx_tasks):
+            t.cancel()
         if pool_task is not None:
             pool_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -1141,7 +1275,19 @@ def serve_forever(stop: threading.Event | None = None) -> int:
     idle_logged = False
     missing_logged = False
     bleak_ok = _has_bleak()
-    last_bleak_probe = time.monotonic()
+    wake_ev = threading.Event()
+    unbind_stop = wake_loop.bind_stop_wake(evt, wake_ev.set, name="ble-serve-stop")
+    add_cfg_listener = getattr(ble_config, "add_change_listener", None)
+    unsub_cfg = add_cfg_listener(wake_ev.set) if callable(add_cfg_listener) else None
+
+    def _wait_idle(timeout_s: float) -> None:
+        wake_ev.clear()
+        if not evt.is_set():
+            if callable(unsub_cfg):
+                wake_ev.wait(timeout_s)
+            else:
+                evt.wait(timeout_s)
+
     try:
         while not evt.is_set():
             cfg = ble_config.load_config()
@@ -1150,13 +1296,8 @@ def serve_forever(stop: threading.Event | None = None) -> int:
                     _write_stopped(bleak_ok)
                     log("disabled via :18088 config; scanner idling")
                     idle_logged = True
-                evt.wait(_CONFIG_POLL_S)
+                _wait_idle(_CONFIG_POLL_S)
                 continue
-
-            now_b = time.monotonic()
-            if not bleak_ok and (now_b - last_bleak_probe) >= 60.0:
-                last_bleak_probe = now_b
-                bleak_ok = _has_bleak()
 
             want_local = bool(cfg.get("local_ble_enabled", True))
             want_esp = bool(cfg.get("esphome_enabled", True) and cfg.get("esphome_proxies"))
@@ -1165,7 +1306,7 @@ def serve_forever(stop: threading.Event | None = None) -> int:
                     _write_stopped(bleak_ok)
                     log("local BLE and ESPHome proxies disabled via :18088; scanner idling")
                     idle_logged = True
-                evt.wait(_CONFIG_POLL_S)
+                _wait_idle(_CONFIG_POLL_S)
                 continue
 
             idle_logged = False
@@ -1174,7 +1315,7 @@ def serve_forever(stop: threading.Event | None = None) -> int:
                     _write_stopped(False, "bleak not installed on host (pip3 install bleak)")
                     log("bleak not installed; BLE scanner idling (install bleak to enable)")
                     missing_logged = True
-                evt.wait(_RETRY_SLEEP_S)
+                _wait_idle(_RETRY_SLEEP_S)
                 continue
 
             missing_logged = False
@@ -1184,8 +1325,12 @@ def serve_forever(stop: threading.Event | None = None) -> int:
                 err_msg = f"{type(exc).__name__}: {exc}"[:160]
                 _write_stopped(bleak_ok, err_msg)
                 log(f"scanner error: {err_msg}; retrying in {_RETRY_SLEEP_S:.0f}s")
-                evt.wait(_RETRY_SLEEP_S)
+                _wait_idle(_RETRY_SLEEP_S)
     finally:
+        unbind_stop()
+        if callable(unsub_cfg):
+            with contextlib.suppress(Exception):
+                unsub_cfg()
         _write_stopped(_has_bleak())
         flush_all()
     return 0

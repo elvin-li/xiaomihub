@@ -293,12 +293,18 @@ def read_json(path: Path) -> dict:
 _CORRUPT = object()
 
 
-def _load_store_json(path: Path):
+def _load_store_json(path: Path, *, raise_io: bool = False):
     """Read a store file with ``O_NOFOLLOW | O_NONBLOCK``: ``dict``, ``None`` (absent), or ``_CORRUPT``."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as exc:
-        return _CORRUPT if exc.errno in (errno.ELOOP, errno.ENXIO) else None
+        if exc.errno in (errno.ELOOP, errno.ENXIO):
+            return _CORRUPT
+        if exc.errno == errno.ENOENT:
+            return None
+        if raise_io:
+            raise
+        return None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_STORE_BYTES:
@@ -313,6 +319,8 @@ def _load_store_json(path: Path):
             chunks.append(chunk)
             total += len(chunk)
     except OSError:
+        if raise_io:
+            raise
         return None
     finally:
         os.close(fd)
@@ -398,8 +406,8 @@ def _quarantine_corrupt(path: Path) -> None:
 
 
 def _read_for_update(path: Path) -> dict:
-    """Read a store file for mutation, quarantining corrupt content first."""
-    data = _load_store_json(path)
+    """Read a store file for mutation, quarantining corrupt content and propagating I/O errors."""
+    data = _load_store_json(path, raise_io=True)
     if data is _CORRUPT:
         _quarantine_corrupt(path)
         return {}
@@ -587,15 +595,22 @@ class IdentityStore:
                 out[key] = text
         return out
 
-    def dinfo(self) -> dict:
+    def _read_pair_consistent(self) -> tuple[dict, dict]:
+        """Read ``dinfo.json`` and ``secrets.json`` under shared flock, retrying if a writer just initialized ``identity.lock``."""
         with self._locked(shared=True):
             stored = _read_store(self.dinfo_path)
             sec = _read_store(self.secrets_path)
+            if self._flock_fd >= 0 or not self.lock_path.exists():
+                return stored, sec
+        with self._locked(shared=True):
+            return _read_store(self.dinfo_path), _read_store(self.secrets_path)
+
+    def dinfo(self) -> dict:
+        stored, sec = self._read_pair_consistent()
         return self._format_dinfo(stored, sec)
 
     def secrets(self) -> dict:
-        with self._locked(shared=True):
-            sec = _read_store(self.secrets_path)
+        _stored, sec = self._read_pair_consistent()
         return self._format_secrets(sec)
 
     def refuse_if_production(
@@ -731,9 +746,7 @@ class IdentityStore:
             self._write_uci(info, _read_for_update(self.secrets_path))
 
     def response_dinfo(self) -> dict:
-        with self._locked(shared=True):
-            stored = _read_store(self.dinfo_path)
-            sec_raw = _read_store(self.secrets_path)
+        stored, sec_raw = self._read_pair_consistent()
         info = self._format_dinfo(stored, sec_raw)
         sec = self._format_secrets(sec_raw)
         params: dict = {

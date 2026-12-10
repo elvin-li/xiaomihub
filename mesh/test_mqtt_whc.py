@@ -9,9 +9,11 @@ import base64
 import io
 import json
 import os
+import selectors
 import socket
 import struct
 import threading
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -26,6 +28,10 @@ from mesh.mqtt_whc import (
     CONNECT,
     DEFAULT_HOST,
     KEEPALIVE_S,
+    PING_INTERVAL_S,
+    PINGREQ,
+    PINGRESP,
+    PUBACK,
     PUBLISH,
     PUBLISH_TOPICS,
     SUBACK,
@@ -50,6 +56,7 @@ from mesh.mqtt_whc import (
     mqtt_timeout,
     MissingCreds,
     open_connection,
+    parse_suback,
     serve_in_thread,
     publish_topics,
     quire_response_message,
@@ -999,6 +1006,230 @@ class ApinfoFromMainTests(unittest.TestCase):
             )
             with patch.dict(os.environ, {"IDENTITY_DIR": td}, clear=False):
                 self.assertEqual(load_optional_dinfo(), ("50422/TESTSN01", True, "200000099"))
+
+
+def _encode_qos1_publish(topic: str, packet_id: int, payload: bytes) -> bytes:
+    topic_b = topic.encode("utf-8")
+    body = struct.pack("!H", len(topic_b)) + topic_b + struct.pack("!H", packet_id) + payload
+    return bytes([PUBLISH | 0x02, len(body)]) + body
+
+
+class Lane4HardeningTests(unittest.TestCase):
+    def _pair(self):
+        a, b = socket.socketpair()
+        a.settimeout(2.0)
+        b.settimeout(2.0)
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        return a, b
+
+    def _handshake_broker(self, broker, suback_code: int = 0) -> None:
+        read_packet(broker)
+        broker.sendall(encode_connack(0))
+        sub1 = decode_subscribe(read_packet(broker))
+        broker.sendall(encode_suback(sub1["packet_id"], suback_code))
+        if suback_code < 0x80:
+            sub2 = decode_subscribe(read_packet(broker))
+            broker.sendall(encode_suback(sub2["packet_id"], suback_code))
+
+    def test_suback_failure_code_raises(self):
+        with self.assertRaisesRegex(RuntimeError, "SUBACK failure"):
+            parse_suback(encode_suback(1, 0x80))
+        with self.assertRaisesRegex(RuntimeError, "SUBACK failure"):
+            parse_suback(encode_suback(2, 0x83))
+        self.assertEqual(parse_suback(encode_suback(1, 0x00)), 1)
+        self.assertEqual(parse_suback(encode_suback(2, 0x01)), 2)
+
+    def test_session_rejects_suback_0x80_and_closes(self):
+        client, broker = self._pair()
+        stop = threading.Event()
+        bt = threading.Thread(target=self._handshake_broker, args=(broker, 0x80), daemon=True)
+        bt.start()
+        with self.assertRaisesRegex(RuntimeError, "SUBACK failure"):
+            run_session(
+                client,
+                (FAKE_USER, FAKE_SECRET),
+                TEST_IDENT,
+                stop,
+                once=False,
+                cap_host="192.0.2.1",
+                sn="",
+                bound=False,
+            )
+        bt.join(2.0)
+
+    def test_partial_tcp_packet_returns_to_select_without_timeout(self):
+        client, broker = self._pair()
+        stop = threading.Event()
+        result: dict = {}
+
+        def run():
+            try:
+                result["rc"] = run_session(
+                    client,
+                    (FAKE_USER, FAKE_SECRET),
+                    TEST_IDENT,
+                    stop,
+                    once=False,
+                    cap_host="192.0.2.1",
+                    sn="",
+                    bound=False,
+                )
+            except Exception as exc:
+                result["err"] = exc
+
+        with patch("mesh.mqtt_whc.POLL_S", 0.1):
+            t = threading.Thread(target=run, daemon=True)
+            t.start()
+            self._handshake_broker(broker)
+            for _ in range(4):
+                read_packet(broker)
+            quire = encode_publish(
+                SUBSCRIBE_TOPIC,
+                json.dumps({"method": "whc_quire", "payload": "{}"}).encode("utf-8"),
+            )
+            # Send only the first 5 bytes so an incomplete packet sits in rbuf longer than POLL_S.
+            broker.sendall(quire[:5])
+            time.sleep(0.2)
+            broker.sendall(quire[5:])
+            replies = []
+            for _ in range(2):
+                pkt = read_packet(broker)
+                replies.append(decode_publish(pkt))
+            self.assertEqual(len(replies), 2)
+            stop.set()
+            t.join(2.0)
+        self.assertFalse(t.is_alive())
+        self.assertNotIn("err", result)
+        self.assertEqual(result.get("rc"), 0)
+
+    def test_ping_interval_is_45s_and_sends_pingreq_and_puback_for_qos1(self):
+        self.assertEqual(PING_INTERVAL_S, 45.0)
+        self.assertEqual(KEEPALIVE_S, 60)
+        client, broker = self._pair()
+        stop = threading.Event()
+        result: dict = {}
+
+        def run():
+            try:
+                result["rc"] = run_session(
+                    client,
+                    (FAKE_USER, FAKE_SECRET),
+                    TEST_IDENT,
+                    stop,
+                    once=False,
+                    cap_host="192.0.2.1",
+                    sn="",
+                    bound=False,
+                )
+            except Exception as exc:
+                result["err"] = exc
+
+        with patch("mesh.mqtt_whc.PING_INTERVAL_S", 0.08):
+            with patch("mesh.mqtt_whc.DESCRIPTION_INTERVAL_S", 60.0):
+                t = threading.Thread(target=run, daemon=True)
+                t.start()
+                self._handshake_broker(broker)
+                for _ in range(4):
+                    read_packet(broker)
+                # Send QoS-1 PUBLISH and check PUBACK before any reply is processed.
+                qos1_pkt = _encode_qos1_publish(
+                    re_identity_topic(TEST_IDENT),
+                    0x1234,
+                    json.dumps({"method": "whc_sync", "payload": {}}).encode("utf-8"),
+                )
+                broker.sendall(qos1_pkt)
+                puback = read_packet(broker)
+                self.assertEqual(puback, bytes([PUBACK, 0x02, 0x12, 0x34]))
+                ping = read_packet(broker)
+                self.assertEqual(ping, bytes([PINGREQ, 0x00]))
+                broker.sendall(bytes([PINGRESP, 0x00]))
+                stop.set()
+                t.join(2.0)
+        self.assertFalse(t.is_alive())
+        self.assertNotIn("err", result)
+        self.assertEqual(result.get("rc"), 0)
+
+    def test_selector_register_and_unregister_catch_value_error(self):
+        client, broker = self._pair()
+        stop = threading.Event()
+        result: dict = {}
+
+        class ValueErrorSelector(selectors.DefaultSelector):
+            def __init__(self):
+                super().__init__()
+                self.calls = 0
+
+            def register(self, fileobj, events, data=None):
+                self.calls += 1
+                if self.calls == 1:
+                    raise ValueError("Invalid file descriptor: -1")
+                return super().register(fileobj, events, data)
+
+        def run():
+            try:
+                result["rc"] = run_session(
+                    client,
+                    (FAKE_USER, FAKE_SECRET),
+                    TEST_IDENT,
+                    stop,
+                    once=False,
+                    cap_host="192.0.2.1",
+                    sn="",
+                    bound=False,
+                )
+            except Exception as exc:
+                result["err"] = exc
+
+        with patch("mesh.mqtt_whc.POLL_S", 0.05):
+            with patch("mesh.mqtt_whc.selectors.DefaultSelector", ValueErrorSelector):
+                t = threading.Thread(target=run, daemon=True)
+                t.start()
+                self._handshake_broker(broker)
+                for _ in range(4):
+                    read_packet(broker)
+                stop.set()
+                t.join(2.0)
+        self.assertFalse(t.is_alive())
+        self.assertNotIn("err", result)
+        self.assertEqual(result.get("rc"), 0)
+
+        # Also test unregister raising ValueError on teardown.
+        client2, broker2 = self._pair()
+        stop2 = threading.Event()
+        result2: dict = {}
+
+        class UnregisterValueErrorSelector(selectors.DefaultSelector):
+            def unregister(self, fileobj):
+                raise ValueError("Invalid file descriptor: -1")
+
+        def run2():
+            try:
+                result2["rc"] = run_session(
+                    client2,
+                    (FAKE_USER, FAKE_SECRET),
+                    TEST_IDENT,
+                    stop2,
+                    once=False,
+                    cap_host="192.0.2.1",
+                    sn="",
+                    bound=False,
+                )
+            except Exception as exc:
+                result2["err"] = exc
+
+        with patch("mesh.mqtt_whc.POLL_S", 0.05):
+            with patch("mesh.mqtt_whc.selectors.DefaultSelector", UnregisterValueErrorSelector):
+                t2 = threading.Thread(target=run2, daemon=True)
+                t2.start()
+                self._handshake_broker(broker2)
+                for _ in range(4):
+                    read_packet(broker2)
+                stop2.set()
+                t2.join(2.0)
+        self.assertFalse(t2.is_alive())
+        self.assertNotIn("err", result2)
+        self.assertEqual(result2.get("rc"), 0)
 
 
 if __name__ == "__main__":

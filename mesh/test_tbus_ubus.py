@@ -11,6 +11,7 @@ import os
 import socket
 import struct
 import threading
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
@@ -32,10 +33,14 @@ from mesh.backends.tbus_ubus import (
     decode_msg,
     encode_hello,
     encode_invoke_data,
+    encode_invoke_data_blob,
     encode_invoke_request,
     encode_lookup_reply,
+    encode_lookup_reply_blob,
     encode_lookup_request,
+    encode_msg_with_blob,
     encode_status,
+    encode_status_blob,
     iter_blob_attrs,
     read_message,
     signature_methods,
@@ -549,6 +554,55 @@ class MeshctlServeTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         serve.assert_called_once()
         self.assertIn("XH_MESH_SERVE", err.getvalue())
+
+
+class DeadlineAndTemplateTests(unittest.TestCase):
+    def test_read_message_uses_single_deadline_across_header_and_payload(self):
+        client, peer = socket.socketpair()
+        self.addCleanup(client.close)
+        self.addCleanup(peer.close)
+        frame = encode_lookup_request()
+        half = 12  # HDR_LEN + BLOB_HDR_LEN
+
+        def slow_sender():
+            try:
+                peer.sendall(frame[:6])
+                time.sleep(0.08)
+                peer.sendall(frame[6:half])
+                time.sleep(0.16)
+                peer.sendall(frame[half:])
+            except OSError:
+                pass
+
+        st = threading.Thread(target=slow_sender, daemon=True)
+        st.start()
+        client.settimeout(0.15)
+        t0 = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            read_message(client)
+        elapsed = time.monotonic() - t0
+        # Total time must be bounded by one 0.15s budget, not 0.15s header + 0.15s payload.
+        self.assertLess(elapsed, 0.28)
+        self.assertAlmostEqual(client.gettimeout(), 0.15, places=3)
+        st.join(2.0)
+
+    def test_static_templates_match_wire_frames_and_identity_is_cached(self):
+        self.assertEqual(
+            encode_msg_with_blob(MSG_STATUS, 1, 0, encode_status_blob(UBUS_STATUS_OK)),
+            encode_status(1, UBUS_STATUS_OK),
+        )
+        self.assertEqual(
+            encode_msg_with_blob(MSG_DATA, 1, 0, encode_lookup_reply_blob(NETAPI_PATH, OBJ_ID, {NETAPI_METHOD_INIT: {"data": BLOBMSG_TYPE_STRING}}, objtype=OBJTYPE)),
+            encode_lookup_reply(1, NETAPI_PATH, OBJ_ID, {NETAPI_METHOD_INIT: {"data": BLOBMSG_TYPE_STRING}}, objtype=OBJTYPE),
+        )
+        self.assertEqual(
+            encode_msg_with_blob(MSG_DATA, 2, OBJ_ID, encode_invoke_data_blob(OBJ_ID)),
+            encode_invoke_data(2, OBJ_ID, None),
+        )
+        t1 = TEST_IDENT.quire_table()
+        t1["ip"] = "mutated"
+        t2 = TEST_IDENT.quire_table()
+        self.assertEqual(t2["ip"], TEST_IP)
 
 
 if __name__ == "__main__":

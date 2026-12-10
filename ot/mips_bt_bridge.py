@@ -195,6 +195,50 @@ def _default_unix_sock() -> Path:
 class MipsBtBridge:
     """Non-blocking MIPS MQTT bridge integrated into `ble_gateway.serve_forever()`."""
 
+    __slots__ = (
+        "state",
+        "unix_sock",
+        "tcp_endpoint",
+        "bt_gw_version",
+        "model",
+        "pdid",
+        "local_did",
+        "role",
+        "enabled",
+        "master_registered",
+        "_magic_num",
+        "_started_at",
+        "_sock",
+        "_mqtt_ready",
+        "_subscribed",
+        "_rx_buf",
+        "_tx_buf",
+        "_tx_blocked_since",
+        "_async_tx",
+        "_connect_started_at",
+        "_last_attempt_at",
+        "_reconnect_backoff_s",
+        "_central_secondary_mod",
+        "_last_rx_at",
+        "_last_ping_at",
+        "_last_role_req_at",
+        "_last_info_report_at",
+        "_last_role_cloud_sent",
+        "_last_snapshot_sent",
+        "_info_ack_logged",
+        "_ctl_ack_logged",
+        "_ka_ack_logged",
+        "_msg_id",
+        "_pkt_id",
+        "_init_inflight",
+        "_master_inflight",
+        "_unsupported_master_methods",
+        "_announced_local_dids",
+        "_remote_gws",
+        "_remote_devs",
+        "_last_remote_sweep",
+    )
+
     def __init__(
         self,
         state: BleGatewayState,
@@ -313,6 +357,11 @@ class MipsBtBridge:
                     {"id": self.state.next_id(), "method": "local.gateway_info_report", "params": params},
                     reply_topic=_TOPIC_MASTER_ACK,
                 )
+            while self._tx_buf and self._sock is not None:
+                prev_len = len(self._tx_buf)
+                self.on_writable(now)
+                if len(self._tx_buf) >= prev_len:
+                    break
             self.close()
 
     def shutdown(self) -> None:
@@ -739,6 +788,31 @@ class MipsBtBridge:
 
     def _is_did_on_any_remote(self, did: str) -> bool:
         return any(did in devs for devs in self._remote_devs.values())
+
+    def next_deadline(self, now: float) -> float | None:
+        """Earliest upcoming timer deadline for event-loop timeout calculation."""
+        del now
+        if not self.enabled:
+            return None
+        if self._sock is None:
+            return self._last_attempt_at + self._reconnect_backoff_s
+        deadlines: list[float] = []
+        if self._tx_buf and self._tx_blocked_since is not None:
+            deadlines.append(self._tx_blocked_since + SEND_STALL_S)
+        if not self._mqtt_ready:
+            deadlines.append(self._connect_started_at + _HANDSHAKE_TIMEOUT_S)
+            return min(deadlines)
+        deadlines.append(self._last_rx_at + _MQTT_IDLE_TIMEOUT_S)
+        deadlines.append(self._last_ping_at + _MQTT_PING_S)
+        if self.role == 0:
+            deadlines.append(self._last_role_req_at + _ROLE_RETRY_S)
+        else:
+            deadlines.append(self._last_role_req_at + _ROLE_REFRESH_S)
+            if self.role == 2:
+                deadlines.append(self._last_info_report_at + _REPORT_REFRESH_S)
+            if self.role in (1, 2) and self.state.bt_role_acked != self.role:
+                deadlines.append(self._last_role_cloud_sent + _ROLE_CLOUD_RETRY_S)
+        return min(deadlines)
 
     def tick(self, now: float, wall_ts: int) -> list[dict]:
         """Maintain MIPS broker connection, keepalive PINGREQ, role discovery, and periodic re-report."""

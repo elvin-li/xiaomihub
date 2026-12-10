@@ -95,7 +95,15 @@ _ST_U16_LE = struct.Struct("<H")
 _ST_U32_LE = struct.Struct("<I")
 _ST_NOISE_NONCE = struct.Struct("<IQ")
 _ST_NOISE_DATA_HDR = struct.Struct(">HH")
+_LARGE_BYTEARRAY_BYTES = 65536
+_NOISE_MAX_PAYLOAD = 65515
 _CLEANUPS: set[asyncio.Future[object]] = set()
+
+
+def _shrink_drained_bytearray(buf: object) -> None:
+    """Release excess backing storage on drained >64 KiB ``bytearray`` buffers."""
+    if isinstance(buf, bytearray) and not buf and sys.getsizeof(buf) > _LARGE_BYTEARRAY_BYTES:
+        buf.clear()
 
 
 def _log(msg: str) -> None:
@@ -649,7 +657,8 @@ def _parse_gatt_service(raw: bytes | memoryview) -> GattService:
     return GattService(uuid=_decode_esphome_uuid(uuids, short_uuid), handle=handle, characteristics=chars)
 
 
-def _parse_raw_adv_msg(raw: bytes | memoryview) -> tuple[bool, ParsedBleAdv | None]:
+def _parse_single_raw_adv(raw: bytes | memoryview) -> tuple[bool, ParsedBleAdv | None]:
+    """Parse one ``BluetoothLERawAdvertisement`` message with inlined varint decode & fast-reject."""
     mv = raw if isinstance(raw, memoryview) else memoryview(raw)
     addr = 0
     rssi = -75
@@ -668,7 +677,7 @@ def _parse_raw_adv_msg(raw: bytes | memoryview) -> tuple[bool, ParsedBleAdv | No
         wtype = tag & 0x07
         if wtype == 0:
             if pos >= n:
-                raise ValueError("truncated protobuf varint")
+                break
             b = mv[pos]
             if b < 0x80:
                 val = b
@@ -687,7 +696,7 @@ def _parse_raw_adv_msg(raw: bytes | memoryview) -> tuple[bool, ParsedBleAdv | No
             pos += 8
         elif wtype == 2:
             if pos >= n:
-                raise ValueError("truncated protobuf varint")
+                break
             b = mv[pos]
             if b < 0x80:
                 length = b
@@ -710,6 +719,9 @@ def _parse_raw_adv_msg(raw: bytes | memoryview) -> tuple[bool, ParsedBleAdv | No
     if data_mv is None:
         return True, None
     return True, parse_raw_ble_adv_fast(addr, rssi, data_mv, address_type=addr_type)
+
+
+_parse_raw_adv_msg = _parse_single_raw_adv
 
 
 class EspHomeApiError(Exception):
@@ -735,6 +747,7 @@ class EspHomeProxyClient:
         on_gatt_notify: Callable[[str, int, int, bytes], None] | None = None,
         on_disconnect: Callable[[str, str], None] | None = None,
         on_scanner_state: Callable[[str, int, int, int], None] | None = None,
+        on_ble_disconnect: Callable[[str, int, int], None] | None = None,
     ) -> None:
         self.host = host.strip()
         self.port = int(port)
@@ -745,6 +758,7 @@ class EspHomeProxyClient:
         self._on_gatt_notify = on_gatt_notify
         self._on_disconnect = on_disconnect
         self._on_scanner_state = on_scanner_state
+        self._on_ble_disconnect = on_ble_disconnect
 
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
@@ -771,6 +785,7 @@ class EspHomeProxyClient:
         self.scanner_configured_mode: int | None = None
         self.subscription_confirmed: bool = False
         self.subscription_conflict: bool = False
+        self._sub_max_retries: int = 3
         self.last_ble_error: int = 0
         self.rtt_ms: float | None = None
         self.adv_count: int = 0
@@ -983,9 +998,12 @@ class EspHomeProxyClient:
         if self._dec_cs is not None:
             ct = await self._read_noise_raw_frame()
             pt = self._dec_cs.decrypt_with_ad(b"", ct)
+            _shrink_drained_bytearray(getattr(self._reader, "_buffer", None))
             if len(pt) < 4:
                 raise EspHomeApiError("truncated Noise message header")
             msg_type, msg_len = _ST_NOISE_DATA_HDR.unpack_from(pt, 0)
+            if 4 + msg_len > len(pt):
+                raise EspHomeApiError(f"truncated Noise payload ({len(pt) - 4} < {msg_len})")
             return msg_type, memoryview(pt)[4 : 4 + msg_len]
         hdr = await self._reader.readexactly(3)
         if hdr[0] == 0x01:
@@ -1005,17 +1023,30 @@ class EspHomeProxyClient:
                 msg_type, _ = await self._finish_varint_stream(b0)
             else:
                 msg_type, _ = await self._finish_varint_stream(hdr[2])
-        if msg_len > 1_048_576:
+        if msg_len > 65535:
             raise EspHomeApiError(f"oversized API frame ({msg_len} bytes)")
         payload = await self._reader.readexactly(msg_len) if msg_len else b""
+        _shrink_drained_bytearray(getattr(self._reader, "_buffer", None))
         return msg_type, payload
 
     def _encode_frame_bytes(self, msg_type: int, payload: bytes) -> bytes:
         if self._enc_cs is not None:
+            if len(payload) > _NOISE_MAX_PAYLOAD:
+                raise EspHomeApiError(f"Noise payload too large ({len(payload)} > {_NOISE_MAX_PAYLOAD})")
             pt = _ST_NOISE_DATA_HDR.pack(msg_type, len(payload)) + payload
             ct = self._enc_cs.encrypt_with_ad(b"", pt)
             return bytes((0x01, (len(ct) >> 8) & 0xFF, len(ct) & 0xFF)) + ct
         return b"\x00" + pb_encode_varint(len(payload)) + pb_encode_varint(msg_type) + payload
+
+    async def _write_locked(self, messages: list[tuple[int, bytes]], *, allow_closing: bool) -> None:
+        async with self._write_lock:
+            if self._writer is None or (self._closing and not allow_closing):
+                raise EspHomeApiError("not connected")
+            if len(messages) == 1:
+                self._writer.write(self._encode_frame_bytes(messages[0][0], messages[0][1]))
+            else:
+                self._writer.write(b"".join(self._encode_frame_bytes(t, p) for t, p in messages))
+            await self._writer.drain()
 
     async def _write_and_drain(
         self,
@@ -1026,15 +1057,7 @@ class EspHomeProxyClient:
     ) -> None:
         if not messages:
             return
-        async with asyncio.timeout(timeout):
-            async with self._write_lock:
-                if self._writer is None or (self._closing and not allow_closing):
-                    raise EspHomeApiError("not connected")
-                if len(messages) == 1:
-                    self._writer.write(self._encode_frame_bytes(messages[0][0], messages[0][1]))
-                else:
-                    self._writer.write(b"".join(self._encode_frame_bytes(t, p) for t, p in messages))
-                await self._writer.drain()
+        await asyncio.wait_for(self._write_locked(messages, allow_closing=allow_closing), timeout=timeout)
 
     async def _send_msg(self, msg_type: int, payload: bytes = b"") -> None:
         await self._write_and_drain([(msg_type, payload)])
@@ -1136,16 +1159,52 @@ class EspHomeProxyClient:
             return
 
         if msg_type == MSG_BLE_RAW_ADV_RESP:
-            if self._on_raw_adv is None:
-                return
-            for fnum, wtype, val in _pb_iter_views(payload):
-                if fnum == 1 and wtype == 2:
-                    has_addr, adv = _parse_raw_adv_msg(val)  # type: ignore[arg-type]
-                    if has_addr:
-                        self.adv_count += 1
-                        if adv is not None:
-                            with contextlib.suppress(Exception):
-                                self._on_raw_adv(self.name, adv)
+            cb = self._on_raw_adv
+            mv = payload if isinstance(payload, memoryview) else memoryview(payload)
+            pos = 0
+            n = len(mv)
+            while pos < n:
+                b0 = mv[pos]
+                if b0 < 0x80:
+                    tag = b0
+                    pos += 1
+                else:
+                    tag, pos = pb_decode_varint(mv, pos)
+                fnum = tag >> 3
+                wtype = tag & 0x07
+                if wtype == 2:
+                    if pos >= n:
+                        break
+                    if mv[pos] < 0x80:
+                        length = mv[pos]
+                        pos += 1
+                    else:
+                        length, pos = pb_decode_varint(mv, pos)
+                    if pos + length > n:
+                        break
+                    if fnum == 1:
+                        has_addr, adv = _parse_single_raw_adv(mv[pos : pos + length])
+                        if has_addr:
+                            self.adv_count += 1
+                            if adv is not None and cb is not None:
+                                with contextlib.suppress(Exception):
+                                    cb(self.name, adv)
+                    pos += length
+                elif wtype == 0:
+                    while pos < n and (mv[pos] & 0x80):
+                        pos += 1
+                    if pos < n:
+                        pos += 1
+                elif wtype == 1:
+                    if pos + 8 > n:
+                        break
+                    pos += 8
+                elif wtype == 5:
+                    if pos + 4 > n:
+                        break
+                    pos += 4
+                else:
+                    break
             return
 
         if msg_type == MSG_BLE_SCANNER_STATE_RESP:
@@ -1214,6 +1273,19 @@ class EspHomeProxyClient:
             fut = self._pending_conn.get(addr)
             if fut is not None and not fut.done():
                 fut.set_result((bool(connected), mtu, err))
+            elif not connected:
+                exc = EspHomeApiError(f"BLE device 0x{addr:012x} disconnected (err={err})", error_code=err)
+                svcs_entry = self._pending_services.pop(addr, None)
+                if svcs_entry is not None and not svcs_entry[1].done():
+                    svcs_entry[1].set_exception(exc)
+                for pmap in (self._pending_read, self._pending_write, self._pending_notify):
+                    for key in [k for k in pmap if k[0] == addr]:
+                        f = pmap.pop(key, None)
+                        if f is not None and not f.done():
+                            f.set_exception(exc)
+                if self._on_ble_disconnect is not None:
+                    with contextlib.suppress(Exception):
+                        self._on_ble_disconnect(self.name, addr, err)
             return
 
         if msg_type == MSG_BLE_GATT_SERVICES_RESP:
@@ -1326,8 +1398,17 @@ class EspHomeProxyClient:
             )
 
     async def _subscription_watchdog(self, *, raw: bool) -> None:
+        attempt = 0
+        delays = self._sub_retry_delays or _SUB_WATCHDOG_DELAYS
+        max_retries = max(1, int(getattr(self, "_sub_max_retries", 3) or 3))
         try:
-            for delay in self._sub_retry_delays:
+            while (
+                self._connected
+                and not self._closing
+                and not self.subscription_confirmed
+                and attempt < max_retries
+            ):
+                delay = delays[min(attempt, len(delays) - 1)]
                 await asyncio.sleep(delay)
                 if not self._connected or self._closing or self.subscription_confirmed:
                     return
@@ -1338,6 +1419,13 @@ class EspHomeProxyClient:
                     await self._send_msg(MSG_BLE_SUB_ADV_REQ, pb_field_varint(1, BLE_ADV_FLAG_RAW if raw else 0))
                 except Exception:
                     return
+                attempt += 1
+            if self._connected and not self._closing and not self.subscription_confirmed:
+                self.subscription_conflict = True
+                _log(
+                    f"{self.name}: stopping BLE advertisement resubscribe after {attempt} attempt(s) "
+                    "to avoid interrupting another active client"
+                )
         except asyncio.CancelledError:
             pass
 
@@ -1359,8 +1447,10 @@ class EspHomeProxyClient:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[tuple[bool, int, int]] = loop.create_future()
         self._pending_conn[address] = fut
+        sent_req = False
         try:
             await self._send_msg(MSG_BLE_DEVICE_REQ, pb)
+            sent_req = True
             deadline = loop.time() + timeout
             while True:
                 rem = deadline - loop.time()
@@ -1373,6 +1463,10 @@ class EspHomeProxyClient:
                     raise EspHomeApiError(f"BLE GATT error={err}", error_code=err)
                 fut = loop.create_future()
                 self._pending_conn[address] = fut
+        except (TimeoutError, asyncio.TimeoutError, asyncio.CancelledError):
+            if sent_req:
+                await finish_cleanup(self.gatt_disconnect(address))
+            raise
         finally:
             if self._pending_conn.get(address) is fut:
                 self._pending_conn.pop(address, None)

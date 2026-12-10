@@ -77,6 +77,7 @@ _MAX_JUMPS = 16
 _MAX_PEERS = 64
 _QUERY_INTERVAL_S = 30.0
 _SEEN_REFRESH_S = 20.0
+_CENTRAL_REFRESH_S = 75.0
 _ANSWER_MIN_GAP_S = 1.0
 # RFC 6762 10.4: requery on TCP probe failure and flush only after 10s silence.
 _RECONFIRM_WAIT_S = 10.0
@@ -196,11 +197,12 @@ class NegotiatorState:
 
     def __init__(self, own_mid: bytes, own_inst: str, self_ip: str):
         self.own_mid = own_mid
-        self.own_inst = own_inst
+        self.own_inst = own_inst.lower()
         self.self_ip = self_ip
-        self._srv: dict[str, tuple[str, int, float]] = {}  # inst -> (host_lower, port, exp)
+        self._srv: dict[str, tuple[str, int, float]] = {}  # inst -> (host, port, exp)
         self._txt: dict[str, tuple[str, float]] = {}  # inst -> (profile_b64, exp)
         self._ips: dict[str, tuple[str, float]] = {}  # host_lower -> (ip, exp)
+        self._inst_a_ip: dict[str, tuple[str, float]] = {}  # inst -> (pkt TYPE_A ip, exp)
         self._inst_ip: dict[str, tuple[str, float]] = {}  # inst -> (sender_ip, exp)
         self._seen_inst: dict[str, float] = {}  # inst -> exp
         self._heard: dict[str, float] = {}  # inst -> when a record for it last arrived
@@ -216,13 +218,26 @@ class NegotiatorState:
         followups: list[tuple[str, int]] = []
         svc_suffix = "." + CENTRAL_SERVICE
         valid_src = src_ip if (src_ip and mdns_common._valid_lan_ip(src_ip, self.self_ip)) else ""
+        pkt_a: dict[str, tuple[str, float]] = {}
+        for name, rtype, ttl, rdata in records:
+            if rtype == TYPE_A and len(rdata) == 4:
+                lname = name.lower()
+                if ttl == 0:
+                    self._ips.pop(lname, None)
+                else:
+                    exp = now + max(15.0, float(ttl))
+                    with contextlib.suppress(OSError):
+                        ip = socket.inet_ntoa(rdata)
+                        if mdns_common._valid_lan_ip(ip) and (len(self._ips) < _MAX_PEERS or lname in self._ips):
+                            self._ips[lname] = (ip, exp)
+                            pkt_a[lname] = (ip, exp)
         for name, rtype, ttl, rdata in records:
             lname = name.lower()
             exp = now + max(15.0, float(ttl)) if ttl > 0 else now
             if rtype == TYPE_PTR and lname == CENTRAL_SERVICE:
                 full = rdata.decode("utf-8", "replace").rstrip(".")
                 if full.lower().endswith(svc_suffix):
-                    inst = full[: -len(svc_suffix)]
+                    inst = full[: -len(svc_suffix)].lower()
                     if inst and inst != self.own_inst:
                         if ttl == 0:
                             self._drop_instance(inst)
@@ -237,7 +252,7 @@ class NegotiatorState:
                             if inst not in self._txt:
                                 followups.append((f"{inst}{svc_suffix}", TYPE_TXT))
             elif rtype == TYPE_SRV and lname.endswith(svc_suffix):
-                inst = name[: -len(svc_suffix)]
+                inst = lname[: -len(svc_suffix)]
                 if inst and inst != self.own_inst and len(rdata) >= 2:
                     if ttl == 0:
                         self._drop_instance(inst)
@@ -249,12 +264,14 @@ class NegotiatorState:
                         if port > 0 and host and (len(self._srv) < _MAX_PEERS or inst in self._srv):
                             self._srv[inst] = (host, port, exp)
                             self._seen_inst[inst] = exp
-                            if valid_src:
+                            if hkey in pkt_a and (len(self._inst_a_ip) < _MAX_PEERS or inst in self._inst_a_ip):
+                                self._inst_a_ip[inst] = pkt_a[hkey]
+                            if valid_src and (len(self._inst_ip) < _MAX_PEERS or inst in self._inst_ip):
                                 self._inst_ip[inst] = (valid_src, exp)
-                            if hkey not in self._ips and not valid_src:
+                            if hkey not in self._ips:
                                 followups.append((host, TYPE_A))
             elif rtype == TYPE_TXT and lname.endswith(svc_suffix):
-                inst = name[: -len(svc_suffix)]
+                inst = lname[: -len(svc_suffix)]
                 if inst and inst != self.own_inst:
                     if ttl == 0:
                         self._txt.pop(inst, None)
@@ -263,37 +280,37 @@ class NegotiatorState:
                         prof = parse_txt_profile(rdata)
                         if prof and (len(self._txt) < _MAX_PEERS or inst in self._txt):
                             self._txt[inst] = (prof, exp)
-                            if valid_src:
+                            if valid_src and (len(self._inst_ip) < _MAX_PEERS or inst in self._inst_ip):
                                 self._inst_ip[inst] = (valid_src, exp)
-            elif rtype == TYPE_A and len(rdata) == 4:
-                if ttl == 0:
-                    self._ips.pop(lname, None)
-                else:
-                    with contextlib.suppress(OSError):
-                        ip = socket.inet_ntoa(rdata)
-                        if mdns_common._valid_lan_ip(ip) and (len(self._ips) < _MAX_PEERS or lname in self._ips):
-                            self._ips[lname] = (ip, exp)
+                            srv_entry = self._srv.get(inst)
+                            if srv_entry is not None:
+                                hkey = srv_entry[0].lower()
+                                if hkey in pkt_a and (len(self._inst_a_ip) < _MAX_PEERS or inst in self._inst_a_ip):
+                                    self._inst_a_ip[inst] = pkt_a[hkey]
         self.prune(now)
         return followups
 
     def _note_heard(self, inst: str, now: float) -> None:
+        inst = inst.lower()
         if len(self._heard) < _MAX_PEERS or inst in self._heard:
             self._heard[inst] = now
 
     def heard_since(self, inst: str, since: float) -> bool:
         """True when a record for `inst` arrived at or after `since`."""
-        when = self._heard.get(inst)
+        when = self._heard.get(inst.lower())
         return when is not None and when >= since
 
     def _drop_instance(self, inst: str) -> None:
+        inst = inst.lower()
         self._heard.pop(inst, None)
         self._seen_inst.pop(inst, None)
         self._srv.pop(inst, None)
         self._txt.pop(inst, None)
+        self._inst_a_ip.pop(inst, None)
         self._inst_ip.pop(inst, None)
 
     def prune(self, now: float) -> None:
-        for table in (self._seen_inst, self._srv, self._txt, self._ips, self._inst_ip):
+        for table in (self._seen_inst, self._srv, self._txt, self._ips, self._inst_a_ip, self._inst_ip):
             expired = [k for k, v in table.items() if (v if isinstance(v, float) else v[-1]) <= now]
             for k in expired:
                 table.pop(k, None)
@@ -304,7 +321,7 @@ class NegotiatorState:
         out: dict[str, mdns_common.PeerHub] = {}
         for inst, (host, port, _) in self._srv.items():
             txt_entry = self._txt.get(inst)
-            ip_entry = self._inst_ip.get(inst) or self._ips.get(host.lower())
+            ip_entry = self._inst_a_ip.get(inst) or self._ips.get(host.lower()) or self._inst_ip.get(inst)
             if txt_entry is None or ip_entry is None:
                 continue
             parsed = mdns_common.parse_profile_blob(txt_entry[0])
@@ -462,6 +479,17 @@ def _write_negotiated(root: Path, primary: mdns_common.PeerHub, prod_host: str =
     mdns_common._write_negotiated(root, primary, prod_host, seen_writer=seen_fn)
 
 
+def _detect_lan_ip() -> str:
+    """Return the kernel-selected outbound non-loopback IPv4, or ``""``."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("192.0.2.1", 9))
+            ip = str(probe.getsockname()[0] or "").strip()
+        return ip if mdns_common._valid_lan_ip(ip) else ""
+    except OSError:
+        return ""
+
+
 def serve_forever(stop: threading.Event | None = None) -> int:
     """Run the Linux mDNS negotiator + optional MiWiFi responder until `stop` is set."""
     evt = stop if stop is not None else _CLOSE_EVT
@@ -481,6 +509,10 @@ def serve_forever(stop: threading.Event | None = None) -> int:
         except OSError:
             log(f"invalid local.host IPv4 {bind_ip!r}; idling")
             return 1
+        if not mdns_common._valid_lan_ip(bind_ip):
+            bind_ip = _detect_lan_ip()
+    else:
+        bind_ip = _detect_lan_ip()
     miwifi_host = mdns_common.miwifi_hostname("MiWiFi-RD08-0000")
     want_miwifi = lanplane.open_gate("miwifi_discovery")
     want_sec = lanplane.open_gate("allow_secondary")
@@ -576,7 +608,10 @@ def serve_forever(stop: threading.Event | None = None) -> int:
         force_flush: bool = False,
     ) -> None:
         nonlocal own_mid, last_written, last_peers_sig, last_seen_ts
-        own_mid = mdns_common.learn_family_mid(cur_peers, own_mid, prod_did)
+        learned = mdns_common.learn_family_mid(cur_peers, own_mid, prod_did)
+        if learned != own_mid:
+            own_mid = learned
+            state.own_mid = learned
         primary = mdns_common.select_primary(cur_peers, own_mid, own_inst, bind_ip)
         cur_sig = _peers_sig(cur_peers)
         if primary is not None:
@@ -598,7 +633,7 @@ def serve_forever(stop: threading.Event | None = None) -> int:
                         f"priority={primary.priority_str} role={primary.role_name}"
                     )
             return
-        if not cur_peers and grace.in_startup_hold(now_ts) and not force_flush:
+        if grace.in_startup_hold(now_ts) and not force_flush:
             return
         flush_empty = True if force_flush else grace.should_flush_empty(
             now_ts, had_winner=(last_written is not None)
@@ -607,7 +642,7 @@ def serve_forever(stop: threading.Event | None = None) -> int:
             if cur_sig != last_peers_sig or force_flush:
                 last_peers_sig = cur_sig
                 mdns_common.write_live_peers(root, cur_peers)
-            if last_written is not None:
+            if last_written is not None or force_flush:
                 last_written = None
                 mdns_common._clear_negotiated(root)
 
@@ -615,7 +650,12 @@ def serve_forever(stop: threading.Event | None = None) -> int:
     active_reg_pkt: bytes = b""
     active_reg_bye: bytes = b""
     last_reg_sig: tuple[int, int] | None = None
-    last_reg_poll = 0.0
+    last_reg_poll = -1e9
+    last_central_bcast = 0.0
+    start_reg_sig: tuple[int, int] | None = None
+    start_reg_checked = False
+    start_reg_probe_ts = -1e9
+    start_reg_logged = False
     reg_file = root / "data" / "local" / "central-register.json"
     last_answer_by_kind: dict[str, float] = {}
     next_query = 0.0
@@ -653,22 +693,62 @@ def serve_forever(stop: threading.Event | None = None) -> int:
             if want_sec and bind_ip and (now - last_reg_poll) >= 3.0:
                 last_reg_poll = now
                 rsig = mdns_common.file_sig(reg_file)
-                if rsig != last_reg_sig:
-                    last_reg_sig = rsig
-                    desired = mdns_common.read_central_register(root) if rsig is not None else None
-                    if desired != active_reg:
-                        if active_reg is not None and desired is None and active_reg_bye:
-                            _sendto(active_reg_bye)
-                        active_reg = desired
-                        if active_reg is not None:
-                            active_reg_pkt = build_central_response(active_reg[0], miwifi_host, bind_ip, active_reg[1], active_reg[2], ttl=120)
-                            active_reg_bye = build_central_response(active_reg[0], miwifi_host, bind_ip, active_reg[1], active_reg[2], ttl=0)
-                            state._drop_instance(active_reg[0])
-                            _sendto(active_reg_pkt)
-                            log(f"advertised _miot-central._tcp inst={active_reg[0]} -> {bind_ip}:{active_reg[1]}")
+                if not start_reg_checked:
+                    start_reg_checked = True
+                    start_reg_sig = rsig
+                skip_reg = False
+                if start_reg_sig is not None and rsig == start_reg_sig:
+                    pre = mdns_common.read_central_register(root)
+                    parsed = mdns_common.parse_profile_blob(pre[2]) if pre is not None else None
+                    if parsed is not None and parsed[0] == 0x14:
+                        if (now - start_reg_probe_ts) < mdns_common._LIVENESS_POLL_S:
+                            skip_reg = True
                         else:
-                            active_reg_pkt = b""
-                            active_reg_bye = b""
+                            start_reg_probe_ts = now
+                            local_port = pre[1]
+                            if not (
+                                mdns_common.tcp_reachable("127.0.0.1", local_port, timeout=1.0)
+                                or mdns_common.tcp_reachable(bind_ip, local_port, timeout=1.0)
+                            ):
+                                if not start_reg_logged:
+                                    start_reg_logged = True
+                                    log(
+                                        f"central-register.json (0x14) predates this daemon and local :{local_port} "
+                                        "does not answer; waiting before multicast"
+                                    )
+                                skip_reg = True
+                if not skip_reg:
+                    start_reg_sig = None
+                    if rsig != last_reg_sig:
+                        last_reg_sig = rsig
+                        desired = mdns_common.read_central_register(root) if rsig is not None else None
+                        if desired != active_reg:
+                            if (
+                                active_reg is not None
+                                and active_reg_bye
+                                and (desired is None or desired[0].lower() != active_reg[0].lower())
+                            ):
+                                _sendto(active_reg_bye)
+                            active_reg = desired
+                            if active_reg is not None:
+                                active_reg_pkt = build_central_response(active_reg[0], miwifi_host, bind_ip, active_reg[1], active_reg[2], ttl=120)
+                                active_reg_bye = build_central_response(active_reg[0], miwifi_host, bind_ip, active_reg[1], active_reg[2], ttl=0)
+                                state._drop_instance(active_reg[0])
+                                _sendto(active_reg_pkt)
+                                last_central_bcast = now
+                                log(f"advertised _miot-central._tcp inst={active_reg[0]} -> {bind_ip}:{active_reg[1]}")
+                            else:
+                                active_reg_pkt = b""
+                                active_reg_bye = b""
+                                last_central_bcast = 0.0
+            if (
+                want_sec
+                and active_reg is not None
+                and active_reg_pkt
+                and (now - last_central_bcast) >= _CENTRAL_REFRESH_S
+            ):
+                _sendto(active_reg_pkt)
+                last_central_bcast = now
 
             if want_sec:
                 if burst_idx < len(burst_delays):
@@ -711,6 +791,8 @@ def serve_forever(stop: threading.Event | None = None) -> int:
                 if probe_socks:
                     earliest_probe = min(pdead for _, pdead in probe_socks.values())
                     wait_s = min(wait_s, max(0.05, earliest_probe - now))
+                if active_reg is not None and active_reg_pkt:
+                    wait_s = min(wait_s, max(0.05, last_central_bcast + _CENTRAL_REFRESH_S - now))
 
             try:
                 events = sel.select(timeout=wait_s)

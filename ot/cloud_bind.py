@@ -481,10 +481,10 @@ def _recv_rpc(sock: socket.socket, timeout: float, req_id) -> dict:
         if not chunk:
             break
         buf += chunk
-        if len(buf) > _MAX_LINE and b"\n" not in buf:
-            raise TimeoutError("bind rpc line too long")
         while b"\n" in buf:
             raw, buf = buf.split(b"\n", 1)
+            if len(raw) > _MAX_LINE:
+                raise TimeoutError("bind rpc line too long")
             raw = raw.strip()
             if not raw:
                 continue
@@ -497,8 +497,12 @@ def _recv_rpc(sock: socket.socket, timeout: float, req_id) -> dict:
             method = msg.get("method")
             if method in ("_internal.hello", "_internal.helper_ready"):
                 continue
-            if msg.get("id") == req_id or "result" in msg or "error" in msg:
+            msg_id = msg.get("id")
+            id_match = (not isinstance(msg_id, bool)) and (not isinstance(req_id, bool)) and msg_id == req_id
+            if id_match or "result" in msg or "error" in msg:
                 return msg
+        if len(buf) > _MAX_LINE:
+            raise TimeoutError("bind rpc line too long")
     raise TimeoutError("bind rpc timed out")
 
 

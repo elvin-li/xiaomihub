@@ -124,6 +124,28 @@ _LOCAL_BROKER_PORT = 18884  # container :18883 primary broker on loopback
 _ROLE_POLL_S = 3.0
 
 _STOP: threading.Event = wake_loop.WakeableEvent()
+_DNSSD_LOCK = threading.Lock()
+_ACTIVE_DNSSD_PROCS: set[subprocess.Popen] = set()
+
+
+def _track_dnssd_proc(proc: subprocess.Popen) -> None:
+    with _DNSSD_LOCK:
+        _ACTIVE_DNSSD_PROCS.add(proc)
+
+
+def _untrack_dnssd_proc(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    with _DNSSD_LOCK:
+        _ACTIVE_DNSSD_PROCS.discard(proc)
+
+
+def _terminate_active_dnssd() -> None:
+    with _DNSSD_LOCK:
+        procs = list(_ACTIVE_DNSSD_PROCS)
+    for proc in procs:
+        _terminate_proc(proc)
+        _untrack_dnssd_proc(proc)
 
 
 def log(msg: str) -> None:
@@ -180,11 +202,16 @@ def _run_dnssd_brief(
     timeout: float = _LOOKUP_TIMEOUT_S,
     stop_pattern: re.Pattern | None = None,
     settle_s: float | None = None,
+    stop: threading.Event | None = None,
+    wake: wake_loop.WakePipe | None = None,
 ) -> str:
     """Run a brief dns-sd lookup/resolve over a PTY so output flushes immediately."""
+    if stop is not None and stop.is_set():
+        return ""
     master_fd, slave_fd = pty.openpty()
     proc: subprocess.Popen | None = None
     chunks: list[bytes] = []
+    wr = wake.r if wake is not None else None
     try:
         try:
             proc = subprocess.Popen(
@@ -194,6 +221,7 @@ def _run_dnssd_brief(
                 stderr=slave_fd,
                 close_fds=True,
             )
+            _track_dnssd_proc(proc)
         finally:
             os.close(slave_fd)
 
@@ -201,12 +229,18 @@ def _run_dnssd_brief(
         total = 0
         matched = False
         while total < _MAX_LINE_BYTES * 8:
+            if stop is not None and stop.is_set():
+                break
             rem = deadline - time.monotonic()
             if rem <= 0:
                 break
             wait = min(0.2, rem)
-            ready, _, _ = select.select([master_fd], [], [], wait)
-            if not ready:
+            rlist = [master_fd, wr] if wr is not None else [master_fd]
+            ready, _, _ = select.select(rlist, [], [], wait)
+            if wr is not None and wr in ready:
+                if stop is None or stop.is_set():
+                    break
+            if master_fd not in ready:
                 if proc.poll() is not None:
                     break
                 continue
@@ -230,6 +264,7 @@ def _run_dnssd_brief(
         with contextlib.suppress(OSError):
             os.close(master_fd)
         _terminate_proc(proc)
+        _untrack_dnssd_proc(proc)
     return b"".join(chunks).decode("utf-8", "replace")
 
 
@@ -343,11 +378,15 @@ def resolve_peer(
     prod_host: str = "",
     claimed_ips: set[str] | None = None,
     probe_fn=None,
+    stop: threading.Event | None = None,
+    wake: wake_loop.WakePipe | None = None,
 ) -> PeerHub | None:
     """Resolve one `_miot-central._tcp` instance's SRV, TXT profile, and verified IPv4."""
     lookup = _run_dnssd_brief(
         [_DNSSD, "-L", inst, "_miot-central._tcp", "local."],
         stop_pattern=_PROFILE_RE,
+        stop=stop,
+        wake=wake,
     )
     srv_m = _SRV_RE.search(lookup)
     if not srv_m:
@@ -380,6 +419,8 @@ def resolve_peer(
         timeout=0.6,
         stop_pattern=_GV4_RE,
         settle_s=0.12 if host.lower().startswith("xiaoqiang.") else 0.02,
+        stop=stop,
+        wake=wake,
     )
     ips: list[str] = []
     for line in gv4.splitlines():
@@ -616,6 +657,8 @@ def _mdns_negotiator_loop(
                 prod_did=prod_did,
                 prod_host=prod_host,
                 claimed_ips=_claimed_ips(inst),
+                stop=stop,
+                wake=wake,
             )
             if revived is not None:
                 peers[inst] = revived
@@ -692,6 +735,8 @@ def _mdns_negotiator_loop(
                 prod_did=prod_did,
                 prod_host=prod_host,
                 claimed_ips=_claimed_ips(inst),
+                stop=stop,
+                wake=wake,
             )
             if refreshed is not None and refreshed != peer:
                 peers[inst] = refreshed
@@ -790,6 +835,8 @@ def _mdns_negotiator_loop(
                         prod_did=prod_did,
                         prod_host=prod_host,
                         claimed_ips=_claimed_ips(inst),
+                        stop=stop,
+                        wake=wake,
                     )
                     if promoted is not None and promoted != peer:
                         peers[inst] = promoted
@@ -840,6 +887,8 @@ def _mdns_negotiator_loop(
                 prod_did=prod_did,
                 prod_host=prod_host,
                 claimed_ips=_claimed_ips(inst),
+                stop=stop,
+                wake=wake,
             )
             no_srv = refreshed is None and last_resolve_failure(inst).startswith(_NO_SRV_PREFIX)
             misses = nosrv_counts.get(inst, 0) + 1 if no_srv else 0
@@ -986,6 +1035,7 @@ def _mdns_negotiator_loop(
         unbind_mdns_stop = lambda: None
         if owned_wake:
             wake = wake_loop.WakePipe()
+        if wake is not None:
             unbind_mdns_stop = wake_loop.bind_stop_wake(stop, wake.poke, name="hostd-mdns-stop")
         last_reg_poll = 0.0
         while not stop.is_set():
@@ -1006,6 +1056,7 @@ def _mdns_negotiator_loop(
                     stderr=slave_fd,
                     close_fds=True,
                 )
+                _track_dnssd_proc(browse_proc)
             except Exception:
                 try:
                     os.close(master_fd)
@@ -1117,6 +1168,8 @@ def _mdns_negotiator_loop(
                                 prod_did=prod_did,
                                 prod_host=prod_host,
                                 claimed_ips=_claimed_ips(inst),
+                                stop=stop,
+                                wake=wake,
                             )
                             if peer is not None:
                                 dormant_insts.pop(inst, None)
@@ -1166,6 +1219,7 @@ def _mdns_negotiator_loop(
                     pass
 
             _terminate_proc(browse_proc)
+            _untrack_dnssd_proc(browse_proc)
             browse_proc = None
             if not stop.is_set():
                 stop.wait(2.0)
@@ -1174,6 +1228,7 @@ def _mdns_negotiator_loop(
         if owned_wake and wake is not None:
             wake.close()
         _terminate_proc(browse_proc)
+        _untrack_dnssd_proc(browse_proc)
         _terminate_proc(central_pub_proc)
         _terminate_proc(pub_proc)
 
@@ -1265,10 +1320,15 @@ class BeaconBridge:
         if not serving:
             self._close_sockets()
 
+    @staticmethod
+    def _is_primary_takeover(role: str) -> bool:
+        """Return True only when ``gw_role`` explicitly confirms primary."""
+        return role == "primary"
+
     def _sync_peer_beacons(self, now: float, role: str | None = None) -> None:
         if role is None:
             role = _read_local_gw_role(self.root)
-        if role != "secondary":
+        if role in ("primary", "unbind", "bind"):
             peers_file = self.root / "data" / "local" / "live-peers.json"
             psig = file_sig(peers_file, follow_symlinks=False)
             if psig != self._peers_stat:
@@ -1292,7 +1352,7 @@ class BeaconBridge:
             for pkt in self._peers_pkts:
                 udp_send(self._vm_sock, pkt, ("127.0.0.1", self.vm_port))
 
-        if role == "primary" and (now - self._last_pri_bcast) >= _PRIMARY_BEACON_S:
+        if self._is_primary_takeover(role) and (now - self._last_pri_bcast) >= _PRIMARY_BEACON_S:
             reg = read_central_register(self.root)
             if reg is not None:
                 pkt = encode_ot_beacon(reg[2], reg[1])
@@ -1315,7 +1375,7 @@ class BeaconBridge:
         role_nibble = (frame[25] >> 4) & 0x0F
         if role_nibble == 0:
             self._last_voter_ip = src_ip
-            if _read_local_gw_role(self.root) == "primary":
+            if self._is_primary_takeover(_read_local_gw_role(self.root)):
                 reg = read_central_register(self.root)
                 if reg is not None:
                     reply = encode_ot_beacon(reg[2], reg[1])
@@ -1352,10 +1412,11 @@ class BeaconBridge:
             while not stop.is_set():
                 now = time.monotonic()
                 role = _read_local_gw_role(self.root)
-                if role != "secondary" and (now - last_sync) >= _BEACON_SYNC_S:
+                active_relay = role in ("primary", "unbind", "bind")
+                if active_relay and (now - last_sync) >= _BEACON_SYNC_S:
                     last_sync = now
                     self._sync_peer_beacons(now, role=role)
-                wait_s = 5.0 if role == "secondary" else _BEACON_SYNC_S
+                wait_s = _BEACON_SYNC_S if active_relay else 5.0
                 try:
                     events = sel.select(timeout=wait_s)
                 except (OSError, ValueError):
@@ -1627,6 +1688,7 @@ def main(argv: list[str] | None = None) -> int:
         _STOP.set()
     finally:
         _STOP.set()
+        _terminate_active_dnssd()
         if mqtt_l is not None:
             mqtt_l.sync("")
         if mdns_wake is not None:

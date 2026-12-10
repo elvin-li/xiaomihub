@@ -2838,6 +2838,17 @@ class LicenseIntegrityTests(unittest.TestCase):
                 self.assertIn(self._OCI_LICENSE, text)
         apple_up = (ROOT / "scripts" / "apple-up.sh").read_text(encoding="utf-8")
         self.assertIn('cp "$ROOT/LICENSE" "$STAGE/LICENSE"', apple_up)
+        cfg_yaml = (ROOT / "xiaomihub" / "config.yaml").read_text(encoding="utf-8")
+        m_ver = re.search(r'(?m)^version:\s*"?([0-9A-Za-z._-]+)"?\s*$', cfg_yaml)
+        self.assertIsNotNone(m_ver, "xiaomihub/config.yaml missing version")
+        addon_ver = m_ver.group(1)
+        addon_df = (ROOT / "xiaomihub" / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn(f"ghcr.io/elvin-li/xiaomihub:{addon_ver}", addon_df)
+        build_yaml = (ROOT / "xiaomihub" / "build.yaml").read_text(encoding="utf-8")
+        for arch in ("aarch64", "armv7", "amd64"):
+            with self.subTest(arch=arch):
+                self.assertIn(f"ghcr.io/elvin-li/xiaomihub-addon-{arch}:{addon_ver}", build_yaml)
+        self.assertNotIn("alpine:", build_yaml)
 
     def test_docs_and_web_ui_declare_non_commercial_no_modification(self) -> None:
         checks = (

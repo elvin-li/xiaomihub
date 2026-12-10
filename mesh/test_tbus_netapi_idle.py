@@ -6,6 +6,7 @@ Loopback, ephemeral port, no identity files.
 """
 from __future__ import annotations
 
+import errno
 import socket
 import threading
 import time
@@ -170,6 +171,71 @@ class AcceptIdleTests(unittest.TestCase):
         for _ in range(3):
             self.assertLess(self._hello_latency(srv), 0.5)
             time.sleep(0.1)
+
+    def test_emfile_and_enfile_back_off_without_tight_spin_and_wake_on_close(self):
+        for err_no in (errno.EMFILE, errno.ENFILE):
+            with self.subTest(errno=err_no):
+                srv = self._server()
+                calls = 0
+                real_accept = srv._sock.accept
+
+                class EmfileWrapper:
+                    def __init__(self, sock):
+                        self._s = sock
+
+                    def __getattr__(self, name):
+                        return getattr(self._s, name)
+
+                    def fileno(self):
+                        return self._s.fileno()
+
+                    def accept(self):
+                        nonlocal calls
+                        calls += 1
+                        if calls == 1:
+                            raise OSError(err_no, "too many open files")
+                        return real_accept()
+
+                srv._sock = EmfileWrapper(srv._sock)
+                c = socket.create_connection(("127.0.0.1", srv.port), 2.0)
+                self.addCleanup(c.close)
+                t = self._run(srv)
+                time.sleep(0.15)
+                # Backoff is 0.25s, so accept() is not retried in a tight loop.
+                self.assertEqual(calls, 1)
+                t0 = time.monotonic()
+                srv.close()
+                t.join(2.0)
+                self.assertFalse(t.is_alive())
+                self.assertLess(time.monotonic() - t0, 0.2)
+
+    def test_close_calls_shutdown_on_active_listener(self):
+        srv = self._server()
+        real_sock = srv._sock
+        shut_calls = []
+        orig_shutdown = real_sock.shutdown
+
+        class ShutdownSpy:
+            def __init__(self, s):
+                self._s = s
+
+            def __getattr__(self, name):
+                return getattr(self._s, name)
+
+            def fileno(self):
+                return self._s.fileno()
+
+            def shutdown(self, how):
+                shut_calls.append(how)
+                return orig_shutdown(how)
+
+        srv._sock = ShutdownSpy(real_sock)
+        t = self._run(srv)
+        time.sleep(0.05)
+        srv.close()
+        t.join(2.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(shut_calls, [socket.SHUT_RDWR])
 
 
 if __name__ == "__main__":

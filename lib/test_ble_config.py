@@ -244,6 +244,39 @@ class BleConfigTests(unittest.TestCase):
             mode_stat = os.stat(self.cfg_path).st_mode & 0o777
             self.assertEqual(mode_stat, 0o600)
 
+    def test_ipv6_bracketed_proxy_parsing_and_change_listener(self):
+        import base64
+
+        psk = base64.b64encode(b"\x22" * 32).decode("ascii")
+        events: list[str] = []
+
+        def _on_change() -> None:
+            events.append("changed")
+
+        ble_config.add_change_listener(_on_change)
+        try:
+            with mock.patch.object(ble_config.lanplane, "open_gate", return_value=False):
+                saved = ble_config.save_config(
+                    {
+                        "esphome_proxies_text": f"[::1]:6054,{psk},IPv6Proxy\n[fe80::1]\n",
+                    }
+                )
+                self.assertEqual(events, ["changed"])
+                self.assertEqual(saved["esphome_proxies"][0]["host"], "::1")
+                self.assertEqual(saved["esphome_proxies"][0]["port"], 6054)
+                self.assertEqual(saved["esphome_proxies"][1]["host"], "fe80::1")
+                self.assertEqual(saved["esphome_proxies"][1]["port"], 6053)
+                pub = ble_config.public_payload()
+                self.assertIn("[::1]:6054,***,IPv6Proxy", pub["esphome_proxies_text"])
+                self.assertIn("[fe80::1]", pub["esphome_proxies_text"])
+                # Unchanged save is a no-op and does not fire listener again
+                ble_config.save_config(
+                    {"esphome_proxies_text": f"[::1]:6054,{psk},IPv6Proxy\n[fe80::1]\n"}
+                )
+                self.assertEqual(events, ["changed"])
+        finally:
+            ble_config.remove_change_listener(_on_change)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,11 +12,11 @@ configuration:
     name: "MiWiFi 局域网主机名"
     description: "mDNS 使用的独立主机名：字母、数字、连字符，最长 63 位，不得以 XiaoQiang 开头，否则用默认值。"
   geek_ui_port:
-    name: "极客版 Web UI 端口"
-    description: "极客版页面端口（默认 18086，填 0 关闭内置极客版服务）。"
+    name: "极客版自动化面板端口"
+    description: "极客版自动化面板端口 http://<HAOS-IP>:<端口>/（默认 18086，填 0 关闭内置极客版服务）。"
   luci_port:
-    name: "LuCI 与身份配置面板端口"
-    description: "身份面板地址为 http://<HAOS-IP>:<端口>/identity（默认 18088，范围 1–65535）。"
+    name: "中枢管理台与 LuCI 端口（Web UI 入口）"
+    description: "默认 Web UI 与双路径部署向导入口 http://<HAOS-IP>:<端口>/identity（默认 18088，范围 1–65535）。"
   mqtt_lan_port:
     name: "中枢局域网 MQTT TLS 转发端口"
     description: "将此端口的连接转发至自动协商出的主中枢 :18883（默认 18883；端口冲突时填 0 关闭）。"

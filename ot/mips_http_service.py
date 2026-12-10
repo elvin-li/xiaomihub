@@ -16,6 +16,7 @@ import json
 import os
 import re
 import selectors
+import signal
 import socket
 import ssl
 import subprocess
@@ -341,14 +342,14 @@ def default_https_requester(
         port = parsed.port or 443
         host = parsed.hostname
 
-        def _resolve_peer_ip() -> str:
+        def _resolve_peer_ips() -> list[str]:
             try:
                 infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
             except OSError as exc:
                 raise ValueError(f"dns resolution failed: {exc}") from exc
             if not infos or any(not _is_global_ip_addr(info[4][0]) for info in infos):
                 raise ValueError("non-global target address refused")
-            return infos[0][4][0]
+            return list(dict.fromkeys(info[4][0] for info in infos))
 
         path = parsed.path or "/"
         if parsed.query:
@@ -404,60 +405,75 @@ def default_https_requester(
             raw_body = b"".join(chunks)
             cenc = (resp.getheader("Content-Encoding") or "").strip().lower()
             if cenc == "gzip" and raw_body:
-                dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
-                out = dec.decompress(raw_body, _BODY_LIMIT_BYTES + 1)
-                if len(out) > _BODY_LIMIT_BYTES:
-                    raise OverflowError("http response too large")
-                tail = dec.flush(_BODY_LIMIT_BYTES - len(out) + 1)
-                if len(out) + len(tail) > _BODY_LIMIT_BYTES:
-                    raise OverflowError("http response too large")
-                raw_body = out + tail
+                parts: list[bytes] = []
+                dec_total = 0
+                rem_gz = raw_body
+                while rem_gz:
+                    dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                    piece = dec.decompress(rem_gz, _BODY_LIMIT_BYTES - dec_total + 1)
+                    dec_total += len(piece)
+                    if dec_total > _BODY_LIMIT_BYTES:
+                        raise OverflowError("http response too large")
+                    if piece:
+                        parts.append(piece)
+                    tail = dec.flush(_BODY_LIMIT_BYTES - dec_total + 1)
+                    dec_total += len(tail)
+                    if dec_total > _BODY_LIMIT_BYTES:
+                        raise OverflowError("http response too large")
+                    if tail:
+                        parts.append(tail)
+                    rem_gz = dec.unused_data if dec.eof else b""
+                raw_body = b"".join(parts)
             reusable = (not resp.will_close) and (conn.sock is not None)
             return int(resp.status), raw_body, reusable
 
-        conn = _checkout(host, port)
-        reused = conn is not None
-        peer_ip: str | None = None
-        if conn is None:
-            peer_ip = _resolve_peer_ip()
-            conn = _PinnedHTTPSConnection(
-                host,
-                port=port,
-                timeout=min(connect_timeout, total_timeout),
-                context=ssl_ctx,
-                peer_ip=peer_ip,
-            )
+        def _dial_and_exec(peer_ips: list[str]) -> tuple[http.client.HTTPSConnection, int, bytes, bool]:
+            last_exc: OSError | None = None
+            for peer_ip in peer_ips:
+                rem = max(0.2, deadline - time.monotonic())
+                cand = _PinnedHTTPSConnection(
+                    host,
+                    port=port,
+                    timeout=min(connect_timeout, rem),
+                    context=ssl_ctx,
+                    peer_ip=peer_ip,
+                )
+                try:
+                    if getattr(cand, "sock", None) is None and callable(getattr(cand, "connect", None)):
+                        cand.connect()
+                except OSError as exc:
+                    _close_http_conn(cand)
+                    last_exc = exc
+                    continue
+                try:
+                    status, data, reusable = _exec(cand)
+                    return cand, status, data, reusable
+                except Exception:
+                    _close_http_conn(cand)
+                    raise
+            assert last_exc is not None
+            raise last_exc
 
-        try:
-            status, data, reusable = _exec(conn)
-        except (
-            http.client.RemoteDisconnected,
-            http.client.BadStatusLine,
-            BrokenPipeError,
-            ConnectionResetError,
-            OSError,
-        ):
-            _close_http_conn(conn)
-            if not (reused and not is_post):
-                raise
-            rem = max(0.5, deadline - time.monotonic())
-            if peer_ip is None:
-                peer_ip = _resolve_peer_ip()
-            conn = _PinnedHTTPSConnection(
-                host,
-                port=port,
-                timeout=min(connect_timeout, rem),
-                context=ssl_ctx,
-                peer_ip=peer_ip,
-            )
+        conn = _checkout(host, port)
+        if conn is not None:
             try:
                 status, data, reusable = _exec(conn)
+            except (
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+                BrokenPipeError,
+                ConnectionResetError,
+                OSError,
+            ):
+                _close_http_conn(conn)
+                if is_post:
+                    raise
+                conn, status, data, reusable = _dial_and_exec(_resolve_peer_ips())
             except Exception:
                 _close_http_conn(conn)
                 raise
-        except Exception:
-            _close_http_conn(conn)
-            raise
+        else:
+            conn, status, data, reusable = _dial_and_exec(_resolve_peer_ips())
         if reusable:
             _checkin(host, port, conn)
         else:
@@ -1015,19 +1031,24 @@ class MipsHttpService:
                 pass
         return None
 
-    def _bootstrap_after_connect(self, stop: threading.Event) -> None:
+    def _bootstrap_after_connect(
+        self,
+        stop: threading.Event,
+        conn_stop: threading.Event | None = None,
+    ) -> None:
         self.query_country_async()
         now = _epoch_sec()
         with self._lock:
             has_tok = bool(self._access_token and self._expire_time > now + 30)
         if not has_tok:
             # Try immediate token fetch from ot_service (if bound & online)
+            wait_evt = conn_stop if conn_stop is not None else stop
             for _ in range(6):
-                if stop.is_set():
+                if stop.is_set() or (conn_stop is not None and conn_stop.is_set()):
                     return
                 if self.refresh_access_token(force=True):
                     break
-                if stop.wait(0.5):
+                if wait_evt.wait(0.5) or stop.is_set():
                     return
         # Always mark http service ready so `local/http/request` (e.g. CDN acl.json)
         # works immediately and `local/http/get` lazily refreshes token on demand.
@@ -1083,6 +1104,7 @@ class MipsHttpService:
                     self._service_ready_announced = False
 
                 sel = selectors.DefaultSelector()
+                conn_stop = threading.Event()
                 try:
                     sock.sendall(_mqtt_connect_pkt(SERVICE_NAME, _MQTT_KEEPALIVE_S))
                     # Read CONNACK (4 bytes: 0x20 0x02 flags rc) in a loop for short reads.
@@ -1105,7 +1127,7 @@ class MipsHttpService:
 
                     threading.Thread(
                         target=self._bootstrap_after_connect,
-                        args=(evt,),
+                        args=(evt, conn_stop),
                         name="xh-mips-http-init",
                         daemon=True,
                     ).start()
@@ -1215,12 +1237,16 @@ class MipsHttpService:
                 except Exception as exc:
                     log(f"broker loop error: {type(exc).__name__}")
                 finally:
+                    conn_stop.set()
                     try:
                         sel.close()
                     except Exception:
                         pass
                     with self._send_lock:
                         self._sock = None
+                    with self._lock:
+                        for wait_evt, _box in self._pending_calls.values():
+                            wait_evt.set()
                     try:
                         sock.close()
                     except OSError:
@@ -1253,7 +1279,21 @@ def main(argv: list[str] | None = None) -> int:
         write_line(sys.stderr, f"mips_http_service.py: unexpected argument '{args[0]}'\n")
         write_line(sys.stderr, USAGE + "\n")
         return 2
-    return MipsHttpService().serve_forever()
+    svc = MipsHttpService()
+    stop_evt = threading.Event()
+
+    def _on_signal(_signum: int, _frame) -> None:
+        stop_evt.set()
+        svc.close()
+
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, _on_signal)
+        signal.signal(signal.SIGINT, _on_signal)
+    try:
+        return svc.serve_forever(stop_evt)
+    finally:
+        stop_evt.set()
+        svc.close()
 
 
 if __name__ == "__main__":

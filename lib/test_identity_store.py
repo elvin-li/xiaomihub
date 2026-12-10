@@ -2396,6 +2396,21 @@ class SharedReadLockTests(unittest.TestCase):
         final = reader.response_dinfo()["params"]
         self.assertEqual(final["key"], f"key-{final['did']}")
 
+    def test_read_for_update_propagates_non_enoent_oserror_without_wiping(self):
+        self.store.save_public({"did": "keep-did-123"})
+        self.store.accept_ntoken("keep-secret-tok", overwrite=True)
+
+        with mock.patch.object(
+            identity_store, "_load_store_json", side_effect=OSError(errno.EMFILE, "too many open files")
+        ):
+            with self.assertRaises(OSError):
+                self.store.save_public({"did": "new-did"})
+            with self.assertRaises(OSError):
+                self.store.accept_ntoken("new-ntoken", overwrite=True)
+
+        self.assertEqual(self.store.dinfo()["did"], "keep-did-123")
+        self.assertEqual(self.store.secrets()["token"], "keep-secret-tok")
+
 
 if __name__ == "__main__":
     unittest.main()

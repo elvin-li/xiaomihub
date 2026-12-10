@@ -39,7 +39,7 @@ _OFFLINE_ENVS = ("XH_OFFLINE", "XH_MDNS_ADVERTISE_OFFLINE")
 _DEFAULT_INSTANCE = "xiaomi-gateway-hub1-0002"
 _DEFAULT_PROD_INSTANCE = "xiaomi-gateway-hub1-0001"
 _VENDOR_INSTANCE_FMT = "xiaomi-gateway-hub1-%04d"
-_DEFAULT_PROFILE_MID = bytes.fromhex("3c760a70f6260b88")
+_PLACEHOLDER_PROFILE_MID = bytes.fromhex("0102030405060708")
 
 _DIAG_LOCK = threading.Lock()
 _PROBE_ERRORS: dict[tuple[str, int], str] = {}
@@ -187,10 +187,11 @@ def select_primary(
     self_ip: str,
 ) -> PeerHub | None:
     """Return the highest-priority 0x14 primary hub matching our family mid."""
+    own_inst_l = own_inst.lower()
     candidates = [
         peer
         for inst, peer in peers.items()
-        if inst != own_inst
+        if inst.lower() != own_inst_l
         and _valid_lan_ip(peer.ip, self_ip)
         and peer.role_byte == 0x14
         and (not own_mid or peer.mid == own_mid)
@@ -449,7 +450,7 @@ def instance_name(root: Path | None = None) -> str:
 
 
 def profile_mid() -> bytes:
-    """8-byte family mid shared with primary TXT."""
+    """8-byte family mid shared with primary TXT, or ``b""`` when unset or placeholder."""
     raw = hubconf.get("production.mdns_profile_mid", "")
     text = raw.strip() if isinstance(raw, str) else ""
     compact = "".join(ch for ch in text.lower() if ch in "0123456789abcdef")
@@ -458,6 +459,6 @@ def profile_mid() -> bytes:
             blob = bytes.fromhex(compact)
         except ValueError:
             blob = b""
-        if len(blob) == 8:
+        if len(blob) == 8 and blob != _PLACEHOLDER_PROFILE_MID:
             return blob
-    return _DEFAULT_PROFILE_MID
+    return b""

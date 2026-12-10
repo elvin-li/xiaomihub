@@ -28,7 +28,8 @@ import errno
 import json
 import math
 import os
-import select
+import selectors
+import signal
 import socket
 import struct
 import sys
@@ -238,7 +239,60 @@ _STRUCT_U16LE = struct.Struct("<H")
 _STRUCT_TLV = struct.Struct("<HB")
 _STRUCT_NONCE4 = struct.Struct("<HB")
 _STRUCT_NONCE2 = struct.Struct("<HHB")
+_STRUCT_I16_LE = struct.Struct("<h")
+_STRUCT_I16_U16_LE = struct.Struct("<hH")
+_STRUCT_U32_LE = struct.Struct("<I")
+_STRUCT_F32_LE = struct.Struct("<f")
 _CLOUD_OFFLINE_CODES = frozenset({-30011, -30013})
+_PLACEHOLDER_BKEY_BYTES = frozenset({b"\x00" * 12, b"\xff" * 12, b"\x00" * 16, b"\xff" * 16})
+_CTR_CIPHER_MOD: tuple | None = None
+_CTR_CIPHER_CHECKED = False
+
+
+def is_placeholder_beaconkey(raw: str | bytes | bytearray | memoryview | None) -> bool:
+    """Return True when `raw` is an all-zero or all-F Xiaomi placeholder beaconkey."""
+    if raw is None:
+        return False
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        return len(raw) in (12, 16) and bytes(raw) in _PLACEHOLDER_BKEY_BYTES
+    if isinstance(raw, str):
+        s = raw.strip().lower()
+        return len(s) in (24, 32) and (s == "0" * len(s) or s == "f" * len(s))
+    return False
+
+
+def expand_legacy_beaconkey(beaconkey: bytes) -> bytes:
+    """Expand a 12-byte MiBeacon v2/v3 key to 16 bytes with fixed Xiaomi padding."""
+    if len(beaconkey) == 12:
+        return beaconkey[:6] + b"\x8d\x3d\x3c\x97" + beaconkey[6:12]
+    return beaconkey
+
+
+def _get_ctr_cipher():
+    global _CTR_CIPHER_MOD, _CTR_CIPHER_CHECKED
+    if not _CTR_CIPHER_CHECKED:
+        _CTR_CIPHER_CHECKED = True
+        try:
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes  # type: ignore[import-not-found]
+
+            _CTR_CIPHER_MOD = (Cipher, algorithms, modes)
+        except Exception:
+            _CTR_CIPHER_MOD = None
+    return _CTR_CIPHER_MOD
+
+
+def _ccm_keystream_xor(key16: bytes, nonce13: bytes, data: bytes) -> bytes | None:
+    """Decrypt legacy MiBeacon v2/v3 payload via AES-CCM counter keystream (block 1)."""
+    if len(key16) != 16 or len(nonce13) != 13 or len(data) > 65535 * 16:
+        return None
+    if not data:
+        return b""
+    mod = _get_ctr_cipher()
+    if mod is None:
+        return None
+    cipher_cls, algorithms, modes = mod
+    enc = cipher_cls(algorithms.AES(key16), modes.CTR(b"\x01" + nonce13 + b"\x00\x01")).encryptor()
+    return enc.update(data) + enc.finalize()
 
 
 @dataclass(frozen=True, **_DC_SLOTS)
@@ -290,6 +344,24 @@ class AuthedDevice:
     last_event_val: dict[int, bytes] = field(default_factory=dict)
     _aesccm_key: bytes = field(default=b"", repr=False)
     _aesccm_obj: object | None = field(default=None, repr=False)
+    _key16_legacy: bytes = field(default=b"", repr=False)
+    _key16_src: bytes = field(default=b"", repr=False)
+
+    def __post_init__(self) -> None:
+        self._sync_legacy_key()
+
+    def _sync_legacy_key(self) -> None:
+        if self.beaconkey != self._key16_src:
+            self._key16_src = self.beaconkey
+            self._key16_legacy = expand_legacy_beaconkey(self.beaconkey)
+            if self._aesccm_key and self._aesccm_key != self.beaconkey:
+                self._aesccm_obj = None
+                self._aesccm_key = b""
+
+    def legacy_key16(self) -> bytes:
+        if self.beaconkey != self._key16_src:
+            self._sync_legacy_key()
+        return self._key16_legacy
 
 
 @dataclass(**_DC_SLOTS)
@@ -391,6 +463,8 @@ def decrypt_mibeacon(
     beaconkey: bytes,
     *,
     _cipher=None,
+    _key16: bytes = b"",
+    full_cnt: int | None = None,
 ) -> tuple[bytes, int] | None:
     """Decrypt MiBeacon object payload. Returns `(plaintext, full_frm_cnt)` or None."""
     payload = frame.payload
@@ -398,35 +472,223 @@ def decrypt_mibeacon(
         return b"", frame.frame_cnt
     if not frame.is_encrypted:
         return payload, frame.frame_cnt
-    if len(payload) < 10 or len(beaconkey) not in (12, 16):
+    if len(beaconkey) not in (12, 16) or is_placeholder_beaconkey(beaconkey):
         return None
     if frame.version >= 4:
-        if len(beaconkey) != 16:
+        if len(payload) < 8 or len(beaconkey) != 16:
             return None
         key16 = beaconkey
-        nonce_head = None
-    else:
-        key16 = beaconkey[:6] + b"\x8d\x3d\x3c\x97" + beaconkey[6:12] if len(beaconkey) == 12 else beaconkey
-        nonce_head = _STRUCT_NONCE2.pack(frame.frame_ctrl, frame.pdid, frame.frame_cnt)
-
-    if _cipher is None:
-        aesccm = _get_aesccm()
-        if aesccm is None:
+        if _cipher is None:
+            aesccm = _get_aesccm()
+            if aesccm is None:
+                return None
+            _cipher = aesccm(key16, tag_length=4)
+        ext_cnt = payload[-7:-4]
+        eff_cnt = (
+            full_cnt
+            if full_cnt is not None
+            else (frame.frame_cnt | (ext_cnt[0] << 8) | (ext_cnt[1] << 16) | (ext_cnt[2] << 24))
+        )
+        nonce = frame.mac_le + _STRUCT_NONCE4.pack(frame.pdid, frame.frame_cnt) + ext_cnt
+        try:
+            plain = _cipher.decrypt(nonce, payload[:-7] + payload[-4:], b"\x11")
+            return plain, eff_cnt
+        except Exception:
             return None
-        _cipher = aesccm(key16, tag_length=4)
 
-    ext_cnt = payload[-7:-4]
-    full_cnt = frame.frame_cnt | (ext_cnt[0] << 8) | (ext_cnt[1] << 16) | (ext_cnt[2] << 24)
-    nonce = (
-        frame.mac_le + _STRUCT_NONCE4.pack(frame.pdid, frame.frame_cnt) + ext_cnt
-        if nonce_head is None
-        else nonce_head + ext_cnt + frame.mac_le[:-1]
-    )
-    try:
-        plain = _cipher.decrypt(nonce, payload[:-7] + payload[-4:], b"\x11")
-        return plain, full_cnt
-    except Exception:
+    if len(payload) < 5:
         return None
+    key16 = _key16 if len(_key16) == 16 else expand_legacy_beaconkey(beaconkey)
+    ext_cnt = payload[-4:-1]
+    eff_cnt = (
+        full_cnt
+        if full_cnt is not None
+        else (frame.frame_cnt | (ext_cnt[0] << 8) | (ext_cnt[1] << 16) | (ext_cnt[2] << 24))
+    )
+    nonce = _STRUCT_NONCE2.pack(frame.frame_ctrl, frame.pdid, frame.frame_cnt) + ext_cnt + frame.mac_le[:5]
+    plain = _ccm_keystream_xor(key16, nonce, payload[:-4])
+    if plain is None:
+        return None
+    pos, objs_ok, n_plain = 0, 0, len(plain)
+    unpack_tlv = _STRUCT_TLV.unpack_from
+    while pos + 3 <= n_plain:
+        _eid, ln = unpack_tlv(plain, pos)
+        pos += 3
+        end = pos + ln
+        if ln == 0 or end > n_plain:
+            break
+        pos = end
+        objs_ok += 1
+    if pos != n_plain or objs_ok == 0:
+        return None
+    return plain, eff_cnt
+
+
+_EID_FLOAT_SPECS: dict[int, tuple[str, str, float, float]] = {
+    0x4801: ("temperature", "sensor", -60.0, 125.0),
+    0x4C01: ("temperature", "sensor", -60.0, 125.0),
+    0x4805: ("illuminance", "sensor", 0.0, 200000.0),
+    0x4807: ("illuminance", "sensor", 0.0, 200000.0),
+    0x4808: ("humidity", "sensor", 0.0, 100.0),
+    0x4C08: ("humidity", "sensor", 0.0, 100.0),
+}
+_EID_BOOL_BINARY: dict[int, str] = {
+    0x1014: "moisture",
+    0x4A12: "moisture",
+    0x4806: "moisture",
+    0x487B: "moisture",
+    0x1015: "smoke",
+    0x1016: "gas",
+    0x1018: "light",
+    0x483C: "motion",
+    0x4A01: "motion",
+    0x5412: "occupancy_close_range",
+    0x5413: "occupancy_close_range",
+}
+_EID_BTN_PAIR: dict[int, str] = {0x4E01: "single", 0x4E02: "double"}
+_EID_BTN_NIBBLE: dict[int, str] = {0xC: "single", 0xD: "double", 0xE: "long"}
+_EID_BUTTON_NAMES: dict[int, str] = {0: "single", 1: "double", 2: "long"}
+_EID_LOCK_ACTIONS: dict[int, str] = {
+    0: "unlock_outside",
+    1: "lock",
+    2: "anti_lock_on",
+    3: "anti_lock_off",
+    4: "unlock_inside",
+    5: "lock_inside",
+    6: "child_lock_on",
+    7: "child_lock_off",
+    8: "lock_outside",
+    15: "abnormal",
+}
+_EID_LOCK_METHODS: dict[int, str] = {
+    0: "bluetooth",
+    1: "password",
+    2: "fingerprint",
+    3: "nfc",
+    4: "turntable",
+    5: "face",
+    6: "finger_vein",
+    7: "palm_vein",
+    15: "manual",
+}
+
+
+def decode_mibeacon_eid(eid: int, edata: bytes) -> list[tuple[str, object, str, dict]]:
+    """Decode MiBeacon v2-v5 EIDs (including `0x4801..0x560E` and lock events)."""
+    out: list[tuple[str, object, str, dict]] = []
+    n = len(edata)
+    if eid == 0x1004 and n == 2:
+        out.append(("temperature", round(_STRUCT_I16_LE.unpack_from(edata, 0)[0] / 10.0, 1), "sensor", {}))
+    elif eid == 0x1006 and n == 2:
+        out.append(("humidity", round(_STRUCT_U16LE.unpack_from(edata, 0)[0] / 10.0, 1), "sensor", {}))
+    elif eid == 0x100D and n == 4:
+        t, h = _STRUCT_I16_U16_LE.unpack_from(edata, 0)
+        out.append(("temperature", round(t / 10.0, 1), "sensor", {}))
+        out.append(("humidity", round(h / 10.0, 1), "sensor", {}))
+    elif eid in _EID_FLOAT_SPECS and n >= 4:
+        val = _STRUCT_F32_LE.unpack_from(edata, 0)[0]
+        if math.isfinite(val):
+            v_r = round(val, 1)
+            key, comp, lo, hi = _EID_FLOAT_SPECS[eid]
+            if lo <= v_r <= hi:
+                out.append((key, v_r, comp, {}))
+    elif eid in (0x4802, 0x4C02) and n in (1, 4):
+        val = float(edata[0]) if n == 1 else _STRUCT_F32_LE.unpack_from(edata, 0)[0]
+        if math.isfinite(val):
+            v_r = round(val, 1) if n == 4 else val
+            if 0.0 <= v_r <= 100.0:
+                out.append(("humidity", v_r, "sensor", {}))
+    elif eid in (0x100A, 0x4803, 0x4C03, 0x5003) and n >= 1:
+        out.append(("battery", min(100, max(0, int(edata[0]))), "sensor", {}))
+    elif eid == 0x1007 and n == 3:
+        out.append(("illuminance", int.from_bytes(edata, "little"), "sensor", {}))
+    elif eid == 0x4C1D and n >= 2:
+        co2 = _STRUCT_U16LE.unpack_from(edata, 0)[0]
+        if 200 <= co2 <= 10000:
+            out.append(("co2", co2, "sensor", {}))
+    elif eid == 0x484E and n >= 1:
+        mask = edata[0]
+        out.append(("motion", "ON" if mask > 0 else "OFF", "binary_sensor", {}))
+        out.append(("occupancy_zones_mask", mask, "sensor", {}))
+        if mask > 0:
+            low_bit = (mask & -mask).bit_length() - 1
+            dist_m = round((low_bit + 1) * 0.75, 2)
+            if math.isfinite(dist_m) and 0.0 < dist_m <= 10.0:
+                out.append(("occupancy_distance_m", dist_m, "sensor", {}))
+    elif eid == 0x4818 and n >= 2:
+        idle = _STRUCT_U16LE.unpack_from(edata, 0)[0] if n < 4 else _STRUCT_U32_LE.unpack_from(edata, 0)[0]
+        out.append(("no_motion_seconds", idle, "sensor", {}))
+        out.append(("motion", "ON" if idle == 0 else "OFF", "binary_sensor", {}))
+    elif eid == 0x1017 and n == 4:
+        idle = _STRUCT_U32_LE.unpack_from(edata, 0)[0]
+        out.append(("no_motion_seconds", idle, "sensor", {}))
+        if idle > 0:
+            out.append(("motion", "OFF", "binary_sensor", {}))
+    elif eid == 0x4A08 and n >= 1:
+        out.append(("motion", "ON", "binary_sensor", {}))
+        if n >= 4:
+            lux_f = _STRUCT_F32_LE.unpack_from(edata, 0)[0]
+            if math.isfinite(lux_f):
+                lux_r = round(lux_f, 1)
+                if 0.0 <= lux_r <= 200000.0:
+                    out.append(("illuminance", lux_r, "sensor", {}))
+    elif eid == 0x4804 and n >= 1:
+        if edata[0] == 1:
+            out.append(("opening", "ON", "binary_sensor", {}))
+        elif edata[0] == 2:
+            out.append(("opening", "OFF", "binary_sensor", {}))
+            out.append(("tamper", "OFF", "binary_sensor", {}))
+    elif eid == 0x480C and n >= 1 and edata[0] in (0, 1):
+        out.append(("opening", "ON" if edata[0] == 0 else "OFF", "binary_sensor", {}))
+    elif eid == 0x1019 and n >= 1 and edata[0] in (0, 1, 2):
+        out.append(("opening", "ON" if edata[0] != 1 else "OFF", "binary_sensor", {}))
+    elif eid == 0x4A0F and n >= 1 and edata[0] == 1:
+        out.append(("opening", "ON", "binary_sensor", {}))
+        out.append(("tamper", "ON", "binary_sensor", {}))
+    elif eid == 0x4A1A and n >= 1 and edata[0] == 1:
+        out.append(("opening", "ON", "binary_sensor", {}))
+        out.append(("door_left_open", "ON", "binary_sensor", {}))
+    elif eid == 0x4E16:
+        if n == 0 or edata[0] != 0:
+            out.append(("motion", "ON", "binary_sensor", {}))
+    elif eid == 0x4E17:
+        if n == 0 or edata[0] != 0:
+            out.append(("motion", "OFF", "binary_sensor", {}))
+    elif eid in _EID_BOOL_BINARY and n >= 1:
+        out.append((_EID_BOOL_BINARY[eid], "ON" if edata[0] != 0 else "OFF", "binary_sensor", {}))
+    elif eid == 0x100E and n == 1:
+        out.append(("lock", "LOCK" if (edata[0] & 0x01) else "UNLOCK", "lock", {}))
+    elif eid == 0x000B and n >= 9:
+        act_code, method_code = edata[0] & 0x0F, edata[0] >> 4
+        act_name = _EID_LOCK_ACTIONS.get(act_code)
+        if act_name is not None:
+            method_name = _EID_LOCK_METHODS.get(method_code, f"method_{method_code}")
+            key_num = int.from_bytes(edata[1:5], "little")
+            dev_time = _STRUCT_U32_LE.unpack_from(edata, 5)[0]
+            out.append(
+                (
+                    "lock_action",
+                    act_name,
+                    "sensor",
+                    {"method": method_name, "key_id": "admin" if key_num == 0 else str(key_num), "device_time": dev_time},
+                )
+            )
+            if act_code in (0, 4):
+                out.append(("lock", "UNLOCK", "lock", {}))
+            elif act_code in (1, 2, 5, 6, 7, 8):
+                out.append(("lock", "LOCK", "lock", {}))
+    elif eid == 0x1001 and n >= 3:
+        btype = _EID_BUTTON_NAMES.get(edata[2], f"type_{edata[2]}")
+        act = f"button_{edata[0]}_{btype}" if edata[0] > 0 else btype
+        out.append(("action", act, "sensor", {}))
+    elif eid in _EID_BTN_PAIR:
+        suffix = f"_{edata[0]}" if n >= 1 and edata[0] not in (0, 1) else ""
+        out.append(("action", f"{_EID_BTN_PAIR[eid]}{suffix}", "sensor", {}))
+    elif eid in (0x4A0C, 0x4A0D, 0x4A0E, 0x4E0C, 0x4E0D, 0x4E0E, 0x560C, 0x560D, 0x560E):
+        press = _EID_BTN_NIBBLE[eid & 0xF]
+        suffix = f"_{edata[0]}" if n >= 1 and edata[0] not in (0, 1) else ""
+        out.append(("action", f"{press}{suffix}", "sensor", {}))
+    return out
 
 
 def parse_mibeacon_objects(plaintext: bytes) -> list[MiBeaconObject]:
@@ -794,12 +1056,12 @@ class BleGatewayState:
         m = self.mesh
         if not self.mesh_enabled or not m.devices_by_did:
             return
-            try:
-                unihome_link.server().register_mesh_devices(
-                    [(did, int(getattr(dev, "pdid", 0) or 0)) for did, dev in m.devices_by_did.items()]
-                )
-            except Exception:
-                pass
+        try:
+            unihome_link.server().register_mesh_devices(
+                [(did, int(getattr(dev, "pdid", 0) or 0)) for did, dev in m.devices_by_did.items()]
+            )
+        except Exception:
+            pass
 
     def _combined_offline_sig(self, db_path: Path | None = None, bundle_path: Path | None = None) -> tuple:
         eff_db = offline_store.bt_rpc_db_path(db_path)
@@ -903,7 +1165,7 @@ class BleGatewayState:
                     bkey = bytes.fromhex(str(item["beaconkey"]))
                 except ValueError:
                     continue
-                if len(bkey) not in (12, 16):
+                if len(bkey) not in (12, 16) or is_placeholder_beaconkey(bkey):
                     continue
                 spec_sup = bool(item.get("spec_supported", 1))
                 prev = self.authed.get(mac)
@@ -912,6 +1174,7 @@ class BleGatewayState:
                     if pdid > 0:
                         prev.pdid = pdid
                     prev.beaconkey = bkey
+                    prev._sync_legacy_key()
                     prev.spec_supported = spec_sup
                     prev.expires_at = float("inf")
                     prev.last_keepalive = max(prev.last_keepalive, now)
@@ -1953,9 +2216,14 @@ class BleGatewayState:
                 if not (_MAC_RE.fullmatch(mac) and did and isinstance(pdid, int)):
                     continue
                 try:
-                    bkey = bytes.fromhex(bkey_hex) if bkey_hex else b""
+                    raw_bkey = bytes.fromhex(bkey_hex) if bkey_hex else b""
                 except ValueError:
-                    bkey = b""
+                    raw_bkey = b""
+                bkey = (
+                    raw_bkey
+                    if len(raw_bkey) in (12, 16) and not is_placeholder_beaconkey(raw_bkey)
+                    else b""
+                )
                 ttl = entry.get("ttl")
                 ttl_s = (
                     float(ttl)
@@ -1975,7 +2243,9 @@ class BleGatewayState:
                 if prev is not None:
                     prev.did = did
                     prev.pdid = pdid
-                    prev.beaconkey = bkey
+                    if bkey:
+                        prev.beaconkey = bkey
+                        prev._sync_legacy_key()
                     prev.spec_supported = spec_sup
                     prev.expires_at = now + ttl_s
                     prev.offline_s = dev_off
@@ -2165,26 +2435,43 @@ class BleGatewayState:
             return out
 
         if frame.is_encrypted:
-            if len(frame.payload) < 10 or len(dev.beaconkey) not in (12, 16):
+            if len(dev.beaconkey) not in (12, 16) or is_placeholder_beaconkey(dev.beaconkey):
                 return out
-            ext_cnt = frame.payload[-7:-4]
-            full_cnt = frame.frame_cnt | (ext_cnt[0] << 8) | (ext_cnt[1] << 16) | (ext_cnt[2] << 24)
-            if full_cnt == dev.last_frm_cnt:
-                return out
-            key16 = (
-                dev.beaconkey[:6] + b"\x8d\x3d\x3c\x97" + dev.beaconkey[6:12]
-                if frame.version < 4 and len(dev.beaconkey) == 12
-                else dev.beaconkey
-            )
-            if dev._aesccm_obj is None or dev._aesccm_key != key16:
-                aesccm_cls = _get_aesccm()
-                if aesccm_cls is not None and len(key16) == 16:
-                    dev._aesccm_obj = aesccm_cls(key16, tag_length=4)
-                    dev._aesccm_key = key16
-                else:
-                    dev._aesccm_obj = None
-                    dev._aesccm_key = b""
-            dec = decrypt_mibeacon(frame, dev.beaconkey, _cipher=dev._aesccm_obj)
+            if frame.version >= 4:
+                if len(frame.payload) < 8 or len(dev.beaconkey) != 16:
+                    return out
+                ext_cnt = frame.payload[-7:-4]
+                full_cnt = frame.frame_cnt | (ext_cnt[0] << 8) | (ext_cnt[1] << 16) | (ext_cnt[2] << 24)
+                if full_cnt == dev.last_frm_cnt:
+                    return out
+                key16 = dev.beaconkey
+                if dev._aesccm_obj is None or dev._aesccm_key != key16:
+                    aesccm_cls = _get_aesccm()
+                    if aesccm_cls is not None:
+                        dev._aesccm_obj = aesccm_cls(key16, tag_length=4)
+                        dev._aesccm_key = key16
+                    else:
+                        dev._aesccm_obj = None
+                        dev._aesccm_key = b""
+                dec = decrypt_mibeacon(
+                    frame,
+                    dev.beaconkey,
+                    _cipher=dev._aesccm_obj,
+                    full_cnt=full_cnt,
+                )
+            else:
+                if len(frame.payload) < 5:
+                    return out
+                ext_cnt = frame.payload[-4:-1]
+                full_cnt = frame.frame_cnt | (ext_cnt[0] << 8) | (ext_cnt[1] << 16) | (ext_cnt[2] << 24)
+                if full_cnt == dev.last_frm_cnt:
+                    return out
+                dec = decrypt_mibeacon(
+                    frame,
+                    dev.beaconkey,
+                    _key16=dev.legacy_key16(),
+                    full_cnt=full_cnt,
+                )
         else:
             dec = decrypt_mibeacon(frame, dev.beaconkey)
         if dec is None:
@@ -2356,7 +2643,7 @@ class BleGatewayState:
                         dev, props, ev_out = self.mesh.resolve_decoded_event(evt, now, wall_ts)
                         if dev is None:
                             src = evt.get("src")
-                            if isinstance(src, int) and 1 <= src <= 0x7FFF and src != self.mesh.uni_address:
+                            if isinstance(src, int) and 1 <= src <= 0x7FFF and not self.mesh.is_provisioner_address(src):
                                 self._queue_mesh_query(("addr", src), {"uni_address": src}, now)
                             continue
                         if (
@@ -2410,17 +2697,30 @@ class BleGatewayState:
                             )
         return replies
 
-    def select_timeout(self, now: float, *, max_s: float = _SELECT_MAX_S) -> float:
+    def select_timeout(self, now: float, *, max_s: float = _SELECT_MAX_S, mips_bridge=None) -> float:
         """Seconds the loop may wait in select() before the next timer falls due."""
         wait = max(_SELECT_MIN_S, max_s)
         if self._pending_auth:
             wait = min(wait, self._last_query_flush + _QUERY_BATCH_INTERVAL_S - now)
         if self.mesh_enabled and self.mesh.keys_ready and self._pending_mesh_queries:
             wait = min(wait, self._last_mesh_query_flush + _MESH_QUERY_INTERVAL_S - now)
+        if self.mesh_enabled and self.mesh_prov_enabled:
+            active_prov = self.prov._active
+            if active_prov is not None:
+                wait = min(wait, active_prov.started_at + bmprov._PROV_TOTAL_TIMEOUT_S - now)
+                wait = min(wait, active_prov.step_at + bmprov._PROV_STEP_TIMEOUT_S - now)
+            elif self.prov._queue:
+                wait = min(wait, 0.05)
         for entry in self._pending_get_props:
             wait = min(wait, entry["deadline"] - now)
         for entry in self._pending_mesh_rpcs:
             wait = min(wait, entry["deadline"] - now)
+        if mips_bridge is not None:
+            nd_fn = getattr(mips_bridge, "next_deadline", None)
+            if callable(nd_fn):
+                dl = nd_fn(now)
+                if dl is not None:
+                    wait = min(wait, dl - now)
         return max(_SELECT_MIN_S, wait)
 
     def tick(self, now: float, wall_ts: int) -> list[dict]:
@@ -2591,7 +2891,7 @@ class BleGatewayState:
 _ST_UDP_BIN_HDR = struct.Struct("<BBbH")
 
 
-def decode_udp_datagram(raw: bytes | memoryview) -> MiBeaconFrame | None:
+def decode_udp_datagram(raw: bytes | memoryview, *, rssi_min: int | None = None) -> MiBeaconFrame | None:
     """Decode one local UDP binary (`0x95`) or JSON datagram from `lan/ble_scanner.py`."""
     if not raw or len(raw) > _MAX_UDP_BYTES:
         return None
@@ -2599,6 +2899,8 @@ def decode_udp_datagram(raw: bytes | memoryview) -> MiBeaconFrame | None:
         if len(raw) - 11 > 256:
             return None
         _m0, _v1, rssi_b, _pdid = _ST_UDP_BIN_HDR.unpack_from(raw, 0)
+        if rssi_min is not None and -127 <= rssi_b < 0 and rssi_b < rssi_min:
+            return None
         svc_bytes = bytes(raw[11:])
         if svc_bytes[0] & 0x10:
             fb_mac = ""
@@ -2618,6 +2920,10 @@ def decode_udp_datagram(raw: bytes | memoryview) -> MiBeaconFrame | None:
         return None
     if not isinstance(obj, dict):
         return None
+    rssi_raw = obj.get("r", -70)
+    rssi_val = rssi_raw if isinstance(rssi_raw, int) and not isinstance(rssi_raw, bool) else -70
+    if rssi_min is not None and -127 <= rssi_val < 0 and rssi_val < rssi_min:
+        return None
     hex_data = str(obj.get("d") or "").strip()
     if not hex_data or len(hex_data) > 512:
         return None
@@ -2625,9 +2931,8 @@ def decode_udp_datagram(raw: bytes | memoryview) -> MiBeaconFrame | None:
         svc_bytes = bytes.fromhex(hex_data)
     except ValueError:
         return None
-    rssi = obj.get("r", -70)
     mac = str(obj.get("m") or "").strip()
-    return parse_mibeacon(svc_bytes, rssi=rssi if isinstance(rssi, int) else -70, fallback_mac=mac)
+    return parse_mibeacon(svc_bytes, rssi=rssi_val, fallback_mac=mac)
 
 
 def _env_port(name: str, default: int) -> int:
@@ -2692,6 +2997,17 @@ def _publish_status(state: BleGatewayState | None, *, running: bool, connected: 
 
 def _seq_watermark_path() -> Path:
     return safeio.data_dir(ROOT) / "local" / "ble-mesh-seq.json"
+
+
+def _mesh_cli_healthy(sock: socket.socket | None) -> bool:
+    """Return True when an existing `:15434` scanner bridge socket is still open."""
+    if sock is None:
+        return False
+    try:
+        peek = sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+        return len(peek) > 0
+    except OSError as exc:
+        return exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR)
 
 
 def _send_or_buffer(
@@ -2844,6 +3160,18 @@ def serve_forever(
     last_mesh_link_state: tuple[bool, bool, int] | None = None
     last_mesh_sync_key: tuple[int, int] | None = None
     last_mesh_sync_dids: set[str] = set()
+    selector = selectors.DefaultSelector()
+    sel_masks: dict[socket.socket, int] = {}
+
+    def _close_sel_sock(sock: socket.socket | None) -> None:
+        if sock is not None:
+            if sock in sel_masks:
+                sel_masks.pop(sock, None)
+                try:
+                    selector.unregister(sock)
+                except (OSError, ValueError, KeyError):
+                    pass
+            tcp_splice.close_sock(sock)
 
     def _sync_mesh_writable(*, force: bool = False) -> None:
         nonlocal last_mesh_link_state
@@ -2908,7 +3236,7 @@ def serve_forever(
                     log(f"UDP bind :{listen_port} failed ({exc})")
         else:
             if udp_sock is not None:
-                tcp_splice.close_sock(udp_sock)
+                _close_sel_sock(udp_sock)
                 udp_sock = None
                 log("BLE receiver paused (listening on miio_client for App/UI re-enable)")
 
@@ -2931,20 +3259,20 @@ def serve_forever(
                     mesh_cli.send(_encode({"op": "mesh_cfg", "enabled": False}))
                 except OSError:
                     pass
-                tcp_splice.close_sock(mesh_cli)
+                _close_sel_sock(mesh_cli)
                 mesh_cli = None
                 mesh_buf.clear()
                 mesh_wbuf.clear()
                 mesh_blocked_since = None
             if mesh_srv is not None:
-                tcp_splice.close_sock(mesh_srv)
+                _close_sel_sock(mesh_srv)
                 mesh_srv = None
                 log("Mesh 1.0/2.0 GATT Proxy bridge stopped (disabled)")
             last_mesh_cfg_sent = None
 
     def _drop_mesh_client(reason: str, *, clear_buf: bool = False, now_ts: float | None = None, wall_ts: int = 0) -> None:
         nonlocal mesh_cli, last_mesh_cfg_sent, mesh_blocked_since
-        tcp_splice.close_sock(mesh_cli)
+        _close_sel_sock(mesh_cli)
         mesh_cli = None
         mesh_wbuf.clear()
         mesh_blocked_since = None
@@ -3048,7 +3376,7 @@ def serve_forever(
     def _drop_tcp(now_ts: float) -> None:
         nonlocal tcp_sock, link_started, short_links, next_tcp_try, buf, tcp_udec, tcp_backoff_s, tcp_blocked_since
         if tcp_sock is not None:
-            tcp_splice.close_sock(tcp_sock)
+            _close_sel_sock(tcp_sock)
             tcp_sock = None
         buf = b""
         tcp_wbuf.clear()
@@ -3155,25 +3483,42 @@ def serve_forever(
             elif tcp_sock is None:
                 _sync_local_sockets()
 
-            rlist = [ha_wake_r]
-            wlist: list[socket.socket] = []
-            if tcp_sock is not None:
-                rlist.append(tcp_sock)
-                if tcp_wbuf:
-                    wlist.append(tcp_sock)
-            if udp_sock is not None:
-                rlist.append(udp_sock)
-            if mesh_srv is not None:
-                rlist.append(mesh_srv)
-            if mesh_cli is not None:
-                rlist.append(mesh_cli)
-                if mesh_wbuf:
-                    wlist.append(mesh_cli)
             mips_sock = mips_bridge.fileno_sock()
+            desired_sel: dict[socket.socket, int] = {ha_wake_r: selectors.EVENT_READ}
+            if tcp_sock is not None:
+                desired_sel[tcp_sock] = selectors.EVENT_READ | (selectors.EVENT_WRITE if tcp_wbuf else 0)
+            if udp_sock is not None:
+                desired_sel[udp_sock] = selectors.EVENT_READ
+            if mesh_srv is not None:
+                desired_sel[mesh_srv] = selectors.EVENT_READ
+            if mesh_cli is not None:
+                desired_sel[mesh_cli] = selectors.EVENT_READ | (selectors.EVENT_WRITE if mesh_wbuf else 0)
             if mips_sock is not None:
-                rlist.append(mips_sock)
-                if mips_bridge.want_write():
-                    wlist.append(mips_sock)
+                desired_sel[mips_sock] = selectors.EVENT_READ | (
+                    selectors.EVENT_WRITE if mips_bridge.want_write() else 0
+                )
+            for s_old in [s for s in sel_masks if s not in desired_sel]:
+                sel_masks.pop(s_old, None)
+                try:
+                    selector.unregister(s_old)
+                except (OSError, ValueError, KeyError):
+                    pass
+            sel_err = False
+            for s_cur, mask in desired_sel.items():
+                prev_m = sel_masks.get(s_cur)
+                try:
+                    if prev_m is None:
+                        selector.register(s_cur, mask)
+                        sel_masks[s_cur] = mask
+                    elif prev_m != mask:
+                        selector.modify(s_cur, mask)
+                        sel_masks[s_cur] = mask
+                except (OSError, ValueError):
+                    sel_masks.pop(s_cur, None)
+                    sel_err = True
+            if sel_err and tcp_sock is not None and tcp_sock not in sel_masks:
+                _drop_tcp(time.monotonic())
+                continue
             loop_now = time.monotonic()
             if tcp_sock is not None and tcp_wbuf and tcp_blocked_since is not None and (loop_now - tcp_blocked_since) >= _TX_STALL_S:
                 _drop_tcp(loop_now)
@@ -3194,11 +3539,22 @@ def serve_forever(
             if mips_rem is not None:
                 idle_cap = max(0.01, min(idle_cap, mips_rem))
             try:
-                ready, wready, _ = select.select(rlist, wlist, [], state.select_timeout(loop_now, max_s=idle_cap))
+                events = selector.select(
+                    timeout=state.select_timeout(loop_now, max_s=idle_cap, mips_bridge=mips_bridge)
+                )
             except (OSError, ValueError):
                 if tcp_sock is not None:
                     _drop_tcp(time.monotonic())
                 continue
+            ready: set[socket.socket] = set()
+            wready: set[socket.socket] = set()
+            for key, mask in events:
+                fo = key.fileobj
+                if isinstance(fo, socket.socket):
+                    if mask & selectors.EVENT_READ:
+                        ready.add(fo)
+                    if mask & selectors.EVENT_WRITE:
+                        wready.add(fo)
             now = time.monotonic()
             wall_ts = int(time.time())
             if tcp_sock is not None and tcp_sock in wready:
@@ -3284,9 +3640,7 @@ def serve_forever(
                     _drop_tcp(now)
                 elif chunk:
                     buf += chunk
-                    if len(buf) > _MAX_TCP_LINE:
-                        buf = b""
-                    else:
+                    if b"}" in chunk or b"\n" in chunk:
                         msgs, buf = _extract_objects(buf, udec=tcp_udec)
                         for msg in msgs:
                             prev_en = state.enabled
@@ -3295,14 +3649,20 @@ def serve_forever(
                             )
                             if state.enabled != prev_en:
                                 _on_enabled_changed(now, wall_ts)
+                    if len(buf) > _MAX_TCP_LINE:
+                        buf = b""
+                        tcp_udec.reset()
 
             if udp_sock is not None and udp_sock in ready:
+                eff_rssi_min = (
+                    min(state.rssi_min, state.mesh_proxy_rssi_min) if state.mesh_enabled else state.rssi_min
+                )
                 for _ in range(32):
                     try:
                         n, _addr = udp_sock.recvfrom_into(udp_buf)
                     except OSError:
                         break
-                    frame = _guarded("BLE datagram", decode_udp_datagram, udp_view[:n])
+                    frame = _guarded("BLE datagram", decode_udp_datagram, udp_view[:n], rssi_min=eff_rssi_min)
                     if frame is not None:
                         out_msgs.extend(_guarded("BLE frame", state.ingest_frame, frame, now, wall_ts) or ())
 
@@ -3311,27 +3671,30 @@ def serve_forever(
                     conn, _addr = mesh_srv.accept()
                     tcp_splice.tune_socket(conn, keepalive=True, nodelay=True)
                     conn.setblocking(False)
-                    had_cli = mesh_cli is not None
-                    tcp_splice.close_sock(mesh_cli)
-                    mesh_cli = conn
-                    mesh_buf.clear()
-                    mesh_wbuf.clear()
-                    mesh_blocked_since = None
-                    last_mesh_cfg_sent = None
-                    state.mesh.proxy_connected = False
-                    state.mesh._sar.reset()
-                    state.mesh._segs.clear()
-                    state.proxy_mtu = 23
-                    state.pending_proxy_tx.clear()
-                    state.pending_scanner_ops.clear()
-                    if had_cli and state.prov.busy:
-                        _guarded(
-                            "mesh scanner message",
-                            state.handle_scanner_proxy_msg,
-                            {"op": "prov_disconnected", "reason": "scanner bridge replaced"},
-                            now=now,
-                            wall_ts=wall_ts,
-                        )
+                    if mesh_cli is not None and mesh_blocked_since is None and _mesh_cli_healthy(mesh_cli):
+                        tcp_splice.close_sock(conn)
+                    else:
+                        had_cli = mesh_cli is not None
+                        _close_sel_sock(mesh_cli)
+                        mesh_cli = conn
+                        mesh_buf.clear()
+                        mesh_wbuf.clear()
+                        mesh_blocked_since = None
+                        last_mesh_cfg_sent = None
+                        state.mesh.proxy_connected = False
+                        state.mesh._sar.reset()
+                        state.mesh._segs.clear()
+                        state.proxy_mtu = 23
+                        state.pending_proxy_tx.clear()
+                        state.pending_scanner_ops.clear()
+                        if had_cli and state.prov.busy:
+                            _guarded(
+                                "mesh scanner message",
+                                state.handle_scanner_proxy_msg,
+                                {"op": "prov_disconnected", "reason": "scanner bridge replaced"},
+                                now=now,
+                                wall_ts=wall_ts,
+                            )
                 except OSError:
                     pass
 
@@ -3346,9 +3709,7 @@ def serve_forever(
                     _drop_mesh_client("scanner bridge disconnected", clear_buf=True, now_ts=now, wall_ts=wall_ts)
                 elif mchunk:
                     mesh_buf.extend(mchunk)
-                    if len(mesh_buf) > _MAX_MESH_LINE:
-                        mesh_buf.clear()
-                    else:
+                    if b"\n" in mchunk:
                         mpos = 0
                         while True:
                             nl = mesh_buf.find(b"\n", mpos)
@@ -3373,8 +3734,10 @@ def serve_forever(
                                         break
                         if mpos:
                             del mesh_buf[:mpos]
+                    if len(mesh_buf) > _MAX_MESH_LINE:
+                        mesh_buf.clear()
 
-            only_udp = udp_sock is not None and len(ready) == 1 and ready[0] is udp_sock
+            only_udp = udp_sock is not None and len(ready) == 1 and udp_sock in ready
             if (ready and not only_udp) or state.pending_cloud_rpcs or state.pending_mips_replies or (now - last_tick_at) >= 0.5:
                 last_tick_at = now
                 out_msgs.extend(_guarded("gateway tick", state.tick, now, wall_ts) or ())
@@ -3443,7 +3806,7 @@ def serve_forever(
     finally:
         state.flush_learned(time.monotonic(), force=True)
         state._save_seq_watermark(force=True)
-        tcp_splice.close_sock(tcp_sock)
+        _close_sel_sock(tcp_sock)
         mips_bridge.shutdown()
         ha_mqtt.bridge().set_mesh_command_handler(None)
         unihome_link.server().set_mesh_command_handler(None)
@@ -3451,11 +3814,15 @@ def serve_forever(
         with _WAKE_LOCK:
             if _ACTIVE_WAKE_W is ha_wake_w:
                 _ACTIVE_WAKE_W = None
-        tcp_splice.close_sock(ha_wake_r)
+        _close_sel_sock(ha_wake_r)
         tcp_splice.close_sock(ha_wake_w)
-        tcp_splice.close_sock(mesh_cli)
-        tcp_splice.close_sock(mesh_srv)
-        tcp_splice.close_sock(udp_sock)
+        _close_sel_sock(mesh_cli)
+        _close_sel_sock(mesh_srv)
+        _close_sel_sock(udp_sock)
+        try:
+            selector.close()
+        except Exception:
+            pass
         _publish_status(None, running=False, connected=False)
         flush_all()
     return 0
@@ -3470,6 +3837,13 @@ def main(argv: list[str] | None = None) -> int:
         write_line(sys.stderr, f"ble_gateway.py: unexpected argument '{args[0]}'\n")
         write_line(sys.stderr, USAGE + "\n")
         return 2
+
+    def _on_signal(_signum: int, _frame) -> None:
+        close()
+
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, _on_signal)
+        signal.signal(signal.SIGINT, _on_signal)
     raw_port = (os.environ.get("MIIO_CLIENT_PORT") or "").strip()
     mport = int(raw_port) if raw_port.isascii() and raw_port.isdigit() else DEFAULT_MIIO_PORT
     return serve_forever(LOOPBACK, mport)

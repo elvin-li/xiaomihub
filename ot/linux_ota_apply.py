@@ -13,7 +13,9 @@ Supervisor restarts into the updated `central_software_pack`.
 """
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 import stat
 import sys
@@ -53,16 +55,129 @@ def _read_file_capped(path: Path, max_bytes: int = 8 * 1024 * 1024) -> bytes:
     return safeio.read_bytes_capped(path, max_bytes, truncate=True) or b""
 
 
+_PRUNE_PATHS = (
+    "usr/sbin/nginx",
+    "etc/nginx",
+    "etc/autowebconfig",
+    "usr/html",
+    "usr/bin/tcpdump",
+    "usr/bin/hexedit",
+    "usr/bin/htop",
+    "usr/sbin/iw",
+    "usr/bin/pcre2grep",
+    "usr/bin/pcre2test",
+    "usr/bin/bt_service",
+    "usr/bin/miio_auto_ota",
+    "usr/bin/monitor_service",
+    "usr/bin/http_service",
+    "usr/bin/openssl",
+    "usr/bin/sqlite3",
+    "usr/bin/log_recorder",
+    "etc/log_recorder",
+    "etc/init.d/S02log-recorder",
+    "usr/sbin/sysctl",
+    "usr/sbin/perpboot",
+    "usr/sbin/perpctl",
+    "usr/sbin/perpd",
+    "usr/sbin/perphup",
+    "usr/sbin/perpls",
+    "usr/sbin/perpok",
+    "usr/sbin/perpstat",
+    "usr/sbin/sissylog",
+    "etc/perp",
+    "usr/lib/ossl-modules/legacy.so",
+    "usr/lib/engines-3",
+    "usr/share/ca-certificates/mozilla",
+    "usr/share/zoneinfo/posix",
+    "usr/share/zoneinfo/right",
+    # Broken procps-ng / ncurses ELFs (replaced by BusyBox symlinks below)
+    "usr/bin/top",
+    "usr/bin/ps",
+    "usr/bin/watch",
+    "usr/bin/tload",
+    "usr/bin/pgrep",
+    "usr/bin/pkill",
+    "usr/bin/pwait",
+    "usr/bin/vmstat",
+    "usr/bin/pmap",
+    "usr/bin/free",
+    "usr/bin/kill",
+    "usr/bin/slabtop",
+    "usr/bin/pidof",
+    "usr/bin/pwdx",
+    "usr/bin/uptime",
+    "usr/bin/w",
+    # Unused vendor tools / scripts (never delete zstd, stunnel, rsync, libstunnel.so, jshon, mips_callapi, libjansson.so*)
+    "usr/bin/mosquitto_pub",
+    "usr/bin/mosquitto_sub",
+    "usr/bin/mosquitto_rr",
+    "usr/bin/mips_sub",
+    "usr/bin/libdeflate-gunzip",
+    "usr/bin/upload_log",
+    "usr/bin/upload_log.sh",
+    "usr/bin/ldd",
+    "usr/bin/rsync-ssl",
+    "usr/bin/stunnel3",
+    "usr/bin/perp_reset_record",
+    "usr/bin/run_mips_broker.sh",
+    "usr/bin/sys_stat.sh",
+    "usr/bin/diag_tcpdump.sh",
+    "usr/bin/zstdgrep",
+    "usr/bin/zstdless",
+    # Unused share trees
+    "usr/share/applications",
+    "usr/share/icons",
+    "usr/share/pixmaps",
+    "usr/share/terminfo",
+    "usr/share/udhcpc",
+    # Dead configs & init scripts
+    "etc/ssl/openssl.cnf.dist",
+    "etc/ssl/ct_log_list.cnf.dist",
+    "etc/ssl/misc",
+    "etc/stunnel",
+    "etc/libnl",
+    "etc/logrotate.d",
+    "etc/crontabs",
+    "etc/inittab",
+    "etc/network",
+    "etc/init.d/rcS",
+    "etc/init.d/rcK",
+    "etc/init.d/S01syslogd",
+    "etc/init.d/S30wait-async",
+    "etc/init.d/S40post_ota",
+    "etc/init.d/S50runlevel-setup",
+    "etc/profile.d/set_perp_base.sh",
+)
+_BUSYBOX_APPLETS = ("ps", "kill", "uptime", "free", "pidof", "pgrep", "pkill", "top", "watch")
+_CERT_HASH_RE = re.compile(r"^[0-9a-fA-F]{8}\.\d+$")
+_DEAD_OTHOOK_METHODS = frozenset({"csp_diag_tcpdump", "csp_config_loglevel", "async_device_feedback_log"})
+
+
+def _symlink_exists_in_rootfs(rootfs: Path, link: Path) -> bool:
+    try:
+        raw_target = os.readlink(link)
+    except OSError:
+        return False
+    root_real = os.path.realpath(rootfs)
+    if raw_target.startswith("/"):
+        cand = os.path.realpath(os.path.join(root_real, raw_target.lstrip("/")))
+    else:
+        cand = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(link)), raw_target))
+    if cand != root_real and not cand.startswith(root_real.rstrip(os.sep) + os.sep):
+        return False
+    return os.path.exists(cand)
+
+
 def prune_miot_rootfs(rootfs: Path) -> int:
     """Prune unused vendor bloat & de-shelled binaries from `central_software_pack`.
 
     Preserves 100% of Xiaomi's official Primary + Secondary central hub services
     (`central_service`, `file_sync_*`, `hotdatasync_*`, `automation_service`,
     `autoLocal_service`, `autoWebConfig_service`, `mosquitto` + `libmosq_central_plugin.so`,
-    `miio_ota`, `stunnel`, `rsync`, and all required glibc/SDK shared libraries)
-    while removing replaced shells (`perpd`, `sissylog`, `http_service`,
-    `monitor_service`, `nginx`) and dead compiler/debug libraries (`libgfortran`,
-    `libstdc++`, `libpcap`, `libnl-*`, `libpcre2-*`).
+    `miio_ota`, `stunnel`, `rsync`, `zstd`, `jshon`, `mips_callapi`, and all
+    required glibc/SDK shared libraries) while removing replaced shells, broken
+    procps-ng/ncurses binaries, dead compiler/debug libraries, and fixing
+    `etc/ssl/certs` symlinks for `libcurl.so.4`.
     """
     miio_ota = _confined_path(rootfs, "usr", "bin", "miio_ota")
     busybox = _confined_path(rootfs, "usr", "bin", "busybox")
@@ -70,47 +185,23 @@ def prune_miot_rootfs(rootfs: Path) -> int:
         return 0
 
     removed = 0
-    for rel in (
-        "usr/sbin/nginx",
-        "etc/nginx",
-        "etc/autowebconfig",
-        "usr/html",
-        "usr/bin/tcpdump",
-        "usr/bin/hexedit",
-        "usr/bin/htop",
-        "usr/sbin/iw",
-        "usr/bin/pcre2grep",
-        "usr/bin/pcre2test",
-        "usr/bin/bt_service",
-        "usr/bin/miio_auto_ota",
-        "usr/bin/monitor_service",
-        "usr/bin/http_service",
-        "usr/bin/openssl",
-        "usr/bin/sqlite3",
-        "usr/bin/log_recorder",
-        "etc/log_recorder",
-        "etc/init.d/S02log-recorder",
-        "usr/sbin/sysctl",
-        "usr/sbin/perpboot",
-        "usr/sbin/perpctl",
-        "usr/sbin/perpd",
-        "usr/sbin/perphup",
-        "usr/sbin/perpls",
-        "usr/sbin/perpok",
-        "usr/sbin/perpstat",
-        "usr/sbin/sissylog",
-        "etc/perp",
-        "usr/lib/ossl-modules/legacy.so",
-        "usr/lib/engines-3",
-        "usr/share/ca-certificates/mozilla",
-        "usr/share/zoneinfo/posix",
-        "usr/share/zoneinfo/right",
-    ):
+    for rel in _PRUNE_PATHS:
         parts = Path(rel).parts
         parent_confined = _confined_path(rootfs, *parts[:-1]) if len(parts) > 1 else rootfs
         if parent_confined is None:
             continue
         p = parent_confined / parts[-1]
+        if (
+            len(parts) == 3
+            and parts[:2] == ("usr", "bin")
+            and parts[2] in _BUSYBOX_APPLETS
+            and p.is_symlink()
+        ):
+            try:
+                if os.readlink(p) == "busybox":
+                    continue
+            except OSError:
+                pass
         if p.exists() or p.is_symlink():
             try:
                 if p.is_dir() and not p.is_symlink():
@@ -138,6 +229,7 @@ def prune_miot_rootfs(rootfs: Path) -> int:
             "libtinfo.so",
             "libprocps.so",
             "libatomic_ops",
+            "libmosquittopp.so",
         )
         for entry in list(lib_dir.iterdir()):
             if entry.name.startswith(dead_prefixes):
@@ -158,6 +250,64 @@ def prune_miot_rootfs(rootfs: Path) -> int:
                 else:
                     entry.unlink(missing_ok=True)
                 removed += 1
+            except OSError:
+                pass
+
+    bin_dir = _confined_path(rootfs, "usr", "bin")
+    if bin_dir is not None and bin_dir.is_dir() and not bin_dir.is_symlink():
+        for applet in _BUSYBOX_APPLETS:
+            link_path = bin_dir / applet
+            try:
+                if link_path.is_symlink():
+                    if os.readlink(link_path) == "busybox":
+                        continue
+                    link_path.unlink(missing_ok=True)
+                elif link_path.exists():
+                    link_path.unlink(missing_ok=True)
+                link_path.symlink_to("busybox")
+            except OSError:
+                pass
+
+    ca_share = _confined_path(rootfs, "usr", "share", "ca-certificates")
+    if ca_share is not None and ca_share.is_dir() and not ca_share.is_symlink():
+        try:
+            if not any(ca_share.iterdir()):
+                ca_share.rmdir()
+                removed += 1
+        except OSError:
+            pass
+
+    certs_dir = _confined_path(rootfs, "etc", "ssl", "certs")
+    if certs_dir is not None and certs_dir.is_dir() and not certs_dir.is_symlink():
+        bundle = certs_dir / "ca-certificates.crt"
+        has_bundle = bundle.is_file() and not bundle.is_symlink()
+        for entry in list(certs_dir.iterdir()):
+            if not entry.is_symlink():
+                continue
+            if entry.name.endswith(".pem"):
+                if not _symlink_exists_in_rootfs(rootfs, entry):
+                    try:
+                        entry.unlink(missing_ok=True)
+                        removed += 1
+                    except OSError:
+                        pass
+            elif has_bundle and _CERT_HASH_RE.fullmatch(entry.name):
+                try:
+                    if os.readlink(entry) != "ca-certificates.crt":
+                        entry.unlink(missing_ok=True)
+                        entry.symlink_to("ca-certificates.crt")
+                except OSError:
+                    pass
+        ssl_dir = _confined_path(rootfs, "etc", "ssl")
+        if has_bundle and ssl_dir is not None and ssl_dir.is_dir() and not ssl_dir.is_symlink():
+            cert_pem = ssl_dir / "cert.pem"
+            try:
+                if cert_pem.is_symlink():
+                    if os.readlink(cert_pem) != "certs/ca-certificates.crt":
+                        cert_pem.unlink(missing_ok=True)
+                        cert_pem.symlink_to("certs/ca-certificates.crt")
+                elif not cert_pem.exists():
+                    cert_pem.symlink_to("certs/ca-certificates.crt")
             except OSError:
                 pass
     return removed
@@ -218,6 +368,255 @@ def _safe_extract_tar(tar_path: Path, dest_dir: Path) -> None:
                     os.chmod(dest_dir / name, member.mode & 0o777)
                 except OSError:
                     pass
+
+
+def _patch_text_file(
+    rootfs: Path,
+    rel_parts: tuple[str, ...],
+    transform,
+    *,
+    default_mode: int = 0o755,
+) -> bool:
+    """Apply `transform(text) -> new_text` to a confined regular file when changed."""
+    target = _confined_path(rootfs, *rel_parts)
+    if target is None or not target.is_file() or target.is_symlink():
+        return False
+    raw = safeio.read_bytes_capped(target, 512 * 1024, follow_symlinks=False)
+    if raw is None:
+        return False
+    try:
+        st_mode = target.lstat().st_mode & 0o777
+    except OSError:
+        st_mode = default_mode
+    old_text = raw.decode("utf-8", "replace")
+    new_text = transform(old_text)
+    if new_text is None or new_text == old_text:
+        return False
+    safeio.atomic_write_bytes(
+        target,
+        new_text.encode("utf-8"),
+        mode=st_mode or default_mode,
+        refuse_symlink=True,
+        sync=False,
+    )
+    return True
+
+
+def patch_miot_rootfs_bugs(rootfs: Path) -> int:
+    """Idempotently patch known shell/config bugs inside `central_software_pack`."""
+    patched = 0
+
+    for script_name in (
+        "basegw_system_restore.sh",
+        "basegw_system_restore_and_reboot.sh",
+        "basegw_system_clear_net_data.sh",
+    ):
+        shim = (
+            "#!/bin/sh\n"
+            f'logger "disabled destructive XiaomiHub shim: {script_name}" 2>/dev/null || true\n'
+            "exit 0\n"
+        )
+        if _patch_text_file(rootfs, ("usr", "bin", script_name), lambda _old, s=shim: s, default_mode=0o755):
+            patched += 1
+
+    clear_app_shim = (
+        "#!/bin/sh\n"
+        'logger "basegw_system_clear_app_data_and_reboot.sh: preserving /data" 2>/dev/null || true\n'
+        "http_token=$(mgetprop persist.http.access_token 2>/dev/null || true)\n"
+        "http_token_expire=$(mgetprop persist.http.expire_time 2>/dev/null || true)\n"
+        'if [ -n "$http_token" ]; then\n'
+        '    msetprop persist.http.access_token "$http_token" 2>/dev/null || true\n'
+        "fi\n"
+        'if [ -n "$http_token_expire" ]; then\n'
+        '    msetprop persist.http.expire_time "$http_token_expire" 2>/dev/null || true\n'
+        "fi\n"
+        "exit 0\n"
+    )
+    if _patch_text_file(
+        rootfs,
+        ("usr", "bin", "basegw_system_clear_app_data_and_reboot.sh"),
+        lambda _old: clear_app_shim,
+        default_mode=0o755,
+    ):
+        patched += 1
+
+    def _patch_ota_on_online(text: str) -> str:
+        out = text if text.startswith("#!") else "#!/bin/sh\n" + text
+        idx = 0
+
+        def _repl(_m: re.Match[str]) -> str:
+            nonlocal idx
+            idx += 1
+            return 'OT_MESSAGE_ID="${RANDOM:-$$}"' if idx == 1 else f'OT_MESSAGE_ID="${{RANDOM:-$(($$ + {idx - 1}))}}"'
+
+        return re.sub(r'OT_MESSAGE_ID="\$RANDOM"', _repl, out)
+
+    if _patch_text_file(rootfs, ("usr", "bin", "miio_ota_on_online.sh"), _patch_ota_on_online, default_mode=0o755):
+        patched += 1
+
+    if _patch_text_file(
+        rootfs,
+        ("usr", "bin", "get_autowebconfig_url.sh"),
+        lambda text: re.sub(r"(?m)^([ \t]*)reply_error[ \t]*$", r'\1reply_error "$@"', text),
+        default_mode=0o755,
+    ):
+        patched += 1
+
+    mgetconfig_fixed = (
+        "#!/bin/sh\n\n"
+        "help(){\n"
+        '    echo "Usage: mgetconfig.sh -f CONFIG_FILE -K CONFIG_KEY" >&2\n'
+        "    exit 1\n"
+        "}\n\n"
+        "CONFIG_FILE=\n"
+        "CONFIG_KEY=\n\n"
+        "while getopts 'f:K:h' OPT; do\n"
+        "    case $OPT in\n"
+        '        f) CONFIG_FILE="$OPTARG";;\n'
+        '        K) CONFIG_KEY="$OPTARG";;\n'
+        "        h) help;;\n"
+        "        ?) help;;\n"
+        "    esac\n"
+        "done\n\n"
+        'if [ -z "$CONFIG_FILE" ] || [ -z "$CONFIG_KEY" ]; then\n'
+        "    help\n"
+        "fi\n\n"
+        'if [ ! -f "$CONFIG_FILE" ]; then\n'
+        '    echo "Config file does not exist" >&2\n'
+        "    exit 1\n"
+        "fi\n\n"
+        'CONFIG_VALUE=$(awk -v key="$CONFIG_KEY" \'\n'
+        "{\n"
+        '    sub(/#.*/, "")\n'
+        '    idx = index($0, "=")\n'
+        "    if (idx == 0) next\n"
+        "    k = substr($0, 1, idx - 1)\n"
+        '    gsub(/^[ \\t]+|[ \\t]+$/, "", k)\n'
+        "    if (k == key) {\n"
+        "        v = substr($0, idx + 1)\n"
+        '        gsub(/^[ \\t\\r]+|[ \\t\\r]+$/, "", v)\n'
+        "        print v\n"
+        "        exit\n"
+        "    }\n"
+        '}\' "$CONFIG_FILE")\n'
+        'if [ -n "$CONFIG_VALUE" ]; then\n'
+        '    echo "$CONFIG_VALUE"\n'
+        "fi\n"
+    )
+    if _patch_text_file(rootfs, ("usr", "bin", "mgetconfig.sh"), lambda _old: mgetconfig_fixed, default_mode=0o755):
+        patched += 1
+
+    def _patch_set_autowebconfig(text: str) -> str:
+        return re.sub(
+            r"(?m)^[ \t]*kill -9 \$\(cat /var/run/autowebconfig_nginx\.pid\)[ \t]*$",
+            (
+                "if [ -s /var/run/autowebconfig_nginx.pid ]; then\n"
+                "    nginx_pid=$(cat /var/run/autowebconfig_nginx.pid 2>/dev/null)\n"
+                '    [ -n "$nginx_pid" ] && kill -9 "$nginx_pid" 2>/dev/null || true\n'
+                "fi"
+            ),
+            text,
+        )
+
+    if _patch_text_file(rootfs, ("usr", "bin", "set_autowebconfig_env.sh"), _patch_set_autowebconfig, default_mode=0o755):
+        patched += 1
+
+    diag_ping_fixed = (
+        "#!/bin/sh\n"
+        "# diag_ping\n"
+        "reply_error()\n"
+        "{\n"
+        '    logger "diag_ping: Invalid params"\n'
+        '    if [ -n "$2" ] && [ -n "$3" ]; then\n'
+        '        mips_pub -i "$2" -t "$3" -m "{\\"id\\":$2,\\"error\\":{\\"code\\":-1,\\"message\\":\\"invalid params\\"}}"\n'
+        "    fi\n"
+        "}\n\n"
+        'params=$(echo "$1" | jshon -e "params")\n'
+        'if [ -z "$params" ]; then\n'
+        '    reply_error "$@"\n'
+        "    exit 1\n"
+        "fi\n"
+        'addr=$(echo "$params" | jshon -e "addr" -u)\n'
+        'case "$addr" in\n'
+        '    ""|-*|*[!A-Za-z0-9._:-]*)\n'
+        '        reply_error "$@"\n'
+        "        exit 1\n"
+        "        ;;\n"
+        "esac\n"
+        'count=$(echo "$params" | jshon -e "count" -u)\n'
+        'if [ -z "$count" ]; then\n'
+        "    count=10\n"
+        "fi\n"
+        'case "$count" in\n'
+        '    ""|*[!0-9]*)\n'
+        '        reply_error "$@"\n'
+        "        exit 1\n"
+        "        ;;\n"
+        "esac\n"
+        'if [ "$count" -lt 1 ] || [ "$count" -gt 20 ]; then\n'
+        '    reply_error "$@"\n'
+        "    exit 1\n"
+        "fi\n\n"
+        'if [ "$count" = "1" ]; then\n'
+        '    ping_result=$(ping -c 1 -W 2 -- "$addr")\n'
+        '    echo "$ping_result" | logger\n'
+        '    if [ -n "$2" ] && [ -n "$3" ]; then\n'
+        '        ping_result_str=$(jshon -s "$ping_result")\n'
+        '        mips_pub -i "$2" -t "$3" -m "{\\"id\\":$2,\\"result\\":$ping_result_str}"\n'
+        "    fi\n"
+        "else\n"
+        '    if [ -n "$2" ] && [ -n "$3" ]; then\n'
+        '        mips_pub -i "$2" -t "$3" -m "{\\"id\\":$2,\\"result\\":[\\"OK\\"]}"\n'
+        "    fi\n"
+        '    ping -c "$count" -W 2 -- "$addr" | logger\n'
+        "fi\n"
+    )
+    if _patch_text_file(rootfs, ("usr", "bin", "diag_ping.sh"), lambda _old: diag_ping_fixed, default_mode=0o755):
+        patched += 1
+
+    def _patch_othook(text: str) -> str | None:
+        try:
+            obj = json.loads(text)
+        except ValueError:
+            return None
+        if not isinstance(obj, dict):
+            return None
+        hooks = obj.get("message_hooks")
+        if not isinstance(hooks, list):
+            return None
+        filtered = [
+            h
+            for h in hooks
+            if not (isinstance(h, dict) and h.get("method") in _DEAD_OTHOOK_METHODS)
+        ]
+        if len(filtered) == len(hooks):
+            return None
+        obj["message_hooks"] = filtered
+        return json.dumps(obj, separators=(",", ":"))
+
+    if _patch_text_file(rootfs, ("etc", "othook_config.json"), _patch_othook, default_mode=0o644):
+        patched += 1
+
+    def _patch_mosq_conf(text: str) -> str:
+        updated = re.sub(r"(?m)^address\s+localhost:8884\s*$", "address 127.0.0.1:8884", text)
+        if re.search(r"(?m)^connection\s+remote-broker\b", updated):
+            if re.search(r"(?m)^notifications\b", updated):
+                updated = re.sub(r"(?m)^notifications\b.*$", "notifications false", updated)
+            else:
+                if not updated.endswith("\n"):
+                    updated += "\n"
+                updated += "notifications false\n"
+        return updated
+
+    if _patch_text_file(
+        rootfs,
+        ("etc", "mqtt_server_service", "mosquitto.conf"),
+        _patch_mosq_conf,
+        default_mode=0o644,
+    ):
+        patched += 1
+
+    return patched
 
 
 def patch_rootfs_shebangs(rootfs: Path) -> int:
@@ -316,6 +715,7 @@ def apply_package_to_rootfs(pkg_path: Path, rootfs_dir: Path) -> Path:
 
         prune_miot_rootfs(next_dir)
         patch_rootfs_shebangs(next_dir)
+        patch_miot_rootfs_bugs(next_dir)
 
         if prev_dir.exists():
             _rmtree_confined(prev_dir)

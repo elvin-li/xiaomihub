@@ -21,7 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SHIM = ROOT / "luci" / "luci_shim.py"
 
-PAGE_LIMIT = 60 * 1024
+PAGE_LIMIT = 57_000
 
 OLD_IDS = frozenset({
     "auth-box", "auth-btn", "auth-form", "auth-heading", "auth-msg", "auth-pwd",
@@ -55,6 +55,13 @@ ALLOWED_NEW_IDS = frozenset({
     "off-uni", "sec-offline",
     "ble-gw-mode", "ble-gw-mode-hint", "ble-local-en", "esp-enabled",
     "esp-proxies", "esp-proxies-hint",
+    "hdr-role", "hdr-auth", "logout-btn", "geek-btn",
+    "health-strip", "health-heading", "diag-copy",
+    "tile-role", "tile-role-sub", "tile-id", "tile-id-sub",
+    "tile-ble", "tile-ble-sub", "tile-ha", "tile-ha-sub",
+    "guide-box", "ble-adv", "mesh-adv", "toast",
+    "pw-auth", "pw-key", "pw-tok", "pw-luci",
+    "pw-link", "pw-ha", "pw-net", "pw-app",
 })
 
 FORMS = {
@@ -135,6 +142,17 @@ BUTTONS = {
     "off-ota-btn": ("off-form", "button"),
     "off-save": ("off-form", "submit"),
     "off-reload": ("off-form", "button"),
+    "logout-btn": (None, "button"),
+    "geek-btn": (None, "button"),
+    "diag-copy": (None, "button"),
+    "pw-auth": ("auth-form", "button"),
+    "pw-key": ("f", "button"),
+    "pw-tok": ("f", "button"),
+    "pw-luci": ("f", "button"),
+    "pw-link": ("link-form", "button"),
+    "pw-ha": ("ha-form", "button"),
+    "pw-net": ("off-form", "button"),
+    "pw-app": ("off-form", "button"),
 }
 
 # Script: every element it looks up, every listener it adds, every request it
@@ -143,77 +161,71 @@ SELECTORS = frozenset({
     "#auth-box", "#auth-btn", "#auth-form", "#auth-msg", "#auth-pwd",
     "#ble-enabled", "#ble-form", "#ble-gw-mode", "#ble-ka", "#ble-local-en",
     "#ble-msg", "#ble-off", "#ble-reload", "#ble-rssi", "#ble-save",
-    "#ble-status", "#esp-enabled", "#esp-proxies", "#f", "#flags",
-    "#ha-disc", "#ha-enabled", "#ha-form", "#ha-host", "#ha-msg", "#ha-pass",
-    "#ha-port", "#ha-reload", "#ha-save", "#ha-status", "#ha-tls", "#ha-topic",
-    "#ha-user", "#id-save", "#link-clear-key", "#link-enabled", "#link-form",
-    "#link-host", "#link-key", "#link-msg", "#link-port", "#link-reload",
-    "#link-save", "#link-sock", "#link-status", "#link-unix-auth",
-    "#mesh-enabled", "#mesh-filter", "#mesh-flags",
-    "#mesh-prov-enabled", "#mesh-reconn", "#mesh-reset", "#mesh-rssi",
-    "#mesh-status", "#msg",
+    "#ble-status", "#diag-copy", "#esp-enabled", "#esp-proxies", "#f", "#flags",
+    "#geek-btn", "#ha-disc", "#ha-enabled", "#ha-form", "#ha-host", "#ha-msg",
+    "#ha-pass", "#ha-port", "#ha-reload", "#ha-save", "#ha-status", "#ha-tls",
+    "#ha-topic", "#ha-user", "#hdr-auth", "#hdr-role", "#id-save",
+    "#link-clear-key", "#link-enabled", "#link-form", "#link-host", "#link-key",
+    "#link-msg", "#link-port", "#link-reload", "#link-save", "#link-sock",
+    "#link-status", "#link-unix-auth", "#logout-btn", "#mesh-enabled",
+    "#mesh-filter", "#mesh-flags", "#mesh-prov-enabled", "#mesh-reconn",
+    "#mesh-reset", "#mesh-rssi", "#mesh-status", "#msg",
     "#off-appkey", "#off-clear", "#off-form", "#off-geek-auto", "#off-iv",
     "#off-json", "#off-mode", "#off-msg", "#off-netkey", "#off-ota-btn",
-    "#off-passcode-btn", "#off-promote", "#off-qr-box", "#off-qr-btn",
-    "#off-qr-canvas", "#off-region", "#off-reload", "#off-save", "#off-status",
-    "#off-uni",
-    "#reload", "#show-auth",
-    "[name=bound]", "[name=luci_password]", "[name=miot_key]", "[name=token]",
+    "#off-passcode-btn", "#off-qr-box", "#off-qr-btn", "#off-qr-canvas",
+    "#off-region", "#off-reload", "#off-save", "#off-status", "#off-uni",
+    "#off-promote", "#reload", "#show-auth", "#tile-ble", "#tile-ble-sub",
+    "#tile-ha", "#tile-ha-sub", "#tile-id", "#tile-id-sub", "#tile-role",
+    "#tile-role-sub", "#toast", "[name=bound]",
 })
 NAME_LOOP = "['did','model','vendor','mac','source_host']"
+SECRET_LOOP = "['miot_key','token','luci_password']"
 EVENTS = frozenset({
     ("#auth-form", "submit"), ("#ble-form", "submit"), ("#ble-reload", "click"),
-    ("#f", "submit"), ("#ha-enabled", "change"), ("#ha-form", "submit"),
-    ("#ha-host", "input"), ("#ha-reload", "click"), ("#link-clear-key", "change"),
+    ("#diag-copy", "click"), ("#f", "submit"), ("#geek-btn", "click"),
+    ("#ha-enabled", "change"), ("#ha-form", "submit"), ("#ha-host", "input"),
+    ("#ha-reload", "click"), ("#link-clear-key", "change"),
     ("#link-enabled", "change"), ("#link-form", "submit"), ("#link-host", "input"),
     ("#link-key", "input"), ("#link-port", "input"), ("#link-reload", "click"),
-    ("#link-sock", "input"), ("#mesh-reset", "click"),
+    ("#link-sock", "input"), ("#logout-btn", "click"), ("#mesh-reset", "click"),
     ("#off-form", "submit"), ("#off-ota-btn", "click"),
     ("#off-passcode-btn", "click"), ("#off-qr-btn", "click"),
-    ("#off-reload", "click"),
-    ("#reload", "click"), ("#show-auth", "click"),
+    ("#off-reload", "click"), ("#reload", "click"), ("#show-auth", "click"),
 })
 FETCH_CALLS = (
     "fetch('/api/state')",
     "fetch('/api/ble-gateway')",
-    "fetch('/cgi-bin/luci/api/xqsystem/login', {",
-    "fetch(apiUrl('/api/mesh-reset'), { method: 'POST' })",
-    "fetch(apiUrl('/api/save'), {",
-    "fetch(apiUrl('/api/ble-gateway'), {",
     "fetch('/api/ha-bridge')",
-    "fetch(apiUrl('/api/ha-bridge'), {",
     "fetch('/api/unihome-link')",
-    "fetch(apiUrl('/api/unihome-link'), {",
     "fetch('/api/offline-keys')",
-    "fetch(apiUrl('/api/offline-qr'), {",
-    "fetch(apiUrl('/api/offline-qr'), {",
-    "fetch(apiUrl('/api/geek-passcode'), { method: 'POST' })",
-    "fetch(apiUrl('/api/offline-ota'), { method: 'POST' })",
-    "fetch(apiUrl('/api/offline-keys'), {",
+    "fetch('/api/bootstrap')",
+    "fetch(apiUrl(path),o)",
+    "fetch('/cgi-bin/luci/api/xqsystem/login',{",
+    "fetch(apiUrl('/api/offline-qr'),{",
 )
 RESPONSE_FIELDS = frozenset({
-    "authed_count", "ble_key_count", "bleak_available", "bound", "cap_detected",
-    "catalog_count", "central_bt_connected", "clients", "code", "commands_rx", "connected", "db_present",
-    "devices", "discovery_prefix", "enabled", "entities_discovered", "error",
-    "esphome_adv_tx", "esphome_configured", "esphome_conflict",
+    "authed_count", "ble", "ble_key_count", "bleak_available", "bound", "cap_detected",
+    "catalog_count", "central_bt_connected", "clients", "code", "commands_rx", "connected",
+    "db_present", "devices", "did", "discovery_prefix", "enabled", "entities_discovered",
+    "error", "esphome_adv_tx", "esphome_configured", "esphome_conflict",
     "esphome_connected", "esphome_enabled", "esphome_proxies_text",
     "events_sent", "frames_tx", "gateway_mode", "gateway_mode_effective",
-    "geek_auto_login", "geek_cached_count",
+    "geek_auto_login", "geek_cached_count", "geek_ui_port", "gw_role", "ha",
     "has_key", "has_luci_password", "has_mesh_keys", "has_password",
-    "has_token", "host", "join_gate", "keepalive_s", "keepalives_sent",
-    "local_ble_enabled",
+    "has_token", "host", "hub_lan", "identity", "join_gate", "keepalive_s",
+    "keepalives_sent", "lan_ip", "link", "live_primary_ip", "local_ble_enabled",
     "mesh_cmds_sent", "mesh_dev_count", "mesh_enabled", "mesh_error",
     "mesh_events_sent", "mesh_keys_ready", "mesh_keys_source",
     "mesh_prov_count", "mesh_prov_enabled", "mesh_prov_error",
     "mesh_prov_stage", "mesh_proxy_connected", "mesh_proxy_count",
     "mesh_proxy_filter", "mesh_proxy_rssi", "mesh_proxy_rssi_min",
     "mesh_reason", "mesh_reconnect_s", "mesh_role", "mesh_rule_count",
-    "mesh_rx_pdus", "mesh_tx_pdus", "mesh_unprov_count", "msg", "offline_mode",
-    "offline_s", "offline_standalone_primary", "ota_staged", "pack_version",
-    "passcode", "port", "published", "qr_rows", "require_auth_on_unix",
-    "rssi_min", "running", "scanner_active", "scanner_error",
-    "scanner_frames_tx", "session_id", "socket_path", "status", "tcp_port",
-    "tls", "token", "topic_prefix", "url", "username",
+    "mesh_rx_pdus", "mesh_tx_pdus", "mesh_unprov_count", "msg", "offline",
+    "offline_mode", "offline_s", "offline_standalone_primary", "ota_staged",
+    "pack_version", "passcode", "port", "production_host", "published", "qr_rows",
+    "require_auth_on_unix", "rssi_min", "running", "scanner_active",
+    "scanner_error", "scanner_frames_tx", "session_id", "socket_path", "status",
+    "tcp_port", "tls", "token", "topic_prefix", "url", "username",
 })
 # The four POST payload objects the script builds, key by key, in order.
 PAYLOAD_KEYS = (
@@ -233,12 +245,7 @@ PAYLOAD_KEYS = (
 # Status-code handling, in source order: 0 logs in, 401 asks for the admin
 # password, 403 and 503 are refusals the Mesh reset reports as failures.
 STATUS_TESTS = (
-    "r.ok", "j.code === 0", "j.code === 401", "r.ok", "j.code !== 403",
-    "j.code !== 503", "j.code === 401", "r.ok", "j.code === 401", "r.ok",
-    "j.code === 401", "r.ok", "j.code === 401", "r.ok",
-    "r.ok", "j.code === 401", "r.ok", "j.code === 0", "j.code === 401", "r.ok",
-    "j.code === 0", "j.code === 401", "r.ok", "j.code === 0", "j.code === 401",
-    "r.ok",
+    "j.code===401", "r.ok", "j.code!==403", "j.code!==503", "r.ok", "j.code===0", "r.ok",
 )
 # The login hash and the stok URL helper are security code: byte-frozen.
 FROZEN_FUNCTIONS = {
@@ -250,19 +257,28 @@ PAGE_MUST_CONTAIN = (
     "填写身份", "重置 Mesh", "identity/current", "管理密码",
     'name="did"', 'name="luci_password"', "ble-enabled", "mesh-enabled",
     "/api/ble-gateway", "/api/ha-bridge", "/api/unihome-link", "/api/save", "/api/mesh-reset",
+    "/api/bootstrap",
 )
 # "XiaomiHub" is the factory admin password: it must never be on the page.
 PAGE_MUST_NOT_CONTAIN = ("allow_production", "XiaomiHub", "100000001")
 
 
-def identity_html() -> str:
+def _module_str_const(name: str) -> str:
     tree = ast.parse(SHIM.read_text(encoding="utf-8"))
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "IDENTITY_HTML" for t in node.targets
+            isinstance(t, ast.Name) and t.id == name for t in node.targets
         ):
             return ast.literal_eval(node.value)
-    raise AssertionError("IDENTITY_HTML not found in luci/luci_shim.py")
+    raise AssertionError(f"{name} not found in luci/luci_shim.py")
+
+
+def identity_html() -> str:
+    return _module_str_const("IDENTITY_HTML")
+
+
+def home_html() -> str:
+    return _module_str_const("HOME_HTML")
 
 
 class _Page(html.parser.HTMLParser):
@@ -383,41 +399,50 @@ class IdentityPageContractTests(unittest.TestCase):
     # -- script ---------------------------------------------------------
     def test_script_looks_up_only_elements_that_exist_and_the_same_ones(self):
         js = self.p.script
-        found = set(re.findall(r"\$\('(#[\w-]+|\[name=\w+\])'\)", js))
+        found = {
+            sel for sel in re.findall(r"'(#[a-z][a-z0-9-]*|\[name=[a-z_]+\])'", js)
+            if sel not in {"#fff", "#000"}
+        }
         self.assertEqual(found, SELECTORS)
         for sel in found:
             if sel.startswith("#"):
                 self.assertIn(sel[1:], self.p.ids, sel)
         self.assertIn(NAME_LOOP, js)
+        self.assertIn(SECRET_LOOP, js)
         names = {n for (form, n) in CONTROLS if form == "f"}
         for name in ("did", "model", "vendor", "mac", "source_host",
                      "bound", "miot_key", "token", "luci_password"):
             self.assertIn(name, names)
 
     def test_script_listeners_unchanged(self):
-        got = set(re.findall(r"\$\('([^']+)'\)\.addEventListener\('(\w+)'", self.p.script))
+        got = set(re.findall(r"on\('([^']+)','(\w+)'", self.p.script))
         self.assertEqual(got, EVENTS)
 
     def test_script_requests_unchanged(self):
         js = self.p.script
-        calls = re.findall(r"fetch\([^\n]*", js)
+        calls = re.findall(r"fetch\([^\n;]*", js)
         self.assertEqual(len(calls), len(FETCH_CALLS))
         for want, got in zip(FETCH_CALLS, calls, strict=True):
             self.assertIn(want, got)
-        self.assertEqual(js.count("method: 'POST'"), 11)
-        self.assertEqual(js.count("headers: {'Content-Type': 'application/json'}"), 8)
-        self.assertIn("JSON.stringify({ username: 'admin', nonce, password: hash })", js)
+        self.assertEqual(js.count("method:'POST'"), 4)
+        self.assertEqual(js.count("headers:{'Content-Type':'application/json'}"), 3)
+        self.assertIn("JSON.stringify({username:'admin',nonce,password:hash})", js)
         self.assertIn("JSON.stringify(body)", js)
-        self.assertIn("JSON.stringify(payload)", js)
         self.assertIn("sessionStorage.getItem('xh_stok')", js)
-        self.assertIn("sessionStorage.setItem('xh_stok', stok)", js)
+        self.assertIn("sessionStorage.setItem('xh_stok',stok)", js)
 
     def test_script_reads_and_writes_the_same_fields(self):
         js = self.p.script
-        self.assertEqual(set(re.findall(r"\b(?:s|b|st|h|l|j)\.(\w+)", js)), RESPONSE_FIELDS)
-        self.assertEqual(tuple(re.findall(r"^\s{4}(\w+): ", js, re.M)), PAYLOAD_KEYS)
+        got_fields = set(re.findall(r"\b(?:s|b|st|hs|ls|bs|h|l|j|o|n)\.(\w+)", js)) - {
+            "getAttribute", "hidden", "textContent",
+        }
+        self.assertEqual(got_fields, RESPONSE_FIELDS)
+        payload_blocks = re.findall(r"const payload=\{[^}]+\}", js)
+        self.assertEqual(len(payload_blocks), 4)
+        got_keys = tuple(k for blk in payload_blocks for k in re.findall(r"(\w+):", blk))
+        self.assertEqual(got_keys, PAYLOAD_KEYS)
         self.assertEqual(
-            tuple(re.findall(r"j\.code === \d+|j\.code !== \d+|r\.ok", js)), STATUS_TESTS
+            tuple(re.findall(r"j\.code===\d+|j\.code!==\d+|r\.ok", js)), STATUS_TESTS
         )
 
     def test_login_hash_and_stok_helper_are_byte_identical(self):
@@ -540,6 +565,108 @@ class IdentityPagePolishTests(unittest.TestCase):
             for fg, bg in ui_pairs:
                 with self.subTest(scheme=scheme, pair=(fg, bg)):
                     self.assertGreaterEqual(_ratio(vars_[fg], vars_[bg]), 3.0)
+
+
+class HomePortalAndBootstrapTests(unittest.TestCase):
+    """Contracts for HOME_HTML gateway portal, UX elements, and /api/bootstrap."""
+
+    def test_home_html_portal_card_is_compact_self_contained_and_safe(self):
+        page = home_html()
+        self.assertLess(len(page.encode("utf-8")), 3072)
+        self.assertIn("<title>小米路由器</title>", page)
+        self.assertIn("进入中枢管理台 (/identity)", page)
+        self.assertIn("极客版自动化面板 (:18086)", page)
+        self.assertIn("2026 elvin-li", page)
+        self.assertIn("严禁任何商业用途与代码修改", page)
+        self.assertIn("prefers-color-scheme:dark", page)
+        self.assertNotRegex(page, r"(?i)https?://")
+        for forbidden in PAGE_MUST_NOT_CONTAIN:
+            self.assertNotIn(forbidden, page)
+
+    def test_identity_ux_elements_and_clipboard_fallback_present(self):
+        page = identity_html()
+        for marker in (
+            "position:sticky",
+            "中枢角色与主网关",
+            "身份与云状态",
+            "BLE / Mesh 设备与扫描源",
+            "Home Assistant 联动",
+            "复制诊断摘要",
+            "快速部署向导",
+            "Path A",
+            "Path B",
+            "navigator.clipboard",
+            "execCommand('copy')",
+            "退出会话",
+            "打开极客版 (:18086)",
+            "<details",
+            'class="pw-btn"',
+            'id="toast"',
+            "/api/bootstrap",
+        ):
+            self.assertIn(marker, page)
+
+    def test_bootstrap_endpoint_returns_1rtt_sanitized_state_and_enforces_not_via_luci(self):
+        import importlib.util
+        import json
+        import os
+        import tempfile
+        from http.client import HTTPConnection
+        from threading import Thread
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            ident = Path(tmp) / "ident"
+            root.mkdir()
+            ident.mkdir()
+            for name in ("hub.yaml", "platform.conf"):
+                (root / name).write_bytes((ROOT / name).read_bytes())
+            (ident / "dinfo.json").write_text(
+                json.dumps({"did": "1990000423", "model": "xiaomi.router.rd08", "mac": "02:00:00:00:04:23", "bound": False}),
+                encoding="utf-8",
+            )
+            (ident / "secrets.json").write_text("{}\n", encoding="utf-8")
+            old_env = {k: os.environ.get(k) for k in ("IDENTITY_DIR", "XIAOMIHUB_ROOT", "XH_OFFLINE")}
+            try:
+                os.environ["IDENTITY_DIR"] = str(ident)
+                os.environ["XIAOMIHUB_ROOT"] = str(root)
+                os.environ["XH_OFFLINE"] = "1"
+                spec = importlib.util.spec_from_file_location("luci_shim_boot_test", SHIM)
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                httpd = mod.BoundedHTTPServer(("127.0.0.1", 0), mod.Handler)
+                t = Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+                t.start()
+                try:
+                    conn = HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=3)
+                    conn.request("GET", "/api/bootstrap")
+                    resp = conn.getresponse()
+                    raw = resp.read()
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.getheader("Cache-Control"), "no-store")
+                    data = json.loads(raw)
+                    self.assertIs(data.get("ok"), True)
+                    for key in ("identity", "ble", "hub_lan", "ha", "link", "offline"):
+                        self.assertIn(key, data)
+                    self.assertEqual(data["identity"]["did"], "1990000423")
+                    self.assertNotIn("luci_password", data["identity"])
+                    self.assertNotIn('"password"', json.dumps(data))
+
+                    conn.request("GET", "/cgi-bin/luci/api/bootstrap")
+                    resp2 = conn.getresponse()
+                    err = json.loads(resp2.read())
+                    self.assertEqual(resp2.status, 200)
+                    self.assertEqual(err.get("code"), 401)
+                    conn.close()
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 """Offline unit tests for lan/geek_ui.py (role-aware Geek UI + /centrallinkws/)."""
 from __future__ import annotations
 
+import contextlib
 import http.client
 import os
 import socket
@@ -174,6 +175,95 @@ class GeekUiTests(unittest.TestCase):
                         self.assertEqual(r5.status, 503)
                         r5.read(64)
                         c5.close()
+
+                    # 8. HEAD / matches GET / Content-Length (cached _injected_html_pair) and 304 keeps keep-alive
+                    import json
+
+                    with mock.patch.object(gu.ble_config, "load_config", return_value={"geek_auto_login": True}), \
+                            mock.patch.object(gu.geek_passcode, "request_geek_passcode", return_value={"code": 0, "passcode": "123456"}):
+                        gu._cache_clear()
+                        html_body = b"<html><body>" + b"x" * 1500 + b"</body></html>"
+                        js_body = b"console.log('" + b"a" * 1500 + b"');"
+
+                        def _fake_fetch(up_path: str):
+                            if up_path.endswith(".js"):
+                                return 200, "application/javascript", js_body
+                            return 200, "text/html; charset=utf-8", html_body
+
+                        with mock.patch.object(gu, "fetch_upstream", side_effect=_fake_fetch):
+                            c6 = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                            c6.request("GET", "/", headers={"Accept-Encoding": "gzip"})
+                            rg = c6.getresponse()
+                            gz_get = rg.read()
+                            self.assertEqual(rg.status, 200)
+                            self.assertEqual(int(rg.getheader("Content-Length") or -1), len(gz_get))
+                            self.assertIn(b"__xh_geek_tries", gu._decode_gzip_capped(gz_get, 1024 * 1024) or b"")
+
+                            c6.request("HEAD", "/", headers={"Accept-Encoding": "gzip"})
+                            rh = c6.getresponse()
+                            rh.read()
+                            self.assertEqual(rh.status, 200)
+                            self.assertEqual(int(rh.getheader("Content-Length") or -1), len(gz_get))
+
+                            # Static asset provides ETag; HTTP/1.1 304 keeps TCP connection alive
+                            c6.request("GET", "/app.js", headers={"Accept-Encoding": "gzip"})
+                            rj = c6.getresponse()
+                            rj.read()
+                            self.assertEqual(rj.status, 200)
+                            js_etag = rj.getheader("ETag")
+                            self.assertTrue(js_etag)
+
+                            c6.request("GET", "/app.js", headers={"If-None-Match": js_etag})
+                            r304 = c6.getresponse()
+                            r304.read()
+                            self.assertEqual(r304.status, 304)
+                            self.assertEqual((r304.getheader("Connection") or "").lower(), "keep-alive")
+                            c6.request("GET", "/__xh_geek_passcode")
+                            rpc = c6.getresponse()
+                            self.assertEqual(rpc.status, 200)
+                            self.assertEqual(
+                                json.loads(rpc.read().decode()),
+                                {"code": 0, "passcode": "123456"},
+                            )
+                            c6.close()
+
+                    # 9. fetch_upstream does not pool connection after corrupt gzip failure
+                    with gu._UPSTREAM_LOCK:
+                        for c, _exp in gu._UPSTREAM_CONNS:
+                            with contextlib.suppress(Exception):
+                                c.close()
+                        gu._UPSTREAM_CONNS.clear()
+
+                    class _BadGzipConn:
+                        def __init__(self) -> None:
+                            self.closed = False
+
+                        def request(self, *_a, **_kw) -> None:
+                            pass
+
+                        def getresponse(self):
+                            return mock.Mock(
+                                status=200,
+                                will_close=False,
+                                getheader=lambda k, d="": "gzip" if k.lower() == "content-encoding" else "text/html",
+                                read=lambda _n=None: b"not-valid-gzip",
+                            )
+
+                        def close(self) -> None:
+                            self.closed = True
+
+                    bad_conn = _BadGzipConn()
+                    with mock.patch.object(gu, "_take_upstream_conn", return_value=(bad_conn, False)), \
+                            mock.patch.object(gu.ble_config, "load_config", return_value={"offline_mode": False}):
+                        code, _ct, _body = gu.fetch_upstream("/bad.html")
+                    self.assertEqual(code, 502)
+                    self.assertTrue(bad_conn.closed)
+                    self.assertEqual(len(gu._UPSTREAM_CONNS), 0)
+
+                    # 10. Secondary standby page includes clickable identity link and geek_cached_count tracks mtime
+                    help_body = gu._secondary_help_body("192.168.1.206:8086").decode("utf-8")
+                    self.assertIn('href="http://192.168.1.206:18088/identity"', help_body)
+                    self.assertGreaterEqual(gu.geek_cached_count(), 0)
             finally:
                 srv.shutdown()
                 srv.server_close()

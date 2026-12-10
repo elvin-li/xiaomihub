@@ -13,10 +13,10 @@ configuration:
     description: "Own mDNS hostname: letters, digits and hyphens, up to 63 characters, not starting with XiaoQiang; otherwise the default is used."
   geek_ui_port:
     name: "Geek UI Port"
-    description: "Port of the built-in Geek UI web page (default 18086; 0 turns it off)."
+    description: "Port of the built-in Geek UI automation panel at http://<HAOS-IP>:<port>/ (default 18086; 0 turns it off)."
   luci_port:
-    name: "LuCI & Identity Panel Port"
-    description: "Identity panel is at http://<HAOS-IP>:<port>/identity (default 18088, range 1-65535)."
+    name: "Management Console & LuCI Port (Web UI)"
+    description: "Primary Web UI and two-path onboarding console at http://<HAOS-IP>:<port>/identity (default 18088, range 1-65535)."
   mqtt_lan_port:
     name: "Central MQTT TLS Splice Port"
     description: "Forwards connections on this port to the auto-negotiated primary hub :18883 (default 18883; 0 turns it off)."

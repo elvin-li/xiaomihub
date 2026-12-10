@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import hmac
 import importlib.util
 import ipaddress
 import json
@@ -531,6 +532,40 @@ def handle_command(req: dict, snapshot: tuple[dict, dict] | None = None) -> dict
     return {"id": mid, "result": ["ok"]}
 
 
+def _strip_trailing_commas(raw: str) -> str:
+    """Remove trailing commas before '}' or ']' outside JSON string literals."""
+    out: list[str] = []
+    in_str = False
+    escaped = False
+    n = len(raw)
+    i = 0
+    while i < n:
+        ch = raw[i]
+        if in_str:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+            out.append(ch)
+        elif ch == ",":
+            j = i + 1
+            while j < n and raw[j] in " \t\r\n":
+                j += 1
+            if j < n and raw[j] in "}]":
+                i += 1
+                continue
+            out.append(ch)
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _send(sock: socket.socket, data: bytes, peer) -> None:
     """Best-effort UDP send; logs OSError without stopping the loop."""
     try:
@@ -583,15 +618,27 @@ def serve(sock: socket.socket) -> None:
         payload = data[HEADER:]
         if not payload:
             continue
+        pkt_len = struct.unpack_from(">H", data, 2)[0]
+        if pkt_len != len(data):
+            packet_log(f"frame length mismatch ({pkt_len} != {len(data)})")
+            continue
         tok = _token_bytes(snapshot[1])
         if not (tok and HAVE_AES):
             packet_log(
                 "encrypted frame dropped (%s)" % ("no token" if not tok else "no AES lib")
             )
             continue
+        expected_md5 = hashlib.md5(data[:16] + tok + payload).digest()
+        if not hmac.compare_digest(data[16:32], expected_md5):
+            packet_log("encrypted frame dropped (bad checksum)")
+            continue
         try:
-            req = json.loads(decrypt(tok, payload).rstrip(b"\x00") or b"{}")
-        except (ValueError, RecursionError) as exc:
+            raw_text = decrypt(tok, payload).rstrip(b"\x00").decode("utf-8") or "{}"
+            try:
+                req = json.loads(raw_text)
+            except json.JSONDecodeError:
+                req = json.loads(_strip_trailing_commas(raw_text))
+        except (ValueError, UnicodeDecodeError, RecursionError) as exc:
             packet_log(f"decrypt/parse failed: {_safe(str(exc), 120)}")
             continue
         if not isinstance(req, dict):

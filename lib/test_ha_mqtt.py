@@ -243,6 +243,68 @@ class HaMqttTests(unittest.TestCase):
         self.assertEqual(b.dispatch_mesh_command({"did": "200000101", "method": "action", "siid": True, "aiid": 1}), (False, "invalid action siid/aiid/in"))
         self.assertEqual(b.dispatch_mesh_command({"did": "200000101", "method": "delete_all"}), (False, "unsupported method"))
 
+    def test_qos1_publish_dispatches_and_emits_puback_and_bad_len_raises(self):
+        dispatched: list[dict] = []
+        b = ha_mqtt.HaMqttBridge()
+        b.register_node_dids(["200000101"])
+        b.set_mesh_command_handler(lambda rpc: (dispatched.append(rpc), True)[1])
+
+        # Build QoS 1 PUBLISH body manually (2B topic len + topic + 2B pkt_id + payload)
+        nid = ha_mqtt.node_id_for_did("200000101")
+        topic_b = f"xiaomihub/mesh/{nid}/set".encode("utf-8")
+        pbody = struct.pack(">H", len(topic_b)) + topic_b + struct.pack(">H", 0x1234) + b"ON"
+
+        sent_chunks: list[bytes] = []
+
+        class _FakeSock:
+            def setblocking(self, _flag):
+                return None
+
+            def settimeout(self, _t):
+                return None
+
+            def sendall(self, data: bytes):
+                sent_chunks.append(data)
+
+        pubacks = b._dispatch_publishes([(3, 0x02, pbody)], "xiaomihub", log_errors=True, sock=_FakeSock())
+        self.assertEqual(dispatched[0]["params"][0]["value"], True)
+        self.assertEqual(len(pubacks), 1)
+        self.assertEqual(pubacks[0], ha_mqtt.mqtt_wire.build_puback(0x1234))
+        self.assertEqual(b"".join(sent_chunks), pubacks[0])
+
+        # Malformed >4-byte remaining length raises ConnectionError instead of clearing buffer
+        bad_buf = bytearray(b"\x30\x80\x80\x80\x80\x01")
+        with self.assertRaises(ConnectionError):
+            ha_mqtt._parse_mqtt_packets(bad_buf, raise_on_error=True)
+
+    def test_devinfo_wal_invalidation_and_is_active(self):
+        db_path = Path(self.tmp.name) / "devInfo_wal.db"
+        wal_path = Path(f"{db_path}-wal")
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(
+                "CREATE TABLE device_v4("
+                "did TEXT NOT NULL PRIMARY KEY, dev_name TEXT, room_name TEXT, "
+                "model TEXT, pdid TEXT, urn TEXT, connect_type TEXT, online TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO device_v4 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                ('"blt.3.w1"', '"WalLight"', '""', '"yeelink.light.nl1"', '"2038"', '""', "6", "true"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        sig1, _cat1 = ha_mqtt.load_devinfo_catalog(db_path)
+        wal_path.write_bytes(b"wal-bytes")
+        sig2, _cat2 = ha_mqtt.load_devinfo_catalog(db_path)
+        self.assertIsNotNone(sig1)
+        self.assertNotEqual(sig1, sig2)
+
+        b = ha_mqtt.HaMqttBridge()
+        self.assertFalse(b.is_active())
+        self.assertFalse(ha_mqtt.is_active())
+
 
 if __name__ == "__main__":
     unittest.main()

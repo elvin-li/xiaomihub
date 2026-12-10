@@ -13,6 +13,8 @@ stdlib only. Never logs SYNC_REQ, webpasswd, tokens, or hmac seeds.
 from __future__ import annotations
 
 import argparse
+import errno
+import functools
 import ipaddress
 import json
 import os
@@ -38,17 +40,21 @@ from net import tcp_splice, wake_loop
 from mesh.backends.tbus_ubus import (
     BLOBMSG_TYPE_STRING,
     MAX_BLOB,
+    MSG_DATA,
     MSG_INVOKE,
     MSG_LOOKUP,
+    MSG_STATUS,
     NETAPI_METHOD_INIT,
     NETAPI_PATH,
     UBUS_STATUS_NOT_FOUND,
     UBUS_STATUS_OK,
     UbusMessage,
+    encode_blobmsg_strings,
     encode_hello,
-    encode_invoke_data,
-    encode_lookup_reply,
-    encode_status,
+    encode_invoke_data_blob,
+    encode_lookup_reply_blob,
+    encode_msg_with_blob,
+    encode_status_blob,
     read_message,
 )
 from mesh.backends.xiaomi_cab import (
@@ -282,16 +288,28 @@ class NetapiIdentity:
     locale: str = "test"
 
     def quire_table(self) -> dict[str, str]:
-        return {
-            "wanmac": self.wanmac,
-            "backhauls": self.backhauls,
-            "backhauls_qa": self.backhauls_qa,
-            "locale": self.locale,
-            "devid": self.devid,
-            "initted": self.initted,
-            "return": self.result,
-            "ip": self.ip,
-        }
+        return dict(_identity_quire_items(self))
+
+
+@functools.lru_cache(maxsize=16)
+def _identity_quire_items(ident: NetapiIdentity) -> tuple[tuple[str, str], ...]:
+    """Cache immutable quire fields per loaded `NetapiIdentity`."""
+    return (
+        ("wanmac", ident.wanmac),
+        ("backhauls", ident.backhauls),
+        ("backhauls_qa", ident.backhauls_qa),
+        ("locale", ident.locale),
+        ("devid", ident.devid),
+        ("initted", ident.initted),
+        ("return", ident.result),
+        ("ip", ident.ip),
+    )
+
+
+@functools.lru_cache(maxsize=16)
+def _identity_quire_blobmsg(ident: NetapiIdentity) -> bytes:
+    """Cache encoded blobmsg payload for an immutable `NetapiIdentity`."""
+    return encode_blobmsg_strings(_identity_quire_items(ident))
 
 
 def load_identity() -> NetapiIdentity:
@@ -380,6 +398,18 @@ class NetapiServer:
                 self._owned = False
                 raise
         self._hello_frame = encode_hello(self.hello_peer)
+        self._status_ok_blob = encode_status_blob(UBUS_STATUS_OK)
+        self._status_not_found_blob = encode_status_blob(UBUS_STATUS_NOT_FOUND)
+        self._lookup_reply_blob = encode_lookup_reply_blob(
+            NETAPI_PATH, self.obj_id, _LOOKUP_METHODS
+        )
+        self._invoke_empty_blob = encode_invoke_data_blob(self.obj_id)
+        self._invoke_quire_blob = encode_invoke_data_blob(
+            self.obj_id, _identity_quire_blobmsg(self.identity)
+        )
+        self._invoke_status_blob = encode_status_blob(
+            UBUS_STATUS_OK, obj_id=self.obj_id
+        )
         self.bind_host, self.port = self._sock.getsockname()[:2]
 
     def _poke(self) -> None:
@@ -393,11 +423,18 @@ class NetapiServer:
         self._stop.set()
         with self._wake_lock:
             serving = self._serving
+            sock = self._sock
             conns = list(self._conns)
         self._poke()
         for c in conns:
             _shutdown_close(c)
-        if not serving:
+        if serving:
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        else:
             _close_quietly(self._sock)
             self._sock = None
 
@@ -414,6 +451,8 @@ class NetapiServer:
         workers: list[threading.Thread] = []
         try:
             with self._wake_lock:
+                if stop.is_set() or own.is_set():
+                    return
                 self._wake = wake
                 self._wake_w = wake.w
                 self._serving = True
@@ -428,7 +467,7 @@ class NetapiServer:
                 while not (stop.is_set() or own.is_set()):
                     try:
                         ready = sel.select()
-                    except OSError:
+                    except (OSError, ValueError):
                         break
                     if not any(key.fileobj is sock for key, _ev in ready):
                         wake.drain(64)
@@ -437,8 +476,27 @@ class NetapiServer:
                         conn, _addr = sock.accept()
                     except TimeoutError:
                         continue
-                    except OSError:
+                    except OSError as exc:
                         if stop.is_set() or own.is_set():
+                            break
+                        if exc.errno in (errno.EMFILE, errno.ENFILE):
+                            try:
+                                sel.unregister(sock)
+                            except (OSError, ValueError, KeyError):
+                                pass
+                            try:
+                                sel.select(timeout=0.25)
+                            except (OSError, ValueError):
+                                break
+                            wake.drain(64)
+                            if stop.is_set() or own.is_set():
+                                break
+                            try:
+                                sel.register(sock, selectors.EVENT_READ)
+                            except (OSError, ValueError):
+                                break
+                            continue
+                        if exc.errno in (errno.EBADF, errno.EINVAL, errno.ENOTSOCK):
                             break
                         continue
                     # Reap finished workers after accept() so idle sleep does not pin slots.
@@ -508,25 +566,20 @@ class NetapiServer:
     def _on_lookup(self, conn, msg: UbusMessage) -> None:
         path = msg.path()
         if path and path != NETAPI_PATH:
-            conn.sendall(encode_status(msg.seq, UBUS_STATUS_NOT_FOUND))
+            conn.sendall(encode_msg_with_blob(MSG_STATUS, msg.seq, 0, self._status_not_found_blob))
             return
         conn.sendall(
-            encode_lookup_reply(
-                msg.seq,
-                NETAPI_PATH,
-                self.obj_id,
-                _LOOKUP_METHODS,
-            )
-            + encode_status(msg.seq, UBUS_STATUS_OK)
+            encode_msg_with_blob(MSG_DATA, msg.seq, 0, self._lookup_reply_blob)
+            + encode_msg_with_blob(MSG_STATUS, msg.seq, 0, self._status_ok_blob)
         )
 
     def _on_invoke(self, conn, msg: UbusMessage) -> None:
         data = msg.invoke_data()
-        fields = self.identity.quire_table() if is_whc_quire(data) else None
+        body_blob = self._invoke_quire_blob if is_whc_quire(data) else self._invoke_empty_blob
         peer = msg.peer or self.obj_id
         conn.sendall(
-            encode_invoke_data(msg.seq, self.obj_id, fields, peer=peer)
-            + encode_status(msg.seq, UBUS_STATUS_OK, obj_id=self.obj_id, peer=peer)
+            encode_msg_with_blob(MSG_DATA, msg.seq, peer, body_blob)
+            + encode_msg_with_blob(MSG_STATUS, msg.seq, peer, self._invoke_status_blob)
         )
 
 

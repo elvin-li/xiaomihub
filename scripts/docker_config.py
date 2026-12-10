@@ -22,6 +22,7 @@ import ipaddress
 import os
 import re
 import socket
+import struct
 import sys
 from pathlib import Path
 
@@ -48,12 +49,106 @@ def _read_json_capped(path: Path, max_bytes: int = _MAX_OPTIONS_BYTES) -> dict |
     return safeio.read_json_capped(path, max_bytes=max_bytes)
 
 
-def detect_lan_ip() -> str:
-    """Detect primary host LAN IPv4 without sending packets."""
-    for target in ("223.5.5.5", "8.8.8.8", "192.168.1.1"):
+_VIRTUAL_IFACE_PREFIXES = ("tun", "tap", "wg", "tailscale", "zt", "docker", "br-", "veth", "virbr")
+_CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
+
+
+def _is_virtual_iface(name: str) -> bool:
+    low = (name or "").strip().lower()
+    return not low or low == "lo" or low.startswith(_VIRTUAL_IFACE_PREFIXES)
+
+
+def _is_usable_lan_ipv4(ip_str: str) -> bool:
+    try:
+        addr = ipaddress.IPv4Address(ip_str)
+    except ValueError:
+        return False
+    if addr.is_loopback or addr.is_unspecified or addr.is_multicast or addr.is_link_local:
+        return False
+    return addr not in _CGNAT_NET
+
+
+def _ordered_route_ifaces(route_path: Path = Path("/proc/net/route")) -> list[str]:
+    raw = safeio.read_bytes_capped(route_path, 128 * 1024, truncate=True)
+    text = raw.decode("utf-8", "replace") if raw else ""
+    if not text:
+        return []
+    rows: list[tuple[int, int, int, str]] = []
+    for idx, line in enumerate(text.splitlines()[1:]):
+        cols = line.split()
+        if len(cols) < 8:
+            continue
+        iface, dest, _, flags_hex, _, _, metric_s = cols[:7]
+        try:
+            flags = int(flags_hex, 16)
+            metric = int(metric_s)
+        except ValueError:
+            continue
+        if not (flags & 0x1):
+            continue
+        is_default = 0 if dest == "00000000" else 1
+        rows.append((is_default, metric, idx, iface))
+    rows.sort()
+    seen: set[str] = set()
+    out: list[str] = []
+    for _, _, _, iface in rows:
+        if iface not in seen:
+            seen.add(iface)
+            out.append(iface)
+    return out
+
+
+def _iface_ipv4s() -> dict[str, str]:
+    try:
+        import fcntl
+        ifaces = socket.if_nameindex()
+    except (ImportError, OSError, AttributeError):
+        return {}
+    out: dict[str, str] = {}
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        for _, ifname in ifaces:
+            try:
+                req = struct.pack("256s", ifname.encode("utf-8", "ignore")[:15])
+                res = fcntl.ioctl(sock.fileno(), 0x8915, req)  # SIOCGIFADDR
+                out[ifname] = socket.inet_ntoa(res[20:24])
+            except (OSError, ValueError):
+                continue
+    finally:
+        sock.close()
+    return out
+
+
+def detect_lan_ip(
+    *,
+    route_path: Path = Path("/proc/net/route"),
+    iface_ips: dict[str, str] | None = None,
+) -> str:
+    """Detect primary host LAN IPv4 without sending packets.
+
+    Prefers real non-virtual interface IPv4s (skipping tun/tap/wg/tailscale/zt/
+    docker/br-/veth/virbr/lo and CGNAT 100.64/10) ordered by `/proc/net/route`,
+    before falling back to routing-table UDP connect inspection.
+    """
+    ips = _iface_ipv4s() if iface_ips is None else dict(iface_ips)
+    if ips:
+        route_ifaces = _ordered_route_ifaces(route_path)
+        ordered = list(dict.fromkeys([*route_ifaces, *ips.keys()]))
+        candidates = [
+            ips[name]
+            for name in ordered
+            if name in ips and not _is_virtual_iface(name) and _is_usable_lan_ipv4(ips[name])
+        ]
+        for ip in candidates:
+            if ipaddress.IPv4Address(ip).is_private:
+                return ip
+        if candidates:
+            return candidates[0]
+
+    for target, port in (("223.5.5.5", 53), ("8.8.8.8", 53), ("192.168.1.1", 80)):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            sock.connect((target, 80))
+            sock.connect((target, port))
             ip = sock.getsockname()[0]
             addr = ipaddress.IPv4Address(ip)
             if not (addr.is_loopback or addr.is_unspecified or addr.is_multicast):

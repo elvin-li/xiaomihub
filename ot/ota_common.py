@@ -166,6 +166,8 @@ def reject_request_file(
 class RequestRetryTracker:
     """Track consecutive OTA request failures and quarantine stuck requests."""
 
+    __slots__ = ("max_attempts", "failing", "fails", "given_up")
+
     def __init__(self, max_attempts: int = 5) -> None:
         self.max_attempts = max_attempts
         self.failing = ""

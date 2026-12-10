@@ -59,6 +59,7 @@ class FrameTests(unittest.TestCase):
 
     def test_is_hello(self):
         self.assertTrue(is_hello(HELLO))
+        self.assertTrue(is_hello(bytearray(HELLO)))
         self.assertFalse(is_hello(_frame(1990000423)))
         self.assertFalse(is_hello(HELLO[:31]))
 

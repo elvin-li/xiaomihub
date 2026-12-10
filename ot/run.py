@@ -199,7 +199,12 @@ def _start_miio_client():
     log_path = _MIIO_DIR / "miio_client.log"
     try:
         truncate = log_path.is_file() and not log_path.is_symlink() and log_path.stat().st_size >= _MIIO_LOG_MAX_BYTES
-        oflags = os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if truncate else os.O_APPEND)
+        oflags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | getattr(os, "O_NOFOLLOW", 0)
+            | (os.O_TRUNC if truncate else os.O_APPEND)
+        )
         fd = os.open(log_path, oflags, 0o644)
         logf = os.fdopen(fd, "wb", buffering=0)
     except OSError:
@@ -255,6 +260,15 @@ def query_miio_status(
 
 class _CloudOfflineWatchdog:
     """Detect vendor `miio_client` wedged in `cloud_retry`/offline and request restart."""
+
+    __slots__ = (
+        "startup_grace_s",
+        "offline_grace_s",
+        "cooldown_s",
+        "started_at",
+        "offline_since",
+        "last_restart_at",
+    )
 
     def __init__(
         self,
@@ -321,7 +335,10 @@ def _restart_miio_proc(
         if stop.is_set():
             _stop_proc(new_proc)
             return None
-        proc_box[0] = new_proc
+        if proc_box:
+            proc_box[0] = new_proc
+        else:
+            proc_box.append(new_proc)
         now = time.monotonic()
         wd.note_started(now)
         return now
@@ -349,6 +366,8 @@ def supervise_miio_client(
     last_check = now
     wait_s = min(15.0, max(0.05, poll_s))
     _bc = None
+    _bc_cfg_sig: object = object()
+    _bc_off_mode = False
     if start_fn is None:
         try:
             _lib = str(Path(__file__).resolve().parents[1] / "lib")
@@ -360,8 +379,16 @@ def supervise_miio_client(
     while not stop.wait(wait_s):
         if _bc is not None:
             try:
-                off_mode, _ = _bc.load_offline_flags()
-                if off_mode:
+                cfg_sig: tuple[int, int, int] | None
+                try:
+                    st = _bc.config_path().stat()
+                    cfg_sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+                except OSError:
+                    cfg_sig = None
+                if cfg_sig is None or cfg_sig != _bc_cfg_sig:
+                    _bc_off_mode, _ = _bc.load_offline_flags()
+                    _bc_cfg_sig = cfg_sig
+                if _bc_off_mode:
                     proc = proc_box[0] if proc_box else None
                     if proc is not None and proc.poll() is None:
                         log(f"{name} stopping (offline_mode enabled)")

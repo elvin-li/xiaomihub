@@ -331,6 +331,142 @@ class EspHomePoolTests(unittest.IsolatedAsyncioTestCase):
         bo.reset()
         self.assertTrue(bo.ready(now=10.0))
 
+    def test_v011_protocol_hardening_and_disconnect_wakeups(self) -> None:
+        from esphome.api import (
+            _NOISE_MAX_PAYLOAD,
+            _parse_single_raw_adv,
+            _shrink_drained_bytearray,
+            pb_field_bytes,
+            pb_field_varint,
+        )
+
+        # 1. Buffer shrink when drained > 64 KiB
+        big = bytearray(b"x" * 70000)
+        del big[:]
+        _shrink_drained_bytearray(big)
+        self.assertLess(sys.getsizeof(big), 4096)
+
+        # 2. Noise max payload bound & malformed inner frame bounds
+        c = EspHomeProxyClient(
+            "127.0.0.1",
+            6053,
+            noise_psk=base64.b64encode(b"A" * 32).decode("ascii"),
+            name="p1",
+        )
+        c._enc_cs = object()
+        with self.assertRaises(EspHomeApiError):
+            c._encode_frame_bytes(1, b"x" * (_NOISE_MAX_PAYLOAD + 1))
+
+        class _FakeNoiseDec:
+            def __init__(self, pt: bytes) -> None:
+                self._pt = pt
+
+            def decrypt_with_ad(self, _ad: bytes, _ct: bytes) -> bytes:
+                return self._pt
+
+        async def _test_bad_inner() -> None:
+            c._reader = asyncio.StreamReader()
+            c._dec_cs = _FakeNoiseDec(b"\x00\x01\x00\x20" + b"ab")  # msg_len=32 > rem
+            with mock.patch.object(c, "_read_noise_raw_frame", return_value=b"cipher"):
+                with self.assertRaises(EspHomeApiError):
+                    await c._read_frame()
+
+        asyncio.run(_test_bad_inner())
+
+        # 3. Fast raw adv filter skips non-target service UUIDs & decodes 0xFE95
+        def _zigzag(n: int) -> int:
+            return (n << 1) ^ (n >> 31)
+
+        raw_skip = (
+            pb_field_varint(1, 0x112233445566)
+            + pb_field_varint(2, _zigzag(-65))
+            + pb_field_bytes(4, bytes([3, 0x16, 0xAA, 0xFE]))
+        )
+        ok_skip, parsed = _parse_single_raw_adv(raw_skip)
+        self.assertTrue(ok_skip)
+        self.assertIsNone(parsed)
+
+        raw_fe95 = (
+            pb_field_varint(1, 0x112233445566)
+            + pb_field_varint(2, _zigzag(-52))
+            + pb_field_bytes(4, bytes([6, 0x16, 0x95, 0xFE, 0x10, 0x00, 0x01]))
+        )
+        ok_fe95, parsed2 = _parse_single_raw_adv(raw_fe95)
+        self.assertTrue(ok_fe95)
+        self.assertIsNotNone(parsed2)
+        self.assertEqual(parsed2.rssi, -52)
+
+        # 4. Unsolicited MSG_BLE_DEVICE_CONN_RESP(connected=0) invokes disconnect cb & wakes pool session
+        disc_calls: list[tuple[str, int, int]] = []
+        c2 = EspHomeProxyClient(
+            "127.0.0.1",
+            6053,
+            name="p1",
+            on_ble_disconnect=lambda n, a, e: disc_calls.append((n, a, e)),
+        )
+        c2._dispatch_message(
+            MSG_BLE_DEVICE_CONN_RESP,
+            pb_field_varint(1, 0xAABBCCDDEEFF) + pb_field_varint(2, 0) + pb_field_varint(4, 0x08),
+        )
+        self.assertEqual(disc_calls, [("p1", 0xAABBCCDDEEFF, 0x08)])
+
+        # 5. gatt_connect timeout triggers gatt_disconnect cleanup
+        async def _test_connect_timeout() -> None:
+            sent_reqs: list[int] = []
+
+            async def fake_send_msg(msg_type: int, payload: bytes = b"") -> None:
+                sent_reqs.append(msg_type)
+                await asyncio.sleep(0)
+
+            disc_addrs: list[int] = []
+
+            async def fake_disc(addr: int, timeout: float = 5.0) -> None:
+                disc_addrs.append(addr)
+
+            c3 = EspHomeProxyClient("127.0.0.1", 6053, name="p1")
+            c3._connected = True
+            with mock.patch.object(c3, "_send_msg", fake_send_msg), mock.patch.object(
+                c3, "gatt_disconnect", fake_disc
+            ):
+                with self.assertRaises((TimeoutError, asyncio.TimeoutError)):
+                    await c3.gatt_connect(0x112233445566, 0, timeout=0.05)
+                await asyncio.sleep(0.05)
+            self.assertEqual(sent_reqs, [MSG_BLE_DEVICE_REQ])
+            self.assertEqual(disc_addrs, [0x112233445566])
+
+        asyncio.run(_test_connect_timeout())
+
+        # 6. Subscription watchdog stops after _sub_retry_delays (3 retries) and pool checks connections_free
+        from esphome.pool import _ProxySlot
+
+        c4 = EspHomeProxyClient("127.0.0.1", 6053, name="p1")
+        self.assertEqual(len(c4._sub_retry_delays), 3)
+
+        pool = EspHomeScannerPool(on_adv=lambda *a: None)
+        busy_c = mock.Mock(
+            connected=True,
+            supports_active_ble=True,
+            connections_reported=True,
+            connections_free=0,
+            rtt_ms=5.0,
+        )
+        free_c = mock.Mock(
+            connected=True,
+            supports_active_ble=True,
+            connections_reported=True,
+            connections_free=2,
+            rtt_ms=10.0,
+        )
+        pool._slots = {
+            "busy": _ProxySlot(entry=EspHomeProxyEntry("10.0.0.1", 6053, name="busy"), client=busy_c),
+            "free": _ProxySlot(entry=EspHomeProxyEntry("10.0.0.2", 6053, name="free"), client=free_c),
+        }
+        picked = pool._pick_client("busy")
+        self.assertIsNotNone(picked)
+        self.assertEqual(picked[0], "free")
+        pool.record_mismatched_network_id("deadbeef", "ble:00:11")
+        self.assertEqual(pool.mismatched_network_ids["deadbeef"], "ble:00:11")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -34,6 +35,7 @@ from loglimit import KeyedRateLimiter, write_line
 import safeio
 
 _LIVE_PRIMARY_CACHE: tuple[tuple[int, int, int] | None, str] = (None, "")
+_OFFLINE_FLAGS_CACHE: tuple[tuple[str, int, int], int, tuple[bool, bool]] | None = None
 
 
 def __getattr__(name: str):
@@ -126,6 +128,8 @@ def log_limited(key: str, msg: str, every: float = _LOG_EVERY_S) -> None:
 
 class RestartBackoff:
     """Per-key restart gate: delay `first`, doubling to `cap`, reset after `healthy` s up."""
+
+    __slots__ = ("first", "cap", "healthy", "_delay", "_next", "_since")
 
     def __init__(self, first: float = 2.0, cap: float = 300.0, healthy: float = 600.0) -> None:
         self.first = first
@@ -536,8 +540,33 @@ def _patch_mosq_plugin_if_present(rootfs: Path, data_dir: Path) -> None:
         log(f"libmosq_central_plugin patch skipped: {type(exc).__name__}")
 
 
+def _ensure_model_in_acl(dst_acl: Path, model: str) -> None:
+    """Ensure `model` has `{"role": 2, "acl": [1, 2, 3, 7]}` in `acl.json`."""
+    safe_model = re.sub(r"[^A-Za-z0-9._-]", "", model) or "xiaomi.router.rd08"
+    raw = _read_bytes_nofollow(dst_acl, 65536)
+    if not raw:
+        return
+    try:
+        acl_obj = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeError):
+        return
+    if not isinstance(acl_obj, dict):
+        return
+    models = acl_obj.get("model")
+    if not isinstance(models, dict) or safe_model in models:
+        return
+    models[safe_model] = {"role": 2, "acl": [1, 2, 3, 7]}
+    _write_if_changed(
+        dst_acl,
+        (json.dumps(acl_obj, separators=(",", ":")) + "\n").encode("utf-8"),
+        0o600,
+    )
+
+
 def prepare_rootfs(rootfs: Path, data_dir: Path, lan_ip: str) -> None:
     """Prepare `/opt/miot_rootfs` configs, directories, and de-shelled `gw_runlevel`."""
+    import linux_ota_apply
+
     for sub in (
         data_dir / "local" / "miio_prop",
         data_dir / "local" / "central_service",
@@ -552,19 +581,23 @@ def prepare_rootfs(rootfs: Path, data_dir: Path, lan_ip: str) -> None:
         if not sub.is_symlink():
             sub.mkdir(parents=True, exist_ok=True)
 
+    prio = str(hubconf.get("local.priority", "160.0.0") or "160.0.0").strip()
+    model = str(hubconf.get("production.model", "xiaomi.router.rd08") or "xiaomi.router.rd08").strip()
+
     dst_acl = data_dir / "local" / "central_service" / "acl.json"
     src_acl = rootfs / "etc" / "central_service" / "acl.json"
     if not dst_acl.exists() and src_acl.is_file():
         raw_acl = _read_bytes_nofollow(src_acl, 65536)
         if raw_acl:
             _atomic_write_bytes(dst_acl, raw_acl, 0o600)
+    if dst_acl.is_file() and not dst_acl.is_symlink():
+        _ensure_model_in_acl(dst_acl, model)
 
-    prio = str(hubconf.get("local.priority", "160.0.0") or "160.0.0").strip()
-    model = str(hubconf.get("production.model", "xiaomi.router.rd08") or "xiaomi.router.rd08").strip()
     _write_if_changed(rootfs / "etc" / "platform.conf", build_platform_conf(lan_ip, prio, model), 0o644)
 
     patch_stunnel_conf(rootfs, STUNNEL_PORT)
     install_netstat_shim(rootfs)
+    linux_ota_apply.patch_miot_rootfs_bugs(rootfs)
 
     gw_path = rootfs / "usr" / "bin" / "gw_runlevel"
     if gw_path.parent.is_dir() and not gw_path.is_symlink():
@@ -891,8 +924,28 @@ def _spawn_chroot_property_service(rootfs: Path, chroot_env: dict[str, str]) -> 
 
 def _want_offline_primary(data_dir: Path, lan_ip: str) -> bool:
     """True when offline standalone primary promotion should run without external hubs."""
-    global _LIVE_PRIMARY_CACHE
-    off_mode, off_pri = ble_config.load_offline_flags()
+    global _LIVE_PRIMARY_CACHE, _OFFLINE_FLAGS_CACHE
+    cpath = ble_config.config_path()
+    try:
+        cst = os.lstat(cpath)
+        cfg_sig: tuple[str, int, int] | None = (
+            (str(cpath), int(cst.st_mtime_ns), int(cst.st_size))
+            if not stat.S_ISLNK(cst.st_mode) and stat.S_ISREG(cst.st_mode)
+            else None
+        )
+    except OSError:
+        cfg_sig = None
+    fn_id = id(ble_config.load_offline_flags)
+    if (
+        cfg_sig is not None
+        and _OFFLINE_FLAGS_CACHE is not None
+        and _OFFLINE_FLAGS_CACHE[0] == cfg_sig
+        and _OFFLINE_FLAGS_CACHE[1] == fn_id
+    ):
+        off_mode, off_pri = _OFFLINE_FLAGS_CACHE[2]
+    else:
+        off_mode, off_pri = ble_config.load_offline_flags()
+        _OFFLINE_FLAGS_CACHE = (cfg_sig, fn_id, (off_mode, off_pri)) if cfg_sig is not None else None
     if not (off_mode and off_pri):
         return False
     lp_file = data_dir / "local" / "live-primary.ip"

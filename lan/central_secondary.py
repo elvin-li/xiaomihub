@@ -24,14 +24,11 @@ import re
 import selectors
 import signal
 import socket
+import ssl
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    import ssl
 
 ROOT = Path(__file__).resolve().parents[1]
 _LIB = ROOT / "lib"
@@ -193,12 +190,12 @@ def _handle_mips_relay_readable(
                 rt = msg.reply_topic
                 rt_out = f"{relay.did}/{rt[6:]}" if isinstance(rt, str) and rt.startswith("local/") and len(rt) > 6 else None
                 wire = mips_wire.pack_mips_message(msg.msg_id, msg.payload, reply_topic=rt_out, version=relay.did)
-                primary_sock.sendall(mqtt_wire.build_publish("local/bt/rpcReq", wire))
+                _ssl_send_all(primary_sock, mqtt_wire.build_publish("local/bt/rpcReq", wire))
             elif topic.startswith(("local/bt/", "local/btGw/", "local/app")):
                 wire = mips_wire.pack_mips_message(
                     msg.msg_id, msg.payload, reply_topic=msg.reply_topic, version=relay.did
                 )
-                primary_sock.sendall(mqtt_wire.build_publish(topic, wire))
+                _ssl_send_all(primary_sock, mqtt_wire.build_publish(topic, wire))
 
 
 def log(msg: str) -> None:
@@ -256,7 +253,10 @@ def resolve_primary_endpoint(root: Path | None = None) -> tuple[str, int]:
             return ip, port
 
     live_file = base / "data" / "local" / "live-primary.ip"
-    ip = _valid_target_ip(_read_first_line_capped(live_file), self_ip)
+    raw_live_ip = _read_first_line_capped(live_file)
+    if not raw_live_ip and live_file.is_file():
+        return "", _DEFAULT_PORT
+    ip = _valid_target_ip(raw_live_ip, self_ip)
     if ip:
         return ip, _DEFAULT_PORT
 
@@ -417,6 +417,98 @@ def _parse_publish_packet_id(header: int, body: bytes) -> int | None:
     return mqtt_wire.parse_publish_packet_id(header, body)
 
 
+def _ssl_send_all(sock, data: bytes, timeout: float = _CONNECT_TIMEOUT_S) -> None:
+    """Send all bytes on blocking or non-blocking (TLS) sockets without spinning."""
+    send_fn = getattr(sock, "send", None)
+    if not callable(send_fn):
+        sock.sendall(data)
+        return
+    view = memoryview(data)
+    sent = 0
+    deadline = time.monotonic() + timeout
+    while sent < len(view):
+        try:
+            n = send_fn(view[sent:])
+            if n <= 0:
+                raise ConnectionError("socket closed during send")
+            sent += n
+        except (ssl.SSLWantWriteError, BlockingIOError):
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("TLS write timed out")
+            with selectors.DefaultSelector() as wsel:
+                wsel.register(sock, selectors.EVENT_WRITE)
+                if not wsel.select(timeout=min(0.5, rem)):
+                    continue
+        except ssl.SSLWantReadError:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("TLS write timed out")
+            with selectors.DefaultSelector() as rsel:
+                rsel.register(sock, selectors.EVENT_READ)
+                if not rsel.select(timeout=min(0.5, rem)):
+                    continue
+
+
+def _recv_nonblocking(sock, buf: bytearray) -> bool:
+    """Drain non-blocking socket/SSLSocket into ``buf``; return False on clean EOF."""
+    pending_fn = getattr(sock, "pending", None)
+    while True:
+        try:
+            chunk = sock.recv(8192)
+        except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError):
+            return True
+        except (socket.timeout, TimeoutError):
+            return True
+        if not chunk:
+            return False
+        buf.extend(chunk)
+        if len(buf) > _MAX_PACKET_BYTES * 2:
+            raise ConnectionError("MQTT rx buffer overflow")
+        if callable(pending_fn) and pending_fn() > 0:
+            continue
+        if getattr(sock, "gettimeout", lambda: 1.0)() != 0.0:
+            return True
+
+
+def _pop_mqtt_packet(buf: bytearray) -> tuple[int, bytes] | None:
+    raw = mqtt_wire.pop_buffered_packet(buf, max_packet=_MAX_PACKET_BYTES)
+    if raw is None:
+        return None
+    res = mqtt_wire.decode_remaining_length(raw, 1, max_packet=_MAX_PACKET_BYTES, raise_truncated=True)
+    assert res is not None
+    _rem, hdr_end = res
+    if not buf and sys.getsizeof(buf) > 65536:
+        buf.clear()
+    return raw[0], raw[hdr_end:]
+
+
+def _read_until_suback(
+    sock,
+    buf: bytearray,
+    *,
+    stream_timeout: float = _CONNECT_TIMEOUT_S,
+    max_packets: int = 32,
+) -> tuple[int, list[tuple[int, bytes]]]:
+    """Read packets until SUBACK, acknowledging any QoS-1 PUBLISH delivered first."""
+    early_publishes: list[tuple[int, bytes]] = []
+    for _ in range(max_packets):
+        hdr, body = read_mqtt_packet(sock, stream_timeout=stream_timeout, buf=buf)
+        ptype = hdr & 0xF0
+        if ptype == 0x90:
+            sub_rc = body[2] if len(body) >= 3 else -1
+            return sub_rc, early_publishes
+        if ptype == 0x30:
+            pid = _parse_publish_packet_id(hdr, body)
+            if pid is not None:
+                _ssl_send_all(sock, build_puback_packet(pid))
+            if len(early_publishes) < 32:
+                early_publishes.append((hdr, body))
+        elif ptype == 0xD0:
+            continue
+    return -1, early_publishes
+
+
 def make_ssl_context(ca_crt: Path, device_crt: Path, device_key: Path):
     import ssl
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -462,9 +554,8 @@ def run_session(
         if body[1] != 0:
             raise ConnectionError(f"MQTT CONNACK refused rc={body[1]}")
         sub_topic = f"{did}/#"
-        sock.sendall(build_subscribe_packet(1, sub_topic, qos=1))
-        shdr, sbody = read_mqtt_packet(sock, buf=rbuf)
-        sub_rc = sbody[2] if (shdr & 0xF0) == 0x90 and len(sbody) >= 3 else -1
+        _ssl_send_all(sock, build_subscribe_packet(1, sub_topic, qos=1))
+        sub_rc, early_publishes = _read_until_suback(sock, rbuf)
         log(f"connected primary={host}:{port} did={did} tls={sock.version()} sub={sub_topic} rc={sub_rc}")
 
         last_tx = time.monotonic()
@@ -476,6 +567,8 @@ def run_session(
         relay: _MipsSessionRelay | None = None
         unbind_stop = None
         if tcp_splice.usable_fileno(sock):
+            with contextlib.suppress(OSError, AttributeError):
+                sock.setblocking(False)
             wake = wake_loop.WakePipe()
             if stop is not _STOP or threading.current_thread() is threading.main_thread():
                 unbind_stop = wake_loop.bind_stop_wake(stop, wake.poke, name="central-sec-wake")
@@ -491,6 +584,31 @@ def run_session(
             sock.settimeout(_POLL_TIMEOUT_S)
         pending_fn = getattr(sock, "pending", None)
         did_prefix = f"{did}/"
+
+        def _handle_inbound_packet(pkt_hdr: int, pkt_body: bytes, now_rx: float, *, ack_qos1: bool = True) -> None:
+            nonlocal last_tx
+            ptype = pkt_hdr & 0xF0
+            if ptype == 0x30:
+                if relay is not None:
+                    parsed = mqtt_wire.parse_publish_body(pkt_hdr, pkt_body)
+                    pid = parsed[1] if parsed is not None else None
+                else:
+                    parsed = None
+                    pid = _parse_publish_packet_id(pkt_hdr, pkt_body)
+                if ack_qos1 and pid is not None:
+                    _ssl_send_all(sock, build_puback_packet(pid))
+                    last_tx = now_rx
+                if parsed is not None and relay is not None:
+                    in_topic, _ip, in_payload = parsed
+                    if in_topic.startswith(did_prefix) and len(in_topic) > len(did_prefix):
+                        fwd_topic = "local/" + in_topic[len(did_prefix) :]
+                        if fwd_topic.startswith(_MIPS_FWD_PREFIXES):
+                            relay.send_local(mqtt_wire.build_publish(fwd_topic, in_payload), sel)
+
+        for e_hdr, e_body in early_publishes:
+            _handle_inbound_packet(e_hdr, e_body, last_rx, ack_qos1=False)
+        early_publishes.clear()
+
         try:
             while not stop.is_set():
                 now = time.monotonic()
@@ -502,12 +620,15 @@ def run_session(
                     if cur_stat != last_stat:
                         last_stat = cur_stat
                         new_host, new_port = resolve_primary_endpoint(root)
-                        if new_host and (new_host != host or new_port != port):
+                        if not new_host or (last_stat is None):
+                            log(f"primary cleared ({host}:{port}); disconnecting")
+                            break
+                        if new_host != host or new_port != port:
                             log(f"primary moved {host}:{port} -> {new_host}:{new_port}; reconnecting")
                             primary_moved = True
                             break
                 if now - last_tx >= ping_interval:
-                    sock.sendall(mqtt_wire.encode_pingreq())
+                    _ssl_send_all(sock, mqtt_wire.encode_pingreq())
                     last_tx = now
                 if now - last_rx >= _KEEPALIVE_S * 2.5:
                     raise TimeoutError("MQTT keepalive expired")
@@ -538,30 +659,22 @@ def run_session(
                             continue
 
                 if sock_ready or rbuf:
-                    try:
-                        pkt_hdr, pkt_body = read_mqtt_packet(sock, buf=rbuf, idle=True)
-                    except socket.timeout:
-                        continue
-                    last_rx = time.monotonic()
-                    ptype = pkt_hdr & 0xF0
-                    if ptype == 0x30:
-                        if relay is not None:
-                            parsed = mqtt_wire.parse_publish_body(pkt_hdr, pkt_body)
-                            pid = parsed[1] if parsed is not None else None
-                        else:
-                            parsed = None
-                            pid = _parse_publish_packet_id(pkt_hdr, pkt_body)
-                        if pid is not None:
-                            sock.sendall(build_puback_packet(pid))
-                            last_tx = last_rx
-                        if parsed is not None and relay is not None:
-                            in_topic, _ip, in_payload = parsed
-                            if in_topic.startswith(did_prefix) and len(in_topic) > len(did_prefix):
-                                fwd_topic = "local/" + in_topic[len(did_prefix) :]
-                                if fwd_topic.startswith(_MIPS_FWD_PREFIXES):
-                                    relay.send_local(mqtt_wire.build_publish(fwd_topic, in_payload), sel)
-                    elif ptype == 0xD0:
-                        continue
+                    if sel is not None:
+                        if sock_ready and not _recv_nonblocking(sock, rbuf):
+                            break
+                        while True:
+                            pkt = _pop_mqtt_packet(rbuf)
+                            if pkt is None:
+                                break
+                            last_rx = time.monotonic()
+                            _handle_inbound_packet(pkt[0], pkt[1], last_rx, ack_qos1=True)
+                    else:
+                        try:
+                            pkt_hdr, pkt_body = read_mqtt_packet(sock, buf=rbuf, idle=True)
+                        except socket.timeout:
+                            continue
+                        last_rx = time.monotonic()
+                        _handle_inbound_packet(pkt_hdr, pkt_body, last_rx, ack_qos1=True)
         finally:
             if unbind_stop is not None:
                 unbind_stop()
@@ -577,7 +690,7 @@ def run_session(
                 wake.close()
         with contextlib.suppress(OSError):
             sock.settimeout(1.0)
-            sock.sendall(mqtt_wire.encode_disconnect())
+            _ssl_send_all(sock, mqtt_wire.encode_disconnect(), timeout=1.0)
     finally:
         with contextlib.suppress(OSError):
             sock.close()
@@ -654,6 +767,8 @@ def serve_forever(stop: threading.Event, root: Path | None = None) -> int:
             backoff_s = _RECONNECT_S
             continue
         if not stop.is_set():
+            if not resolve_primary_endpoint(base)[0]:
+                continue
             stop.wait(backoff_s)
             backoff_s = min(_MAX_RECONNECT_S, backoff_s * 2.0)
     log("stopped")

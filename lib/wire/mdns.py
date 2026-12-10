@@ -88,8 +88,10 @@ def decode_name(
             off = ptr
             jumped = True
             continue
-        if (n & 0xC0) != 0 and strict:
-            raise ValueError("unsupported label type")
+        if (n & 0xC0) in (0x40, 0x80):
+            if strict:
+                raise ValueError("unsupported label type")
+            break
         next_off = off + 1 + n
         if next_off > data_len:
             if strict:
@@ -109,3 +111,19 @@ def decode_name(
     if strict and not terminated and not jumped:
         raise ValueError("unterminated name")
     return ".".join(labels), end
+
+
+def by_name(records) -> dict[str, list]:
+    """Index DNS records by lowercased owner name (trailing dot stripped) for O(1) lookup."""
+    index: dict[str, list] = {}
+    for rec in records:
+        if isinstance(rec, dict):
+            raw = rec.get("name", "")
+        elif isinstance(rec, tuple) and rec:
+            raw = rec[0]
+        else:
+            raw = getattr(rec, "name", "")
+        key = str(raw or "").strip().rstrip(".").lower()
+        if key:
+            index.setdefault(key, []).append(rec)
+    return index

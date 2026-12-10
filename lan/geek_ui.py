@@ -12,6 +12,7 @@ Matches `autowebconfig_nginx` (Primary) and `autowebconfig_nginx_secondary`
 """
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
 import http.client
@@ -54,7 +55,6 @@ UPSTREAM_PREFIX = "/mijia-tob/prod/ai-config/ai-config-v5"
 UPSTREAM_PV_PREFIX = "/mijia-tob/pv/ai-config/ai-config-v5"
 GEEK_VERSION = "2.0.0"
 
-# Byte-identical body to /etc/autowebconfig/helppage/index.html in central_software_pack
 SECONDARY_HELP_HTML = (
     "<!DOCTYPE html>\n"
     '<html lang="en">\n'
@@ -66,11 +66,15 @@ SECONDARY_HELP_HTML = (
     "</head>\n"
     "<body>\n"
     "    <h2>当前中枢为备中枢，请前往主中枢使用家庭自动化功能</h2>\n"
+    '    <p><a id="xh-identity-link" href="http://127.0.0.1:18088/identity">前往本机控制台 (:18088/identity)</a></p>\n'
+    '    <script>(function(){var a=document.getElementById("xh-identity-link");'
+    'if(a&&location.hostname){a.href=location.protocol+"//"+location.hostname+":18088/identity";}})();</script>\n'
     "</body>\n"
     "</html>\n"
 ).encode("utf-8")
 
 MAX_CONNECTIONS = 16
+MAX_WS_TOTAL = 12
 UPSTREAM_TIMEOUT_S = 8.0
 HOLD_TIMEOUT_S = 86400.0
 # Idle /centrallinkws/ WebSockets close after WS_IDLE_TIMEOUT_S, and per-peer connections are capped so idle sockets cannot exhaust the server.
@@ -83,12 +87,17 @@ _MAX_DISK_CACHE_BYTES = 8 * 1024 * 1024
 _HTML_TTL_S = 60.0
 _STATIC_TTL_S = 3600.0
 _STATIC_CACHE_EXTS = frozenset({".js", ".css", ".woff", ".woff2", ".svg", ".png", ".ico", ".webp"})
+_AUTO_LOGIN_MAX_TRIES = 5
 _AUTO_LOGIN_SNIPPET = (
-    b'<script>(function(){var busy=0,last=0,tm=0;'
-    b'function fill(){if(busy||document.hidden)return;var now=Date.now();'
+    b'<script>(function(){var busy=0,last=0,tm=0,obs=null,K="__xh_geek_tries",MAX=5;'
+    b'function tries(){try{return parseInt(sessionStorage.getItem(K)||"0",10)||0;}catch(_){return 0;}}'
+    b'function bump(){try{sessionStorage.setItem(K,String(tries()+1));}catch(_){}}'
+    b'function fill(){if(busy||document.hidden)return;'
+    b'if(tries()>=MAX){if(obs){obs.disconnect();obs=null;}return;}'
+    b'var now=Date.now();'
     b'if(now-last<1500){if(!tm)tm=setTimeout(function(){tm=0;fill();},1500-(now-last));return;}'
     b'var re=document.querySelector("input.pin-code-input"),kb=document.querySelector(".pin-code-with-keyboard");'
-    b'if(!re&&!kb)return;busy=1;last=now;'
+    b'if(!re&&!kb)return;busy=1;last=now;bump();'
     b'fetch("/__xh_geek_passcode",{cache:"no-store"}).then(function(r){return r.json();}).then(function(d){'
     b'if(!d||!d.passcode||!/^\\d{6}$/.test(d.passcode))return;'
     b'var inp=document.querySelector("input.pin-code-input");'
@@ -97,7 +106,7 @@ _AUTO_LOGIN_SNIPPET = (
     b'var c=d.passcode;for(var i=0;i<6;i++){var n=48+c.charCodeAt(i)-48;'
     b'document.dispatchEvent(new KeyboardEvent("keydown",{keyCode:n,which:n,key:c[i],bubbles:true}));}'
     b'}).catch(function(){}).finally(function(){busy=0;});}'
-    b'if(typeof MutationObserver!=="undefined")new MutationObserver(fill).observe(document.documentElement||document,{childList:true,subtree:true});'
+    b'if(typeof MutationObserver!=="undefined"){obs=new MutationObserver(fill);obs.observe(document.documentElement||document,{childList:true,subtree:true});}'
     b'document.addEventListener("visibilitychange",fill);window.addEventListener("focus",fill);fill();})();</script>'
 )
 
@@ -111,6 +120,8 @@ _ACTIVE_SERVER: "GeekServer | None" = None
 _CACHE_LOCK = threading.Lock()
 # path -> (expires_monotonic, status_code, content_type, body_bytes, gz_bytes, etag)
 _ASSET_CACHE: dict[str, tuple[float, int, str, bytes, bytes | None, str]] = {}
+_INJECTED_CACHE: dict[tuple[str, str], tuple[bytes, bytes | None]] = {}
+_DISK_COUNT_CACHE: tuple[str, tuple[int, int, int], int] | None = None
 _CACHE_BYTES = 0
 _SSL_LOCK = threading.Lock()
 _SSL_CTX: ssl.SSLContext | None = None
@@ -141,14 +152,27 @@ def _disk_cache_key(upstream_path: str) -> str:
 
 
 def geek_cached_count() -> int:
-    """Return number of locally cached Geek UI assets."""
+    """Return number of locally cached Geek UI assets using dir stat cache."""
+    global _DISK_COUNT_CACHE
     cdir = _disk_cache_dir()
-    if cdir is None or not cdir.is_dir():
+    if cdir is None:
         return 0
+    sig = _lstat_sig(cdir)
+    if sig is None:
+        return 0
+    key = str(cdir)
+    with _CACHE_LOCK:
+        cached = _DISK_COUNT_CACHE
+        if cached is not None and cached[0] == key and cached[1] == sig:
+            return cached[2]
     try:
-        return sum(1 for p in cdir.iterdir() if p.is_file() and p.name.endswith(".json"))
+        with os.scandir(cdir) as it:
+            cnt = sum(1 for entry in it if entry.name.endswith(".json") and entry.is_file())
     except OSError:
         return 0
+    with _CACHE_LOCK:
+        _DISK_COUNT_CACHE = (key, sig, cnt)
+    return cnt
 
 
 def _disk_cache_get(upstream_path: str) -> tuple[int, str, bytes] | None:
@@ -184,6 +208,9 @@ def _disk_cache_put(upstream_path: str, ctype: str, body: bytes) -> None:
         stem = _disk_cache_key(upstream_path)
         safeio.atomic_write_json(cdir / f"{stem}.json", {"ctype": ctype[:128]}, mode=0o600, sync=False)
         safeio.atomic_write_bytes(cdir / f"{stem}.bin", body, mode=0o600, sync=False)
+        with _CACHE_LOCK:
+            global _DISK_COUNT_CACHE
+            _DISK_COUNT_CACHE = None
     except OSError:
         pass
 
@@ -307,10 +334,13 @@ def sanitize_upstream_path(raw_target: str, prefix: str = UPSTREAM_PREFIX) -> tu
 
 
 def _cache_clear() -> None:
-    global _CACHE_BYTES
+    global _CACHE_BYTES, _DISK_COUNT_CACHE
     with _CACHE_LOCK:
         if _ASSET_CACHE:
             _ASSET_CACHE.clear()
+        if _INJECTED_CACHE:
+            _INJECTED_CACHE.clear()
+        _DISK_COUNT_CACHE = None
         _CACHE_BYTES = 0
 
 
@@ -465,9 +495,8 @@ def fetch_upstream(upstream_path: str) -> tuple[int, str, bytes]:
             ctype = "".join(ch for ch in raw_ct if 32 <= ord(ch) < 127)[:128] or "application/octet-stream"
             data = resp.read(_MAX_ASSET_BYTES + 1)
             conn_hdr = (resp.getheader("Connection") or "").lower()
-            keep = not resp.will_close and "close" not in conn_hdr
+            want_keep = not resp.will_close and "close" not in conn_hdr
             if len(data) > _MAX_ASSET_BYTES:
-                keep = False
                 return 502, "text/plain; charset=utf-8", b"Upstream response exceeded size limit\n"
             cenc = (resp.getheader("Content-Encoding") or "").strip().lower()
             if cenc == "gzip" and data:
@@ -478,8 +507,9 @@ def fetch_upstream(upstream_path: str) -> tuple[int, str, bytes]:
                 if dec is None:
                     return 502, "text/plain; charset=utf-8", b"Upstream response exceeded size limit\n"
                 data = dec
-            if keep:
+            if want_keep:
                 _return_upstream_conn(conn, time.monotonic())
+                keep = True
             if status == 200:
                 _disk_cache_put(upstream_path, ctype, data)
             return status, ctype, data
@@ -570,6 +600,60 @@ def _splice_sockets(
             sel.close()
 
 
+def _valid_ws_accept(key: str) -> str | None:
+    """Validate RFC 6455 Sec-WebSocket-Key (16-byte base64) and return Sec-WebSocket-Accept."""
+    if not key or not key.isascii() or len(key) > 64:
+        return None
+    try:
+        raw = base64.b64decode(key, validate=True)
+    except Exception:
+        return None
+    if len(raw) != 16:
+        return None
+    return central_link._ws_accept(key)
+
+
+_SAFE_HOST_HDR_RE = re.compile(r"^[A-Za-z0-9.\-]{1,253}$")
+
+
+def _secondary_help_body(host_header: str | None) -> bytes:
+    """Render secondary standby HTML with clickable ``http://<host>:<luci_port>/identity`` link."""
+    host_val = "127.0.0.1"
+    raw_h = (host_header or "").strip()
+    if raw_h:
+        if raw_h.startswith("["):
+            end_b = raw_h.find("]")
+            if end_b > 1:
+                cand = raw_h[: end_b + 1]
+                if len(cand) <= 64 and not _CTRL_RE.search(cand):
+                    host_val = cand
+        else:
+            cand = raw_h.split(":", 1)[0].strip()
+            if _SAFE_HOST_HDR_RE.fullmatch(cand):
+                host_val = cand
+    raw_luci = str(hubconf.get("local.luci_port", 18088) or 18088).strip()
+    luci_port = int(raw_luci) if raw_luci.isascii() and raw_luci.isdigit() and 1 <= int(raw_luci) <= 65535 else 18088
+    target = f"http://{host_val}:{luci_port}/identity".encode("ascii")
+    return SECONDARY_HELP_HTML.replace(b"http://127.0.0.1:18088/identity", target)
+
+
+def _injected_html_pair(etag: str, passcode_key: str, ctype: str, body: bytes) -> tuple[bytes, bytes | None]:
+    """Return cached ``(injected_body, injected_gz)`` keyed by ``(etag, passcode)``."""
+    ckey = (etag, passcode_key)
+    with _CACHE_LOCK:
+        cached = _INJECTED_CACHE.get(ckey)
+        if cached is not None:
+            return cached
+    idx = body.rfind(b"</body>")
+    inj_body = (body[:idx] + _AUTO_LOGIN_SNIPPET + body[idx:]) if idx >= 0 else (body + _AUTO_LOGIN_SNIPPET)
+    inj_gz = _gzip_if_smaller(ctype, inj_body)
+    with _CACHE_LOCK:
+        if len(_INJECTED_CACHE) >= 8:
+            _INJECTED_CACHE.clear()
+        _INJECTED_CACHE[ckey] = (inj_body, inj_gz)
+    return inj_body, inj_gz
+
+
 class GeekHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 15
@@ -613,7 +697,6 @@ class GeekHandler(BaseHTTPRequestHandler):
         req_conn = (self.headers.get("Connection") or "").lower()
         keep_alive = (
             not no_cache
-            and not head_only
             and code < 400
             and self.request_version == "HTTP/1.1"
             and req_conn != "close"
@@ -626,8 +709,9 @@ class GeekHandler(BaseHTTPRequestHandler):
                 send_gzip = True
         try:
             self.send_response(code)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
+            if code != 304:
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
             self.send_header("Connection", "keep-alive" if keep_alive else "close")
             if send_gzip:
                 self.send_header("Content-Encoding", "gzip")
@@ -703,6 +787,11 @@ class GeekHandler(BaseHTTPRequestHandler):
         if not is_ws:
             self._handle_central_link_held(head_only=head_only, is_ws=False)
             return
+        key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
+        ws_accept = _valid_ws_accept(key)
+        if ws_accept is None:
+            self._send_bytes(400, "text/plain; charset=utf-8", b"Bad WebSocket Key\n")
+            return
         server = self.server
         peer = str(self.client_address[0])
         counted = isinstance(server, GeekServer)
@@ -710,25 +799,26 @@ class GeekHandler(BaseHTTPRequestHandler):
             self._send_bytes(503, "text/plain; charset=utf-8", b"Too many WebSocket connections\n")
             return
         try:
-            self._handle_central_link_held(head_only=head_only, is_ws=True)
+            self._handle_central_link_held(head_only=head_only, is_ws=True, ws_accept=ws_accept)
         finally:
             if counted:
                 server.ws_release(peer)
 
-    def _handle_central_link_held(self, *, head_only: bool, is_ws: bool) -> None:
+    def _handle_central_link_held(self, *, head_only: bool, is_ws: bool, ws_accept: str | None = None) -> None:
         us = _connect_central_link_unix()
         if us is not None:
             self._proxy_central_link_unix(us, head_only=head_only, is_ws=is_ws)
             return
         if is_ws:
-            key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
-            accept = central_link._ws_accept(key) if key else None
+            accept = ws_accept or _valid_ws_accept((self.headers.get("Sec-WebSocket-Key") or "").strip())
+            if accept is None:
+                self._send_bytes(400, "text/plain; charset=utf-8", b"Bad WebSocket Key\n")
+                return
             try:
                 self.send_response(101, "Switching Protocols")
                 self.send_header("Upgrade", "websocket")
                 self.send_header("Connection", "Upgrade")
-                if accept is not None:
-                    self.send_header("Sec-WebSocket-Accept", accept)
+                self.send_header("Sec-WebSocket-Accept", accept)
                 self.end_headers()
                 self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
@@ -761,7 +851,7 @@ class GeekHandler(BaseHTTPRequestHandler):
             self._send_bytes(
                 200,
                 "text/html; charset=utf-8",
-                SECONDARY_HELP_HTML,
+                _secondary_help_body(self.headers.get("Host")),
                 head_only=head_only,
                 no_cache=True,
             )
@@ -823,18 +913,13 @@ class GeekHandler(BaseHTTPRequestHandler):
             extra_hdrs = (("ETag", etag),)
 
         if (
-            not head_only
-            and code == 200
+            code == 200
             and clean_path in ("/", "/index.html")
             and "text/html" in ctype.lower()
             and ble_config.load_config().get("geek_auto_login")
         ):
-            idx = body.rfind(b"</body>")
-            if idx >= 0:
-                body = body[:idx] + _AUTO_LOGIN_SNIPPET + body[idx:]
-            else:
-                body = body + _AUTO_LOGIN_SNIPPET
-            gz_body = None
+            eff_etag = etag or hashlib.blake2b(body, digest_size=8).hexdigest()
+            body, gz_body = _injected_html_pair(eff_etag, "1", ctype, body)
 
         self._send_bytes(
             code,
@@ -866,6 +951,7 @@ class GeekServer(wake_loop.WakeableHTTPServerMixin, ThreadingHTTPServer):
     def __init__(self, *args, **kwargs):
         self._live_lock = threading.Lock()
         self._live = 0
+        self._ws_total = 0
         self._ws_by_peer: dict[str, int] = {}
         self._conns: set[socket.socket] = set()
         self._init_wake()
@@ -876,16 +962,18 @@ class GeekServer(wake_loop.WakeableHTTPServerMixin, ThreadingHTTPServer):
             raise
 
     def ws_acquire(self, peer: str) -> bool:
-        """Count one held WebSocket for `peer`; False once the peer is at MAX_WS_PER_PEER."""
+        """Count one held WebSocket; reserve HTTP slots above ``MAX_WS_TOTAL``."""
         with self._live_lock:
             n = self._ws_by_peer.get(peer, 0)
-            if n >= MAX_WS_PER_PEER:
+            if self._ws_total >= MAX_WS_TOTAL or n >= MAX_WS_PER_PEER:
                 return False
+            self._ws_total += 1
             self._ws_by_peer[peer] = n + 1
             return True
 
     def ws_release(self, peer: str) -> None:
         with self._live_lock:
+            self._ws_total = max(0, self._ws_total - 1)
             n = self._ws_by_peer.get(peer, 0) - 1
             if n > 0:
                 self._ws_by_peer[peer] = n

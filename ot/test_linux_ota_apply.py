@@ -340,5 +340,254 @@ class RootfsHelperSymlinkTests(unittest.TestCase):
             self.assertEqual(script.read_text(encoding="utf-8"), "#!/bin/sh\necho hi\n")
 
 
+class PruneAndBugPatchTests(unittest.TestCase):
+    def _make_rootfs(self, rootfs: Path) -> None:
+        for d in (
+            "usr/bin",
+            "usr/sbin",
+            "usr/lib",
+            "usr/share/applications",
+            "usr/share/icons",
+            "usr/share/pixmaps",
+            "usr/share/terminfo",
+            "usr/share/udhcpc",
+            "usr/share/ca-certificates/mozilla",
+            "usr/share/zoneinfo/Asia",
+            "usr/share/zoneinfo/Europe",
+            "etc/ssl/certs",
+            "etc/ssl/misc",
+            "etc/stunnel",
+            "etc/libnl",
+            "etc/logrotate.d",
+            "etc/crontabs",
+            "etc/network",
+            "etc/init.d",
+            "etc/profile.d",
+            "etc/mqtt_server_service",
+        ):
+            (rootfs / d).mkdir(parents=True, exist_ok=True)
+
+        # Required anchors + preserved binaries/libs
+        for name in (
+            "miio_ota",
+            "busybox",
+            "zstd",
+            "stunnel",
+            "rsync",
+            "jshon",
+            "mips_callapi",
+        ):
+            (rootfs / "usr" / "bin" / name).write_bytes(b"ELF")
+
+        for lib in ("libstunnel.so", "libjansson.so.4", "libmosq_central_plugin.so"):
+            (rootfs / "usr" / "lib" / lib).write_bytes(b"SO")
+
+        # Broken procps-ng/ncurses ELFs & unused binaries/scripts
+        for name in (
+            "top", "ps", "watch", "tload", "pgrep", "pkill", "pwait", "vmstat",
+            "pmap", "free", "kill", "slabtop", "pidof", "pwdx", "uptime", "w",
+            "mosquitto_pub", "mosquitto_sub", "mosquitto_rr", "mips_sub",
+            "libdeflate-gunzip", "upload_log", "upload_log.sh", "ldd",
+            "rsync-ssl", "stunnel3", "perp_reset_record", "run_mips_broker.sh",
+            "sys_stat.sh", "diag_tcpdump.sh", "zstdgrep", "zstdless",
+        ):
+            (rootfs / "usr" / "bin" / name).write_bytes(b"dead")
+
+        for lib in ("libmosquittopp.so.1", "libprocps.so.8", "libncursesw.so.6"):
+            (rootfs / "usr" / "lib" / lib).write_bytes(b"dead-so")
+
+        for rel in (
+            "etc/ssl/openssl.cnf.dist",
+            "etc/ssl/ct_log_list.cnf.dist",
+            "etc/inittab",
+            "etc/init.d/rcS",
+            "etc/init.d/rcK",
+            "etc/init.d/S01syslogd",
+            "etc/init.d/S30wait-async",
+            "etc/init.d/S40post_ota",
+            "etc/init.d/S50runlevel-setup",
+            "etc/profile.d/set_perp_base.sh",
+            "usr/share/ca-certificates/mozilla/Root.crt",
+        ):
+            (rootfs / rel).write_text("x\n", encoding="utf-8")
+
+        (rootfs / "etc" / "ssl" / "certs" / "ca-certificates.crt").write_text("CERT\n", encoding="utf-8")
+        (rootfs / "etc" / "ssl" / "certs" / "Root.pem").symlink_to("../../../usr/share/ca-certificates/mozilla/Root.crt")
+        (rootfs / "etc" / "ssl" / "certs" / "2e5ac55d.0").symlink_to("Root.pem")
+
+    def test_prune_miot_rootfs_deletes_bloat_keeps_essential_and_fixes_certs(self):
+        with tempfile.TemporaryDirectory() as td:
+            rootfs = Path(td) / "rootfs"
+            self._make_rootfs(rootfs)
+
+            removed = linux_ota_apply.prune_miot_rootfs(rootfs)
+            self.assertGreater(removed, 30)
+
+            # Preserved essential binaries and libs
+            for keep in (
+                "usr/bin/miio_ota",
+                "usr/bin/busybox",
+                "usr/bin/zstd",
+                "usr/bin/stunnel",
+                "usr/bin/rsync",
+                "usr/bin/jshon",
+                "usr/bin/mips_callapi",
+                "usr/lib/libstunnel.so",
+                "usr/lib/libjansson.so.4",
+                "usr/lib/libmosq_central_plugin.so",
+            ):
+                self.assertTrue((rootfs / keep).exists(), f"unexpectedly deleted {keep}")
+
+            # Broken/unused libs and files removed
+            self.assertFalse((rootfs / "usr" / "lib" / "libmosquittopp.so.1").exists())
+            self.assertFalse((rootfs / "usr" / "bin" / "mosquitto_pub").exists())
+            self.assertFalse((rootfs / "usr" / "bin" / "tload").exists())
+            self.assertFalse((rootfs / "etc" / "inittab").exists())
+            self.assertFalse((rootfs / "usr" / "share" / "terminfo").exists())
+            self.assertFalse((rootfs / "usr" / "share" / "ca-certificates").exists())
+            self.assertFalse((rootfs / "usr" / "share" / "zoneinfo" / "Europe").exists())
+            self.assertTrue((rootfs / "usr" / "share" / "zoneinfo" / "Asia").is_dir())
+
+            # BusyBox symlinks created
+            for applet in ("ps", "kill", "uptime", "free", "pidof", "pgrep", "pkill", "top", "watch"):
+                link = rootfs / "usr" / "bin" / applet
+                self.assertTrue(link.is_symlink(), applet)
+                self.assertEqual(os.readlink(link), "busybox")
+
+            # libcurl CApath fixes
+            self.assertFalse((rootfs / "etc" / "ssl" / "certs" / "Root.pem").is_symlink())
+            hash_link = rootfs / "etc" / "ssl" / "certs" / "2e5ac55d.0"
+            self.assertTrue(hash_link.is_symlink())
+            self.assertEqual(os.readlink(hash_link), "ca-certificates.crt")
+            cert_pem = rootfs / "etc" / "ssl" / "cert.pem"
+            self.assertTrue(cert_pem.is_symlink())
+            self.assertEqual(os.readlink(cert_pem), "certs/ca-certificates.crt")
+
+            # Idempotent second pass removes nothing
+            self.assertEqual(linux_ota_apply.prune_miot_rootfs(rootfs), 0)
+
+    def test_patch_miot_rootfs_bugs_fixes_all_eight_bugs_idempotently(self):
+        with tempfile.TemporaryDirectory() as td:
+            rootfs = Path(td) / "rootfs"
+            (rootfs / "usr" / "bin").mkdir(parents=True)
+            (rootfs / "etc" / "mqtt_server_service").mkdir(parents=True)
+
+            for name in (
+                "basegw_system_restore.sh",
+                "basegw_system_restore_and_reboot.sh",
+                "basegw_system_clear_net_data.sh",
+            ):
+                p = rootfs / "usr" / "bin" / name
+                p.write_text("#!/bin/sh\nrm -rf /data/local\nreboot\n", encoding="utf-8")
+                os.chmod(p, 0o755)
+
+            clear_app = rootfs / "usr" / "bin" / "basegw_system_clear_app_data_and_reboot.sh"
+            clear_app.write_text(
+                "#!/bin/sh\nrm -rf /data/share\nmsetprop persist.http.access_token \"$http_token_expire\"\nreboot\n",
+                encoding="utf-8",
+            )
+            os.chmod(clear_app, 0o755)
+
+            on_online = rootfs / "usr" / "bin" / "miio_ota_on_online.sh"
+            on_online.write_text(
+                'OT_MESSAGE_ID="$RANDOM"\nmips_pub -m "{\\"id\\":$OT_MESSAGE_ID}"\n'
+                'OT_MESSAGE_ID="$RANDOM"\nmips_pub -m "{\\"id\\":$OT_MESSAGE_ID}"\n',
+                encoding="utf-8",
+            )
+            os.chmod(on_online, 0o755)
+
+            get_url = rootfs / "usr" / "bin" / "get_autowebconfig_url.sh"
+            get_url.write_text(
+                "#!/bin/sh\n"
+                "if [ -z \"$a\" ]; then\n    reply_error\n    exit 1\nfi\n"
+                "if [ -z \"$b\" ]; then\n    reply_error\n    exit 1\nfi\n"
+                "if [ -z \"$c\" ]; then\n    reply_error\n    exit 1\nfi\n"
+                "if [ -z \"$d\" ]; then\n    reply_error\n    exit 1\nfi\n",
+                encoding="utf-8",
+            )
+            os.chmod(get_url, 0o755)
+
+            mget = rootfs / "usr" / "bin" / "mgetconfig.sh"
+            mget.write_text("#!/bin/sh\nsed -n \"s/^$CONFIG_KEY\\s*=\\s*\\(.*\\)\\s*$/\\1/p\" \"$CONFIG_FILE\"\n", encoding="utf-8")
+            os.chmod(mget, 0o755)
+
+            set_env = rootfs / "usr" / "bin" / "set_autowebconfig_env.sh"
+            set_env.write_text("#!/bin/sh\nkill -9 $(cat /var/run/autowebconfig_nginx.pid)\n", encoding="utf-8")
+            os.chmod(set_env, 0o755)
+
+            diag_ping = rootfs / "usr" / "bin" / "diag_ping.sh"
+            diag_ping.write_text("#!/bin/sh\nping -c \"$count\" \"$addr\"\n", encoding="utf-8")
+            os.chmod(diag_ping, 0o755)
+
+            othook = rootfs / "etc" / "othook_config.json"
+            othook.write_text(
+                json.dumps(
+                    {
+                        "message_hooks": [
+                            {"method": "async_device_feedback_log", "cmd": "upload_log.sh"},
+                            {"method": "csp_diag_ping", "cmd": "diag_ping.sh"},
+                            {"method": "csp_diag_tcpdump", "cmd": "diag_tcpdump.sh"},
+                            {"method": "csp_config_loglevel", "cmd": "config_loglevel.sh"},
+                            {"method": "miIO.ota_central", "cmd": "miio_ota.sh"},
+                        ],
+                        "online_hooks": [{"cmd": "miio_ota_on_online.sh", "only_once": True}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            mosq_conf = rootfs / "etc" / "mqtt_server_service" / "mosquitto.conf"
+            mosq_conf.write_text(
+                "listener 8883 0.0.0.0\nconnection remote-broker\naddress localhost:8884\ntopic # both 0\n",
+                encoding="utf-8",
+            )
+
+            count = linux_ota_apply.patch_miot_rootfs_bugs(rootfs)
+            self.assertEqual(count, 11)
+            # Second pass is fully idempotent
+            self.assertEqual(linux_ota_apply.patch_miot_rootfs_bugs(rootfs), 0)
+
+            for name in (
+                "basegw_system_restore.sh",
+                "basegw_system_restore_and_reboot.sh",
+                "basegw_system_clear_net_data.sh",
+            ):
+                txt = (rootfs / "usr" / "bin" / name).read_text(encoding="utf-8")
+                self.assertNotIn("rm -rf", txt)
+                self.assertNotIn("\nreboot", txt)
+                self.assertIn("exit 0", txt)
+
+            ca_txt = clear_app.read_text(encoding="utf-8")
+            self.assertIn("persist.http.expire_time", ca_txt)
+            self.assertNotIn("rm -rf", ca_txt)
+            self.assertNotIn("\nreboot", ca_txt)
+
+            oo_txt = on_online.read_text(encoding="utf-8")
+            self.assertTrue(oo_txt.startswith("#!/bin/sh\n"))
+            self.assertNotIn('"$RANDOM"', oo_txt)
+
+            gu_txt = get_url.read_text(encoding="utf-8")
+            self.assertEqual(gu_txt.count('reply_error "$@"'), 4)
+
+            mg_txt = mget.read_text(encoding="utf-8")
+            self.assertIn("awk -v key=", mg_txt)
+
+            se_txt = set_env.read_text(encoding="utf-8")
+            self.assertIn("[ -s /var/run/autowebconfig_nginx.pid ]", se_txt)
+
+            dp_txt = diag_ping.read_text(encoding="utf-8")
+            self.assertIn('ping -c "$count" -W 2 -- "$addr"', dp_txt)
+            self.assertIn('"$count" -gt 20', dp_txt)
+
+            hooks_obj = json.loads(othook.read_text(encoding="utf-8"))
+            methods = [h["method"] for h in hooks_obj["message_hooks"]]
+            self.assertEqual(methods, ["csp_diag_ping", "miIO.ota_central"])
+            self.assertEqual(hooks_obj["online_hooks"], [{"cmd": "miio_ota_on_online.sh", "only_once": True}])
+
+            mc_txt = mosq_conf.read_text(encoding="utf-8")
+            self.assertIn("address 127.0.0.1:8884", mc_txt)
+            self.assertIn("notifications false", mc_txt)
+
+
 if __name__ == "__main__":
     unittest.main()

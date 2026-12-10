@@ -875,6 +875,14 @@ def _reg_stat_sig(path: Path) -> tuple[int, int, int] | None:
     return (st.st_ino, st.st_mtime_ns, st.st_size)
 
 
+def _clone_json(val: Any) -> Any:
+    if isinstance(val, dict):
+        return {k: _clone_json(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_clone_json(x) for x in val]
+    return val
+
+
 def _load_cached_dict(src: Path, cap: int, slot: str) -> dict | None:
     sig = _reg_stat_sig(src)
     if sig is None:
@@ -883,14 +891,14 @@ def _load_cached_dict(src: Path, cap: int, slot: str) -> dict | None:
     with _STORE_CACHE_LOCK:
         cached = _STORE_CACHE.get(slot)
         if cached is not None and cached[0] == key and cached[1] == sig:
-            return dict(cached[2])
+            return _clone_json(cached[2])
     data = _read_json_file(src, cap)
     if not isinstance(data, dict):
         return None
     if _reg_stat_sig(src) == sig:
         with _STORE_CACHE_LOCK:
             _STORE_CACHE[slot] = (key, sig, data)
-    return dict(data)
+    return _clone_json(data)
 
 
 def save(payload: dict, path: Path | None = None, *, skip_unchanged: bool = False) -> Path:

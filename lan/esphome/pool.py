@@ -37,6 +37,28 @@ PROV_VERSION_UUID = "00000004-0000-1000-8000-00805f9b34fb"
 PROV_CONTROL_UUID = "00000010-0000-1000-8000-00805f9b34fb"
 PROV_SECURE_AUTH_UUID = "00000016-0000-1000-8000-00805f9b34fb"
 _GATT_CHUNK_PACE_S = 0.012
+_MAX_MISMATCHED_NIDS = 16
+_DISCONNECTED = object()
+
+
+async def _await_while_connected(aw, disc_ev: asyncio.Event, client: EspHomeProxyClient):
+    """Await `aw` unless `disc_ev` fires or `client` disconnects first."""
+    if disc_ev.is_set() or not client.connected:
+        if asyncio.iscoroutine(aw):
+            aw.close()
+        return _DISCONNECTED
+    getter = asyncio.ensure_future(aw)
+    waiter = asyncio.ensure_future(disc_ev.wait())
+    try:
+        await asyncio.wait({getter, waiter}, return_when=asyncio.FIRST_COMPLETED)
+        if getter.done():
+            return getter.result()
+        return _DISCONNECTED
+    finally:
+        for task in (getter, waiter):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(getter, waiter, return_exceptions=True)
 
 
 class ConnectionBackoff:
@@ -165,7 +187,17 @@ class _ProxySlot:
 class EspHomeScannerPool:
     """Manages connections, BLE scanning, and GATT proxy sessions across ESPHome nodes."""
 
-    __slots__ = ("_on_adv", "_slots", "_notify_handlers", "_wake_ev", "_stop", "_adv_tx_count")
+    __slots__ = (
+        "_on_adv",
+        "_slots",
+        "_notify_handlers",
+        "_ble_disc_events",
+        "_wake_ev",
+        "_stop_ev",
+        "_stop",
+        "_adv_tx_count",
+        "mismatched_network_ids",
+    )
 
     def __init__(
         self,
@@ -175,9 +207,24 @@ class EspHomeScannerPool:
         self._on_adv = on_adv
         self._slots: dict[str, _ProxySlot] = {}
         self._notify_handlers: dict[tuple[str, int, int], Callable[[bytes], None]] = {}
+        self._ble_disc_events: dict[tuple[str, int], asyncio.Event] = {}
         self._wake_ev: asyncio.Event | None = None
+        self._stop_ev: asyncio.Event | None = None
         self._stop = False
         self._adv_tx_count = 0
+        self.mismatched_network_ids: dict[str, str] = {}
+
+    @property
+    def supports_adv_tx(self) -> bool:
+        return any(s.client.connected and s.client.supports_adv_tx for s in self._slots.values())
+
+    def record_mismatched_network_id(self, nid_hex: str, source: str = "") -> None:
+        clean = str(nid_hex or "").strip().lower()
+        if not clean:
+            return
+        if clean not in self.mismatched_network_ids and len(self.mismatched_network_ids) >= _MAX_MISMATCHED_NIDS:
+            self.mismatched_network_ids.pop(next(iter(self.mismatched_network_ids)), None)
+        self.mismatched_network_ids[clean] = source
 
     def stats(self) -> tuple[int, int, int, int]:
         """Return `(configured, connected, conflict, adv_tx)` counters."""
@@ -223,6 +270,7 @@ class EspHomeScannerPool:
                 name=entry.name or entry.key,
                 on_raw_adv=(lambda _n, adv, pk=k, cb=on_adv: cb(pk, adv)) if on_adv is not None else None,
                 on_gatt_notify=lambda _n, addr, handle, data, pk=k: self._dispatch_notify_key(pk, addr, handle, data),
+                on_ble_disconnect=lambda _n, addr, err, pk=k: self._dispatch_ble_disconnect(pk, addr, err),
             )
             self._slots[k] = _ProxySlot(entry=entry, client=client)
         if changed:
@@ -234,10 +282,31 @@ class EspHomeScannerPool:
             with contextlib.suppress(Exception):
                 cb(data)
 
+    def _dispatch_ble_disconnect(self, key: str, addr: int, _err: int) -> None:
+        ev = self._ble_disc_events.get((key, addr))
+        if ev is not None:
+            ev.set()
+
+    def _wake_proxy_sessions(self, key: str) -> None:
+        for (pk, _addr), ev in list(self._ble_disc_events.items()):
+            if pk == key:
+                ev.set()
+
+    async def _wait_stop(self, timeout_s: float) -> None:
+        if self._stop or timeout_s <= 0.0:
+            return
+        stop_ev = self._stop_ev
+        if stop_ev is None:
+            await asyncio.sleep(timeout_s)
+            return
+        with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
+            await asyncio.wait_for(stop_ev.wait(), timeout=timeout_s)
+
     async def run(self, stop_flag: Callable[[], bool]) -> None:
         """Keep all configured proxy clients connected until `stop_flag()` becomes True."""
         self._stop = False
         self._wake_ev = asyncio.Event()
+        self._stop_ev = asyncio.Event()
         try:
             while not stop_flag() and not self._stop:
                 for k, slot in list(self._slots.items()):
@@ -255,13 +324,18 @@ class EspHomeScannerPool:
         while key in self._slots and self._slots[key] is slot and not stop_flag() and not self._stop:
             now = time.monotonic()
             if not slot.breaker.allow(now):
-                await asyncio.sleep(max(0.5, min(slot.breaker.remaining(now), 60.0)))
+                await self._wait_stop(max(0.5, min(slot.breaker.remaining(now), 60.0)))
                 continue
             if not slot.backoff.ready(now):
-                await asyncio.sleep(max(0.2, min(slot.backoff.remaining(now), 45.0)))
+                await self._wait_stop(max(0.2, min(slot.backoff.remaining(now), 45.0)))
                 continue
             disc_ev = asyncio.Event()
-            slot.client._on_disconnect = lambda _n, _r, ev=disc_ev: ev.set()
+
+            def _on_proxy_disc(_n: str, _r: str, ev: asyncio.Event = disc_ev, pk: str = key) -> None:
+                ev.set()
+                self._wake_proxy_sessions(pk)
+
+            slot.client._on_disconnect = _on_proxy_disc
             try:
                 await slot.client.connect(timeout=10.0)
                 await slot.client.subscribe_ble_advertisements(raw=True)
@@ -278,13 +352,19 @@ class EspHomeScannerPool:
                 if slot.breaker.record_failure():
                     _log(f"circuit breaker open for proxy {slot.entry.key} ({slot.last_error})")
             finally:
+                self._wake_proxy_sessions(key)
                 await finish_cleanup(slot.client.close())
-            if not stop_flag() and key in self._slots:
-                await asyncio.sleep(1.0)
+            if not stop_flag() and not self._stop and key in self._slots:
+                await self._wait_stop(1.0)
 
     def _pick_client(self, preferred_key: str) -> tuple[str, EspHomeProxyClient] | None:
         slot = self._slots.get(preferred_key)
-        if slot is not None and slot.client.connected and slot.client.supports_active_ble:
+        if (
+            slot is not None
+            and slot.client.connected
+            and slot.client.supports_active_ble
+            and not (slot.client.connections_reported and slot.client.connections_free <= 0)
+        ):
             return preferred_key, slot.client
         best: tuple[float, str, EspHomeProxyClient] | None = None
         for k, s in self._slots.items():
@@ -296,6 +376,8 @@ class EspHomeScannerPool:
             if best is None or score > best[0]:
                 best = (score, k, s.client)
         return (best[1], best[2]) if best is not None else None
+
+    best_proxy_candidate = _pick_client
 
     async def send_adv_pdus(self, pdus: list[bytes]) -> bool:
         """Broadcast encrypted Mesh PDUs concurrently via proxies exposing `send_mesh_pdu`."""
@@ -333,6 +415,8 @@ class EspHomeScannerPool:
         reason = "closed"
         in_char: GattCharacteristic | None = None
         out_char: GattCharacteristic | None = None
+        ble_disc_ev = asyncio.Event()
+        self._ble_disc_events[(pkey, addr_int)] = ble_disc_ev
         try:
             mtu = 23
             for attempt in range(2):
@@ -364,8 +448,11 @@ class EspHomeScannerPool:
                     raise exc
                 # Some proxies fail CCCD write when descriptor is implicit
             on_connected(mtu)
-            while not should_stop() and client.connected:
-                chunks = await get_tx_chunks()
+            while not should_stop() and client.connected and not ble_disc_ev.is_set():
+                chunks = await _await_while_connected(get_tx_chunks(), ble_disc_ev, client)
+                if chunks is _DISCONNECTED:
+                    reason = "BLE device disconnected" if ble_disc_ev.is_set() else "proxy disconnected"
+                    break
                 if chunks is None:
                     continue
                 for idx, chunk in enumerate(chunks):
@@ -377,14 +464,17 @@ class EspHomeScannerPool:
         except Exception as exc:
             reason = f"{type(exc).__name__}: {exc}"
         finally:
+            self._ble_disc_events.pop((pkey, addr_int), None)
             if out_char is not None:
                 self._notify_handlers.pop((pkey, addr_int, out_char.handle), None)
+                if not ble_disc_ev.is_set() and client.connected:
+                    with contextlib.suppress(Exception):
+                        await finish_cleanup(
+                            client.gatt_stop_notify(addr_int, out_char.handle, cccd_handle=out_char.cccd_handle)
+                        )
+            if not ble_disc_ev.is_set() and client.connected:
                 with contextlib.suppress(Exception):
-                    await finish_cleanup(
-                        client.gatt_stop_notify(addr_int, out_char.handle, cccd_handle=out_char.cccd_handle)
-                    )
-            with contextlib.suppress(Exception):
-                await finish_cleanup(client.gatt_disconnect(addr_int))
+                    await finish_cleanup(client.gatt_disconnect(addr_int))
         return reason
 
     async def run_prov_session(
@@ -405,6 +495,8 @@ class EspHomeScannerPool:
         chars: dict[str, GattCharacteristic] = {}
         ver_str = ""
         reason = "closed"
+        ble_disc_ev = asyncio.Event()
+        self._ble_disc_events[(pkey, addr_int)] = ble_disc_ev
         try:
             mtu = await client.gatt_connect(addr_int, target.address_type, timeout=15.0)
             svcs = await client.gatt_get_services(addr_int, timeout=10.0)
@@ -428,8 +520,11 @@ class EspHomeScannerPool:
                 self._notify_handlers[(pkey, addr_int, ch.handle)] = lambda raw, n=cname: on_notify(n, raw)
                 await client.gatt_start_notify(addr_int, ch.handle, cccd_handle=ch.cccd_handle)
             on_connected(mtu, ver_str)
-            while not should_stop() and client.connected:
-                cmd = await next_cmd()
+            while not should_stop() and client.connected and not ble_disc_ev.is_set():
+                cmd = await _await_while_connected(next_cmd(), ble_disc_ev, client)
+                if cmd is _DISCONNECTED:
+                    reason = "BLE device disconnected" if ble_disc_ev.is_set() else "proxy disconnected"
+                    break
                 if cmd is None:
                     continue
                 if cmd.get("op") == "prov_disconnect":
@@ -448,19 +543,26 @@ class EspHomeScannerPool:
         except Exception as exc:
             reason = f"{type(exc).__name__}: {exc}"
         finally:
+            self._ble_disc_events.pop((pkey, addr_int), None)
             for cname in ("control", "secure_auth"):
                 ch = chars.get(cname)
                 if ch is not None:
                     self._notify_handlers.pop((pkey, addr_int, ch.handle), None)
-                    with contextlib.suppress(Exception):
-                        await finish_cleanup(client.gatt_stop_notify(addr_int, ch.handle, cccd_handle=ch.cccd_handle))
-            with contextlib.suppress(Exception):
-                await finish_cleanup(client.gatt_disconnect(addr_int))
+                    if not ble_disc_ev.is_set() and client.connected:
+                        with contextlib.suppress(Exception):
+                            await finish_cleanup(client.gatt_stop_notify(addr_int, ch.handle, cccd_handle=ch.cccd_handle))
+            if not ble_disc_ev.is_set() and client.connected:
+                with contextlib.suppress(Exception):
+                    await finish_cleanup(client.gatt_disconnect(addr_int))
         return reason
 
     async def close(self) -> None:
         self._stop = True
+        if self._stop_ev is not None:
+            self._stop_ev.set()
         self._wake()
+        for ev in list(self._ble_disc_events.values()):
+            ev.set()
         slots = list(self._slots.values())
         for s in slots:
             if s.task is not None:
@@ -470,3 +572,4 @@ class EspHomeScannerPool:
         elif slots:
             await finish_cleanup(asyncio.gather(*(s.client.close() for s in slots), return_exceptions=True))
         self._notify_handlers.clear()
+        self._ble_disc_events.clear()

@@ -234,6 +234,9 @@ def _session(
                 if idx < 0:
                     break
                 raw, buf = buf[:idx], buf[idx + 1 :]
+                if len(raw) > _MAX_BUF:
+                    log(f"frame over {_MAX_BUF} bytes; dropping")
+                    continue
                 msg = _decode_frame(raw)
                 if msg is not None:
                     try:

@@ -360,6 +360,8 @@ def _status_text(req: dict) -> str:
 
 
 def _valid_req_id(val: object) -> bool:
+    if isinstance(val, bool):
+        return False
     if isinstance(val, int) or isinstance(val, str):
         return True
     if isinstance(val, float):
@@ -375,6 +377,16 @@ def _encode(body: dict) -> bytes:
 
 class HelperSession:
     """One helper connection: answers RPCs. Bind uses send_line, not hello."""
+
+    __slots__ = (
+        "store",
+        "_bind",
+        "_bind_attempted",
+        "_cloud_connected",
+        "_prod_logged",
+        "_last_sec_sig",
+        "_bind_lock",
+    )
 
     def __init__(self, store: IdentityStore, bind=None):
         self.store = store
@@ -442,7 +454,14 @@ class HelperSession:
             and partner.strip().isdigit()
         )
         key_ok = isinstance(key, str) and bool(key.strip())
-        if uid_ok and key_ok:
+        has_creds = uid_ok and key_ok
+        if not has_creds:
+            try:
+                __getattr__("cloud_bind").resolve_credentials(self.store)
+                has_creds = True
+            except Exception:
+                has_creds = False
+        if has_creds:
             self._bind_attempted = True
             bind_fn = self._bind if self._bind is not None else __getattr__("cloud_bind").try_bind
             try:
@@ -625,11 +644,14 @@ def _read_json_line(
             if not chunk:
                 break
             buf = chunk if not buf else buf + chunk
-            if len(buf) > _MAX_LINE and b"\n" not in buf:
+            if b"\n" in buf:
+                if len(buf.split(b"\n", 1)[0]) > _MAX_LINE:
+                    peer_log(f"line over {_MAX_LINE} bytes; closing")
+                    return None
+                break
+            if len(buf) > _MAX_LINE:
                 peer_log(f"line over {_MAX_LINE} bytes; closing")
                 return None
-            if b"\n" in buf:
-                break
             # Vendor client sometimes writes one JSON object and holds the
             # socket without a trailing newline.
             raw = buf.strip()
@@ -647,6 +669,9 @@ def _read_json_line(
             except Exception:
                 pass
     raw = buf.split(b"\n", 1)[0].strip()
+    if len(raw) > _MAX_LINE:
+        peer_log(f"line over {_MAX_LINE} bytes; closing")
+        return None
     if not raw:
         return None
     try:

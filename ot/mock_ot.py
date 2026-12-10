@@ -36,6 +36,7 @@ import errno
 import json
 import os
 import re
+import selectors
 import signal
 import socket
 import socketserver
@@ -393,24 +394,67 @@ def _device_certs() -> tuple[str, str] | None:
 _JSON_DECODER = json.JSONDecoder()
 
 
+def _decode_json_at(buf: bytes, start: int) -> tuple[object, bytes]:
+    """Decode one JSON value starting at ``start`` and return ``(obj, rest)``."""
+    text = buf[start:].decode("utf-8", "surrogateescape")
+    obj, end = _JSON_DECODER.raw_decode(text)
+    consumed = start + (
+        end if text.isascii() else len(text[:end].encode("utf-8", "surrogateescape"))
+    )
+    return obj, buf[consumed:]
+
+
 def _take_request(buf: bytes) -> tuple[object | None, bytes, bytes | None]:
     """Pull one JSON value from a mixed helper-line / binary-MQTT buffer.
 
     Returns ``(obj, rest, None)`` on success, ``(None, rest, skipped)`` on a
     newline-terminated invalid line, or ``(None, buf, None)`` when incomplete.
     """
-    idx = buf.find(b"{")
-    if idx >= 0:
-        text = buf[idx:].decode("utf-8", "surrogateescape")
+    stripped_ws = buf.lstrip(b" \t\r\n")
+    if stripped_ws.startswith(b"["):
+        arr_idx = len(buf) - len(stripped_ws)
         try:
-            obj, end = _JSON_DECODER.raw_decode(text)
+            obj, rest = _decode_json_at(buf, arr_idx)
         except (ValueError, RecursionError):
-            nl = buf.find(b"\n", idx)
+            nl = buf.find(b"\n")
             if nl >= 0:
-                return None, buf[nl + 1 :], buf[idx:nl].strip()
+                raw = buf[:nl].strip()
+                return None, buf[nl + 1 :], raw
             return None, buf, None
-        consumed = idx + (end if text.isascii() else len(text[:end].encode("utf-8", "surrogateescape")))
-        return obj, buf[consumed:], None
+        return obj, rest, None
+
+    first_brace = buf.find(b"{")
+    if first_brace >= 0:
+        nl0 = buf.find(b"\n")
+        # Plain-text line ahead of '{' (e.g. "junk\n[{...}]\n" or "42\n{...}\n"):
+        # process the line first rather than skipping across it into a nested '{'.
+        if 0 <= nl0 < first_brace and not any(
+            b < 0x20 and b not in (9, 13) for b in buf[:nl0]
+        ):
+            raw, rest = buf.split(b"\n", 1)
+            raw = raw.strip()
+            if not raw:
+                return None, rest, b""
+            try:
+                obj = json.loads(raw.decode("utf-8", "replace"))
+            except (ValueError, RecursionError):
+                return None, rest, raw
+            return obj, rest, None
+
+        pos = first_brace
+        while pos >= 0:
+            try:
+                obj, rest = _decode_json_at(buf, pos)
+                return obj, rest, None
+            except (ValueError, RecursionError):
+                next_brace = buf.find(b"{", pos + 1)
+                nl = buf.find(b"\n", pos)
+                if next_brace >= 0 and (nl < 0 or next_brace < nl):
+                    pos = next_brace
+                    continue
+                if nl >= 0:
+                    return None, buf[nl + 1 :], buf[pos:nl].strip()
+                return None, buf, None
     if b"\n" not in buf:
         return None, buf, None
     raw, rest = buf.split(b"\n", 1)
@@ -596,61 +640,62 @@ class LineHandler(socketserver.StreamRequestHandler):
             if not chunk:
                 break
             buf = chunk if not buf else buf + chunk
-            while True:
-                req, buf, skipped = _take_request(buf)
-                if skipped is not None:
-                    if skipped:
-                        peer_log(
-                            f"bad json {_safe(skipped[:80].decode('utf-8', 'replace'))!r}"
-                        )
-                    continue
-                if req is None:
-                    break
-                # Echo trailing \n only when the peer sent newline-delimited JSON.
-                line_terminated = buf.startswith(b"\n")
-                if line_terminated:
-                    buf = buf[1:]
-                if not isinstance(req, dict):
-                    peer_log(f"not an object {_safe(type(req).__name__)}")
-                    continue
-                if not spoke:
-                    spoke = True
+            if b"}" in chunk or b"\n" in chunk:
+                while True:
+                    req, buf, skipped = _take_request(buf)
+                    if skipped is not None:
+                        if skipped:
+                            peer_log(
+                                f"bad json {_safe(skipped[:80].decode('utf-8', 'replace'))!r}"
+                            )
+                        continue
+                    if req is None:
+                        break
+                    # Echo trailing \n only when the peer sent newline-delimited JSON.
+                    line_terminated = buf.startswith(b"\n")
+                    if line_terminated:
+                        buf = buf[1:]
+                    if not isinstance(req, dict):
+                        peer_log(f"not an object {_safe(type(req).__name__)}")
+                        continue
+                    if not spoke:
+                        spoke = True
+                        try:
+                            self.request.settimeout(None)
+                        except OSError:
+                            pass
+                    peer_log(f"rx {_safe(req.get('method'))}")
                     try:
-                        self.request.settimeout(None)
+                        resp = reply_for(req)
+                    except Exception as exc:
+                        peer_log(
+                            f"reply error for {_safe(req.get('method'))!r}:"
+                            f" {type(exc).__name__}: {_safe(str(exc), 200)}"
+                        )
+                        resp = {"method": _method(req) or "unknown", "result": "error"}
+                        if req.get("id") is not None:
+                            resp["id"] = req["id"]
+                    if resp is None:
+                        continue
+                    # allow_nan=False prevents Infinity/NaN extensions from echoing to the peer.
+                    try:
+                        payload = json.dumps(resp, separators=(",", ":"), allow_nan=False)
+                    except (TypeError, ValueError, RecursionError) as exc:
+                        peer_log(
+                            f"cannot encode reply for {_safe(req.get('method'))!r}:"
+                            f" {type(exc).__name__}"
+                        )
+                        payload = json.dumps(
+                            {"method": _method(req) or "unknown", "result": "error"},
+                            allow_nan=False,
+                        )
+                    if line_terminated:
+                        payload += "\n"
+                    try:
+                        self.wfile.write(payload.encode("utf-8"))
+                        self.wfile.flush()
                     except OSError:
-                        pass
-                peer_log(f"rx {_safe(req.get('method'))}")
-                try:
-                    resp = reply_for(req)
-                except Exception as exc:
-                    peer_log(
-                        f"reply error for {_safe(req.get('method'))!r}:"
-                        f" {type(exc).__name__}: {_safe(str(exc), 200)}"
-                    )
-                    resp = {"method": _method(req) or "unknown", "result": "error"}
-                    if req.get("id") is not None:
-                        resp["id"] = req["id"]
-                if resp is None:
-                    continue
-                # allow_nan=False prevents Infinity/NaN extensions from echoing to the peer.
-                try:
-                    payload = json.dumps(resp, separators=(",", ":"), allow_nan=False)
-                except (TypeError, ValueError, RecursionError) as exc:
-                    peer_log(
-                        f"cannot encode reply for {_safe(req.get('method'))!r}:"
-                        f" {type(exc).__name__}"
-                    )
-                    payload = json.dumps(
-                        {"method": _method(req) or "unknown", "result": "error"},
-                        allow_nan=False,
-                    )
-                if line_terminated:
-                    payload += "\n"
-                try:
-                    self.wfile.write(payload.encode("utf-8"))
-                    self.wfile.flush()
-                except OSError:
-                    return
+                        return
             if len(buf) > _MAX_LINE:
                 peer_log(f"line over {_MAX_LINE} bytes from {peer}; closing")
                 _discard_unread(self.request)
@@ -745,6 +790,10 @@ def _unix_socket_alive(path: Path) -> bool:
     return True
 
 
+_WAKE_LOCK = threading.Lock()
+_UNIX_WAKE_FDS: dict[int, int] = {}
+
+
 def serve_unix(path: Path) -> tuple[socket.socket, Path] | None:
     try:
         mode = path.lstat().st_mode
@@ -771,22 +820,70 @@ def serve_unix(path: Path) -> tuple[socket.socket, Path] | None:
         sock.bind(str(path))
         sock.listen(8)
         os.chmod(path, 0o777)
+        sock.setblocking(False)
     except OSError as exc:
         log(f"stub socket {path} failed: {exc}")
         sock.close()
         return None
 
-    sock.settimeout(_STUB_ACCEPT_POLL)
+    try:
+        wake_r, wake_w = os.pipe()
+        os.set_blocking(wake_r, False)
+        os.set_blocking(wake_w, False)
+        sel = selectors.DefaultSelector()
+        sel.register(sock, selectors.EVENT_READ)
+        sel.register(wake_r, selectors.EVENT_READ)
+    except OSError as exc:
+        log(f"stub socket {path} selector failed: {exc}")
+        sock.close()
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return None
+
+    sock_id = id(sock)
+    with _WAKE_LOCK:
+        _UNIX_WAKE_FDS[sock_id] = wake_w
 
     def _accept() -> None:
-        while not _SHUTDOWN.is_set():
+        try:
+            while not _SHUTDOWN.is_set():
+                try:
+                    events = sel.select()
+                except OSError:
+                    break
+                woke = False
+                for key, _mask in events:
+                    if key.fd == wake_r:
+                        woke = True
+                        continue
+                    while True:
+                        try:
+                            conn, _ = sock.accept()
+                        except BlockingIOError:
+                            break
+                        except OSError:
+                            return
+                        conn.close()
+                if woke:
+                    break
+        finally:
+            with _WAKE_LOCK:
+                leftover_w = _UNIX_WAKE_FDS.pop(sock_id, None)
+            if leftover_w is not None:
+                try:
+                    os.close(leftover_w)
+                except OSError:
+                    pass
             try:
-                conn, _ = sock.accept()
-            except socket.timeout:
-                continue
+                sel.close()
+            except Exception:
+                pass
+            try:
+                os.close(wake_r)
             except OSError:
-                break
-            conn.close()
+                pass
 
     threading.Thread(target=_accept, name=path.name, daemon=True).start()
     log(f"stub socket {path}")
@@ -794,7 +891,18 @@ def serve_unix(path: Path) -> tuple[socket.socket, Path] | None:
 
 
 def close_unix(sock: socket.socket, path: Path | None = None) -> None:
-    """Wake the accept thread via shutdown(SHUT_RDWR), close the socket, and unlink `path`."""
+    """Wake the accept thread via pipe + shutdown(SHUT_RDWR), close the socket, and unlink `path`."""
+    with _WAKE_LOCK:
+        wake_w = _UNIX_WAKE_FDS.pop(id(sock), None)
+    if wake_w is not None:
+        try:
+            os.write(wake_w, b"\x00")
+        except OSError:
+            pass
+        try:
+            os.close(wake_w)
+        except OSError:
+            pass
     try:
         sock.shutdown(socket.SHUT_RDWR)
     except OSError:
@@ -873,16 +981,15 @@ def main(argv: list[str] | None = None) -> int:
         log(f"cannot create {cur_dir}: {exc}")
         raise SystemExit(1) from exc
     log(_identity_line())
-    _SHUTDOWN.clear()
     if threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGTERM, _request_shutdown)
         signal.signal(signal.SIGINT, _request_shutdown)
-    if _SHUTDOWN.is_set():
-        log("stop signal arrived before startup; not binding")
-        return
     servers: list[ThreadedTCP] = []
     stubs: list[tuple[socket.socket, Path] | None] = []
     try:
+        if _SHUTDOWN.is_set():
+            log("stop signal arrived before startup; not binding")
+            return 0
         servers.extend(serve_tcp(port) for port in PORTS)
         # Extend incrementally so a failure on a later stub still closes earlier ones.
         stubs.extend(serve_unix(EXTERNAL / name) for name in STUB_SOCKS)
@@ -899,6 +1006,7 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             sock, path = stub
             close_unix(sock, path)
+        _SHUTDOWN.clear()
         flush_all()
     return 0
 

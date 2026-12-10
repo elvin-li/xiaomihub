@@ -5543,6 +5543,20 @@ class DiscoverBridgeTests(unittest.TestCase):
         self.assertEqual(sites[0].args, [], "discover() is keyword-only")
         self.assertEqual([kw.arg for kw in sites[0].keywords], ["timeout"])
 
+    def test_load_returns_deep_copies_isolated_from_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "devices.json"
+            device_list.save({"devices": [{"did": "123", "name": "Light", "extra": {"k": "v"}}]}, path=p)
+            d1 = device_list.load(path=p)
+            d1["devices"][0]["name"] = "MUTATED"
+            d1["devices"][0]["extra"]["k"] = "POISON"
+            d1["devices"].clear()
+
+            d2 = device_list.load(path=p)
+            self.assertEqual(len(d2["devices"]), 1)
+            self.assertEqual(d2["devices"][0]["name"], "Light")
+            self.assertEqual(d2["devices"][0]["extra"]["k"], "v")
+
 
 if __name__ == "__main__":
     unittest.main()

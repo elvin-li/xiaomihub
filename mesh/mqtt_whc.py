@@ -41,6 +41,7 @@ import os
 import re
 import selectors
 import socket
+import ssl
 import struct
 import sys
 import threading
@@ -89,6 +90,7 @@ from mesh.tbus_netapi import (
 WHC_MQTT_PORT = 8883
 DEFAULT_HOST = "192.168.1.202"
 KEEPALIVE_S = 60
+PING_INTERVAL_S = 45.0
 DESCRIPTION_INTERVAL_S = 15.0
 DEFAULT_RECONNECT_S = 5.0
 MIN_RECONNECT_S = 0.0
@@ -132,6 +134,7 @@ _ETH_SPEED_MAX = 32
 CONNECT = 0x10
 CONNACK = 0x20
 PUBLISH = 0x30
+PUBACK = mqtt_wire.PUBACK
 SUBSCRIBE = 0x82
 SUBACK = 0x90
 PINGREQ = 0xC0
@@ -526,6 +529,7 @@ def parse_publish(packet: bytes) -> tuple[str, bytes]:
     return mqtt_wire.parse_publish(packet, max_packet=MAX_PACKET)
 
 
+encode_puback = mqtt_wire.build_puback
 encode_pingreq = mqtt_wire.encode_pingreq
 encode_disconnect = mqtt_wire.encode_disconnect
 
@@ -546,8 +550,11 @@ def parse_suback(packet: bytes) -> int:
         got = packet[0] if packet else 0
         raise RuntimeError(f"mqtt: expected SUBACK, got {got:#04x}")
     remaining, hlen = decode_remaining_length(packet)
-    if remaining < 3 or len(packet) < hlen + 3:
+    if remaining < 3 or len(packet) < hlen + remaining:
         raise RuntimeError("mqtt: short SUBACK")
+    for rc in packet[hlen + 2 : hlen + remaining]:
+        if rc >= 0x80:
+            raise RuntimeError(f"mqtt: SUBACK failure code {rc:#04x}")
     return struct.unpack("!H", packet[hlen : hlen + 2])[0]
 
 
@@ -793,6 +800,11 @@ def _on_incoming_publish(
         topic, payload = parse_publish(packet)
     except (ValueError, UnicodeDecodeError, struct.error):
         return
+    if ((packet[0] >> 1) & 0x03) == 1:
+        _rem, hlen = decode_remaining_length(packet)
+        pkt_id = mqtt_wire.parse_publish_packet_id(packet[0], packet[hlen:])
+        if pkt_id is not None:
+            sock.sendall(encode_puback(pkt_id))
     target_re = re_topic or re_identity_topic(identity)
     if topic != SUBSCRIBE_TOPIC and topic != target_re:
         return
@@ -823,6 +835,29 @@ def _usable_fileno(sock: object) -> bool:
         return isinstance(fd, int) and fd >= 0
     except (AttributeError, TypeError, ValueError, OSError):
         return False
+
+
+def _recv_available(sock, rbuf: bytearray, *, max_bytes: int = MAX_PACKET * 2) -> None:
+    """Drain ready socket bytes into `rbuf` without blocking for incomplete packets."""
+    setblocking = getattr(sock, "setblocking", None)
+    settimeout = getattr(sock, "settimeout", None)
+    if callable(setblocking):
+        setblocking(False)
+    try:
+        while len(rbuf) < max_bytes:
+            try:
+                chunk = sock.recv(8192)
+            except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                return
+            if not chunk:
+                raise ConnectionError("EOF" if not rbuf else "mqtt: truncated packet")
+            rbuf.extend(chunk)
+    finally:
+        if callable(settimeout):
+            try:
+                settimeout(POLL_S)
+            except OSError:
+                pass
 
 
 def run_session(
@@ -917,28 +952,79 @@ def run_session(
     wake = getattr(_WAKE_TLS, "wake", None)
     wr = wake.r if wake is not None else None
     if _usable_fileno(sock):
-        sel = selectors.DefaultSelector()
-        sel.register(sock, selectors.EVENT_READ)
-        if wr is not None:
-            sel.register(wr, selectors.EVENT_READ)
+        cand = selectors.DefaultSelector()
+        try:
+            cand.register(sock, selectors.EVENT_READ)
+        except (OSError, ValueError):
+            try:
+                cand.close()
+            except (OSError, ValueError):
+                pass
+        else:
+            sel = cand
+            if wr is not None:
+                try:
+                    sel.register(wr, selectors.EVENT_READ)
+                except (OSError, ValueError):
+                    wr = None
     pending_fn = getattr(sock, "pending", None)
+
+    def _dispatch_packet(pkt: bytes) -> bool:
+        """Handle one packet; return True on socket send error."""
+        nonlocal ping_sent_at
+        ping_sent_at = None
+        if (pkt[0] & 0xF0) == PUBLISH:
+            try:
+                _on_incoming_publish(
+                    sock,
+                    pkt,
+                    topics,
+                    identity,
+                    router_name=router_name,
+                    re_topic=re_topic,
+                    quire_frame=quire_frame,
+                )
+            except OSError:
+                return True
+        return False
+
+    def _drain_rbuf() -> bool:
+        """Parse all complete packets in `rbuf`; return True on error."""
+        while not stop.is_set():
+            try:
+                pkt = mqtt_wire.pop_buffered_packet(rbuf, max_packet=MAX_PACKET)
+            except (OSError, ValueError) as exc:
+                log(f"mqtt recv {type(exc).__name__}: {exc}")
+                return True
+            if pkt is None:
+                return False
+            if _dispatch_packet(pkt):
+                return True
+        return False
+
     try:
         while not stop.is_set():
+            if rbuf and (_drain_rbuf() or stop.is_set()):
+                break
             sock_ready = True
-            if sel is not None and not rbuf:
+            if sel is not None:
                 ssl_pending = pending_fn() if callable(pending_fn) else 0
                 if not ssl_pending:
                     now_sel = time.monotonic()
                     next_due = min(
                         last_desc + DESCRIPTION_INTERVAL_S,
-                        last_ping + KEEPALIVE_S,
+                        last_ping + PING_INTERVAL_S,
                         (ping_sent_at + 15.0) if ping_sent_at is not None else float("inf"),
                     )
                     wait_for = max(0.05, next_due - now_sel)
                     if wr is None:
                         wait_for = min(POLL_S, wait_for)
                     sock_ready = False
-                    for key, _mask in sel.select(timeout=wait_for):
+                    try:
+                        events = sel.select(timeout=wait_for)
+                    except (OSError, ValueError):
+                        break
+                    for key, _mask in events:
                         if wr is not None and key.fileobj is wr:
                             if wake is not None:
                                 wake.drain()
@@ -946,38 +1032,23 @@ def run_session(
                             sock_ready = True
                     if stop.is_set():
                         break
-            if sock_ready or rbuf:
+            if sock_ready:
                 sock_err = False
-                first_pkt = True
-                while not stop.is_set():
+                if sel is not None:
                     try:
-                        pkt = (
-                            read_packet(sock, idle=True, buf=rbuf)
-                            if first_pkt
-                            else mqtt_wire.pop_buffered_packet(rbuf, max_packet=MAX_PACKET)
-                        )
+                        _recv_available(sock, rbuf)
                     except (OSError, ValueError, TimeoutError) as exc:
                         log(f"mqtt recv {type(exc).__name__}: {exc}")
-                        sock_err = True
                         break
-                    first_pkt = False
-                    if pkt is None:
+                    sock_err = _drain_rbuf()
+                else:
+                    try:
+                        pkt = read_packet(sock, idle=True, buf=rbuf)
+                    except (OSError, ValueError, TimeoutError) as exc:
+                        log(f"mqtt recv {type(exc).__name__}: {exc}")
                         break
-                    ping_sent_at = None
-                    if (pkt[0] & 0xF0) == PUBLISH:
-                        try:
-                            _on_incoming_publish(
-                                sock,
-                                pkt,
-                                topics,
-                                identity,
-                                router_name=router_name,
-                                re_topic=re_topic,
-                                quire_frame=quire_frame,
-                            )
-                        except OSError:
-                            sock_err = True
-                            break
+                    if pkt is not None:
+                        sock_err = _dispatch_packet(pkt) or _drain_rbuf()
                 if sock_err or stop.is_set():
                     break
             now = time.monotonic()
@@ -991,7 +1062,7 @@ def run_session(
                 except OSError:
                     break
                 last_desc = now
-            if now - last_ping >= KEEPALIVE_S:
+            if now - last_ping >= PING_INTERVAL_S:
                 try:
                     sock.sendall(ping_frame)
                 except OSError:
@@ -1001,9 +1072,15 @@ def run_session(
                     ping_sent_at = now
     finally:
         if sel is not None:
+            for obj in (sock, wr):
+                if obj is not None:
+                    try:
+                        sel.unregister(obj)
+                    except (OSError, ValueError, KeyError):
+                        pass
             try:
                 sel.close()
-            except Exception:
+            except (OSError, ValueError):
                 pass
     _try_disconnect(sock)
     return 0

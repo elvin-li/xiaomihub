@@ -1,5 +1,5 @@
 name: "XiaomiHub (小米中枢备网关)"
-version: "0.4.5"
+version: "0.4.6"
 slug: "xiaomihub"
 description: "小米中枢备网关（纯原生侧车约 27MB / 完整去壳中枢约 95MB）：主备实时同步、故障接管、BLE/Mesh 2.0 与 HA MQTT 发现"
 url: "https://github.com/elvin-li/xiaomihub"
@@ -13,7 +13,7 @@ tmpfs: true
 startup: services
 boot: auto
 host_network: true
-webui: "http://[HOST]:[PORT:18086]"
+webui: "http://[HOST]:[PORT:18088]/identity"
 panel_icon: "mdi:router-wireless"
 map:
   - share:rw

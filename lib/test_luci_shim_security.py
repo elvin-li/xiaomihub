@@ -200,10 +200,16 @@ class BodyLimitTests(ShimServerTestCase):
         depth = 30000
         for _ in range(3):
             conn = self._conn()
-            conn.request("POST", "/api/save", b"{" + b'"a":{' * depth,
-                         {"Content-Type": "application/json"})
-            conn.getresponse().read()
-            conn.close()
+            try:
+                conn.request("POST", "/api/save", b"{" + b'"a":{' * depth,
+                             {"Content-Type": "application/json"})
+                conn.getresponse().read()
+            except (BrokenPipeError, ConnectionResetError):
+                # 150 KB exceeds MAX_BODY_BYTES, so the server may emit 413 and
+                # close the socket before client sendall finishes under load.
+                pass
+            finally:
+                conn.close()
         # An unauthenticated peer must not be able to leave the listener
         # worse off than it found it.
         conn = self._conn()

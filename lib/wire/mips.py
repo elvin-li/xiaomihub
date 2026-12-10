@@ -14,6 +14,7 @@ import sys
 _DC_SLOTS = {"slots": True} if sys.version_info >= (3, 10) else {}
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _PACKET_LIMIT_BYTES = 2 * 1024 * 1024
+_MAX_RET_TOPIC_LEN = 512
 _ST_TLV_HDR = struct.Struct("<IB")
 _ST_U32_LE = struct.Struct("<I")
 _ST_MSG_ID = struct.Struct("<IBI")
@@ -49,7 +50,7 @@ def pack_mips_message(
     return b"".join(parts)
 
 
-def unpack_mips_message(buf: bytes | memoryview) -> MipsMessage | None:
+def unpack_mips_message(buf: bytes | bytearray | memoryview) -> MipsMessage | None:
     """Unpack a `libmipssdk.so.1` binary TLV payload (`mips_message_unpack`)."""
     end = len(buf)
     if not end or end > _PACKET_LIMIT_BYTES:
@@ -77,8 +78,11 @@ def unpack_mips_message(buf: bytes | memoryview) -> MipsMessage | None:
             has_id = True
         elif tag == 1:
             raw_b = buf[val_start:pos] if is_bytes else bytes(buf[val_start:pos])
-            rt = raw_b.rstrip(b"\x00").decode("utf-8", "replace")
-            if 0 < len(rt) <= 512 and "#" not in rt and "+" not in rt and "\x00" not in rt:
+            raw_rt = raw_b.rstrip(b"\x00")
+            if len(raw_rt) > _MAX_RET_TOPIC_LEN:
+                return None
+            rt = raw_rt.decode("utf-8", "replace")
+            if rt and "#" not in rt and "+" not in rt and "\x00" not in rt:
                 reply_topic = rt
             else:
                 reply_topic = ""

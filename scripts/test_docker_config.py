@@ -160,6 +160,44 @@ class DockerConfigTests(unittest.TestCase):
                 hubconf.invalidate_cache()
             self.assertIn("CLOUD_OT=0\n", buf.getvalue())
 
+    def test_detect_lan_ip_skips_virtual_and_cgnat_prefers_real_lan(self):
+        with tempfile.TemporaryDirectory() as td:
+            route = Path(td) / "route"
+            route.write_text(
+                "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n"
+                "tailscale0\t00000000\t00000000\t0003\t0\t0\t5\t00000000\t0\t0\t0\n"
+                "wg0\t00000000\t00000000\t0003\t0\t0\t10\t00000000\t0\t0\t0\n"
+                "tun0\t00000000\t00000000\t0003\t0\t0\t20\t00000000\t0\t0\t0\n"
+                "docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n"
+                "br-1234\t000112AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n"
+                "eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n",
+                encoding="utf-8",
+            )
+            ips = {
+                "lo": "127.0.0.1",
+                "tailscale0": "100.88.12.34",
+                "wg0": "10.66.66.2",
+                "tun0": "10.8.0.6",
+                "docker0": "172.17.0.1",
+                "br-1234": "172.18.0.1",
+                "veth99a": "169.254.1.2",
+                "eth1": "100.64.0.9",
+                "eth0": "192.168.1.88",
+            }
+            self.assertEqual(docker_config.detect_lan_ip(route_path=route, iface_ips=ips), "192.168.1.88")
+
+    def test_detect_lan_ip_prefers_lower_metric_default_route_nic(self):
+        with tempfile.TemporaryDirectory() as td:
+            route = Path(td) / "route"
+            route.write_text(
+                "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n"
+                "eth0\t00000000\t0101A8C0\t0003\t0\t0\t200\t00000000\t0\t0\t0\n"
+                "enp3s0\t00000000\t0102A8C0\t0003\t0\t0\t50\t00000000\t0\t0\t0\n",
+                encoding="utf-8",
+            )
+            ips = {"eth0": "192.168.1.50", "enp3s0": "192.168.2.50"}
+            self.assertEqual(docker_config.detect_lan_ip(route_path=route, iface_ips=ips), "192.168.2.50")
+
 
 if __name__ == "__main__":
     unittest.main()

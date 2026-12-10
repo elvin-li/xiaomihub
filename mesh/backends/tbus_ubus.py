@@ -43,6 +43,10 @@ MAX_BLOB = 64 * 1024
 NETAPI_PATH = "netapi"
 NETAPI_METHOD_INIT = "init"
 
+_HDR_STRUCT = struct.Struct("<BBHI")
+_U32_STRUCT = struct.Struct(">I")
+_U16_STRUCT = struct.Struct(">H")
+
 
 def _pad4(length: int) -> int:
     return (BLOB_ALIGN - (length % BLOB_ALIGN)) % BLOB_ALIGN
@@ -237,7 +241,81 @@ def encode_msg(msg_type: int, seq: int, peer: int, inner: bytes = b"") -> bytes:
     if not 0 <= msg_type <= 0xFF:
         raise ValueError("msg_type out of range")
     blob = encode_blob_attr(UBUS_ATTR_UNSPEC, inner)
-    return struct.pack("<BBHI", 0, msg_type, seq & 0xFFFF, peer & 0xFFFFFFFF) + blob
+    return _HDR_STRUCT.pack(0, msg_type, seq & 0xFFFF, peer & 0xFFFFFFFF) + blob
+
+
+def encode_msg_with_blob(msg_type: int, seq: int, peer: int, blob: bytes) -> bytes:
+    """Pack ubus_msghdr in front of a precomputed UBUS_ATTR_UNSPEC blob."""
+    return _HDR_STRUCT.pack(0, msg_type, seq & 0xFFFF, peer & 0xFFFFFFFF) + blob
+
+
+def encode_blobmsg_strings(fields) -> bytes:
+    """Encode a mapping or `(name, value)` iterable as named blobmsg strings."""
+    if not fields:
+        return b""
+    items = fields.items() if isinstance(fields, dict) else fields
+    return b"".join(encode_blobmsg_string(name, value) for name, value in items)
+
+
+_STATUS_OK_BLOB = encode_blob_attr(
+    UBUS_ATTR_UNSPEC, encode_blob_u32(UBUS_ATTR_STATUS, UBUS_STATUS_OK)
+)
+_STATUS_NOT_FOUND_BLOB = encode_blob_attr(
+    UBUS_ATTR_UNSPEC, encode_blob_u32(UBUS_ATTR_STATUS, UBUS_STATUS_NOT_FOUND)
+)
+_EMPTY_DATA_ATTR = encode_blob_attr(UBUS_ATTR_DATA, b"")
+
+
+def encode_status_blob(status: int = UBUS_STATUS_OK, obj_id: int | None = None) -> bytes:
+    """Precompute outer blob wrapper for a STATUS message."""
+    if obj_id is None:
+        if status == UBUS_STATUS_OK:
+            return _STATUS_OK_BLOB
+        if status == UBUS_STATUS_NOT_FOUND:
+            return _STATUS_NOT_FOUND_BLOB
+    inner = encode_blob_u32(UBUS_ATTR_STATUS, status)
+    if obj_id is not None:
+        inner += encode_blob_u32(UBUS_ATTR_OBJID, obj_id)
+    return encode_blob_attr(UBUS_ATTR_UNSPEC, inner)
+
+
+def encode_lookup_reply_blob(
+    path: str,
+    obj_id: int,
+    methods: dict[str, dict[str, int]],
+    objtype: int | None = None,
+) -> bytes:
+    """Precompute outer blob wrapper for a LOOKUP result message."""
+    sig = b"".join(
+        encode_blobmsg_table(
+            name,
+            b"".join(encode_blobmsg_u32(key, typ) for key, typ in policy.items()),
+        )
+        for name, policy in methods.items()
+    )
+    if objtype is None:
+        objtype = 0
+        for b in sig:
+            objtype = (objtype * 33 + b) & 0xFFFFFFFF
+    inner = (
+        encode_blob_string(UBUS_ATTR_OBJPATH, path)
+        + encode_blob_u32(UBUS_ATTR_OBJID, obj_id)
+        + encode_blob_u32(UBUS_ATTR_OBJTYPE, objtype)
+        + encode_blob_attr(UBUS_ATTR_SIGNATURE, sig)
+    )
+    return encode_blob_attr(UBUS_ATTR_UNSPEC, inner)
+
+
+def encode_invoke_data_blob(obj_id: int, fields_blob: bytes = b"") -> bytes:
+    """Precompute outer blob wrapper for an INVOKE DATA reply."""
+    data_attr = (
+        encode_blob_attr(UBUS_ATTR_DATA, fields_blob)
+        if fields_blob
+        else _EMPTY_DATA_ATTR
+    )
+    return encode_blob_attr(
+        UBUS_ATTR_UNSPEC, encode_blob_u32(UBUS_ATTR_OBJID, obj_id) + data_attr
+    )
 
 
 def decode_msg(data: bytes) -> UbusMessage:
@@ -273,10 +351,7 @@ def encode_status(
     peer: int = 0,
 ) -> bytes:
     """STATUS. LOOKUP keeps peer=0; INVOKE replies use the object id."""
-    inner = encode_blob_u32(UBUS_ATTR_STATUS, status)
-    if obj_id is not None:
-        inner += encode_blob_u32(UBUS_ATTR_OBJID, obj_id)
-    return encode_msg(MSG_STATUS, seq, peer, inner)
+    return encode_msg_with_blob(MSG_STATUS, seq, peer, encode_status_blob(status, obj_id))
 
 
 def encode_lookup_request(path: str = NETAPI_PATH, seq: int = 1, peer: int = 0) -> bytes:
@@ -291,24 +366,9 @@ def encode_lookup_reply(
     methods: dict[str, dict[str, int]],
     objtype: int | None = None,
 ) -> bytes:
-    sig = b"".join(
-        encode_blobmsg_table(
-            name,
-            b"".join(encode_blobmsg_u32(key, typ) for key, typ in policy.items()),
-        )
-        for name, policy in methods.items()
+    return encode_msg_with_blob(
+        MSG_DATA, seq, 0, encode_lookup_reply_blob(path, obj_id, methods, objtype)
     )
-    if objtype is None:
-        objtype = 0
-        for b in sig:
-            objtype = (objtype * 33 + b) & 0xFFFFFFFF
-    inner = (
-        encode_blob_string(UBUS_ATTR_OBJPATH, path)
-        + encode_blob_u32(UBUS_ATTR_OBJID, obj_id)
-        + encode_blob_u32(UBUS_ATTR_OBJTYPE, objtype)
-        + encode_blob_attr(UBUS_ATTR_SIGNATURE, sig)
-    )
-    return encode_msg(MSG_DATA, seq, 0, inner)
 
 
 def encode_invoke_request(
@@ -338,24 +398,24 @@ def encode_invoke_data(
     """
     if peer is None:
         peer = obj_id
-    if not fields:
-        table = b""
-    else:
-        table = b"".join(
-            encode_blobmsg_string(name, value) for name, value in fields.items()
-        )
-    inner = encode_blob_u32(UBUS_ATTR_OBJID, obj_id) + encode_blob_attr(
-        UBUS_ATTR_DATA, table
-    )
-    return encode_msg(MSG_DATA, seq, peer, inner)
+    blob = encode_invoke_data_blob(obj_id, encode_blobmsg_strings(fields))
+    return encode_msg_with_blob(MSG_DATA, seq, peer, blob)
 
 
 def recvn(sock, n: int, *, deadline: float | None = None, budget: float | None = None) -> bytes:
     buf = bytearray()
     cur_deadline = deadline
+    set_to = getattr(sock, "settimeout", None)
     while len(buf) < n:
-        if cur_deadline is not None and time.monotonic() > cur_deadline:
-            raise TimeoutError("ubus message deadline exceeded")
+        if cur_deadline is not None:
+            rem = cur_deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("ubus message deadline exceeded")
+            if callable(set_to):
+                try:
+                    set_to(rem)
+                except OSError:
+                    pass
         chunk = sock.recv(n - len(buf))
         if not chunk:
             return bytes(buf)
@@ -368,32 +428,42 @@ def recvn(sock, n: int, *, deadline: float | None = None, budget: float | None =
 def read_message(sock, max_blob: int = MAX_BLOB, *, timeout: float | None = None) -> UbusMessage | None:
     """Read one framed message. None on clean EOF. ValueError on a bad peer."""
     eff_t = timeout
+    orig_t = None
+    get_to = getattr(sock, "gettimeout", None)
+    if callable(get_to):
+        try:
+            orig_t = get_to()
+        except OSError:
+            orig_t = None
     if eff_t is None:
-        get_to = getattr(sock, "gettimeout", None)
-        if callable(get_to):
-            try:
-                eff_t = get_to()
-            except OSError:
-                eff_t = None
+        eff_t = orig_t
     budget = eff_t if (eff_t is not None and eff_t > 0) else None
-    head = recvn(sock, HDR_LEN + BLOB_HDR_LEN, budget=budget)
-    if not head:
-        return None
-    if len(head) < HDR_LEN:
-        raise ValueError("short ubus header")
-    if len(head) < HDR_LEN + BLOB_HDR_LEN:
-        raise ValueError("short blob header")
-    length = struct.unpack_from(">I", head, HDR_LEN)[0] & 0xFFFFFF
-    if length < BLOB_HDR_LEN or length > max_blob:
-        raise ValueError("invalid blob length")
-    need = length - BLOB_HDR_LEN
-    pad = _pad4(length)
-    body_len = need + pad
     deadline = (time.monotonic() + budget) if budget is not None else None
-    raw_rest = recvn(sock, body_len, deadline=deadline) if body_len else b""
-    if len(raw_rest) < need:
-        raise ValueError("truncated blob")
-    if len(raw_rest) < body_len:
-        raise ValueError("truncated blob padding")
-    rest = raw_rest[:need]
-    return decode_msg(head + rest)
+    set_to = getattr(sock, "settimeout", None)
+    try:
+        head = recvn(sock, HDR_LEN + BLOB_HDR_LEN, deadline=deadline)
+        if not head:
+            return None
+        if len(head) < HDR_LEN:
+            raise ValueError("short ubus header")
+        if len(head) < HDR_LEN + BLOB_HDR_LEN:
+            raise ValueError("short blob header")
+        length = struct.unpack_from(">I", head, HDR_LEN)[0] & 0xFFFFFF
+        if length < BLOB_HDR_LEN or length > max_blob:
+            raise ValueError("invalid blob length")
+        need = length - BLOB_HDR_LEN
+        pad = _pad4(length)
+        body_len = need + pad
+        raw_rest = recvn(sock, body_len, deadline=deadline) if body_len else b""
+        if len(raw_rest) < need:
+            raise ValueError("truncated blob")
+        if len(raw_rest) < body_len:
+            raise ValueError("truncated blob padding")
+        rest = raw_rest[:need]
+        return decode_msg(head + rest)
+    finally:
+        if budget is not None and callable(set_to):
+            try:
+                set_to(orig_t)
+            except OSError:
+                pass
