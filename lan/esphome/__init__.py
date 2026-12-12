@@ -26,6 +26,7 @@ from .pool import (
     EspHomeProxyEntry,
     EspHomeScannerPool,
     ProxyCircuitBreaker,
+    ProxyHealth,
 )
 
 __all__ = [
@@ -47,6 +48,7 @@ __all__ = [
     "NoiseHandshake",
     "ParsedBleAdv",
     "ProxyCircuitBreaker",
+    "ProxyHealth",
     "decode_noise_psk",
     "mac_int_to_str",
     "mac_str_to_int",

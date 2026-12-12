@@ -40,6 +40,30 @@ class WireMipsTests(unittest.TestCase):
     def test_2mib_frame_cap(self) -> None:
         oversized = b"\x00" * ((2 * 1024 * 1024) + 1)
         self.assertIsNone(mips.unpack_mips_message(oversized))
+        self.assertIsNone(mips.unpack_mips_payload(oversized))
+
+    def test_unpack_mips_payload_matches_unpack_mips_message(self) -> None:
+        cases = [
+            mips.pack_mips_message(42, b'{"ok":true}', reply_topic="local/1/rpcReply", version="1.2"),
+            mips.pack_mips_message(0, b"", reply_topic=None, version=""),
+            mips.pack_mips_message(7, b"x", reply_topic="a" * 512),
+            mips.pack_mips_message(8, b"x", reply_topic="a" * 513),  # > 512B reply topic
+            b"",  # empty
+            b"\x01\x00\x00\x00",  # truncated TLV header
+            b"\x04\x00\x00\x00\x00\x01\x02",  # truncated TLV value
+            b"\x02\x00\x00\x00\x00\x01\x02",  # bad tag=0 length (2 != 4)
+            b"\x01\x00\x00\x00\x02a",  # missing tag=0 msg_id
+            b"\x00" * ((2 * 1024 * 1024) + 1),  # > 2 MiB
+        ]
+        for raw in cases:
+            for view in (raw, bytearray(raw), memoryview(raw)):
+                full = mips.unpack_mips_message(view)
+                fast = mips.unpack_mips_payload(view)
+                if full is None:
+                    self.assertIsNone(fast)
+                else:
+                    self.assertEqual(fast, (full.msg_id, full.payload))
+                    self.assertIs(type(fast[1]), bytes)
 
 
 class WireMdnsTests(unittest.TestCase):

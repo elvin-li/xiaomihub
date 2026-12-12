@@ -923,6 +923,7 @@ def save(payload: dict, path: Path | None = None, *, skip_unchanged: bool = Fals
         refuse_symlink=False,
         tmp_prefix=_TMP_PREFIX,
         tmp_suffix=".tmp",
+        skip_if_unchanged=skip_unchanged,
     )
     with _STORE_CACHE_LOCK:
         _STORE_CACHE.pop("store", None)

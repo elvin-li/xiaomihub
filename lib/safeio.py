@@ -15,6 +15,7 @@ import time
 _TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
 _FALSE_FLAGS = frozenset({"0", "false", "no", "off"})
 STALE_TMP_AGE_S = 3600.0
+_IDENTICAL_SHORT_CIRCUIT_LIMIT = 1024 * 1024
 
 
 def repo_root(default_root: Path) -> Path:
@@ -231,6 +232,57 @@ def mkstemp_sibling(
     raise FileExistsError(f"could not allocate temp file in {dstr}")
 
 
+def _matches_existing_nofollow(
+    path: Path,
+    data: bytes,
+    *,
+    mode: int | None,
+    sync: bool,
+) -> bool:
+    """Return True when ``path`` is a regular non-symlink holding exact ``data``."""
+    target_len = len(data)
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or st.st_size != target_len:
+        return False
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return False
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_size != target_len:
+            return False
+        chunks: list[bytes] = []
+        total = 0
+        while total < target_len:
+            chunk = os.read(fd, min(65536, target_len - total))
+            if not chunk:
+                return False
+            chunks.append(chunk)
+            total += len(chunk)
+        if os.read(fd, 1) != b"":
+            return False
+        if b"".join(chunks) != data:
+            return False
+        if mode is not None and stat.S_IMODE(fst.st_mode) != mode:
+            os.fchmod(fd, mode)
+        if sync:
+            os.fsync(fd)
+    except OSError:
+        return False
+    finally:
+        _close_quietly(fd)
+    return True
+
+
 def atomic_write_bytes(
     path: Path,
     data: bytes,
@@ -241,10 +293,17 @@ def atomic_write_bytes(
     refuse_symlink: bool = True,
     tmp_prefix: str | None = None,
     tmp_suffix: str = "",
+    skip_if_unchanged: bool = True,
 ) -> None:
     """Atomically write ``data`` to ``path`` via sibling temp file + ``os.replace``."""
     if refuse_symlink and path.is_symlink():
         raise OSError(f"refusing to write symlink: {path.name}")
+    if (
+        skip_if_unchanged
+        and len(data) <= _IDENTICAL_SHORT_CIRCUIT_LIMIT
+        and _matches_existing_nofollow(path, data, mode=mode, sync=sync)
+    ):
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     prefix = tmp_prefix if tmp_prefix is not None else ("." + path.name + ".")
     fd, tmp = mkstemp_sibling(path.parent, prefix=prefix, suffix=tmp_suffix)
@@ -281,6 +340,7 @@ def atomic_write_text(
     refuse_symlink: bool = True,
     tmp_prefix: str | None = None,
     tmp_suffix: str = "",
+    skip_if_unchanged: bool = True,
 ) -> None:
     """Atomically write UTF-8 text to ``path``."""
     atomic_write_bytes(
@@ -292,6 +352,7 @@ def atomic_write_text(
         refuse_symlink=refuse_symlink,
         tmp_prefix=tmp_prefix,
         tmp_suffix=tmp_suffix,
+        skip_if_unchanged=skip_if_unchanged,
     )
 
 
@@ -304,6 +365,7 @@ def atomic_write_json(
     fsync_parent: bool = False,
     refuse_symlink: bool = True,
     allow_nan: bool = False,
+    skip_if_unchanged: bool = True,
 ) -> None:
     """Serialize ``payload`` as compact JSON + newline and write atomically."""
     raw = (
@@ -316,6 +378,7 @@ def atomic_write_json(
         sync=sync,
         fsync_parent=fsync_parent,
         refuse_symlink=refuse_symlink,
+        skip_if_unchanged=skip_if_unchanged,
     )
 
 

@@ -13,6 +13,7 @@ Invariants:
 from __future__ import annotations
 
 import collections
+import functools
 import hashlib
 import json
 import os
@@ -444,25 +445,14 @@ def validate_and_merge(body: dict, *, cur: dict | None = None) -> dict:
     return out
 
 
-_DID_NODE_LOCK = threading.Lock()
-_DID_NODE_CACHE: dict[str, str] = {}
+@functools.lru_cache(maxsize=2048)
+def _node_id_for_did_clean(cleaned: str) -> str:
+    return f"xh_{hashlib.sha1(cleaned.encode('utf-8')).hexdigest()[:10]}"
 
 
 def node_id_for_did(did: str) -> str:
     """Return anonymized Home Assistant node ID (`xh_<10-hex>`) for DID."""
-    cleaned = did.strip()
-    cached = _DID_NODE_CACHE.get(cleaned)
-    if cached is not None:
-        return cached
-    nid = f"xh_{hashlib.sha1(cleaned.encode('utf-8')).hexdigest()[:10]}"
-    with _DID_NODE_LOCK:
-        existing = _DID_NODE_CACHE.get(cleaned)
-        if existing is not None:
-            return existing
-        if len(_DID_NODE_CACHE) >= 512:
-            _DID_NODE_CACHE.pop(next(iter(_DID_NODE_CACHE)), None)
-        _DID_NODE_CACHE[cleaned] = nid
-    return nid
+    return _node_id_for_did_clean(did.strip())
 
 
 # Standard Xiaomi MiBeacon v2-v5 + MIoT BLE Object EID decoder

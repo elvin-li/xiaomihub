@@ -153,10 +153,15 @@ def _enc_uvarint_into(n: int, out: bytearray) -> None:
     out.append(n)
 
 
-def dec_uvarint(buf: bytes | bytearray | memoryview, pos: int) -> tuple[int, int]:
+def dec_uvarint(
+    buf: bytes | bytearray | memoryview,
+    pos: int,
+    limit: int | None = None,
+) -> tuple[int, int]:
+    end = len(buf) if limit is None else limit
     n = shift = 0
     while True:
-        if pos >= len(buf):
+        if pos >= end:
             raise CodecError("truncated varint")
         b = buf[pos]
         pos += 1
@@ -185,67 +190,105 @@ def encode_value(v: Any) -> bytes:
 def _enc(v: Any, out: bytearray, depth: int) -> None:
     if depth > MAX_DEPTH:
         raise CodecError("value nested too deep")
-    if v is None:
-        out.append(T_NONE)
-    elif v is True:
-        out.append(T_TRUE)
-    elif v is False:
-        out.append(T_FALSE)
-    elif isinstance(v, int):
+    append = out.append
+    t = type(v)
+    if t is int:
         if 0 <= v <= _FIXINT_MAX:
-            out.append(T_FIXINT | v)
-        else:
-            if not -(1 << 63) <= v < (1 << 63):
-                raise CodecError("int out of 64-bit range")
-            out.append(T_INT)
-            _enc_uvarint_into(_zz(v), out)
-    elif isinstance(v, float):
-        out.append(T_FLOAT)
-        out += _F64.pack(v)
-    elif isinstance(v, str):
+            append(T_FIXINT | v)
+            return
+        if not -(1 << 63) <= v < (1 << 63):
+            raise CodecError("int out of 64-bit range")
+        append(T_INT)
+        _enc_uvarint_into(_zz(v), out)
+        return
+    if t is str:
         raw = v.encode("utf-8")
-        out.append(T_STR)
+        append(T_STR)
         n = len(raw)
         if n <= 0x7F:
-            out.append(n)
+            append(n)
         else:
             _enc_uvarint_into(n, out)
         out += raw
-    elif isinstance(v, (bytes, bytearray, memoryview)):
-        out.append(T_BYTES)
+        return
+    if v is True:
+        append(T_TRUE)
+        return
+    if v is False:
+        append(T_FALSE)
+        return
+    if t is float:
+        append(T_FLOAT)
+        out += _F64.pack(v)
+        return
+    if t is list or t is tuple:
+        n = len(v)
+        if n > MAX_ITEMS:
+            raise CodecError("list too long")
+        append(T_LIST)
+        if n <= 0x7F:
+            append(n)
+        else:
+            _enc_uvarint_into(n, out)
+        next_depth = depth + 1
+        for x in v:
+            _enc(x, out, next_depth)
+        return
+    if t is dict:
+        n = len(v)
+        if n > MAX_ITEMS:
+            raise CodecError("map too long")
+        append(T_MAP)
+        if n <= 0x7F:
+            append(n)
+        else:
+            _enc_uvarint_into(n, out)
+        next_depth = depth + 1
+        for k, x in v.items():
+            if type(k) is not str and not isinstance(k, str):
+                raise CodecError("map keys must be str")
+            _enc(k, out, next_depth)
+            _enc(x, out, next_depth)
+        return
+    if v is None:
+        append(T_NONE)
+        return
+    if t is bytes:
+        append(T_BYTES)
         n = len(v)
         if n <= 0x7F:
-            out.append(n)
+            append(n)
+        else:
+            _enc_uvarint_into(n, out)
+        out += v
+        return
+    # Subclass and buffer fallbacks (`bool` before `int`).
+    if isinstance(v, bool):
+        append(T_TRUE if v else T_FALSE)
+    elif isinstance(v, int):
+        _enc(int(v), out, depth)
+    elif isinstance(v, str):
+        _enc(str(v), out, depth)
+    elif isinstance(v, float):
+        _enc(float(v), out, depth)
+    elif isinstance(v, (bytes, bytearray, memoryview)):
+        append(T_BYTES)
+        n = len(v)
+        if n <= 0x7F:
+            append(n)
         else:
             _enc_uvarint_into(n, out)
         out += v
     elif isinstance(v, (list, tuple)):
-        n = len(v)
-        if n > MAX_ITEMS:
+        if len(v) > MAX_ITEMS:
             raise CodecError("list too long")
-        out.append(T_LIST)
-        if n <= 0x7F:
-            out.append(n)
-        else:
-            _enc_uvarint_into(n, out)
-        for x in v:
-            _enc(x, out, depth + 1)
+        _enc(list(v), out, depth)
     elif isinstance(v, dict):
-        n = len(v)
-        if n > MAX_ITEMS:
+        if len(v) > MAX_ITEMS:
             raise CodecError("map too long")
-        out.append(T_MAP)
-        if n <= 0x7F:
-            out.append(n)
-        else:
-            _enc_uvarint_into(n, out)
-        for k, x in v.items():
-            if not isinstance(k, str):
-                raise CodecError("map keys must be str")
-            _enc(k, out, depth + 1)
-            _enc(x, out, depth + 1)
+        _enc(dict(v), out, depth)
     else:
-        raise CodecError(f"cannot encode {type(v).__name__}")
+        raise CodecError(f"cannot encode {t.__name__}")
 
 
 def decode_value(buf: bytes | bytearray | memoryview) -> Any:
@@ -255,10 +298,15 @@ def decode_value(buf: bytes | bytearray | memoryview) -> Any:
     return v
 
 
-def _dec(buf: bytes | bytearray | memoryview, pos: int, depth: int) -> tuple[Any, int]:
+def _dec(
+    buf: bytes | bytearray | memoryview,
+    pos: int,
+    depth: int,
+    limit: int | None = None,
+) -> tuple[Any, int]:
     if depth > MAX_DEPTH:
         raise CodecError("value nested too deep")
-    blen = len(buf)
+    blen = len(buf) if limit is None else limit
     if pos >= blen:
         raise CodecError("truncated value")
     tag = buf[pos]
@@ -276,7 +324,7 @@ def _dec(buf: bytes | bytearray | memoryview, pos: int, depth: int) -> tuple[Any
             b0 = buf[pos]
             if b0 < 0x80:
                 return _unzz(b0), pos + 1
-        n, pos = dec_uvarint(buf, pos)
+        n, pos = dec_uvarint(buf, pos, blen)
         v = _unzz(n)
         if not (-(1 << 63) <= v < (1 << 63)):
             raise CodecError("int out of 64-bit range")
@@ -290,14 +338,16 @@ def _dec(buf: bytes | bytearray | memoryview, pos: int, depth: int) -> tuple[Any
             n = buf[pos]
             pos += 1
         else:
-            n, pos = dec_uvarint(buf, pos)
+            n, pos = dec_uvarint(buf, pos, blen)
         if pos + n > blen:
             raise CodecError("truncated string")
-        raw = bytes(buf[pos : pos + n])
+        end_str = pos + n
         if tag == T_BYTES:
-            return raw, pos + n
+            return (buf[pos:end_str] if type(buf) is bytes else bytes(buf[pos:end_str])), end_str
         try:
-            return raw.decode("utf-8"), pos + n
+            if isinstance(buf, (bytes, bytearray)):
+                return buf[pos:end_str].decode("utf-8"), end_str
+            return bytes(buf[pos:end_str]).decode("utf-8"), end_str
         except UnicodeDecodeError as exc:
             raise CodecError("invalid utf-8") from exc
     if tag == T_LIST:
@@ -305,27 +355,27 @@ def _dec(buf: bytes | bytearray | memoryview, pos: int, depth: int) -> tuple[Any
             n = buf[pos]
             pos += 1
         else:
-            n, pos = dec_uvarint(buf, pos)
+            n, pos = dec_uvarint(buf, pos, blen)
         if n > MAX_ITEMS or n > blen - pos:
             raise CodecError("list count too large")
         items = [None] * n
         for idx in range(n):
-            items[idx], pos = _dec(buf, pos, depth + 1)
+            items[idx], pos = _dec(buf, pos, depth + 1, blen)
         return items, pos
     if tag == T_MAP:
         if pos < blen and buf[pos] < 0x80:
             n = buf[pos]
             pos += 1
         else:
-            n, pos = dec_uvarint(buf, pos)
+            n, pos = dec_uvarint(buf, pos, blen)
         if n > MAX_ITEMS or 2 * n > blen - pos:
             raise CodecError("map count too large")
         d: dict[str, Any] = {}
         for _ in range(n):
-            k, pos = _dec(buf, pos, depth + 1)
+            k, pos = _dec(buf, pos, depth + 1, blen)
             if not isinstance(k, str):
                 raise CodecError("map key not str")
-            d[k], pos = _dec(buf, pos, depth + 1)
+            d[k], pos = _dec(buf, pos, depth + 1, blen)
         return d, pos
     raise CodecError(f"unknown tag 0x{tag:02x}")
 
@@ -437,20 +487,26 @@ def _encode_sub_snapshot(
     return head_body, b"".join(chunks)
 
 
-def decode_frame_inner(inner: bytes | bytearray | memoryview) -> tuple[int, int, Any]:
-    ilen = len(inner)
-    if not ilen:
+def decode_frame_inner(
+    inner: bytes | bytearray | memoryview,
+    pos: int = 0,
+    limit: int | None = None,
+) -> tuple[int, int, Any]:
+    end = len(inner) if limit is None else limit
+    if pos >= end:
         raise CodecError("empty frame")
-    ftype = inner[0]
-    if ilen > 1 and inner[1] < 0x80:
-        seq, pos = inner[1], 2
+    ftype = inner[pos]
+    pos += 1
+    if pos < end and inner[pos] < 0x80:
+        seq = inner[pos]
+        pos += 1
     else:
-        seq, pos = dec_uvarint(inner, 1)
-    if pos == ilen:
+        seq, pos = dec_uvarint(inner, pos, end)
+    if pos == end:
         body = None
     else:
-        body, end_pos = _dec(inner, pos, 0)
-        if end_pos != ilen:
+        body, end_pos = _dec(inner, pos, 0, end)
+        if end_pos != end:
             raise CodecError("trailing bytes after value")
     return ftype, seq, body
 
@@ -475,7 +531,6 @@ class FrameDecoder:
             src = data
         off = 0
         end = len(src)
-        mv = memoryview(src)
         while off < end:
             b0 = src[off]
             if b0 < 0x80:
@@ -486,21 +541,18 @@ class FrameDecoder:
                     n, pos = dec_uvarint(src, off)
                 except CodecError:
                     if end - off > 10:
-                        del mv
                         raise
                     break
             if n == 0 or n > self._max:
-                del mv
                 raise CodecError("bad frame length")
             if end - pos < n:
                 break
-            out.append(decode_frame_inner(mv[pos : pos + n]))
+            out.append(decode_frame_inner(src, pos, pos + n))
             off = pos + n
-        del mv
         if had_buf:
             if off:
                 del buf[:off]
-                if not buf and end > 65536:
+                if not buf and (end > 4096 or buf.__sizeof__() > 4096):
                     self._buf = bytearray()
         elif off < end:
             self._buf += data[off:]

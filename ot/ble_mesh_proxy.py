@@ -20,7 +20,6 @@ import re
 import struct
 import sys
 import time
-from collections import OrderedDict
 from dataclasses import dataclass, field
 from functools import lru_cache
 
@@ -89,6 +88,8 @@ _MAX_SAR_BYTES = 1024
 _MAX_SEG_SESSIONS = 32
 _SEG_TTL_S = 10.0
 _RAW_DEDUP_MAX = 512
+_IND_ACK_DEDUP_S = 0.8
+_IND_ACK_CACHE_MAX = 32
 _MAX_MESH_DEVS = 256
 _MAX_MESH_PRODS = 64
 _MAX_RULES_PER_PROD = 256
@@ -228,6 +229,7 @@ def sar_encode(msg_type: int, payload: bytes, mtu: int = 23) -> list[bytes]:
 
 
 _ST_BEACON_IV = struct.Struct(">I")
+_ST_SEG_HDR = struct.Struct(">I")
 _ST_U16_BE = struct.Struct(">H")
 _ST_HHI_BE = struct.Struct(">HHI")
 _ST_ACC_NONCE = struct.Struct(">BBBHHHI")
@@ -271,6 +273,9 @@ class ProxySarAssembler:
             self.reset()
             return mtype, body
         if sar == 0b01:
+            if len(body) > _MAX_SAR_BYTES:
+                self.reset()
+                return None
             self._msg_type = mtype
             self._buf.clear()
             self._buf.extend(body)
@@ -556,6 +561,7 @@ class UnprovMeshDevice:
     pb_type: int = 0  # 1 = PSK ADV, 2 = Secure GATT 0xFE95
     mesh_ver: int = 0
     last_seen: float = 0.0
+    was_known: bool = False
 
     @property
     def uuid_did(self) -> str:
@@ -1018,7 +1024,8 @@ class BleMeshProxyState:
         self.last_error: str = ""
         self._sar = ProxySarAssembler()
         self._segs: dict[tuple[int, int], _SegBuffer] = {}
-        self._raw_pdu_dedup: OrderedDict[bytes, None] = OrderedDict()
+        self._raw_pdu_dedup: dict[bytes, None] = {}
+        self._recent_ind_acks: dict[tuple[int, bytes], float] = {}
         # Device table: did <-> pri_address (elements indexed)
         self.devices_by_did: dict[str, MeshDevice] = {}
         self.devices_by_mac: dict[str, MeshDevice] = {}
@@ -1043,10 +1050,11 @@ class BleMeshProxyState:
         dev.last_values[key] = val
 
     def _next_seq(self) -> int:
-        val = self.seq & 0xFFFFFF
-        self.seq = (val + 1) & 0xFFFFFF
-        if self.seq == 0:
-            self.seq = 1
+        if self.seq > 0xFFFFFF:
+            self.last_error = "mesh seq exhausted; awaiting IV update"
+            return -1
+        val = self.seq if self.seq >= 1 else 1
+        self.seq = val + 1
         return val
 
     def next_tid(self) -> int:
@@ -1146,6 +1154,7 @@ class BleMeshProxyState:
         pb_type: int = 0,
         mesh_ver: int = 0,
         now: float,
+        was_known: bool = False,
     ) -> UnprovMeshDevice | None:
         """Record a passively scanned unprovisioned `0xFE95` Mesh device."""
         norm = mac.strip().upper()
@@ -1159,6 +1168,8 @@ class BleMeshProxyState:
             prev.pb_type = int(pb_type) & 0x03
             prev.mesh_ver = int(mesh_ver) & 0x0F
             prev.last_seen = now
+            if was_known:
+                prev.was_known = True
             return prev
         if len(self.unprov_devs) >= _MAX_UNPROV_DEVS:
             self.prune_unprov(now)
@@ -1172,6 +1183,7 @@ class BleMeshProxyState:
             pb_type=int(pb_type) & 0x03,
             mesh_ver=int(mesh_ver) & 0x0F,
             last_seen=now,
+            was_known=bool(was_known),
         )
         self.unprov_devs[norm] = entry
         return entry
@@ -1363,6 +1375,23 @@ class BleMeshProxyState:
         if chunks:
             self.cmds_sent += 1
         return chunks
+
+    def should_send_indication_ack(self, src_addr: int, raw_params: bytes, now: float) -> bool:
+        """Return True if `(src_addr, raw_params[:8])` was not ACKed within `_IND_ACK_DEDUP_S`."""
+        if not raw_params or not (1 <= src_addr <= 0x7FFF):
+            return False
+        cutoff = now - _IND_ACK_DEDUP_S
+        if self._recent_ind_acks:
+            expired = [k for k, ts in self._recent_ind_acks.items() if ts <= cutoff]
+            for k in expired:
+                self._recent_ind_acks.pop(k, None)
+        key = (src_addr, bytes(raw_params[:8]))
+        if key in self._recent_ind_acks:
+            return False
+        if len(self._recent_ind_acks) >= _IND_ACK_CACHE_MAX:
+            self._recent_ind_acks.pop(next(iter(self._recent_ind_acks)), None)
+        self._recent_ind_acks[key] = now
+        return True
 
     def build_indication_ack_tx(self, dst_addr: int, raw_params: bytes, *, mtu: int = 23) -> list[bytes]:
         """Build encrypted GATT Proxy SAR chunks for `OP_MIOT_INDICATION_ACK` (`0xCF 8F 03`)."""
@@ -1556,8 +1585,11 @@ class BleMeshProxyState:
         if watermark is not None and len(watermark) == 2:
             wm_iv = int(watermark[0]) & 0xFFFFFFFF
             wm_seq = int(watermark[1])
-            if wm_iv == self.iv_index and 0 < wm_seq < 0xFFFF00:
-                seeded = max(seeded, min(0xFFFF00, wm_seq + 64))
+            if wm_iv == self.iv_index and wm_seq > 0:
+                if wm_seq > 0xFFFFFF:
+                    seeded = 0x1000000
+                else:
+                    seeded = max(seeded, min(0xFFFFFF, wm_seq + 64))
         if seeded > self.seq:
             self.seq = seeded
         self.keys_ready = True
@@ -1577,6 +1609,9 @@ class BleMeshProxyState:
         """Build GATT Proxy Config PDU setting filter type to Blacklist (receive all)."""
         if not self.keys_ready:
             return []
+        seq = self._next_seq()
+        if seq < 0:
+            return []
         cfg_pdu = bytes([PROXY_CFG_SET_FILTER_TYPE, PROXY_FILTER_BLACKLIST])
         net_pdu = encrypt_network_pdu(
             nid=self.nid,
@@ -1585,7 +1620,7 @@ class BleMeshProxyState:
             iv_index=self.iv_index,
             ctl=True,
             ttl=0,
-            seq=self._next_seq(),
+            seq=seq,
             src=self.uni_address,
             dst=0x0000,
             transport_pdu=cfg_pdu,
@@ -1610,7 +1645,17 @@ class BleMeshProxyState:
         if not self.keys_ready or not access_payload or not (1 <= dst <= 0xFFFF):
             return []
         szmic_bit = 1 if aszmic else 0
+        enc_len = len(access_payload) + (8 if szmic_bit else 4)
+        is_unseg = not szmic_bit and enc_len <= 15
+        n_segs = 1 if is_unseg else (enc_len + 11) // 12
+        if n_segs > 32:
+            return []
+        if self.seq > 0xFFFFFF or (max(1, self.seq) + n_segs - 1) > 0xFFFFFF:
+            self.last_error = "mesh seq exhausted; awaiting IV update"
+            return []
         seq0 = self._next_seq()
+        if seq0 < 0:
+            return []
         enc_access = encrypt_access_payload(
             app_key=self.app_key,
             iv_index=self.iv_index,
@@ -1650,8 +1695,10 @@ class BleMeshProxyState:
         seq_zero = seq0 & 0x1FFF
         for seg_o, seg_body in enumerate(segs):
             seg_seq = seq0 if seg_o == 0 else self._next_seq()
+            if seg_seq < 0:
+                return []
             hdr24 = (szmic_bit << 23) | (seq_zero << 10) | ((seg_o & 0x1F) << 5) | (seg_n & 0x1F)
-            lt_pdu = bytes([0xC0 | (self.aid & 0x3F)]) + _pack_u24(hdr24) + seg_body
+            lt_pdu = _ST_SEG_HDR.pack(((0xC0 | (self.aid & 0x3F)) << 24) | hdr24) + seg_body
             net_pdu = encrypt_network_pdu(
                 nid=self.nid,
                 enc_key=self.enc_key,
@@ -1693,8 +1740,10 @@ class BleMeshProxyState:
                     return []
                 if self.iv_index <= beacon_iv <= self.iv_index + 42:
                     if beacon_iv > self.iv_index:
+                        self.seq = 1
                         self._raw_pdu_dedup.clear()
-                    self.iv_index = beacon_iv
+                        self._segs.clear()
+                        self.iv_index = beacon_iv
                     return [{"kind": "mesh_beacon", "iv_index": self.iv_index}]
             return []
 
@@ -1722,11 +1771,12 @@ class BleMeshProxyState:
             return []
         raw_key = bytes(payload)
         if raw_key in self._raw_pdu_dedup:
-            self._raw_pdu_dedup.move_to_end(raw_key)
+            self._raw_pdu_dedup.pop(raw_key, None)
+            self._raw_pdu_dedup[raw_key] = None
             return []
         self._raw_pdu_dedup[raw_key] = None
         if len(self._raw_pdu_dedup) > _RAW_DEDUP_MAX:
-            self._raw_pdu_dedup.popitem(last=False)
+            self._raw_pdu_dedup.pop(next(iter(self._raw_pdu_dedup)), None)
         dec = decrypt_network_pdu(
             raw_key,
             nid=self.nid,

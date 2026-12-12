@@ -87,6 +87,21 @@ class MiioLanFixesTests(unittest.TestCase):
         reply_obj = json.loads(orig_decrypt(tok, resp[32:]).rstrip(b"\x00").decode("utf-8"))
         self.assertEqual(reply_obj, {"id": 2, "result": ["ok"]})
 
+    def test_encrypt_decrypt_all_padding_lengths(self) -> None:
+        if not miio_lan.HAVE_AES:
+            self.skipTest("AES backend unavailable")
+        tok = bytes.fromhex("00112233445566778899aabbccddeeff")
+        for n in range(33):
+            pt = bytes(range(n))
+            ct = miio_lan.encrypt(tok, pt)
+            self.assertEqual(len(ct) % 16, 0)
+            self.assertEqual(miio_lan.decrypt(tok, ct), pt)
+        # Reject invalid PKCS#7 padding byte
+        enc = miio_lan.crypto(tok).encryptor()
+        invalid_pad = enc.update(b"A" * 15 + b"\x11") + enc.finalize()
+        with self.assertRaises(ValueError):
+            miio_lan.decrypt(tok, invalid_pad)
+
 
 if __name__ == "__main__":
     unittest.main()

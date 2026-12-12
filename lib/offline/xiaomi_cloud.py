@@ -44,6 +44,19 @@ if str(_LIB) not in sys.path:
 from offline import store
 import safeio
 
+try:
+    from cryptography.hazmat.decrepit.ciphers.algorithms import ARC4 as _ARC4  # type: ignore[import-not-found]
+    from cryptography.hazmat.primitives.ciphers import Cipher as _Cipher  # type: ignore[import-not-found]
+except ImportError:
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher as _Cipher  # type: ignore[import-not-found]
+        from cryptography.hazmat.primitives.ciphers.algorithms import ARC4 as _ARC4  # type: ignore[import-not-found]
+    except ImportError:
+        _ARC4 = None
+        _Cipher = None
+
+_DROP_ZEROS = b"\x00" * 1024
+
 _REGION_PREFIX = {
     "cn": "",
     "de": "de.",
@@ -327,7 +340,7 @@ class RC4:
     def __init__(self, key: bytes) -> None:
         if not key:
             raise ValueError("empty RC4 key")
-        s = list(range(256))
+        s = bytearray(range(256))
         j = 0
         klen = len(key)
         k = key if klen >= 256 else key * (256 // klen + 1)
@@ -390,6 +403,24 @@ def _rc4_stream(signed_nonce_b64: str) -> RC4:
     r = RC4(base64.b64decode(signed_nonce_b64))
     r.drop(1024)
     return r
+
+
+def _rc4_drop1024_crypt(key: bytes, data: bytes) -> bytes:
+    """Encrypt or decrypt ``data`` with RC4-drop1024 using C acceleration when available."""
+    if not key:
+        raise ValueError("empty RC4 key")
+    if not data:
+        return b""
+    if _ARC4 is not None and _Cipher is not None and (len(key) * 8) in _ARC4.key_sizes:
+        try:
+            enc = _Cipher(_ARC4(key), mode=None).encryptor()
+            enc.update(_DROP_ZEROS)
+            return enc.update(data)
+        except Exception:
+            pass
+    r = RC4(key)
+    r.drop(1024)
+    return r.crypt(data)
 
 
 def _paeth(a: int, b: int, c: int) -> int:
@@ -759,9 +790,10 @@ def start_qr_login(region: str = "cn", *, opener=None) -> dict:
 
 
 def _signed_nonce(ssecurity: str, nonce_b64: str) -> str:
-    sec_raw = base64.b64decode(ssecurity)
-    nonce_raw = base64.b64decode(nonce_b64)
-    return base64.b64encode(hashlib.sha256(sec_raw + nonce_raw).digest()).decode("ascii")
+    h = hashlib.sha256()
+    h.update(base64.b64decode(ssecurity))
+    h.update(base64.b64decode(nonce_b64))
+    return base64.b64encode(h.digest()).decode("ascii")
 
 
 def _gen_nonce_b64() -> str:
@@ -770,12 +802,18 @@ def _gen_nonce_b64() -> str:
 
 
 def _rc4_params_signature(method: str, uri: str, params: dict[str, str], signed_nonce: str) -> str:
-    parts = [method.upper(), uri]
+    h = hashlib.sha1()
+    h.update(method.upper().encode("utf-8"))
+    h.update(b"&")
+    h.update(uri.encode("utf-8"))
     for k, v in params.items():
-        parts.append(f"{k}={v}")
-    parts.append(signed_nonce)
-    raw = "&".join(parts).encode("utf-8")
-    return base64.b64encode(hashlib.sha1(raw).digest()).decode("ascii")
+        h.update(b"&")
+        h.update(k.encode("utf-8"))
+        h.update(b"=")
+        h.update(v.encode("utf-8"))
+    h.update(b"&")
+    h.update(signed_nonce.encode("utf-8"))
+    return base64.b64encode(h.digest()).decode("ascii")
 
 
 def _rc4_signed_post(
@@ -797,9 +835,9 @@ def _rc4_signed_post(
     data_json = json.dumps(payload_obj, separators=(",", ":"), ensure_ascii=False)
     params = {"data": data_json}
     params["rc4_hash__"] = _rc4_params_signature("POST", uri, params, snonce)
-    base_rc4 = _rc4_stream(snonce)
+    snonce_raw = base64.b64decode(snonce)
     enc_params: dict[str, str] = {
-        k: base64.b64encode(base_rc4.clone().crypt(v.encode("utf-8"))).decode("ascii")
+        k: base64.b64encode(_rc4_drop1024_crypt(snonce_raw, v.encode("utf-8"))).decode("ascii")
         for k, v in params.items()
     }
     enc_params["signature"] = _rc4_params_signature("POST", uri, enc_params, snonce)
@@ -831,7 +869,7 @@ def _rc4_signed_post(
         resp_text = resp_text[len("&&&START&&&") :].strip()
     if resp_text.startswith("{"):
         return json.loads(resp_text)
-    return _strip_xssi(base_rc4.crypt(base64.b64decode(resp_text)))
+    return _strip_xssi(_rc4_drop1024_crypt(snonce_raw, base64.b64decode(resp_text)))
 
 
 def sync_account_keys(

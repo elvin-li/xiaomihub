@@ -2,6 +2,24 @@
 
 记录本仓库面向用户的核心功能演进与修复摘要；加载项版本号对应 `xiaomihub/config.yaml` 中的 `version`。
 
+## 0.5.0 - 2026-12-12
+
+### Changed & Optimized (开启 `0.5.x`：吸收 `UniHome v0.3.1..v0.3.5+` 核心 I/O、ESPHome 集群、BLE Mesh 2.0 与配网加固)
+
+- **核心 I/O 减损、二进制协议零切片与云端加解密加速（`lib/`）**：
+  - `lib/safeio.py` 新增 1 MiB 以内 `_matches_existing_nofollow` 字节一致性短路（`O_NOFOLLOW | O_CLOEXEC` 校验常规文件并在必要时修复权限或执行 `fsync`），降低长期运行的闪存重复写损耗；`lib/device_list.py` 默认透传 `skip_if_unchanged=skip_unchanged` 保持原子替换契约；
+  - `lib/unihome_link.py` 支持 `dec_uvarint` / `_dec` / `decode_frame_inner` 与 `FrameDecoder.feed()` 在 `[pos, limit)` 原区间零切片解码，消除每帧 `memoryview` 切片开销，将排空 `_buf` 收缩阈值收紧至 4096 B，并按热路径重排 `_enc()` 类型分支；
+  - `lib/wire/mips.py` 新增 `unpack_mips_payload()` 无 `MipsMessage` 分配快路径与 `@lru_cache` 编码头缓存；`lib/ha_mqtt.py` 为 `node_id_for_did()` 启用 `@functools.lru_cache(maxsize=2048)`；
+  - `lib/offline/xiaomi_cloud.py` 将 `RC4` S-box 转为 `bytearray(range(256))`，新增线程安全 `_rc4_drop1024_crypt`（优先调用 `cryptography` C `ARC4`，不可用时回退纯 Python `RC4`），并将 `_signed_nonce` / `_rc4_params_signature` 升级为流式 `hashlib.update()`。
+- **ESPHome 代理集群、CoreBluetooth MAC 恢复与 LAN 通道（`lan/`）**：
+  - `lan/esphome/api.py` 模块级缓存 `ChaCha20Poly1305`，增加 2 字节 varint 快路径与零切片 AD 解析（直接跳过 `0x02 0x01 xx` flags），热路径优先分发原始广播与 GATT 通知，新增 `ble_connected_addrs`、`supports_ble_proxy`、`_peer_disconnecting` 断开竞态保护，并在 BLE 掉线时重抛 `gatt_start_notify` CCCD 异常；
+  - `lan/esphome/pool.py` 与 `lan/esphome/__init__.py` 新增 `ProxyHealth`、`cluster_roles()`（`12.0` 滞回与 `60s` 最小保持期）、`proxy_health_snapshot()` 与最多 2 节点的错峰协同 ADV 发包（`25 ms` 错峰、`150 ms` 宽限与取消清理）；隔离旧客户端过期回调、清理移除代理、跳过无蓝牙代理能力的 ESP8266 节点、清除重试前的旧 `ble_disc_ev` 与孤儿连接并清理被取消的 BLE 槽位，同时在 `run_prov_session` 中识别 `properties & 0x04` 无响应写特征；
+  - `lan/ble_scanner.py` 新增有界 `_uuid_mac` 缓存（上限 512）从带内嵌 MAC 的 `0xFE95` 帧恢复 macOS CoreBluetooth UUID 对应的真实 MAC，并在退出时清理 `seen_devices` 与等待取消的 `adv_tx_tasks`；`lan/central_secondary.py` 证书指纹纳入 `st_ino`；`lan/miio_lan.py` 预计算 `_PAD_BYTES` 消除每包填充字节分配。
+- **BLE Mesh 2.0 安全性、配网兼容与 MiBeacon 网关加固（`ot/`）**：
+  - `ot/ble_mesh_proxy.py` 在 `ProxySarAssembler.feed()` 复制前拦截超长首包，使用普通 `dict` 替代 `OrderedDict` 做原始 PDU 去重，预编译 `_ST_SEG_HDR` 打包分段头，拒绝同 IV Index 下 `SEQ` 回绕复用并在 `PROXY_MSG_BEACON` 推进 IV Index 时重置 `seq = 1`，新增 0.8s / 32 条 Indication ACK 去重，并为 `UnprovMeshDevice` 增加 `was_known` 标记；
+  - `ot/ble_gateway.py` 引入 `_SEQ_BLOCK_RESERVE = 256` 减少常规运行期 `mesh-seq.json` 写盘（`force=True` 仍落精确 `seq`），`_MAX_CACHED_DEVS` 优先淘汰无 `beaconkey` 设备，`decrypt_mibeacon()` 使用预编译 `_STRUCT_NONCE_V4` / `_STRUCT_NONCE_V2` 直接索引打包，接入 Indication ACK 0.8s 去重与已配网 Mesh 复位 `was_known` 标记，并以 `not (fctrl & 0x0100)` 防止已注册设备误判为未配网；
+  - `ot/ble_mesh_provision.py` 区分 `RDT_TYPE_DEV_SIGN = 0x04` 与 `RDT_TYPE_SERVER_SIGN = 0x08`（保留 `RDT_TYPE_SIGN` 别名），`wait_dev_sign` 同时兼容设备端签名类型 `0x04` 与 `0x08`。
+
 ## 0.4.6 - 2026-12-10
 
 ### Changed & Optimized (0.4.x 收口全域重构、跨项目优化吸收与控制台升级)

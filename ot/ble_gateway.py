@@ -94,6 +94,7 @@ _CONFIG_POLL_S = 15.0
 _STATUS_FLUSH_S = 30.0
 _COUNTER_STATUS_FLUSH_S = 120.0
 _MESH_CTL_RETRY_S = 30.0
+_SEQ_BLOCK_RESERVE = 256
 _MAC_RE = bmp._MAC_RE
 
 _SHUTDOWN = threading.Event()
@@ -237,8 +238,8 @@ _HEX_UPPER = tuple(f"{i:02X}" for i in range(256))
 _STRUCT_FCTRL = struct.Struct("<HHB")
 _STRUCT_U16LE = struct.Struct("<H")
 _STRUCT_TLV = struct.Struct("<HB")
-_STRUCT_NONCE4 = struct.Struct("<HB")
-_STRUCT_NONCE2 = struct.Struct("<HHB")
+_STRUCT_NONCE_V4 = struct.Struct("<6sH4B")
+_STRUCT_NONCE_V2 = struct.Struct("<HHB3B5s")
 _STRUCT_I16_LE = struct.Struct("<h")
 _STRUCT_I16_U16_LE = struct.Struct("<hH")
 _STRUCT_U32_LE = struct.Struct("<I")
@@ -419,6 +420,7 @@ def parse_mibeacon(raw: bytes, rssi: int = -70, fallback_mac: str = "") -> MiBea
                 return None
             pos += 2
 
+    registered = bool(fctrl & 0x0100)
     end = rlen
     mesh_info = 0
     pb_type = 0
@@ -429,7 +431,7 @@ def parse_mibeacon(raw: bytes, rssi: int = -70, fallback_mac: str = "") -> MiBea
         end -= 2
         pb_type = mesh_info & 0x0003
         mesh_ver = (mesh_info >> 4) & 0x000F
-        is_unprov = (mesh_info & 0xFFFC) == 0
+        is_unprov = (not registered) and (mesh_info & 0xFFFC) == 0
 
     rval = int(rssi)
     if rval >= 0 or rval < -127:
@@ -483,13 +485,13 @@ def decrypt_mibeacon(
             if aesccm is None:
                 return None
             _cipher = aesccm(key16, tag_length=4)
-        ext_cnt = payload[-7:-4]
+        c0, c1, c2 = payload[-7], payload[-6], payload[-5]
         eff_cnt = (
             full_cnt
             if full_cnt is not None
-            else (frame.frame_cnt | (ext_cnt[0] << 8) | (ext_cnt[1] << 16) | (ext_cnt[2] << 24))
+            else (frame.frame_cnt | (c0 << 8) | (c1 << 16) | (c2 << 24))
         )
-        nonce = frame.mac_le + _STRUCT_NONCE4.pack(frame.pdid, frame.frame_cnt) + ext_cnt
+        nonce = _STRUCT_NONCE_V4.pack(frame.mac_le, frame.pdid, frame.frame_cnt, c0, c1, c2)
         try:
             plain = _cipher.decrypt(nonce, payload[:-7] + payload[-4:], b"\x11")
             return plain, eff_cnt
@@ -499,13 +501,13 @@ def decrypt_mibeacon(
     if len(payload) < 5:
         return None
     key16 = _key16 if len(_key16) == 16 else expand_legacy_beaconkey(beaconkey)
-    ext_cnt = payload[-4:-1]
+    c0, c1, c2 = payload[-4], payload[-3], payload[-2]
     eff_cnt = (
         full_cnt
         if full_cnt is not None
-        else (frame.frame_cnt | (ext_cnt[0] << 8) | (ext_cnt[1] << 16) | (ext_cnt[2] << 24))
+        else (frame.frame_cnt | (c0 << 8) | (c1 << 16) | (c2 << 24))
     )
-    nonce = _STRUCT_NONCE2.pack(frame.frame_ctrl, frame.pdid, frame.frame_cnt) + ext_cnt + frame.mac_le[:5]
+    nonce = _STRUCT_NONCE_V2.pack(frame.frame_ctrl, frame.pdid, frame.frame_cnt, c0, c1, c2, frame.mac_le)
     plain = _ccm_keystream_xor(key16, nonce, payload[:-4])
     if plain is None:
         return None
@@ -907,6 +909,7 @@ class BleGatewayState:
         self.pending_scanner_ops: list[dict] = []
         self.seq_watermark_path: Path | None = None
         self._seq_persisted: tuple[int, int] | None = None
+        self._seq_reserved: int = 0
         self._last_unprov_prune: float = 0.0
         self._learned_ctl: dict | None = None
         self._learned_ble_devs: list[dict] = []
@@ -969,13 +972,22 @@ class BleGatewayState:
         p = self.seq_watermark_path
         if p is None or not self.mesh.keys_ready:
             return
-        cur = (self.mesh.iv_index & 0xFFFFFFFF, int(self.mesh.seq))
+        iv = self.mesh.iv_index & 0xFFFFFFFF
+        seq = int(self.mesh.seq)
         prev = self._seq_persisted
-        if not force and prev is not None and prev[0] == cur[0] and (cur[1] - prev[1]) < 32:
+        if not force:
+            if prev is not None and prev[0] == iv and (seq < self._seq_reserved or self._seq_reserved >= 0xFFFFFF):
+                return
+            target_seq = min(0xFFFFFF, seq + _SEQ_BLOCK_RESERVE) if seq <= 0xFFFFFF else seq
+        else:
+            target_seq = seq
+        if prev == (iv, target_seq):
+            self._seq_reserved = target_seq
             return
         try:
-            safeio.atomic_write_json(p, {"iv_index": cur[0], "seq": cur[1]}, mode=0o600, sync=False)
-            self._seq_persisted = cur
+            safeio.atomic_write_json(p, {"iv_index": iv, "seq": target_seq}, mode=0o600, sync=False)
+            self._seq_persisted = (iv, target_seq)
+            self._seq_reserved = target_seq
         except OSError:
             pass
 
@@ -986,6 +998,8 @@ class BleGatewayState:
             self.mesh.unprov_devs = saved_unprov
         self.prov.clear()
         self.proxy_mtu = 23
+        self._seq_persisted = None
+        self._seq_reserved = 0
         self.pending_proxy_tx.clear()
         self.pending_scanner_ops.clear()
         self.pending_cloud_rpcs.clear()
@@ -1180,7 +1194,7 @@ class BleGatewayState:
                     prev.last_keepalive = max(prev.last_keepalive, now)
                 else:
                     if len(self.authed) >= _MAX_CACHED_DEVS:
-                        oldest = min(self.authed, key=lambda k: self.authed[k].last_seen)
+                        oldest = min(self.authed, key=lambda k: (bool(self.authed[k].beaconkey), self.authed[k].last_seen))
                         self.authed.pop(oldest, None)
                     self.authed[mac] = AuthedDevice(
                         mac=mac,
@@ -2251,7 +2265,7 @@ class BleGatewayState:
                     prev.offline_s = dev_off
                 else:
                     if len(self.authed) >= _MAX_CACHED_DEVS:
-                        oldest = min(self.authed, key=lambda k: self.authed[k].last_seen)
+                        oldest = min(self.authed, key=lambda k: (bool(self.authed[k].beaconkey), self.authed[k].last_seen))
                         self.authed.pop(oldest, None)
                     self.authed[mac] = AuthedDevice(
                         mac=mac,
@@ -2350,6 +2364,7 @@ class BleGatewayState:
                     pb_type=frame.pb_type,
                     mesh_ver=frame.mesh_ver,
                     now=now,
+                    was_known=(mac in self.mesh.devices_by_mac),
                 )
             return out
 
@@ -2661,11 +2676,13 @@ class BleGatewayState:
                             raw_params = evt.get("_raw_params")
                             src_addr = evt.get("src")
                             if isinstance(raw_params, (bytes, bytearray)) and isinstance(src_addr, int):
-                                ack_chunks = self.mesh.build_indication_ack_tx(
-                                    src_addr, bytes(raw_params), mtu=self.proxy_mtu
-                                )
-                                if ack_chunks:
-                                    self.pending_proxy_tx.extend(ack_chunks)
+                                raw_b = bytes(raw_params)
+                                if self.mesh.should_send_indication_ack(src_addr, raw_b, now):
+                                    ack_chunks = self.mesh.build_indication_ack_tx(
+                                        src_addr, raw_b, mtu=self.proxy_mtu
+                                    )
+                                    if ack_chunks:
+                                        self.pending_proxy_tx.extend(ack_chunks)
                         if props:
                             self._satisfy_pending_gets(props)
                             self.mesh.events_sent += len(props)

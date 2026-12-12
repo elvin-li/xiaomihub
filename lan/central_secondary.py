@@ -746,7 +746,7 @@ def serve_forever(stop: threading.Event, root: Path | None = None) -> int:
         started_at = time.monotonic()
         moved = False
         try:
-            sig = tuple((p.stat().st_mtime_ns, p.stat().st_size) for p in (ca_crt, dev_crt, dev_key))
+            sig = tuple((p.stat().st_mtime_ns, p.stat().st_size, p.stat().st_ino) for p in (ca_crt, dev_crt, dev_key))
             if sig == cert_cache_sig and cert_cache_ctx is not None:
                 ctx = cert_cache_ctx
                 own_uid = cert_cache_uid

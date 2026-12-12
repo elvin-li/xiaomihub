@@ -221,6 +221,70 @@ class CentralSecondaryTests(unittest.TestCase):
             self.assertEqual(calls["n"], 2)
             self.assertEqual(wait_args, [])
 
+    def test_serve_forever_reloads_ssl_context_on_inode_change(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cdir = root / "data" / "local" / "central_service"
+            cdir.mkdir(parents=True)
+            for name in ("ca.crt", "device.crt", "device.key"):
+                (cdir / name).write_text("dummy\n", encoding="utf-8")
+
+            stop = threading.Event()
+            orig_wait = stop.wait
+            stop.wait = lambda _t=None: orig_wait(0.0)  # type: ignore[method-assign]
+
+            ino = {"val": 1001}
+            orig_stat = Path.stat
+
+            def _fake_stat(p: Path, *args, **kwargs):
+                st = orig_stat(p, *args, **kwargs)
+                if p.parent == cdir:
+                    return os.stat_result((
+                        st.st_mode,
+                        ino["val"],
+                        st.st_dev,
+                        st.st_nlink,
+                        st.st_uid,
+                        st.st_gid,
+                        st.st_size,
+                        st.st_atime,
+                        st.st_mtime,
+                        st.st_ctime,
+                    ))
+                return st
+
+            sess_calls = {"n": 0}
+
+            def _fake_run_session(*_a, **_kw):
+                sess_calls["n"] += 1
+                if sess_calls["n"] == 1:
+                    # Same mtime_ns and size, but different st_ino on next iteration
+                    ino["val"] = 2002
+                    return True
+                stop.set()
+                return False
+
+            ctx_calls = {"n": 0}
+
+            def _fake_make_ctx(*_a):
+                ctx_calls["n"] += 1
+                return object()
+
+            with (
+                mock.patch.dict(os.environ, {"XH_CENTRAL_CERT_DIR": str(cdir), "XH_OFFLINE": ""}, clear=False),
+                mock.patch.object(cs.lanplane, "open_gate", return_value=False),
+                mock.patch.object(cs.lanplane, "flag", return_value=False),
+                mock.patch.object(cs, "resolve_did", return_value="200000002"),
+                mock.patch.object(cs, "resolve_primary_endpoint", return_value=("192.0.2.10", 18883)),
+                mock.patch.object(cs, "make_ssl_context", side_effect=_fake_make_ctx),
+                mock.patch.object(cs, "_own_cert_uid", return_value=""),
+                mock.patch.object(cs, "run_session", side_effect=_fake_run_session),
+                mock.patch.object(Path, "stat", _fake_stat),
+            ):
+                cs.serve_forever(stop, root=root)
+            self.assertEqual(sess_calls["n"], 2)
+            self.assertEqual(ctx_calls["n"], 2)
+
     def test_native_mips_relay_forwards_bt_rpc_and_drops_control_topics(self):
         from wire import mips as mips_wire
         from wire import mqtt as mqtt_wire

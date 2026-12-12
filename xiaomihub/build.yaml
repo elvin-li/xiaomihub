@@ -1,4 +1,4 @@
 build_from:
-  aarch64: ghcr.io/elvin-li/xiaomihub-addon-aarch64:0.4.6
-  armv7: ghcr.io/elvin-li/xiaomihub-addon-armv7:0.4.6
-  amd64: ghcr.io/elvin-li/xiaomihub-addon-amd64:0.4.6
+  aarch64: ghcr.io/elvin-li/xiaomihub-addon-aarch64:0.5.0
+  armv7: ghcr.io/elvin-li/xiaomihub-addon-armv7:0.5.0
+  amd64: ghcr.io/elvin-li/xiaomihub-addon-amd64:0.5.0

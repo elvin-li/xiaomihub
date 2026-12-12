@@ -471,13 +471,16 @@ def crypto(tok: bytes):
     return cipher
 
 
+_PAD_BYTES = tuple(bytes([i]) * i for i in range(17))
+
+
 def decrypt(tok: bytes, blob: bytes) -> bytes:
     if not blob or len(blob) % 16:
         raise ValueError("ciphertext is not a whole number of AES blocks")
     dec = crypto(tok).decryptor()
     raw = dec.update(blob) + dec.finalize()
     pad = raw[-1]
-    if not 1 <= pad <= 16 or raw[-pad:] != bytes([pad]) * pad:
+    if not 1 <= pad <= 16 or raw[-pad:] != _PAD_BYTES[pad]:
         raise ValueError("bad PKCS#7 padding")
     return raw[:-pad]
 
@@ -485,7 +488,7 @@ def decrypt(tok: bytes, blob: bytes) -> bytes:
 def encrypt(tok: bytes, raw: bytes) -> bytes:
     pad = 16 - (len(raw) % 16)
     enc = crypto(tok).encryptor()
-    return enc.update(raw + bytes([pad]) * pad) + enc.finalize()
+    return enc.update(raw + _PAD_BYTES[pad]) + enc.finalize()
 
 
 def _persist_config_router(req: dict) -> None:

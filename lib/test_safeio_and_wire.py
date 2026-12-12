@@ -57,6 +57,53 @@ class SafeioTests(unittest.TestCase):
         self.assertIsNone(safeio.parse_bool("maybe"))
         self.assertIsNone(safeio.parse_bool(2))
 
+    def test_atomic_write_short_circuits_identical_and_enforces_mode_and_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            p = base / "state.json"
+            safeio.atomic_write_json(p, {"a": 1, "b": "x"}, mode=0o600)
+            st0 = os.lstat(p)
+
+            # Identical write preserves (st_ino, st_mtime_ns)
+            safeio.atomic_write_json(p, {"b": "x", "a": 1}, mode=0o600)
+            st1 = os.lstat(p)
+            self.assertEqual((st1.st_ino, st1.st_mtime_ns), (st0.st_ino, st0.st_mtime_ns))
+
+            # Identical text/bytes writes also short-circuit
+            raw = p.read_bytes()
+            safeio.atomic_write_text(p, raw.decode("utf-8"), mode=0o600)
+            st2 = os.lstat(p)
+            self.assertEqual((st2.st_ino, st2.st_mtime_ns), (st0.st_ino, st0.st_mtime_ns))
+
+            # Drifted mode is repaired without replacing the inode
+            if os.name == "posix":
+                os.chmod(p, 0o644)
+                self.assertEqual(os.stat(p).st_mode & 0o777, 0o644)
+                safeio.atomic_write_bytes(p, raw, mode=0o600)
+                st3 = os.lstat(p)
+                self.assertEqual(st3.st_mode & 0o777, 0o600)
+                self.assertEqual((st3.st_ino, st3.st_mtime_ns), (st0.st_ino, st0.st_mtime_ns))
+
+            # skip_if_unchanged=False forces atomic replacement (new inode on POSIX)
+            safeio.atomic_write_bytes(p, raw, mode=0o600, skip_if_unchanged=False)
+            st4 = os.lstat(p)
+            if os.name == "posix":
+                self.assertNotEqual(st4.st_ino, st0.st_ino)
+            self.assertEqual(p.read_bytes(), raw)
+
+            # Changed bytes replace atomically
+            safeio.atomic_write_bytes(p, b'{"a":2}\n', mode=0o600)
+            st5 = os.lstat(p)
+            if os.name == "posix":
+                self.assertNotEqual(st5.st_ino, st4.st_ino)
+            self.assertEqual(p.read_bytes(), b'{"a":2}\n')
+
+            # Symlink target with identical bytes is still refused
+            link = base / "link.json"
+            link.symlink_to(p)
+            with self.assertRaises(OSError):
+                safeio.atomic_write_bytes(link, b'{"a":2}\n', mode=0o600)
+
 
 class TcpSpliceTests(unittest.TestCase):
     def test_tune_socket_and_splice_transfer(self) -> None:

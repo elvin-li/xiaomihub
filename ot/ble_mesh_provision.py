@@ -40,8 +40,10 @@ RDT_ACK_LOST = 0x05
 # RDT payload data types for Mesh Secure Auth (verified from miio_bt 0x449660..0x44ae64)
 RDT_TYPE_DEV_CERT = 0x01
 RDT_TYPE_PUBKEY = 0x03
+RDT_TYPE_DEV_SIGN = 0x04
 RDT_TYPE_CLOUD_CERT = 0x07
-RDT_TYPE_SIGN = 0x08
+RDT_TYPE_SERVER_SIGN = 0x08
+RDT_TYPE_SIGN = RDT_TYPE_SERVER_SIGN
 RDT_TYPE_PROV_DATA = 0x09
 
 # Provisioning TLV tags (verified from mesh_secure_composer_provision_data 0x44abe4..0x44ad68)
@@ -606,7 +608,7 @@ class MeshProvisionManager:
                         },
                     }
                 )
-            elif rtype == RDT_TYPE_SIGN and sess.stage == "wait_dev_sign":
+            elif rtype in (RDT_TYPE_DEV_SIGN, RDT_TYPE_SERVER_SIGN) and sess.stage == "wait_dev_sign":
                 sess.dev_sign = payload
                 sess.stage = "wait_cloud_bind"
                 rid = next_id_fn()

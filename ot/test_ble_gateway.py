@@ -1892,6 +1892,279 @@ class Mesh2EnhancementsAndGatewayHardeningTests(unittest.TestCase):
             a.close()
             b.close()
 
+    def test_sar_oversized_first_segment_rejected_before_copy(self):
+        asm = bmp.ProxySarAssembler()
+        asm._msg_type = bmp.PROXY_MSG_NETWORK
+        asm._buf.extend(b"\x01\x02")
+        oversized = bytes([0x40 | bmp.PROXY_MSG_NETWORK]) + (b"\xaa" * (bmp._MAX_SAR_BYTES + 1))
+        self.assertIsNone(asm.feed(oversized))
+        self.assertIsNone(asm._msg_type)
+        self.assertEqual(len(asm._buf), 0)
+
+    @unittest.skipUnless(_HAS_CRYPTO, "cryptography not installed")
+    def test_seq_exhaustion_refuses_wrap_and_beacon_iv_advance_resets_seq(self):
+        gw, _node = self._make_mesh_pair()
+        # Multi-segment pre-check refuses TX without burning seq when spanning past 0xFFFFFF
+        gw.seq = 0xFFFFFF
+        long_access = bmp.OP_MIOT_EVENT + bytes([3, 4]) + bytes(range(14))
+        self.assertEqual(gw.build_mesh_access_tx(0x0050, long_access, mtu=69), [])
+        self.assertEqual(gw.seq, 0xFFFFFF)
+        self.assertEqual(gw.last_error, "mesh seq exhausted; awaiting IV update")
+
+        # Single-segment TX at 0xFFFFFF succeeds and advances seq to 0x1000000
+        self.assertTrue(gw.build_mesh_access_tx(0x0050, bmp.OP_GEN_ONOFF_GET, mtu=69))
+        self.assertEqual(gw.seq, 0x1000000)
+
+        # Next TX and Proxy filter blacklist refuse wrap-around
+        self.assertEqual(gw.build_mesh_access_tx(0x0050, bmp.OP_GEN_ONOFF_GET, mtu=69), [])
+        self.assertEqual(gw.build_proxy_set_filter_blacklist(mtu=69), [])
+        self.assertEqual(gw._next_seq(), -1)
+        self.assertEqual(gw.seq, 0x1000000)
+
+        # Secure Network Beacon with higher IV resets seq=1 and clears dedup/segments
+        gw._raw_pdu_dedup[b"\x01\x02"] = None
+        gw._segs[(0x0050, 1)] = bmp._SegBuffer(
+            src=0x0050, dst=0x0001, iv_index=gw.iv_index, seq_auth=1, aid=gw.aid, szmic=0, seg_n=1
+        )
+        next_iv = gw.iv_index + 1
+        beacon_body = bytes([0x00]) + gw.network_id + struct.pack(">I", next_iv)
+        auth = bmp.aes_cmac(gw.beacon_key, beacon_body)[:8]
+        beacon_pdu = bytes([0x01]) + beacon_body + auth
+        beacon_evts = gw.ingest_proxy_chunk(bytes([bmp.PROXY_MSG_BEACON]) + beacon_pdu)
+        self.assertEqual(beacon_evts, [{"kind": "mesh_beacon", "iv_index": next_iv}])
+        self.assertEqual(gw.iv_index, next_iv)
+        self.assertEqual(gw.seq, 1)
+        self.assertEqual(gw._raw_pdu_dedup, {})
+        self.assertEqual(gw._segs, {})
+        self.assertTrue(gw.build_mesh_access_tx(0x0050, bmp.OP_GEN_ONOFF_GET, mtu=69))
+
+        # Watermark stride near 0xFFFFFF clamps cleanly to 0xFFFFFF
+        gw_wm = bmp.BleMeshProxyState()
+        nk = "f7a2a44f8e8a8029064f173ddc1e2b00"
+        ak = "3216d1509884b533248541792b877f98"
+        ctl = {
+            "iv_index": "00000012",
+            "uni_address": 0x0001,
+            "primary_netkey": {"id": "0", "key": nk},
+            "ctl_appkey": {"id": "0", "key": ak},
+        }
+        self.assertTrue(gw_wm.load_ctl_info(ctl, seq_seed=1, watermark=(0x12, 0xFFFFF0)))
+        self.assertEqual(gw_wm.seq, 0xFFFFFF)
+
+    @unittest.skipUnless(_HAS_CRYPTO, "cryptography not installed")
+    def test_indication_ack_dedup_window_and_cache_cap(self):
+        gw_state = bg.BleGatewayState(local_did="100000001")
+        gw_state.mesh_enabled = True
+        ctl = {
+            "primary_netkey": {"key": "f7a2a44f8e8a8029064f173ddc1e2b00", "id": 0},
+            "ctl_appkey": {"key": "3216d1509884b533248541792b877f98", "id": 0},
+            "iv_index": 0,
+            "uni_address": 1,
+        }
+        self.assertTrue(gw_state.mesh.load_ctl_info(ctl, seq_seed=10))
+        gw_state.mesh.proxy_connected = True
+        gw_state.mesh.register_device(
+            {"did": "200000555", "mac": "AA:BB:CC:11:22:33", "pdid": 6657, "pri_address": 0x0120, "ele_num": 1},
+            now=10.0,
+        )
+        node = bmp.BleMeshProxyState()
+        self.assertTrue(node.load_ctl_info({**ctl, "uni_address": 0x0120}, seq_seed=50))
+        ind_params = bytes([2, 1, 1, 0, 0, 0, 0x2A, bmp.MIOT_TYPE_BOOL])
+
+        # First indication queues ACK; duplicate within 0.8s suppresses second ACK
+        for ch in node.build_mesh_access_tx(0x0001, bmp.OP_MIOT_INDICATION + ind_params, mtu=69):
+            gw_state.handle_scanner_proxy_msg({"op": "proxy_rx", "chunk": ch.hex()}, now=12.0, wall_ts=1700000012)
+        self.assertTrue(gw_state.pending_proxy_tx)
+        gw_state.pending_proxy_tx.clear()
+
+        for ch in node.build_mesh_access_tx(0x0001, bmp.OP_MIOT_INDICATION + ind_params, mtu=69):
+            gw_state.handle_scanner_proxy_msg({"op": "proxy_rx", "chunk": ch.hex()}, now=12.5, wall_ts=1700000012)
+        self.assertEqual(gw_state.pending_proxy_tx, [])
+
+        # After 0.8s expires, a new indication queues ACK again
+        for ch in node.build_mesh_access_tx(0x0001, bmp.OP_MIOT_INDICATION + ind_params, mtu=69):
+            gw_state.handle_scanner_proxy_msg({"op": "proxy_rx", "chunk": ch.hex()}, now=12.9, wall_ts=1700000013)
+        self.assertTrue(gw_state.pending_proxy_tx)
+
+        # Cache size stays bounded by _IND_ACK_CACHE_MAX
+        for i in range(40):
+            self.assertTrue(gw_state.mesh.should_send_indication_ack(0x0200 + i, ind_params, 20.0))
+        self.assertEqual(len(gw_state.mesh._recent_ind_acks), bmp._IND_ACK_CACHE_MAX)
+
+    def test_evict_unkeyed_passive_ble_before_keyed(self):
+        st = bg.BleGatewayState()
+        keyed_mac = "02:00:00:00:00:01"
+        unkeyed_mac = "02:00:00:00:00:02"
+        st.authed[keyed_mac] = bg.AuthedDevice(
+            mac=keyed_mac,
+            did="blt.3.keyed0",
+            pdid=2038,
+            beaconkey=b"\x11" * 16,
+            spec_supported=True,
+            expires_at=9999.0,
+            last_rssi=-60,
+            last_seen=1.0,  # oldest overall, but carries a key
+        )
+        st.authed[unkeyed_mac] = bg.AuthedDevice(
+            mac=unkeyed_mac,
+            did="blt.3.unkeyed",
+            pdid=2038,
+            beaconkey=b"",
+            spec_supported=True,
+            expires_at=9999.0,
+            last_rssi=-60,
+            last_seen=50.0,  # newer than keyed_mac, but unkeyed
+        )
+        for idx in range(2, bg._MAX_CACHED_DEVS):
+            mac = f"02:00:00:{(idx >> 8) & 0xFF:02X}:{idx & 0xFF:02X}:AA"
+            st.authed[mac] = bg.AuthedDevice(
+                mac=mac,
+                did=f"blt.3.d{idx}",
+                pdid=2038,
+                beaconkey=b"\x22" * 16,
+                spec_supported=True,
+                expires_at=9999.0,
+                last_rssi=-60,
+                last_seen=100.0 + idx,
+            )
+        self.assertEqual(len(st.authed), bg._MAX_CACHED_DEVS)
+
+        rid = st.next_id()
+        st._inflight[rid] = ("query_dev_list", 1)
+        st.handle_downlink(
+            {
+                "id": rid,
+                "result": {
+                    "authed_devs": [
+                        {
+                            "mac": "02:00:00:99:99:99",
+                            "did": "blt.3.new",
+                            "pdid": 2038,
+                            "beaconkey": ("33" * 16),
+                            "ttl": 600,
+                        }
+                    ]
+                },
+            },
+            now=500.0,
+            wall_ts=1700000500,
+        )
+        self.assertEqual(len(st.authed), bg._MAX_CACHED_DEVS)
+        self.assertIn(keyed_mac, st.authed)
+        self.assertNotIn(unkeyed_mac, st.authed)
+        self.assertIn("02:00:00:99:99:99", st.authed)
+
+    @unittest.skipUnless(_HAS_CRYPTO, "cryptography not installed")
+    def test_seq_block_reservation_reduces_writes_and_force_persists_exact_seq(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            wm = Path(td) / "ble-mesh-seq.json"
+            st = bg.BleGatewayState(local_did="100000001")
+            st.mesh_enabled = True
+            st.seq_watermark_path = wm
+            self.assertTrue(
+                st.mesh.load_ctl_info(
+                    {
+                        "primary_netkey": {"key": "f7a2a44f8e8a8029064f173ddc1e2b00", "id": 0},
+                        "ctl_appkey": {"key": "3216d1509884b533248541792b877f98", "id": 0},
+                        "iv_index": 5,
+                        "uni_address": 1,
+                    },
+                    seq_seed=100,
+                )
+            )
+            with mock.patch.object(bg.safeio, "atomic_write_json", wraps=bg.safeio.atomic_write_json) as spy_write:
+                # First non-forced save reserves a 256-SEQ block
+                st._save_seq_watermark()
+                self.assertEqual(spy_write.call_count, 1)
+                self.assertEqual(json.loads(wm.read_text())["seq"], 100 + bg._SEQ_BLOCK_RESERVE)
+                self.assertEqual(st._seq_reserved, 100 + bg._SEQ_BLOCK_RESERVE)
+
+                # Subsequent saves within the reserved block perform no disk writes
+                for seq_val in (101, 200, 100 + bg._SEQ_BLOCK_RESERVE - 1):
+                    st.mesh.seq = seq_val
+                    st._save_seq_watermark()
+                self.assertEqual(spy_write.call_count, 1)
+
+                # Reaching the reserved boundary triggers the next block reservation
+                st.mesh.seq = 100 + bg._SEQ_BLOCK_RESERVE
+                st._save_seq_watermark()
+                self.assertEqual(spy_write.call_count, 2)
+                self.assertEqual(json.loads(wm.read_text())["seq"], 100 + 2 * bg._SEQ_BLOCK_RESERVE)
+
+                # force=True writes the exact current seq
+                st.mesh.seq = 400
+                st._save_seq_watermark(force=True)
+                self.assertEqual(spy_write.call_count, 3)
+                self.assertEqual(json.loads(wm.read_text())["seq"], 400)
+                self.assertEqual(st._seq_reserved, 400)
+
+    def test_unprov_was_known_flag_for_factory_reset_mesh_device(self):
+        gw = bg.BleGatewayState(local_did="100000001")
+        gw.apply_config({"enabled": True, "mesh_enabled": True})
+        known_mac = "AA:BB:CC:DD:EE:41"
+        unknown_mac = "AA:BB:CC:DD:EE:42"
+        gw.mesh.register_device(
+            {"did": "200000041", "mac": known_mac, "pdid": 3169, "pri_address": 0x0041, "ele_num": 1},
+            now=10.0,
+        )
+
+        def _unprov_frame(mac: str):
+            mac_le = bytes(int(x, 16) for x in mac.split(":"))[::-1]
+            raw = struct.pack("<HHB", (5 << 12) | 0x0010 | 0x0020 | 0x0080, 3169, 2) + mac_le + b"\x08" + struct.pack("<H", 0x0002)
+            fr = bg.parse_mibeacon(raw, rssi=-58)
+            assert fr is not None and fr.is_mesh and fr.is_unprov
+            return fr
+
+        gw.ingest_frame(_unprov_frame(known_mac), now=11.0, wall_ts=1700000011)
+        gw.ingest_frame(_unprov_frame(unknown_mac), now=11.0, wall_ts=1700000011)
+        self.assertTrue(gw.mesh.unprov_devs[known_mac].was_known)
+        self.assertFalse(gw.mesh.unprov_devs[unknown_mac].was_known)
+
+        listed = gw.mesh.list_unprov(now=12.0)
+        self.assertEqual(len(listed), 2)
+        for item in listed:
+            self.assertEqual(set(item.keys()), {"did", "pdid", "mac", "rssi"})
+
+    def test_parse_mibeacon_registered_clears_unprov_and_rdt_dev_sign_accepted(self):
+        mac = "AA:BB:CC:DD:EE:43"
+        mac_le = bytes(int(x, 16) for x in mac.split(":"))[::-1]
+        raw_reg = struct.pack("<HHB", (5 << 12) | 0x0100 | 0x0010 | 0x0080, 3169, 3) + mac_le + struct.pack("<H", 0x0002)
+        fr = bg.parse_mibeacon(raw_reg, rssi=-55)
+        self.assertIsNotNone(fr)
+        assert fr is not None
+        self.assertTrue(fr.is_mesh)
+        self.assertFalse(fr.is_unprov)
+
+        # wait_dev_sign accepts RDT_TYPE_DEV_SIGN (0x04) in addition to RDT_TYPE_SERVER_SIGN (0x08)
+        mgr = bmprov.MeshProvisionManager()
+        target = bmprov.ProvTarget(mac=mac, pdid=3169)
+        mgr._active = bmprov._ActiveProvSession(target=target, started_at=10.0, step_at=10.0, stage="wait_dev_sign", did="200000043")
+        dev_rdt = bmprov.MibleRdtChannel(att_mtu=23)
+        sign_bytes = b"\xab" * 64
+        pkts = dev_rdt.start_send(bmprov.RDT_TYPE_DEV_SIGN, sign_bytes)
+        inflight = {}
+        cloud_rpcs = []
+        seq_id = iter(range(1, 20))
+        pending = list(pkts)
+        while pending:
+            pkt = pending.pop(0)
+            s_ops, c_rpcs = mgr.on_scanner_event(
+                {"op": "prov_notify", "char": "secure_auth", "data": pkt.hex()},
+                now=10.1,
+                next_id_fn=lambda: next(seq_id),
+                register_inflight_fn=lambda rid, k, m: inflight.__setitem__(rid, (k, m)),
+            )
+            cloud_rpcs.extend(c_rpcs)
+            for sop in s_ops:
+                if sop.get("op") == "prov_write" and sop.get("char") == "secure_auth":
+                    tx_more, _, _, _ = dev_rdt.feed(bytes.fromhex(sop["data"]))
+                    pending.extend(tx_more)
+        self.assertEqual(mgr._active.stage, "wait_cloud_bind")
+        self.assertEqual(mgr._active.dev_sign, sign_bytes)
+        self.assertTrue(any(r.get("method") == "_sync.ble_mesh_device_bind" for r in cloud_rpcs))
+
 
 if __name__ == "__main__":
     unittest.main()

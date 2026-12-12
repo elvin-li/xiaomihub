@@ -112,6 +112,95 @@ class TestUnihomeLinkCodec(unittest.TestCase):
             got.extend(dec.feed(bytes([b])))
         self.assertEqual(got, [(ul.PING, 7, None), (ul.PROPS, 0, [[0, 2, 1, True]])])
 
+    def test_frame_decoder_multiframe_bytes_bytearray_and_shrink_4k(self) -> None:
+        f1 = ul.encode_frame(ul.PROPS, 1, {"s": "hello", "b": b"\xaa\xbb", "n": 42})
+        f2 = ul.encode_frame(ul.PING, 200)
+        f3 = ul.encode_frame(ul.PONG, 201)
+        stream = f1 + f2 + f3
+
+        # Split across bytes and bytearray boundaries so both buffered and unbuffered paths decode
+        dec = ul.FrameDecoder()
+        got = dec.feed(stream[:5])
+        self.assertEqual(got, [])
+        got.extend(dec.feed(bytearray(stream[5:len(f1) + 1])))
+        got.extend(dec.feed(stream[len(f1) + 1:]))
+        self.assertEqual(
+            got,
+            [
+                (ul.PROPS, 1, {"s": "hello", "b": b"\xaa\xbb", "n": 42}),
+                (ul.PING, 200, None),
+                (ul.PONG, 201, None),
+            ],
+        )
+        self.assertIs(type(got[0][2]["b"]), bytes)
+
+        # >4096 B drained buffer shrinks back to fresh empty bytearray
+        big = ul.encode_frame(ul.PROPS, 9, {"blob": "x" * 5000})
+        self.assertGreater(len(big), 4096)
+        dec2 = ul.FrameDecoder()
+        self.assertEqual(dec2.feed(big[:2000]), [])
+        old_buf = dec2._buf
+        res = dec2.feed(big[2000:])
+        self.assertEqual(res, [(ul.PROPS, 9, {"blob": "x" * 5000})])
+        self.assertEqual(len(dec2._buf), 0)
+        self.assertIsNot(dec2._buf, old_buf)
+        self.assertLessEqual(dec2._buf.__sizeof__(), 4096)
+
+    def test_encode_decode_bool_int_subclass_str_dict_roundtrip(self) -> None:
+        class _SubInt(int):
+            pass
+
+        class _SubStr(str):
+            pass
+
+        class _SubDict(dict):
+            pass
+
+        payload = _SubDict(
+            {
+                "b_true": True,
+                "b_false": False,
+                "fix_int": 17,
+                "neg_int": -999999,
+                "sub_int": _SubInt(12345),
+                "sub_bool_int_zero": _SubInt(0),
+                "sub_bool_int_one": _SubInt(1),
+                _SubStr("sub_key"): _SubStr("值"),
+                "buf": bytearray(b"xyz"),
+            }
+        )
+        raw = ul.encode_value(payload)
+        decoded = ul.decode_value(raw)
+        self.assertEqual(
+            decoded,
+            {
+                "b_true": True,
+                "b_false": False,
+                "fix_int": 17,
+                "neg_int": -999999,
+                "sub_int": 12345,
+                "sub_bool_int_zero": 0,
+                "sub_bool_int_one": 1,
+                "sub_key": "值",
+                "buf": b"xyz",
+            },
+        )
+        self.assertIs(decoded["b_true"], True)
+        self.assertIs(decoded["b_false"], False)
+        self.assertIs(type(decoded["sub_bool_int_zero"]), int)
+        self.assertIs(type(decoded["sub_bool_int_one"]), int)
+        self.assertIs(type(decoded["buf"]), bytes)
+
+        # dec_uvarint and decode_frame_inner honor explicit limit
+        with self.assertRaises(ul.CodecError):
+            ul.dec_uvarint(b"\x80\x01", 0, 1)
+        frame = ul.encode_frame(ul.PROPS, 150, [1, "ok"])
+        n, hdr_len = ul.dec_uvarint(frame, 0)
+        self.assertEqual(
+            ul.decode_frame_inner(b"xx" + frame[hdr_len:] + b"yy", 2, 2 + n),
+            (ul.PROPS, 150, [1, "ok"]),
+        )
+
 
 class TestUnihomeLinkConfig(unittest.TestCase):
     def setUp(self) -> None:

@@ -181,49 +181,70 @@ class ParsedBleAdv:
         return bool(d and len(network_id) == 8 and len(d) >= 9 and d[0] == 0x00 and d[1:9] == network_id)
 
 
-def _has_relevant_ble_ad(mv: memoryview) -> bool:
-    pos = 0
-    n = len(mv)
+_CHACHA_CLS = None
+
+
+def _get_chacha_cls():
+    global _CHACHA_CLS
+    if _CHACHA_CLS is None:
+        from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+
+        _CHACHA_CLS = ChaCha20Poly1305
+    return _CHACHA_CLS
+
+
+def _has_relevant_ble_ad(buf: bytes | memoryview, start: int = 0, end: int | None = None) -> bool:
+    pos = start
+    n = len(buf) if end is None else end
+    if pos + 3 <= n and buf[pos] == 0x02 and buf[pos + 1] == 0x01:
+        pos += 3
     while pos < n:
-        length = mv[pos]
+        length = buf[pos]
         pos += 1
         if length == 0 or pos + length > n:
             break
-        ad_type = mv[pos]
+        ad_type = buf[pos]
         val_len = length - 1
         val_start = pos + 1
         pos += length
         if ad_type == 0x16 and val_len >= 2:
-            if _ST_U16_LE.unpack_from(mv, val_start)[0] in _RELEVANT_SVC_UUIDS:
+            if _ST_U16_LE.unpack_from(buf, val_start)[0] in _RELEVANT_SVC_UUIDS:
                 return True
         elif ad_type in (0x02, 0x03) and val_len >= 2:
             for off in range(0, val_len - 1, 2):
-                if _ST_U16_LE.unpack_from(mv, val_start + off)[0] in _MESH_SVC_UUIDS:
+                if _ST_U16_LE.unpack_from(buf, val_start + off)[0] in _MESH_SVC_UUIDS:
                     return True
     return False
 
 
-def _parse_ad_structures(mv: memoryview) -> tuple[dict[int, bytes], list[int], str]:
+def _parse_ad_structures(
+    buf: bytes | memoryview,
+    start: int = 0,
+    end: int | None = None,
+) -> tuple[dict[int, bytes], list[int], str]:
     svc16: dict[int, bytes] = {}
     uuids16: list[int] = []
     local_name = ""
-    pos = 0
-    n = len(mv)
+    pos = start
+    n = len(buf) if end is None else end
+    if pos + 3 <= n and buf[pos] == 0x02 and buf[pos + 1] == 0x01:
+        pos += 3
+    mv = buf if isinstance(buf, memoryview) else memoryview(buf)
     while pos < n:
-        length = mv[pos]
+        length = buf[pos]
         pos += 1
         if length == 0 or pos + length > n:
             break
-        ad_type = mv[pos]
+        ad_type = buf[pos]
         val_start = pos + 1
         val_len = length - 1
         val_end = pos + length
         pos = val_end
         if ad_type == 0x16 and val_len >= 2:
-            svc16[_ST_U16_LE.unpack_from(mv, val_start)[0]] = bytes(mv[val_start + 2 : val_end])
+            svc16[_ST_U16_LE.unpack_from(buf, val_start)[0]] = bytes(mv[val_start + 2 : val_end])
         elif ad_type in (0x02, 0x03) and val_len >= 2:
             for off in range(0, val_len - 1, 2):
-                u16 = _ST_U16_LE.unpack_from(mv, val_start + off)[0]
+                u16 = _ST_U16_LE.unpack_from(buf, val_start + off)[0]
                 if u16 not in uuids16:
                     uuids16.append(u16)
         elif ad_type in (0x08, 0x09) and not local_name and val_len > 0:
@@ -237,12 +258,14 @@ def parse_raw_ble_adv_fast(
     raw_ad: bytes | memoryview,
     *,
     address_type: int = 0,
+    start: int = 0,
+    end: int | None = None,
 ) -> ParsedBleAdv | None:
     """Fast-reject unrelated BLE ads before formatting MAC strings."""
-    mv = raw_ad if isinstance(raw_ad, memoryview) else memoryview(raw_ad)
-    if not mv or not _has_relevant_ble_ad(mv):
+    n = len(raw_ad) if end is None else end
+    if n <= start or not _has_relevant_ble_ad(raw_ad, start, n):
         return None
-    svc16, uuids16, local_name = _parse_ad_structures(mv)
+    svc16, uuids16, local_name = _parse_ad_structures(raw_ad, start, n)
     return ParsedBleAdv(
         mac=mac_int_to_str(address),
         rssi=int(rssi),
@@ -260,6 +283,8 @@ def parse_raw_ble_adv_fast(
 def pb_encode_varint(val: int) -> bytes:
     if 0 <= val < 128:
         return _SINGLE_BYTE_VARINTS[val]
+    if 128 <= val < 16384:
+        return bytes(((val & 0x7F) | 0x80, val >> 7))
     if val < 0:
         val &= 0xFFFFFFFFFFFFFFFF
     out = bytearray()
@@ -282,8 +307,14 @@ def pb_decode_varint(buf: bytes | memoryview, pos: int) -> tuple[int, int]:
     pos += 1
     if b < 0x80:
         return b, pos
-    result = b & 0x7F
-    shift = 7
+    if pos >= n:
+        raise ValueError("truncated protobuf varint")
+    b2 = buf[pos]
+    pos += 1
+    if b2 < 0x80:
+        return (b & 0x7F) | (b2 << 7), pos
+    result = (b & 0x7F) | ((b2 & 0x7F) << 7)
+    shift = 14
     while pos < n:
         b = buf[pos]
         pos += 1
@@ -413,10 +444,9 @@ class NoiseCipherState:
     _MAX_NONCE = (1 << 64) - 1
 
     def __init__(self, key: bytes | None = None) -> None:
-        from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
-
-        self._cls = ChaCha20Poly1305
-        self._aead = ChaCha20Poly1305(key) if key is not None else None
+        cls = _get_chacha_cls()
+        self._cls = cls
+        self._aead = cls(key) if key is not None else None
         self.n: int = 0
 
     def initialize_key(self, key: bytes) -> None:
@@ -657,33 +687,37 @@ def _parse_gatt_service(raw: bytes | memoryview) -> GattService:
     return GattService(uuid=_decode_esphome_uuid(uuids, short_uuid), handle=handle, characteristics=chars)
 
 
-def _parse_single_raw_adv(raw: bytes | memoryview) -> tuple[bool, ParsedBleAdv | None]:
+def _parse_single_raw_adv(
+    buf: bytes | memoryview,
+    start: int = 0,
+    end: int | None = None,
+) -> tuple[bool, ParsedBleAdv | None]:
     """Parse one ``BluetoothLERawAdvertisement`` message with inlined varint decode & fast-reject."""
-    mv = raw if isinstance(raw, memoryview) else memoryview(raw)
     addr = 0
     rssi = -75
     addr_type = 0
-    data_mv: memoryview | None = None
-    pos = 0
-    n = len(mv)
+    data_start = -1
+    data_end = 0
+    pos = start
+    n = len(buf) if end is None else end
     while pos < n:
-        b = mv[pos]
+        b = buf[pos]
         if b < 0x80:
             tag = b
             pos += 1
         else:
-            tag, pos = pb_decode_varint(mv, pos)
+            tag, pos = pb_decode_varint(buf, pos)
         fnum = tag >> 3
         wtype = tag & 0x07
         if wtype == 0:
             if pos >= n:
                 break
-            b = mv[pos]
+            b = buf[pos]
             if b < 0x80:
                 val = b
                 pos += 1
             else:
-                val, pos = pb_decode_varint(mv, pos)
+                val, pos = pb_decode_varint(buf, pos)
             if fnum == 1:
                 addr = val
             elif fnum == 2:
@@ -697,16 +731,17 @@ def _parse_single_raw_adv(raw: bytes | memoryview) -> tuple[bool, ParsedBleAdv |
         elif wtype == 2:
             if pos >= n:
                 break
-            b = mv[pos]
+            b = buf[pos]
             if b < 0x80:
                 length = b
                 pos += 1
             else:
-                length, pos = pb_decode_varint(mv, pos)
+                length, pos = pb_decode_varint(buf, pos)
             if pos + length > n:
                 break
             if fnum == 4:
-                data_mv = mv[pos : pos + length]
+                data_start = pos
+                data_end = pos + length
             pos += length
         elif wtype == 5:
             if pos + 4 > n:
@@ -716,9 +751,19 @@ def _parse_single_raw_adv(raw: bytes | memoryview) -> tuple[bool, ParsedBleAdv |
             break
     if addr == 0:
         return False, None
-    if data_mv is None:
+    if data_start < 0:
         return True, None
-    return True, parse_raw_ble_adv_fast(addr, rssi, data_mv, address_type=addr_type)
+    if not _has_relevant_ble_ad(buf, data_start, data_end):
+        return True, None
+    svc16, uuids16, local_name = _parse_ad_structures(buf, data_start, data_end)
+    return True, ParsedBleAdv(
+        mac=mac_int_to_str(addr),
+        rssi=int(rssi),
+        address_type=int(addr_type),
+        local_name=local_name,
+        service_data_16=svc16,
+        service_uuids_16=tuple(uuids16),
+    )
 
 
 _parse_raw_adv_msg = _parse_single_raw_adv
@@ -772,7 +817,9 @@ class EspHomeProxyClient:
         self._write_lock = asyncio.Lock()
         self._connected = False
         self._closing = False
+        self._peer_disconnecting = False
         self._disconnect_fired = False
+        self._ble_connected_addrs: set[int] = set()
 
         self.device_info = EspHomeDeviceInfo(name=self.name)
         self.services: dict[str, EspHomeServiceDef] = {}
@@ -819,6 +866,14 @@ class EspHomeProxyClient:
     def supports_adv_tx(self) -> bool:
         return "send_mesh_pdu" in self.services
 
+    @property
+    def supports_ble_proxy(self) -> bool:
+        return bool(self.device_info.bluetooth_proxy_feature_flags) or self.supports_adv_tx
+
+    @property
+    def ble_connected_addrs(self) -> frozenset[int]:
+        return frozenset(self._ble_connected_addrs)
+
     def _record_rtt(self, rtt_ms: float) -> None:
         sample = max(0.0, float(rtt_ms))
         self.rtt_ms = sample if self.rtt_ms is None else ((1.0 - _RTT_EWMA_ALPHA) * self.rtt_ms + _RTT_EWMA_ALPHA * sample)
@@ -862,7 +917,9 @@ class EspHomeProxyClient:
         if offline:
             raise EspHomeApiError(f"offline mode ({offline})")
         self._closing = False
+        self._peer_disconnecting = False
         self._disconnect_fired = False
+        self._ble_connected_addrs.clear()
         self.connections_free = 0
         self.connections_limit = 0
         self.connections_reported = False
@@ -1090,18 +1147,22 @@ class EspHomeProxyClient:
     async def _rx_loop(self) -> None:
         reason = "EOF"
         try:
-            while not self._closing:
+            while not self._closing and not self._peer_disconnecting:
                 msg_type, payload = await self._read_frame()
                 self._dispatch_message(msg_type, payload)
         except asyncio.CancelledError:
             reason = "cancelled"
         except Exception as exc:
-            reason = f"{type(exc).__name__}: {exc}"
-            self.last_error = type(exc).__name__
+            if not self._peer_disconnecting:
+                reason = f"{type(exc).__name__}: {exc}"
+                self.last_error = type(exc).__name__
         finally:
             self._connected = False
+            if self._peer_disconnecting:
+                reason = "peer requested disconnect"
             self._fail_pending(EspHomeApiError(f"{self.name} disconnected ({reason})"))
-            self._fire_disconnect(reason)
+            if not self._peer_disconnecting:
+                self._fire_disconnect(reason)
 
     def _ping_interval(self) -> float:
         ka = int(self.server_keepalive_interval or 0)
@@ -1142,22 +1203,6 @@ class EspHomeProxyClient:
         self._pending_list_services = None
 
     def _dispatch_message(self, msg_type: int, payload: bytes | memoryview) -> None:
-        if msg_type == MSG_PING_REQ:
-            self._spawn_bg(self._send_control_reply(MSG_PING_RESP, b""), name=f"esphome-pong-{self.name}")
-            return
-        if msg_type == MSG_DISCONNECT_REQ:
-            self._spawn_bg(
-                self._send_control_reply(MSG_DISCONNECT_RESP, b"", close_after=True),
-                name=f"esphome-disc-{self.name}",
-            )
-            return
-
-        if msg_type in self._pending_one:
-            fut = self._pending_one.pop(msg_type)
-            if not fut.done():
-                fut.set_result(bytes(payload))
-            return
-
         if msg_type == MSG_BLE_RAW_ADV_RESP:
             cb = self._on_raw_adv
             mv = payload if isinstance(payload, memoryview) else memoryview(payload)
@@ -1183,7 +1228,7 @@ class EspHomeProxyClient:
                     if pos + length > n:
                         break
                     if fnum == 1:
-                        has_addr, adv = _parse_single_raw_adv(mv[pos : pos + length])
+                        has_addr, adv = _parse_single_raw_adv(mv, pos, pos + length)
                         if has_addr:
                             self.adv_count += 1
                             if adv is not None and cb is not None:
@@ -1205,6 +1250,39 @@ class EspHomeProxyClient:
                     pos += 4
                 else:
                     break
+            return
+
+        if msg_type == MSG_BLE_GATT_NOTIFY_DATA_RESP:
+            if self._on_gatt_notify is None:
+                return
+            addr = handle = 0
+            data = b""
+            for fnum, wtype, val in _pb_iter_views(payload):
+                if fnum == 1 and wtype == 0:
+                    addr = int(val)  # type: ignore[arg-type]
+                elif fnum == 2 and wtype == 0:
+                    handle = int(val)  # type: ignore[arg-type]
+                elif fnum == 3 and wtype == 2:
+                    data = bytes(val)  # type: ignore[arg-type]
+            with contextlib.suppress(Exception):
+                self._on_gatt_notify(self.name, addr, handle, data)
+            return
+
+        if msg_type == MSG_PING_REQ:
+            self._spawn_bg(self._send_control_reply(MSG_PING_RESP, b""), name=f"esphome-pong-{self.name}")
+            return
+        if msg_type == MSG_DISCONNECT_REQ:
+            self._peer_disconnecting = True
+            self._spawn_bg(
+                self._send_control_reply(MSG_DISCONNECT_RESP, b"", close_after=True),
+                name=f"esphome-disc-{self.name}",
+            )
+            return
+
+        if msg_type in self._pending_one:
+            fut = self._pending_one.pop(msg_type)
+            if not fut.done():
+                fut.set_result(bytes(payload))
             return
 
         if msg_type == MSG_BLE_SCANNER_STATE_RESP:
@@ -1270,6 +1348,10 @@ class EspHomeProxyClient:
                     err = int(val)  # type: ignore[arg-type]
             if err:
                 self.last_ble_error = err
+            if connected:
+                self._ble_connected_addrs.add(addr)
+            else:
+                self._ble_connected_addrs.discard(addr)
             fut = self._pending_conn.get(addr)
             if fut is not None and not fut.done():
                 fut.set_result((bool(connected), mtu, err))
@@ -1365,21 +1447,6 @@ class EspHomeProxyClient:
                 if f is not None and not f.done():
                     f.set_exception(exc)
             return
-
-        if msg_type == MSG_BLE_GATT_NOTIFY_DATA_RESP:
-            if self._on_gatt_notify is None:
-                return
-            addr = handle = 0
-            data = b""
-            for fnum, wtype, val in _pb_iter_views(payload):
-                if fnum == 1 and wtype == 0:
-                    addr = int(val)  # type: ignore[arg-type]
-                elif fnum == 2 and wtype == 0:
-                    handle = int(val)  # type: ignore[arg-type]
-                elif fnum == 3 and wtype == 2:
-                    data = bytes(val)  # type: ignore[arg-type]
-            with contextlib.suppress(Exception):
-                self._on_gatt_notify(self.name, addr, handle, data)
 
     async def subscribe_ble_advertisements(self, *, raw: bool = True) -> None:
         self.subscription_confirmed = False
@@ -1545,8 +1612,11 @@ class EspHomeProxyClient:
             await self._send_msg(MSG_BLE_GATT_NOTIFY_REQ, pb)
             await asyncio.wait_for(fut, timeout=timeout)
             if cccd_handle:
-                with contextlib.suppress(Exception):
+                try:
                     await self.gatt_write_descriptor(address, cccd_handle, b"\x01\x00")
+                except Exception:
+                    if address not in self._ble_connected_addrs or not self._connected:
+                        raise
         finally:
             self._pending_notify.pop((address, handle), None)
 
@@ -1598,6 +1668,7 @@ class EspHomeProxyClient:
             return
         self._closing = True
         self._connected = False
+        self._ble_connected_addrs.clear()
         cur_task = asyncio.current_task()
         for t in (self._ping_task, self._sub_watchdog_task, self._rx_task, *tuple(self._bg_tasks)):
             if t is not None and t is not cur_task:

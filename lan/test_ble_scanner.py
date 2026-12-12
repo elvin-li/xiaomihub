@@ -154,6 +154,90 @@ class BleScannerTests(unittest.TestCase):
 
         _aio.run(_check_wake())
 
+    def test_corebluetooth_uuid_mac_fallback_recovery_and_cleanup(self) -> None:
+        import asyncio as _aio
+        import socket
+        import tempfile
+        import threading
+        import ble_config
+
+        cb_uuid = "11112222-3333-4444-5555-666677778888"
+        mac_le = bytes.fromhex("AA0000000002")
+        # Frame 1: contains embedded MAC (fctrl bit 0x0010 set)
+        f1 = struct.pack("<HHB", 0x0010, 2038, 1) + mac_le + b"\x0f\x00\x01\x01"
+        # Frame 2: omits embedded MAC (fctrl bit 0x0010 clear), new counter=2
+        f2 = struct.pack("<HHB", 0x0000, 2038, 2) + b"\x0f\x00\x01\x02"
+
+        class _Dev:
+            def __init__(self, address: str) -> None:
+                self.address = address
+                self.name = "mi-sensor"
+
+        class _Adv:
+            def __init__(self, raw: bytes) -> None:
+                self.service_data = {bs.FE95_SERVICE_UUID: raw}
+                self.rssi = -58
+                self.local_name = "mi-sensor"
+
+        class _FakeBackend:
+            def __init__(self) -> None:
+                self.seen_devices = {cb_uuid: ("dev", "adv")}
+
+        holder: dict = {}
+
+        class _FakeScanner:
+            def __init__(self, detection_callback) -> None:
+                self._cb = detection_callback
+                self._backend = _FakeBackend()
+                holder["scanner"] = self
+
+            async def __aenter__(self):
+                self._cb(_Dev(cb_uuid), _Adv(f1))
+                self._cb(_Dev(cb_uuid), _Adv(f2))
+                return self
+
+            async def __aexit__(self, *_exc):
+                return None
+
+        rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        rx.bind(("127.0.0.1", 0))
+        rx.setblocking(False)
+        tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        tx.setblocking(False)
+        stop = threading.Event()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                env = {"XH_BLE_CONFIG_PATH": str(Path(td) / "ble-gateway.json"), "XH_DATA_DIR": td}
+                with mock.patch.dict(os.environ, env):
+                    ble_config.save_config({"enabled": True, "mesh_enabled": False})
+
+                    async def _run_and_stop() -> None:
+                        t = _aio.create_task(
+                            bs._scan_once_with_sock(tx, stop, rx.getsockname(), ("127.0.0.1", 9), None, _FakeScanner)
+                        )
+                        await _aio.sleep(0.05)
+                        stop.set()
+                        await t
+
+                    with mock.patch.object(bs, "log", lambda _m: None), mock.patch.object(bs, "_scan_log", lambda _m: None):
+                        _aio.run(_run_and_stop())
+
+            packets: list[bytes] = []
+            while True:
+                try:
+                    packets.append(rx.recv(4096))
+                except BlockingIOError:
+                    break
+            self.assertEqual(len(packets), 2)
+            # Binary header: 0x95 0x01 <rssi:i8> <pdid:u16le> <mac:6B>
+            expected_mac_bytes = bytes.fromhex("0200000000AA")
+            self.assertEqual(packets[0][5:11], expected_mac_bytes)
+            self.assertEqual(packets[1][5:11], expected_mac_bytes)
+            self.assertEqual(holder["scanner"]._backend.seen_devices, {})
+        finally:
+            tx.close()
+            rx.close()
+
 
 if __name__ == "__main__":
     unittest.main()

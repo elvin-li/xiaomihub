@@ -349,6 +349,46 @@ class XiaomiCloudAndPasscodeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 xc.start_qr_login("cn")
 
+    def test_rc4_drop1024_parity_fallback_and_streaming_hashes(self):
+        import hashlib
+
+        # Parity across standard ARC4 key sizes (5, 16, 32 B) and non-ARC4 fallback size (12 B)
+        plain = b'{"did":"blt.3.demo","name":"\xe7\x81\xaf"}' * 20
+        for klen in (5, 12, 16, 32):
+            key = bytes((i * 17 + 3) & 0xFF for i in range(klen))
+            r = xc.RC4(key)
+            r.drop(1024)
+            expected = r.crypt(plain)
+            self.assertEqual(xc._rc4_drop1024_crypt(key, plain), expected)
+            self.assertEqual(xc._rc4_drop1024_crypt(key, expected), plain)
+            self.assertEqual(xc._rc4_drop1024_crypt(key, b""), b"")
+
+        # Pure-Python fallback produces identical output when cryptography ARC4 is unavailable
+        key32 = hashlib.sha256(b"test-snonce").digest()
+        with mock.patch.object(xc, "_ARC4", None), mock.patch.object(xc, "_Cipher", None):
+            ct_py = xc._rc4_drop1024_crypt(key32, plain)
+        self.assertEqual(ct_py, xc._rc4_drop1024_crypt(key32, plain))
+
+        # _signed_nonce and _rc4_params_signature match reference concatenated digests
+        ssec = base64.b64encode(b"0123456789abcdef").decode("ascii")
+        nonce = base64.b64encode(b"\x11\x22\x33\x44\x55\x66\x77\x88\x00\x01\x02\x03").decode("ascii")
+        expected_sn = base64.b64encode(
+            hashlib.sha256(base64.b64decode(ssec) + base64.b64decode(nonce)).digest()
+        ).decode("ascii")
+        self.assertEqual(xc._signed_nonce(ssec, nonce), expected_sn)
+
+        params = {"data": '{"a":1}', "rc4_hash__": "abc=="}
+        expected_sig = base64.b64encode(
+            hashlib.sha1(
+                f"POST&/v2/test&data={params['data']}&rc4_hash__=abc==&{expected_sn}".encode("utf-8")
+            ).digest()
+        ).decode("ascii")
+        self.assertEqual(xc._rc4_params_signature("post", "/v2/test", params, expected_sn), expected_sig)
+        self.assertEqual(
+            xc._rc4_params_signature("GET", "/v2/empty", {}, expected_sn),
+            base64.b64encode(hashlib.sha1(f"GET&/v2/empty&{expected_sn}".encode("utf-8")).digest()).decode("ascii"),
+        )
+
     def test_mocked_qr_login_and_sync_saves_keys(self):
         with tempfile.TemporaryDirectory() as td:
             bundle = Path(td) / "offline-keys.json"

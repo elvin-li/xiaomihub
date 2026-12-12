@@ -305,6 +305,15 @@ class HaMqttTests(unittest.TestCase):
         self.assertFalse(b.is_active())
         self.assertFalse(ha_mqtt.is_active())
 
+    def test_node_id_for_did_lru_cache(self):
+        ha_mqtt._node_id_for_did_clean.cache_clear()
+        nid1 = ha_mqtt.node_id_for_did(" 200000101 ")
+        nid2 = ha_mqtt.node_id_for_did("200000101")
+        self.assertEqual(nid1, nid2)
+        self.assertTrue(nid1.startswith("xh_"))
+        self.assertEqual(len(nid1), 13)
+        self.assertGreaterEqual(ha_mqtt._node_id_for_did_clean.cache_info().hits, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

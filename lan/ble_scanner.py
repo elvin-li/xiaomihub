@@ -73,6 +73,7 @@ _MAX_FE95_DEVS = 64
 _FE95_DEV_STALE_S = 120.0
 # Clear bleak's unbounded backend seen_devices map once it exceeds this cap.
 _SEEN_DEVICES_MAX = 256
+_MAX_UUID_MAC = 512
 
 
 def log(msg: str) -> None:
@@ -555,6 +556,8 @@ async def _scan_once_with_sock(
     proxies: dict[str, tuple[object, str, int, float]] = {}
     # real hardware MAC -> (BLEDevice, last_seen_monotonic) for macOS CoreBluetooth 0xFE95 GATT provisioning
     fe95_devices: dict[str, tuple[object, float]] = {}
+    # CoreBluetooth peripheral UUID -> hardware MAC recovered from earlier 0xFE95 frames
+    _uuid_mac: dict[str, str] = {}
     tx_queue: asyncio.Queue[list[bytes]] = asyncio.Queue(maxsize=64)
     rx_queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=128)
     prov_cmd_queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=64)
@@ -593,6 +596,13 @@ async def _scan_once_with_sock(
     add_cfg_listener = getattr(ble_config, "add_change_listener", None)
     unsub_cfg = add_cfg_listener(_wake_from_thread) if callable(add_cfg_listener) else None
 
+    def _cache_uuid_mac(raw_addr: str, hw_mac: str) -> None:
+        if raw_addr in _uuid_mac:
+            _uuid_mac.pop(raw_addr, None)
+        elif len(_uuid_mac) >= _MAX_UUID_MAC:
+            _uuid_mac.pop(next(iter(_uuid_mac)), None)
+        _uuid_mac[raw_addr] = hw_mac
+
     def _ingest_adv_bytes(
         addr: str,
         rval: int,
@@ -607,18 +617,28 @@ async def _scan_once_with_sock(
         # Layer 1 + Mesh discovery: passive 0xFE95 MiBeacon forwarding
         if fe95_raw is not None:
             prov_on = bool(cfg["mesh_enabled"] and cfg.get("mesh_prov_enabled"))
+            is_non_mac_addr = bool(addr and (len(addr) != 17 or addr.count(":") != 5))
             if not prov_on and rval < int(cfg.get("rssi_min", -92)):
                 fe95_raw = None
             elif not prov_on and 11 <= len(fe95_raw) <= 256 and (fe95_raw[0] & 0x10):
+                if is_non_mac_addr and addr not in _uuid_mac:
+                    b5, b4, b3, b2, b1, b0 = fe95_raw[5:11]
+                    _cache_uuid_mac(
+                        addr,
+                        f"{_HEX_UPPER[b0]}:{_HEX_UPPER[b1]}:{_HEX_UPPER[b2]}:{_HEX_UPPER[b3]}:{_HEX_UPPER[b4]}:{_HEX_UPPER[b5]}",
+                    )
                 now = time.monotonic()
                 if not dedup.allow(fe95_raw[5:11], fe95_raw[4], now):  # type: ignore[arg-type]
                     fe95_raw = None
             if fe95_raw is not None:
-                parsed = _parse_mibeacon_raw(fe95_raw, fallback_mac=addr)
+                fb_mac = _uuid_mac.get(addr, addr) if is_non_mac_addr else addr
+                parsed = _parse_mibeacon_raw(fe95_raw, fallback_mac=fb_mac)
                 if parsed is not None:
                     if now is None:
                         now = time.monotonic()
                     mac, pdid, cnt, raw_bytes = parsed
+                    if is_non_mac_addr and (fe95_raw[0] & 0x10):
+                        _cache_uuid_mac(addr, mac)
                     if prov_on:
                         if len(fe95_devices) >= _MAX_FE95_DEVS and mac not in fe95_devices:
                             oldest_m = min(fe95_devices, key=lambda k: fe95_devices[k][1])
@@ -1170,6 +1190,7 @@ async def _scan_once_with_sock(
             mesh_state["proxy_rssi"] = 0
             proxies.clear()
 
+    scanner_ref = None
     try:
         await _sync_mesh_tasks(bool(cfg["mesh_enabled"]))
         await _sync_esphome_pool(cfg)
@@ -1180,6 +1201,7 @@ async def _scan_once_with_sock(
         )
         local_active = BleakScanner is not None and bool(cfg.get("local_ble_enabled", True))
         async with scanner_ctx as scanner:
+            scanner_ref = scanner
             if scanner is not None:
                 _install_cb_service_data_filter(scanner)
                 log(f"CoreBluetooth/BlueZ passive scan active -> {target[0]}:{target[1]}")
@@ -1248,8 +1270,14 @@ async def _scan_once_with_sock(
         if callable(unsub_cfg):
             with contextlib.suppress(Exception):
                 unsub_cfg()
-        for t in list(adv_tx_tasks):
+        seen = getattr(getattr(scanner_ref, "_backend", None), "seen_devices", None)
+        if isinstance(seen, dict):
+            seen.clear()
+        pending_adv = list(adv_tx_tasks)
+        for t in pending_adv:
             t.cancel()
+        if pending_adv:
+            await asyncio.gather(*pending_adv, return_exceptions=True)
         if pool_task is not None:
             pool_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
