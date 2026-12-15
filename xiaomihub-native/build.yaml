@@ -1,3 +1,3 @@
 build_from:
-  aarch64: ghcr.io/elvin-li/xiaomihub-native-addon-aarch64:0.9.7
-  amd64: ghcr.io/elvin-li/xiaomihub-native-addon-amd64:0.9.7
+  aarch64: ghcr.io/elvin-li/xiaomihub-native-addon-aarch64:0.9.8
+  amd64: ghcr.io/elvin-li/xiaomihub-native-addon-amd64:0.9.8

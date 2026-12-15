@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.8
+
+- Adopted modular `smarthome-core@c42dd0e` feature-gating (`172 -> 147` dependency crates, ~9.3% smaller stripped binary).
+- Replaced heavy CLI/logging/HTTP dependencies with zero-dep CLI/filter parsing, sync `rustls` QR/cloud HTTP client, and pre-gzipped static console assets.
+- Hardened TLS/SSRF/auth redirect checks, SQLite batch write throughput, mDNS/BLE event-driven wakeup, and offloaded blocking I/O in hot paths.
+- Fixed Linux HCI scanner compilation (`src/ble/linux_hci.rs`) and removed unused import warning (`src/mdns.rs`).
+
 ## 0.9.7
 
 - Upgraded core crate (`smarthome-core@f04b780`) with ARMv8 hardware-accelerated AES decryption (`aes_armv8` / `polyval_armv8`, ~10x speedup on ARMv8/ARM64), single-pass AES-CCM, zero-copy MiBeacon decoding, and `zlib-rs`.

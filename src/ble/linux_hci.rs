@@ -316,7 +316,6 @@ mod sys {
                     let _ = write(fd, scan_off.as_ptr().cast::<c_void>(), scan_off.len());
                     close(fd);
                 }
-                drop(wake_opt);
                 None
             }
         }

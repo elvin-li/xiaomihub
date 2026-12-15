@@ -9,7 +9,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
@@ -644,6 +644,7 @@ pub fn parse_mdns_packet(pkt: &[u8]) -> ParsedMdns {
 mod macos_dnssd_ffi {
     use super::*;
     use std::ffi::{c_char, CStr, CString};
+    use std::sync::OnceLock;
 
     type PeerCb = extern "C" fn(i32, *const c_char, *const c_char, u32, u16, *const u8, u16);
 

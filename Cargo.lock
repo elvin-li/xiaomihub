@@ -475,7 +475,7 @@ checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
 [[package]]
 name = "mesh-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=e3aa8f34fb8eec377513c0c817cd8dd6d05ed093#e3aa8f34fb8eec377513c0c817cd8dd6d05ed093"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=c42dd0e094ff010ba2a20d418d18d651da8ca858#c42dd0e094ff010ba2a20d418d18d651da8ca858"
 dependencies = [
  "aes",
  "anyhow",
@@ -582,7 +582,7 @@ dependencies = [
 [[package]]
 name = "protocols-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=e3aa8f34fb8eec377513c0c817cd8dd6d05ed093#e3aa8f34fb8eec377513c0c817cd8dd6d05ed093"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=c42dd0e094ff010ba2a20d418d18d651da8ca858#c42dd0e094ff010ba2a20d418d18d651da8ca858"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1159,7 +1159,7 @@ checksum = "09dac053f1cd375980747450bfc7250c264eaae0583872e845c0c7cd578872b5"
 
 [[package]]
 name = "xiaomihub"
-version = "0.9.7-native"
+version = "0.9.8-native"
 dependencies = [
  "anyhow",
  "base64",
