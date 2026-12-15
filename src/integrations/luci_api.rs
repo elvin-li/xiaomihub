@@ -628,7 +628,7 @@ pub fn build_offline_keys_state(
     let okeys = store.load_offline_keys().unwrap_or_default();
     let has_mesh = !okeys.mesh_netkey.is_empty() && !okeys.mesh_appkey.is_empty();
     let ble_cnt = okeys.all_ble_devices().count();
-    let cat_cnt = okeys.catalog.len().max(store.list_devices().map(|v| v.len()).unwrap_or(0));
+    let cat_cnt = okeys.catalog.len().max(store.device_count().unwrap_or(0));
     let db_present = g.core.data_dir.join("share/custom/devInfo/devInfo.db").is_file();
 
     json!({
@@ -1175,6 +1175,7 @@ async fn handle_save_ble_gateway(
         g.features.clone()
     };
     supervisor.reconcile(&flags).await;
+    ble_stats.notify_cfg_changed();
     json_resp_val(
         StatusCode::OK,
         &build_ble_gateway_state(cfg, role_state, ble_stats),

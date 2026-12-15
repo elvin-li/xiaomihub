@@ -96,11 +96,11 @@ pub fn apply_hotdata_delta(store: &HubStore, obj: &Value) -> Result<usize> {
         let Some(items) = raw_items.as_object() else {
             bail!("Invalid hotDataSync items field");
         };
-        for (k, v) in items {
-            let s = encode_hot_value(v);
-            store.hot_set(table, k, &s)?;
-            applied += 1;
-        }
+        let batch: Vec<(&str, String)> = items
+            .iter()
+            .map(|(k, v)| (k.as_str(), encode_hot_value(v)))
+            .collect();
+        applied = store.hot_set_batch(table, &batch)?;
     } else if root.contains_key("key") || root.contains_key("value") {
         let Some(key) = root.get("key").and_then(|v| v.as_str()) else {
             bail!("Invalid hotDataSync key field");
@@ -606,7 +606,10 @@ async fn sync_filesync_psk_internal(
     #[cfg(test)] fault: Option<FileSyncFault>,
 ) -> Result<FileSyncOutcome> {
     let _batch_guard = store.filesync_lock.lock().await;
-    recover_filesync_txn(store)?;
+    let st_rec = store.clone();
+    tokio::task::spawn_blocking(move || recover_filesync_txn(&st_rec))
+        .await
+        .map_err(|e| anyhow::anyhow!("fileSync recover task panicked: {e}"))??;
 
     let tcp = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect((primary_ip, port))).await??;
     let mut sess = PskSession::connect(tcp, psk_id, psk, None).await?;
@@ -626,7 +629,25 @@ async fn sync_filesync_psk_internal(
     }
     sess.close().await;
 
-    let v: Value = serde_json::from_slice(&resp)?;
+    let st_apply = store.clone();
+    tokio::task::spawn_blocking(move || {
+        apply_filesync_payload(
+            &st_apply,
+            &resp,
+            #[cfg(test)]
+            fault,
+        )
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("fileSync apply task panicked: {e}"))?
+}
+
+fn apply_filesync_payload(
+    store: &HubStore,
+    resp: &[u8],
+    #[cfg(test)] fault: Option<FileSyncFault>,
+) -> Result<FileSyncOutcome> {
+    let v: Value = serde_json::from_slice(resp)?;
     let Some(root_obj) = v.as_object() else {
         bail!("fileSync payload is not a JSON object");
     };
@@ -1429,7 +1450,11 @@ async fn connect_and_sync_once(
 
     loop {
         while let Some((pkt, used)) = decode_mqtt_packet(&rx_buf)? {
-            rx_buf.drain(..used);
+            if used == rx_buf.len() {
+                rx_buf.clear();
+            } else {
+                rx_buf.drain(..used);
+            }
             match pkt {
                 MqttPacket::ConnAck { code } => {
                     if code != 0 {

@@ -2,8 +2,11 @@
 
 use crate::integrations::unihome_link::LinkVal;
 pub use mesh_core::mibeacon::{
-    decrypt_mibeacon_frame, expand_legacy_beaconkey, is_placeholder_beaconkey, parse_beaconkey_hex,
-    parse_mibeacon, parse_mibeacon_objects, MiBeaconFrame,
+    decrypt_mibeacon_frame, decrypt_mibeacon_ref_with_cipher, expand_legacy_beaconkey,
+    extract_fe95_dedup_fields, extract_mibeacon_full_counter_ref, is_placeholder_beaconkey,
+    mac_le_to_u64, parse_beaconkey_hex, parse_mac_le, parse_mac_u64, parse_mibeacon,
+    parse_mibeacon_objects, parse_mibeacon_objects_ref, parse_mibeacon_ref, MiBeaconFrame,
+    MiBeaconReplayWindow,
 };
 
 /// Map decoded MiBeacon EID TLV objects into `(SENSOR_SIID=90, piid, LinkVal)` tuples.

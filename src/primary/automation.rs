@@ -6,7 +6,7 @@ use crate::store::HubStore;
 use anyhow::{bail, Result};
 use flate2::read::DeflateDecoder;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
@@ -115,30 +115,62 @@ pub fn load_graphs_from_dir(dir: &Path) -> Vec<AutomationGraph> {
     load_graphs_from_dir_report(dir).graphs
 }
 
+const MAX_PROPAGATE_DEPTH: usize = 64;
+
 #[derive(Debug, Clone)]
 struct PendingTimer {
     fire_at: i64,
     graph_id: String,
     node_id: String,
     kind: &'static str,
-    out_edges: Vec<String>,
+    out_edges: Vec<CompiledEdge>,
     val: Value,
 }
 
+#[derive(Debug, Clone)]
+struct CompiledEdge {
+    target_idx: Option<usize>,
+    target_port: String,
+    port_key: String,
+    cond_key: String,
+    state_key: String,
+}
+
+struct CompiledNode {
+    raw: GraphNode,
+    output_edges: Vec<CompiledEdge>,
+    next_edges: Vec<CompiledEdge>,
+    met_edges: Vec<CompiledEdge>,
+    input_port_keys: Vec<(String, bool)>,
+    wait_secs: i64,
+}
+
 struct IndexedGraph {
-    graph: AutomationGraph,
-    nodes_by_id: HashMap<String, usize>,
+    id: String,
+    nodes: Vec<CompiledNode>,
     wired_conds: HashSet<String>,
     in_time_ranges: HashMap<String, Vec<usize>>,
 }
 
 impl IndexedGraph {
+    fn compile_edge(edge: &str, nodes_by_id: &HashMap<&str, usize>) -> CompiledEdge {
+        let (target_id, target_port) = edge.split_once('.').unwrap_or((edge, "input"));
+        let target_idx = nodes_by_id.get(target_id).copied();
+        CompiledEdge {
+            target_idx,
+            target_port: target_port.to_string(),
+            port_key: edge.to_string(),
+            cond_key: format!("{target_id}.cond"),
+            state_key: format!("{target_id}.state"),
+        }
+    }
+
     fn build(graph: AutomationGraph) -> Self {
-        let mut nodes_by_id = HashMap::with_capacity(graph.nodes.len());
+        let mut nodes_by_id: HashMap<&str, usize> = HashMap::with_capacity(graph.nodes.len());
         let mut wired_conds = HashSet::new();
         let mut in_time_ranges: HashMap<String, Vec<usize>> = HashMap::new();
         for (idx, n) in graph.nodes.iter().enumerate() {
-            nodes_by_id.insert(n.id.clone(), idx);
+            nodes_by_id.insert(n.id.as_str(), idx);
             for (port_name, v) in &n.outputs {
                 if let Some(arr) = v.as_array() {
                     for edge_v in arr {
@@ -156,65 +188,93 @@ impl IndexedGraph {
                 }
             }
         }
+        let mut compiled_nodes = Vec::with_capacity(graph.nodes.len());
+        for n in &graph.nodes {
+            let compile_port = |port: &str| -> Vec<CompiledEdge> {
+                n.outputs
+                    .get(port)
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|e| e.as_str().map(|s| Self::compile_edge(s, &nodes_by_id)))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let output_edges = compile_port("output");
+            let next_edges = compile_port("next");
+            let met_edges = compile_port("met");
+            let input_port_keys = n
+                .inputs
+                .iter()
+                .map(|(port, default_val)| {
+                    (format!("{}.{port}", n.id), default_val.as_bool().unwrap_or(false))
+                })
+                .collect();
+            let wait_secs = parse_wait_secs(&n.props);
+            compiled_nodes.push(CompiledNode {
+                raw: n.clone(),
+                output_edges,
+                next_edges,
+                met_edges,
+                input_port_keys,
+                wait_secs,
+            });
+        }
         Self {
-            graph,
-            nodes_by_id,
+            id: graph.id,
+            nodes: compiled_nodes,
             wired_conds,
             in_time_ranges,
         }
-    }
-
-    #[inline]
-    fn node(&self, id: &str) -> Option<&GraphNode> {
-        self.nodes_by_id.get(id).map(|&idx| &self.graph.nodes[idx])
     }
 }
 
 struct AutomationSnapshot {
     graphs_by_id: HashMap<String, IndexedGraph>,
-    by_prop: HashMap<String, HashMap<(u64, u64), Vec<(String, Vec<String>)>>>,
-    by_hyperlink: HashMap<String, Vec<(String, Vec<String>)>>,
+    by_prop: HashMap<String, HashMap<(u64, u64), Vec<(String, Vec<CompiledEdge>)>>>,
+    by_hyperlink: HashMap<String, Vec<(String, Vec<CompiledEdge>)>>,
 }
 
 impl AutomationSnapshot {
     fn from_graphs(graphs: Vec<AutomationGraph>) -> Self {
         let mut graphs_by_id = HashMap::with_capacity(graphs.len());
-        let mut by_prop: HashMap<String, HashMap<(u64, u64), Vec<(String, Vec<String>)>>> =
+        let mut by_prop: HashMap<String, HashMap<(u64, u64), Vec<(String, Vec<CompiledEdge>)>>> =
             HashMap::new();
-        let mut by_hyperlink: HashMap<String, Vec<(String, Vec<String>)>> = HashMap::new();
+        let mut by_hyperlink: HashMap<String, Vec<(String, Vec<CompiledEdge>)>> = HashMap::new();
 
         for g in graphs {
-            for node in &g.nodes {
+            let gid = g.id.clone();
+            let ig = IndexedGraph::build(g);
+            for cn in &ig.nodes {
+                let node = &cn.raw;
                 if node.kind == "property" {
                     if let (Some(did), Some(siid), Some(piid)) = (
                         node.props.get("did").and_then(|v| v.as_str()),
                         node.props.get("siid").and_then(|v| v.as_u64()),
                         node.props.get("piid").and_then(|v| v.as_u64()),
                     ) {
-                        let edges = collect_edges(node, "output");
-                        if !edges.is_empty() {
+                        if !cn.output_edges.is_empty() {
                             by_prop
                                 .entry(did.to_string())
                                 .or_default()
                                 .entry((siid, piid))
                                 .or_default()
-                                .push((g.id.clone(), edges));
+                                .push((gid.clone(), cn.output_edges.clone()));
                         }
                     }
                 } else if node.kind == "hyperLinkTarget" {
                     if let Some(sig) = node.props.get("signature").and_then(|v| v.as_str()) {
-                        let edges = collect_edges(node, "next");
-                        if !edges.is_empty() {
+                        if !cn.next_edges.is_empty() {
                             by_hyperlink
                                 .entry(sig.to_string())
                                 .or_default()
-                                .push((g.id.clone(), edges));
+                                .push((gid.clone(), cn.next_edges.clone()));
                         }
                     }
                 }
             }
-            let gid = g.id.clone();
-            graphs_by_id.insert(gid, IndexedGraph::build(g));
+            graphs_by_id.insert(gid, ig);
         }
 
         Self {
@@ -228,7 +288,7 @@ impl AutomationSnapshot {
 /// Stateful runtime evaluating Xiaomi's 11-node automation graphs against live property/event updates.
 pub struct AutomationEngine {
     snapshot: RwLock<Arc<AutomationSnapshot>>,
-    pub bool_states: RwLock<HashMap<(String, String), bool>>,
+    pub bool_states: RwLock<HashMap<String, HashMap<String, bool>>>,
     pending_timers: RwLock<Vec<PendingTimer>>,
 }
 
@@ -251,6 +311,15 @@ impl AutomationEngine {
 
     pub fn pending_timer_count(&self) -> usize {
         self.pending_timers.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn next_deadline_unix_secs(&self) -> Option<i64> {
+        self.pending_timers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|t| t.fire_at)
+            .min()
     }
 
     /// Cancel every pending `delay` / `duration` timer (called on role abdication, reload, or exit).
@@ -282,6 +351,9 @@ impl AutomationEngine {
     pub fn poll_due(&self, now_unix_secs: i64) -> Vec<(String, Value)> {
         let due: Vec<PendingTimer> = {
             let mut timers = self.pending_timers.write().unwrap_or_else(|e| e.into_inner());
+            if timers.is_empty() {
+                return Vec::new();
+            }
             let mut ready = Vec::new();
             let mut rest = Vec::new();
             for t in timers.drain(..) {
@@ -302,7 +374,7 @@ impl AutomationEngine {
         for t in due {
             if let Some(ig) = snap.graphs_by_id.get(&t.graph_id) {
                 for edge in &t.out_edges {
-                    self.propagate(ig, edge, t.val.clone(), now_unix_secs, &mut actions);
+                    self.propagate(ig, edge, t.val.clone(), now_unix_secs, &mut actions, 0);
                 }
             }
         }
@@ -326,7 +398,7 @@ impl AutomationEngine {
         for (gid, edges) in targets {
             if let Some(ig) = snap.graphs_by_id.get(gid) {
                 for edge in edges {
-                    self.propagate(ig, edge, value.clone(), now_unix_secs, &mut actions);
+                    self.propagate(ig, edge, value.clone(), now_unix_secs, &mut actions, 0);
                 }
             }
         }
@@ -343,7 +415,7 @@ impl AutomationEngine {
         for (gid, edges) in targets {
             if let Some(ig) = snap.graphs_by_id.get(gid) {
                 for edge in edges {
-                    self.propagate(ig, edge, Value::Bool(true), now_unix_secs, &mut actions);
+                    self.propagate(ig, edge, Value::Bool(true), now_unix_secs, &mut actions, 0);
                 }
             }
         }
@@ -353,47 +425,53 @@ impl AutomationEngine {
     fn propagate(
         &self,
         ig: &IndexedGraph,
-        edge: &str,
+        edge: &CompiledEdge,
         val: Value,
         now_unix_secs: i64,
         actions: &mut Vec<(String, Value)>,
+        depth: usize,
     ) {
-        let graph_id = ig.graph.id.as_str();
-        let (target_id, target_port) = edge.split_once('.').unwrap_or((edge, "input"));
-        let Some(node) = ig.node(target_id) else {
+        if depth >= MAX_PROPAGATE_DEPTH {
+            tracing::warn!(graph_id = %ig.id, edge = %edge.port_key, "automation DAG recursion depth guard triggered");
+            return;
+        }
+        let Some(node_idx) = edge.target_idx else {
             return;
         };
+        let cn = &ig.nodes[node_idx];
+        let node = &cn.raw;
+        let graph_id = ig.id.as_str();
 
         match node.kind.as_str() {
             "legacyNumberLogic" => {
                 let matched = eval_number_logic(&node.props, &val);
-                self.set_port_bool(graph_id, &format!("{target_id}.state"), matched);
+                self.set_port_bool(graph_id, &edge.state_key, matched);
                 if matched {
-                    emit_edges(node, "next", &Value::Bool(true), |e, v| {
-                        self.propagate(ig, e, v, now_unix_secs, actions);
-                    });
+                    for next_e in &cn.next_edges {
+                        self.propagate(ig, next_e, Value::Bool(true), now_unix_secs, actions, depth + 1);
+                    }
                 }
             }
             "logicAnd" | "logicOr" => {
-                self.set_port_bool(graph_id, edge, val.as_bool().unwrap_or(false));
-                let res = self.eval_logic_gate(ig, node, now_unix_secs);
-                emit_edges(node, "output", &Value::Bool(res), |e, v| {
-                    self.propagate(ig, e, v, now_unix_secs, actions);
-                });
+                self.set_port_bool(graph_id, &edge.port_key, val.as_bool().unwrap_or(false));
+                let res = self.eval_logic_gate(ig, cn, now_unix_secs);
+                for next_e in &cn.output_edges {
+                    self.propagate(ig, next_e, Value::Bool(res), now_unix_secs, actions, depth + 1);
+                }
             }
             "condition" => {
-                if target_port == "condition" {
-                    self.set_port_bool(graph_id, &format!("{target_id}.cond"), val.as_bool().unwrap_or(false));
+                if edge.target_port == "condition" {
+                    self.set_port_bool(graph_id, &edge.cond_key, val.as_bool().unwrap_or(false));
                     return;
                 }
-                let default_cond = !ig.wired_conds.contains(target_id);
+                let default_cond = !ig.wired_conds.contains(node.id.as_str());
                 let cond_met = self
-                    .get_port_bool(graph_id, &format!("{target_id}.cond"))
+                    .get_port_bool(graph_id, &edge.cond_key)
                     .unwrap_or(default_cond);
                 if cond_met {
-                    emit_edges(node, "met", &val, |e, v| {
-                        self.propagate(ig, e, v, now_unix_secs, actions);
-                    });
+                    for next_e in &cn.met_edges {
+                        self.propagate(ig, next_e, val.clone(), now_unix_secs, actions, depth + 1);
+                    }
                 }
             }
             "duration" => {
@@ -403,49 +481,43 @@ impl AutomationEngine {
                     timers.retain(|t| !(t.graph_id == graph_id && t.node_id == node.id && t.kind == "duration"));
                     return;
                 }
-                let wait_s = parse_wait_secs(&node.props);
+                let wait_s = cn.wait_secs;
                 if wait_s <= 0 {
-                    emit_edges(node, "next", &val, |e, v| {
-                        self.propagate(ig, e, v, now_unix_secs, actions);
-                    });
-                } else {
-                    let out_edges = collect_edges(node, "next");
-                    if !out_edges.is_empty() {
-                        let mut timers = self.pending_timers.write().unwrap_or_else(|e| e.into_inner());
-                        let already_armed = timers
-                            .iter()
-                            .any(|t| t.graph_id == graph_id && t.node_id == node.id && t.kind == "duration");
-                        if !already_armed {
-                            timers.push(PendingTimer {
-                                fire_at: now_unix_secs.saturating_add(wait_s),
-                                graph_id: graph_id.to_string(),
-                                node_id: node.id.clone(),
-                                kind: "duration",
-                                out_edges,
-                                val,
-                            });
-                        }
+                    for next_e in &cn.next_edges {
+                        self.propagate(ig, next_e, val.clone(), now_unix_secs, actions, depth + 1);
+                    }
+                } else if !cn.next_edges.is_empty() {
+                    let mut timers = self.pending_timers.write().unwrap_or_else(|e| e.into_inner());
+                    let already_armed = timers
+                        .iter()
+                        .any(|t| t.graph_id == graph_id && t.node_id == node.id && t.kind == "duration");
+                    if !already_armed {
+                        timers.push(PendingTimer {
+                            fire_at: now_unix_secs.saturating_add(wait_s),
+                            graph_id: graph_id.to_string(),
+                            node_id: node.id.clone(),
+                            kind: "duration",
+                            out_edges: cn.next_edges.clone(),
+                            val,
+                        });
                     }
                 }
             }
             "delay" => {
-                let wait_s = parse_wait_secs(&node.props);
+                let wait_s = cn.wait_secs;
                 if wait_s <= 0 {
-                    emit_edges(node, "next", &val, |e, v| {
-                        self.propagate(ig, e, v, now_unix_secs, actions);
-                    });
-                } else {
-                    let out_edges = collect_edges(node, "next");
-                    if !out_edges.is_empty() {
-                        self.pending_timers.write().unwrap_or_else(|e| e.into_inner()).push(PendingTimer {
-                            fire_at: now_unix_secs.saturating_add(wait_s),
-                            graph_id: graph_id.to_string(),
-                            node_id: node.id.clone(),
-                            kind: "delay",
-                            out_edges,
-                            val,
-                        });
+                    for next_e in &cn.next_edges {
+                        self.propagate(ig, next_e, val.clone(), now_unix_secs, actions, depth + 1);
                     }
+                } else if !cn.next_edges.is_empty() {
+                    self.pending_timers.write().unwrap_or_else(|e| e.into_inner()).push(PendingTimer {
+                        fire_at: now_unix_secs.saturating_add(wait_s),
+                        graph_id: graph_id.to_string(),
+                        node_id: node.id.clone(),
+                        kind: "delay",
+                        out_edges: cn.next_edges.clone(),
+                        val,
+                    });
                 }
             }
             "legacyRPC" => {
@@ -457,48 +529,59 @@ impl AutomationEngine {
 
     fn set_port_bool(&self, gid: &str, key: &str, val: bool) {
         let mut g = self.bool_states.write().unwrap_or_else(|e| e.into_inner());
-        g.insert((gid.to_string(), key.to_string()), val);
+        if let Some(m) = g.get_mut(gid) {
+            if let Some(slot) = m.get_mut(key) {
+                *slot = val;
+            } else {
+                m.insert(key.to_string(), val);
+            }
+        } else {
+            let mut m = HashMap::new();
+            m.insert(key.to_string(), val);
+            g.insert(gid.to_string(), m);
+        }
     }
 
     fn get_port_bool(&self, gid: &str, key: &str) -> Option<bool> {
         self.bool_states
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&(gid.to_string(), key.to_string()))
+            .get(gid)
+            .and_then(|m| m.get(key))
             .copied()
     }
 
     fn eval_logic_gate(
         &self,
         ig: &IndexedGraph,
-        node: &GraphNode,
+        cn: &CompiledNode,
         now_unix_secs: i64,
     ) -> bool {
-        let gid = ig.graph.id.as_str();
-        let mut vals = Vec::new();
-        for (port, default_val) in &node.inputs {
-            let key = format!("{}.{port}", node.id);
-            let b = if let Some(cached) = self.get_port_bool(gid, &key) {
+        if cn.input_port_keys.is_empty() {
+            return false;
+        }
+        let gid = ig.id.as_str();
+        let is_and = cn.raw.kind == "logicAnd";
+        for (key, default_bool) in &cn.input_port_keys {
+            let b = if let Some(cached) = self.get_port_bool(gid, key) {
                 cached
             } else {
-                let mut found = default_val.as_bool().unwrap_or(false);
-                if let Some(up_idxs) = ig.in_time_ranges.get(&key) {
+                let mut found = *default_bool;
+                if let Some(up_idxs) = ig.in_time_ranges.get(key.as_str()) {
                     for &uidx in up_idxs {
-                        found = eval_in_time_range(&ig.graph.nodes[uidx].props, now_unix_secs);
+                        found = eval_in_time_range(&ig.nodes[uidx].raw.props, now_unix_secs);
                     }
                 }
                 found
             };
-            vals.push(b);
+            if is_and && !b {
+                return false;
+            }
+            if !is_and && b {
+                return true;
+            }
         }
-        if vals.is_empty() {
-            return false;
-        }
-        if node.kind == "logicAnd" {
-            vals.into_iter().all(|v| v)
-        } else {
-            vals.into_iter().any(|v| v)
-        }
+        is_and
     }
 }
 
@@ -520,24 +603,6 @@ fn parse_wait_secs(props: &Value) -> i64 {
         }
     }
     0
-}
-
-fn collect_edges(node: &GraphNode, out_port: &str) -> Vec<String> {
-    node.outputs
-        .get(out_port)
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|e| e.as_str().map(str::to_string)).collect())
-        .unwrap_or_default()
-}
-
-fn emit_edges<F: FnMut(&str, Value)>(node: &GraphNode, out_port: &str, val: &Value, mut f: F) {
-    if let Some(arr) = node.outputs.get(out_port).and_then(|v| v.as_array()) {
-        for edge in arr {
-            if let Some(s) = edge.as_str() {
-                f(s, val.clone());
-            }
-        }
-    }
 }
 
 pub fn eval_number_logic(props: &Value, val: &Value) -> bool {
@@ -599,8 +664,14 @@ pub async fn run_automation_daemon(
 ) -> Result<()> {
     let cloud_dir = store.data_dir.join("share/custom/automation/cloudGraphs");
     let local_dir = store.data_dir.join("share/custom/autoLocal/graphs");
-    let mut graphs = load_graphs_from_dir(&cloud_dir);
-    graphs.extend(load_graphs_from_dir(&local_dir));
+    let (cd_init, ld_init) = (cloud_dir.clone(), local_dir.clone());
+    let graphs = tokio::task::spawn_blocking(move || {
+        let mut g = load_graphs_from_dir(&cd_init);
+        g.extend(load_graphs_from_dir(&ld_init));
+        g
+    })
+    .await
+    .unwrap_or_default();
     let engine = Arc::new(AutomationEngine::new(graphs));
     tracing::info!(graph_count = engine.graph_count(), "native DAG automation engine armed");
 
@@ -608,16 +679,29 @@ pub async fn run_automation_daemon(
     let mut role_rx = bus.subscribe("local/central/selfRoleChange");
     let mut reload_rx = bus.subscribe("local/automation/reload");
     let mut rpc_exec = bus.register_rpc("local/automation/execMijiaActionGroup");
-    let mut timer_tick = tokio::time::interval(Duration::from_millis(500));
 
     loop {
+        let next_deadline = engine.next_deadline_unix_secs().map(|fire_at| {
+            let now_dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+            let target_dur = Duration::from_secs(u64::try_from(fire_at).unwrap_or(0));
+            let wait = target_dur.saturating_sub(now_dur);
+            tokio::time::Instant::now() + wait
+        });
+
         tokio::select! {
             _ = cancel.cancelled() => break,
-            _ = timer_tick.tick() => {
+            _ = async {
+                match next_deadline {
+                    Some(dl) => tokio::time::sleep_until(dl).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
                 let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
                 for (gid, act) in engine.poll_due(now) {
                     tracing::info!(graph_id = %gid, method = ?act.get("method"), "executing delayed/duration automation RPC");
-                    bus.publish("local/appMsg/rpcReq", act.to_string().into_bytes());
+                    if let Ok(bytes) = serde_json::to_vec(&act) {
+                        bus.publish("local/appMsg/rpcReq", bytes);
+                    }
                 }
             }
             Some(msg) = role_rx.recv() => {
@@ -628,9 +712,13 @@ pub async fn run_automation_daemon(
                 }
             }
             Some(_) = reload_rx.recv() => {
-                match engine.reload_from_dirs(&[&cloud_dir, &local_dir]) {
-                    Ok(cnt) => tracing::info!(graph_count = cnt, "reloaded automation graphs"),
-                    Err(e) => tracing::warn!(error = %e, "automation reload rejected"),
+                let eng = Arc::clone(&engine);
+                let cd = cloud_dir.clone();
+                let ld = local_dir.clone();
+                match tokio::task::spawn_blocking(move || eng.reload_from_dirs(&[&cd, &ld])).await {
+                    Ok(Ok(cnt)) => tracing::info!(graph_count = cnt, "reloaded automation graphs"),
+                    Ok(Err(e)) => tracing::warn!(error = %e, "automation reload rejected"),
+                    Err(e) => tracing::warn!(error = %e, "automation reload task panicked"),
                 }
             }
             Some(msg) = iot_rx.recv() => {
@@ -645,7 +733,9 @@ pub async fn run_automation_daemon(
                         let actions = engine.on_property_change(did, siid, piid, val, now);
                         for (gid, act) in actions {
                             tracing::info!(graph_id = %gid, method = ?act.get("method"), "executing automation RPC");
-                            bus.publish("local/appMsg/rpcReq", act.to_string().into_bytes());
+                            if let Ok(bytes) = serde_json::to_vec(&act) {
+                                bus.publish("local/appMsg/rpcReq", bytes);
+                            }
                         }
                     }
                 }
@@ -655,11 +745,13 @@ pub async fn run_automation_daemon(
                 if let Ok(v) = serde_json::from_slice::<Value>(&req) {
                     if let Some(sig) = v.get("signature").and_then(|x| x.as_str()) {
                         for (_, act) in engine.on_hyperlink(sig, now) {
-                            bus.publish("local/appMsg/rpcReq", act.to_string().into_bytes());
+                            if let Ok(bytes) = serde_json::to_vec(&act) {
+                                bus.publish("local/appMsg/rpcReq", bytes);
+                            }
                         }
                     }
                 }
-                let _ = reply.send(json!({"code": 0}).to_string().into_bytes());
+                let _ = reply.send(br#"{"code":0}"#.to_vec());
             }
         }
     }
@@ -672,6 +764,7 @@ pub async fn run_automation_daemon(
 mod tests {
     use super::*;
     use flate2::{write::DeflateEncoder, Compression};
+    use serde_json::json;
     use std::io::Write;
 
     #[test]
@@ -818,5 +911,30 @@ mod tests {
         let matched = eng.on_property_change("dev_777", 2, 1, &Value::Bool(true), 100);
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].1["method"], "m_777");
+    }
+
+    #[test]
+    fn automation_recursion_guard_and_next_deadline() {
+        let g: AutomationGraph = serde_json::from_value(json!({
+            "id": "g_cycle",
+            "nodes": [
+                {"id": "p", "type": "property", "props": {"did": "d1", "siid": 2, "piid": 1}, "outputs": {"output": ["c1.in", "dly.in"]}},
+                {"id": "c1", "type": "condition", "outputs": {"met": ["c2.in"]}},
+                {"id": "c2", "type": "condition", "outputs": {"met": ["c1.in"]}},
+                {"id": "dly", "type": "delay", "props": {"delay": 45}, "outputs": {"next": ["rpc.in"]}},
+                {"id": "rpc", "type": "legacyRPC", "props": {"method": "done"}}
+            ]
+        }))
+        .unwrap();
+        let eng = AutomationEngine::new(vec![g]);
+        assert_eq!(eng.next_deadline_unix_secs(), None);
+        let acts = eng.on_property_change("d1", 2, 1, &Value::Bool(true), 5000);
+        assert!(acts.is_empty());
+        assert_eq!(eng.next_deadline_unix_secs(), Some(5045));
+        assert!(eng.poll_due(5044).is_empty());
+        let due = eng.poll_due(5045);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].1["method"], "done");
+        assert_eq!(eng.next_deadline_unix_secs(), None);
     }
 }

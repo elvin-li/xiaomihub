@@ -124,6 +124,19 @@ struct HaDeviceMeta {
     name: String,
     model: String,
     proto: &'static str, // "ble" | "mesh"
+    state_topic: String,
+}
+
+#[derive(serde::Deserialize)]
+struct IotNotifyMsg<'a> {
+    #[serde(borrow, default)]
+    did: std::borrow::Cow<'a, str>,
+    #[serde(default)]
+    siid: u64,
+    #[serde(default)]
+    piid: u64,
+    #[serde(default)]
+    value: Value,
 }
 
 fn collect_ha_devices(store: &HubStore) -> Vec<HaDeviceMeta> {
@@ -147,6 +160,7 @@ fn collect_ha_devices(store: &HubStore) -> Vec<HaDeviceMeta> {
             d.did.clone(),
             HaDeviceMeta {
                 did: d.did,
+                state_topic: format!("{}/{}/{}", "{prefix}", proto, node_id),
                 node_id,
                 name,
                 model: d.model,
@@ -159,34 +173,42 @@ fn collect_ha_devices(store: &HubStore) -> Vec<HaDeviceMeta> {
             if b.did.is_empty() {
                 continue;
             }
-            by_did.entry(b.did.clone()).or_insert_with(|| HaDeviceMeta {
-                did: b.did.clone(),
-                node_id: anonymize_node_id(&b.did),
-                name: if b.name.is_empty() {
-                    format!("BLE {}", b.pdid)
-                } else {
-                    b.name.clone()
-                },
-                model: b.model.clone(),
-                proto: "ble",
+            by_did.entry(b.did.clone()).or_insert_with(|| {
+                let node_id = anonymize_node_id(&b.did);
+                HaDeviceMeta {
+                    did: b.did.clone(),
+                    state_topic: format!("{}/{}/{}", "{prefix}", "ble", node_id),
+                    node_id,
+                    name: if b.name.is_empty() {
+                        format!("BLE {}", b.pdid)
+                    } else {
+                        b.name.clone()
+                    },
+                    model: b.model.clone(),
+                    proto: "ble",
+                }
             });
         }
         for m in &okeys.mesh_devices {
             if let Some(did) = m.get("did").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                by_did.entry(did.to_string()).or_insert_with(|| HaDeviceMeta {
-                    did: did.to_string(),
-                    node_id: anonymize_node_id(did),
-                    name: m
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Mesh Device")
-                        .to_string(),
-                    model: m
-                        .get("model")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("miot.mesh")
-                        .to_string(),
-                    proto: "mesh",
+                by_did.entry(did.to_string()).or_insert_with(|| {
+                    let node_id = anonymize_node_id(did);
+                    HaDeviceMeta {
+                        did: did.to_string(),
+                        state_topic: format!("{}/{}/{}", "{prefix}", "mesh", node_id),
+                        node_id,
+                        name: m
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Mesh Device")
+                            .to_string(),
+                        model: m
+                            .get("model")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("miot.mesh")
+                            .to_string(),
+                        proto: "mesh",
+                    }
                 });
             }
         }
@@ -233,7 +255,7 @@ fn build_discovery_messages(
                 "value_template": format!("{{{{ value_json.get('{prop_k}') }}}}"),
                 "device": dev_block,
             });
-            msgs.push((topic, payload.to_string().into_bytes()));
+            msgs.push((topic, serde_json::to_vec(&payload).unwrap_or_default()));
         }
         let bins: &[(&str, &str, &str, &str)] = &[
             ("opening", "Door", "door", "p_90_5"),
@@ -257,7 +279,7 @@ fn build_discovery_messages(
                 "value_template": format!("{{{{ 'ON' if value_json.get('{prop_k}') else 'OFF' }}}}"),
                 "device": dev_block,
             });
-            msgs.push((topic, payload.to_string().into_bytes()));
+            msgs.push((topic, serde_json::to_vec(&payload).unwrap_or_default()));
         }
     } else {
         let topic = format!(
@@ -278,7 +300,7 @@ fn build_discovery_messages(
             "value_template": "{{ 'ON' if value_json.get('p_2_1') else 'OFF' }}",
             "device": dev_block,
         });
-        msgs.push((topic, payload.to_string().into_bytes()));
+        msgs.push((topic, serde_json::to_vec(&payload).unwrap_or_default()));
     }
     msgs
 }
@@ -413,25 +435,33 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
         .await?;
 
     // Emit discovery configs & build node_id -> HaDeviceMeta index
-    let devices = collect_ha_devices(store);
+    let mut devices = collect_ha_devices(store);
     let mut by_did: HashMap<String, HaDeviceMeta> = HashMap::new();
     let mut by_node: HashMap<String, String> = HashMap::new();
     let mut entity_count = 0usize;
-    for dev in &devices {
-        by_did.insert(dev.did.clone(), dev.clone());
-        by_node.insert(dev.node_id.clone(), dev.did.clone());
-        for (dtopic, dpayload) in build_discovery_messages(settings, dev) {
-            stream
-                .write_all(&encode_mqtt_publish_ex(&dtopic, &dpayload, 0, None, true))
-                .await?;
+    let mut batch_buf = Vec::with_capacity(4096);
+    for mut dev in devices.drain(..) {
+        dev.state_topic = format!("{}/{}/{}/state", settings.topic_prefix, dev.proto, dev.node_id);
+        for (dtopic, dpayload) in build_discovery_messages(settings, &dev) {
+            batch_buf.extend_from_slice(&encode_mqtt_publish_ex(&dtopic, &dpayload, 0, None, true));
             entity_count += 1;
             ha_stats.published.fetch_add(1, Ordering::Relaxed);
+            if batch_buf.len() >= 16384 {
+                stream.write_all(&batch_buf).await?;
+                batch_buf.clear();
+            }
         }
+        by_node.insert(dev.node_id.clone(), dev.did.clone());
+        by_did.insert(dev.did.clone(), dev);
+    }
+    if !batch_buf.is_empty() {
+        stream.write_all(&batch_buf).await?;
     }
     ha_stats
         .entities_discovered
         .store(entity_count, Ordering::Relaxed);
 
+    let mesh_cmd_prefix = format!("{}/mesh/", settings.topic_prefix);
     let mut iot_rx = bus.subscribe("local/appMsg/notify/iot/#");
     let mut state_cache: HashMap<String, Map<String, Value>> = HashMap::new();
     let mut ping_tick = tokio::time::interval(Duration::from_secs(30));
@@ -455,7 +485,7 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
                         }
                     }
                     if let Some(node_id) = topic
-                        .strip_prefix(&format!("{}/mesh/", settings.topic_prefix))
+                        .strip_prefix(&mesh_cmd_prefix)
                         .and_then(|r| r.strip_suffix("/set"))
                     {
                         if let Some(did) = by_node.get(node_id).cloned() {
@@ -493,28 +523,38 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
                 stream.write_all(&encode_mqtt_packet(&MqttPacket::PingReq)).await?;
             }
             Some(msg) = iot_rx.recv() => {
-                if let Ok(v) = serde_json::from_slice::<Value>(&msg.payload) {
-                    let did = v.get("did").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                    let siid = v.get("siid").and_then(|x| x.as_u64()).unwrap_or(0);
-                    let piid = v.get("piid").and_then(|x| x.as_u64()).unwrap_or(0);
-                    if !did.is_empty() && siid > 0 && piid > 0 {
-                        let meta = by_did.entry(did.clone()).or_insert_with(|| HaDeviceMeta {
-                            did: did.clone(),
-                            node_id: anonymize_node_id(&did),
-                            name: anonymize_node_id(&did),
-                            model: String::new(),
-                            proto: if did.starts_with("blt.") { "ble" } else { "mesh" },
-                        }).clone();
-                        by_node.entry(meta.node_id.clone()).or_insert(did.clone());
-                        let entry = state_cache.entry(did).or_default();
-                        entry.insert(
-                            format!("p_{siid}_{piid}"),
-                            v.get("value").cloned().unwrap_or(Value::Null),
-                        );
-                        let st_topic = format!("{}/{}/{}/state", settings.topic_prefix, meta.proto, meta.node_id);
-                        let st_bytes = Value::Object(entry.clone()).to_string().into_bytes();
-                        stream.write_all(&encode_mqtt_publish_ex(&st_topic, &st_bytes, 0, None, true)).await?;
-                        ha_stats.published.fetch_add(1, Ordering::Relaxed);
+                if let Ok(ev) = serde_json::from_slice::<IotNotifyMsg<'_>>(&msg.payload) {
+                    let did_str = ev.did.as_ref();
+                    if !did_str.is_empty() && ev.siid > 0 && ev.piid > 0 {
+                        let st_topic_buf;
+                        let st_topic = if let Some(meta) = by_did.get(did_str) {
+                            meta.state_topic.as_str()
+                        } else {
+                            let node_id = anonymize_node_id(did_str);
+                            let proto = if did_str.starts_with("blt.") { "ble" } else { "mesh" };
+                            let state_topic = format!("{}/{}/{}/state", settings.topic_prefix, proto, node_id);
+                            let did_owned = did_str.to_string();
+                            by_node.entry(node_id.clone()).or_insert_with(|| did_owned.clone());
+                            let meta = by_did.entry(did_owned.clone()).or_insert_with(|| HaDeviceMeta {
+                                did: did_owned,
+                                node_id: node_id.clone(),
+                                name: node_id,
+                                model: String::new(),
+                                proto,
+                                state_topic,
+                            });
+                            st_topic_buf = meta.state_topic.clone();
+                            st_topic_buf.as_str()
+                        };
+                        let entry = match state_cache.get_mut(did_str) {
+                            Some(e) => e,
+                            None => state_cache.entry(did_str.to_string()).or_default(),
+                        };
+                        entry.insert(format!("p_{}_{}", ev.siid, ev.piid), ev.value);
+                        if let Ok(st_bytes) = serde_json::to_vec(entry) {
+                            stream.write_all(&encode_mqtt_publish_ex(st_topic, &st_bytes, 0, None, true)).await?;
+                            ha_stats.published.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
             }
@@ -704,10 +744,8 @@ mod tests {
             }
             _ => panic!("expected MeshOp::Set"),
         }
-        if let Some(slot) = env.reply {
-            if let Some(tx) = slot.lock().await.take() {
-                let _ = tx.send(Ok(()));
-            }
+        if let Some(tx) = env.reply {
+            let _ = tx.send(Ok(()));
         }
 
         // Publish live state event via MipsBus and observe MQTT publish

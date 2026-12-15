@@ -1,5 +1,7 @@
 #include <arpa/inet.h>
 #include <dns_sd.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -9,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
 typedef void (*xh_dnssd_peer_fn)(
     int32_t added,
@@ -46,6 +49,29 @@ static xh_dnssd_peer_fn g_on_peer = NULL;
 
 static PendingTask g_tasks[MAX_PENDING_TASKS];
 static int g_task_cnt = 0;
+static int g_wake_fd[2] = {-1, -1};
+
+static void wake_worker(void) {
+    pthread_mutex_lock(&g_cfg_mu);
+    int fd = g_wake_fd[1];
+    pthread_mutex_unlock(&g_cfg_mu);
+    if (fd >= 0) {
+        uint8_t b = 1;
+        ssize_t r = write(fd, &b, 1);
+        (void)r;
+    }
+}
+
+static void close_wake_pipe(void) {
+    pthread_mutex_lock(&g_cfg_mu);
+    int rfd = g_wake_fd[0];
+    int wfd = g_wake_fd[1];
+    g_wake_fd[0] = -1;
+    g_wake_fd[1] = -1;
+    pthread_mutex_unlock(&g_cfg_mu);
+    if (rfd >= 0) close(rfd);
+    if (wfd >= 0) close(wfd);
+}
 
 static uint64_t now_ms(void) {
     struct timespec ts;
@@ -179,6 +205,7 @@ static void DNSSD_API on_browse(
     if (DNSServiceResolve(&rref, 0, interfaceIndex, serviceName, regtype ? regtype : "_miot-central._tcp",
                           replyDomain ? replyDomain : "local.", on_resolve, &g_tasks[slot]) == kDNSServiceErr_NoError && rref) {
         g_tasks[slot].ref = rref;
+        wake_worker();
     } else {
         g_task_cnt--;
     }
@@ -218,9 +245,18 @@ static void *dnssd_worker(void *arg) {
             pthread_mutex_unlock(&g_cfg_mu);
         }
 
-        struct pollfd pfds[2 + MAX_PENDING_TASKS];
-        DNSServiceRef refs[2 + MAX_PENDING_TASKS];
+        struct pollfd pfds[3 + MAX_PENDING_TASKS];
+        DNSServiceRef refs[3 + MAX_PENDING_TASKS];
         int n = 0;
+        int wake_pfd_idx = -1;
+        pthread_mutex_lock(&g_cfg_mu);
+        int wake_rfd = g_wake_fd[0];
+        pthread_mutex_unlock(&g_cfg_mu);
+        if (wake_rfd >= 0) {
+            wake_pfd_idx = n;
+            pfds[n] = (struct pollfd){wake_rfd, POLLIN, 0};
+            refs[n++] = NULL;
+        }
         if (reg_ref) {
             int fd = DNSServiceRefSockFD(reg_ref);
             if (fd >= 0) { pfds[n] = (struct pollfd){fd, POLLIN, 0}; refs[n++] = reg_ref; }
@@ -229,7 +265,7 @@ static void *dnssd_worker(void *arg) {
             int fd = DNSServiceRefSockFD(browse_ref);
             if (fd >= 0) { pfds[n] = (struct pollfd){fd, POLLIN, 0}; refs[n++] = browse_ref; }
         }
-        for (int i = 0; i < g_task_cnt && n < 2 + MAX_PENDING_TASKS; i++) {
+        for (int i = 0; i < g_task_cnt && n < 3 + MAX_PENDING_TASKS; i++) {
             int fd = g_tasks[i].ref ? DNSServiceRefSockFD(g_tasks[i].ref) : -1;
             if (fd >= 0) { pfds[n] = (struct pollfd){fd, POLLIN, 0}; refs[n++] = g_tasks[i].ref; }
         }
@@ -239,18 +275,36 @@ static void *dnssd_worker(void *arg) {
             nanosleep(&slp, NULL);
             continue;
         }
-        int r = poll(pfds, (nfds_t)n, 200);
+
+        int timeout_ms = -1;
+        if (g_task_cnt > 0) {
+            uint64_t tnow = now_ms();
+            uint64_t min_rem = 2000;
+            for (int i = 0; i < g_task_cnt; i++) {
+                uint64_t rem = (g_tasks[i].deadline_ms > tnow) ? (g_tasks[i].deadline_ms - tnow) : 0;
+                if (rem < min_rem) min_rem = rem;
+            }
+            timeout_ms = (int)min_rem;
+        }
+
+        int r = poll(pfds, (nfds_t)n, timeout_ms);
         if (r > 0) {
+            if (wake_pfd_idx >= 0 && (pfds[wake_pfd_idx].revents & POLLIN)) {
+                uint8_t drain[64];
+                while (read(wake_rfd, drain, sizeof(drain)) > 0) {}
+            }
             for (int i = 0; i < n; i++) {
-                if (pfds[i].revents & POLLIN) {
+                if (refs[i] && (pfds[i].revents & POLLIN)) {
                     DNSServiceProcessResult(refs[i]);
                 }
             }
         }
-        uint64_t tnow = now_ms();
-        for (int i = g_task_cnt - 1; i >= 0; i--) {
-            if (tnow >= g_tasks[i].deadline_ms) {
-                drop_task(i);
+        if (g_task_cnt > 0) {
+            uint64_t tnow = now_ms();
+            for (int i = g_task_cnt - 1; i >= 0; i--) {
+                if (tnow >= g_tasks[i].deadline_ms) {
+                    drop_task(i);
+                }
             }
         }
     }
@@ -260,6 +314,7 @@ static void *dnssd_worker(void *arg) {
     }
     if (browse_ref) DNSServiceRefDeallocate(browse_ref);
     if (reg_ref) DNSServiceRefDeallocate(reg_ref);
+    close_wake_pipe();
     atomic_store(&g_running, 0);
     return NULL;
 }
@@ -274,7 +329,20 @@ int32_t xh_dnssd_start(
     if (atomic_load(&g_running)) {
         return 0;
     }
+    int fds[2] = {-1, -1};
+    if (pipe(fds) == 0) {
+        for (int i = 0; i < 2; i++) {
+            int fl = fcntl(fds[i], F_GETFL, 0);
+            if (fl >= 0) fcntl(fds[i], F_SETFL, fl | O_NONBLOCK);
+            int fdfl = fcntl(fds[i], F_GETFD, 0);
+            if (fdfl >= 0) fcntl(fds[i], F_SETFD, fdfl | FD_CLOEXEC);
+        }
+    }
     pthread_mutex_lock(&g_cfg_mu);
+    if (g_wake_fd[0] >= 0) close(g_wake_fd[0]);
+    if (g_wake_fd[1] >= 0) close(g_wake_fd[1]);
+    g_wake_fd[0] = fds[0];
+    g_wake_fd[1] = fds[1];
     snprintf(g_reg_instance, sizeof(g_reg_instance), "%s", reg_instance ? reg_instance : "");
     g_reg_port = reg_port;
     g_txt_len = txt_len < sizeof(g_txt) ? txt_len : (uint16_t)sizeof(g_txt);
@@ -286,6 +354,7 @@ int32_t xh_dnssd_start(
     atomic_store(&g_stop, 0);
     atomic_store(&g_running, 1);
     if (pthread_create(&g_thread, NULL, dnssd_worker, NULL) != 0) {
+        close_wake_pipe();
         atomic_store(&g_running, 0);
         return -1;
     }
@@ -299,8 +368,10 @@ void xh_dnssd_update_txt(const uint8_t *txt, uint16_t txt_len) {
     if (txt && g_txt_len > 0) memcpy(g_txt, txt, g_txt_len);
     g_txt_dirty = 1;
     pthread_mutex_unlock(&g_cfg_mu);
+    wake_worker();
 }
 
 void xh_dnssd_stop(void) {
     atomic_store(&g_stop, 1);
+    wake_worker();
 }

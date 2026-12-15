@@ -15,9 +15,20 @@
   - 所有子系统均配有 `[features]` 热开关：**关闭即 0 线程、0 Socket、0 内存句柄**。
 - **极致稳定性**：基于 Tokio 结构化监督器（`src/supervisor.rs`），每个子系统独立 panic 隔离、指数退避重启（含随机抖动）、全部读/写通道有界（bounded queue）以及 `SIGTERM`/`SIGINT` 优雅排空退出，并提供 `launchd` / `systemd` 服务一键生成。
 
+## Home Assistant OS (HAOS) App Store 安装
+
+本仓库同时为 Home Assistant OS 提供两个官方规范 App（均兼容 HA 2026+）：
+
+1. **XiaomiHub Native (`xiaomihub_native`)** *(推荐)*：单文件原生 Rust 镜像（`ghcr.io/elvin-li/xiaomihub-native-addon-{arch}`），内置 `/data/options.json` 自动对接，零 Python / 容器内嵌包袱。
+2. **XiaomiHub 容器兼容版 (`xiaomihub`)**：完整保留基于 [`main` 分支](https://github.com/elvin-li/xiaomihub/tree/main)（`0.6.4`）的容器版图像与自备官方软件包挂载能力。
+
+在 Home Assistant → **设置 → 应用 → 应用商店 → ⋮ → 仓库** 添加 `https://github.com/elvin-li/xiaomihub`，或点击下方按钮一键添加：
+
+[![Open your Home Assistant instance and show the add add-on repository dialog with a specific repository URL pre-filled.](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Felvin-li%2Fxiaomihub)
+
 ## 直接下载预编译二进制 (无需安装 Rust / 容器)
 
-前往 [Releases (`native-v*`)](https://github.com/elvin-li/xiaomihub/releases/tag/native-v0.9.6) 下载对应平台压缩包并校验 `SHA256SUMS.txt`：
+前往 [Releases (`native-v*`)](https://github.com/elvin-li/xiaomihub/releases/tag/native-v0.9.7) 下载对应平台压缩包并校验 `SHA256SUMS.txt`：
 
 | 平台架构 | 压缩包文件名 | 说明 |
 | --- | --- | --- |
@@ -30,7 +41,7 @@
 
 ```sh
 # 1. 下载解压（以 macOS arm64 为例）
-curl -fLO https://github.com/elvin-li/xiaomihub/releases/download/native-v0.9.6/xiaomihub-darwin-arm64.tar.gz
+curl -fLO https://github.com/elvin-li/xiaomihub/releases/download/native-v0.9.7/xiaomihub-darwin-arm64.tar.gz
 tar -xzf xiaomihub-darwin-arm64.tar.gz
 
 # 2. 准备配置（按需关闭不需要的开关）

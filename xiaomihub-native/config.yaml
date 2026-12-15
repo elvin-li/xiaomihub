@@ -1,0 +1,66 @@
+name: "XiaomiHub Native (小米中枢原生 Rust 版)"
+version: "0.9.7"
+slug: "xiaomihub_native"
+description: "超轻量单文件原生 Rust 小米中枢备网关（约 14MB 内存）：主备实时同步、故障升主、本地自动化、BLE/Mesh 2.0、ESPHome 代理池、UniHome Link 与极客版"
+url: "https://github.com/elvin-li/xiaomihub"
+arch:
+  - aarch64
+  - amd64
+image: "ghcr.io/elvin-li/xiaomihub-native-addon-{arch}"
+init: false
+tmpfs: true
+startup: services
+boot: auto
+host_network: true
+webui: "http://[HOST]:[PORT:18088]/identity"
+panel_icon: "mdi:router-wireless"
+privileged:
+  - NET_ADMIN
+  - NET_RAW
+map:
+  - type: share
+    read_only: false
+options:
+  lan_ip: ""
+  production_host: "192.168.1.1"
+  production_did: ""
+  miwifi_hostname: "MiWiFi-RD08-0000"
+  offline_floor: false
+  luci_port: 18088
+  geek_ui_port: 18086
+  unihome_link_port: 18089
+  mqtt_lan_port: 18883
+  enable_cloud_ot: true
+  enable_secondary: true
+  enable_primary_failover: true
+  enable_primary_automation: true
+  enable_ble_gateway: true
+  enable_ble_mesh: false
+  enable_esphome_proxies: true
+  enable_host_ble: false
+  enable_unihome_link: true
+  enable_ha_mqtt: false
+  enable_geek_ui: true
+  ble_mode: "auto"
+schema:
+  lan_ip: str?
+  production_host: str?
+  production_did: str?
+  miwifi_hostname: str
+  offline_floor: bool
+  luci_port: int(1,65535)
+  geek_ui_port: int(0,65535)
+  unihome_link_port: int(0,65535)
+  mqtt_lan_port: int(0,65535)
+  enable_cloud_ot: bool
+  enable_secondary: bool
+  enable_primary_failover: bool
+  enable_primary_automation: bool
+  enable_ble_gateway: bool
+  enable_ble_mesh: bool
+  enable_esphome_proxies: bool
+  enable_host_ble: bool
+  enable_unihome_link: bool
+  enable_ha_mqtt: bool
+  enable_geek_ui: bool
+  ble_mode: list(auto|central_slave|parallel)

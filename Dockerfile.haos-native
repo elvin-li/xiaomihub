@@ -1,0 +1,22 @@
+# syntax=docker/dockerfile:1
+FROM debian:bookworm-slim
+
+ARG TARGETARCH
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        tzdata \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /data/identity /tmp/xiaomihub
+
+COPY bin/${TARGETARCH}/xiaomihub /usr/local/bin/xiaomihub
+RUN chmod +x /usr/local/bin/xiaomihub
+
+LABEL org.opencontainers.image.title="XiaomiHub Native" \
+      org.opencontainers.image.description="Ultra-lean single-binary Rust Xiaomi Central Hub standby, failover & BLE/Mesh 2.0 gateway" \
+      org.opencontainers.image.source="https://github.com/elvin-li/xiaomihub" \
+      org.opencontainers.image.licenses="LicenseRef-XiaomiHub-NonCommercial-NoModification"
+
+WORKDIR /data
+
+ENTRYPOINT ["/usr/local/bin/xiaomihub", "run", "--config", "/data/config.local.toml", "--haos-options", "/data/options.json"]

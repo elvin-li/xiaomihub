@@ -1,0 +1,46 @@
+configuration:
+  lan_ip:
+    name: "本机局域网 IP"
+    description: "留空则自动探测本机 IPv4；多网卡时可手动指定。填入无效地址按留空处理。"
+  production_host:
+    name: "主路由 / CAP 局域网 IP"
+    description: "回退地址：mDNS 尚未发现主中枢或接入 WHC Mesh 时使用；留空或无效时用 192.168.1.1。"
+  production_did:
+    name: "生产主路由 DID（防冲突保护）"
+    description: "可选，4–16 位数字。填写正在服役的主路由 DID，身份面板将拒绝导入该 DID。"
+  miwifi_hostname:
+    name: "MiWiFi 局域网主机名"
+    description: "mDNS 使用的独立主机名：字母、数字、连字符，最长 63 位，不得以 XiaoQiang 开头，否则用默认值。"
+  geek_ui_port:
+    name: "极客版自动化面板端口"
+    description: "极客版自动化面板端口 http://<HAOS-IP>:<端口>/（默认 18086，填 0 关闭内置极客版服务）。"
+  luci_port:
+    name: "中枢管理台与 LuCI 端口（Web UI 入口）"
+    description: "默认 Web UI 与双路径部署向导入口 http://<HAOS-IP>:<端口>/identity（默认 18088，范围 1–65535）。"
+  mqtt_lan_port:
+    name: "中枢局域网 MQTT TLS 转发端口"
+    description: "将此端口的连接转发至自动协商出的主中枢 :18883（默认 18883；端口冲突时填 0 关闭）。"
+  enable_secondary:
+    name: "启用备中枢被动接入"
+    description: "通过 mTLS 接入局域网主中枢，平时作为「备中枢」。主备由官方选举决定：只有本机在局域网上看不到主中枢时（主中枢离线，或本机自己断网）才可能接管，主中枢回来后交还。"
+  enable_mdns_auto_negotiate:
+    name: "启用 mDNS 主中枢自动协商"
+    description: "监听 _miot-central._tcp.local. 并自动跟踪当前主中枢。"
+  enable_miwifi_mdns:
+    name: "启用 MiWiFi 主机名 mDNS 发现"
+    description: "仅广播独立的 MiWiFi 主机名，不广播竞争性的 _miot-central._tcp 服务。"
+  enable_miio_udp:
+    name: "启用 miIO UDP 54321 局域网发现"
+    description: "响应局域网内 UDP 54321 的 miIO 发现请求，使 App 能发现本节点。"
+  enable_mqtt_splice:
+    name: "启用局域网 MQTT TLS 自动透传"
+    description: "按 mqtt_lan_port 转发至主中枢；关闭后等同于 mqtt_lan_port 填 0。"
+  enable_mesh_re:
+    name: "启用 WHC Mesh 节点接入（高级）"
+    description: "加入会改动现网 WHC Mesh；仅在已导入独立备用机身份且熟悉 WHC Mesh 时开启。"
+  enable_cloud_ot:
+    name: "启用小米云 OT 在线（需自备 miio_client）"
+    description: "需把与架构匹配的 miio_client 放到 /share/xiaomihub/miio_client。"
+  enable_ble_gateway:
+    name: "启用 MiBeacon 蓝牙广播网关（可选）"
+    description: "被动扫描 0xFE95 MiBeacon 广播，解密后经云端 OT 上报（需同时启用小米云 OT）。"

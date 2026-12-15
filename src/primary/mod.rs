@@ -65,7 +65,7 @@ pub async fn run_primary_failover(
         tokio::select! {
             _ = cancel.cancelled() => break,
             Some(msg) = role_rx.recv() => {
-                if msg.topic == "local/central/selfRoleChange" {
+                if &*msg.topic == "local/central/selfRoleChange" {
                     let is_primary = role_state.get() == ROLE_PRIMARY;
                     if is_primary && primary_tok.is_none() {
                         tracing::info!("Primary Hub promoted — activating full native Primary suite");
@@ -154,9 +154,15 @@ async fn run_primary_services(
                     let _ = rep.send(json!({"table": tbl, "items": dump}).to_string().into_bytes());
                 }
                 Some((req, rep)) = rpc_hds_commit.recv() => {
-                    let commit_res: Result<usize> = serde_json::from_slice::<Value>(&req)
-                        .map_err(anyhow::Error::from)
-                        .and_then(|obj| apply_hotdata_delta(&store_rpc, &obj));
+                    let st_c = Arc::clone(&store_rpc);
+                    let req_c = req.clone();
+                    let commit_res: Result<usize> = tokio::task::spawn_blocking(move || {
+                        serde_json::from_slice::<Value>(&req_c)
+                            .map_err(anyhow::Error::from)
+                            .and_then(|obj| apply_hotdata_delta(&st_c, &obj))
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(anyhow::anyhow!("hotDataSync task failed: {e}")));
                     match commit_res {
                         Ok(applied) => {
                             bus_rpc.publish("remote/hotDataSync/commit", req.clone());
@@ -624,7 +630,11 @@ async fn run_primary_filesync_server(
                 tokio::spawn(async move {
                     if let Ok((mut sess, _id)) = PskSession::accept(tcp, |_| Some(psk_c.clone())).await {
                         let _ = sess.read_app_chunk(1024).await;
-                        let body = collect_filesync_snapshot(&st_c).to_string().into_bytes();
+                        let body = tokio::task::spawn_blocking(move || {
+                            serde_json::to_vec(&collect_filesync_snapshot(&st_c)).unwrap_or_default()
+                        })
+                        .await
+                        .unwrap_or_default();
                         let _ = sess.write_all_app(&body).await;
                         sess.close().await;
                     }

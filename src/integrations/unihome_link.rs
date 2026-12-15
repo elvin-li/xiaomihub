@@ -10,6 +10,7 @@ use crate::crypto::random_bytes;
 use crate::secondary::{HubRoleState, ROLE_PRIMARY};
 use crate::store::HubStore;
 use anyhow::{bail, Result};
+use bytes::Bytes;
 pub use protocols_core::unihome_link::*;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
@@ -43,9 +44,8 @@ pub struct LinkDeviceEntry {
 
 impl LinkDeviceEntry {
     pub fn to_link_record(&self) -> LinkVal {
-        let mut extra = vec![
-            ("writable".to_string(), LinkVal::Bool(self.writable)),
-        ];
+        let mut extra = Vec::with_capacity(5);
+        extra.push(("writable".to_string(), LinkVal::Bool(self.writable)));
         if !self.room.is_empty() {
             extra.push(("room".to_string(), LinkVal::Str(self.room.clone())));
         }
@@ -81,7 +81,7 @@ struct LinkTable {
 /// Shared UniHome Link v1 state backed by real `HubStore` + live BLE/Mesh updates.
 pub struct UniHomeLinkHub {
     table: RwLock<LinkTable>,
-    broadcast_tx: broadcast::Sender<Vec<u8>>,
+    broadcast_tx: broadcast::Sender<Bytes>,
     mesh_bus: RwLock<Option<Arc<MeshCommandBus>>>,
     last_is_primary: AtomicBool,
     pub clients_count: AtomicUsize,
@@ -133,7 +133,7 @@ impl UniHomeLinkHub {
         if let Some(recs) = recs_opt {
             if let Ok(frame) = encode_frame(FT_DEVICES, 0, Some(&LinkVal::List(recs))) {
                 self.tx_frames.fetch_add(1, Ordering::Relaxed);
-                let _ = self.broadcast_tx.send(frame);
+                let _ = self.broadcast_tx.send(Bytes::from(frame));
             }
         }
     }
@@ -195,18 +195,18 @@ impl UniHomeLinkHub {
         if let Some(recs) = dev_recs {
             if let Ok(frame) = encode_frame(FT_DEVICES, 0, Some(&LinkVal::List(recs))) {
                 self.tx_frames.fetch_add(1, Ordering::Relaxed);
-                let _ = self.broadcast_tx.send(frame);
+                let _ = self.broadcast_tx.send(Bytes::from(frame));
             }
         } else if let Some(av) = avail_recs {
             if let Ok(frame) = encode_frame(FT_AVAIL, 0, Some(&av)) {
                 self.tx_frames.fetch_add(1, Ordering::Relaxed);
-                let _ = self.broadcast_tx.send(frame);
+                let _ = self.broadcast_tx.send(Bytes::from(frame));
             }
         }
         if !updates.is_empty() {
             if let Ok(frame) = encode_frame(FT_PROPS, 0, Some(&LinkVal::List(updates))) {
                 self.tx_frames.fetch_add(1, Ordering::Relaxed);
-                let _ = self.broadcast_tx.send(frame);
+                let _ = self.broadcast_tx.send(Bytes::from(frame));
             }
         }
     }
@@ -440,19 +440,19 @@ impl UniHomeLinkHub {
         if let Some(recs) = dev_rec_to_bcast {
             if let Ok(frame) = encode_frame(FT_DEVICES, 0, Some(&LinkVal::List(recs))) {
                 self.tx_frames.fetch_add(1, Ordering::Relaxed);
-                let _ = self.broadcast_tx.send(frame);
+                let _ = self.broadcast_tx.send(Bytes::from(frame));
             }
         } else if let Some(av) = avail_to_bcast {
             if let Ok(frame) = encode_frame(FT_AVAIL, 0, Some(&av)) {
                 self.tx_frames.fetch_add(1, Ordering::Relaxed);
-                let _ = self.broadcast_tx.send(frame);
+                let _ = self.broadcast_tx.send(Bytes::from(frame));
             }
         }
 
         if !updates.is_empty() {
             if let Ok(frame) = encode_frame(FT_PROPS, 0, Some(&LinkVal::List(updates))) {
                 self.tx_frames.fetch_add(1, Ordering::Relaxed);
-                let _ = self.broadcast_tx.send(frame);
+                let _ = self.broadcast_tx.send(Bytes::from(frame));
             }
         }
     }
@@ -764,7 +764,11 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
     let res: Result<()> = loop {
         let max_len = if stage == ClientStage::Ready { MAX_FRAME } else { PRE_AUTH_MAX_FRAME };
         while let Some((ftype, seq, body, used)) = try_decode_frame(&rx_buf, max_len)? {
-            rx_buf.drain(..used);
+            if used == rx_buf.len() {
+                rx_buf.clear();
+            } else {
+                rx_buf.drain(..used);
+            }
             match stage {
                 ClientStage::Hello => {
                     let Some(arr) = body.as_ref().and_then(|v| v.as_list()) else {

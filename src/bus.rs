@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, oneshot};
 
 #[derive(Debug, Clone)]
 pub struct BusMessage {
-    pub topic: String,
+    pub topic: Arc<str>,
     pub payload: Bytes,
 }
 
@@ -84,6 +84,7 @@ impl MipsBus {
     /// Closed subscribers are pruned regardless of topic match.
     pub fn publish(&self, topic: &str, payload: impl Into<Bytes>) {
         let payload: Bytes = payload.into();
+        let mut topic_arc: Option<Arc<str>> = None;
         let mut drop_ids = Vec::new();
         {
             let guard = self.subscribers.read().unwrap_or_else(|e| e.into_inner());
@@ -93,8 +94,9 @@ impl MipsBus {
                     continue;
                 }
                 if topic_matches(&sub.filter, topic) {
+                    let t = topic_arc.get_or_insert_with(|| Arc::from(topic));
                     let msg = BusMessage {
-                        topic: topic.to_string(),
+                        topic: Arc::clone(t),
                         payload: payload.clone(),
                     };
                     match sub.tx.try_send(msg) {
@@ -184,28 +186,27 @@ impl MipsBus {
     }
 }
 
-/// MQTT 3.1.1 topic filter matching (`+` and `#`).
+/// MQTT 3.1.1 topic filter matching (`+` and `#`) with zero heap allocations.
 pub fn topic_matches(filter: &str, topic: &str) -> bool {
     if filter == "#" || filter == topic {
         return true;
     }
-    let f_parts: Vec<&str> = filter.split('/').collect();
-    let t_parts: Vec<&str> = topic.split('/').collect();
-    let mut i = 0;
-    while i < f_parts.len() {
-        let fp = f_parts[i];
-        if fp == "#" {
-            return i + 1 == f_parts.len();
+    let mut f_it = filter.split('/');
+    let mut t_it = topic.split('/');
+    loop {
+        match f_it.next() {
+            Some("#") => return f_it.next().is_none(),
+            Some(fp) => {
+                let Some(tp) = t_it.next() else {
+                    return false;
+                };
+                if fp != "+" && fp != tp {
+                    return false;
+                }
+            }
+            None => return t_it.next().is_none(),
         }
-        if i >= t_parts.len() {
-            return false;
-        }
-        if fp != "+" && fp != t_parts[i] {
-            return false;
-        }
-        i += 1;
     }
-    i == t_parts.len()
 }
 
 #[cfg(test)]
@@ -226,7 +227,7 @@ mod tests {
         let mut rx = bus.subscribe("local/devInfo/+");
         bus.publish("local/devInfo/devAdd", br#"{"did":"123"}"#.to_vec());
         let msg = rx.recv().await.unwrap();
-        assert_eq!(msg.topic, "local/devInfo/devAdd");
+        assert_eq!(&*msg.topic, "local/devInfo/devAdd");
 
         let mut rpc_rx = bus.register_rpc("local/central/getServiceStatus");
         tokio::spawn(async move {

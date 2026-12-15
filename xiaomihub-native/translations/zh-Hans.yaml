@@ -1,0 +1,64 @@
+configuration:
+  lan_ip:
+    name: "本机局域网 IP"
+    description: "留空自动探测本机主网卡 IPv4 地址；多网卡环境可手动指定。"
+  production_host:
+    name: "主路由局域网 IP"
+    description: "mDNS 尚未发现主中枢时的回退探测地址（默认 192.168.1.1）。"
+  production_did:
+    name: "生产主路由 DID（防冲突保护）"
+    description: "选填，填入正在服役的主路由 DID，避免误导入生产身份导致冲突。"
+  miwifi_hostname:
+    name: "MiWiFi 局域网主机名"
+    description: "独立 mDNS 主机名（不得以 XiaoQiang 开头）。"
+  offline_floor:
+    name: "纯本地硬离线模式"
+    description: "开启后阻止一切非回环云端外连。"
+  luci_port:
+    name: "Web 管理控制台端口"
+    description: "管理台（/identity）与配置接口端口（默认 18088）。"
+  geek_ui_port:
+    name: "极客版面板端口"
+    description: "本地极客版页面与 WS 代理端口（默认 18086，填 0 关闭）。"
+  unihome_link_port:
+    name: "UniHome Link v1 端口"
+    description: "UniHome 高速二进制联动端口（默认 18089）。"
+  mqtt_lan_port:
+    name: "中枢 mTLS 协同端口"
+    description: "主备 mTLS 协同与本地 Broker 端口（默认 18883）。"
+  enable_cloud_ot:
+    name: "启用原生小米云 OT"
+    description: "原生 ots TLS-PSK / otu UDP 与本地 :54321 发现响应。"
+  enable_secondary:
+    name: "启用备中枢实时同步"
+    description: "接入主中枢 mTLS，实时同步 hotDataSync v3.4 与 fileSync 数据。"
+  enable_primary_failover:
+    name: "启用自动容灾升主"
+    description: "主中枢失联时自动接管，回归后平滑让权退回备中枢。"
+  enable_primary_automation:
+    name: "启用本地 DAG 自动化引擎"
+    description: "升主后在本地执行已同步的 .jsonz 自动化联动规则。"
+  enable_ble_gateway:
+    name: "启用 MiBeacon 蓝牙网关"
+    description: "本地解密 0xFE95 MiBeacon v2–v5 传感器与按键广播。"
+  enable_ble_mesh:
+    name: "启用 BLE Mesh 主动控制"
+    description: "支持 Xiaomi 0x038F / SIG Mesh 控制与 0xFE95 RDT 配网。"
+  enable_esphome_proxies:
+    name: "启用 ESPHome 蓝牙代理池"
+    description: "接入最多 16 个 ESP32 ESPHome (:6053) 蓝牙代理节点。"
+  enable_host_ble:
+    name: "启用宿主机蓝牙适配器"
+    description: "直接调用宿主机 Linux BlueZ HCI 蓝牙监听广播。"
+  enable_unihome_link:
+    name: "启用 UniHome Link v1"
+    description: "毫秒级设备状态推送与反向控制通道。"
+  enable_ha_mqtt:
+    name: "启用 HA MQTT 自动发现"
+    description: "向 Home Assistant Mosquitto 发布蓝牙与 Mesh 实体。"
+  enable_geek_ui:
+    name: "启用极客版界面服务"
+    description: "提供本地极客版缓存、WS 代理与连接码免输支持。"
+  ble_mode:
+    name: "BLE Mesh 写入仲裁模式"
+    description: "auto（备机只读防冲突，推荐）、central_slave 或 parallel。"

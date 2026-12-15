@@ -350,6 +350,114 @@ impl NativeConfig {
         atomic_write_bytes(path, body.as_bytes(), 0o600)
     }
 
+    /// Overlay Home Assistant OS App `/data/options.json` settings while preserving
+    /// any existing identity/credentials in `config.local.toml`.
+    pub fn apply_haos_options(&mut self, path: &Path) -> Result<()> {
+        if self.core.data_dir == Path::new("./data") {
+            self.core.data_dir = PathBuf::from("/data");
+        }
+        if self.core.identity_dir == Path::new("./identity") {
+            self.core.identity_dir = PathBuf::from("/data/identity");
+        }
+        if !path.is_file() {
+            return Ok(());
+        }
+        let meta = fs::metadata(path)
+            .with_context(|| format!("failed to stat HAOS options {}", path.display()))?;
+        if meta.len() > 64 * 1024 {
+            bail!("HAOS options {} exceeds 64 KiB limit", path.display());
+        }
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed to read HAOS options {}", path.display()))?;
+        let val: serde_json::Value = serde_json::from_str(&raw)
+            .with_context(|| format!("failed to parse HAOS options JSON {}", path.display()))?;
+        let Some(obj) = val.as_object() else {
+            bail!("HAOS options {} must be a JSON object", path.display());
+        };
+
+        if let Some(s) = obj.get("lan_ip").and_then(|v| v.as_str()) {
+            self.core.lan_ip = s.trim().to_string();
+        }
+        if let Some(s) = obj.get("production_host").and_then(|v| v.as_str()) {
+            let t = s.trim();
+            if !t.is_empty() {
+                self.core.production_host = t.to_string();
+            }
+        }
+        if let Some(s) = obj.get("production_did").and_then(|v| v.as_str()) {
+            self.core.production_did = s.trim().to_string();
+        }
+        if let Some(s) = obj.get("miwifi_hostname").and_then(|v| v.as_str()) {
+            let t = s.trim();
+            if !t.is_empty() {
+                self.core.miwifi_hostname = t.to_string();
+            }
+        }
+        if let Some(b) = obj.get("offline_floor").and_then(|v| v.as_bool()) {
+            self.core.offline_floor = b;
+        }
+        if let Some(p) = obj.get("luci_port").and_then(|v| v.as_u64()) {
+            if (1..=65535).contains(&p) {
+                self.ports.luci_http = p as u16;
+            }
+        }
+        if let Some(p) = obj.get("geek_ui_port").and_then(|v| v.as_u64()) {
+            if p <= 65535 {
+                self.ports.geek_ui = p as u16;
+            }
+        }
+        if let Some(p) = obj.get("unihome_link_port").and_then(|v| v.as_u64()) {
+            if p <= 65535 {
+                self.ports.unihome_link_tcp = p as u16;
+            }
+        }
+        if let Some(p) = obj.get("mqtt_lan_port").and_then(|v| v.as_u64()) {
+            if p <= 65535 {
+                self.ports.central_mqtt_tls = p as u16;
+            }
+        }
+        if let Some(b) = obj.get("enable_cloud_ot").and_then(|v| v.as_bool()) {
+            self.features.cloud_ot = b;
+        }
+        if let Some(b) = obj.get("enable_secondary").and_then(|v| v.as_bool()) {
+            self.features.secondary = b;
+        }
+        if let Some(b) = obj.get("enable_primary_failover").and_then(|v| v.as_bool()) {
+            self.features.primary_failover = b;
+        }
+        if let Some(b) = obj.get("enable_primary_automation").and_then(|v| v.as_bool()) {
+            self.features.primary_automation = b;
+        }
+        if let Some(b) = obj.get("enable_ble_gateway").and_then(|v| v.as_bool()) {
+            self.features.ble_gateway = b;
+        }
+        if let Some(b) = obj.get("enable_ble_mesh").and_then(|v| v.as_bool()) {
+            self.features.ble_mesh = b;
+        }
+        if let Some(b) = obj.get("enable_esphome_proxies").and_then(|v| v.as_bool()) {
+            self.features.esphome_proxies = b;
+        }
+        if let Some(b) = obj.get("enable_host_ble").and_then(|v| v.as_bool()) {
+            self.features.host_ble = b;
+        }
+        if let Some(b) = obj.get("enable_unihome_link").and_then(|v| v.as_bool()) {
+            self.features.unihome_link = b;
+        }
+        if let Some(b) = obj.get("enable_ha_mqtt").and_then(|v| v.as_bool()) {
+            self.features.ha_mqtt = b;
+        }
+        if let Some(b) = obj.get("enable_geek_ui").and_then(|v| v.as_bool()) {
+            self.features.geek_ui = b;
+        }
+        if let Some(m) = obj.get("ble_mode").and_then(|v| v.as_str()) {
+            let mode = m.trim().to_ascii_lowercase();
+            if matches!(mode.as_str(), "auto" | "central_slave" | "parallel") {
+                self.ble.mode = mode;
+            }
+        }
+        Ok(())
+    }
+
     /// Enforce production router DID/IP/hostname guardrails and parameter bounds.
     pub fn validate(&self) -> Result<()> {
         let did = self.identity.did.trim();
@@ -410,10 +518,14 @@ pub fn detect_primary_lan_ip() -> Option<Ipv4Addr> {
 
 /// Write `bytes` atomically via sibling temp file + `rename` with restricted mode on Unix.
 pub fn atomic_write_bytes(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     let write_res: Result<()> = (|| {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(bytes)?;
@@ -476,6 +588,63 @@ mod tests {
         cfg.save_atomic(&path).unwrap();
         let loaded = NativeConfig::load(&path).unwrap();
         assert_eq!(cfg, loaded);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn haos_options_json_overlay_preserves_identity_and_applies_switches() {
+        let dir = std::env::temp_dir().join(format!("xh_haos_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let opts_path = dir.join("options.json");
+        fs::write(
+            &opts_path,
+            serde_json::json!({
+                "lan_ip": "192.0.2.55",
+                "production_host": "192.0.2.1",
+                "production_did": "200000001",
+                "miwifi_hostname": "MiWiFi-RD08-0099",
+                "offline_floor": true,
+                "luci_port": 18088,
+                "geek_ui_port": 18086,
+                "unihome_link_port": 18089,
+                "mqtt_lan_port": 18883,
+                "enable_cloud_ot": false,
+                "enable_secondary": true,
+                "enable_primary_failover": false,
+                "enable_primary_automation": true,
+                "enable_ble_gateway": true,
+                "enable_ble_mesh": true,
+                "enable_esphome_proxies": false,
+                "enable_host_ble": true,
+                "enable_unihome_link": true,
+                "enable_ha_mqtt": true,
+                "enable_geek_ui": false,
+                "ble_mode": "parallel"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut cfg = NativeConfig::default();
+        cfg.identity.did = "200000002".into();
+        cfg.identity.token = "0123456789abcdef0123456789abcdef".into();
+        cfg.apply_haos_options(&opts_path).unwrap();
+        cfg.validate().unwrap();
+
+        assert_eq!(cfg.core.data_dir, PathBuf::from("/data"));
+        assert_eq!(cfg.core.identity_dir, PathBuf::from("/data/identity"));
+        assert_eq!(cfg.identity.did, "200000002");
+        assert_eq!(cfg.identity.token, "0123456789abcdef0123456789abcdef");
+        assert_eq!(cfg.core.lan_ip, "192.0.2.55");
+        assert!(cfg.core.offline_floor);
+        assert!(!cfg.features.cloud_ot);
+        assert!(cfg.features.ble_mesh);
+        assert!(cfg.features.host_ble);
+        assert!(cfg.features.ha_mqtt);
+        assert!(!cfg.features.geek_ui);
+        assert_eq!(cfg.ble.mode, "parallel");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

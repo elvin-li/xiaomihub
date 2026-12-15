@@ -86,6 +86,7 @@ pub fn parse_hci_le_adv_packet(pkt: &[u8]) -> Vec<(String, i32, Vec<(u16, Vec<u8
 mod sys {
     use super::parse_hci_le_adv_packet;
     use std::os::raw::{c_int, c_short, c_ulong, c_void};
+    use std::sync::Arc;
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
 
@@ -130,7 +131,20 @@ mod sys {
         fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
         fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
         fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+        fn eventfd(initval: u32, flags: c_int) -> c_int;
         fn close(fd: c_int) -> c_int;
+    }
+
+    struct WakeFd(c_int);
+
+    impl Drop for WakeFd {
+        fn drop(&mut self) {
+            if self.0 >= 0 {
+                unsafe {
+                    close(self.0);
+                }
+            }
+        }
     }
 
     /// Start Linux raw HCI passive LE scan thread (`hci0`). Returns `true` if opened.
@@ -185,17 +199,69 @@ mod sys {
             let _ = write(fd, scan_on.as_ptr().cast::<c_void>(), scan_on.len());
         }
 
+        let wake_opt: Option<Arc<WakeFd>> = if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let efd = unsafe { eventfd(0, 0) };
+            if efd >= 0 {
+                let wake = Arc::new(WakeFd(efd));
+                let wake_c = Arc::clone(&wake);
+                let cancel_c = cancel.clone();
+                rt.spawn(async move {
+                    cancel_c.cancelled().await;
+                    let val: u64 = 1;
+                    unsafe {
+                        let _ = write(wake_c.0, (&val as *const u64).cast::<c_void>(), 8);
+                    }
+                });
+                Some(wake)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         std::thread::Builder::new()
             .name("xh-linux-hci".into())
             .spawn(move || {
                 let mut buf = [0u8; 512];
                 while !cancel.is_cancelled() {
-                    let mut pfd = PollFd {
-                        fd,
-                        events: POLLIN,
-                        revents: 0,
+                    let prc = if let Some(ref wake) = wake_opt {
+                        let mut pfds = [
+                            PollFd {
+                                fd,
+                                events: POLLIN,
+                                revents: 0,
+                            },
+                            PollFd {
+                                fd: wake.0,
+                                events: POLLIN,
+                                revents: 0,
+                            },
+                        ];
+                        let rc = unsafe { poll(pfds.as_mut_ptr(), 2, -1) };
+                        if rc < 0 {
+                            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            break;
+                        }
+                        if (pfds[1].revents & POLLIN) != 0 || cancel.is_cancelled() {
+                            let mut val = 0u64;
+                            let _ = unsafe { read(wake.0, (&mut val as *mut u64).cast::<c_void>(), 8) };
+                            break;
+                        }
+                        if (pfds[0].revents & POLLIN) == 0 {
+                            continue;
+                        }
+                        rc
+                    } else {
+                        let mut pfd = PollFd {
+                            fd,
+                            events: POLLIN,
+                            revents: 0,
+                        };
+                        unsafe { poll(&mut pfd, 1, 200) }
                     };
-                    let prc = unsafe { poll(&mut pfd, 1, 200) };
                     if prc <= 0 {
                         continue;
                     }
@@ -220,6 +286,7 @@ mod sys {
                     let _ = write(fd, scan_off.as_ptr().cast::<c_void>(), scan_off.len());
                     close(fd);
                 }
+                drop(wake_opt);
             })
             .is_ok()
     }

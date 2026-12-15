@@ -36,11 +36,15 @@ enum Commands {
     Run {
         #[arg(long, default_value = "config.local.toml")]
         config: PathBuf,
+        #[arg(long, env = "XH_HAOS_OPTIONS")]
+        haos_options: Option<PathBuf>,
     },
     /// Validate configuration file and print active feature switches.
     Check {
         #[arg(long, default_value = "config.local.toml")]
         config: PathBuf,
+        #[arg(long, env = "XH_HAOS_OPTIONS")]
+        haos_options: Option<PathBuf>,
     },
     /// Generate a macOS launchd plist or Linux systemd service unit on stdout.
     ServiceUnit {
@@ -51,8 +55,7 @@ enum Commands {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -62,8 +65,17 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     match cli.cmd {
-        Commands::Check { config } => {
-            let cfg = config::NativeConfig::load(&config)?;
+        Commands::Check { config, haos_options } => {
+            let mut cfg = if config.is_file() {
+                config::NativeConfig::load(&config)?
+            } else {
+                config::NativeConfig::default()
+            };
+            if let Some(ref hp) = haos_options {
+                cfg.apply_haos_options(hp)?;
+                cfg.hydrate_from_legacy_dirs();
+                cfg.validate()?;
+            }
             println!(
                 "config valid: did={:?} uid={:?} lan_ip={} features={:?}",
                 cfg.identity.did,
@@ -87,20 +99,43 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Commands::Run { config } => run_daemon(config).await,
+        Commands::Run { config, haos_options } => {
+            let worker_threads = std::env::var("XH_WORKER_THREADS")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(2);
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(worker_threads)
+                .max_blocking_threads(4)
+                .thread_stack_size(512 * 1024)
+                .enable_all()
+                .build()?;
+            rt.block_on(run_daemon(config, haos_options))
+        }
     }
 }
 
-async fn run_daemon(config_path: PathBuf) -> Result<()> {
-    let loaded = if config_path.is_file() {
+async fn run_daemon(config_path: PathBuf, haos_options: Option<PathBuf>) -> Result<()> {
+    let mut loaded = if config_path.is_file() {
         config::NativeConfig::load(&config_path)?
     } else {
-        tracing::warn!(path = %config_path.display(), "config not found; using defaults");
-        let mut c = config::NativeConfig::default();
-        c.hydrate_from_legacy_dirs();
-        c.validate()?;
-        c
+        if haos_options.is_none() {
+            tracing::warn!(path = %config_path.display(), "config not found; using defaults");
+        }
+        config::NativeConfig::default()
     };
+    if let Some(ref hp) = haos_options {
+        loaded.apply_haos_options(hp)?;
+    }
+    loaded.hydrate_from_legacy_dirs();
+    loaded.validate()?;
+    if haos_options.is_some() && !config_path.is_file() {
+        if let Some(parent) = config_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = loaded.save_atomic(&config_path);
+    }
 
     let flags = loaded.features.clone();
     let cfg = Arc::new(RwLock::new(loaded.clone()));

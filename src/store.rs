@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -91,13 +91,14 @@ pub struct TablePatch {
 }
 
 /// Centralized SQLite WAL storage backing Secondary sync and Primary takeover.
+#[derive(Clone)]
 pub struct HubStore {
     pub data_dir: PathBuf,
-    devinfo_db: Mutex<Connection>,
-    hotdata_db: Mutex<Connection>,
-    btrpc_db: Mutex<Connection>,
+    devinfo_db: Arc<Mutex<Connection>>,
+    hotdata_db: Arc<Mutex<Connection>>,
+    btrpc_db: Arc<Mutex<Connection>>,
     offline_keys_path: PathBuf,
-    pub(crate) filesync_lock: tokio::sync::Mutex<()>,
+    pub(crate) filesync_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl HubStore {
@@ -135,11 +136,11 @@ impl HubStore {
 
         let store = Self {
             data_dir: data_dir.to_path_buf(),
-            devinfo_db: Mutex::new(devinfo_db),
-            hotdata_db: Mutex::new(hotdata_db),
-            btrpc_db: Mutex::new(btrpc_db),
+            devinfo_db: Arc::new(Mutex::new(devinfo_db)),
+            hotdata_db: Arc::new(Mutex::new(hotdata_db)),
+            btrpc_db: Arc::new(Mutex::new(btrpc_db)),
             offline_keys_path: data_dir.join("local/offline-keys.json"),
-            filesync_lock: tokio::sync::Mutex::new(()),
+            filesync_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
         crate::secondary::recover_filesync_txn(&store)?;
         Ok(store)
@@ -147,7 +148,7 @@ impl HubStore {
 
     pub fn upsert_device(&self, dev: &DeviceRecord) -> Result<()> {
         let conn = self.devinfo_db.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute(
+        let mut stmt = conn.prepare_cached(
             "INSERT INTO device_v4 (did, roomid, dev_name, connect_type, pdid, token, mac, room_name, model, online, ip, homeid)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(did) DO UPDATE SET
@@ -155,23 +156,31 @@ impl HubStore {
                pdid=excluded.pdid, token=excluded.token, mac=excluded.mac,
                room_name=excluded.room_name, model=excluded.model, online=excluded.online,
                ip=excluded.ip, homeid=excluded.homeid",
-            params![
-                dev.did, dev.roomid, dev.dev_name, dev.connect_type, dev.pdid, dev.token,
-                dev.mac, dev.room_name, dev.model, dev.online, dev.ip, dev.homeid
-            ],
         )?;
+        stmt.execute(params![
+            dev.did, dev.roomid, dev.dev_name, dev.connect_type, dev.pdid, dev.token,
+            dev.mac, dev.room_name, dev.model, dev.online, dev.ip, dev.homeid
+        ])?;
         Ok(())
     }
 
     pub fn delete_device(&self, did: &str) -> Result<usize> {
         let conn = self.devinfo_db.lock().unwrap_or_else(|e| e.into_inner());
-        let n = conn.execute("DELETE FROM device_v4 WHERE did = ?1", params![did])?;
+        let mut stmt = conn.prepare_cached("DELETE FROM device_v4 WHERE did = ?1")?;
+        let n = stmt.execute(params![did])?;
         Ok(n)
+    }
+
+    pub fn device_count(&self) -> Result<usize> {
+        let conn = self.devinfo_db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare_cached("SELECT COUNT(*) FROM device_v4")?;
+        let cnt: i64 = stmt.query_row([], |r| r.get(0))?;
+        Ok(cnt.max(0) as usize)
     }
 
     pub fn list_devices(&self) -> Result<Vec<DeviceRecord>> {
         let conn = self.devinfo_db.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT did, COALESCE(roomid,''), COALESCE(dev_name,''), COALESCE(connect_type,''),
                     COALESCE(pdid,''), COALESCE(token,''), COALESCE(mac,''), COALESCE(room_name,''),
                     COALESCE(urn,''), COALESCE(model,''), COALESCE(online,''), COALESCE(ip,''), COALESCE(homeid,'')
@@ -204,20 +213,40 @@ impl HubStore {
     pub fn hot_set(&self, table: &str, key: &str, value: &str) -> Result<()> {
         let tbl = valid_hot_table(table)?;
         let conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute(
-            &format!(
+        let mut stmt = conn.prepare_cached(&format!(
+            r#"INSERT INTO "{tbl}"(key, value) VALUES (?1, ?2)
+               ON CONFLICT(key) DO UPDATE SET value=excluded.value"#
+        ))?;
+        stmt.execute(params![key, value])?;
+        Ok(())
+    }
+
+    pub fn hot_set_batch(&self, table: &str, items: &[(&str, String)]) -> Result<usize> {
+        let tbl = valid_hot_table(table)?;
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let mut applied = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(&format!(
                 r#"INSERT INTO "{tbl}"(key, value) VALUES (?1, ?2)
                    ON CONFLICT(key) DO UPDATE SET value=excluded.value"#
-            ),
-            params![key, value],
-        )?;
-        Ok(())
+            ))?;
+            for (k, v) in items {
+                stmt.execute(params![k, v])?;
+                applied += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(applied)
     }
 
     pub fn hot_get(&self, table: &str, key: &str) -> Result<Option<String>> {
         let tbl = valid_hot_table(table)?;
         let conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn.prepare(&format!(r#"SELECT value FROM "{tbl}" WHERE key = ?1"#))?;
+        let mut stmt = conn.prepare_cached(&format!(r#"SELECT value FROM "{tbl}" WHERE key = ?1"#))?;
         let mut rows = stmt.query(params![key])?;
         if let Some(r) = rows.next()? {
             return Ok(Some(r.get(0)?));
@@ -228,7 +257,7 @@ impl HubStore {
     pub fn hot_dump(&self, table: &str) -> Result<BTreeMap<String, String>> {
         let tbl = valid_hot_table(table)?;
         let conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn.prepare(&format!(r#"SELECT key, value FROM "{tbl}""#))?;
+        let mut stmt = conn.prepare_cached(&format!(r#"SELECT key, value FROM "{tbl}""#))?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         let mut out = BTreeMap::new();
         for row in rows {
@@ -240,7 +269,7 @@ impl HubStore {
 
     pub fn hot_dump_all_tables(&self) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
         let conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
-        let mut tstmt = conn.prepare(
+        let mut tstmt = conn.prepare_cached(
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
         )?;
         let table_names: Vec<String> = tstmt
@@ -252,7 +281,7 @@ impl HubStore {
 
         let mut out = BTreeMap::new();
         for tbl in table_names {
-            let mut stmt = conn.prepare(&format!(r#"SELECT key, value FROM "{tbl}""#))?;
+            let mut stmt = conn.prepare_cached(&format!(r#"SELECT key, value FROM "{tbl}""#))?;
             let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             let mut map = BTreeMap::new();
             for row in rows {
@@ -280,7 +309,7 @@ impl HubStore {
 
         if clear_all {
             let existing: Vec<String> = {
-                let mut s = tx.prepare(
+                let mut s = tx.prepare_cached(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
                 )?;
                 let v: Vec<String> = s
@@ -304,7 +333,7 @@ impl HubStore {
             if let Some(ref rep) = patch.replace {
                 if !rep.is_empty() {
                     tx.execute(&format!(r#"DELETE FROM "{tbl}""#), [])?;
-                    let mut stmt = tx.prepare(&format!(r#"REPLACE INTO "{tbl}" (key, value) VALUES (?1, ?2)"#))?;
+                    let mut stmt = tx.prepare_cached(&format!(r#"REPLACE INTO "{tbl}" (key, value) VALUES (?1, ?2)"#))?;
                     for (k, v) in rep {
                         stmt.execute(params![k, v])?;
                         ops += 1;
@@ -312,14 +341,14 @@ impl HubStore {
                 }
             } else {
                 if let Some(ref chgs) = patch.change {
-                    let mut stmt = tx.prepare(&format!(r#"REPLACE INTO "{tbl}" (key, value) VALUES (?1, ?2)"#))?;
+                    let mut stmt = tx.prepare_cached(&format!(r#"REPLACE INTO "{tbl}" (key, value) VALUES (?1, ?2)"#))?;
                     for (k, v) in chgs {
                         stmt.execute(params![k, v])?;
                         ops += 1;
                     }
                 }
                 if let Some(ref dels) = patch.delete {
-                    let mut stmt = tx.prepare(&format!(r#"DELETE FROM "{tbl}" WHERE key = ?1"#))?;
+                    let mut stmt = tx.prepare_cached(&format!(r#"DELETE FROM "{tbl}" WHERE key = ?1"#))?;
                     for k in dels {
                         stmt.execute(params![k])?;
                         ops += 1;
@@ -333,9 +362,25 @@ impl HubStore {
 
     pub fn hot_table_counts(&self) -> BTreeMap<String, usize> {
         let mut counts = BTreeMap::new();
-        if let Ok(all) = self.hot_dump_all_tables() {
-            for (k, v) in all {
-                counts.insert(k, v.len());
+        let conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut tstmt) = conn.prepare_cached(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+        ) else {
+            return counts;
+        };
+        let table_names: Vec<String> = match tstmt.query_map([], |r| r.get(0)) {
+            Ok(rows) => rows
+                .filter_map(|r| r.ok())
+                .filter(|n: &String| valid_sync2_table(n))
+                .collect(),
+            Err(_) => return counts,
+        };
+        drop(tstmt);
+        for tbl in table_names {
+            if let Ok(mut stmt) = conn.prepare_cached(&format!(r#"SELECT COUNT(*) FROM "{tbl}""#)) {
+                if let Ok(cnt) = stmt.query_row([], |r| r.get::<_, i64>(0)) {
+                    counts.insert(tbl, cnt.max(0) as usize);
+                }
             }
         }
         counts
@@ -374,7 +419,7 @@ impl HubStore {
         let tx = conn.transaction()?;
         let mut ops = 0usize;
         if !upserts.is_empty() {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 r#"INSERT INTO "config"(key, value) VALUES (?1, ?2)
                    ON CONFLICT(key) DO UPDATE SET value=excluded.value"#,
             )?;
@@ -384,7 +429,7 @@ impl HubStore {
             }
         }
         if !deletes.is_empty() {
-            let mut stmt = tx.prepare(r#"DELETE FROM "config" WHERE key = ?1"#)?;
+            let mut stmt = tx.prepare_cached(r#"DELETE FROM "config" WHERE key = ?1"#)?;
             for k in deletes {
                 stmt.execute(params![k])?;
                 ops += 1;
@@ -402,7 +447,7 @@ impl HubStore {
         tx.execute(&format!(r#"DELETE FROM "{tbl}""#), [])?;
         {
             let mut stmt =
-                tx.prepare(&format!(r#"INSERT INTO "{tbl}"(key, value) VALUES (?1, ?2)"#))?;
+                tx.prepare_cached(&format!(r#"INSERT INTO "{tbl}"(key, value) VALUES (?1, ?2)"#))?;
             for (k, v) in entries {
                 stmt.execute(params![k, v])?;
             }
@@ -413,24 +458,26 @@ impl HubStore {
 
     pub fn bt_rpc_upsert(&self, method: &str, req: &str, ack: &str, timeout: i64) -> Result<()> {
         let tbl = sanitize_table_ident(method);
-        let conn = self.btrpc_db.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute(
-            "INSERT OR IGNORE INTO rpc_method(method) VALUES (?1)",
-            params![method],
-        )?;
-        conn.execute(
+        let mut conn = self.btrpc_db.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        {
+            let mut mstmt = tx.prepare_cached("INSERT OR IGNORE INTO rpc_method(method) VALUES (?1)")?;
+            mstmt.execute(params![method])?;
+        }
+        tx.execute(
             &format!(
                 "CREATE TABLE IF NOT EXISTS \"{tbl}\"(req TEXT NOT NULL, offset INTEGER NOT NULL, ack TEXT NOT NULL, timeout INTEGER NOT NULL, PRIMARY KEY (req, offset))"
             ),
             [],
         )?;
-        conn.execute(
-            &format!(
+        {
+            let mut rstmt = tx.prepare_cached(&format!(
                 "INSERT INTO \"{tbl}\"(req, offset, ack, timeout) VALUES (?1, 0, ?2, ?3)
                  ON CONFLICT(req, offset) DO UPDATE SET ack=excluded.ack, timeout=excluded.timeout"
-            ),
-            params![req, ack, timeout],
-        )?;
+            ))?;
+            rstmt.execute(params![req, ack, timeout])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -457,6 +504,10 @@ fn open_wal(path: &Path) -> Result<Connection> {
     )?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.pragma_update(None, "mmap_size", 16_777_216i64)?;
+    conn.pragma_update(None, "cache_size", -2000i64)?;
+    conn.pragma_update(None, "journal_size_limit", 4_194_304i64)?;
     conn.busy_timeout(std::time::Duration::from_millis(5000))?;
     Ok(conn)
 }
@@ -514,8 +565,12 @@ mod tests {
             })
             .unwrap();
         assert_eq!(store.list_devices().unwrap().len(), 1);
+        assert_eq!(store.device_count().unwrap(), 1);
         store.hot_set("appMsg", "1001\u{1f602}2.1", r#"{"value":true,"ts":1}"#).unwrap();
         assert!(store.hot_get("appMsg", "1001\u{1f602}2.1").unwrap().is_some());
+        assert_eq!(store.hot_set_batch("appMsg", &[("k1", "v1".into()), ("k2", "v2".into())]).unwrap(), 2);
+        assert_eq!(store.hot_table_counts().get("appMsg").copied(), Some(3));
+        store.bt_rpc_upsert("miIO.ble", r#"{"a":1}"#, "ok", 5).unwrap();
 
         let sample = serde_json::json!({
             "ble_devices": [{

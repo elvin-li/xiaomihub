@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 jobs:
   test-linux:
@@ -112,6 +113,73 @@ jobs:
           gh release download "$TAG" -R "${{ github.repository }}" -p '*.tar.gz' -D all-assets
           (cd all-assets && sha256sum *.tar.gz > SHA256SUMS.txt && cat SHA256SUMS.txt)
           gh release upload "$TAG" -R "${{ github.repository }}" all-assets/SHA256SUMS.txt --clobber
+
+  publish-haos-native:
+    needs: build-linux
+    if: startsWith(github.ref, 'refs/tags/native-v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Stage multi-arch native binaries & read version
+        id: meta
+        run: |
+          mkdir -p bin/amd64 bin/arm64
+          tar -xzf release-assets/xiaomihub-linux-amd64.tar.gz -C bin/amd64 ./xiaomihub xiaomihub 2>/dev/null || tar -xzf release-assets/xiaomihub-linux-amd64.tar.gz -C bin/amd64 xiaomihub
+          tar -xzf release-assets/xiaomihub-linux-arm64.tar.gz -C bin/arm64 ./xiaomihub xiaomihub 2>/dev/null || tar -xzf release-assets/xiaomihub-linux-arm64.tar.gz -C bin/arm64 xiaomihub
+          chmod +x bin/amd64/xiaomihub bin/arm64/xiaomihub
+          VERSION="$(awk -F'"' '/^version:/ {print $2; exit}' xiaomihub-native/config.yaml)"
+          if [ -z "$VERSION" ]; then
+            echo "Could not parse version from xiaomihub-native/config.yaml" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "owner=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build & push multi-arch xiaomihub-native image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.haos-native
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.owner }}/xiaomihub-native:latest
+            ghcr.io/${{ steps.meta.outputs.owner }}/xiaomihub-native:${{ steps.meta.outputs.version }}
+      - name: Build & push HAOS Native App image (amd64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.haos-native
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.owner }}/xiaomihub-native-addon-amd64:latest
+            ghcr.io/${{ steps.meta.outputs.owner }}/xiaomihub-native-addon-amd64:${{ steps.meta.outputs.version }}
+      - name: Build & push HAOS Native App image (aarch64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.haos-native
+          platforms: linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.owner }}/xiaomihub-native-addon-aarch64:latest
+            ghcr.io/${{ steps.meta.outputs.owner }}/xiaomihub-native-addon-aarch64:${{ steps.meta.outputs.version }}
 
   build-macos:
     name: Test, Build & Publish (macOS arm64 + x86_64)

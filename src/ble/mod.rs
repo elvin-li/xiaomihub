@@ -16,10 +16,13 @@ use crate::secondary::{HubRoleState, ROLE_PRIMARY};
 use crate::store::HubStore;
 use anyhow::{bail, Result};
 use esphome::{load_esphome_specs, run_esphome_proxy, EsphomeProxyPool, AD_UUID_MESH_BEACON, AD_UUID_MESH_MESSAGE};
+use mesh_core::crypto::{Aes128Enc, AesKeyInit};
 use mesh_proxy::{run_mesh_proxy_manager, MeshAdvCandidate, MeshCommandBus, MeshOp};
 use mibeacon::{
-    decode_mibeacon_eid_to_props, decrypt_mibeacon_frame, parse_beaconkey_hex, parse_mibeacon,
-    parse_mibeacon_objects,
+    decode_mibeacon_eid_to_props, expand_legacy_beaconkey, extract_fe95_dedup_fields,
+    extract_mibeacon_full_counter_ref, mac_le_to_u64, parse_beaconkey_hex, parse_mac_le,
+    parse_mac_u64, parse_mibeacon_objects_ref, parse_mibeacon_ref, decrypt_mibeacon_ref_with_cipher,
+    MiBeaconReplayWindow,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -48,10 +51,12 @@ pub struct BleStats {
     pub mesh_tx_pdus: AtomicU64,
     pub mesh_prov_count: AtomicU64,
     pub mesh_prov_stage: RwLock<String>,
+    cfg_watch: tokio::sync::watch::Sender<u64>,
 }
 
 impl Default for BleStats {
     fn default() -> Self {
+        let (cfg_watch, _) = tokio::sync::watch::channel(0u64);
         Self {
             scanning: AtomicBool::new(false),
             frames_rx: AtomicU64::new(0),
@@ -70,6 +75,7 @@ impl Default for BleStats {
             mesh_tx_pdus: AtomicU64::new(0),
             mesh_prov_count: AtomicU64::new(0),
             mesh_prov_stage: RwLock::new("idle".to_string()),
+            cfg_watch,
         }
     }
 }
@@ -78,6 +84,14 @@ impl BleStats {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
+
+    pub fn notify_cfg_changed(&self) {
+        self.cfg_watch.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    pub fn subscribe_cfg(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.cfg_watch.subscribe()
+    }
 }
 
 #[derive(Clone)]
@@ -85,6 +99,8 @@ struct AuthedBle {
     did: String,
     pdid: u32,
     key: Vec<u8>,
+    cipher: Option<Aes128Enc>,
+    notify_topic: String,
 }
 
 /// Bounded 60s duplicate filter preventing dual-advertisement flip-flop.
@@ -453,20 +469,31 @@ pub async fn run_ble_engine(
         (rssi, reconn, filt, prov)
     };
 
-    // Index authorized BLE beaconkeys by uppercase MAC
-    let mut authed_by_mac: HashMap<String, AuthedBle> = HashMap::new();
+    // Index authorized BLE beaconkeys by 48-bit MAC integer with pre-expanded AES-128 key schedule
+    let mut authed_by_mac: HashMap<u64, AuthedBle> = HashMap::new();
+    let mut replay_window = MiBeaconReplayWindow::new();
     if let Ok(okeys) = store.load_offline_keys() {
         for b in okeys.all_ble_devices() {
             if let Some(key) = parse_beaconkey_hex(&b.beaconkey) {
-                if !b.mac.is_empty() && !b.did.is_empty() {
-                    authed_by_mac.insert(
-                        b.mac.trim().to_ascii_uppercase(),
-                        AuthedBle {
-                            did: b.did.clone(),
-                            pdid: b.pdid,
-                            key,
-                        },
-                    );
+                if let Some(mac_u64) = parse_mac_u64(&b.mac) {
+                    if !b.did.is_empty() {
+                        let expanded = expand_legacy_beaconkey(&key, false).unwrap_or_else(|_| key.clone());
+                        let cipher = <[u8; 16]>::try_from(expanded.as_slice())
+                            .ok()
+                            .map(|k| Aes128Enc::new((&k).into()));
+                        let notify_topic = format!("local/appMsg/notify/iot/{}", b.did);
+                        authed_by_mac.insert(
+                            mac_u64,
+                            AuthedBle {
+                                did: b.did.clone(),
+                                pdid: b.pdid,
+                                key,
+                                cipher,
+                                notify_topic,
+                            },
+                        );
+                        replay_window.pin_device(mac_u64);
+                    }
                 }
             }
         }
@@ -508,28 +535,12 @@ pub async fn run_ble_engine(
     // Optional macOS CoreBluetooth / Linux raw HCI host radio scanner (passive local RF)
     let want_cb = host_ble_enabled || (ble_gw_enabled && cfg!(target_os = "macos"));
     let mut host_scanning = false;
-    let cb_bridge_handle = if want_cb && cfg!(target_os = "macos") {
-        let (cb_tx, mut cb_rx) = tokio::sync::mpsc::channel::<macos_cb::CbRawAdv>(512);
-        macos_cb::start_scan(cb_tx);
+    if want_cb && cfg!(target_os = "macos") {
+        macos_cb::start_scan(adv_tx.clone());
         host_scanning = true;
-        let atx = adv_tx.clone();
-        let tok = cancel.child_token();
-        Some(tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = tok.cancelled() => break,
-                    Some(raw) = cb_rx.recv() => {
-                        let _ = atx.try_send((None, String::new(), raw.uuid16, raw.rssi, raw.payload));
-                    }
-                }
-            }
-        }))
-    } else {
-        if host_ble_enabled && cfg!(target_os = "linux") {
-            host_scanning = linux_hci::spawn_linux_hci_scan(adv_tx.clone(), cancel.child_token());
-        }
-        None
-    };
+    } else if host_ble_enabled && cfg!(target_os = "linux") {
+        host_scanning = linux_hci::spawn_linux_hci_scan(adv_tx.clone(), cancel.child_token());
+    }
     ble_stats.scanning.store(host_scanning, Ordering::Relaxed);
 
     // Optional ESPHome :6053 Proxy Pool (up to 16 nodes, plaintext or Noise NNpsk0 + GATT proxy)
@@ -597,8 +608,8 @@ pub async fn run_ble_engine(
     let mut cmd_rx = bus.register_rpc("local/ble/meshWrite");
     let mut mode_c = ble_mode.clone();
     let role_c = Arc::clone(&role_state);
-    let mut dedup: BoundedDedup<(String, u32)> = BoundedDedup::new(512, Duration::from_secs(60));
-    let mut cfg_poll = tokio::time::interval(Duration::from_millis(100));
+    let engine_start = Instant::now();
+    let mut cfg_rx = ble_stats.subscribe_cfg();
 
     loop {
         let sync_live_mesh = |cfg: &Arc<RwLock<NativeConfig>>,
@@ -654,7 +665,7 @@ pub async fn run_ble_engine(
 
         tokio::select! {
             _ = cancel.cancelled() => break,
-            _ = cfg_poll.tick() => {
+            Ok(()) = cfg_rx.changed() => {
                 sync_live_mesh(
                     &cfg,
                     &mut ble_mesh_enabled,
@@ -668,49 +679,71 @@ pub async fn run_ble_engine(
                 ble_stats.frames_rx.fetch_add(1, Ordering::Relaxed);
                 if let Some(ref mtx) = mesh_adv_tx {
                     let is_raw_mesh = matches!(uuid16, AD_UUID_MESH_MESSAGE | AD_UUID_MESH_BEACON);
-                    if (is_raw_mesh || fb_mac.is_some())
-                        && matches!(
-                            uuid16,
-                            0x1828 | 0x1827 | 0xFE95 | AD_UUID_MESH_MESSAGE | AD_UUID_MESH_BEACON
-                        )
-                    {
-                        let _ = mtx.try_send(MeshAdvCandidate {
-                            mac: fb_mac.clone().unwrap_or_default(),
-                            rssi,
-                            local_name: lname,
-                            svc_data_16: vec![(uuid16, payload.clone())],
-                            seen_at: Instant::now(),
-                        });
+                    let is_mesh_cand = (is_raw_mesh || fb_mac.is_some())
+                        && match uuid16 {
+                            0xFE95 => {
+                                payload.len() >= 5 && {
+                                    let fctrl = u16::from_le_bytes([payload[0], payload[1]]);
+                                    (fctrl & 0x0080) != 0 && (fctrl & 0x0008) == 0
+                                }
+                            }
+                            0x1828 | 0x1827 | AD_UUID_MESH_MESSAGE | AD_UUID_MESH_BEACON => true,
+                            _ => false,
+                        };
+                    if is_mesh_cand {
+                        if uuid16 == 0xFE95 {
+                            let _ = mtx.try_send(MeshAdvCandidate {
+                                mac: fb_mac.clone().unwrap_or_default(),
+                                rssi,
+                                local_name: lname,
+                                svc_data_16: vec![(uuid16, payload.clone())],
+                                seen_at: Instant::now(),
+                            });
+                        } else {
+                            let _ = mtx.try_send(MeshAdvCandidate {
+                                mac: fb_mac.unwrap_or_default(),
+                                rssi,
+                                local_name: lname,
+                                svc_data_16: vec![(uuid16, payload)],
+                                seen_at: Instant::now(),
+                            });
+                            continue;
+                        }
                     }
                 }
                 if uuid16 == 0xFE95 {
-                    if let Ok(frame) = parse_mibeacon(&payload, fb_mac.as_deref()) {
-                        if let Some(dev) = authed_by_mac.get(&frame.mac) {
-                            if let Ok((pt, full_cnt)) = decrypt_mibeacon_frame(&frame, &dev.key) {
-                                if !dedup.check_and_insert((dev.did.clone(), full_cnt), Instant::now()) {
+                    let fb_mac_le = fb_mac.as_deref().filter(|s| !s.is_empty()).and_then(parse_mac_le);
+                    let fb_mac_u64 = fb_mac_le.as_ref().map(mac_le_to_u64).unwrap_or(0);
+                    if let Some(dedup_f) = extract_fe95_dedup_fields(&payload, fb_mac_u64) {
+                        if let Some(dev) = authed_by_mac.get(&dedup_f.mac_u64) {
+                            if let Ok(frame) = parse_mibeacon_ref(&payload, fb_mac_le) {
+                                let full_cnt = extract_mibeacon_full_counter_ref(&frame);
+                                let now_ms = engine_start.elapsed().as_millis() as u64;
+                                if !replay_window.should_decrypt(frame.mac_u64, full_cnt, now_ms, frame.payload) {
                                     continue;
                                 }
-                                let objs = parse_mibeacon_objects(&pt, true);
-                                let mut prop_updates = Vec::new();
-                                for (eid, edata) in &objs {
-                                    prop_updates.extend(decode_mibeacon_eid_to_props(*eid, edata));
-                                }
-                                tracing::debug!(did = %dev.did, pdid = frame.product_id, obj_cnt = objs.len(), props = prop_updates.len(), "mibeacon decoded");
-                                ble_stats.frames_decrypted.fetch_add(1, Ordering::Relaxed);
-                                let pdid = if dev.pdid > 0 { dev.pdid } else { frame.product_id as u32 };
-                                link_hub.publish_mibeacon(&dev.did, pdid, rssi, &prop_updates);
-                                if !prop_updates.is_empty() {
-                                    for (siid, piid, val) in &prop_updates {
-                                        let ev = json!({
-                                            "did": dev.did,
-                                            "siid": siid,
-                                            "piid": piid,
-                                            "value": val.to_json(),
-                                        });
-                                        bus.publish(
-                                            &format!("local/appMsg/notify/iot/{}", dev.did),
-                                            ev.to_string().into_bytes(),
-                                        );
+                                if let Ok((pt, dec_cnt)) = decrypt_mibeacon_ref_with_cipher(&frame, dev.cipher.as_ref(), &dev.key) {
+                                    replay_window.commit(frame.mac_u64, dec_cnt, now_ms, frame.payload);
+                                    let objs = parse_mibeacon_objects_ref(&pt, true);
+                                    let mut prop_updates = Vec::new();
+                                    for (eid, edata) in &objs {
+                                        prop_updates.extend(decode_mibeacon_eid_to_props(*eid, edata));
+                                    }
+                                    tracing::debug!(did = %dev.did, pdid = frame.product_id, obj_cnt = objs.len(), props = prop_updates.len(), "mibeacon decoded");
+                                    ble_stats.frames_decrypted.fetch_add(1, Ordering::Relaxed);
+                                    let pdid = if dev.pdid > 0 { dev.pdid } else { frame.product_id as u32 };
+                                    link_hub.publish_mibeacon(&dev.did, pdid, rssi, &prop_updates);
+                                    if !prop_updates.is_empty() {
+                                        for (siid, piid, val) in &prop_updates {
+                                            if let Ok(ev_bytes) = serde_json::to_vec(&json!({
+                                                "did": dev.did,
+                                                "siid": siid,
+                                                "piid": piid,
+                                                "value": val.to_json(),
+                                            })) {
+                                                bus.publish(&dev.notify_topic, ev_bytes);
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -769,9 +802,6 @@ pub async fn run_ble_engine(
         macos_cb::stop_scan();
     }
     ble_stats.scanning.store(false, Ordering::Relaxed);
-    if let Some(h) = cb_bridge_handle {
-        h.abort();
-    }
     if let Some(t) = mesh_tok.take() {
         t.cancel();
     }

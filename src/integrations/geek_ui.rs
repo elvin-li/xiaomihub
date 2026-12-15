@@ -75,7 +75,7 @@ const AUTO_LOGIN_SNIPPET: &[u8] = br#"<script>(function(){if(window.__xhGeekAuto
 struct CachedAsset {
     content_type: String,
     etag: String,
-    body: Vec<u8>,
+    body: Bytes,
 }
 
 #[derive(Default)]
@@ -166,11 +166,11 @@ impl GeekUiState {
         hex::encode(h.finalize())
     }
 
-    fn disk_get(&self, path: &str) -> Option<CachedAsset> {
+    fn disk_get_sync(disk_cache_dir: &Path, path: &str) -> Option<CachedAsset> {
         let stem = Self::cache_stem(path);
-        let meta_raw = std::fs::read_to_string(self.disk_cache_dir.join(format!("{stem}.json"))).ok()?;
+        let meta_raw = std::fs::read_to_string(disk_cache_dir.join(format!("{stem}.json"))).ok()?;
         let meta: Value = serde_json::from_str(&meta_raw).ok()?;
-        let body = std::fs::read(self.disk_cache_dir.join(format!("{stem}.bin"))).ok()?;
+        let body = std::fs::read(disk_cache_dir.join(format!("{stem}.bin"))).ok()?;
         if body.len() > MAX_SINGLE_ASSET_BYTES {
             return None;
         }
@@ -185,21 +185,21 @@ impl GeekUiState {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
-            body,
+            body: Bytes::from(body),
         })
     }
 
-    fn disk_put(&self, path: &str, asset: &CachedAsset) {
+    fn disk_put_sync(disk_cache_dir: &Path, path: &str, asset: &CachedAsset) -> Option<usize> {
         if asset.body.len() > MAX_SINGLE_ASSET_BYTES {
-            return;
+            return None;
         }
         let stem = Self::cache_stem(path);
-        let bin_path = self.disk_cache_dir.join(format!("{stem}.bin"));
-        let meta_path = self.disk_cache_dir.join(format!("{stem}.json"));
-        let meta = json!({"ctype": asset.content_type, "etag": asset.etag, "path": path}).to_string();
+        let bin_path = disk_cache_dir.join(format!("{stem}.bin"));
+        let meta_path = disk_cache_dir.join(format!("{stem}.json"));
+        let meta = serde_json::to_vec(&json!({"ctype": asset.content_type, "etag": asset.etag, "path": path})).ok()?;
 
         // Enforce 8 MiB total disk cache cap
-        if let Ok(entries) = std::fs::read_dir(&self.disk_cache_dir) {
+        if let Ok(entries) = std::fs::read_dir(disk_cache_dir) {
             let mut total: usize = 0;
             let mut bins: Vec<(PathBuf, usize, std::time::SystemTime)> = Vec::new();
             for ent in entries.flatten() {
@@ -226,23 +226,26 @@ impl GeekUiState {
         }
 
         let _ = atomic_write_bytes(&bin_path, &asset.body, 0o644);
-        let _ = atomic_write_bytes(&meta_path, meta.as_bytes(), 0o644);
-        if let Ok(rd) = std::fs::read_dir(&self.disk_cache_dir) {
-            let cnt = rd
-                .flatten()
+        let _ = atomic_write_bytes(&meta_path, &meta, 0o644);
+        std::fs::read_dir(disk_cache_dir).ok().map(|rd| {
+            rd.flatten()
                 .filter(|e| e.file_name().to_string_lossy().ends_with(".json"))
-                .count();
-            self.cached_count.store(cnt, Ordering::Relaxed);
-        }
+                .count()
+        })
     }
 
     pub async fn cache_put(&self, path: &str, ctype: &str, etag: &str, body: Vec<u8>) {
         let asset = CachedAsset {
             content_type: ctype.to_string(),
             etag: etag.to_string(),
-            body,
+            body: Bytes::from(body),
         };
-        self.disk_put(path, &asset);
+        let dir = self.disk_cache_dir.clone();
+        let p = path.to_string();
+        let a_c = asset.clone();
+        if let Ok(Some(cnt)) = tokio::task::spawn_blocking(move || Self::disk_put_sync(&dir, &p, &a_c)).await {
+            self.cached_count.store(cnt, Ordering::Relaxed);
+        }
         self.ram_cache.lock().await.insert(path.to_string(), asset);
     }
 
@@ -250,7 +253,9 @@ impl GeekUiState {
         if let Some(a) = self.ram_cache.lock().await.get(path) {
             return Some(a);
         }
-        if let Some(a) = self.disk_get(path) {
+        let dir = self.disk_cache_dir.clone();
+        let p = path.to_string();
+        if let Ok(Some(a)) = tokio::task::spawn_blocking(move || Self::disk_get_sync(&dir, &p)).await {
             self.ram_cache.lock().await.insert(path.to_string(), a.clone());
             return Some(a);
         }
@@ -394,16 +399,6 @@ async fn handle_geek_http(
             .unwrap());
     }
 
-    let (data_dir, lan_ip, geek_port, offline) = {
-        let g = cfg.read().unwrap_or_else(|e| e.into_inner());
-        (
-            g.core.data_dir.clone(),
-            g.effective_lan_ip().to_string(),
-            g.ports.geek_ui,
-            g.offline_barrier(),
-        )
-    };
-    let auto_login = geek_auto_login_enabled(&data_dir);
     let req_path = req.uri().path();
     let wants_gzip = req
         .headers()
@@ -413,7 +408,15 @@ async fn handle_geek_http(
         .unwrap_or(false);
 
     if req_path == "/__xh_geek_passcode" {
-        if !auto_login {
+        let (data_dir, lan_ip, geek_port) = {
+            let g = cfg.read().unwrap_or_else(|e| e.into_inner());
+            (
+                g.core.data_dir.clone(),
+                g.effective_lan_ip().to_string(),
+                g.ports.geek_ui,
+            )
+        };
+        if !geek_auto_login_enabled(&data_dir) {
             return Ok(Response::builder()
                 .status(StatusCode::FORBIDDEN)
                 .header("content-type", "application/json; charset=utf-8")
@@ -424,12 +427,12 @@ async fn handle_geek_http(
                 )))
                 .unwrap());
         }
-        let body = json!({
+        let body = serde_json::to_vec(&json!({
             "code": 0,
             "passcode": geek_state.passcode(),
             "url": format!("http://{lan_ip}:{geek_port}/"),
-        })
-        .to_string();
+        }))
+        .unwrap_or_default();
         return Ok(Response::builder()
             .status(StatusCode::OK)
             .header("content-type", "application/json; charset=utf-8")
@@ -439,6 +442,11 @@ async fn handle_geek_http(
             .unwrap());
     }
 
+    let (data_dir, offline) = {
+        let g = cfg.read().unwrap_or_else(|e| e.into_inner());
+        (g.core.data_dir.clone(), g.offline_barrier())
+    };
+
     let Some(asset_path) = sanitize_asset_path(req_path) else {
         return Ok(Response::builder()
             .status(StatusCode::BAD_REQUEST)
@@ -447,13 +455,12 @@ async fn handle_geek_http(
             .unwrap());
     };
 
-    let cached = geek_state.lookup_cache(&asset_path).await;
-    let mut chosen: Option<CachedAsset> = cached.clone();
+    let mut chosen = geek_state.lookup_cache(&asset_path).await;
 
     if !offline {
         let upstream_url = format!("https://{UPSTREAM_HOST}{UPSTREAM_PREFIX}{asset_path}");
         let mut hdrs = vec![("User-Agent".into(), "XiaomiHub-Native/0.9.0".into())];
-        if let Some(ref c) = cached {
+        if let Some(ref c) = chosen {
             if !c.etag.is_empty() {
                 hdrs.push(("If-None-Match".into(), c.etag.clone()));
             }
@@ -482,7 +489,7 @@ async fn handle_geek_http(
                 chosen = Some(CachedAsset {
                     content_type: ctype,
                     etag,
-                    body: resp.body,
+                    body: Bytes::from(resp.body),
                 });
             }
         }
@@ -491,11 +498,12 @@ async fn handle_geek_http(
     let asset = chosen.unwrap_or_else(|| CachedAsset {
         content_type: "text/html; charset=utf-8".into(),
         etag: String::new(),
-        body: PRIMARY_OFFLINE_HTML.as_bytes().to_vec(),
+        body: Bytes::from_static(PRIMARY_OFFLINE_HTML.as_bytes()),
     });
 
-    let final_body = if auto_login && asset.content_type.to_ascii_lowercase().starts_with("text/html") {
-        inject_auto_login(&asset.body)
+    let is_html = asset.content_type.to_ascii_lowercase().starts_with("text/html");
+    let final_body = if is_html && geek_auto_login_enabled(&data_dir) {
+        Bytes::from(inject_auto_login(&asset.body))
     } else {
         asset.body
     };
@@ -507,13 +515,13 @@ async fn handle_geek_http(
         .header("cache-control", "no-store");
 
     let wire_bytes = if *req.method() == Method::HEAD {
-        Vec::new()
+        Bytes::new()
     } else if wants_gzip && final_body.len() > 256 {
         let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
         if enc.write_all(&final_body).is_ok() {
             if let Ok(gz) = enc.finish() {
                 builder = builder.header("content-encoding", "gzip");
-                gz
+                Bytes::from(gz)
             } else {
                 final_body
             }
@@ -524,7 +532,7 @@ async fn handle_geek_http(
         final_body
     };
 
-    Ok(builder.body(Full::new(Bytes::from(wire_bytes))).unwrap())
+    Ok(builder.body(Full::new(wire_bytes)).unwrap())
 }
 
 // ---------------------------------------------------------------------------
@@ -614,8 +622,9 @@ async fn handle_ws_connection(
             }
             Some(msg) = bus_rx.recv() => {
                 if authed {
-                    let ev = json!({"type": "event", "topic": msg.topic, "data": String::from_utf8_lossy(&msg.payload)});
-                    ws_write_frame(&mut tcp, 0x1, ev.to_string().as_bytes()).await?;
+                    if let Ok(ev_bytes) = serde_json::to_vec(&json!({"type": "event", "topic": &*msg.topic, "data": String::from_utf8_lossy(&msg.payload)})) {
+                        ws_write_frame(&mut tcp, 0x1, &ev_bytes).await?;
+                    }
                 }
             }
             frame_res = ws_read_frame(&mut tcp) => {
@@ -667,18 +676,21 @@ async fn handle_ws_connection(
 }
 
 async fn ws_write_frame(tcp: &mut TcpStream, opcode: u8, payload: &[u8]) -> Result<()> {
-    let mut hdr = Vec::with_capacity(10);
-    hdr.push(0x80 | (opcode & 0x0F));
-    if payload.len() < 126 {
-        hdr.push(payload.len() as u8);
+    let mut hdr = [0u8; 10];
+    hdr[0] = 0x80 | (opcode & 0x0F);
+    let hdr_len = if payload.len() < 126 {
+        hdr[1] = payload.len() as u8;
+        2
     } else if payload.len() <= u16::MAX as usize {
-        hdr.push(126);
-        hdr.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        hdr[1] = 126;
+        hdr[2..4].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+        4
     } else {
-        hdr.push(127);
-        hdr.extend_from_slice(&(payload.len() as u64).to_be_bytes());
-    }
-    tcp.write_all(&hdr).await?;
+        hdr[1] = 127;
+        hdr[2..10].copy_from_slice(&(payload.len() as u64).to_be_bytes());
+        10
+    };
+    tcp.write_all(&hdr[..hdr_len]).await?;
     if !payload.is_empty() {
         tcp.write_all(payload).await?;
     }

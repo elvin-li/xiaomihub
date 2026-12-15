@@ -1,0 +1,64 @@
+configuration:
+  lan_ip:
+    name: "Host LAN IP"
+    description: "Leave empty to auto-detect the primary IPv4 address."
+  production_host:
+    name: "Primary Hub LAN IP"
+    description: "Fallback LAN IP for the production router when mDNS discovery is not ready."
+  production_did:
+    name: "Production Router DID Guard"
+    description: "Optional DID of your active primary router to prevent accidental import."
+  miwifi_hostname:
+    name: "MiWiFi mDNS Hostname"
+    description: "Unique hostname advertised over mDNS (must not start with XiaoQiang)."
+  offline_floor:
+    name: "Hard Offline Mode"
+    description: "Block all outbound non-loopback cloud connections."
+  luci_port:
+    name: "Web Console Port"
+    description: "Management UI and identity console port (default 18088)."
+  geek_ui_port:
+    name: "Geek UI Port"
+    description: "Geek automation UI port (default 18086; 0 disables listener)."
+  unihome_link_port:
+    name: "UniHome Link v1 Port"
+    description: "Binary link protocol TCP port (default 18089; 0 disables TCP)."
+  mqtt_lan_port:
+    name: "Central mTLS MQTT Port"
+    description: "Central hub mTLS sync/broker port (default 18883)."
+  enable_cloud_ot:
+    name: "Enable Native Cloud OT"
+    description: "Native TLS-PSK Cloud OT client + local :54321 discovery."
+  enable_secondary:
+    name: "Enable Standby Secondary Sync"
+    description: "Real-time mTLS hotDataSync v3.4 and fileSync receiver."
+  enable_primary_failover:
+    name: "Enable Automatic Primary Failover"
+    description: "Promote automatically if the primary hub goes offline, and abdicate on recovery."
+  enable_primary_automation:
+    name: "Enable Local DAG Automation"
+    description: "Run synced .jsonz automation graphs locally when acting as Primary."
+  enable_ble_gateway:
+    name: "Enable MiBeacon BLE Gateway"
+    description: "Decrypt 0xFE95 MiBeacon v2-v5 broadcasts locally."
+  enable_ble_mesh:
+    name: "Enable BLE Mesh Proxy & Control"
+    description: "Active Xiaomi 0x038F / SIG Mesh control and 0xFE95 RDT provisioning."
+  enable_esphome_proxies:
+    name: "Enable ESPHome Proxy Pool"
+    description: "Connect to up to 16 ESPHome :6053 Bluetooth proxies."
+  enable_host_ble:
+    name: "Enable Host Bluetooth Adapter"
+    description: "Use local BlueZ HCI adapter (requires host Bluetooth permissions)."
+  enable_unihome_link:
+    name: "Enable UniHome Link v1"
+    description: "Sub-ms binary telemetry stream for UniHome."
+  enable_ha_mqtt:
+    name: "Enable HA MQTT Discovery"
+    description: "Publish BLE/Mesh entities to Home Assistant MQTT."
+  enable_geek_ui:
+    name: "Enable Geek Web UI"
+    description: "Local Geek automation proxy, cache, and passcode lookup."
+  ble_mode:
+    name: "BLE Mesh Write Arbitration Mode"
+    description: "auto (readonly while standby), central_slave, or parallel."

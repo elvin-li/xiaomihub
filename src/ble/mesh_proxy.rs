@@ -42,12 +42,12 @@ pub enum MeshOp {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct MeshCmdEnvelope {
     pub op: MeshOp,
     pub deadline: Instant,
     pub cancelled: Arc<AtomicBool>,
-    pub reply: Option<Arc<tokio::sync::Mutex<Option<oneshot::Sender<Result<()>>>>>>,
+    pub reply: Option<oneshot::Sender<Result<()>>>,
 }
 
 impl MeshCmdEnvelope {
@@ -111,7 +111,7 @@ impl MeshCommandBus {
             op,
             deadline,
             cancelled: Arc::clone(&cancelled),
-            reply: Some(Arc::new(tokio::sync::Mutex::new(Some(rt)))),
+            reply: Some(rt),
         };
         if let Err(err) = tokio::time::timeout_at(tokio_deadline, sender.send(env)).await {
             let _ = err;
@@ -352,18 +352,25 @@ pub async fn run_mesh_proxy_manager(
     let mut proxy_cands: HashMap<String, (i32, Instant)> = HashMap::new();
     let mut unprov_cands: HashMap<String, (Instant, u16)> = HashMap::new();
     let mut active_conn: Option<(EsphomeGattConn, u32, mpsc::Receiver<Vec<u8>>)> = None;
-    let mut last_connect_try = Instant::now() - Duration::from_secs(60);
+    let reconnect_wait = Duration::from_secs(reconnect_secs.max(10));
+    let mut last_connect_try = Instant::now() - reconnect_wait;
+    let mut last_cand_prune = Instant::now();
+    let proxy_filter_upper = proxy_filter.to_ascii_uppercase();
     let mut tid_counter: u8 = 1;
-    let mut tick = tokio::time::interval(Duration::from_secs(2));
 
     loop {
+        let connect_sleep_dur = if active_conn.is_none() && !proxy_cands.is_empty() {
+            Some(reconnect_wait.saturating_sub(last_connect_try.elapsed()))
+        } else {
+            None
+        };
         tokio::select! {
             _ = cancel.cancelled() => break,
             Some(cand) = adv_rx.recv() => {
                 let now = Instant::now();
                 for (u16_id, data) in &cand.svc_data_16 {
                     if *u16_id == SVC_MESH_PROXY && decoder.keys.matches_proxy_service_data(data) {
-                        if cand.rssi >= proxy_rssi_min && (proxy_filter.is_empty() || cand.mac.contains(&proxy_filter.to_ascii_uppercase()) || cand.local_name.contains(&proxy_filter)) {
+                        if cand.rssi >= proxy_rssi_min && (proxy_filter.is_empty() || cand.mac.contains(&proxy_filter_upper) || cand.local_name.contains(&proxy_filter)) {
                             proxy_cands.insert(cand.mac.clone(), (cand.rssi, now));
                         }
                     } else if *u16_id == AD_UUID_MESH_MESSAGE {
@@ -401,8 +408,14 @@ pub async fn run_mesh_proxy_manager(
                         unprov_cands.insert(cand.mac.clone(), (now, pdid));
                     }
                 }
-                proxy_cands.retain(|_, (_, ts)| now.duration_since(*ts) <= Duration::from_secs(120));
-                unprov_cands.retain(|_, (ts, _)| now.duration_since(*ts) <= Duration::from_secs(120));
+                if now.duration_since(last_cand_prune) >= Duration::from_secs(30)
+                    || proxy_cands.len() > 64
+                    || unprov_cands.len() > 64
+                {
+                    proxy_cands.retain(|_, (_, ts)| now.duration_since(*ts) <= Duration::from_secs(120));
+                    unprov_cands.retain(|_, (ts, _)| now.duration_since(*ts) <= Duration::from_secs(120));
+                    last_cand_prune = now;
+                }
                 ble_stats.mesh_proxy_count.store(proxy_cands.len(), Ordering::Relaxed);
                 ble_stats.mesh_unprov_count.store(unprov_cands.len(), Ordering::Relaxed);
 
@@ -417,10 +430,8 @@ pub async fn run_mesh_proxy_manager(
             Some(env) = cmd_rx.recv() => {
                 if env.is_expired() {
                     tracing::debug!("dropping expired/cancelled BLE Mesh command before SEQ allocation");
-                    if let Some(slot) = env.reply {
-                        if let Some(tx) = slot.lock().await.take() {
-                            let _ = tx.send(Err(anyhow::anyhow!("BLE Mesh command expired before transmit")));
-                        }
+                    if let Some(tx) = env.reply {
+                        let _ = tx.send(Err(anyhow::anyhow!("BLE Mesh command expired before transmit")));
                     }
                     continue;
                 }
@@ -526,10 +537,8 @@ pub async fn run_mesh_proxy_manager(
                         }
                     }
                 };
-                if let Some(slot) = env.reply {
-                    if let Some(tx) = slot.lock().await.take() {
-                        let _ = tx.send(res);
-                    }
+                if let Some(tx) = env.reply {
+                    let _ = tx.send(res);
                 }
             }
             n_res = async {
@@ -566,8 +575,20 @@ pub async fn run_mesh_proxy_manager(
                     ble_stats.mesh_proxy_connected.store(false, Ordering::Relaxed);
                 }
             }
-            _ = tick.tick() => {
-                if active_conn.is_none() && last_connect_try.elapsed() >= Duration::from_secs(reconnect_secs.max(10)) {
+            _ = async {
+                match connect_sleep_dur {
+                    Some(d) if d.is_zero() => {}
+                    Some(d) => tokio::time::sleep(d).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                let now = Instant::now();
+                proxy_cands.retain(|_, (_, ts)| now.duration_since(*ts) <= Duration::from_secs(120));
+                unprov_cands.retain(|_, (ts, _)| now.duration_since(*ts) <= Duration::from_secs(120));
+                last_cand_prune = now;
+                ble_stats.mesh_proxy_count.store(proxy_cands.len(), Ordering::Relaxed);
+                ble_stats.mesh_unprov_count.store(unprov_cands.len(), Ordering::Relaxed);
+                if active_conn.is_none() && last_connect_try.elapsed() >= reconnect_wait {
                     if let Some((best_mac, (rssi, _))) = proxy_cands.iter().max_by_key(|(_, (r, _))| *r).map(|(m, (r, t))| (m.clone(), (*r, *t))) {
                         last_connect_try = Instant::now();
                         if let Ok(gatt) = esphome_pool.connect_gatt(&best_mac, Duration::from_secs(12)).await {
@@ -867,7 +888,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(bus_msg.topic, "local/appMsg/notify/iot/mesh_lamp_1");
+        assert_eq!(&*bus_msg.topic, "local/appMsg/notify/iot/mesh_lamp_1");
         let ev_json: Value = serde_json::from_slice(&bus_msg.payload).unwrap();
         assert_eq!(ev_json["siid"], 2);
         assert_eq!(ev_json["piid"], 1);

@@ -4,15 +4,10 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{OnceLock, RwLock};
 use tokio::sync::mpsc;
 
-#[derive(Debug, Clone)]
-pub struct CbRawAdv {
-    pub uuid16: u16,
-    pub payload: Vec<u8>,
-    pub rssi: i32,
-}
+pub type RawAdvMsg = (Option<String>, String, u16, i32, Vec<u8>);
 
 static CB_STATE: AtomicI32 = AtomicI32::new(0);
-static CB_TX: OnceLock<RwLock<Option<mpsc::Sender<CbRawAdv>>>> = OnceLock::new();
+static CB_TX: OnceLock<RwLock<Option<mpsc::Sender<RawAdvMsg>>>> = OnceLock::new();
 
 pub fn current_cb_state() -> i32 {
     CB_STATE.load(Ordering::Relaxed)
@@ -39,11 +34,7 @@ mod ffi {
         if let Some(lock) = CB_TX.get() {
             if let Ok(g) = lock.try_read() {
                 if let Some(ref tx) = *g {
-                    let _ = tx.try_send(CbRawAdv {
-                        uuid16,
-                        payload: slice.to_vec(),
-                        rssi,
-                    });
+                    let _ = tx.try_send((None, String::new(), uuid16, rssi, slice.to_vec()));
                 }
             }
         }
@@ -53,7 +44,7 @@ mod ffi {
         CB_STATE.store(state, Ordering::Relaxed);
     }
 
-    pub fn start_scan(tx: mpsc::Sender<CbRawAdv>) {
+    pub fn start_scan(tx: mpsc::Sender<RawAdvMsg>) {
         let cell = CB_TX.get_or_init(|| RwLock::new(None));
         *cell.write().unwrap_or_else(|e| e.into_inner()) = Some(tx);
         unsafe {
@@ -74,7 +65,7 @@ mod ffi {
 #[cfg(not(target_os = "macos"))]
 mod ffi {
     use super::*;
-    pub fn start_scan(tx: mpsc::Sender<CbRawAdv>) {
+    pub fn start_scan(tx: mpsc::Sender<RawAdvMsg>) {
         let _ = CB_TX.get_or_init(|| RwLock::new(Some(tx)));
     }
     pub fn stop_scan() {}

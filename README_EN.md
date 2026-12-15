@@ -29,9 +29,20 @@
   - **Home Assistant & Local Management UI**: Native **UniHome Link v1** (`:18089` / Unix socket), **HA MQTT Auto-Discovery**, **Geek UI** (`:18086` cached static assets + `/centrallinkws/` proxy + auto-login), and **Web Console** (`:18088/identity` with one-shot QR key sync, JSON/YAML import, and live `[features]` hot toggles).
 - **Structured Supervision (`src/supervisor.rs`)**: Independent task panic isolation, jittered exponential backoff restarts, bounded queues across every hot path, graceful `SIGTERM`/`SIGINT` drain, and built-in `launchd` / `systemd` service installers.
 
+## Home Assistant OS (HAOS) App Store
+
+This repository serves two HA 2026+ compliant Home Assistant OS Apps on the default branch:
+
+1. **XiaomiHub Native (`xiaomihub_native`)** *(Recommended)*: Ultra-lean single-binary Rust image (`ghcr.io/elvin-li/xiaomihub-native-addon-{arch}`) with native `/data/options.json` integration.
+2. **XiaomiHub Container Edition (`xiaomihub`)**: Legacy container image (`0.6.4` from `main`) for setups requiring external `armv7_image.tar` / `miio_client`.
+
+Add `https://github.com/elvin-li/xiaomihub` in Home Assistant → **Settings → Apps → App Store → ⋮ → Repositories**:
+
+[![Open your Home Assistant instance and show the add add-on repository dialog with a specific repository URL pre-filled.](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Felvin-li%2Fxiaomihub)
+
 ## Prebuilt Releases (No Toolchain Required)
 
-Download the archive for your platform from [Releases (`native-v*`)](https://github.com/elvin-li/xiaomihub/releases/tag/native-v0.9.6) and verify `SHA256SUMS.txt`:
+Download the archive for your platform from [Releases (`native-v*`)](https://github.com/elvin-li/xiaomihub/releases/tag/native-v0.9.7) and verify `SHA256SUMS.txt`:
 
 | Platform | Archive | Notes |
 | --- | --- | --- |
@@ -43,7 +54,7 @@ Download the archive for your platform from [Releases (`native-v*`)](https://git
 | Linux `ARMv7` (`armv7hf`) | `xiaomihub-linux-armv7.tar.gz` | 32-bit ARM routers / boxes |
 
 ```sh
-curl -fLO https://github.com/elvin-li/xiaomihub/releases/download/native-v0.9.6/xiaomihub-darwin-arm64.tar.gz
+curl -fLO https://github.com/elvin-li/xiaomihub/releases/download/native-v0.9.7/xiaomihub-darwin-arm64.tar.gz
 tar -xzf xiaomihub-darwin-arm64.tar.gz
 cp config.example.toml config.local.toml
 ./xiaomihub check --config config.local.toml

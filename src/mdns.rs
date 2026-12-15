@@ -477,7 +477,7 @@ pub struct ParsedMdns {
 }
 
 fn read_dns_name(pkt: &[u8], mut off: usize) -> Option<(String, usize)> {
-    let mut labels: Vec<String> = Vec::new();
+    let mut out = String::with_capacity(48);
     let mut end_off: Option<usize> = None;
     let mut jumps = 0usize;
 
@@ -509,10 +509,17 @@ fn read_dns_name(pkt: &[u8], mut off: usize) -> Option<(String, usize)> {
         if off + l > pkt.len() {
             return None;
         }
-        labels.push(String::from_utf8_lossy(&pkt[off..off + l]).into_owned());
+        if !out.is_empty() {
+            out.push('.');
+        }
+        match std::str::from_utf8(&pkt[off..off + l]) {
+            Ok(s) => out.push_str(s),
+            Err(_) => out.push_str(&String::from_utf8_lossy(&pkt[off..off + l])),
+        }
         off += l;
     }
-    Some((labels.join(".").to_ascii_lowercase(), end_off.unwrap_or(off)))
+    out.make_ascii_lowercase();
+    Some((out, end_off.unwrap_or(off)))
 }
 
 /// Decode RFC 6762 DNS-SD mDNS packet (Questions + Response PTR/SRV/TXT/A records).
@@ -713,7 +720,9 @@ mod macos_dnssd_ffi {
             "did": prof.did,
             "role": prof.role,
         });
-        bus.publish("local/mdns/peer", payload.to_string().into_bytes());
+        if let Ok(bytes) = serde_json::to_vec(&payload) {
+            bus.publish("local/mdns/peer", bytes);
+        }
     }
 
     pub fn start(
@@ -845,6 +854,7 @@ pub async fn run_mdns_discovery(
 
     // UDP :53535 OT election beacon listener/sender (best-effort)
     let udp_sock = bind_ot_beacon_socket(lan_ip).await.ok();
+    let mut role_rx = bus.subscribe("local/central/selfRoleChange");
     let mut buf = [0u8; 1024];
     let mut mdns_buf = [0u8; 2048];
     let mut last_role = init_role;
@@ -852,9 +862,34 @@ pub async fn run_mdns_discovery(
     let mut mdns_tick = tokio::time::interval(Duration::from_secs(30));
 
     loop {
+        let send_ot_beacon = udp_sock.is_some() && (last_role == ROLE_PRIMARY || last_role == ROLE_UNKNOWN);
         tokio::select! {
             _ = cancel.cancelled() => break,
-            _ = beacon_tick.tick() => {
+            Some(_) = role_rx.recv() => {
+                let cur_role = role_state.get();
+                if cur_role != last_role {
+                    last_role = cur_role;
+                    let prof = build_profile(cur_role);
+                    let txt = encode_profile_txt(&prof);
+                    #[cfg(target_os = "macos")]
+                    macos_dnssd_ffi::update_txt(&txt);
+                    #[cfg(not(target_os = "macos"))]
+                    if let Some(ref ms) = mdns_udp {
+                        if !mdns_inst.is_empty() && prod_inst.as_deref() != Some(mdns_inst.as_str()) {
+                            let ann = build_mdns_announce(&mdns_inst, &host_name, lan_ip, mqtt_port, &txt, 120);
+                            let _ = ms.send_to(&ann, SocketAddr::V4(SocketAddrV4::new(MDNS_MULTICAST, MDNS_PORT))).await;
+                        }
+                    }
+                    if cur_role == ROLE_PRIMARY || cur_role == ROLE_UNKNOWN {
+                        beacon_tick.reset();
+                        if let Some(ref s) = udp_sock {
+                            let pkt = pack_ot_beacon(&prof, mqtt_port);
+                            let _ = s.send_to(&pkt, SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, OT_BEACON_PORT))).await;
+                        }
+                    }
+                }
+            }
+            _ = beacon_tick.tick(), if send_ot_beacon => {
                 let cur_role = role_state.get();
                 let prof = build_profile(cur_role);
                 if cur_role != last_role {
@@ -916,7 +951,9 @@ pub async fn run_mdns_discovery(
                                 "did": peer.profile.did,
                                 "role": peer.profile.role,
                             });
-                            bus.publish("local/mdns/peer", payload.to_string().into_bytes());
+                            if let Ok(bytes) = serde_json::to_vec(&payload) {
+                                bus.publish("local/mdns/peer", bytes);
+                            }
                         }
                     }
                 }

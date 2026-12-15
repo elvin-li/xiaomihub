@@ -1,2 +1,8 @@
 [net]
 git-fetch-with-cli = true
+
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "target-feature=+aes,+sha2", "--cfg", "aes_armv8", "--cfg", "polyval_armv8"]
+
+[target.'cfg(all(target_arch = "aarch64", target_os = "linux"))']
+rustflags = ["--cfg", "aes_armv8", "--cfg", "polyval_armv8"]

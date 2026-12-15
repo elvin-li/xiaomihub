@@ -272,7 +272,7 @@ async fn handle_http(
         let modules = supervisor.snapshot();
         let master_did = role_state.master_did.read().unwrap_or_else(|e| e.into_inner()).clone();
         let master_ip = role_state.master_ip.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let dev_count = store.list_devices().map(|d| d.len()).unwrap_or(0);
+        let dev_count = store.device_count().unwrap_or(0);
         let hot_counts = store.hot_table_counts();
 
         let body = json!({
@@ -358,6 +358,7 @@ async fn handle_http(
             let _ = g.save_atomic(&config_path);
         }
         supervisor.reconcile(&flags).await;
+        ble_stats.notify_cfg_changed();
         return Ok(json_resp(StatusCode::OK, &json!({"ok": true, "features": flags})));
     }
 
