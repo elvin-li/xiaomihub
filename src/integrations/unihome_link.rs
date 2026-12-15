@@ -1,0 +1,913 @@
+//! Byte-exact UniHome Link v1 binary server (`lib/unihome_link.py` & `docs/link-protocol.md v1`).
+//!
+//! Speaks `[uvarint body_len][u8 ftype][uvarint seq][LinkVal body]` over TCP (`:18089`)
+//! and Unix domain socket (`/tmp/xiaomihub/link.sock`) with optional HMAC-SHA256 auth.
+
+use crate::ble::mesh_proxy::{MeshCommandBus, MeshOp};
+use crate::bus::MipsBus;
+use crate::config::NativeConfig;
+use crate::crypto::random_bytes;
+use crate::secondary::{HubRoleState, ROLE_PRIMARY};
+use crate::store::HubStore;
+use anyhow::{bail, Result};
+pub use protocols_core::unihome_link::*;
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, UnixListener};
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LinkDeviceEntry {
+    pub r#ref: i64,
+    pub did: String,
+    pub model: String,
+    pub name: String,
+    pub protocol: String,
+    pub online: bool,
+    pub mesh_capable: bool,
+    pub writable: bool,
+    pub room: String,
+    pub urn: String,
+    pub pdid: u32,
+    pub rssi: Option<i32>,
+    #[serde(skip_serializing)]
+    pub props: BTreeMap<(u32, u32), LinkVal>,
+}
+
+impl LinkDeviceEntry {
+    pub fn to_link_record(&self) -> LinkVal {
+        let mut extra = vec![
+            ("writable".to_string(), LinkVal::Bool(self.writable)),
+        ];
+        if !self.room.is_empty() {
+            extra.push(("room".to_string(), LinkVal::Str(self.room.clone())));
+        }
+        if !self.urn.is_empty() {
+            extra.push(("urn".to_string(), LinkVal::Str(self.urn.clone())));
+        }
+        if self.pdid > 0 {
+            extra.push(("pdid".to_string(), LinkVal::Int(self.pdid as i64)));
+        }
+        if let Some(r) = self.rssi {
+            extra.push(("rssi".to_string(), LinkVal::Int(r as i64)));
+        }
+        LinkVal::List(vec![
+            LinkVal::Int(self.r#ref),
+            LinkVal::Str(self.did.clone()),
+            LinkVal::Str(self.model.clone()),
+            LinkVal::Str(self.name.clone()),
+            LinkVal::Str(self.protocol.clone()),
+            LinkVal::Bool(self.online),
+            LinkVal::Map(extra),
+        ])
+    }
+}
+
+#[derive(Debug, Default)]
+struct LinkTable {
+    next_ref: i64,
+    devices: Vec<LinkDeviceEntry>,
+    by_did: HashMap<String, usize>,
+    by_ref: HashMap<i64, usize>,
+}
+
+/// Shared UniHome Link v1 state backed by real `HubStore` + live BLE/Mesh updates.
+pub struct UniHomeLinkHub {
+    table: RwLock<LinkTable>,
+    broadcast_tx: broadcast::Sender<Vec<u8>>,
+    mesh_bus: RwLock<Option<Arc<MeshCommandBus>>>,
+    last_is_primary: AtomicBool,
+    pub clients_count: AtomicUsize,
+    pub subscribed_count: AtomicUsize,
+    pub tx_frames: AtomicU64,
+    pub rx_cmds: AtomicU64,
+}
+
+impl UniHomeLinkHub {
+    pub fn new() -> Arc<Self> {
+        let (tx, _) = broadcast::channel(512);
+        Arc::new(Self {
+            table: RwLock::new(LinkTable::default()),
+            broadcast_tx: tx,
+            mesh_bus: RwLock::new(None),
+            last_is_primary: AtomicBool::new(false),
+            clients_count: AtomicUsize::new(0),
+            subscribed_count: AtomicUsize::new(0),
+            tx_frames: AtomicU64::new(0),
+            rx_cmds: AtomicU64::new(0),
+        })
+    }
+
+    pub fn attach_mesh_bus(&self, bus: Arc<MeshCommandBus>) {
+        *self.mesh_bus.write().unwrap_or_else(|e| e.into_inner()) = Some(bus);
+    }
+
+    /// Recompute `writable` capabilities after role transitions and broadcast `FT_DEVICES` to subscribers.
+    pub fn sync_role_capabilities(&self, role_state: &HubRoleState) {
+        let is_primary = role_state.get() == ROLE_PRIMARY;
+        self.last_is_primary.store(is_primary, Ordering::Relaxed);
+        let has_subs = self.subscribed_count.load(Ordering::Relaxed) > 0;
+        let recs_opt = {
+            let mut g = self.table.write().unwrap_or_else(|e| e.into_inner());
+            let mut changed = false;
+            for d in &mut g.devices {
+                let want = d.mesh_capable && is_primary;
+                if d.writable != want {
+                    d.writable = want;
+                    changed = true;
+                }
+            }
+            if changed && has_subs {
+                Some(g.devices.iter().map(LinkDeviceEntry::to_link_record).collect::<Vec<_>>())
+            } else {
+                None
+            }
+        };
+        if let Some(recs) = recs_opt {
+            if let Ok(frame) = encode_frame(FT_DEVICES, 0, Some(&LinkVal::List(recs))) {
+                self.tx_frames.fetch_add(1, Ordering::Relaxed);
+                let _ = self.broadcast_tx.send(frame);
+            }
+        }
+    }
+
+    pub fn publish_mesh_props(&self, did: &str, props: &[(u32, u32, LinkVal)]) {
+        if did.is_empty() || props.is_empty() {
+            return;
+        }
+        let is_primary = self.last_is_primary.load(Ordering::Relaxed);
+        let has_subs = self.subscribed_count.load(Ordering::Relaxed) > 0;
+        let mut updates = Vec::new();
+        let mut dev_recs = None;
+        let mut avail_recs = None;
+        {
+            let mut g = self.table.write().unwrap_or_else(|e| e.into_inner());
+            let (idx, is_new) = Self::upsert_entry_locked(
+                &mut g,
+                did,
+                "miot.mesh.dev".into(),
+                did.to_string(),
+                "mesh",
+                true,
+                true && is_primary,
+                true,
+                String::new(),
+                String::new(),
+                0,
+                true,
+            );
+            let was_offline;
+            let dev_ref;
+            {
+                let dev = &mut g.devices[idx];
+                was_offline = !dev.online;
+                dev.online = true;
+                dev_ref = dev.r#ref;
+                for (siid, piid, val) in props {
+                    let changed = dev.props.get(&(*siid, *piid)) != Some(val);
+                    dev.props.insert((*siid, *piid), val.clone());
+                    if has_subs && changed {
+                        updates.push(LinkVal::List(vec![
+                            LinkVal::Int(dev_ref),
+                            LinkVal::Int(*siid as i64),
+                            LinkVal::Int(*piid as i64),
+                            val.clone(),
+                        ]));
+                    }
+                }
+            }
+            if is_new && has_subs {
+                dev_recs = Some(g.devices.iter().map(LinkDeviceEntry::to_link_record).collect());
+            } else if was_offline && has_subs {
+                avail_recs = Some(LinkVal::List(vec![LinkVal::List(vec![
+                    LinkVal::Int(dev_ref),
+                    LinkVal::Bool(true),
+                ])]));
+            }
+        }
+        if let Some(recs) = dev_recs {
+            if let Ok(frame) = encode_frame(FT_DEVICES, 0, Some(&LinkVal::List(recs))) {
+                self.tx_frames.fetch_add(1, Ordering::Relaxed);
+                let _ = self.broadcast_tx.send(frame);
+            }
+        } else if let Some(av) = avail_recs {
+            if let Ok(frame) = encode_frame(FT_AVAIL, 0, Some(&av)) {
+                self.tx_frames.fetch_add(1, Ordering::Relaxed);
+                let _ = self.broadcast_tx.send(frame);
+            }
+        }
+        if !updates.is_empty() {
+            if let Ok(frame) = encode_frame(FT_PROPS, 0, Some(&LinkVal::List(updates))) {
+                self.tx_frames.fetch_add(1, Ordering::Relaxed);
+                let _ = self.broadcast_tx.send(frame);
+            }
+        }
+    }
+
+    pub fn device_count(&self) -> usize {
+        self.table.read().unwrap_or_else(|e| e.into_inner()).devices.len()
+    }
+
+    pub fn snapshot_devices_json(&self) -> Vec<serde_json::Value> {
+        let g = self.table.read().unwrap_or_else(|e| e.into_inner());
+        g.devices
+            .iter()
+            .map(|d| {
+                let props: BTreeMap<String, serde_json::Value> = d
+                    .props
+                    .iter()
+                    .map(|((s, p), v)| (format!("{s}.{p}"), v.to_json()))
+                    .collect();
+                serde_json::json!({
+                    "did": d.did,
+                    "name": d.name,
+                    "model": d.model,
+                    "protocol": d.protocol,
+                    "room": d.room,
+                    "online": d.online,
+                    "writable": d.writable,
+                    "pdid": d.pdid,
+                    "rssi": d.rssi,
+                    "props": props,
+                })
+            })
+            .collect()
+    }
+
+    /// Seed initial BLE / Mesh devices from SQLite `devInfo.db` and `offline-keys.json`.
+    pub fn seed_from_store(&self, store: &HubStore, role_state: &HubRoleState) {
+        let mesh_writable = role_state.get() == ROLE_PRIMARY;
+        self.last_is_primary.store(mesh_writable, Ordering::Relaxed);
+        let devs = store.list_devices().unwrap_or_default();
+        let keys = store.load_offline_keys().unwrap_or_default();
+
+        let mut g = self.table.write().unwrap_or_else(|e| e.into_inner());
+        for d in devs {
+            if d.did.is_empty() {
+                continue;
+            }
+            let ct = d.connect_type.as_str();
+            let (proto, mesh_capable, writable) = match ct {
+                "6" => ("ble", false, false),
+                "16" => ("mesh", true, mesh_writable),
+                _ => continue,
+            };
+            let pdid = d.pdid.parse::<u32>().unwrap_or(0);
+            Self::upsert_entry_locked(
+                &mut g,
+                &d.did,
+                if d.model.is_empty() { format!("miot.{proto}.{pdid}") } else { d.model },
+                if d.dev_name.is_empty() { d.did.clone() } else { d.dev_name },
+                proto,
+                mesh_capable,
+                writable,
+                d.online != "0" && d.online != "false",
+                d.room_name,
+                d.urn,
+                pdid,
+                false,
+            );
+        }
+        for b in keys.all_ble_devices() {
+            if b.did.is_empty() {
+                continue;
+            }
+            Self::upsert_entry_locked(
+                &mut g,
+                &b.did,
+                if b.model.is_empty() { format!("miot.ble.{}", b.pdid) } else { b.model.clone() },
+                if b.name.is_empty() { format!("BLE {}", b.pdid) } else { b.name.clone() },
+                "ble",
+                false,
+                false,
+                true,
+                b.room.clone(),
+                String::new(),
+                b.pdid,
+                false,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_entry_locked(
+        g: &mut LinkTable,
+        did: &str,
+        model: String,
+        name: String,
+        protocol: &str,
+        mesh_capable: bool,
+        writable: bool,
+        online: bool,
+        room: String,
+        urn: String,
+        pdid: u32,
+        preserve_existing_identity: bool,
+    ) -> (usize, bool) {
+        if let Some(&idx) = g.by_did.get(did) {
+            let e = &mut g.devices[idx];
+            if !preserve_existing_identity {
+                if !model.is_empty() {
+                    e.model = model;
+                }
+                if !name.is_empty() {
+                    e.name = name;
+                }
+                if !room.is_empty() {
+                    e.room = room;
+                }
+                if !urn.is_empty() {
+                    e.urn = urn;
+                }
+                if pdid > 0 {
+                    e.pdid = pdid;
+                }
+                e.mesh_capable = mesh_capable;
+                e.writable = writable;
+            } else {
+                if e.model.trim().is_empty() && !model.is_empty() {
+                    e.model = model;
+                }
+                if e.name.trim().is_empty() && !name.is_empty() {
+                    e.name = name;
+                }
+                if e.pdid == 0 && pdid > 0 {
+                    e.pdid = pdid;
+                }
+            }
+            e.online = online;
+            return (idx, false);
+        }
+        let r = g.next_ref;
+        g.next_ref += 1;
+        let idx = g.devices.len();
+        g.devices.push(LinkDeviceEntry {
+            r#ref: r,
+            did: did.to_string(),
+            model,
+            name,
+            protocol: protocol.to_string(),
+            online,
+            mesh_capable,
+            writable,
+            room,
+            urn,
+            pdid,
+            rssi: None,
+            props: BTreeMap::new(),
+        });
+        g.by_did.insert(did.to_string(), idx);
+        g.by_ref.insert(r, idx);
+        (idx, true)
+    }
+
+    /// Push decrypted MiBeacon properties + RSSI into cache and broadcast `PROPS` / `DEVICES` live.
+    pub fn publish_mibeacon(&self, did: &str, pdid: u32, rssi: i32, props: &[(u32, u32, LinkVal)]) {
+        if did.is_empty() {
+            return;
+        }
+        let has_subs = self.subscribed_count.load(Ordering::Relaxed) > 0;
+        let mut updates = Vec::new();
+        let mut dev_rec_to_bcast = None;
+        let mut avail_to_bcast = None;
+
+        {
+            let mut g = self.table.write().unwrap_or_else(|e| e.into_inner());
+            let (idx, is_new) = Self::upsert_entry_locked(
+                &mut g,
+                did,
+                format!("miot.ble.{pdid}"),
+                format!("BLE {pdid}"),
+                "ble",
+                false,
+                false,
+                true,
+                String::new(),
+                String::new(),
+                pdid,
+                true,
+            );
+            let dev_ref;
+            {
+                let d = &mut g.devices[idx];
+                let was_offline = !d.online;
+                d.online = true;
+                d.rssi = Some(rssi);
+                dev_ref = d.r#ref;
+                for (siid, piid, val) in props {
+                    let key = (*siid, *piid);
+                    let changed = d.props.get(&key) != Some(val);
+                    d.props.insert(key, val.clone());
+                    if has_subs && (changed || key == (SENSOR_SIID, PIID_ACTION)) {
+                        updates.push(LinkVal::List(vec![
+                            LinkVal::Int(dev_ref),
+                            LinkVal::Int(*siid as i64),
+                            LinkVal::Int(*piid as i64),
+                            val.clone(),
+                        ]));
+                    }
+                }
+                let rssi_val = LinkVal::Int(rssi as i64);
+                if d.props.get(&(SENSOR_SIID, PIID_RSSI)) != Some(&rssi_val) {
+                    d.props.insert((SENSOR_SIID, PIID_RSSI), rssi_val.clone());
+                    if has_subs {
+                        updates.push(LinkVal::List(vec![
+                            LinkVal::Int(dev_ref),
+                            LinkVal::Int(SENSOR_SIID as i64),
+                            LinkVal::Int(PIID_RSSI as i64),
+                            rssi_val,
+                        ]));
+                    }
+                }
+                if is_new && has_subs {
+                    dev_rec_to_bcast = Some(g.devices.iter().map(LinkDeviceEntry::to_link_record).collect());
+                } else if was_offline && has_subs {
+                    avail_to_bcast = Some(LinkVal::List(vec![LinkVal::List(vec![
+                        LinkVal::Int(dev_ref),
+                        LinkVal::Bool(true),
+                    ])]));
+                }
+            }
+        }
+
+        if let Some(recs) = dev_rec_to_bcast {
+            if let Ok(frame) = encode_frame(FT_DEVICES, 0, Some(&LinkVal::List(recs))) {
+                self.tx_frames.fetch_add(1, Ordering::Relaxed);
+                let _ = self.broadcast_tx.send(frame);
+            }
+        } else if let Some(av) = avail_to_bcast {
+            if let Ok(frame) = encode_frame(FT_AVAIL, 0, Some(&av)) {
+                self.tx_frames.fetch_add(1, Ordering::Relaxed);
+                let _ = self.broadcast_tx.send(frame);
+            }
+        }
+
+        if !updates.is_empty() {
+            if let Ok(frame) = encode_frame(FT_PROPS, 0, Some(&LinkVal::List(updates))) {
+                self.tx_frames.fetch_add(1, Ordering::Relaxed);
+                let _ = self.broadcast_tx.send(frame);
+            }
+        }
+    }
+
+    fn build_sub_snapshot(&self, role_state: &HubRoleState) -> LinkVal {
+        let is_primary = role_state.get() == ROLE_PRIMARY;
+        let mut g = self.table.write().unwrap_or_else(|e| e.into_inner());
+        for d in &mut g.devices {
+            d.writable = d.mesh_capable && is_primary;
+        }
+        let devs: Vec<LinkVal> = g.devices.iter().map(LinkDeviceEntry::to_link_record).collect();
+        let mut props = Vec::new();
+        for d in &g.devices {
+            for ((siid, piid), val) in &d.props {
+                props.push(LinkVal::List(vec![
+                    LinkVal::Int(d.r#ref),
+                    LinkVal::Int(*siid as i64),
+                    LinkVal::Int(*piid as i64),
+                    val.clone(),
+                ]));
+            }
+        }
+        LinkVal::Map(vec![
+            ("bridge_online".to_string(), LinkVal::Bool(true)),
+            ("devices".to_string(), LinkVal::List(devs)),
+            ("props".to_string(), LinkVal::List(props)),
+        ])
+    }
+
+    fn resolve_idx<'a>(g: &'a LinkTable, ref_or_did: &LinkVal) -> Option<usize> {
+        match ref_or_did {
+            LinkVal::Int(r) => g.by_ref.get(r).copied(),
+            LinkVal::Str(d) => g.by_did.get(d).copied(),
+            _ => None,
+        }
+    }
+
+    fn handle_get(&self, records: &[LinkVal]) -> LinkVal {
+        let g = self.table.read().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::with_capacity(records.len());
+        for rec in records {
+            let Some(arr) = rec.as_list() else {
+                out.push(LinkVal::List(vec![LinkVal::Null, LinkVal::Int(ERR_NOT_FOUND)]));
+                continue;
+            };
+            if arr.len() < 3 {
+                out.push(LinkVal::List(vec![LinkVal::Null, LinkVal::Int(ERR_NOT_FOUND)]));
+                continue;
+            }
+            let Some(idx) = Self::resolve_idx(&g, &arr[0]) else {
+                out.push(LinkVal::List(vec![LinkVal::Null, LinkVal::Int(ERR_NOT_FOUND)]));
+                continue;
+            };
+            let (Some(siid), Some(piid)) = (arr[1].as_i64(), arr[2].as_i64()) else {
+                out.push(LinkVal::List(vec![LinkVal::Null, LinkVal::Int(ERR_UNREADABLE)]));
+                continue;
+            };
+            if let Some(val) = g.devices[idx].props.get(&(siid as u32, piid as u32)) {
+                out.push(LinkVal::List(vec![val.clone(), LinkVal::Int(0)]));
+            } else {
+                out.push(LinkVal::List(vec![LinkVal::Null, LinkVal::Int(ERR_UNREADABLE)]));
+            }
+        }
+        LinkVal::List(out)
+    }
+
+    async fn handle_set(&self, records: &[LinkVal], role_state: &HubRoleState) -> LinkVal {
+        let is_primary = role_state.get() == ROLE_PRIMARY;
+        let mesh_bus = self.mesh_bus.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut parsed_ops: Vec<(usize, Option<(String, u8, u8, serde_json::Value)>)> = Vec::with_capacity(records.len());
+        let mut pre_codes = Vec::with_capacity(records.len());
+        {
+            let g = self.table.read().unwrap_or_else(|e| e.into_inner());
+            for (pos, rec) in records.iter().enumerate() {
+                let Some(arr) = rec.as_list() else {
+                    pre_codes.push(LinkVal::Int(ERR_NOT_FOUND));
+                    continue;
+                };
+                if arr.len() < 4 {
+                    pre_codes.push(LinkVal::Int(ERR_NOT_FOUND));
+                    continue;
+                }
+                let Some(idx) = Self::resolve_idx(&g, &arr[0]) else {
+                    pre_codes.push(LinkVal::Int(ERR_NOT_FOUND));
+                    continue;
+                };
+                let dev = &g.devices[idx];
+                if !dev.mesh_capable || !is_primary {
+                    pre_codes.push(LinkVal::Int(ERR_READONLY));
+                } else {
+                    let siid = arr[1].as_i64().unwrap_or(0) as u8;
+                    let piid = arr[2].as_i64().unwrap_or(0) as u8;
+                    let val = arr[3].to_json();
+                    parsed_ops.push((pos, Some((dev.did.clone(), siid, piid, val))));
+                    pre_codes.push(LinkVal::Int(0));
+                }
+            }
+        }
+        if let Some(mb) = mesh_bus {
+            for (pos, op_opt) in parsed_ops {
+                if let Some((did, siid, piid, value)) = op_opt {
+                    if mb
+                        .dispatch(MeshOp::Set {
+                            did,
+                            siid,
+                            piid,
+                            value,
+                            ack: true,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        pre_codes[pos] = LinkVal::Int(ERR_UNREADABLE);
+                    }
+                }
+            }
+        } else {
+            for (pos, op_opt) in parsed_ops {
+                if op_opt.is_some() {
+                    pre_codes[pos] = LinkVal::Int(ERR_UNREADABLE);
+                }
+            }
+        }
+        self.rx_cmds.fetch_add(records.len() as u64, Ordering::Relaxed);
+        LinkVal::List(pre_codes)
+    }
+
+    async fn handle_action(&self, body: Option<&LinkVal>, role_state: &HubRoleState) -> Result<LinkVal, (i64, String)> {
+        if role_state.get() != ROLE_PRIMARY {
+            return Err((ERR_READONLY, "ERR_READONLY".into()));
+        }
+        let Some(arr) = body.and_then(|v| v.as_list()) else {
+            return Err((E_BAD_REQUEST, "invalid action params".into()));
+        };
+        if arr.len() < 3 {
+            return Err((E_BAD_REQUEST, "missing action target".into()));
+        }
+        let did = {
+            let g = self.table.read().unwrap_or_else(|e| e.into_inner());
+            let Some(idx) = Self::resolve_idx(&g, &arr[0]) else {
+                return Err((ERR_NOT_FOUND, "device not found".into()));
+            };
+            if !g.devices[idx].mesh_capable {
+                return Err((ERR_READONLY, "ERR_READONLY".into()));
+            }
+            g.devices[idx].did.clone()
+        };
+        let siid = arr[1].as_i64().unwrap_or(0) as u8;
+        let aiid = arr[2].as_i64().unwrap_or(0) as u8;
+        let in_params: Vec<serde_json::Value> = arr
+            .get(3)
+            .and_then(|v| v.as_list())
+            .map(|l| l.iter().map(LinkVal::to_json).collect())
+            .unwrap_or_default();
+        let mesh_bus_opt = { self.mesh_bus.read().unwrap_or_else(|e| e.into_inner()).clone() };
+        let Some(mb) = mesh_bus_opt else {
+            return Err((ERR_UNREADABLE, "mesh command bus unavailable".into()));
+        };
+        mb.dispatch(MeshOp::Action {
+            did,
+            siid,
+            aiid,
+            in_params,
+        })
+        .await
+        .map_err(|e| (ERR_UNREADABLE, e.to_string()))?;
+        self.rx_cmds.fetch_add(1, Ordering::Relaxed);
+        Ok(LinkVal::List(vec![LinkVal::Int(0)]))
+    }
+}
+
+/// Run UniHome Link v1 TCP (`:18089`) & Unix domain socket server cleanly.
+pub async fn run_unihome_link_server(
+    cfg: Arc<RwLock<NativeConfig>>,
+    bus: Arc<MipsBus>,
+    store: Arc<HubStore>,
+    role_state: Arc<HubRoleState>,
+    link_hub: Arc<UniHomeLinkHub>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let (tcp_port, sock_path, auth_key, req_unix_auth, server_name) = {
+        let g = cfg.read().unwrap_or_else(|e| e.into_inner());
+        (
+            g.ports.unihome_link_tcp,
+            g.ports.unihome_link_sock.clone(),
+            g.unihome_link.key.as_bytes().to_vec(),
+            g.unihome_link.require_auth_on_unix,
+            g.unihome_link.server_name.clone(),
+        )
+    };
+
+    link_hub.seed_from_store(&store, &role_state);
+    let mut role_rx = bus.subscribe("local/central/selfRoleChange");
+
+    let tcp_listener = if tcp_port > 0 {
+        let l = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, tcp_port))).await?;
+        tracing::info!(port = tcp_port, devices = link_hub.device_count(), "UniHome Link v1 TCP listening");
+        Some(l)
+    } else {
+        None
+    };
+
+    let unix_listener = if !sock_path.as_os_str().is_empty() {
+        prepare_unix_listener(&sock_path)
+    } else {
+        None
+    };
+    if unix_listener.is_some() {
+        tracing::info!(path = %sock_path.display(), "UniHome Link v1 Unix socket listening");
+    }
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            Some(_) = role_rx.recv() => {
+                link_hub.sync_role_capabilities(&role_state);
+            }
+            res = async {
+                match tcp_listener {
+                    Some(ref l) => l.accept().await.map(|(s, _)| s),
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Ok(stream) = res {
+                    let _ = stream.set_nodelay(true);
+                    let hub = Arc::clone(&link_hub);
+                    let rs = Arc::clone(&role_state);
+                    let key = auth_key.clone();
+                    let sname = server_name.clone();
+                    let tok = cancel.child_token();
+                    tokio::spawn(async move {
+                        let _ = serve_link_client(stream, false, hub, rs, key, false, sname, tok).await;
+                    });
+                }
+            }
+            res = async {
+                match unix_listener {
+                    Some(ref l) => l.accept().await.map(|(s, _)| s),
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Ok(stream) = res {
+                    let hub = Arc::clone(&link_hub);
+                    let rs = Arc::clone(&role_state);
+                    let key = auth_key.clone();
+                    let sname = server_name.clone();
+                    let tok = cancel.child_token();
+                    tokio::spawn(async move {
+                        let _ = serve_link_client(stream, true, hub, rs, key, req_unix_auth, sname, tok).await;
+                    });
+                }
+            }
+        }
+    }
+
+    if unix_listener.is_some() {
+        let _ = std::fs::remove_file(&sock_path);
+    }
+    Ok(())
+}
+
+fn prepare_unix_listener(path: &PathBuf) -> Option<UnixListener> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        let _ = std::fs::remove_file(path);
+    }
+    let listener = UnixListener::bind(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660));
+    }
+    Some(listener)
+}
+
+#[derive(PartialEq, Eq)]
+enum ClientStage {
+    Hello,
+    Auth,
+    Ready,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    is_unix: bool,
+    hub: Arc<UniHomeLinkHub>,
+    role_state: Arc<HubRoleState>,
+    key_bytes: Vec<u8>,
+    req_unix_auth: bool,
+    server_name: String,
+    cancel: CancellationToken,
+) -> Result<()> {
+    hub.clients_count.fetch_add(1, Ordering::Relaxed);
+    let mut bcast_rx = hub.broadcast_tx.subscribe();
+    let mut rx_buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 8192];
+    let mut stage = ClientStage::Hello;
+    let mut subscribed = false;
+    let mut cnonce = [0u8; NONCE_LEN];
+    let mut snonce = [0u8; NONCE_LEN];
+    let mut need_auth = false;
+
+    let res: Result<()> = loop {
+        let max_len = if stage == ClientStage::Ready { MAX_FRAME } else { PRE_AUTH_MAX_FRAME };
+        while let Some((ftype, seq, body, used)) = try_decode_frame(&rx_buf, max_len)? {
+            rx_buf.drain(..used);
+            match stage {
+                ClientStage::Hello => {
+                    let Some(arr) = body.as_ref().and_then(|v| v.as_list()) else {
+                        let _ = stream.write_all(&encode_frame(FT_ERROR, 0, Some(&LinkVal::List(vec![LinkVal::Int(E_VERSION), LinkVal::Str("need HELLO v1".into())])))?).await;
+                        break;
+                    };
+                    if arr.len() < 3 || arr[0].as_i64() != Some(LINK_VERSION as i64) {
+                        let _ = stream.write_all(&encode_frame(FT_ERROR, 0, Some(&LinkVal::List(vec![LinkVal::Int(E_VERSION), LinkVal::Str("need HELLO v1".into())])))?).await;
+                        break;
+                    }
+                    let Some(cn) = arr[2].as_bytes() else {
+                        let _ = stream.write_all(&encode_frame(FT_ERROR, 0, Some(&LinkVal::List(vec![LinkVal::Int(E_PROTOCOL), LinkVal::Str("bad nonce".into())])))?).await;
+                        break;
+                    };
+                    if cn.len() != NONCE_LEN {
+                        let _ = stream.write_all(&encode_frame(FT_ERROR, 0, Some(&LinkVal::List(vec![LinkVal::Int(E_PROTOCOL), LinkVal::Str("bad nonce".into())])))?).await;
+                        break;
+                    }
+                    cnonce.copy_from_slice(cn);
+                    random_bytes(&mut snonce);
+                    need_auth = !key_bytes.is_empty() && (!is_unix || req_unix_auth);
+                    let sproof_val = if !key_bytes.is_empty() {
+                        LinkVal::Bytes(link_server_proof(&key_bytes, &cnonce, &snonce).to_vec())
+                    } else {
+                        LinkVal::Null
+                    };
+                    stage = ClientStage::Auth;
+                    let welcome = encode_frame(
+                        FT_WELCOME,
+                        0,
+                        Some(&LinkVal::List(vec![
+                            LinkVal::Int(LINK_VERSION as i64),
+                            LinkVal::Str(server_name.clone()),
+                            LinkVal::Bytes(snonce.to_vec()),
+                            LinkVal::Bool(need_auth),
+                            sproof_val,
+                        ])),
+                    )?;
+                    stream.write_all(&welcome).await?;
+                }
+                ClientStage::Auth => {
+                    let mut ok = ftype == FT_AUTH;
+                    if ok && need_auth {
+                        let supplied = body
+                            .as_ref()
+                            .and_then(|v| v.as_list())
+                            .and_then(|arr| arr.first())
+                            .and_then(|v| v.as_bytes());
+                        let expected = link_client_proof(&key_bytes, &cnonce, &snonce);
+                        ok = supplied
+                            .map(|b| b.len() == 32 && constant_time_eq(b, &expected))
+                            .unwrap_or(false);
+                    }
+                    if !ok {
+                        let _ = stream.write_all(&encode_frame(FT_ERROR, 0, Some(&LinkVal::List(vec![LinkVal::Int(E_AUTH), LinkVal::Str("auth failed".into())])))?).await;
+                        return Ok(());
+                    }
+                    stage = ClientStage::Ready;
+                    stream.write_all(&encode_frame(FT_READY, 0, Some(&LinkVal::List(vec![LinkVal::Int(0)])))?).await?;
+                }
+                ClientStage::Ready => match ftype {
+                    FT_BYE => return Ok(()),
+                    FT_PING => {
+                        stream.write_all(&encode_frame(FT_PONG, seq, None)?).await?;
+                    }
+                    FT_PONG => {}
+                    FT_SUB => {
+                        if !subscribed {
+                            subscribed = true;
+                            hub.subscribed_count.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let snap = hub.build_sub_snapshot(&role_state);
+                        let reply = encode_frame(FT_RESULT, seq, Some(&snap))?;
+                        stream.write_all(&reply).await?;
+                    }
+                    FT_GET => {
+                        let vals = body.as_ref().and_then(|v| v.as_list()).unwrap_or(&[]);
+                        let res_val = hub.handle_get(vals);
+                        stream.write_all(&encode_frame(FT_RESULT, seq, Some(&res_val))?).await?;
+                    }
+                    FT_SET => {
+                        let vals = body.as_ref().and_then(|v| v.as_list()).unwrap_or(&[]);
+                        let res_val = hub.handle_set(vals, &role_state).await;
+                        stream.write_all(&encode_frame(FT_RESULT, seq, Some(&res_val))?).await?;
+                    }
+                    FT_ACTION => {
+                        match hub.handle_action(body.as_ref(), &role_state).await {
+                            Ok(val) => {
+                                stream.write_all(&encode_frame(FT_RESULT, seq, Some(&val))?).await?;
+                            }
+                            Err((code, msg)) => {
+                                let err = LinkVal::List(vec![LinkVal::Int(code), LinkVal::Str(msg)]);
+                                stream.write_all(&encode_frame(FT_ERROR, seq, Some(&err))?).await?;
+                            }
+                        }
+                    }
+                    _ => {
+                        let err = LinkVal::List(vec![LinkVal::Int(E_UNKNOWN_TYPE), LinkVal::Str(format!("type {ftype}"))]);
+                        stream.write_all(&encode_frame(FT_ERROR, seq, Some(&err))?).await?;
+                    }
+                },
+            }
+        }
+
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                if stage == ClientStage::Ready {
+                    let _ = tokio::time::timeout(Duration::from_millis(200), stream.write_all(&encode_frame(FT_BYE, 0, None)?)).await;
+                }
+                break Ok(());
+            }
+            bcast_res = bcast_rx.recv(), if subscribed => {
+                if let Ok(frame) = bcast_res {
+                    stream.write_all(&frame).await?;
+                }
+            }
+            n_res = stream.read(&mut tmp) => {
+                let n = n_res?;
+                if n == 0 {
+                    break Ok(());
+                }
+                if rx_buf.len() + n > MAX_FRAME {
+                    bail!("unihome link rx buffer overflow");
+                }
+                rx_buf.extend_from_slice(&tmp[..n]);
+            }
+        }
+    };
+
+    if subscribed {
+        hub.subscribed_count.fetch_sub(1, Ordering::Relaxed);
+    }
+    hub.clients_count.fetch_sub(1, Ordering::Relaxed);
+    res
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}

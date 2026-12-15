@@ -1,0 +1,60 @@
+# XiaomiHub Native Configuration (zero-container single binary)
+# Disabled modules allocate ZERO Tokio tasks, ZERO sockets, and ZERO buffers.
+
+[core]
+lan_ip = ""                      # Leave empty to auto-detect primary LAN IPv4
+production_host = "192.168.1.1"
+production_did = "0"             # Production router DID guardrail
+miwifi_hostname = "MiWiFi-RD08-0000"
+data_dir = "./data"
+identity_dir = "./identity"
+offline_floor = false            # Hard offline barrier: block all non-loopback egress
+
+[identity]
+did = ""
+mac = ""
+token = ""
+miot_key = ""                    # 16-byte MIoT key / Cloud OT PSK
+partner_id = ""
+bind_key = ""
+country = "cn"
+model = "xiaomi.router.rd08"
+priority = "160.0.0"
+admin_password = "XiaomiHub"
+
+[ports]
+luci_http = 18088
+geek_ui = 18086
+unihome_link_tcp = 18089
+unihome_link_sock = "/tmp/xiaomihub/link.sock"
+central_mqtt_tls = 18883
+filesync_tls_psk = 18873
+miio_udp = 54321
+
+# Zero-cost feature switches: disabled modules stay completely unallocated
+[features]
+cloud_ot = true                  # Native ots (:443 TLS-PSK) + otu (:8053) + local miIO (:54321)
+secondary = true                 # Standby mTLS central sync + hotDataSync v3.4 + fileSync receiver
+primary_failover = true          # Lazy Primary hub (0 resources until promoted or offline primary)
+primary_automation = true        # Native 11-node reactive DAG automation engine (*.jsonz)
+ble_gateway = true               # MiBeacon 0xFE95 AES-128-CCM passive decryption & gateway
+ble_mesh = false                 # BLE Mesh 1.0/2.0 GATT Proxy (0x1828) & 0x038F control
+esphome_proxies = true           # Up to 16 ESPHome Bluetooth Proxy (:6053) distributed nodes
+host_ble = false                 # Optional host Bluetooth adapter (Linux BlueZ / macOS CoreBluetooth)
+unihome_link = true              # UniHome Link v1 native binary stream (:18089 / link.sock)
+ha_mqtt = false                  # Home Assistant 2026.12 MQTT Discovery & control bridge
+geek_ui = true                   # Native Geek Web UI (:18086 /centrallinkws/) + EC-JPAKE
+web_console = true               # Native console (:18088/identity) + live feature switches
+
+[ble]
+mode = "auto"                    # auto | central_slave | parallel
+rssi_threshold = -92
+offline_timeout_secs = 600
+esphome_nodes = []               # e.g. ["192.168.1.50:6053"]
+
+[ha_mqtt]
+broker_host = "127.0.0.1"
+broker_port = 1883
+username = ""
+password = ""
+discovery_prefix = "homeassistant"

@@ -1,0 +1,1002 @@
+//! Native BLE (`0xFE95` MiBeacon AES-CCM/CTR), macOS CoreBluetooth scanner,
+//! BLE Mesh 1.0/2.0 (`0x1828` / `0x038F`), and ESPHome Bluetooth Proxy (`:6053`) engine.
+
+pub use protocols_core::esphome_proxy as esphome;
+pub mod linux_hci;
+pub mod macos_cb;
+pub mod mesh_provision;
+pub mod mesh_proxy;
+pub mod mibeacon;
+
+use crate::bus::MipsBus;
+use crate::config::{atomic_write_bytes, NativeConfig};
+use crate::crypto::aes128_ccm_decrypt;
+use crate::integrations::unihome_link::UniHomeLinkHub;
+use crate::secondary::{HubRoleState, ROLE_PRIMARY};
+use crate::store::HubStore;
+use anyhow::{bail, Result};
+use esphome::{load_esphome_specs, run_esphome_proxy, EsphomeProxyPool, AD_UUID_MESH_BEACON, AD_UUID_MESH_MESSAGE};
+use mesh_proxy::{run_mesh_proxy_manager, MeshAdvCandidate, MeshCommandBus, MeshOp};
+use mibeacon::{
+    decode_mibeacon_eid_to_props, decrypt_mibeacon_frame, parse_beaconkey_hex, parse_mibeacon,
+    parse_mibeacon_objects,
+};
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+/// Runtime BLE, Mesh & ESPHome counters exported by `/api/status` & `/api/ble-gateway`.
+pub struct BleStats {
+    pub scanning: AtomicBool,
+    pub frames_rx: AtomicU64,
+    pub frames_decrypted: AtomicU64,
+    pub authed_devices: AtomicUsize,
+    pub esphome_connected: AtomicUsize,
+    pub mesh_keys_ready: AtomicBool,
+    pub mesh_dev_count: AtomicUsize,
+    pub mesh_proxy_connected: AtomicBool,
+    pub mesh_proxy_rssi: AtomicI32,
+    pub mesh_proxy_count: AtomicUsize,
+    pub mesh_unprov_count: AtomicUsize,
+    pub mesh_cmds_sent: AtomicU64,
+    pub mesh_events_sent: AtomicU64,
+    pub mesh_rx_pdus: AtomicU64,
+    pub mesh_tx_pdus: AtomicU64,
+    pub mesh_prov_count: AtomicU64,
+    pub mesh_prov_stage: RwLock<String>,
+}
+
+impl Default for BleStats {
+    fn default() -> Self {
+        Self {
+            scanning: AtomicBool::new(false),
+            frames_rx: AtomicU64::new(0),
+            frames_decrypted: AtomicU64::new(0),
+            authed_devices: AtomicUsize::new(0),
+            esphome_connected: AtomicUsize::new(0),
+            mesh_keys_ready: AtomicBool::new(false),
+            mesh_dev_count: AtomicUsize::new(0),
+            mesh_proxy_connected: AtomicBool::new(false),
+            mesh_proxy_rssi: AtomicI32::new(0),
+            mesh_proxy_count: AtomicUsize::new(0),
+            mesh_unprov_count: AtomicUsize::new(0),
+            mesh_cmds_sent: AtomicU64::new(0),
+            mesh_events_sent: AtomicU64::new(0),
+            mesh_rx_pdus: AtomicU64::new(0),
+            mesh_tx_pdus: AtomicU64::new(0),
+            mesh_prov_count: AtomicU64::new(0),
+            mesh_prov_stage: RwLock::new("idle".to_string()),
+        }
+    }
+}
+
+impl BleStats {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+}
+
+#[derive(Clone)]
+struct AuthedBle {
+    did: String,
+    pdid: u32,
+    key: Vec<u8>,
+}
+
+/// Bounded 60s duplicate filter preventing dual-advertisement flip-flop.
+pub struct BoundedDedup<K: Eq + std::hash::Hash + Clone> {
+    cap: usize,
+    ttl: Duration,
+    order: VecDeque<(K, Instant)>,
+    set: HashMap<K, Instant>,
+}
+
+impl<K: Eq + std::hash::Hash + Clone> BoundedDedup<K> {
+    pub fn new(cap: usize, ttl: Duration) -> Self {
+        Self {
+            cap: cap.max(16),
+            ttl,
+            order: VecDeque::new(),
+            set: HashMap::new(),
+        }
+    }
+
+    pub fn check_and_insert(&mut self, key: K, now: Instant) -> bool {
+        // 1. Prune only TTL-expired entries first so full-capacity hits are not lost.
+        while let Some((front_k, ts)) = self.order.front() {
+            if now.duration_since(*ts) > self.ttl {
+                let fk = front_k.clone();
+                let fts = *ts;
+                self.order.pop_front();
+                if self.set.get(&fk) == Some(&fts) {
+                    self.set.remove(&fk);
+                }
+            } else {
+                break;
+            }
+        }
+        // 2. Check for active non-expired hit before evicting anything.
+        if let Some(&prev) = self.set.get(&key) {
+            if now.duration_since(prev) <= self.ttl {
+                return false;
+            }
+        }
+        // 3. Evict oldest live entries only to make room for a genuinely new key.
+        while self.order.len() >= self.cap {
+            if let Some((fk, fts)) = self.order.pop_front() {
+                if self.set.get(&fk) == Some(&fts) {
+                    self.set.remove(&fk);
+                }
+            } else {
+                break;
+            }
+        }
+        self.set.insert(key.clone(), now);
+        self.order.push_back((key, now));
+        true
+    }
+}
+
+/// Decrypt an encrypted Xiaomi `0xFE95` MiBeacon payload with AES-128-CCM (`4`-byte MIC).
+pub fn decrypt_mibeacon_payload(
+    beacon_key: &[u8; 16],
+    mac_le: &[u8; 6],
+    product_id: u16,
+    frame_cnt: u8,
+    ext_cnt: &[u8; 3],
+    ciphertext: &[u8],
+    mic4: &[u8; 4],
+) -> Result<Vec<u8>> {
+    let mut nonce = [0u8; 12];
+    nonce[0..6].copy_from_slice(mac_le);
+    nonce[6..8].copy_from_slice(&product_id.to_le_bytes());
+    nonce[8] = frame_cnt;
+    nonce[9..12].copy_from_slice(ext_cnt);
+    aes128_ccm_decrypt(beacon_key, &nonce, &[0x11], ciphertext, mic4)
+}
+
+/// Pack an 8-byte Xiaomi `0x038F` vendor model `miot_payload_t` control frame.
+pub fn encode_miot_mesh_frame(siid: u8, piid: u8, val_le: u32, tid: u8) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    out[0] = siid;
+    out[1] = piid;
+    out[2..6].copy_from_slice(&val_le.to_le_bytes());
+    out[6] = tid;
+    out[7] = 0x00;
+    out
+}
+
+pub const MESH_SEQ_MAX: u32 = 0x00FF_FFFF;
+pub const MESH_SEQ_BLOCK: u32 = 256;
+
+/// Unified trait for BLE Mesh sequence number allocation.
+pub use mesh_core::mesh_pdu::SeqSource;
+
+/// In-memory SEQ block allocator enforcing 24-bit Mesh SEQ ceiling (`0x00FF_FFFF`).
+pub struct SeqAllocator {
+    next_seq: u32,
+    block_end: u32,
+}
+
+impl Default for SeqAllocator {
+    fn default() -> Self {
+        Self::new(256)
+    }
+}
+
+impl SeqAllocator {
+    pub fn new(initial_seq: u32) -> Self {
+        let s = initial_seq.clamp(1, MESH_SEQ_MAX + 1);
+        Self {
+            next_seq: s,
+            block_end: s.saturating_add(MESH_SEQ_BLOCK).min(MESH_SEQ_MAX + 1),
+        }
+    }
+
+    pub fn block_end(&self) -> u32 {
+        self.block_end
+    }
+
+    pub fn next(&mut self) -> (u32, Option<u32>) {
+        let cur = self.next_seq;
+        self.next_seq += 1;
+        let persist_block = if self.next_seq >= self.block_end {
+            self.block_end = self.block_end.saturating_add(MESH_SEQ_BLOCK).min(MESH_SEQ_MAX + 1);
+            Some(self.block_end)
+        } else {
+            None
+        };
+        (cur, persist_block)
+    }
+}
+
+impl SeqSource for SeqAllocator {
+    fn reserve(&mut self, count: u32) -> Result<u32> {
+        if count == 0 {
+            bail!("cannot reserve 0 mesh SEQs");
+        }
+        let end = (self.next_seq as u64) + (count as u64);
+        if end > (MESH_SEQ_MAX as u64) + 1 {
+            bail!("BLE Mesh 24-bit SEQ space exhausted");
+        }
+        let end_u32 = end as u32;
+        if end_u32 > self.block_end {
+            let need = end_u32 - self.block_end;
+            let blocks = need.div_ceil(MESH_SEQ_BLOCK);
+            self.block_end = self
+                .block_end
+                .saturating_add(blocks.saturating_mul(MESH_SEQ_BLOCK))
+                .min(MESH_SEQ_MAX + 1);
+        }
+        let start = self.next_seq;
+        self.next_seq = end_u32;
+        Ok(start)
+    }
+}
+
+/// Persistent monotonic Mesh SEQ & IV index store.
+///
+/// Every consumer (access TX, segmented TX, proxy filter config, indication ACK, ADV fallback)
+/// allocates exclusively through `reserve()`, which persists the next 256-SEQ upper bound
+/// synchronously via `atomic_write_bytes` before returning any SEQ past `persisted_end`.
+/// If an existing state file cannot be parsed cleanly, the store enters a fail-closed corrupted
+/// state without overwriting the on-disk file until recovered from a trusted floor.
+pub struct MeshSeqStore {
+    path: PathBuf,
+    next_seq: u32,
+    persisted_end: u32,
+    iv_index: u32,
+    corrupted: Option<String>,
+}
+
+impl MeshSeqStore {
+    pub fn open(path: PathBuf, fallback_iv: u32) -> Self {
+        match std::fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self {
+                path,
+                next_seq: 1,
+                persisted_end: 1,
+                iv_index: fallback_iv,
+                corrupted: None,
+            },
+            Err(e) => Self {
+                path,
+                next_seq: 1,
+                persisted_end: 1,
+                iv_index: fallback_iv,
+                corrupted: Some(format!("unreadable mesh_seq file: {e}")),
+            },
+            Ok(s) => match serde_json::from_str::<Value>(&s) {
+                Ok(Value::Object(obj)) => {
+                    let seq_opt = obj
+                        .get("seq")
+                        .and_then(|x| x.as_u64())
+                        .filter(|&sq| (1..=(MESH_SEQ_MAX as u64 + 1)).contains(&sq));
+                    let iv_ok = match obj.get("iv_index") {
+                        None => Some(fallback_iv),
+                        Some(v) => v.as_u64().and_then(|iv| u32::try_from(iv).ok()),
+                    };
+                    match (seq_opt, iv_ok) {
+                        (Some(sq), Some(saved_iv)) => {
+                            let s32 = sq as u32;
+                            Self {
+                                path,
+                                next_seq: s32,
+                                persisted_end: s32,
+                                iv_index: fallback_iv.max(saved_iv),
+                                corrupted: None,
+                            }
+                        }
+                        _ => Self {
+                            path,
+                            next_seq: 1,
+                            persisted_end: 1,
+                            iv_index: fallback_iv,
+                            corrupted: Some("corrupt mesh_seq fields".to_string()),
+                        },
+                    }
+                }
+                Ok(_) => Self {
+                    path,
+                    next_seq: 1,
+                    persisted_end: 1,
+                    iv_index: fallback_iv,
+                    corrupted: Some("mesh_seq root is not a JSON object".to_string()),
+                },
+                Err(e) => Self {
+                    path,
+                    next_seq: 1,
+                    persisted_end: 1,
+                    iv_index: fallback_iv,
+                    corrupted: Some(format!("invalid mesh_seq JSON: {e}")),
+                },
+            },
+        }
+    }
+
+    pub fn is_corrupted(&self) -> bool {
+        self.corrupted.is_some()
+    }
+
+    pub fn next_seq(&self) -> u32 {
+        self.next_seq
+    }
+
+    pub fn persisted_end(&self) -> u32 {
+        self.persisted_end
+    }
+
+    pub fn iv_index(&self) -> u32 {
+        self.iv_index
+    }
+
+    /// Recover a corrupted store only after caller supplies a verified lower-bound `(seq, iv)`.
+    pub fn recover_from_trusted_floor(&mut self, trusted_seq: u32, trusted_iv: u32) -> Result<()> {
+        let floor = trusted_seq.clamp(1, MESH_SEQ_MAX);
+        let iv = self.iv_index.max(trusted_iv);
+        let next_end = floor.saturating_add(MESH_SEQ_BLOCK).min(MESH_SEQ_MAX + 1);
+        let bytes = json!({"seq": next_end, "iv_index": iv}).to_string();
+        atomic_write_bytes(&self.path, bytes.as_bytes(), 0o600)?;
+        self.iv_index = iv;
+        self.next_seq = floor;
+        self.persisted_end = next_end;
+        self.corrupted = None;
+        Ok(())
+    }
+
+    pub fn sync_iv_index(&mut self, new_iv: u32) -> Result<()> {
+        if let Some(ref reason) = self.corrupted {
+            bail!("mesh_seq store corrupted ({reason}); refusing IV sync overwrite");
+        }
+        if new_iv <= self.iv_index {
+            return Ok(());
+        }
+        let next_end = MESH_SEQ_BLOCK.min(MESH_SEQ_MAX + 1);
+        let bytes = json!({"seq": next_end, "iv_index": new_iv}).to_string();
+        atomic_write_bytes(&self.path, bytes.as_bytes(), 0o600)?;
+        self.iv_index = new_iv;
+        self.next_seq = 1;
+        self.persisted_end = next_end;
+        Ok(())
+    }
+
+    pub fn reserve(&mut self, count: u32) -> Result<u32> {
+        if let Some(ref reason) = self.corrupted {
+            bail!("mesh_seq store corrupted ({reason}); allocation paused pending trusted recovery");
+        }
+        if count == 0 {
+            bail!("cannot reserve 0 mesh SEQs");
+        }
+        let end = (self.next_seq as u64) + (count as u64);
+        if end > (MESH_SEQ_MAX as u64) + 1 {
+            bail!("BLE Mesh 24-bit SEQ space exhausted at {}", self.next_seq);
+        }
+        let end_u32 = end as u32;
+        if end_u32 > self.persisted_end {
+            let need = end_u32 - self.persisted_end;
+            let blocks = need.div_ceil(MESH_SEQ_BLOCK);
+            let new_end = self
+                .persisted_end
+                .saturating_add(blocks.saturating_mul(MESH_SEQ_BLOCK))
+                .min(MESH_SEQ_MAX + 1);
+            let bytes = json!({"seq": new_end, "iv_index": self.iv_index}).to_string();
+            // Persist before advancing in-memory state; fail-closed if disk write fails.
+            atomic_write_bytes(&self.path, bytes.as_bytes(), 0o600)?;
+            self.persisted_end = new_end;
+        }
+        let start = self.next_seq;
+        self.next_seq = end_u32;
+        Ok(start)
+    }
+}
+
+impl SeqSource for MeshSeqStore {
+    fn reserve(&mut self, count: u32) -> Result<u32> {
+        MeshSeqStore::reserve(self, count)
+    }
+}
+
+/// Determine whether local BLE Mesh writes are allowed (guards against colliding with healthy Primary).
+pub fn mesh_writes_allowed(ble_mode: &str, role_state: &HubRoleState) -> bool {
+    ble_mode == "parallel" || role_state.get() == ROLE_PRIMARY
+}
+
+/// Unified BLE Gateway + macOS CoreBluetooth + BLE Mesh + ESPHome Proxy pool engine.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_ble_engine(
+    cfg: Arc<RwLock<NativeConfig>>,
+    bus: Arc<MipsBus>,
+    store: Arc<HubStore>,
+    role_state: Arc<HubRoleState>,
+    link_hub: Arc<UniHomeLinkHub>,
+    ble_stats: Arc<BleStats>,
+    mesh_cmd_bus: Arc<MeshCommandBus>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let (data_dir, nodes, esphome_enabled, mut ble_mesh_enabled, host_ble_enabled, ble_gw_enabled, ble_mode) = {
+        let g = cfg.read().unwrap_or_else(|e| e.into_inner());
+        (
+            g.core.data_dir.clone(),
+            g.ble.esphome_nodes.iter().take(16).cloned().collect::<Vec<_>>(),
+            g.features.esphome_proxies,
+            g.features.ble_mesh,
+            g.features.host_ble,
+            g.features.ble_gateway,
+            g.ble.mode.clone(),
+        )
+    };
+    let (mesh_rssi_min, mesh_reconn_s, mesh_filter, mesh_prov_enabled) = {
+        let mut rssi = -85i32;
+        let mut reconn = 30u64;
+        let mut filt = String::new();
+        let mut prov = false;
+        if let Ok(raw) = std::fs::read_to_string(data_dir.join("local/ble-gateway.json")) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(n) = v.get("mesh_proxy_rssi_min").and_then(|x| x.as_i64()) {
+                    rssi = n as i32;
+                }
+                if let Some(n) = v.get("mesh_reconnect_s").and_then(|x| x.as_u64()) {
+                    reconn = n;
+                }
+                if let Some(s) = v.get("mesh_proxy_filter").and_then(|x| x.as_str()) {
+                    filt = s.to_string();
+                }
+                if let Some(b) = v.get("mesh_prov_enabled").and_then(|x| x.as_bool()) {
+                    prov = b;
+                }
+            }
+        }
+        (rssi, reconn, filt, prov)
+    };
+
+    // Index authorized BLE beaconkeys by uppercase MAC
+    let mut authed_by_mac: HashMap<String, AuthedBle> = HashMap::new();
+    if let Ok(okeys) = store.load_offline_keys() {
+        for b in okeys.all_ble_devices() {
+            if let Some(key) = parse_beaconkey_hex(&b.beaconkey) {
+                if !b.mac.is_empty() && !b.did.is_empty() {
+                    authed_by_mac.insert(
+                        b.mac.trim().to_ascii_uppercase(),
+                        AuthedBle {
+                            did: b.did.clone(),
+                            pdid: b.pdid,
+                            key,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    ble_stats.authed_devices.store(authed_by_mac.len(), Ordering::Relaxed);
+    tracing::info!(authed_ble = authed_by_mac.len(), esphome_nodes = nodes.len(), ble_mesh = ble_mesh_enabled, "BLE engine armed");
+
+    let (adv_tx, mut adv_rx) = tokio::sync::mpsc::channel::<(Option<String>, String, u16, i32, Vec<u8>)>(512);
+    let esphome_pool = EsphomeProxyPool::new();
+
+    let (mut mesh_adv_tx, mut mesh_tok, mut mesh_handle) = if ble_mesh_enabled {
+        let (mtx, mrx) = tokio::sync::mpsc::channel::<MeshAdvCandidate>(256);
+        let tok = cancel.child_token();
+        let mh = tokio::spawn(run_mesh_proxy_manager(
+            data_dir.clone(),
+            Arc::clone(&bus),
+            Arc::clone(&store),
+            Arc::clone(&role_state),
+            Arc::clone(&link_hub),
+            Arc::clone(&ble_stats),
+            Arc::clone(&esphome_pool),
+            Arc::clone(&mesh_cmd_bus),
+            mrx,
+            ble_mode.clone(),
+            mesh_rssi_min,
+            mesh_reconn_s,
+            mesh_filter.clone(),
+            mesh_prov_enabled,
+            tok.clone(),
+        ));
+        (Some(mtx), Some(tok), Some(mh))
+    } else {
+        ble_stats.mesh_keys_ready.store(false, Ordering::Relaxed);
+        ble_stats.mesh_proxy_connected.store(false, Ordering::Relaxed);
+        mesh_cmd_bus.attach(None);
+        (None, None, None)
+    };
+
+    // Optional macOS CoreBluetooth / Linux raw HCI host radio scanner (passive local RF)
+    let want_cb = host_ble_enabled || (ble_gw_enabled && cfg!(target_os = "macos"));
+    let mut host_scanning = false;
+    let cb_bridge_handle = if want_cb && cfg!(target_os = "macos") {
+        let (cb_tx, mut cb_rx) = tokio::sync::mpsc::channel::<macos_cb::CbRawAdv>(512);
+        macos_cb::start_scan(cb_tx);
+        host_scanning = true;
+        let atx = adv_tx.clone();
+        let tok = cancel.child_token();
+        Some(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = tok.cancelled() => break,
+                    Some(raw) = cb_rx.recv() => {
+                        let _ = atx.try_send((None, String::new(), raw.uuid16, raw.rssi, raw.payload));
+                    }
+                }
+            }
+        }))
+    } else {
+        if host_ble_enabled && cfg!(target_os = "linux") {
+            host_scanning = linux_hci::spawn_linux_hci_scan(adv_tx.clone(), cancel.child_token());
+        }
+        None
+    };
+    ble_stats.scanning.store(host_scanning, Ordering::Relaxed);
+
+    // Optional ESPHome :6053 Proxy Pool (up to 16 nodes, plaintext or Noise NNpsk0 + GATT proxy)
+    let mut proxy_handles = Vec::new();
+    if esphome_enabled {
+        let specs = load_esphome_specs(&data_dir, &nodes);
+        for spec in specs {
+            let tok = cancel.child_token();
+            let atx = adv_tx.clone();
+            let pool = Arc::clone(&esphome_pool);
+            let stats = Arc::clone(&ble_stats);
+            let h = tokio::spawn(async move {
+                while !tok.is_cancelled() {
+                    let mut up = false;
+                    let r = run_esphome_proxy(&spec, Some(Arc::clone(&pool)), tok.clone(), |adv| {
+                        if !up {
+                            up = true;
+                            stats.esphome_connected.fetch_add(1, Ordering::Relaxed);
+                        }
+                        for (u16_id, data) in adv.svc_data_16 {
+                            let _ = atx.try_send((
+                                Some(adv.mac.clone()),
+                                adv.local_name.clone(),
+                                u16_id,
+                                adv.rssi,
+                                data,
+                            ));
+                        }
+                        for msg in adv.mesh_messages {
+                            let _ = atx.try_send((
+                                Some(adv.mac.clone()),
+                                adv.local_name.clone(),
+                                AD_UUID_MESH_MESSAGE,
+                                adv.rssi,
+                                msg,
+                            ));
+                        }
+                        for bcn in adv.mesh_beacons {
+                            let _ = atx.try_send((
+                                Some(adv.mac.clone()),
+                                adv.local_name.clone(),
+                                AD_UUID_MESH_BEACON,
+                                adv.rssi,
+                                bcn,
+                            ));
+                        }
+                    })
+                    .await;
+                    if up {
+                        stats.esphome_connected.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    if let Err(e) = r {
+                        tracing::debug!(node = %spec.key(), error = %e, "ESPHome node disconnected; retrying");
+                    }
+                    tokio::select! {
+                        _ = tok.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                    }
+                }
+            });
+            proxy_handles.push(h);
+        }
+    }
+
+    let mut cmd_rx = bus.register_rpc("local/ble/meshWrite");
+    let mut mode_c = ble_mode.clone();
+    let role_c = Arc::clone(&role_state);
+    let mut dedup: BoundedDedup<(String, u32)> = BoundedDedup::new(512, Duration::from_secs(60));
+    let mut cfg_poll = tokio::time::interval(Duration::from_millis(100));
+
+    loop {
+        let sync_live_mesh = |cfg: &Arc<RwLock<NativeConfig>>,
+                              ble_mesh_enabled: &mut bool,
+                              mode_c: &mut String,
+                              mesh_adv_tx: &mut Option<tokio::sync::mpsc::Sender<MeshAdvCandidate>>,
+                              mesh_tok: &mut Option<CancellationToken>,
+                              mesh_handle: &mut Option<tokio::task::JoinHandle<()>>| {
+            let (live_mesh, live_mode) = {
+                let g = cfg.read().unwrap_or_else(|e| e.into_inner());
+                (g.features.ble_mesh, g.ble.mode.clone())
+            };
+            *mode_c = live_mode.clone();
+            if live_mesh != *ble_mesh_enabled {
+                *ble_mesh_enabled = live_mesh;
+                if live_mesh {
+                    let (mtx, mrx) = tokio::sync::mpsc::channel::<MeshAdvCandidate>(256);
+                    let tok = cancel.child_token();
+                    let mh = tokio::spawn(run_mesh_proxy_manager(
+                        data_dir.clone(),
+                        Arc::clone(&bus),
+                        Arc::clone(&store),
+                        Arc::clone(&role_state),
+                        Arc::clone(&link_hub),
+                        Arc::clone(&ble_stats),
+                        Arc::clone(&esphome_pool),
+                        Arc::clone(&mesh_cmd_bus),
+                        mrx,
+                        live_mode,
+                        mesh_rssi_min,
+                        mesh_reconn_s,
+                        mesh_filter.clone(),
+                        mesh_prov_enabled,
+                        tok.clone(),
+                    ));
+                    *mesh_adv_tx = Some(mtx);
+                    *mesh_tok = Some(tok);
+                    *mesh_handle = Some(mh);
+                } else {
+                    *mesh_adv_tx = None;
+                    if let Some(t) = mesh_tok.take() {
+                        t.cancel();
+                    }
+                    if let Some(h) = mesh_handle.take() {
+                        h.abort();
+                    }
+                    mesh_cmd_bus.attach(None);
+                    ble_stats.mesh_proxy_connected.store(false, Ordering::Relaxed);
+                    ble_stats.mesh_keys_ready.store(false, Ordering::Relaxed);
+                }
+            }
+        };
+
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = cfg_poll.tick() => {
+                sync_live_mesh(
+                    &cfg,
+                    &mut ble_mesh_enabled,
+                    &mut mode_c,
+                    &mut mesh_adv_tx,
+                    &mut mesh_tok,
+                    &mut mesh_handle,
+                );
+            }
+            Some((fb_mac, lname, uuid16, rssi, payload)) = adv_rx.recv() => {
+                ble_stats.frames_rx.fetch_add(1, Ordering::Relaxed);
+                if let Some(ref mtx) = mesh_adv_tx {
+                    let is_raw_mesh = matches!(uuid16, AD_UUID_MESH_MESSAGE | AD_UUID_MESH_BEACON);
+                    if (is_raw_mesh || fb_mac.is_some())
+                        && matches!(
+                            uuid16,
+                            0x1828 | 0x1827 | 0xFE95 | AD_UUID_MESH_MESSAGE | AD_UUID_MESH_BEACON
+                        )
+                    {
+                        let _ = mtx.try_send(MeshAdvCandidate {
+                            mac: fb_mac.clone().unwrap_or_default(),
+                            rssi,
+                            local_name: lname,
+                            svc_data_16: vec![(uuid16, payload.clone())],
+                            seen_at: Instant::now(),
+                        });
+                    }
+                }
+                if uuid16 == 0xFE95 {
+                    if let Ok(frame) = parse_mibeacon(&payload, fb_mac.as_deref()) {
+                        if let Some(dev) = authed_by_mac.get(&frame.mac) {
+                            if let Ok((pt, full_cnt)) = decrypt_mibeacon_frame(&frame, &dev.key) {
+                                if !dedup.check_and_insert((dev.did.clone(), full_cnt), Instant::now()) {
+                                    continue;
+                                }
+                                let objs = parse_mibeacon_objects(&pt, true);
+                                let mut prop_updates = Vec::new();
+                                for (eid, edata) in &objs {
+                                    prop_updates.extend(decode_mibeacon_eid_to_props(*eid, edata));
+                                }
+                                tracing::debug!(did = %dev.did, pdid = frame.product_id, obj_cnt = objs.len(), props = prop_updates.len(), "mibeacon decoded");
+                                ble_stats.frames_decrypted.fetch_add(1, Ordering::Relaxed);
+                                let pdid = if dev.pdid > 0 { dev.pdid } else { frame.product_id as u32 };
+                                link_hub.publish_mibeacon(&dev.did, pdid, rssi, &prop_updates);
+                                if !prop_updates.is_empty() {
+                                    for (siid, piid, val) in &prop_updates {
+                                        let ev = json!({
+                                            "did": dev.did,
+                                            "siid": siid,
+                                            "piid": piid,
+                                            "value": val.to_json(),
+                                        });
+                                        bus.publish(
+                                            &format!("local/appMsg/notify/iot/{}", dev.did),
+                                            ev.to_string().into_bytes(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Some((req, rep)) = cmd_rx.recv() => {
+                sync_live_mesh(
+                    &cfg,
+                    &mut ble_mesh_enabled,
+                    &mut mode_c,
+                    &mut mesh_adv_tx,
+                    &mut mesh_tok,
+                    &mut mesh_handle,
+                );
+                if ble_mesh_enabled {
+                    // Yield once so a freshly spawned run_mesh_proxy_manager can attach cmd_tx.
+                    tokio::task::yield_now().await;
+                }
+                if !ble_mesh_enabled {
+                    let _ = rep.send(br#"{"code":-4004,"message":"ble_mesh disabled"}"#.to_vec());
+                } else if !mesh_writes_allowed(&mode_c, &role_c) {
+                    let _ = rep.send(br#"{"code":-4003,"message":"ERR_READONLY"}"#.to_vec());
+                } else if let Ok(v) = serde_json::from_slice::<Value>(&req) {
+                    let did = v.get("did").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let siid = v.get("siid").and_then(|x| x.as_u64()).unwrap_or(2) as u8;
+                    if let Some(aiid) = v.get("aiid").and_then(|x| x.as_u64()) {
+                        let ins = v.get("in").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                        match mesh_cmd_bus.dispatch(MeshOp::Action { did, siid, aiid: aiid as u8, in_params: ins }).await {
+                            Ok(()) => { let _ = rep.send(br#"{"code":0,"message":"ok"}"#.to_vec()); }
+                            Err(e) => { let _ = rep.send(json!({"code":-4001,"message":e.to_string()}).to_string().into_bytes()); }
+                        }
+                    } else if let Some(piid) = v.get("piid").and_then(|x| x.as_u64()) {
+                        let val = v.get("value").cloned().unwrap_or(Value::Null);
+                        let op = if val.is_null() {
+                            MeshOp::Get { did, siid, piid: piid as u8 }
+                        } else {
+                            MeshOp::Set { did, siid, piid: piid as u8, value: val, ack: true }
+                        };
+                        match mesh_cmd_bus.dispatch(op).await {
+                            Ok(()) => { let _ = rep.send(br#"{"code":0,"message":"ok"}"#.to_vec()); }
+                            Err(e) => { let _ = rep.send(json!({"code":-4001,"message":e.to_string()}).to_string().into_bytes()); }
+                        }
+                    } else {
+                        let _ = rep.send(br#"{"code":-4004,"message":"missing piid or aiid"}"#.to_vec());
+                    }
+                } else {
+                    let _ = rep.send(br#"{"code":-4004,"message":"invalid meshWrite JSON"}"#.to_vec());
+                }
+            }
+        }
+    }
+
+    if want_cb && cfg!(target_os = "macos") {
+        macos_cb::stop_scan();
+    }
+    ble_stats.scanning.store(false, Ordering::Relaxed);
+    if let Some(h) = cb_bridge_handle {
+        h.abort();
+    }
+    if let Some(t) = mesh_tok.take() {
+        t.cancel();
+    }
+    if let Some(h) = mesh_handle {
+        h.abort();
+    }
+    mesh_cmd_bus.attach(None);
+    bus.unregister_rpc("local/ble/meshWrite");
+    for h in proxy_handles {
+        h.abort();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::aes128_ccm_encrypt;
+
+    #[test]
+    fn mibeacon_ccm_and_seq_block_dedup() {
+        let key = *b"0123456789abcdef";
+        let mac = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+        let mut nonce = [0u8; 12];
+        nonce[0..6].copy_from_slice(&mac);
+        nonce[6..8].copy_from_slice(&0x038fu16.to_le_bytes());
+        nonce[8] = 7;
+        nonce[9..12].copy_from_slice(&[1, 0, 0]);
+        let pt = &[0x01, 0x10, 0x02, 0xfa, 0x00];
+        let (ct, tag) = aes128_ccm_encrypt(&key, &nonce, &[0x11], pt, 4).unwrap();
+        let mic4: [u8; 4] = tag.try_into().unwrap();
+        let dec = decrypt_mibeacon_payload(&key, &mac, 0x038f, 7, &[1, 0, 0], &ct, &mic4).unwrap();
+        assert_eq!(dec, pt);
+
+        let mut dedup = BoundedDedup::new(64, Duration::from_secs(60));
+        let now = Instant::now();
+        assert!(dedup.check_and_insert((1u32, 10u32, 0x0005u16), now));
+        assert!(!dedup.check_and_insert((1u32, 10u32, 0x0005u16), now));
+
+        let mut seqs = SeqAllocator::new(1);
+        let (_, p) = seqs.next();
+        assert!(p.is_none());
+        let frame = encode_miot_mesh_frame(2, 1, 1, 42);
+        assert_eq!(frame, [0x02, 0x01, 0x01, 0x00, 0x00, 0x00, 0x2a, 0x00]);
+    }
+
+    #[test]
+    fn bounded_dedup_full_capacity_hit_before_eviction() {
+        let mut dedup = BoundedDedup::new(16, Duration::from_secs(60));
+        let now = Instant::now();
+        for i in 0u32..16 {
+            assert!(dedup.check_and_insert(i, now));
+        }
+        // Immediate repeat of oldest key while full must still be rejected as duplicate.
+        assert!(!dedup.check_and_insert(0, now));
+        // Genuinely new key evicts oldest (`0`), after which `0` is accepted again.
+        assert!(dedup.check_and_insert(16, now));
+        assert!(dedup.check_and_insert(0, now));
+    }
+
+    #[test]
+    fn mesh_seq_store_boundaries_fail_closed_and_24bit_ceiling() {
+        let dir = std::env::temp_dir().join(format!("xh_seq_test_{}_{}", std::process::id(), 1));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mesh_seq.json");
+
+        {
+            let mut st = MeshSeqStore::open(path.clone(), 5);
+            let s0 = st.reserve(1).unwrap();
+            assert_eq!(s0, 1);
+            assert_eq!(st.persisted_end(), 257);
+
+            // Consume across 256 boundary to 300; persisted_end stays strictly ahead.
+            for _ in 0..299 {
+                let s = st.reserve(1).unwrap();
+                assert!(s < st.persisted_end());
+            }
+            assert_eq!(st.next_seq(), 301);
+            assert_eq!(st.persisted_end(), 513);
+        }
+
+        // Re-open after simulated restart: must never reuse < persisted_end (513).
+        {
+            let st2 = MeshSeqStore::open(path.clone(), 5);
+            assert_eq!(st2.next_seq(), 513);
+            assert_eq!(st2.iv_index(), 5);
+        }
+
+        // Write failure: parent path is an existing regular file so atomic_write_bytes fails.
+        let bad_parent = dir.join("not_a_dir");
+        std::fs::write(&bad_parent, b"blocker").unwrap();
+        let bad_path = bad_parent.join("mesh_seq.json");
+        let mut bad_st = MeshSeqStore::open(bad_path, 5);
+        assert!(bad_st.reserve(1).is_err());
+        assert_eq!(bad_st.next_seq(), 1);
+        assert_eq!(bad_st.persisted_end(), 1);
+
+        // 24-bit ceiling and IV advance reset.
+        let ceil_path = dir.join("ceil_seq.json");
+        std::fs::write(&ceil_path, format!(r#"{{"seq":{},"iv_index":5}}"#, MESH_SEQ_MAX - 1)).unwrap();
+        let mut cst = MeshSeqStore::open(ceil_path, 5);
+        assert_eq!(cst.reserve(2).unwrap(), MESH_SEQ_MAX - 1);
+        assert!(cst.reserve(1).is_err());
+        cst.sync_iv_index(6).unwrap();
+        assert_eq!(cst.iv_index(), 6);
+        assert_eq!(cst.reserve(1).unwrap(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mesh_seq_store_corrupt_file_pauses_without_overwrite() {
+        let dir = std::env::temp_dir().join(format!("xh_seq_corrupt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mesh_seq.json");
+
+        {
+            let mut st = MeshSeqStore::open(path.clone(), 5);
+            for _ in 0..513 {
+                let _ = st.reserve(1).unwrap();
+            }
+            assert_eq!(st.persisted_end(), 769);
+        }
+
+        // Simulate corrupted seq file with same IV: store must pause WITHOUT overwriting or resetting to 1!
+        let corrupt_bytes = br#"{"seq":"corrupted"#;
+        std::fs::write(&path, corrupt_bytes).unwrap();
+        let mut st_bad = MeshSeqStore::open(path.clone(), 5);
+        assert!(st_bad.is_corrupted());
+        assert!(st_bad.reserve(1).is_err());
+        assert!(st_bad.sync_iv_index(6).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), corrupt_bytes);
+
+        // Recovering from a trusted floor persists a new block and resumes monotonically.
+        st_bad.recover_from_trusted_floor(769, 5).unwrap();
+        assert!(!st_bad.is_corrupted());
+        assert_eq!(st_bad.reserve(1).unwrap(), 769);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hot_toggle_ble_mesh_while_esphome_active() {
+        let dir = std::env::temp_dir().join(format!("xh_ble_hot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = NativeConfig::default();
+        cfg.core.data_dir = dir.clone();
+        cfg.features = crate::config::FeatureFlags::minimal();
+        cfg.features.esphome_proxies = true;
+        cfg.features.ble_mesh = false;
+
+        let store = Arc::new(HubStore::open(&dir).unwrap());
+        let role = Arc::new(HubRoleState::new(ROLE_PRIMARY));
+        let link = UniHomeLinkHub::new();
+        let cfg_rw = Arc::new(RwLock::new(cfg));
+        let bus = Arc::new(MipsBus::new());
+        let stats = BleStats::new();
+        let mcb = MeshCommandBus::new();
+
+        let sup = crate::supervisor::Supervisor::new(CancellationToken::new());
+        let (c2, b2, s2, r2, l2, st2, m2) = (
+            Arc::clone(&cfg_rw),
+            Arc::clone(&bus),
+            Arc::clone(&store),
+            Arc::clone(&role),
+            Arc::clone(&link),
+            Arc::clone(&stats),
+            Arc::clone(&mcb),
+        );
+        sup.register_versioned(
+            "ble_gateway",
+            |f| f.ble_gateway || f.ble_mesh || f.esphome_proxies || f.host_ble,
+            |f| {
+                (u64::from(f.ble_gateway))
+                    | (u64::from(f.ble_mesh) << 1)
+                    | (u64::from(f.esphome_proxies) << 2)
+                    | (u64::from(f.host_ble) << 3)
+            },
+            move |tok| {
+                run_ble_engine(
+                    Arc::clone(&c2),
+                    Arc::clone(&b2),
+                    Arc::clone(&s2),
+                    Arc::clone(&r2),
+                    Arc::clone(&l2),
+                    Arc::clone(&st2),
+                    Arc::clone(&m2),
+                    tok,
+                )
+            },
+        )
+        .await;
+
+        let mut flags = cfg_rw.read().unwrap().features.clone();
+        sup.reconcile(&flags).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let r1 = bus
+            .call_rpc(
+                "local/ble/meshWrite",
+                br#"{"did":"demo","siid":2,"piid":1,"value":true}"#.to_vec(),
+                Duration::from_millis(500),
+            )
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&r1).contains("-4004"));
+
+        // Enable ble_mesh while esphome_proxies stays enabled: Supervisor must restart & reach -4001!
+        flags.ble_mesh = true;
+        cfg_rw.write().unwrap().features = flags.clone();
+        sup.reconcile(&flags).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let r2 = bus
+            .call_rpc(
+                "local/ble/meshWrite",
+                br#"{"did":"demo","siid":2,"piid":1,"value":true}"#.to_vec(),
+                Duration::from_millis(500),
+            )
+            .await
+            .unwrap();
+        let s_r2 = String::from_utf8_lossy(&r2);
+        assert!(s_r2.contains("-4001"), "expected -4001 after enabling ble_mesh, got {s_r2}");
+
+        sup.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

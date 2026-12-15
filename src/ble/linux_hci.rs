@@ -1,0 +1,278 @@
+//! Pure-Rust Linux raw HCI (`AF_BLUETOOTH = 31`, `BTPROTO_HCI = 1`) passive LE scanner.
+//!
+//! Zero external crates or C toolchains required; falls back gracefully when
+//! `CAP_NET_RAW` or Bluetooth hardware is absent.
+
+use crate::ble::esphome::extract_ble_service_data;
+
+/// Parse an HCI LE Meta Event (`0x04, 0x3E, ...`) into `(mac_upper, rssi, Vec<(uuid16, data)>)`.
+pub fn parse_hci_le_adv_packet(pkt: &[u8]) -> Vec<(String, i32, Vec<(u16, Vec<u8>)>)> {
+    if pkt.len() < 5 || pkt[0] != 0x04 || pkt[1] != 0x3E {
+        return Vec::new();
+    }
+    let plen = pkt[2] as usize;
+    if 3 + plen > pkt.len() {
+        return Vec::new();
+    }
+    let body = &pkt[3..3 + plen];
+    let subevent = body[0];
+    let mut out = Vec::new();
+
+    match subevent {
+        // LE Advertising Report (0x02)
+        0x02 if body.len() >= 2 => {
+            let num = body[1] as usize;
+            let mut pos = 2usize;
+            for _ in 0..num {
+                if pos + 9 > body.len() {
+                    break;
+                }
+                let addr_le = &body[pos + 2..pos + 8];
+                let dlen = body[pos + 8] as usize;
+                let dstart = pos + 9;
+                let dend = dstart + dlen;
+                if dend >= body.len() {
+                    break;
+                }
+                let ad = &body[dstart..dend];
+                let rssi = (body[dend] as i8) as i32;
+                let clean_rssi = if (-127..0).contains(&rssi) { rssi } else { -75 };
+                let svcs = extract_ble_service_data(ad);
+                if !svcs.is_empty() {
+                    let mac = format!(
+                        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                        addr_le[5], addr_le[4], addr_le[3], addr_le[2], addr_le[1], addr_le[0]
+                    );
+                    out.push((mac, clean_rssi, svcs));
+                }
+                pos = dend + 1;
+            }
+        }
+        // LE Extended Advertising Report (0x0D)
+        0x0D if body.len() >= 2 => {
+            let num = body[1] as usize;
+            let mut pos = 2usize;
+            for _ in 0..num {
+                if pos + 24 > body.len() {
+                    break;
+                }
+                let addr_le = &body[pos + 3..pos + 9];
+                let rssi = (body[pos + 13] as i8) as i32;
+                let clean_rssi = if (-127..0).contains(&rssi) { rssi } else { -75 };
+                let dlen = body[pos + 23] as usize;
+                let dstart = pos + 24;
+                let dend = dstart + dlen;
+                if dend > body.len() {
+                    break;
+                }
+                let svcs = extract_ble_service_data(&body[dstart..dend]);
+                if !svcs.is_empty() {
+                    let mac = format!(
+                        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                        addr_le[5], addr_le[4], addr_le[3], addr_le[2], addr_le[1], addr_le[0]
+                    );
+                    out.push((mac, clean_rssi, svcs));
+                }
+                pos = dend;
+            }
+        }
+        _ => {}
+    }
+
+    out
+}
+
+#[cfg(target_os = "linux")]
+mod sys {
+    use super::parse_hci_le_adv_packet;
+    use std::os::raw::{c_int, c_short, c_ulong, c_void};
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    const AF_BLUETOOTH: c_int = 31;
+    const SOCK_RAW: c_int = 3;
+    const BTPROTO_HCI: c_int = 1;
+    const SOL_HCI: c_int = 0;
+    const HCI_FILTER_OPT: c_int = 2;
+    const POLLIN: c_short = 0x0001;
+
+    #[repr(C)]
+    struct SockAddrHci {
+        hci_family: u16,
+        hci_dev: u16,
+        hci_channel: u16,
+    }
+
+    #[repr(C)]
+    struct HciFilter {
+        type_mask: u32,
+        event_mask: [u32; 2],
+        opcode: u16,
+    }
+
+    #[repr(C)]
+    struct PollFd {
+        fd: c_int,
+        events: c_short,
+        revents: c_short,
+    }
+
+    extern "C" {
+        fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
+        fn bind(sockfd: c_int, addr: *const c_void, addrlen: u32) -> c_int;
+        fn setsockopt(
+            sockfd: c_int,
+            level: c_int,
+            optname: c_int,
+            optval: *const c_void,
+            optlen: u32,
+        ) -> c_int;
+        fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+        fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+        fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+        fn close(fd: c_int) -> c_int;
+    }
+
+    /// Start Linux raw HCI passive LE scan thread (`hci0`). Returns `true` if opened.
+    pub fn spawn_linux_hci_scan(
+        adv_tx: mpsc::Sender<(Option<String>, String, u16, i32, Vec<u8>)>,
+        cancel: CancellationToken,
+    ) -> bool {
+        let fd = unsafe { socket(AF_BLUETOOTH, SOCK_RAW, BTPROTO_HCI) };
+        if fd < 0 {
+            tracing::debug!("Linux HCI socket unavailable (non-fatal)");
+            return false;
+        }
+        let addr = SockAddrHci {
+            hci_family: AF_BLUETOOTH as u16,
+            hci_dev: 0,
+            hci_channel: 0,
+        };
+        let brc = unsafe {
+            bind(
+                fd,
+                (&addr as *const SockAddrHci).cast::<c_void>(),
+                std::mem::size_of::<SockAddrHci>() as u32,
+            )
+        };
+        if brc < 0 {
+            unsafe {
+                close(fd);
+            }
+            tracing::debug!("Linux HCI hci0 bind unavailable (need CAP_NET_RAW or adapter)");
+            return false;
+        }
+
+        // Accept HCI Event (0x04), LE Meta Event (0x3E)
+        let flt = HciFilter {
+            type_mask: 1u32 << 4,
+            event_mask: [0u32, 1u32 << (0x3Eu32 - 32)],
+            opcode: 0,
+        };
+        unsafe {
+            setsockopt(
+                fd,
+                SOL_HCI,
+                HCI_FILTER_OPT,
+                (&flt as *const HciFilter).cast::<c_void>(),
+                std::mem::size_of::<HciFilter>() as u32,
+            );
+            // LE Set Scan Parameters: passive (0x00), interval=0x0060, window=0x0030
+            let scan_params: [u8; 11] = [0x01, 0x0B, 0x20, 0x07, 0x00, 0x60, 0x00, 0x30, 0x00, 0x00, 0x00];
+            let _ = write(fd, scan_params.as_ptr().cast::<c_void>(), scan_params.len());
+            // LE Set Scan Enable: enable=1, filter_dup=0
+            let scan_on: [u8; 6] = [0x01, 0x0C, 0x20, 0x02, 0x01, 0x00];
+            let _ = write(fd, scan_on.as_ptr().cast::<c_void>(), scan_on.len());
+        }
+
+        std::thread::Builder::new()
+            .name("xh-linux-hci".into())
+            .spawn(move || {
+                let mut buf = [0u8; 512];
+                while !cancel.is_cancelled() {
+                    let mut pfd = PollFd {
+                        fd,
+                        events: POLLIN,
+                        revents: 0,
+                    };
+                    let prc = unsafe { poll(&mut pfd, 1, 200) };
+                    if prc <= 0 {
+                        continue;
+                    }
+                    let n = unsafe { read(fd, buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
+                    if n <= 0 {
+                        break;
+                    }
+                    for (mac, rssi, svcs) in parse_hci_le_adv_packet(&buf[..n as usize]) {
+                        for (uuid16, payload) in svcs {
+                            let _ = adv_tx.try_send((
+                                Some(mac.clone()),
+                                String::new(),
+                                uuid16,
+                                rssi,
+                                payload,
+                            ));
+                        }
+                    }
+                }
+                unsafe {
+                    let scan_off: [u8; 6] = [0x01, 0x0C, 0x20, 0x02, 0x00, 0x00];
+                    let _ = write(fd, scan_off.as_ptr().cast::<c_void>(), scan_off.len());
+                    close(fd);
+                }
+            })
+            .is_ok()
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod sys {
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    pub fn spawn_linux_hci_scan(
+        _adv_tx: mpsc::Sender<(Option<String>, String, u16, i32, Vec<u8>)>,
+        _cancel: CancellationToken,
+    ) -> bool {
+        false
+    }
+}
+
+pub use sys::spawn_linux_hci_scan;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_legacy_and_extended_hci_le_adv_packets() {
+        // Legacy LE Meta Event 0x02 carrying 0xFE95 service data
+        let ad = [0x02, 0x01, 0x06, 0x07, 0x16, 0x95, 0xFE, 0x58, 0x50, 0x5B, 0x05];
+        let mut legacy = vec![0x04, 0x3E, (11 + ad.len() + 1) as u8, 0x02, 0x01, 0x00, 0x01];
+        legacy.extend_from_slice(&[0x66, 0x55, 0x44, 0x33, 0x22, 0x11]);
+        legacy.push(ad.len() as u8);
+        legacy.extend_from_slice(&ad);
+        legacy.push((-58i8) as u8);
+
+        let r1 = parse_hci_le_adv_packet(&legacy);
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].0, "11:22:33:44:55:66");
+        assert_eq!(r1[0].1, -58);
+        assert_eq!(r1[0].2[0].0, 0xFE95);
+
+        // Extended LE Meta Event 0x0D carrying 0x1828 Mesh Proxy service data
+        let ext_ad = [0x0C, 0x16, 0x28, 0x18, 0x00, 1, 2, 3, 4, 5, 6, 7, 8];
+        let mut ext = vec![0x04, 0x3E, (26 + ext_ad.len()) as u8, 0x0D, 0x01];
+        ext.extend_from_slice(&[0x00, 0x00, 0x01]); // evt_type(2) + addr_type(1)
+        ext.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]); // addr_le
+        ext.extend_from_slice(&[0x01, 0x00, 0xFF, 0x7F, (-62i8) as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        ext.push(ext_ad.len() as u8);
+        ext.extend_from_slice(&ext_ad);
+
+        let r2 = parse_hci_le_adv_packet(&ext);
+        assert_eq!(r2.len(), 1);
+        assert_eq!(r2[0].0, "FF:EE:DD:CC:BB:AA");
+        assert_eq!(r2[0].1, -62);
+        assert_eq!(r2[0].2[0].0, 0x1828);
+    }
+}

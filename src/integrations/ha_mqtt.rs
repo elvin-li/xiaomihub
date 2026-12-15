@@ -1,0 +1,731 @@
+//! Home Assistant MQTT Auto-Discovery & Mesh Bidirectional Control Bridge (`features.ha_mqtt`).
+
+use crate::ble::mesh_proxy::{MeshCommandBus, MeshOp};
+use crate::bus::MipsBus;
+use crate::config::NativeConfig;
+use crate::http_client::build_tls_client_config;
+use crate::secondary::mqtt_wire::{
+    decode_mqtt_packet, encode_mqtt_connect_with_will, encode_mqtt_packet, encode_mqtt_publish_ex,
+    MqttPacket,
+};
+use crate::store::HubStore;
+use anyhow::{bail, Result};
+use rustls::pki_types::ServerName;
+use serde_json::{json, Map, Value};
+use sha1::{Digest, Sha1};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Default)]
+pub struct HaMqttStats {
+    pub connected: AtomicBool,
+    pub entities_discovered: AtomicUsize,
+    pub published: AtomicU64,
+    pub commands_rx: AtomicU64,
+    pub commands_ok: AtomicU64,
+    pub commands_failed: AtomicU64,
+    pub last_error: RwLock<String>,
+}
+
+impl HaMqttStats {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct HaBridgeSettings {
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+    tls: bool,
+    discovery_prefix: String,
+    topic_prefix: String,
+}
+
+impl HaBridgeSettings {
+    fn load(cfg: &Arc<RwLock<NativeConfig>>) -> Self {
+        let (data_dir, def_host, def_port, def_user, def_pw, def_disc) = {
+            let g = cfg.read().unwrap_or_else(|e| e.into_inner());
+            (
+                g.core.data_dir.clone(),
+                g.ha_mqtt.broker_host.clone(),
+                g.ha_mqtt.broker_port,
+                g.ha_mqtt.username.clone(),
+                g.ha_mqtt.password.clone(),
+                g.ha_mqtt.discovery_prefix.clone(),
+            )
+        };
+        let mut s = Self {
+            host: def_host,
+            port: def_port,
+            username: def_user,
+            password: def_pw,
+            tls: false,
+            discovery_prefix: if def_disc.is_empty() {
+                "homeassistant".to_string()
+            } else {
+                def_disc
+            },
+            topic_prefix: "xiaomihub".to_string(),
+        };
+        if let Ok(raw) = std::fs::read_to_string(data_dir.join("local/ha-bridge.json")) {
+            if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&raw) {
+                if let Some(h) = obj.get("host").and_then(|v| v.as_str()).filter(|v| !v.trim().is_empty()) {
+                    s.host = h.trim().to_string();
+                }
+                if let Some(p) = obj.get("port").and_then(|v| v.as_u64()).filter(|p| (1..=65535).contains(p)) {
+                    s.port = p as u16;
+                }
+                if let Some(u) = obj.get("username").and_then(|v| v.as_str()) {
+                    if !u.trim().is_empty() {
+                        s.username = u.trim().to_string();
+                    }
+                }
+                if let Some(p) = obj.get("password").and_then(|v| v.as_str()) {
+                    if !p.trim().is_empty() {
+                        s.password = p.to_string();
+                    }
+                }
+                if let Some(t) = obj.get("tls").and_then(|v| v.as_bool()) {
+                    s.tls = t;
+                }
+                if let Some(d) = obj.get("discovery_prefix").and_then(|v| v.as_str()).filter(|v| !v.trim().is_empty()) {
+                    s.discovery_prefix = d.trim().to_string();
+                }
+                if let Some(tp) = obj.get("topic_prefix").and_then(|v| v.as_str()).filter(|v| !v.trim().is_empty()) {
+                    s.topic_prefix = tp.trim().to_string();
+                }
+            }
+        }
+        s
+    }
+}
+
+/// Privacy-safe anonymized Home Assistant node ID (`xh_<10_hex_sha1>`).
+pub fn anonymize_node_id(did: &str) -> String {
+    let mut h = Sha1::new();
+    h.update(did.trim().as_bytes());
+    let dig = hex::encode(h.finalize());
+    format!("xh_{}", &dig[..10])
+}
+
+#[derive(Clone)]
+struct HaDeviceMeta {
+    did: String,
+    node_id: String,
+    name: String,
+    model: String,
+    proto: &'static str, // "ble" | "mesh"
+}
+
+fn collect_ha_devices(store: &HubStore) -> Vec<HaDeviceMeta> {
+    let mut by_did: HashMap<String, HaDeviceMeta> = HashMap::new();
+    for d in store.list_devices().unwrap_or_default() {
+        if d.did.is_empty() {
+            continue;
+        }
+        let proto = match d.connect_type.as_str() {
+            "6" => "ble",
+            "16" => "mesh",
+            _ => continue,
+        };
+        let node_id = anonymize_node_id(&d.did);
+        let name = if d.dev_name.is_empty() {
+            node_id.clone()
+        } else {
+            d.dev_name.clone()
+        };
+        by_did.insert(
+            d.did.clone(),
+            HaDeviceMeta {
+                did: d.did,
+                node_id,
+                name,
+                model: d.model,
+                proto,
+            },
+        );
+    }
+    if let Ok(okeys) = store.load_offline_keys() {
+        for b in okeys.all_ble_devices() {
+            if b.did.is_empty() {
+                continue;
+            }
+            by_did.entry(b.did.clone()).or_insert_with(|| HaDeviceMeta {
+                did: b.did.clone(),
+                node_id: anonymize_node_id(&b.did),
+                name: if b.name.is_empty() {
+                    format!("BLE {}", b.pdid)
+                } else {
+                    b.name.clone()
+                },
+                model: b.model.clone(),
+                proto: "ble",
+            });
+        }
+        for m in &okeys.mesh_devices {
+            if let Some(did) = m.get("did").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                by_did.entry(did.to_string()).or_insert_with(|| HaDeviceMeta {
+                    did: did.to_string(),
+                    node_id: anonymize_node_id(did),
+                    name: m
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Mesh Device")
+                        .to_string(),
+                    model: m
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("miot.mesh")
+                        .to_string(),
+                    proto: "mesh",
+                });
+            }
+        }
+    }
+    by_did.into_values().collect()
+}
+
+fn build_discovery_messages(
+    settings: &HaBridgeSettings,
+    dev: &HaDeviceMeta,
+) -> Vec<(String, Vec<u8>)> {
+    let avail_topic = format!("{}/bridge/availability", settings.topic_prefix);
+    let state_topic = format!("{}/{}/{}/state", settings.topic_prefix, dev.proto, dev.node_id);
+    let dev_block = json!({
+        "identifiers": [dev.node_id],
+        "name": dev.name,
+        "model": if dev.model.is_empty() { "Xiaomi Smart Device" } else { &dev.model },
+        "manufacturer": "Xiaomi",
+        "via_device": "xiaomihub_native",
+    });
+
+    let mut msgs = Vec::new();
+    if dev.proto == "ble" {
+        let sensors: &[(&str, &str, &str, &str, &str)] = &[
+            ("temperature", "Temperature", "°C", "temperature", "p_90_1"),
+            ("humidity", "Humidity", "%", "humidity", "p_90_2"),
+            ("battery", "Battery", "%", "battery", "p_90_3"),
+            ("illuminance", "Illuminance", "lx", "illuminance", "p_90_4"),
+            ("rssi", "RSSI", "dBm", "signal_strength", "p_90_11"),
+        ];
+        for (key, label, unit, dev_cls, prop_k) in sensors {
+            let topic = format!(
+                "{}/sensor/{}/{}/config",
+                settings.discovery_prefix, dev.node_id, key
+            );
+            let payload = json!({
+                "name": label,
+                "unique_id": format!("{}_{}", dev.node_id, key),
+                "state_topic": state_topic,
+                "availability_topic": avail_topic,
+                "device_class": dev_cls,
+                "unit_of_measurement": unit,
+                "state_class": "measurement",
+                "value_template": format!("{{{{ value_json.get('{prop_k}') }}}}"),
+                "device": dev_block,
+            });
+            msgs.push((topic, payload.to_string().into_bytes()));
+        }
+        let bins: &[(&str, &str, &str, &str)] = &[
+            ("opening", "Door", "door", "p_90_5"),
+            ("occupancy", "Motion", "motion", "p_90_6"),
+            ("moisture", "Moisture", "moisture", "p_90_8"),
+            ("smoke", "Smoke", "smoke", "p_90_9"),
+        ];
+        for (key, label, dev_cls, prop_k) in bins {
+            let topic = format!(
+                "{}/binary_sensor/{}/{}/config",
+                settings.discovery_prefix, dev.node_id, key
+            );
+            let payload = json!({
+                "name": label,
+                "unique_id": format!("{}_{}", dev.node_id, key),
+                "state_topic": state_topic,
+                "availability_topic": avail_topic,
+                "device_class": dev_cls,
+                "payload_on": "ON",
+                "payload_off": "OFF",
+                "value_template": format!("{{{{ 'ON' if value_json.get('{prop_k}') else 'OFF' }}}}"),
+                "device": dev_block,
+            });
+            msgs.push((topic, payload.to_string().into_bytes()));
+        }
+    } else {
+        let topic = format!(
+            "{}/switch/{}/switch/config",
+            settings.discovery_prefix, dev.node_id
+        );
+        let cmd_topic = format!("{}/mesh/{}/set", settings.topic_prefix, dev.node_id);
+        let payload = json!({
+            "name": "Switch",
+            "unique_id": format!("{}_switch", dev.node_id),
+            "state_topic": state_topic,
+            "command_topic": cmd_topic,
+            "availability_topic": avail_topic,
+            "payload_on": "ON",
+            "payload_off": "OFF",
+            "state_on": "ON",
+            "state_off": "OFF",
+            "value_template": "{{ 'ON' if value_json.get('p_2_1') else 'OFF' }}",
+            "device": dev_block,
+        });
+        msgs.push((topic, payload.to_string().into_bytes()));
+    }
+    msgs
+}
+
+/// Run the supervised HA MQTT Discovery client loop until cancelled.
+pub async fn run_ha_mqtt_bridge(
+    cfg: Arc<RwLock<NativeConfig>>,
+    bus: Arc<MipsBus>,
+    store: Arc<HubStore>,
+    mesh_cmd_bus: Arc<MeshCommandBus>,
+    ha_stats: Arc<HaMqttStats>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let mut backoff = Duration::from_secs(3);
+    ha_stats.connected.store(false, Ordering::Relaxed);
+
+    while !cancel.is_cancelled() {
+        let settings = HaBridgeSettings::load(&cfg);
+        let offline = cfg.read().unwrap_or_else(|e| e.into_inner()).offline_barrier();
+        if offline && settings.host != "127.0.0.1" && settings.host != "localhost" {
+            *ha_stats.last_error.write().unwrap_or_else(|e| e.into_inner()) = "offline barrier active".into();
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_secs(10)) => continue,
+            }
+        }
+        match run_ha_mqtt_session(&settings, &bus, &store, &mesh_cmd_bus, &ha_stats, cancel.clone()).await {
+            Ok(()) => break,
+            Err(e) => {
+                ha_stats.connected.store(false, Ordering::Relaxed);
+                *ha_stats.last_error.write().unwrap_or_else(|e| e.into_inner()) = e.to_string();
+                tracing::debug!(broker = %settings.host, port = settings.port, error = %e, "HA MQTT session ended");
+            }
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = tokio::time::sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(Duration::from_secs(60));
+    }
+
+    ha_stats.connected.store(false, Ordering::Relaxed);
+    Ok(())
+}
+
+async fn run_ha_mqtt_session(
+    settings: &HaBridgeSettings,
+    bus: &Arc<MipsBus>,
+    store: &Arc<HubStore>,
+    mesh_cmd_bus: &Arc<MeshCommandBus>,
+    ha_stats: &Arc<HaMqttStats>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let tcp = tokio::time::timeout(
+        Duration::from_secs(5),
+        TcpStream::connect((settings.host.as_str(), settings.port)),
+    )
+    .await??;
+    let _ = tcp.set_nodelay(true);
+
+    if settings.tls {
+        let tls_cfg = build_tls_client_config()?;
+        let connector = TlsConnector::from(tls_cfg);
+        let sname = ServerName::try_from(settings.host.clone())
+            .map_err(|_| anyhow::anyhow!("invalid MQTT TLS host {}", settings.host))?;
+        let stream = connector.connect(sname, tcp).await?;
+        serve_mqtt_io(stream, settings, bus, store, mesh_cmd_bus, ha_stats, cancel).await
+    } else {
+        serve_mqtt_io(tcp, settings, bus, store, mesh_cmd_bus, ha_stats, cancel).await
+    }
+}
+
+async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    settings: &HaBridgeSettings,
+    bus: &Arc<MipsBus>,
+    store: &Arc<HubStore>,
+    mesh_cmd_bus: &Arc<MeshCommandBus>,
+    ha_stats: &Arc<HaMqttStats>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let avail_topic = format!("{}/bridge/availability", settings.topic_prefix);
+    let user_opt = (!settings.username.is_empty()).then_some(settings.username.as_str());
+    let pw_opt = (!settings.password.is_empty()).then_some(settings.password.as_str());
+    let conn_pkt = encode_mqtt_connect_with_will(
+        "xiaomihub-native-ha",
+        user_opt,
+        pw_opt,
+        60,
+        Some((&avail_topic, b"offline", true)),
+    );
+    stream.write_all(&conn_pkt).await?;
+
+    let mut rx_buf = Vec::with_capacity(8192);
+    let mut tmp = [0u8; 4096];
+
+    // Wait for CONNACK
+    let connack_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        if let Some((pkt, used)) = decode_mqtt_packet(&rx_buf)? {
+            rx_buf.drain(..used);
+            match pkt {
+                MqttPacket::ConnAck { code: 0 } => break,
+                MqttPacket::ConnAck { code } => bail!("HA MQTT CONNACK rejected code={code}"),
+                _ => bail!("expected CONNACK from HA MQTT broker"),
+            }
+        }
+        let rem = connack_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            bail!("HA MQTT CONNACK timeout");
+        }
+        let n = tokio::time::timeout(rem, stream.read(&mut tmp)).await??;
+        if n == 0 {
+            bail!("HA MQTT broker closed before CONNACK");
+        }
+        rx_buf.extend_from_slice(&tmp[..n]);
+    }
+
+    ha_stats.connected.store(true, Ordering::Relaxed);
+    *ha_stats.last_error.write().unwrap_or_else(|e| e.into_inner()) = String::new();
+
+    // Publish online status & subscribe inbound mesh control topic
+    stream
+        .write_all(&encode_mqtt_publish_ex(&avail_topic, b"online", 0, None, true))
+        .await?;
+    let sub_filter = format!("{}/mesh/+/set", settings.topic_prefix);
+    stream
+        .write_all(&encode_mqtt_packet(&MqttPacket::Subscribe {
+            packet_id: 1,
+            filters: vec![sub_filter],
+        }))
+        .await?;
+
+    // Emit discovery configs & build node_id -> HaDeviceMeta index
+    let devices = collect_ha_devices(store);
+    let mut by_did: HashMap<String, HaDeviceMeta> = HashMap::new();
+    let mut by_node: HashMap<String, String> = HashMap::new();
+    let mut entity_count = 0usize;
+    for dev in &devices {
+        by_did.insert(dev.did.clone(), dev.clone());
+        by_node.insert(dev.node_id.clone(), dev.did.clone());
+        for (dtopic, dpayload) in build_discovery_messages(settings, dev) {
+            stream
+                .write_all(&encode_mqtt_publish_ex(&dtopic, &dpayload, 0, None, true))
+                .await?;
+            entity_count += 1;
+            ha_stats.published.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    ha_stats
+        .entities_discovered
+        .store(entity_count, Ordering::Relaxed);
+
+    let mut iot_rx = bus.subscribe("local/appMsg/notify/iot/#");
+    let mut state_cache: HashMap<String, Map<String, Value>> = HashMap::new();
+    let mut ping_tick = tokio::time::interval(Duration::from_secs(30));
+    ping_tick.tick().await;
+
+    loop {
+        while let Some((pkt, used)) = decode_mqtt_packet(&rx_buf)? {
+            rx_buf.drain(..used);
+            match pkt {
+                MqttPacket::Publish {
+                    topic,
+                    payload,
+                    qos,
+                    packet_id,
+                } => {
+                    if qos == 1 {
+                        if let Some(pid) = packet_id {
+                            let _ = stream
+                                .write_all(&encode_mqtt_packet(&MqttPacket::PubAck { packet_id: pid }))
+                                .await;
+                        }
+                    }
+                    if let Some(node_id) = topic
+                        .strip_prefix(&format!("{}/mesh/", settings.topic_prefix))
+                        .and_then(|r| r.strip_suffix("/set"))
+                    {
+                        if let Some(did) = by_node.get(node_id).cloned() {
+                            if let Some(op) = parse_ha_set_payload(&did, &payload) {
+                                ha_stats.commands_rx.fetch_add(1, Ordering::Relaxed);
+                                match mesh_cmd_bus.dispatch(op).await {
+                                    Ok(()) => {
+                                        ha_stats.commands_ok.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Err(e) => {
+                                        ha_stats.commands_failed.fetch_add(1, Ordering::Relaxed);
+                                        *ha_stats.last_error.write().unwrap_or_else(|e| e.into_inner()) =
+                                            e.to_string();
+                                        tracing::warn!(did = %did, error = %e, "HA MQTT Mesh command failed");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                MqttPacket::PingReq => {
+                    stream.write_all(&encode_mqtt_packet(&MqttPacket::PingResp)).await?;
+                }
+                _ => {}
+            }
+        }
+
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = stream.write_all(&encode_mqtt_publish_ex(&avail_topic, b"offline", 0, None, true)).await;
+                let _ = stream.write_all(&encode_mqtt_packet(&MqttPacket::Disconnect)).await;
+                return Ok(());
+            }
+            _ = ping_tick.tick() => {
+                stream.write_all(&encode_mqtt_packet(&MqttPacket::PingReq)).await?;
+            }
+            Some(msg) = iot_rx.recv() => {
+                if let Ok(v) = serde_json::from_slice::<Value>(&msg.payload) {
+                    let did = v.get("did").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let siid = v.get("siid").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let piid = v.get("piid").and_then(|x| x.as_u64()).unwrap_or(0);
+                    if !did.is_empty() && siid > 0 && piid > 0 {
+                        let meta = by_did.entry(did.clone()).or_insert_with(|| HaDeviceMeta {
+                            did: did.clone(),
+                            node_id: anonymize_node_id(&did),
+                            name: anonymize_node_id(&did),
+                            model: String::new(),
+                            proto: if did.starts_with("blt.") { "ble" } else { "mesh" },
+                        }).clone();
+                        by_node.entry(meta.node_id.clone()).or_insert(did.clone());
+                        let entry = state_cache.entry(did).or_default();
+                        entry.insert(
+                            format!("p_{siid}_{piid}"),
+                            v.get("value").cloned().unwrap_or(Value::Null),
+                        );
+                        let st_topic = format!("{}/{}/{}/state", settings.topic_prefix, meta.proto, meta.node_id);
+                        let st_bytes = Value::Object(entry.clone()).to_string().into_bytes();
+                        stream.write_all(&encode_mqtt_publish_ex(&st_topic, &st_bytes, 0, None, true)).await?;
+                        ha_stats.published.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            n_res = stream.read(&mut tmp) => {
+                let n = n_res?;
+                if n == 0 {
+                    bail!("HA MQTT broker EOF");
+                }
+                if rx_buf.len() + n > 512 * 1024 {
+                    bail!("HA MQTT rx buffer overflow");
+                }
+                rx_buf.extend_from_slice(&tmp[..n]);
+            }
+        }
+    }
+}
+
+fn parse_ha_set_payload(did: &str, payload: &[u8]) -> Option<MeshOp> {
+    let text = std::str::from_utf8(payload).ok()?.trim();
+    if text.eq_ignore_ascii_case("ON") || text.eq_ignore_ascii_case("TRUE") || text == "1" {
+        return Some(MeshOp::Set {
+            did: did.to_string(),
+            siid: 2,
+            piid: 1,
+            value: Value::Bool(true),
+            ack: true,
+        });
+    }
+    if text.eq_ignore_ascii_case("OFF") || text.eq_ignore_ascii_case("FALSE") || text == "0" {
+        return Some(MeshOp::Set {
+            did: did.to_string(),
+            siid: 2,
+            piid: 1,
+            value: Value::Bool(false),
+            ack: true,
+        });
+    }
+    let v: Value = serde_json::from_str(text).ok()?;
+    if let Some(act) = v.get("action").and_then(|x| x.as_object()) {
+        let siid = act.get("siid").and_then(|x| x.as_u64()).unwrap_or(2) as u8;
+        let aiid = act.get("aiid").and_then(|x| x.as_u64()).unwrap_or(1) as u8;
+        let in_params = act
+            .get("in")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default();
+        return Some(MeshOp::Action {
+            did: did.to_string(),
+            siid,
+            aiid,
+            in_params,
+        });
+    }
+    if let Some(on) = v.get("on").and_then(|x| x.as_bool()) {
+        return Some(MeshOp::Set {
+            did: did.to_string(),
+            siid: 2,
+            piid: 1,
+            value: Value::Bool(on),
+            ack: true,
+        });
+    }
+    let siid = v.get("siid").and_then(|x| x.as_u64())? as u8;
+    let piid = v.get("piid").and_then(|x| x.as_u64())? as u8;
+    let value = v.get("value")?.clone();
+    Some(MeshOp::Set {
+        did: did.to_string(),
+        siid,
+        piid,
+        value,
+        ack: true,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::DeviceRecord;
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn ha_mqtt_discovery_publish_and_inbound_mesh_set() {
+        let root = std::env::temp_dir().join(format!("xh_hamqtt_{}", std::process::id()));
+        let store = Arc::new(HubStore::open(&root).unwrap());
+        store
+            .upsert_device(&DeviceRecord {
+                did: "mesh.dev.1".into(),
+                dev_name: "Hall Light".into(),
+                connect_type: "16".into(),
+                pdid: "3169".into(),
+                model: "yeelink.light.mesh".into(),
+                online: "1".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let seen_topics = Arc::new(RwLock::new(Vec::<(String, String)>::new()));
+        let seen_c = Arc::clone(&seen_topics);
+        let node_id = anonymize_node_id("mesh.dev.1");
+        let cmd_topic = format!("xiaomihub/mesh/{node_id}/set");
+
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut sent_cmd = false;
+            for _ in 0..10 {
+                let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(2), s.read(&mut tmp)).await else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                while let Some((pkt, used)) = decode_mqtt_packet(&buf).unwrap() {
+                    buf.drain(..used);
+                    match pkt {
+                        MqttPacket::Connect { .. } => {
+                            s.write_all(&encode_mqtt_packet(&MqttPacket::ConnAck { code: 0 }))
+                                .await
+                                .unwrap();
+                        }
+                        MqttPacket::Subscribe { packet_id, .. } => {
+                            s.write_all(&encode_mqtt_packet(&MqttPacket::SubAck {
+                                packet_id,
+                                codes: vec![0],
+                            }))
+                            .await
+                            .unwrap();
+                        }
+                        MqttPacket::Publish { topic, payload, .. } => {
+                            seen_c
+                                .write()
+                                .unwrap()
+                                .push((topic, String::from_utf8_lossy(&payload).into_owned()));
+                            if !sent_cmd && seen_c.read().unwrap().iter().any(|(t, _)| t.ends_with("/config")) {
+                                sent_cmd = true;
+                                s.write_all(&encode_mqtt_publish_ex(&cmd_topic, b"ON", 0, None, false))
+                                    .await
+                                    .unwrap();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let mut cfg = NativeConfig::default();
+        cfg.core.data_dir = root.clone();
+        cfg.ha_mqtt.broker_host = "127.0.0.1".into();
+        cfg.ha_mqtt.broker_port = port;
+        let cfg_rw = Arc::new(RwLock::new(cfg));
+        let bus = Arc::new(MipsBus::new());
+        let ha_stats = HaMqttStats::new();
+        let mesh_bus = MeshCommandBus::new();
+        let (mtx, mut mrx) = mpsc::channel(8);
+        mesh_bus.attach(Some(mtx));
+
+        let tok = CancellationToken::new();
+        let h = tokio::spawn({
+            let c = Arc::clone(&cfg_rw);
+            let b = Arc::clone(&bus);
+            let st = Arc::clone(&store);
+            let mb = Arc::clone(&mesh_bus);
+            let hs = Arc::clone(&ha_stats);
+            let t = tok.clone();
+            async move {
+                let _ = run_ha_mqtt_bridge(c, b, st, mb, hs, t).await;
+            }
+        });
+
+        // Receive dispatched MeshOp::Set from inbound HA MQTT "ON" command
+        let env = tokio::time::timeout(Duration::from_secs(3), mrx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match env.op {
+            MeshOp::Set { did, siid, piid, value, .. } => {
+                assert_eq!(did, "mesh.dev.1");
+                assert_eq!((siid, piid), (2, 1));
+                assert_eq!(value, Value::Bool(true));
+            }
+            _ => panic!("expected MeshOp::Set"),
+        }
+        if let Some(slot) = env.reply {
+            if let Some(tx) = slot.lock().await.take() {
+                let _ = tx.send(Ok(()));
+            }
+        }
+
+        // Publish live state event via MipsBus and observe MQTT publish
+        bus.publish(
+            "local/appMsg/notify/iot/mesh.dev.1",
+            br#"{"did":"mesh.dev.1","siid":2,"piid":1,"value":true}"#.to_vec(),
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        assert!(ha_stats.connected.load(Ordering::Relaxed));
+        assert_eq!(ha_stats.commands_rx.load(Ordering::Relaxed), 1);
+        assert!(seen_topics.read().unwrap().iter().any(|(t, v)| t.ends_with("/availability") && v == "online"));
+        assert!(seen_topics.read().unwrap().iter().any(|(t, _)| t.contains("/switch/")));
+        assert!(seen_topics.read().unwrap().iter().any(|(t, v)| t.ends_with("/state") && v.contains("p_2_1")));
+
+        tok.cancel();
+        let _ = h.await;
+        let _ = srv.await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

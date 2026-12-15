@@ -1,0 +1,544 @@
+//! Bundled SQLite WAL stores matching official Xiaomi Central Hub schemas
+//! (`devInfo.db`, `hot_data_v2.db`, `bt_service_rpc.db`, and `offline-keys.json`).
+
+use crate::config::atomic_write_bytes;
+use anyhow::Result;
+use rusqlite::{params, Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceRecord {
+    pub did: String,
+    pub roomid: String,
+    pub dev_name: String,
+    pub connect_type: String,
+    pub pdid: String,
+    pub token: String,
+    pub mac: String,
+    pub room_name: String,
+    pub urn: String,
+    pub model: String,
+    pub online: String,
+    pub ip: String,
+    pub homeid: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OfflineKeys {
+    pub ble_devices: Vec<OfflineBleKey>,
+    #[serde(alias = "devices")]
+    pub legacy_devices: Vec<OfflineBleKey>,
+    pub ble_prods: Vec<serde_json::Value>,
+    pub catalog: BTreeMap<String, serde_json::Value>,
+    pub mesh_ctl: BTreeMap<String, serde_json::Value>,
+    pub mesh_devices: Vec<serde_json::Value>,
+    pub mesh_rules: Vec<serde_json::Value>,
+    pub mesh_netkey: String,
+    pub mesh_appkey: String,
+    pub mesh_iv_index: u32,
+}
+
+impl OfflineKeys {
+    pub fn all_ble_devices(&self) -> impl Iterator<Item = &OfflineBleKey> {
+        self.ble_devices.iter().chain(self.legacy_devices.iter())
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OfflineBleKey {
+    pub did: String,
+    pub mac: String,
+    #[serde(default, deserialize_with = "deserialize_u32_or_str")]
+    pub pdid: u32,
+    pub name: String,
+    pub model: String,
+    pub beaconkey: String,
+    pub room: String,
+    #[serde(default, deserialize_with = "deserialize_bool_or_int")]
+    pub spec_supported: bool,
+}
+
+fn deserialize_bool_or_int<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(match v {
+        serde_json::Value::Bool(b) => b,
+        serde_json::Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+        serde_json::Value::String(s) => matches!(s.trim(), "1" | "true" | "TRUE"),
+        _ => false,
+    })
+}
+
+fn deserialize_u32_or_str<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u32, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(match v {
+        serde_json::Value::Number(n) => n.as_u64().unwrap_or(0) as u32,
+        serde_json::Value::String(s) => s.trim().parse().unwrap_or(0),
+        _ => 0,
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TablePatch {
+    pub replace: Option<BTreeMap<String, String>>,
+    pub change: Option<BTreeMap<String, String>>,
+    pub delete: Option<Vec<String>>,
+}
+
+/// Centralized SQLite WAL storage backing Secondary sync and Primary takeover.
+pub struct HubStore {
+    pub data_dir: PathBuf,
+    devinfo_db: Mutex<Connection>,
+    hotdata_db: Mutex<Connection>,
+    btrpc_db: Mutex<Connection>,
+    offline_keys_path: PathBuf,
+    pub(crate) filesync_lock: tokio::sync::Mutex<()>,
+}
+
+impl HubStore {
+    pub fn open(data_dir: &Path) -> Result<Self> {
+        let devinfo_dir = data_dir.join("share/custom/devInfo");
+        let hotdata_dir = data_dir.join("local/hotdatasync");
+        let bt_dir = data_dir.join("share/custom/bt_service");
+        std::fs::create_dir_all(&devinfo_dir)?;
+        std::fs::create_dir_all(&hotdata_dir)?;
+        std::fs::create_dir_all(&bt_dir)?;
+
+        let devinfo_db = open_wal(&devinfo_dir.join("devInfo.db"))?;
+        devinfo_db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS config(key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS device_v4(
+               did TEXT NOT NULL PRIMARY KEY,
+               roomid TEXT, dev_name TEXT, connect_type TEXT, pdid TEXT, token TEXT,
+               mac TEXT, original_spec TEXT, room_name TEXT, remote_controllable TEXT,
+               ip TEXT, urn TEXT, model TEXT, online TEXT, icon TEXT, fw_ver TEXT,
+               model_name TEXT, homeid TEXT
+             );",
+        )?;
+
+        let hotdata_db = open_wal(&hotdata_dir.join("hot_data_v2.db"))?;
+        hotdata_db.execute_batch(
+            r#"CREATE TABLE IF NOT EXISTS "config"(key CHAR PRIMARY KEY, value CHAR NOT NULL);
+               CREATE TABLE IF NOT EXISTS "automation"(key CHAR PRIMARY KEY, value CHAR NOT NULL);
+               CREATE TABLE IF NOT EXISTS "appMsg"(key CHAR PRIMARY KEY, value CHAR NOT NULL);"#,
+        )?;
+
+        let btrpc_db = open_wal(&bt_dir.join("bt_service_rpc.db"))?;
+        btrpc_db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS rpc_method(method TEXT PRIMARY KEY NOT NULL);",
+        )?;
+
+        let store = Self {
+            data_dir: data_dir.to_path_buf(),
+            devinfo_db: Mutex::new(devinfo_db),
+            hotdata_db: Mutex::new(hotdata_db),
+            btrpc_db: Mutex::new(btrpc_db),
+            offline_keys_path: data_dir.join("local/offline-keys.json"),
+            filesync_lock: tokio::sync::Mutex::new(()),
+        };
+        crate::secondary::recover_filesync_txn(&store)?;
+        Ok(store)
+    }
+
+    pub fn upsert_device(&self, dev: &DeviceRecord) -> Result<()> {
+        let conn = self.devinfo_db.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO device_v4 (did, roomid, dev_name, connect_type, pdid, token, mac, room_name, model, online, ip, homeid)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(did) DO UPDATE SET
+               roomid=excluded.roomid, dev_name=excluded.dev_name, connect_type=excluded.connect_type,
+               pdid=excluded.pdid, token=excluded.token, mac=excluded.mac,
+               room_name=excluded.room_name, model=excluded.model, online=excluded.online,
+               ip=excluded.ip, homeid=excluded.homeid",
+            params![
+                dev.did, dev.roomid, dev.dev_name, dev.connect_type, dev.pdid, dev.token,
+                dev.mac, dev.room_name, dev.model, dev.online, dev.ip, dev.homeid
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_device(&self, did: &str) -> Result<usize> {
+        let conn = self.devinfo_db.lock().unwrap_or_else(|e| e.into_inner());
+        let n = conn.execute("DELETE FROM device_v4 WHERE did = ?1", params![did])?;
+        Ok(n)
+    }
+
+    pub fn list_devices(&self) -> Result<Vec<DeviceRecord>> {
+        let conn = self.devinfo_db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT did, COALESCE(roomid,''), COALESCE(dev_name,''), COALESCE(connect_type,''),
+                    COALESCE(pdid,''), COALESCE(token,''), COALESCE(mac,''), COALESCE(room_name,''),
+                    COALESCE(urn,''), COALESCE(model,''), COALESCE(online,''), COALESCE(ip,''), COALESCE(homeid,'')
+             FROM device_v4",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(DeviceRecord {
+                did: trim_q(r.get(0)?),
+                roomid: trim_q(r.get(1)?),
+                dev_name: trim_q(r.get(2)?),
+                connect_type: trim_q(r.get(3)?),
+                pdid: trim_q(r.get(4)?),
+                token: trim_q(r.get(5)?),
+                mac: trim_q(r.get(6)?),
+                room_name: trim_q(r.get(7)?),
+                urn: trim_q(r.get(8)?),
+                model: trim_q(r.get(9)?),
+                online: trim_q(r.get(10)?),
+                ip: trim_q(r.get(11)?),
+                homeid: trim_q(r.get(12)?),
+            })
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    pub fn hot_set(&self, table: &str, key: &str, value: &str) -> Result<()> {
+        let tbl = valid_hot_table(table)?;
+        let conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            &format!(
+                r#"INSERT INTO "{tbl}"(key, value) VALUES (?1, ?2)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value"#
+            ),
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn hot_get(&self, table: &str, key: &str) -> Result<Option<String>> {
+        let tbl = valid_hot_table(table)?;
+        let conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(&format!(r#"SELECT value FROM "{tbl}" WHERE key = ?1"#))?;
+        let mut rows = stmt.query(params![key])?;
+        if let Some(r) = rows.next()? {
+            return Ok(Some(r.get(0)?));
+        }
+        Ok(None)
+    }
+
+    pub fn hot_dump(&self, table: &str) -> Result<BTreeMap<String, String>> {
+        let tbl = valid_hot_table(table)?;
+        let conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(&format!(r#"SELECT key, value FROM "{tbl}""#))?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (k, v) = row?;
+            out.insert(k, v);
+        }
+        Ok(out)
+    }
+
+    pub fn hot_dump_all_tables(&self) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
+        let conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tstmt = conn.prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+        )?;
+        let table_names: Vec<String> = tstmt
+            .query_map([], |r| r.get(0))?
+            .filter_map(|r| r.ok())
+            .filter(|n: &String| valid_sync2_table(n))
+            .collect();
+        drop(tstmt);
+
+        let mut out = BTreeMap::new();
+        for tbl in table_names {
+            let mut stmt = conn.prepare(&format!(r#"SELECT key, value FROM "{tbl}""#))?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let mut map = BTreeMap::new();
+            for row in rows {
+                let (k, v) = row?;
+                map.insert(k, v);
+            }
+            out.insert(tbl, map);
+        }
+        Ok(out)
+    }
+
+    pub fn hot_apply_sync2(
+        &self,
+        clear_all: bool,
+        tables: &BTreeMap<String, TablePatch>,
+    ) -> Result<usize> {
+        for tbl in tables.keys() {
+            if !valid_sync2_table(tbl) {
+                anyhow::bail!("invalid sync2 table: {tbl}");
+            }
+        }
+        let mut conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let mut ops = 0usize;
+
+        if clear_all {
+            let existing: Vec<String> = {
+                let mut s = tx.prepare(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+                )?;
+                let v: Vec<String> = s
+                    .query_map([], |r| r.get(0))?
+                    .filter_map(|r| r.ok())
+                    .filter(|n: &String| valid_sync2_table(n))
+                    .collect();
+                v
+            };
+            for old_tbl in existing {
+                tx.execute(&format!(r#"DROP TABLE IF EXISTS "{old_tbl}""#), [])?;
+                ops += 1;
+            }
+        }
+
+        for (tbl, patch) in tables {
+            tx.execute(
+                &format!(r#"CREATE TABLE IF NOT EXISTS "{tbl}"(key CHAR PRIMARY KEY, value CHAR NOT NULL)"#),
+                [],
+            )?;
+            if let Some(ref rep) = patch.replace {
+                if !rep.is_empty() {
+                    tx.execute(&format!(r#"DELETE FROM "{tbl}""#), [])?;
+                    let mut stmt = tx.prepare(&format!(r#"REPLACE INTO "{tbl}" (key, value) VALUES (?1, ?2)"#))?;
+                    for (k, v) in rep {
+                        stmt.execute(params![k, v])?;
+                        ops += 1;
+                    }
+                }
+            } else {
+                if let Some(ref chgs) = patch.change {
+                    let mut stmt = tx.prepare(&format!(r#"REPLACE INTO "{tbl}" (key, value) VALUES (?1, ?2)"#))?;
+                    for (k, v) in chgs {
+                        stmt.execute(params![k, v])?;
+                        ops += 1;
+                    }
+                }
+                if let Some(ref dels) = patch.delete {
+                    let mut stmt = tx.prepare(&format!(r#"DELETE FROM "{tbl}" WHERE key = ?1"#))?;
+                    for k in dels {
+                        stmt.execute(params![k])?;
+                        ops += 1;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(ops)
+    }
+
+    pub fn hot_table_counts(&self) -> BTreeMap<String, usize> {
+        let mut counts = BTreeMap::new();
+        if let Ok(all) = self.hot_dump_all_tables() {
+            for (k, v) in all {
+                counts.insert(k, v.len());
+            }
+        }
+        counts
+    }
+
+    /// Total SQLite row modifications on `hot_data_v2.db` (for write-amplification verification).
+    pub fn hot_total_changes(&self) -> u64 {
+        self.hotdata_db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .total_changes()
+    }
+
+    /// Current WAL size of `hot_data_v2.db-wal` in bytes (0 if absent).
+    pub fn hot_wal_bytes(&self) -> u64 {
+        std::fs::metadata(self.data_dir.join("local/hotdatasync/hot_data_v2.db-wal"))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    }
+
+    /// Transactional generation counter stored in `PRAGMA user_version` of `hot_data_v2.db`.
+    pub fn hot_user_version(&self) -> Result<u32> {
+        let conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
+        let uv: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        Ok(uv)
+    }
+
+    /// Atomically apply diff-only `config` changes alongside `PRAGMA user_version = generation`.
+    pub fn hot_apply_config_txn(
+        &self,
+        upserts: &BTreeMap<String, String>,
+        deletes: &[String],
+        generation: u32,
+    ) -> Result<usize> {
+        let mut conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let mut ops = 0usize;
+        if !upserts.is_empty() {
+            let mut stmt = tx.prepare(
+                r#"INSERT INTO "config"(key, value) VALUES (?1, ?2)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value"#,
+            )?;
+            for (k, v) in upserts {
+                stmt.execute(params![k, v])?;
+                ops += 1;
+            }
+        }
+        if !deletes.is_empty() {
+            let mut stmt = tx.prepare(r#"DELETE FROM "config" WHERE key = ?1"#)?;
+            for k in deletes {
+                stmt.execute(params![k])?;
+                ops += 1;
+            }
+        }
+        tx.pragma_update(None, "user_version", generation)?;
+        tx.commit()?;
+        Ok(ops)
+    }
+
+    pub fn hot_replace_all(&self, table: &str, entries: &BTreeMap<String, String>) -> Result<()> {
+        let tbl = valid_hot_table(table)?;
+        let mut conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        tx.execute(&format!(r#"DELETE FROM "{tbl}""#), [])?;
+        {
+            let mut stmt =
+                tx.prepare(&format!(r#"INSERT INTO "{tbl}"(key, value) VALUES (?1, ?2)"#))?;
+            for (k, v) in entries {
+                stmt.execute(params![k, v])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn bt_rpc_upsert(&self, method: &str, req: &str, ack: &str, timeout: i64) -> Result<()> {
+        let tbl = sanitize_table_ident(method);
+        let conn = self.btrpc_db.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT OR IGNORE INTO rpc_method(method) VALUES (?1)",
+            params![method],
+        )?;
+        conn.execute(
+            &format!(
+                "CREATE TABLE IF NOT EXISTS \"{tbl}\"(req TEXT NOT NULL, offset INTEGER NOT NULL, ack TEXT NOT NULL, timeout INTEGER NOT NULL, PRIMARY KEY (req, offset))"
+            ),
+            [],
+        )?;
+        conn.execute(
+            &format!(
+                "INSERT INTO \"{tbl}\"(req, offset, ack, timeout) VALUES (?1, 0, ?2, ?3)
+                 ON CONFLICT(req, offset) DO UPDATE SET ack=excluded.ack, timeout=excluded.timeout"
+            ),
+            params![req, ack, timeout],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_offline_keys(&self, keys: &OfflineKeys) -> Result<()> {
+        let json = serde_json::to_vec_pretty(keys)?;
+        atomic_write_bytes(&self.offline_keys_path, &json, 0o600)
+    }
+
+    pub fn load_offline_keys(&self) -> Result<OfflineKeys> {
+        if !self.offline_keys_path.is_file() {
+            return Ok(OfflineKeys::default());
+        }
+        let raw = std::fs::read_to_string(&self.offline_keys_path)?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+}
+
+fn open_wal(path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    Ok(conn)
+}
+
+pub fn valid_sync2_table(name: &str) -> bool {
+    if name.is_empty() || name.to_ascii_lowercase().starts_with("sqlite_") {
+        return false;
+    }
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn valid_hot_table(name: &str) -> Result<&str> {
+    if valid_sync2_table(name) {
+        Ok(name)
+    } else {
+        anyhow::bail!("invalid hot_data table: {name}");
+    }
+}
+
+fn sanitize_table_ident(method: &str) -> String {
+    method
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
+}
+
+fn trim_q(s: String) -> String {
+    s.trim_matches('"').to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_roundtrip_wal() {
+        let dir = std::env::temp_dir().join(format!("xh_store_{}", std::process::id()));
+        let store = HubStore::open(&dir).unwrap();
+        store
+            .upsert_device(&DeviceRecord {
+                did: "1001".into(),
+                roomid: "10".into(),
+                dev_name: "吸顶灯".into(),
+                connect_type: "16".into(),
+                pdid: "3169".into(),
+                token: "".into(),
+                mac: "AA:BB:CC:DD:EE:FF".into(),
+                room_name: "客厅".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(store.list_devices().unwrap().len(), 1);
+        store.hot_set("appMsg", "1001\u{1f602}2.1", r#"{"value":true,"ts":1}"#).unwrap();
+        assert!(store.hot_get("appMsg", "1001\u{1f602}2.1").unwrap().is_some());
+
+        let sample = serde_json::json!({
+            "ble_devices": [{
+                "did": "blt.3.abc",
+                "mac": "11:22:33:44:55:66",
+                "pdid": 2038,
+                "name": "Temp",
+                "model": "miaomiaoce.sensor_ht.t2",
+                "beaconkey": "00112233445566778899aabbccddeeff",
+                "room": "Hall",
+                "spec_supported": 1
+            }],
+            "ble_prods": [],
+            "catalog": {},
+            "mesh_ctl": {},
+            "mesh_devices": [],
+            "mesh_rules": []
+        });
+        std::fs::write(dir.join("local/offline-keys.json"), sample.to_string()).unwrap();
+        let loaded = store.load_offline_keys().unwrap();
+        assert_eq!(loaded.all_ble_devices().count(), 1);
+        assert!(loaded.ble_devices[0].spec_supported);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

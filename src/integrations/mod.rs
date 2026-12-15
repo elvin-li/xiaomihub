@@ -1,0 +1,478 @@
+//! Local integrations & UI: UniHome Link v1 (:18089 / link.sock), HA MQTT Discovery,
+//! Geek Web UI (:18086 /centrallinkws/), and Web Management Console (:18088/identity).
+
+pub mod geek_ui;
+pub mod ha_mqtt;
+pub mod luci_api;
+pub mod offline_qr;
+pub mod unihome_link;
+
+use crate::ble::mesh_proxy::MeshCommandBus;
+use crate::ble::BleStats;
+use crate::bus::MipsBus;
+use crate::config::NativeConfig;
+use crate::secondary::HubRoleState;
+use crate::store::HubStore;
+use crate::supervisor::Supervisor;
+use anyhow::{bail, Result};
+use geek_ui::GeekUiState;
+use ha_mqtt::HaMqttStats;
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use offline_qr::OfflineQrStore;
+use serde_json::json;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use unihome_link::UniHomeLinkHub;
+
+const MAX_HTTP_BODY: usize = 256 * 1024;
+const IDENTITY_HTML: &str = include_str!("console.html");
+
+/// Run UniHome Link v1 (`link-tcp` `:18089` & `link.sock`).
+pub async fn run_unihome_link(
+    cfg: Arc<RwLock<NativeConfig>>,
+    bus: Arc<MipsBus>,
+    store: Arc<HubStore>,
+    role_state: Arc<HubRoleState>,
+    link_hub: Arc<UniHomeLinkHub>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    unihome_link::run_unihome_link_server(cfg, bus, store, role_state, link_hub, cancel).await
+}
+
+/// Home Assistant 2026.12 MQTT Discovery & reverse control loop (`features.ha_mqtt`).
+pub async fn run_ha_mqtt(
+    cfg: Arc<RwLock<NativeConfig>>,
+    bus: Arc<MipsBus>,
+    store: Arc<HubStore>,
+    mesh_cmd_bus: Arc<MeshCommandBus>,
+    ha_stats: Arc<HaMqttStats>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    ha_mqtt::run_ha_mqtt_bridge(cfg, bus, store, mesh_cmd_bus, ha_stats, cancel).await
+}
+
+/// Geek Web UI (:18086 role-aware landing, FDS CDN proxy, and `/centrallinkws/` WebSocket).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_geek_ui(
+    cfg: Arc<RwLock<NativeConfig>>,
+    bus: Arc<MipsBus>,
+    store: Arc<HubStore>,
+    role_state: Arc<HubRoleState>,
+    link_hub: Arc<UniHomeLinkHub>,
+    mesh_cmd_bus: Arc<MeshCommandBus>,
+    geek_state: Arc<GeekUiState>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    geek_ui::run_geek_ui_server(
+        cfg,
+        bus,
+        store,
+        role_state,
+        link_hub,
+        mesh_cmd_bus,
+        geek_state,
+        cancel,
+    )
+    .await
+}
+
+/// Rate limiter guarding non-loopback admin saves against brute-force guessing.
+pub(crate) struct LoginThrottle {
+    failures: u32,
+    locked_until: Option<Instant>,
+}
+
+impl LoginThrottle {
+    pub(crate) fn new() -> Self {
+        Self { failures: 0, locked_until: None }
+    }
+
+    pub(crate) fn check(&self) -> bool {
+        self.locked_until.map(|u| Instant::now() < u).unwrap_or(false)
+    }
+
+    pub(crate) fn record_fail(&mut self) {
+        self.failures += 1;
+        if self.failures >= 5 {
+            self.locked_until = Some(Instant::now() + Duration::from_secs(60));
+            self.failures = 0;
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.failures = 0;
+        self.locked_until = None;
+    }
+}
+
+pub(crate) fn check_admin_auth(
+    peer: SocketAddr,
+    supplied: &str,
+    expected: &str,
+    thr: &mut LoginThrottle,
+) -> std::result::Result<(), StatusCode> {
+    if peer.ip().is_loopback() {
+        return Ok(());
+    }
+    if thr.check() {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    if expected.is_empty() || supplied != expected {
+        thr.record_fail();
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    thr.reset();
+    Ok(())
+}
+
+/// Web Management Console (:18088 `/identity`, LuCI `init_info`, `/api/status`, `/api/devices`, `/api/features`).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_web_console(
+    cfg: Arc<RwLock<NativeConfig>>,
+    config_path: std::path::PathBuf,
+    supervisor: Arc<Supervisor>,
+    role_state: Arc<HubRoleState>,
+    store: Arc<HubStore>,
+    link_hub: Arc<UniHomeLinkHub>,
+    ble_stats: Arc<BleStats>,
+    ha_stats: Arc<HaMqttStats>,
+    geek_state: Arc<GeekUiState>,
+    mesh_cmd_bus: Arc<MeshCommandBus>,
+    qr_store: Arc<OfflineQrStore>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let port = cfg.read().unwrap_or_else(|e| e.into_inner()).ports.luci_http;
+    if port == 0 {
+        bail!("ports.luci_http cannot be 0 when web_console is enabled");
+    }
+    let listener = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))).await?;
+    tracing::info!(port, "Web Management Console listening at /identity");
+    let throttle = Arc::new(tokio::sync::Mutex::new(LoginThrottle::new()));
+    let stoks = Arc::new(tokio::sync::Mutex::new(luci_api::StokStore::new()));
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            accept_res = listener.accept() => {
+                let (tcp, peer) = accept_res?;
+                let io = TokioIo::new(tcp);
+                let cfg_c = Arc::clone(&cfg);
+                let cp_c = config_path.clone();
+                let sup_c = Arc::clone(&supervisor);
+                let role_c = Arc::clone(&role_state);
+                let st_c = Arc::clone(&store);
+                let lh_c = Arc::clone(&link_hub);
+                let bs_c = Arc::clone(&ble_stats);
+                let hs_c = Arc::clone(&ha_stats);
+                let gs_c = Arc::clone(&geek_state);
+                let mb_c = Arc::clone(&mesh_cmd_bus);
+                let qr_c = Arc::clone(&qr_store);
+                let thr_c = Arc::clone(&throttle);
+                let stok_c = Arc::clone(&stoks);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req| {
+                        handle_http(
+                            req,
+                            peer,
+                            Arc::clone(&cfg_c),
+                            cp_c.clone(),
+                            Arc::clone(&sup_c),
+                            Arc::clone(&role_c),
+                            Arc::clone(&st_c),
+                            Arc::clone(&lh_c),
+                            Arc::clone(&bs_c),
+                            Arc::clone(&hs_c),
+                            Arc::clone(&gs_c),
+                            Arc::clone(&mb_c),
+                            Arc::clone(&qr_c),
+                            Arc::clone(&thr_c),
+                            Arc::clone(&stok_c),
+                            port,
+                        )
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_http(
+    req: Request<Incoming>,
+    peer: SocketAddr,
+    cfg: Arc<RwLock<NativeConfig>>,
+    config_path: std::path::PathBuf,
+    supervisor: Arc<Supervisor>,
+    role_state: Arc<HubRoleState>,
+    store: Arc<HubStore>,
+    link_hub: Arc<UniHomeLinkHub>,
+    ble_stats: Arc<BleStats>,
+    ha_stats: Arc<HaMqttStats>,
+    geek_state: Arc<GeekUiState>,
+    mesh_cmd_bus: Arc<MeshCommandBus>,
+    qr_store: Arc<OfflineQrStore>,
+    throttle: Arc<tokio::sync::Mutex<LoginThrottle>>,
+    stoks: Arc<tokio::sync::Mutex<luci_api::StokStore>>,
+    listen_port: u16,
+) -> std::result::Result<Response<Full<Bytes>>, hyper::Error> {
+    let raw_path = req.uri().path().to_string();
+    let method = req.method().clone();
+    let headers = req.headers().clone();
+
+    let Some((tok, api, via_luci)) = luci_api::split_luci_path(&raw_path) else {
+        return Ok(luci_api::json_resp_val(
+            StatusCode::BAD_REQUEST,
+            &json!({"code": 400, "error": "malformed path"}),
+        ));
+    };
+
+    if method == Method::GET && api == "identity" && !via_luci {
+        return Ok(luci_api::html_resp_bytes(
+            StatusCode::OK,
+            IDENTITY_HTML.as_bytes(),
+        ));
+    }
+
+    if method == Method::GET && api == "api/xqsystem/init_info" {
+        let (model, hw) = {
+            let g = cfg.read().unwrap_or_else(|e| e.into_inner());
+            (g.identity.model.clone(), g.identity.hardware.clone())
+        };
+        let body = json!({
+            "inited": 1,
+            "model": model,
+            "romversion": env!("CARGO_PKG_VERSION"),
+            "hardware": if hw.is_empty() { "RD08" } else { &hw },
+            "code": 0
+        });
+        return Ok(json_resp(StatusCode::OK, &body));
+    }
+
+    if method == Method::GET && api == "api/status" && !via_luci {
+        let (flags, did, model, lan_ip) = {
+            let g = cfg.read().unwrap_or_else(|e| e.into_inner());
+            (
+                g.features.clone(),
+                g.identity.did.clone(),
+                g.identity.model.clone(),
+                g.effective_lan_ip().to_string(),
+            )
+        };
+        let modules = supervisor.snapshot();
+        let master_did = role_state.master_did.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let master_ip = role_state.master_ip.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let dev_count = store.list_devices().map(|d| d.len()).unwrap_or(0);
+        let hot_counts = store.hot_table_counts();
+
+        let body = json!({
+            "role": role_state.get(),
+            "role_name": role_state.role_name(),
+            "did": did,
+            "model": model,
+            "lan_ip": lan_ip,
+            "rss_kib": read_rss_kib(),
+            "cloud_connected": role_state.cloud_connected.load(Ordering::Relaxed),
+            "secondary_connected": role_state.connected_to_primary.load(Ordering::Relaxed),
+            "master_did": master_did,
+            "master_ip": master_ip,
+            "last_sync_ts": role_state.last_sync_ts.load(Ordering::Relaxed),
+            "ble": {
+                "scanning": ble_stats.scanning.load(Ordering::Relaxed),
+                "frames_rx": ble_stats.frames_rx.load(Ordering::Relaxed),
+                "frames_decrypted": ble_stats.frames_decrypted.load(Ordering::Relaxed),
+                "authed_devices": ble_stats.authed_devices.load(Ordering::Relaxed),
+                "esphome_connected": ble_stats.esphome_connected.load(Ordering::Relaxed),
+                "mesh_keys_ready": ble_stats.mesh_keys_ready.load(Ordering::Relaxed),
+                "mesh_proxy_connected": ble_stats.mesh_proxy_connected.load(Ordering::Relaxed),
+                "mesh_cmds_sent": ble_stats.mesh_cmds_sent.load(Ordering::Relaxed),
+                "mesh_events_sent": ble_stats.mesh_events_sent.load(Ordering::Relaxed),
+            },
+            "ha_mqtt": {
+                "connected": ha_stats.connected.load(Ordering::Relaxed),
+                "entities_discovered": ha_stats.entities_discovered.load(Ordering::Relaxed),
+                "published": ha_stats.published.load(Ordering::Relaxed),
+                "commands_rx": ha_stats.commands_rx.load(Ordering::Relaxed),
+                "commands_ok": ha_stats.commands_ok.load(Ordering::Relaxed),
+                "commands_failed": ha_stats.commands_failed.load(Ordering::Relaxed),
+            },
+            "geek_cached_count": geek_state.cached_count.load(Ordering::Relaxed),
+            "unihome_link": {
+                "clients": link_hub.clients_count.load(Ordering::Relaxed),
+                "subscribed": link_hub.subscribed_count.load(Ordering::Relaxed),
+                "devices": link_hub.device_count(),
+                "tx_frames": link_hub.tx_frames.load(Ordering::Relaxed),
+                "rx_cmds": link_hub.rx_cmds.load(Ordering::Relaxed),
+            },
+            "store": {
+                "devinfo_count": dev_count,
+                "hotdata_counts": hot_counts,
+            },
+            "features": flags,
+            "modules": modules,
+        });
+        return Ok(json_resp(StatusCode::OK, &body));
+    }
+
+    if method == Method::GET && api == "api/devices" && !via_luci {
+        let devs = link_hub.snapshot_devices_json();
+        return Ok(json_resp(StatusCode::OK, &json!({"count": devs.len(), "devices": devs})));
+    }
+
+    if method == Method::POST && api == "api/features" && !via_luci {
+        let expected = cfg.read().unwrap_or_else(|e| e.into_inner()).identity.admin_password.clone();
+        let supplied = headers
+            .get("x-xiaomihub-pass")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let mut thr = throttle.lock().await;
+        if let Err(code) = check_admin_auth(peer, supplied, &expected, &mut thr) {
+            let msg = if code == StatusCode::TOO_MANY_REQUESTS { "locked" } else { "auth required" };
+            return Ok(json_resp(code, &json!({"error": msg})));
+        }
+        drop(thr);
+
+        let body_bytes = match req.into_body().collect().await {
+            Ok(c) => c.to_bytes(),
+            Err(_) => return Ok(json_resp(StatusCode::BAD_REQUEST, &json!({"error": "bad body"}))),
+        };
+        if body_bytes.len() > MAX_HTTP_BODY {
+            return Ok(json_resp(StatusCode::PAYLOAD_TOO_LARGE, &json!({"error": "too large"})));
+        }
+        let Ok(flags) = serde_json::from_slice::<crate::config::FeatureFlags>(&body_bytes) else {
+            return Ok(json_resp(StatusCode::BAD_REQUEST, &json!({"error": "invalid features JSON"})));
+        };
+        {
+            let mut g = cfg.write().unwrap_or_else(|e| e.into_inner());
+            g.features = flags.clone();
+            let _ = g.save_atomic(&config_path);
+        }
+        supervisor.reconcile(&flags).await;
+        return Ok(json_resp(StatusCode::OK, &json!({"ok": true, "features": flags})));
+    }
+
+    let raw_body = if method == Method::POST {
+        match req.into_body().collect().await {
+            Ok(c) => {
+                let b = c.to_bytes();
+                if b.len() > luci_api::MAX_LUCI_BODY {
+                    return Ok(luci_api::json_resp_val(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        &json!({"code": 413, "error": "request body too large"}),
+                    ));
+                }
+                b
+            }
+            Err(_) => {
+                return Ok(luci_api::json_resp_val(
+                    StatusCode::BAD_REQUEST,
+                    &json!({"code": 400, "error": "bad body"}),
+                ));
+            }
+        }
+    } else {
+        Bytes::new()
+    };
+
+    if let Some(resp) = luci_api::dispatch_luci_route(
+        &method,
+        &api,
+        &tok,
+        via_luci,
+        peer,
+        &headers,
+        &raw_body,
+        listen_port,
+        &cfg,
+        &config_path,
+        &supervisor,
+        &role_state,
+        &store,
+        &link_hub,
+        &ble_stats,
+        &ha_stats,
+        &geek_state,
+        &mesh_cmd_bus,
+        &qr_store,
+        &throttle,
+        &stoks,
+    )
+    .await
+    {
+        return Ok(resp);
+    }
+
+    Ok(Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .body(Full::new(Bytes::from_static(b"not found")))
+        .unwrap())
+}
+
+fn json_resp<T: serde::Serialize>(status: StatusCode, val: &T) -> Response<Full<Bytes>> {
+    let bytes = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(bytes)))
+        .unwrap()
+}
+
+/// Read current process resident memory (RSS in KiB) with zero subprocesses.
+pub fn read_rss_kib() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        #[repr(C)]
+        struct MachTaskBasicInfo {
+            virtual_size: u64,
+            resident_size: u64,
+            resident_size_max: u64,
+            user_time: [i32; 2],
+            system_time: [i32; 2],
+            policy: i32,
+            suspend_count: i32,
+        }
+        extern "C" {
+            static mach_task_self_: u32;
+            fn task_info(target_task: u32, flavor: i32, task_info_out: *mut i32, count: *mut u32) -> i32;
+        }
+        let mut info = MachTaskBasicInfo {
+            virtual_size: 0,
+            resident_size: 0,
+            resident_size_max: 0,
+            user_time: [0, 0],
+            system_time: [0, 0],
+            policy: 0,
+            suspend_count: 0,
+        };
+        let mut count = (std::mem::size_of::<MachTaskBasicInfo>() / 4) as u32;
+        let rc = unsafe { task_info(mach_task_self_, 20, &mut info as *mut _ as *mut i32, &mut count) };
+        if rc == 0 {
+            return info.resident_size / 1024;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
+            for ln in s.lines() {
+                if let Some(rest) = ln.strip_prefix("VmRSS:") {
+                    if let Some(tok) = rest.split_whitespace().next() {
+                        if let Ok(kb) = tok.parse::<u64>() {
+                            return kb;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    0
+}

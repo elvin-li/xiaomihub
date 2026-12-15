@@ -1,0 +1,481 @@
+//! TOML configuration, secret permission hygiene, and production router guardrails.
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::Write;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct NativeConfig {
+    pub core: CoreConfig,
+    pub identity: IdentityConfig,
+    pub ports: PortsConfig,
+    pub features: FeatureFlags,
+    pub ble: BleConfig,
+    pub ha_mqtt: HaMqttConfig,
+    pub unihome_link: UniHomeLinkConfig,
+}
+
+impl Default for NativeConfig {
+    fn default() -> Self {
+        Self {
+            core: CoreConfig::default(),
+            identity: IdentityConfig::default(),
+            ports: PortsConfig::default(),
+            features: FeatureFlags::default(),
+            ble: BleConfig::default(),
+            ha_mqtt: HaMqttConfig::default(),
+            unihome_link: UniHomeLinkConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct UniHomeLinkConfig {
+    pub key: String,
+    pub require_auth_on_unix: bool,
+    pub server_name: String,
+}
+
+impl Default for UniHomeLinkConfig {
+    fn default() -> Self {
+        Self {
+            key: String::new(),
+            require_auth_on_unix: false,
+            server_name: "xiaomihub".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CoreConfig {
+    pub lan_ip: String,
+    pub production_host: String,
+    pub production_did: String,
+    pub production_port: u16,
+    pub miwifi_hostname: String,
+    pub mdns_instance: String,
+    pub failover_timeout_secs: u64,
+    pub data_dir: PathBuf,
+    pub identity_dir: PathBuf,
+    pub offline_floor: bool,
+}
+
+impl Default for CoreConfig {
+    fn default() -> Self {
+        Self {
+            lan_ip: String::new(),
+            production_host: "192.168.1.1".to_string(),
+            production_did: "0".to_string(),
+            production_port: 0,
+            miwifi_hostname: "MiWiFi-RD08-0000".to_string(),
+            mdns_instance: String::new(),
+            failover_timeout_secs: 60,
+            data_dir: PathBuf::from("./data"),
+            identity_dir: PathBuf::from("./identity"),
+            offline_floor: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct IdentityConfig {
+    pub did: String,
+    pub uid: String,
+    pub homeid: String,
+    pub mac: String,
+    pub token: String,
+    pub miot_key: String,
+    pub partner_id: String,
+    pub bind_key: String,
+    pub country: String,
+    pub model: String,
+    pub sn: String,
+    pub hardware: String,
+    pub display_name: String,
+    pub priority: String,
+    pub admin_password: String,
+}
+
+impl Default for IdentityConfig {
+    fn default() -> Self {
+        Self {
+            did: String::new(),
+            uid: String::new(),
+            homeid: String::new(),
+            mac: String::new(),
+            token: String::new(),
+            miot_key: String::new(),
+            partner_id: String::new(),
+            bind_key: String::new(),
+            country: "cn".to_string(),
+            model: "xiaomi.router.rd08".to_string(),
+            sn: String::new(),
+            hardware: "RD08".to_string(),
+            display_name: "XiaomiHub Native".to_string(),
+            priority: "160.0.0".to_string(),
+            admin_password: "XiaomiHub".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PortsConfig {
+    pub luci_http: u16,
+    pub geek_ui: u16,
+    pub unihome_link_tcp: u16,
+    pub unihome_link_sock: PathBuf,
+    pub central_mqtt_tls: u16,
+    pub filesync_tls_psk: u16,
+    pub miio_udp: u16,
+}
+
+impl Default for PortsConfig {
+    fn default() -> Self {
+        Self {
+            luci_http: 18088,
+            geek_ui: 18086,
+            unihome_link_tcp: 18089,
+            unihome_link_sock: PathBuf::from("/tmp/xiaomihub/link.sock"),
+            central_mqtt_tls: 18883,
+            filesync_tls_psk: 18873,
+            miio_udp: 54321,
+        }
+    }
+}
+
+/// Zero-cost feature switches: disabled modules allocate 0 Tokio tasks, 0 sockets, 0 buffers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct FeatureFlags {
+    pub cloud_ot: bool,
+    pub secondary: bool,
+    pub primary_failover: bool,
+    pub primary_automation: bool,
+    pub ble_gateway: bool,
+    pub ble_mesh: bool,
+    pub esphome_proxies: bool,
+    pub host_ble: bool,
+    pub unihome_link: bool,
+    pub ha_mqtt: bool,
+    pub geek_ui: bool,
+    pub web_console: bool,
+}
+
+impl Default for FeatureFlags {
+    fn default() -> Self {
+        Self {
+            cloud_ot: true,
+            secondary: true,
+            primary_failover: true,
+            primary_automation: true,
+            ble_gateway: true,
+            ble_mesh: false,
+            esphome_proxies: true,
+            host_ble: false,
+            unihome_link: true,
+            ha_mqtt: false,
+            geek_ui: true,
+            web_console: true,
+        }
+    }
+}
+
+impl FeatureFlags {
+    /// Disable all optional features (minimal core footprint).
+    pub fn minimal() -> Self {
+        Self {
+            cloud_ot: false,
+            secondary: false,
+            primary_failover: false,
+            primary_automation: false,
+            ble_gateway: false,
+            ble_mesh: false,
+            esphome_proxies: false,
+            host_ble: false,
+            unihome_link: false,
+            ha_mqtt: false,
+            geek_ui: false,
+            web_console: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct BleConfig {
+    pub mode: String,
+    pub rssi_threshold: i32,
+    pub offline_timeout_secs: u64,
+    pub esphome_nodes: Vec<String>,
+}
+
+impl Default for BleConfig {
+    fn default() -> Self {
+        Self {
+            mode: "auto".to_string(),
+            rssi_threshold: -92,
+            offline_timeout_secs: 600,
+            esphome_nodes: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct HaMqttConfig {
+    pub broker_host: String,
+    pub broker_port: u16,
+    pub username: String,
+    pub password: String,
+    pub discovery_prefix: String,
+}
+
+impl Default for HaMqttConfig {
+    fn default() -> Self {
+        Self {
+            broker_host: "127.0.0.1".to_string(),
+            broker_port: 1883,
+            username: String::new(),
+            password: String::new(),
+            discovery_prefix: "homeassistant".to_string(),
+        }
+    }
+}
+
+impl NativeConfig {
+    /// Load configuration from TOML file (up to 512 KiB) and validate guardrails.
+    pub fn load(path: &Path) -> Result<Self> {
+        let meta = fs::metadata(path)
+            .with_context(|| format!("failed to stat config {}", path.display()))?;
+        if meta.len() > 512 * 1024 {
+            bail!("config {} exceeds 512 KiB limit", path.display());
+        }
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("failed to read config {}", path.display()))?;
+        let mut cfg: Self = toml::from_str(&text)
+            .with_context(|| format!("failed to parse TOML {}", path.display()))?;
+        cfg.hydrate_from_legacy_dirs();
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Hydrate unset identity/runtime fields from existing container `identity/` and `data/` files.
+    pub fn hydrate_from_legacy_dirs(&mut self) {
+        let cur_dir = self.core.identity_dir.join("current");
+        if let Ok(raw) = fs::read_to_string(cur_dir.join("dinfo.json")) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                fill_if_empty(&mut self.identity.did, v.get("did").and_then(|x| x.as_str()));
+                fill_if_empty(&mut self.identity.mac, v.get("mac").and_then(|x| x.as_str()));
+                fill_if_empty(&mut self.identity.sn, v.get("sn").and_then(|x| x.as_str()));
+                fill_if_empty(&mut self.identity.hardware, v.get("hardware").and_then(|x| x.as_str()));
+                fill_if_empty(&mut self.identity.display_name, v.get("displayName").and_then(|x| x.as_str()));
+                if self.identity.model == "xiaomi.router.rd08" || self.identity.model.is_empty() {
+                    if let Some(m) = v.get("model").and_then(|x| x.as_str()) {
+                        if !m.trim().is_empty() {
+                            self.identity.model = m.trim().to_string();
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(raw) = fs::read_to_string(cur_dir.join("secrets.json")) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                fill_if_empty(&mut self.identity.token, v.get("token").and_then(|x| x.as_str()));
+                fill_if_empty(&mut self.identity.miot_key, v.get("miot_key").and_then(|x| x.as_str()));
+                fill_if_empty(&mut self.identity.partner_id, v.get("partner_id").and_then(|x| x.as_str()));
+                fill_if_empty(&mut self.identity.bind_key, v.get("bind_key").and_then(|x| x.as_str()));
+                if self.identity.country.is_empty() || self.identity.country == "cn" {
+                    if let Some(c) = v.get("country").and_then(|x| x.as_str()) {
+                        if !c.trim().is_empty() {
+                            self.identity.country = c.trim().to_string();
+                        }
+                    }
+                }
+            }
+        }
+        if self.identity.admin_password == "XiaomiHub" || self.identity.admin_password.is_empty() {
+            if let Ok(pw) = fs::read_to_string(cur_dir.join("luci_password")) {
+                let t = pw.trim();
+                if !t.is_empty() {
+                    self.identity.admin_password = t.to_string();
+                }
+            }
+        }
+        if let Ok(raw) = fs::read_to_string(self.core.data_dir.join("local/basegw_state.json")) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                fill_if_empty(&mut self.identity.uid, v.get("uid").and_then(|x| x.as_str()));
+                fill_if_empty(&mut self.identity.homeid, v.get("homeid").and_then(|x| x.as_str()));
+                fill_if_empty(&mut self.identity.did, v.get("did").and_then(|x| x.as_str()));
+            }
+        }
+        if let Ok(raw) = fs::read_to_string(self.core.data_dir.join("local/unihome-link.json")) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                fill_if_empty(&mut self.unihome_link.key, v.get("key").and_then(|x| x.as_str()));
+                if let Some(sn) = v.get("server_name").and_then(|x| x.as_str()) {
+                    if !sn.trim().is_empty() && self.unihome_link.server_name == "xiaomihub" {
+                        self.unihome_link.server_name = sn.trim().to_string();
+                    }
+                }
+                if let Some(ra) = v.get("require_auth_on_unix").and_then(|x| x.as_bool()) {
+                    self.unihome_link.require_auth_on_unix = ra;
+                }
+                if let Some(p) = v.get("tcp_port").and_then(|x| x.as_u64()) {
+                    if self.ports.unihome_link_tcp == 18089 && p > 0 && p <= 65535 {
+                        self.ports.unihome_link_tcp = p as u16;
+                    }
+                }
+                if let Some(sp) = v.get("socket_path").and_then(|x| x.as_str()) {
+                    if !sp.trim().is_empty()
+                        && self.ports.unihome_link_sock == PathBuf::from("/tmp/xiaomihub/link.sock")
+                    {
+                        self.ports.unihome_link_sock = PathBuf::from(sp.trim());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Persist configuration atomically with `0600` permissions on Unix.
+    pub fn save_atomic(&self, path: &Path) -> Result<()> {
+        self.validate()?;
+        let body = toml::to_string_pretty(self)?;
+        atomic_write_bytes(path, body.as_bytes(), 0o600)
+    }
+
+    /// Enforce production router DID/IP/hostname guardrails and parameter bounds.
+    pub fn validate(&self) -> Result<()> {
+        let did = self.identity.did.trim();
+        let prod_did = self.core.production_did.trim();
+        if !did.is_empty() {
+            if did == "100000001" {
+                bail!("refusing well-known test DID 100000001 in live config");
+            }
+            if !prod_did.is_empty() && prod_did != "0" && did == prod_did {
+                bail!("identity.did ({did}) must not match core.production_did ({prod_did})");
+            }
+        }
+        if self
+            .core
+            .miwifi_hostname
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("xiaoqiang")
+        {
+            bail!("core.miwifi_hostname must not start with XiaoQiang");
+        }
+        if !matches!(self.ble.mode.as_str(), "auto" | "central_slave" | "parallel") {
+            bail!("ble.mode must be auto | central_slave | parallel");
+        }
+        Ok(())
+    }
+
+    /// Effective LAN IPv4 address (auto-detected if `core.lan_ip` is empty).
+    pub fn effective_lan_ip(&self) -> Ipv4Addr {
+        if let Ok(ip) = self.core.lan_ip.trim().parse::<Ipv4Addr>() {
+            return ip;
+        }
+        detect_primary_lan_ip().unwrap_or(Ipv4Addr::LOCALHOST)
+    }
+
+    /// True when process-wide `XH_OFFLINE` environment barrier disables all cloud requests.
+    pub fn env_offline_barrier() -> bool {
+        std::env::var("XH_OFFLINE")
+            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+            .unwrap_or(false)
+    }
+
+    /// True when offline barrier blocks all non-loopback network egress.
+    pub fn offline_barrier(&self) -> bool {
+        self.core.offline_floor || Self::env_offline_barrier()
+    }
+}
+
+/// Detect the host's default outbound LAN IPv4 using a connectionless UDP route probe.
+pub fn detect_primary_lan_ip() -> Option<Ipv4Addr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("192.168.1.1:5353").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(v4) if !v4.is_loopback() => Some(v4),
+        _ => None,
+    }
+}
+
+/// Write `bytes` atomically via sibling temp file + `rename` with restricted mode on Unix.
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let write_res: Result<()> = (|| {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn fill_if_empty(slot: &mut String, val: Option<&str>) {
+    if slot.trim().is_empty() {
+        if let Some(s) = val {
+            let t = s.trim();
+            if !t.is_empty() {
+                *slot = t.to_string();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guardrails_reject_production_did_and_xiaoqiang() {
+        let mut cfg = NativeConfig::default();
+        cfg.identity.did = "100000001".into();
+        assert!(cfg.validate().is_err());
+
+        cfg.core.production_did = "200000001".into();
+        cfg.identity.did = "200000001".into();
+        assert!(cfg.validate().is_err());
+
+        cfg.identity.did = "200000002".into();
+        assert!(cfg.validate().is_ok());
+
+        cfg.core.miwifi_hostname = "XiaoQiang-bad".into();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn config_roundtrip_atomic() {
+        let dir = std::env::temp_dir().join(format!("xh_cfg_{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let cfg = NativeConfig::default();
+        cfg.save_atomic(&path).unwrap();
+        let loaded = NativeConfig::load(&path).unwrap();
+        assert_eq!(cfg, loaded);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

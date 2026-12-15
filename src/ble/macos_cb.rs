@@ -1,0 +1,83 @@
+//! macOS CoreBluetooth FFI bridge (`src/ble/macos_cb.m`).
+
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{OnceLock, RwLock};
+use tokio::sync::mpsc;
+
+#[derive(Debug, Clone)]
+pub struct CbRawAdv {
+    pub uuid16: u16,
+    pub payload: Vec<u8>,
+    pub rssi: i32,
+}
+
+static CB_STATE: AtomicI32 = AtomicI32::new(0);
+static CB_TX: OnceLock<RwLock<Option<mpsc::Sender<CbRawAdv>>>> = OnceLock::new();
+
+pub fn current_cb_state() -> i32 {
+    CB_STATE.load(Ordering::Relaxed)
+}
+
+#[cfg(target_os = "macos")]
+mod ffi {
+    use super::*;
+    use std::ffi::c_char;
+
+    type AdvFn = extern "C" fn(u16, *const u8, usize, i32, *const c_char);
+    type StateFn = extern "C" fn(i32);
+
+    extern "C" {
+        fn xh_macos_cb_start(on_adv: AdvFn, on_state: StateFn) -> i32;
+        fn xh_macos_cb_stop();
+    }
+
+    extern "C" fn on_adv(uuid16: u16, data: *const u8, len: usize, rssi: i32, _name: *const c_char) {
+        if data.is_null() || len == 0 || len > 512 {
+            return;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(data, len) };
+        if let Some(lock) = CB_TX.get() {
+            if let Ok(g) = lock.try_read() {
+                if let Some(ref tx) = *g {
+                    let _ = tx.try_send(CbRawAdv {
+                        uuid16,
+                        payload: slice.to_vec(),
+                        rssi,
+                    });
+                }
+            }
+        }
+    }
+
+    extern "C" fn on_state(state: i32) {
+        CB_STATE.store(state, Ordering::Relaxed);
+    }
+
+    pub fn start_scan(tx: mpsc::Sender<CbRawAdv>) {
+        let cell = CB_TX.get_or_init(|| RwLock::new(None));
+        *cell.write().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        unsafe {
+            xh_macos_cb_start(on_adv, on_state);
+        }
+    }
+
+    pub fn stop_scan() {
+        unsafe {
+            xh_macos_cb_stop();
+        }
+        if let Some(cell) = CB_TX.get() {
+            *cell.write().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod ffi {
+    use super::*;
+    pub fn start_scan(tx: mpsc::Sender<CbRawAdv>) {
+        let _ = CB_TX.get_or_init(|| RwLock::new(Some(tx)));
+    }
+    pub fn stop_scan() {}
+}
+
+pub use ffi::{start_scan, stop_scan};

@@ -1,0 +1,306 @@
+#include <arpa/inet.h>
+#include <dns_sd.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+
+typedef void (*xh_dnssd_peer_fn)(
+    int32_t added,
+    const char *instance,
+    const char *host,
+    uint32_t ip_be,
+    uint16_t port,
+    const uint8_t *txt,
+    uint16_t txt_len
+);
+
+#define MAX_PENDING_TASKS 32
+
+typedef struct {
+    DNSServiceRef ref;
+    char instance[128];
+    char host[256];
+    uint16_t port;
+    uint8_t txt[512];
+    uint16_t txt_len;
+    uint64_t deadline_ms;
+} PendingTask;
+
+static pthread_t g_thread;
+static atomic_int g_running = 0;
+static atomic_int g_stop = 0;
+
+static pthread_mutex_t g_cfg_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_reg_instance[128];
+static uint16_t g_reg_port = 18883;
+static uint8_t g_txt[512];
+static uint16_t g_txt_len = 0;
+static int g_txt_dirty = 0;
+static xh_dnssd_peer_fn g_on_peer = NULL;
+
+static PendingTask g_tasks[MAX_PENDING_TASKS];
+static int g_task_cnt = 0;
+
+static uint64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+static void drop_task(int idx) {
+    if (idx < 0 || idx >= g_task_cnt) return;
+    if (g_tasks[idx].ref) {
+        DNSServiceRefDeallocate(g_tasks[idx].ref);
+    }
+    if (idx + 1 < g_task_cnt) {
+        g_tasks[idx] = g_tasks[g_task_cnt - 1];
+    }
+    g_task_cnt--;
+}
+
+static void DNSSD_API on_addr_info(
+    DNSServiceRef sdRef,
+    DNSServiceFlags flags,
+    uint32_t interfaceIndex,
+    DNSServiceErrorType err,
+    const char *hostname,
+    const struct sockaddr *address,
+    uint32_t ttl,
+    void *ctx
+) {
+    (void)interfaceIndex; (void)hostname; (void)ttl;
+    PendingTask *src = (PendingTask *)ctx;
+    int idx = -1;
+    for (int i = 0; i < g_task_cnt; i++) {
+        if (&g_tasks[i] == src || g_tasks[i].ref == sdRef) {
+            idx = i;
+            break;
+        }
+    }
+    if (err == kDNSServiceErr_NoError && (flags & kDNSServiceFlagsAdd) &&
+        address && address->sa_family == AF_INET && idx >= 0 && g_on_peer) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)address;
+        uint32_t ip_be = sin->sin_addr.s_addr;
+        g_on_peer(1, g_tasks[idx].instance, g_tasks[idx].host, ip_be,
+                  g_tasks[idx].port, g_tasks[idx].txt, g_tasks[idx].txt_len);
+        if (idx >= 0) {
+            drop_task(idx);
+        }
+    }
+}
+
+static void DNSSD_API on_resolve(
+    DNSServiceRef sdRef,
+    DNSServiceFlags flags,
+    uint32_t interfaceIndex,
+    DNSServiceErrorType err,
+    const char *fullname,
+    const char *hosttarget,
+    uint16_t port_be,
+    uint16_t txtLen,
+    const unsigned char *txtRecord,
+    void *ctx
+) {
+    (void)flags; (void)fullname;
+    PendingTask *src = (PendingTask *)ctx;
+    int idx = -1;
+    for (int i = 0; i < g_task_cnt; i++) {
+        if (&g_tasks[i] == src || g_tasks[i].ref == sdRef) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < 0) return;
+
+    if (err == kDNSServiceErr_NoError && hosttarget && g_task_cnt < MAX_PENDING_TASKS) {
+        PendingTask t;
+        memset(&t, 0, sizeof(t));
+        snprintf(t.instance, sizeof(t.instance), "%s", g_tasks[idx].instance);
+        snprintf(t.host, sizeof(t.host), "%s", hosttarget);
+        t.port = ntohs(port_be);
+        t.txt_len = txtLen < sizeof(t.txt) ? txtLen : (uint16_t)(sizeof(t.txt) - 1);
+        if (txtRecord && t.txt_len > 0) {
+            memcpy(t.txt, txtRecord, t.txt_len);
+        }
+        t.deadline_ms = now_ms() + 2000;
+        drop_task(idx);
+
+        DNSServiceRef aref = NULL;
+        // Resolve slot directly in array to preserve stable pointer after drop_task
+        if (g_task_cnt < MAX_PENDING_TASKS) {
+            int slot = g_task_cnt;
+            g_tasks[slot] = t;
+            g_task_cnt++;
+            if (DNSServiceGetAddrInfo(&aref, 0, interfaceIndex, kDNSServiceProtocol_IPv4,
+                                      g_tasks[slot].host, on_addr_info, &g_tasks[slot]) == kDNSServiceErr_NoError && aref) {
+                g_tasks[slot].ref = aref;
+            } else {
+                g_task_cnt--;
+            }
+        }
+    } else {
+        drop_task(idx);
+    }
+}
+
+static void DNSSD_API on_browse(
+    DNSServiceRef sdRef,
+    DNSServiceFlags flags,
+    uint32_t interfaceIndex,
+    DNSServiceErrorType err,
+    const char *serviceName,
+    const char *regtype,
+    const char *replyDomain,
+    void *ctx
+) {
+    (void)sdRef; (void)ctx;
+    if (err != kDNSServiceErr_NoError || !serviceName) return;
+
+    if (!(flags & kDNSServiceFlagsAdd)) {
+        if (g_on_peer) {
+            g_on_peer(0, serviceName, "", 0, 0, NULL, 0);
+        }
+        return;
+    }
+
+    if (g_task_cnt >= MAX_PENDING_TASKS) return;
+    int slot = g_task_cnt;
+    memset(&g_tasks[slot], 0, sizeof(PendingTask));
+    snprintf(g_tasks[slot].instance, sizeof(g_tasks[slot].instance), "%s", serviceName);
+    g_tasks[slot].deadline_ms = now_ms() + 2000;
+    DNSServiceRef rref = NULL;
+    g_task_cnt++;
+    if (DNSServiceResolve(&rref, 0, interfaceIndex, serviceName, regtype ? regtype : "_miot-central._tcp",
+                          replyDomain ? replyDomain : "local.", on_resolve, &g_tasks[slot]) == kDNSServiceErr_NoError && rref) {
+        g_tasks[slot].ref = rref;
+    } else {
+        g_task_cnt--;
+    }
+}
+
+static void *dnssd_worker(void *arg) {
+    (void)arg;
+    DNSServiceRef reg_ref = NULL;
+    DNSServiceRef browse_ref = NULL;
+
+    pthread_mutex_lock(&g_cfg_mu);
+    char inst[128];
+    uint16_t port = g_reg_port;
+    uint8_t txt[512];
+    uint16_t tlen = g_txt_len;
+    snprintf(inst, sizeof(inst), "%s", g_reg_instance);
+    if (tlen > 0 && tlen <= sizeof(txt)) memcpy(txt, g_txt, tlen);
+    g_txt_dirty = 0;
+    pthread_mutex_unlock(&g_cfg_mu);
+
+    if (inst[0] != '\0' && port > 0) {
+        DNSServiceRegister(&reg_ref, 0, 0, inst, "_miot-central._tcp", "local.", NULL,
+                           htons(port), tlen, tlen ? txt : NULL, NULL, NULL);
+    }
+    DNSServiceBrowse(&browse_ref, 0, 0, "_miot-central._tcp", "local.", on_browse, NULL);
+
+    while (!atomic_load(&g_stop)) {
+        pthread_mutex_lock(&g_cfg_mu);
+        if (g_txt_dirty && reg_ref) {
+            uint16_t ntlen = g_txt_len;
+            uint8_t ntxt[512];
+            if (ntlen > 0 && ntlen <= sizeof(ntxt)) memcpy(ntxt, g_txt, ntlen);
+            g_txt_dirty = 0;
+            pthread_mutex_unlock(&g_cfg_mu);
+            DNSServiceUpdateRecord(reg_ref, NULL, 0, ntlen, ntlen ? ntxt : NULL, 0);
+        } else {
+            pthread_mutex_unlock(&g_cfg_mu);
+        }
+
+        struct pollfd pfds[2 + MAX_PENDING_TASKS];
+        DNSServiceRef refs[2 + MAX_PENDING_TASKS];
+        int n = 0;
+        if (reg_ref) {
+            int fd = DNSServiceRefSockFD(reg_ref);
+            if (fd >= 0) { pfds[n] = (struct pollfd){fd, POLLIN, 0}; refs[n++] = reg_ref; }
+        }
+        if (browse_ref) {
+            int fd = DNSServiceRefSockFD(browse_ref);
+            if (fd >= 0) { pfds[n] = (struct pollfd){fd, POLLIN, 0}; refs[n++] = browse_ref; }
+        }
+        for (int i = 0; i < g_task_cnt && n < 2 + MAX_PENDING_TASKS; i++) {
+            int fd = g_tasks[i].ref ? DNSServiceRefSockFD(g_tasks[i].ref) : -1;
+            if (fd >= 0) { pfds[n] = (struct pollfd){fd, POLLIN, 0}; refs[n++] = g_tasks[i].ref; }
+        }
+
+        if (n == 0) {
+            struct timespec slp = {0, 200000000L};
+            nanosleep(&slp, NULL);
+            continue;
+        }
+        int r = poll(pfds, (nfds_t)n, 200);
+        if (r > 0) {
+            for (int i = 0; i < n; i++) {
+                if (pfds[i].revents & POLLIN) {
+                    DNSServiceProcessResult(refs[i]);
+                }
+            }
+        }
+        uint64_t tnow = now_ms();
+        for (int i = g_task_cnt - 1; i >= 0; i--) {
+            if (tnow >= g_tasks[i].deadline_ms) {
+                drop_task(i);
+            }
+        }
+    }
+
+    for (int i = g_task_cnt - 1; i >= 0; i--) {
+        drop_task(i);
+    }
+    if (browse_ref) DNSServiceRefDeallocate(browse_ref);
+    if (reg_ref) DNSServiceRefDeallocate(reg_ref);
+    atomic_store(&g_running, 0);
+    return NULL;
+}
+
+int32_t xh_dnssd_start(
+    const char *reg_instance,
+    uint16_t reg_port,
+    const uint8_t *txt,
+    uint16_t txt_len,
+    xh_dnssd_peer_fn on_peer
+) {
+    if (atomic_load(&g_running)) {
+        return 0;
+    }
+    pthread_mutex_lock(&g_cfg_mu);
+    snprintf(g_reg_instance, sizeof(g_reg_instance), "%s", reg_instance ? reg_instance : "");
+    g_reg_port = reg_port;
+    g_txt_len = txt_len < sizeof(g_txt) ? txt_len : (uint16_t)sizeof(g_txt);
+    if (txt && g_txt_len > 0) memcpy(g_txt, txt, g_txt_len);
+    g_txt_dirty = 0;
+    g_on_peer = on_peer;
+    pthread_mutex_unlock(&g_cfg_mu);
+
+    atomic_store(&g_stop, 0);
+    atomic_store(&g_running, 1);
+    if (pthread_create(&g_thread, NULL, dnssd_worker, NULL) != 0) {
+        atomic_store(&g_running, 0);
+        return -1;
+    }
+    pthread_detach(g_thread);
+    return 0;
+}
+
+void xh_dnssd_update_txt(const uint8_t *txt, uint16_t txt_len) {
+    pthread_mutex_lock(&g_cfg_mu);
+    g_txt_len = txt_len < sizeof(g_txt) ? txt_len : (uint16_t)sizeof(g_txt);
+    if (txt && g_txt_len > 0) memcpy(g_txt, txt, g_txt_len);
+    g_txt_dirty = 1;
+    pthread_mutex_unlock(&g_cfg_mu);
+}
+
+void xh_dnssd_stop(void) {
+    atomic_store(&g_stop, 1);
+}
