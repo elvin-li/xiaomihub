@@ -128,8 +128,8 @@ jobs:
         id: meta
         run: |
           mkdir -p bin/amd64 bin/arm64
-          tar -xzf release-assets/xiaomihub-linux-amd64.tar.gz -C bin/amd64 ./xiaomihub xiaomihub 2>/dev/null || tar -xzf release-assets/xiaomihub-linux-amd64.tar.gz -C bin/amd64 xiaomihub
-          tar -xzf release-assets/xiaomihub-linux-arm64.tar.gz -C bin/arm64 ./xiaomihub xiaomihub 2>/dev/null || tar -xzf release-assets/xiaomihub-linux-arm64.tar.gz -C bin/arm64 xiaomihub
+          tar -xzf release-assets/xiaomihub-linux-amd64.tar.gz -C bin/amd64 ./xiaomihub 2>/dev/null || tar -xzf release-assets/xiaomihub-linux-amd64.tar.gz -C bin/amd64 xiaomihub
+          tar -xzf release-assets/xiaomihub-linux-arm64.tar.gz -C bin/arm64 ./xiaomihub 2>/dev/null || tar -xzf release-assets/xiaomihub-linux-arm64.tar.gz -C bin/arm64 xiaomihub
           chmod +x bin/amd64/xiaomihub bin/arm64/xiaomihub
           VERSION="$(awk -F'"' '/^version:/ {print $2; exit}' xiaomihub-native/config.yaml)"
           if [ -z "$VERSION" ]; then
