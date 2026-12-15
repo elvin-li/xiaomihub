@@ -644,7 +644,12 @@ pub async fn run_unihome_link_server(
         )
     };
 
-    link_hub.seed_from_store(&store, &role_state);
+    {
+        let lh = Arc::clone(&link_hub);
+        let st = Arc::clone(&store);
+        let rs = Arc::clone(&role_state);
+        let _ = tokio::task::spawn_blocking(move || lh.seed_from_store(&st, &rs)).await;
+    }
     let mut role_rx = bus.subscribe("local/central/selfRoleChange");
 
     let tcp_listener = if tcp_port > 0 {
@@ -740,6 +745,37 @@ enum ClientStage {
     Ready,
 }
 
+struct LinkClientGuard {
+    hub: Arc<UniHomeLinkHub>,
+    subscribed: bool,
+}
+
+impl LinkClientGuard {
+    fn new(hub: Arc<UniHomeLinkHub>) -> Self {
+        hub.clients_count.fetch_add(1, Ordering::Relaxed);
+        Self {
+            hub,
+            subscribed: false,
+        }
+    }
+
+    fn mark_subscribed(&mut self) {
+        if !self.subscribed {
+            self.subscribed = true;
+            self.hub.subscribed_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for LinkClientGuard {
+    fn drop(&mut self) {
+        if self.subscribed {
+            self.hub.subscribed_count.fetch_sub(1, Ordering::Relaxed);
+        }
+        self.hub.clients_count.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
@@ -751,17 +787,16 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
     server_name: String,
     cancel: CancellationToken,
 ) -> Result<()> {
-    hub.clients_count.fetch_add(1, Ordering::Relaxed);
+    let mut guard = LinkClientGuard::new(Arc::clone(&hub));
     let mut bcast_rx = hub.broadcast_tx.subscribe();
     let mut rx_buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 8192];
     let mut stage = ClientStage::Hello;
-    let mut subscribed = false;
     let mut cnonce = [0u8; NONCE_LEN];
     let mut snonce = [0u8; NONCE_LEN];
     let mut need_auth = false;
 
-    let res: Result<()> = loop {
+    loop {
         let max_len = if stage == ClientStage::Ready { MAX_FRAME } else { PRE_AUTH_MAX_FRAME };
         while let Some((ftype, seq, body, used)) = try_decode_frame(&rx_buf, max_len)? {
             if used == rx_buf.len() {
@@ -771,21 +806,25 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
             }
             match stage {
                 ClientStage::Hello => {
+                    if ftype != FT_HELLO {
+                        let _ = stream.write_all(&encode_frame(FT_ERROR, 0, Some(&LinkVal::List(vec![LinkVal::Int(E_PROTOCOL), LinkVal::Str("expected HELLO".into())])))?).await;
+                        return Ok(());
+                    }
                     let Some(arr) = body.as_ref().and_then(|v| v.as_list()) else {
                         let _ = stream.write_all(&encode_frame(FT_ERROR, 0, Some(&LinkVal::List(vec![LinkVal::Int(E_VERSION), LinkVal::Str("need HELLO v1".into())])))?).await;
-                        break;
+                        return Ok(());
                     };
                     if arr.len() < 3 || arr[0].as_i64() != Some(LINK_VERSION as i64) {
                         let _ = stream.write_all(&encode_frame(FT_ERROR, 0, Some(&LinkVal::List(vec![LinkVal::Int(E_VERSION), LinkVal::Str("need HELLO v1".into())])))?).await;
-                        break;
+                        return Ok(());
                     }
                     let Some(cn) = arr[2].as_bytes() else {
                         let _ = stream.write_all(&encode_frame(FT_ERROR, 0, Some(&LinkVal::List(vec![LinkVal::Int(E_PROTOCOL), LinkVal::Str("bad nonce".into())])))?).await;
-                        break;
+                        return Ok(());
                     };
                     if cn.len() != NONCE_LEN {
                         let _ = stream.write_all(&encode_frame(FT_ERROR, 0, Some(&LinkVal::List(vec![LinkVal::Int(E_PROTOCOL), LinkVal::Str("bad nonce".into())])))?).await;
-                        break;
+                        return Ok(());
                     }
                     cnonce.copy_from_slice(cn);
                     random_bytes(&mut snonce);
@@ -836,10 +875,7 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                     FT_PONG => {}
                     FT_SUB => {
-                        if !subscribed {
-                            subscribed = true;
-                            hub.subscribed_count.fetch_add(1, Ordering::Relaxed);
-                        }
+                        guard.mark_subscribed();
                         let snap = hub.build_sub_snapshot(&role_state);
                         let reply = encode_frame(FT_RESULT, seq, Some(&snap))?;
                         stream.write_all(&reply).await?;
@@ -873,14 +909,15 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
 
+        let rx_cap = if stage == ClientStage::Ready { MAX_FRAME } else { PRE_AUTH_MAX_FRAME };
         tokio::select! {
             _ = cancel.cancelled() => {
                 if stage == ClientStage::Ready {
                     let _ = tokio::time::timeout(Duration::from_millis(200), stream.write_all(&encode_frame(FT_BYE, 0, None)?)).await;
                 }
-                break Ok(());
+                return Ok(());
             }
-            bcast_res = bcast_rx.recv(), if subscribed => {
+            bcast_res = bcast_rx.recv(), if guard.subscribed => {
                 if let Ok(frame) = bcast_res {
                     stream.write_all(&frame).await?;
                 }
@@ -888,21 +925,15 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
             n_res = stream.read(&mut tmp) => {
                 let n = n_res?;
                 if n == 0 {
-                    break Ok(());
+                    return Ok(());
                 }
-                if rx_buf.len() + n > MAX_FRAME {
+                if rx_buf.len() + n > rx_cap {
                     bail!("unihome link rx buffer overflow");
                 }
                 rx_buf.extend_from_slice(&tmp[..n]);
             }
         }
-    };
-
-    if subscribed {
-        hub.subscribed_count.fetch_sub(1, Ordering::Relaxed);
     }
-    hub.clients_count.fetch_sub(1, Ordering::Relaxed);
-    res
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -914,4 +945,65 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn invalid_hello_closes_cleanly_and_guard_prevents_refcount_leak() {
+        let hub = UniHomeLinkHub::new();
+        let role = Arc::new(HubRoleState::new(ROLE_PRIMARY));
+        let (mut cli, srv) = tokio::io::duplex(4096);
+        let tok = CancellationToken::new();
+        let h = tokio::spawn({
+            let hub_c = Arc::clone(&hub);
+            let role_c = Arc::clone(&role);
+            let tok_c = tok.clone();
+            async move {
+                serve_link_client(srv, false, hub_c, role_c, Vec::new(), false, "test".into(), tok_c).await
+            }
+        });
+        // Send FT_PING instead of FT_HELLO with a HELLO-shaped list -> must reject & close!
+        let bad_hello = encode_frame(
+            FT_PING,
+            0,
+            Some(&LinkVal::List(vec![
+                LinkVal::Int(1),
+                LinkVal::Str("bad".into()),
+                LinkVal::Bytes(vec![0x11; 16]),
+            ])),
+        )
+        .unwrap();
+        cli.write_all(&bad_hello).await.unwrap();
+        let mut buf = Vec::new();
+        cli.read_to_end(&mut buf).await.unwrap();
+        let (ft, _, _, _) = try_decode_frame(&buf, PRE_AUTH_MAX_FRAME).unwrap().unwrap();
+        assert_eq!(ft, FT_ERROR);
+        assert!(h.await.unwrap().is_ok());
+        assert_eq!(hub.clients_count.load(Ordering::Relaxed), 0);
+        assert_eq!(hub.subscribed_count.load(Ordering::Relaxed), 0);
+
+        // Now connect properly, subscribe, then drop client mid-session -> counts must return to 0!
+        let (mut cli2, srv2) = tokio::io::duplex(4096);
+        let h2 = tokio::spawn({
+            let hub_c = Arc::clone(&hub);
+            let role_c = Arc::clone(&role);
+            let tok_c = tok.clone();
+            async move {
+                serve_link_client(srv2, false, hub_c, role_c, Vec::new(), false, "test".into(), tok_c).await
+            }
+        });
+        cli2.write_all(&encode_frame(FT_HELLO, 0, Some(&LinkVal::List(vec![LinkVal::Int(1), LinkVal::Str("ok".into()), LinkVal::Bytes(vec![0x11; 16])]))).unwrap()).await.unwrap();
+        cli2.write_all(&encode_frame(FT_AUTH, 0, Some(&LinkVal::List(vec![LinkVal::Null]))).unwrap()).await.unwrap();
+        cli2.write_all(&encode_frame(FT_SUB, 1, None).unwrap()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(hub.clients_count.load(Ordering::Relaxed), 1);
+        assert_eq!(hub.subscribed_count.load(Ordering::Relaxed), 1);
+        cli2.write_all(&encode_frame(FT_BYE, 0, None).unwrap()).await.unwrap();
+        let _ = h2.await;
+        assert_eq!(hub.clients_count.load(Ordering::Relaxed), 0);
+        assert_eq!(hub.subscribed_count.load(Ordering::Relaxed), 0);
+    }
 }

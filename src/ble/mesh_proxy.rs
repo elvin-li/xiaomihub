@@ -252,11 +252,44 @@ fn parse_hex_or_dec_u16(s: &str) -> Option<u64> {
     }
 }
 
+const MAX_MESH_CANDS: usize = 64;
+
+fn prune_and_cap_cands(
+    proxy_cands: &mut HashMap<String, (i32, Instant)>,
+    unprov_cands: &mut HashMap<String, (Instant, u16)>,
+    now: Instant,
+) {
+    proxy_cands.retain(|_, (_, ts)| now.duration_since(*ts) <= Duration::from_secs(120));
+    while proxy_cands.len() > MAX_MESH_CANDS {
+        if let Some(worst) = proxy_cands
+            .iter()
+            .min_by_key(|(_, (rssi, ts))| (*rssi, *ts))
+            .map(|(m, _)| m.clone())
+        {
+            proxy_cands.remove(&worst);
+        } else {
+            break;
+        }
+    }
+    unprov_cands.retain(|_, (ts, _)| now.duration_since(*ts) <= Duration::from_secs(120));
+    while unprov_cands.len() > MAX_MESH_CANDS {
+        if let Some(oldest) = unprov_cands
+            .iter()
+            .min_by_key(|(_, (ts, _))| *ts)
+            .map(|(m, _)| m.clone())
+        {
+            unprov_cands.remove(&oldest);
+        } else {
+            break;
+        }
+    }
+}
+
 async fn publish_decoded_mesh_event(
     ev: DecodedMeshEvent,
     decoder: &MeshDecoderState,
     seq_store: &mut MeshSeqStore,
-    active_conn: &Option<(EsphomeGattConn, u32, mpsc::Receiver<Vec<u8>>)>,
+    active_conn: &mut Option<(EsphomeGattConn, u32, mpsc::Receiver<Vec<u8>>)>,
     dev_index: &MeshDeviceIndex,
     ble_stats: &BleStats,
     link_hub: &UniHomeLinkHub,
@@ -264,17 +297,31 @@ async fn publish_decoded_mesh_event(
 ) {
     if let Some(ref ack_params) = ev.ind_ack_params {
         let ack_pdu = encode_xiaomi_ind_ack(ack_params);
-        if let Some((ref gatt, h_in, _)) = active_conn {
-            if let Ok(pks) =
-                build_access_tx_chunks(&decoder.keys, ev.src, &ack_pdu, seq_store, 7, gatt.mtu as usize)
-            {
-                let gatt_ref = gatt;
-                let _ = send_sar_chunks(&pks, |p| async move {
-                    gatt_ref.write_char(*h_in, &p, false).await?;
-                    tokio::time::sleep(Duration::from_millis(12)).await;
-                    Ok(())
-                })
-                .await;
+        if active_conn.is_some() {
+            let _ = seq_store.ensure_headroom_async(8).await;
+            let write_failed = if let Some((ref gatt, h_in, _)) = *active_conn {
+                if let Ok(pks) =
+                    build_access_tx_chunks(&decoder.keys, ev.src, &ack_pdu, seq_store, 7, gatt.mtu as usize)
+                {
+                    let gatt_ref = gatt;
+                    send_sar_chunks(&pks, |p| async move {
+                        gatt_ref.write_char(h_in, &p, false).await?;
+                        tokio::time::sleep(Duration::from_millis(12)).await;
+                        Ok(())
+                    })
+                    .await
+                    .is_err()
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if write_failed {
+                if let Some((gatt, _, _)) = active_conn.take() {
+                    gatt.disconnect().await;
+                }
+                ble_stats.mesh_proxy_connected.store(false, Ordering::Relaxed);
             }
         }
     }
@@ -328,18 +375,31 @@ pub async fn run_mesh_proxy_manager(
     prov_enabled: bool,
     cancel: CancellationToken,
 ) {
-    let okeys = store.load_offline_keys().unwrap_or_default();
-    let Some(mut keys) = MeshKeySet::from_hex(&okeys.mesh_netkey, &okeys.mesh_appkey, okeys.mesh_iv_index, 0x0001) else {
+    let st_init = Arc::clone(&store);
+    let seq_path = data_dir.join("local/mesh_seq.json");
+    let Some((okeys, keys, mut seq_store, dev_index)) = tokio::task::spawn_blocking(move || {
+        let okeys = st_init.load_offline_keys().unwrap_or_default();
+        let Some(mut keys) = MeshKeySet::from_hex(
+            &okeys.mesh_netkey,
+            &okeys.mesh_appkey,
+            okeys.mesh_iv_index,
+            0x0001,
+        ) else {
+            return None;
+        };
+        let seq_store = MeshSeqStore::open(seq_path, keys.iv_index);
+        keys.iv_index = keys.iv_index.max(seq_store.iv_index());
+        let dev_index = MeshDeviceIndex::load(&st_init);
+        Some((okeys, keys, seq_store, dev_index))
+    })
+    .await
+    .unwrap_or(None)
+    else {
         ble_stats.mesh_keys_ready.store(false, Ordering::Relaxed);
         mesh_cmd_bus.attach(None);
         return;
     };
 
-    let seq_path = data_dir.join("local/mesh_seq.json");
-    let mut seq_store = MeshSeqStore::open(seq_path, keys.iv_index);
-    keys.iv_index = keys.iv_index.max(seq_store.iv_index());
-
-    let dev_index = MeshDeviceIndex::load(&store);
     ble_stats.mesh_keys_ready.store(true, Ordering::Relaxed);
     ble_stats
         .mesh_dev_count
@@ -352,6 +412,8 @@ pub async fn run_mesh_proxy_manager(
     let mut proxy_cands: HashMap<String, (i32, Instant)> = HashMap::new();
     let mut unprov_cands: HashMap<String, (Instant, u16)> = HashMap::new();
     let mut active_conn: Option<(EsphomeGattConn, u32, mpsc::Receiver<Vec<u8>>)> = None;
+    type PendingGattConnect = tokio::task::JoinHandle<Result<(EsphomeGattConn, u32, mpsc::Receiver<Vec<u8>>, i32)>>;
+    let mut pending_connect: Option<(CancellationToken, PendingGattConnect)> = None;
     let reconnect_wait = Duration::from_secs(reconnect_secs.max(10));
     let mut last_connect_try = Instant::now() - reconnect_wait;
     let mut last_cand_prune = Instant::now();
@@ -359,7 +421,7 @@ pub async fn run_mesh_proxy_manager(
     let mut tid_counter: u8 = 1;
 
     loop {
-        let connect_sleep_dur = if active_conn.is_none() && !proxy_cands.is_empty() {
+        let connect_sleep_dur = if active_conn.is_none() && pending_connect.is_none() && !proxy_cands.is_empty() {
             Some(reconnect_wait.saturating_sub(last_connect_try.elapsed()))
         } else {
             None
@@ -380,7 +442,7 @@ pub async fn run_mesh_proxy_manager(
                                 ev,
                                 &decoder,
                                 &mut seq_store,
-                                &active_conn,
+                                &mut active_conn,
                                 &dev_index,
                                 &ble_stats,
                                 &link_hub,
@@ -390,7 +452,7 @@ pub async fn run_mesh_proxy_manager(
                         }
                     } else if *u16_id == AD_UUID_MESH_BEACON {
                         if decoder.ingest_mesh_beacon(data).is_some() && decoder.keys.iv_index > seq_store.iv_index() {
-                            if let Err(e) = seq_store.sync_iv_index(decoder.keys.iv_index) {
+                            if let Err(e) = seq_store.sync_iv_index_async(decoder.keys.iv_index).await {
                                 tracing::warn!(error = %e, "failed to persist advanced Mesh IV index from ADV beacon");
                             }
                         } else if data.first() == Some(&0x00) && !cand.mac.is_empty() {
@@ -409,11 +471,10 @@ pub async fn run_mesh_proxy_manager(
                     }
                 }
                 if now.duration_since(last_cand_prune) >= Duration::from_secs(30)
-                    || proxy_cands.len() > 64
-                    || unprov_cands.len() > 64
+                    || proxy_cands.len() > MAX_MESH_CANDS
+                    || unprov_cands.len() > MAX_MESH_CANDS
                 {
-                    proxy_cands.retain(|_, (_, ts)| now.duration_since(*ts) <= Duration::from_secs(120));
-                    unprov_cands.retain(|_, (ts, _)| now.duration_since(*ts) <= Duration::from_secs(120));
+                    prune_and_cap_cands(&mut proxy_cands, &mut unprov_cands, now);
                     last_cand_prune = now;
                 }
                 ble_stats.mesh_proxy_count.store(proxy_cands.len(), Ordering::Relaxed);
@@ -471,31 +532,51 @@ pub async fn run_mesh_proxy_manager(
                                 let rem = env.remaining();
                                 if rem.is_zero() || env.is_expired() {
                                     Err(anyhow::anyhow!("BLE Mesh command expired before transmit"))
-                                } else if let Some((ref gatt, h_in, _)) = active_conn {
-                                    let mtu = gatt.mtu as usize;
-                                    match build_access_tx_chunks(&decoder.keys, dst, &access, &mut seq_store, 7, mtu) {
-                                        Ok(sar_pkts) => {
-                                            let gatt_ref = gatt;
-                                            let tx_fut = send_sar_chunks(&sar_pkts, |pkt| async move {
-                                                gatt_ref.write_char(h_in, &pkt, false).await?;
-                                                tokio::time::sleep(Duration::from_millis(12)).await;
-                                                Ok(())
-                                            });
-                                            match tokio::time::timeout(rem, tx_fut).await {
-                                                Ok(Ok(n)) => {
-                                                    ble_stats.mesh_tx_pdus.fetch_add(n as u64, Ordering::Relaxed);
-                                                    ble_stats.mesh_cmds_sent.fetch_add(1, Ordering::Relaxed);
+                                } else if active_conn.is_some() {
+                                    let _ = seq_store.ensure_headroom_async(32).await;
+                                    let mut drop_dead_conn = false;
+                                    let tx_out = if let Some((ref gatt, h_in, _)) = active_conn {
+                                        let mtu = gatt.mtu as usize;
+                                        match build_access_tx_chunks(&decoder.keys, dst, &access, &mut seq_store, 7, mtu) {
+                                            Ok(sar_pkts) => {
+                                                let gatt_ref = gatt;
+                                                let tx_fut = send_sar_chunks(&sar_pkts, |pkt| async move {
+                                                    gatt_ref.write_char(h_in, &pkt, false).await?;
+                                                    tokio::time::sleep(Duration::from_millis(12)).await;
                                                     Ok(())
+                                                });
+                                                match tokio::time::timeout(rem, tx_fut).await {
+                                                    Ok(Ok(n)) => {
+                                                        ble_stats.mesh_tx_pdus.fetch_add(n as u64, Ordering::Relaxed);
+                                                        ble_stats.mesh_cmds_sent.fetch_add(1, Ordering::Relaxed);
+                                                        Ok(())
+                                                    }
+                                                    Ok(Err(e)) => {
+                                                        drop_dead_conn = true;
+                                                        Err(e)
+                                                    }
+                                                    Err(_) => {
+                                                        drop_dead_conn = true;
+                                                        Err(anyhow::anyhow!(
+                                                            "dispatched Mesh SAR write unconfirmed before deadline"
+                                                        ))
+                                                    }
                                                 }
-                                                Ok(Err(e)) => Err(e),
-                                                Err(_) => Err(anyhow::anyhow!(
-                                                    "dispatched Mesh SAR write unconfirmed before deadline"
-                                                )),
                                             }
+                                            Err(e) => Err(e),
                                         }
-                                        Err(e) => Err(e),
+                                    } else {
+                                        unreachable!()
+                                    };
+                                    if drop_dead_conn {
+                                        if let Some((gatt, _, _)) = active_conn.take() {
+                                            gatt.disconnect().await;
+                                        }
+                                        ble_stats.mesh_proxy_connected.store(false, Ordering::Relaxed);
                                     }
+                                    tx_out
                                 } else {
+                                    let _ = seq_store.ensure_headroom_async(1).await;
                                     match seq_store.reserve(1).and_then(|adv_seq| {
                                         let enc = encrypt_access_payload(
                                             &decoder.keys.app_key,
@@ -551,7 +632,7 @@ pub async fn run_mesh_proxy_manager(
                     ble_stats.mesh_rx_pdus.fetch_add(1, Ordering::Relaxed);
                     let events = decoder.ingest_proxy_chunk(&chunk);
                     if decoder.keys.iv_index > seq_store.iv_index() {
-                        if let Err(e) = seq_store.sync_iv_index(decoder.keys.iv_index) {
+                        if let Err(e) = seq_store.sync_iv_index_async(decoder.keys.iv_index).await {
                             tracing::warn!(error = %e, "failed to persist advanced Mesh IV index");
                         }
                     }
@@ -560,7 +641,7 @@ pub async fn run_mesh_proxy_manager(
                             ev,
                             &decoder,
                             &mut seq_store,
-                            &active_conn,
+                            &mut active_conn,
                             &dev_index,
                             &ble_stats,
                             &link_hub,
@@ -575,6 +656,51 @@ pub async fn run_mesh_proxy_manager(
                     ble_stats.mesh_proxy_connected.store(false, Ordering::Relaxed);
                 }
             }
+            conn_res = async {
+                match pending_connect {
+                    Some((_, ref mut jh)) => jh.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                pending_connect = None;
+                if let Ok(Ok((gatt, h_in, rx, rssi))) = conn_res {
+                    if active_conn.is_some() {
+                        gatt.disconnect().await;
+                    } else {
+                        let _ = seq_store.ensure_headroom_async(8).await;
+                        match seq_store.reserve(1) {
+                            Ok(fseq) => {
+                                let mut filter_failed = false;
+                                if let Ok(fpkts) = build_proxy_blacklist_filter(&decoder.keys, fseq, gatt.mtu as usize) {
+                                    let gatt_ref = &gatt;
+                                    if send_sar_chunks(&fpkts, |p| async move {
+                                        gatt_ref.write_char(h_in, &p, false).await?;
+                                        tokio::time::sleep(Duration::from_millis(12)).await;
+                                        Ok(())
+                                    })
+                                    .await
+                                    .is_err()
+                                    {
+                                        filter_failed = true;
+                                    }
+                                }
+                                if filter_failed {
+                                    gatt.disconnect().await;
+                                } else {
+                                    ble_stats.mesh_proxy_connected.store(true, Ordering::Relaxed);
+                                    ble_stats.mesh_proxy_rssi.store(rssi, Ordering::Relaxed);
+                                    active_conn = Some((gatt, h_in, rx));
+                                    tracing::info!(rssi, "BLE Mesh GATT Proxy session active");
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "refusing Mesh proxy filter setup: SEQ persistence failed");
+                                gatt.disconnect().await;
+                            }
+                        }
+                    }
+                }
+            }
             _ = async {
                 match connect_sleep_dur {
                     Some(d) if d.is_zero() => {}
@@ -583,54 +709,54 @@ pub async fn run_mesh_proxy_manager(
                 }
             } => {
                 let now = Instant::now();
-                proxy_cands.retain(|_, (_, ts)| now.duration_since(*ts) <= Duration::from_secs(120));
-                unprov_cands.retain(|_, (ts, _)| now.duration_since(*ts) <= Duration::from_secs(120));
+                prune_and_cap_cands(&mut proxy_cands, &mut unprov_cands, now);
                 last_cand_prune = now;
                 ble_stats.mesh_proxy_count.store(proxy_cands.len(), Ordering::Relaxed);
                 ble_stats.mesh_unprov_count.store(unprov_cands.len(), Ordering::Relaxed);
-                if active_conn.is_none() && last_connect_try.elapsed() >= reconnect_wait {
+                if active_conn.is_none() && pending_connect.is_none() && last_connect_try.elapsed() >= reconnect_wait {
                     if let Some((best_mac, (rssi, _))) = proxy_cands.iter().max_by_key(|(_, (r, _))| *r).map(|(m, (r, t))| (m.clone(), (*r, *t))) {
                         last_connect_try = Instant::now();
-                        if let Ok(gatt) = esphome_pool.connect_gatt(&best_mac, Duration::from_secs(12)).await {
-                            if let (Some(c_in), Some(c_out)) = (gatt.find_char(SVC_MESH_PROXY, CHAR_PROXY_DATA_IN), gatt.find_char(SVC_MESH_PROXY, CHAR_PROXY_DATA_OUT)) {
-                                let h_in = c_in.handle;
-                                let h_out = c_out.handle;
-                                let cccd = c_out.cccd_handle();
-                                if let Ok(rx) = gatt.start_notify(h_out, cccd).await {
-                                    match seq_store.reserve(1) {
-                                        Ok(fseq) => {
-                                            if let Ok(fpkts) = build_proxy_blacklist_filter(&decoder.keys, fseq, gatt.mtu as usize) {
-                                                let gatt_ref = &gatt;
-                                                let _ = send_sar_chunks(&fpkts, |p| async move {
-                                                    gatt_ref.write_char(h_in, &p, false).await?;
-                                                    tokio::time::sleep(Duration::from_millis(12)).await;
-                                                    Ok(())
-                                                })
-                                                .await;
-                                            }
-                                            ble_stats.mesh_proxy_connected.store(true, Ordering::Relaxed);
-                                            ble_stats.mesh_proxy_rssi.store(rssi, Ordering::Relaxed);
-                                            active_conn = Some((gatt, h_in, rx));
-                                            tracing::info!(rssi, "BLE Mesh GATT Proxy session active");
-                                        }
-                                        Err(e) => {
-                                            tracing::warn!(error = %e, "refusing Mesh proxy filter setup: SEQ persistence failed");
-                                            gatt.disconnect().await;
-                                        }
-                                    }
-                                } else {
-                                    gatt.disconnect().await;
-                                }
-                            } else {
+                        let pool = Arc::clone(&esphome_pool);
+                        let ctok = cancel.child_token();
+                        let ctok_c = ctok.clone();
+                        let jh = tokio::spawn(async move {
+                            let gatt = tokio::select! {
+                                _ = ctok_c.cancelled() => anyhow::bail!("cancelled"),
+                                r = pool.connect_gatt(&best_mac, Duration::from_secs(12)) => r?,
+                            };
+                            let Some(c_in) = gatt.find_char(SVC_MESH_PROXY, CHAR_PROXY_DATA_IN) else {
                                 gatt.disconnect().await;
+                                anyhow::bail!("missing Mesh Proxy Data In char");
+                            };
+                            let Some(c_out) = gatt.find_char(SVC_MESH_PROXY, CHAR_PROXY_DATA_OUT) else {
+                                gatt.disconnect().await;
+                                anyhow::bail!("missing Mesh Proxy Data Out char");
+                            };
+                            let h_in = c_in.handle;
+                            let h_out = c_out.handle;
+                            let cccd = c_out.cccd_handle();
+                            match gatt.start_notify(h_out, cccd).await {
+                                Ok(rx) => Ok((gatt, h_in, rx, rssi)),
+                                Err(e) => {
+                                    gatt.disconnect().await;
+                                    Err(e)
+                                }
                             }
-                        }
+                        });
+                        pending_connect = Some((ctok, jh));
                     }
                 }
             }
         }
     }
 
+    if let Some((ctok, mut jh)) = pending_connect.take() {
+        ctok.cancel();
+        if tokio::time::timeout(Duration::from_millis(300), &mut jh).await.is_err() {
+            jh.abort();
+            let _ = jh.await;
+        }
+    }
     if let Some((gatt, _, _)) = active_conn.take() {
         gatt.disconnect().await;
     }

@@ -17,54 +17,235 @@ pub mod store;
 pub mod supervisor;
 pub use protocols_core::tls_psk;
 
-use anyhow::Result;
-use clap::{Parser, Subcommand};
+use anyhow::{bail, Result};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use tokio_util::sync::CancellationToken;
+use tracing::metadata::LevelFilter;
+use tracing_subscriber::layer::{Context, Filter, SubscriberExt};
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::Layer;
 
-#[derive(Parser)]
-#[command(name = "xiaomihub", version, about = "XiaomiHub Native Single-Binary Gateway")]
-struct Cli {
-    #[command(subcommand)]
-    cmd: Commands,
+#[derive(Debug, PartialEq, Eq)]
+enum Commands {
+    Run {
+        config: PathBuf,
+        haos_options: Option<PathBuf>,
+    },
+    Check {
+        config: PathBuf,
+        haos_options: Option<PathBuf>,
+    },
+    ServiceUnit {
+        platform: String,
+        config: PathBuf,
+    },
 }
 
-#[derive(Subcommand)]
-enum Commands {
-    /// Run the supervised XiaomiHub native daemon.
-    Run {
-        #[arg(long, default_value = "config.local.toml")]
-        config: PathBuf,
-        #[arg(long, env = "XH_HAOS_OPTIONS")]
-        haos_options: Option<PathBuf>,
-    },
-    /// Validate configuration file and print active feature switches.
-    Check {
-        #[arg(long, default_value = "config.local.toml")]
-        config: PathBuf,
-        #[arg(long, env = "XH_HAOS_OPTIONS")]
-        haos_options: Option<PathBuf>,
-    },
-    /// Generate a macOS launchd plist or Linux systemd service unit on stdout.
-    ServiceUnit {
-        #[arg(long, default_value = "macos")]
-        platform: String,
-        #[arg(long, default_value = "config.local.toml")]
-        config: PathBuf,
-    },
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Run(Commands),
+    Print(String),
+}
+
+const CLI_HELP: &str = "\
+XiaomiHub Native Single-Binary Gateway
+
+Usage: xiaomihub <COMMAND>
+
+Commands:
+  run           Run the supervised XiaomiHub native daemon
+  check         Validate configuration file and print active feature switches
+  service-unit  Generate a macOS launchd plist or Linux systemd service unit on stdout
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version";
+
+fn next_flag_val<'a, I: Iterator<Item = &'a str>>(
+    flag: &str,
+    inline: Option<&'a str>,
+    iter: &mut I,
+) -> Result<&'a str> {
+    if let Some(v) = inline {
+        return Ok(v);
+    }
+    iter.next()
+        .ok_or_else(|| anyhow::anyhow!("missing value for {flag}"))
+}
+
+fn parse_cli<'a, I: IntoIterator<Item = &'a str>>(
+    args: I,
+    env_haos_options: Option<&str>,
+) -> Result<CliAction> {
+    let mut it = args.into_iter().skip(1);
+    let Some(sub) = it.next() else {
+        bail!("{CLI_HELP}");
+    };
+    match sub {
+        "-h" | "--help" => return Ok(CliAction::Print(CLI_HELP.to_string())),
+        "-V" | "--version" => {
+            return Ok(CliAction::Print(format!(
+                "xiaomihub {}",
+                env!("CARGO_PKG_VERSION")
+            )));
+        }
+        _ => {}
+    }
+
+    let mut config = PathBuf::from("config.local.toml");
+    let mut haos_options = env_haos_options
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let mut platform = "macos".to_string();
+
+    while let Some(arg) = it.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliAction::Print(CLI_HELP.to_string()));
+        }
+        let (flag, inline) = match arg.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (arg, None),
+        };
+        match (sub, flag) {
+            ("run" | "check" | "service-unit", "--config") => {
+                config = PathBuf::from(next_flag_val(flag, inline, &mut it)?);
+            }
+            ("run" | "check", "--haos-options") => {
+                let v = next_flag_val(flag, inline, &mut it)?;
+                haos_options = (!v.is_empty()).then(|| PathBuf::from(v));
+            }
+            ("service-unit", "--platform") => {
+                platform = next_flag_val(flag, inline, &mut it)?.to_string();
+            }
+            _ => bail!("unknown or unsupported argument '{arg}' for '{sub}'"),
+        }
+    }
+
+    let cmd = match sub {
+        "run" => Commands::Run { config, haos_options },
+        "check" => Commands::Check { config, haos_options },
+        "service-unit" => Commands::ServiceUnit { platform, config },
+        _ => bail!("unknown command '{sub}'\n\n{CLI_HELP}"),
+    };
+    Ok(CliAction::Run(cmd))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RustLogFilter {
+    default_level: LevelFilter,
+    targets: Vec<(String, LevelFilter)>,
+}
+
+impl RustLogFilter {
+    fn from_env() -> Self {
+        match std::env::var("RUST_LOG") {
+            Ok(s) => Self::parse(&s),
+            Err(_) => Self::parse("info"),
+        }
+    }
+
+    fn parse(spec: &str) -> Self {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return Self {
+                default_level: LevelFilter::INFO,
+                targets: Vec::new(),
+            };
+        }
+        let mut default_level: Option<LevelFilter> = None;
+        let mut targets: Vec<(String, LevelFilter)> = Vec::new();
+        for part in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some((tgt, lvl_s)) = part.split_once('=') {
+                if let Some(lvl) = parse_level_filter(lvl_s) {
+                    let norm = tgt.trim().replace('-', "_");
+                    if !norm.is_empty() {
+                        targets.push((norm, lvl));
+                    }
+                }
+            } else if let Some(lvl) = parse_level_filter(part) {
+                default_level = Some(lvl);
+            }
+        }
+        targets.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        let fallback = if targets.is_empty() {
+            LevelFilter::INFO
+        } else {
+            LevelFilter::ERROR
+        };
+        Self {
+            default_level: default_level.unwrap_or(fallback),
+            targets,
+        }
+    }
+
+    fn effective_level(&self, target: &str) -> LevelFilter {
+        for (pat, lvl) in &self.targets {
+            if target == pat
+                || (target.starts_with(pat.as_str())
+                    && target.as_bytes().get(pat.len()..pat.len() + 2) == Some(b"::"))
+            {
+                return *lvl;
+            }
+        }
+        self.default_level
+    }
+
+    fn allows(&self, target: &str, level: tracing::Level) -> bool {
+        level <= self.effective_level(target)
+    }
+
+    fn max_level(&self) -> LevelFilter {
+        self.targets
+            .iter()
+            .map(|(_, l)| *l)
+            .fold(self.default_level, |acc, l| acc.max(l))
+    }
+}
+
+impl<S> Filter<S> for RustLogFilter {
+    fn enabled(&self, meta: &tracing::Metadata<'_>, _ctx: &Context<'_, S>) -> bool {
+        self.allows(meta.target(), *meta.level())
+    }
+
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        Some(self.max_level())
+    }
+}
+
+fn parse_level_filter(s: &str) -> Option<LevelFilter> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "off" => Some(LevelFilter::OFF),
+        "error" => Some(LevelFilter::ERROR),
+        "warn" | "warning" => Some(LevelFilter::WARN),
+        "info" => Some(LevelFilter::INFO),
+        "debug" => Some(LevelFilter::DEBUG),
+        "trace" => Some(LevelFilter::TRACE),
+        _ => None,
+    }
 }
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_filter(RustLogFilter::from_env()))
         .init();
 
-    let cli = Cli::parse();
-    match cli.cmd {
+    let raw_args: Vec<String> = std::env::args().collect();
+    let arg_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
+    let env_haos = std::env::var("XH_HAOS_OPTIONS").ok();
+    let cmd = match parse_cli(arg_refs, env_haos.as_deref()) {
+        Ok(CliAction::Print(msg)) => {
+            println!("{msg}");
+            return Ok(());
+        }
+        Ok(CliAction::Run(cmd)) => cmd,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    match cmd {
         Commands::Check { config, haos_options } => {
             let mut cfg = if config.is_file() {
                 config::NativeConfig::load(&config)?
@@ -107,7 +288,7 @@ fn main() -> Result<()> {
                 .unwrap_or(2);
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(worker_threads)
-                .max_blocking_threads(4)
+                .max_blocking_threads(8)
                 .thread_stack_size(512 * 1024)
                 .enable_all()
                 .build()?;
@@ -387,6 +568,15 @@ mod integration_tests {
     fn free_tcp_port() -> u16 {
         let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         l.local_addr().unwrap().port()
+    }
+
+    async fn wait_tcp_ready(port: u16) {
+        for _ in 0..40 {
+            if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     fn make_test_jsonz(id: &str) -> Vec<u8> {
@@ -669,6 +859,30 @@ mod integration_tests {
         .await;
         assert_eq!(c1, 200);
         assert!(b1.contains("Xiaomi Hub \u{7ba1}\u{7406}"));
+
+        // Pre-gzipped /identity when Accept-Encoding: gzip is sent, and Limited 413 on oversized POST
+        {
+            let mut s = TcpStream::connect(("127.0.0.1", http_port)).await.unwrap();
+            s.write_all(b"GET /identity HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n").await.unwrap();
+            let mut gz_raw = Vec::new();
+            s.read_to_end(&mut gz_raw).await.unwrap();
+            let split = gz_raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let hdr_txt = String::from_utf8_lossy(&gz_raw[..split]).to_ascii_lowercase();
+            assert!(hdr_txt.contains("content-encoding: gzip"));
+            let mut dec = flate2::read::GzDecoder::new(&gz_raw[split + 4..]);
+            let mut html = String::new();
+            std::io::Read::read_to_string(&mut dec, &mut html).unwrap();
+            assert!(html.contains("Xiaomi Hub \u{7ba1}\u{7406}"));
+
+            let too_big = "x".repeat(300 * 1024);
+            let big_req = format!(
+                "POST /api/features HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                too_big.len(),
+                too_big
+            );
+            let (c_big, _) = http_exchange(http_port, big_req.as_bytes()).await;
+            assert_eq!(c_big, 413);
+        }
 
         let (chome, bhome) = http_exchange(
             http_port,
@@ -1338,7 +1552,7 @@ mod integration_tests {
             let t = pri_tok.clone();
             async move { let _ = run_primary_failover(c, b, s, r, t).await; }
         });
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        wait_tcp_ready(p_fs).await;
 
         let sec_store = Arc::new(HubStore::open(&sec_data).unwrap());
         let n1 = sync_filesync_psk("127.0.0.1", p_fs, "DID=test", b"0123456789abcdef", &sec_store)
@@ -1567,7 +1781,7 @@ mod integration_tests {
             let t = pri_tok.clone();
             async move { let _ = run_primary_failover(c, b, s, r, t).await; }
         });
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        wait_tcp_ready(p_fs).await;
 
         let sec_store = Arc::new(HubStore::open(&sec_data).unwrap());
         let sec_cloud = sec_data.join("share/custom/automation/cloudGraphs");
@@ -1870,7 +2084,7 @@ mod integration_tests {
             let t = pri_tok.clone();
             async move { let _ = run_primary_failover(c, b, s, r, t).await; }
         });
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        wait_tcp_ready(p_fs).await;
 
         let sec_store = Arc::new(HubStore::open(&sec_data).unwrap());
         let sec_cloud = sec_data.join("share/custom/automation/cloudGraphs");
@@ -1935,5 +2149,46 @@ mod integration_tests {
         pri_tok.cancel();
         let _ = pri_task.await;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zero_dep_cli_and_rust_log_parser() {
+        assert_eq!(
+            parse_cli(["xiaomihub", "run", "--config", "/etc/xh.toml"], Some("/data/options.json")).unwrap(),
+            CliAction::Run(Commands::Run {
+                config: PathBuf::from("/etc/xh.toml"),
+                haos_options: Some(PathBuf::from("/data/options.json")),
+            })
+        );
+        assert_eq!(
+            parse_cli(["xiaomihub", "check", "--haos-options=/tmp/opts.json"], None).unwrap(),
+            CliAction::Run(Commands::Check {
+                config: PathBuf::from("config.local.toml"),
+                haos_options: Some(PathBuf::from("/tmp/opts.json")),
+            })
+        );
+        assert_eq!(
+            parse_cli(["xiaomihub", "service-unit", "--platform", "linux", "--config=/a/b.toml"], None).unwrap(),
+            CliAction::Run(Commands::ServiceUnit {
+                platform: "linux".into(),
+                config: PathBuf::from("/a/b.toml"),
+            })
+        );
+        assert!(matches!(parse_cli(["xiaomihub", "--version"], None).unwrap(), CliAction::Print(s) if s.contains("xiaomihub")));
+        assert!(parse_cli(["xiaomihub", "unknown"], None).is_err());
+
+        let flt = RustLogFilter::parse("info,xiaomihub::ble=trace,xiaomihub=debug,hyper=warn");
+        assert!(flt.allows("xiaomihub::ble::mesh", tracing::Level::TRACE));
+        assert!(flt.allows("xiaomihub::primary", tracing::Level::DEBUG));
+        assert!(!flt.allows("xiaomihub::primary", tracing::Level::TRACE));
+        assert!(!flt.allows("hyper::proto", tracing::Level::INFO));
+        assert!(flt.allows("hyper::proto", tracing::Level::WARN));
+        assert!(flt.allows("other_crate", tracing::Level::INFO));
+        assert!(!flt.allows("other_crate", tracing::Level::DEBUG));
+
+        let tgt_only = RustLogFilter::parse("xiaomihub=debug");
+        assert!(tgt_only.allows("xiaomihub::bus", tracing::Level::DEBUG));
+        assert!(!tgt_only.allows("other", tracing::Level::INFO));
+        assert!(tgt_only.allows("other", tracing::Level::ERROR));
     }
 }

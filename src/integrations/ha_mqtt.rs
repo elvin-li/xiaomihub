@@ -318,7 +318,10 @@ pub async fn run_ha_mqtt_bridge(
     ha_stats.connected.store(false, Ordering::Relaxed);
 
     while !cancel.is_cancelled() {
-        let settings = HaBridgeSettings::load(&cfg);
+        let cfg_c = Arc::clone(&cfg);
+        let settings = tokio::task::spawn_blocking(move || HaBridgeSettings::load(&cfg_c))
+            .await
+            .unwrap_or_else(|_| HaBridgeSettings::load(&cfg));
         let offline = cfg.read().unwrap_or_else(|e| e.into_inner()).offline_barrier();
         if offline && settings.host != "127.0.0.1" && settings.host != "localhost" {
             *ha_stats.last_error.write().unwrap_or_else(|e| e.into_inner()) = "offline barrier active".into();
@@ -327,12 +330,16 @@ pub async fn run_ha_mqtt_bridge(
                 _ = tokio::time::sleep(Duration::from_secs(10)) => continue,
             }
         }
+        let sess_start = tokio::time::Instant::now();
         match run_ha_mqtt_session(&settings, &bus, &store, &mesh_cmd_bus, &ha_stats, cancel.clone()).await {
             Ok(()) => break,
             Err(e) => {
                 ha_stats.connected.store(false, Ordering::Relaxed);
                 *ha_stats.last_error.write().unwrap_or_else(|e| e.into_inner()) = e.to_string();
                 tracing::debug!(broker = %settings.host, port = settings.port, error = %e, "HA MQTT session ended");
+                if sess_start.elapsed() >= Duration::from_secs(30) {
+                    backoff = Duration::from_secs(3);
+                }
             }
         }
         tokio::select! {
@@ -366,7 +373,7 @@ async fn run_ha_mqtt_session(
         let connector = TlsConnector::from(tls_cfg);
         let sname = ServerName::try_from(settings.host.clone())
             .map_err(|_| anyhow::anyhow!("invalid MQTT TLS host {}", settings.host))?;
-        let stream = connector.connect(sname, tcp).await?;
+        let stream = tokio::time::timeout(Duration::from_secs(6), connector.connect(sname, tcp)).await??;
         serve_mqtt_io(stream, settings, bus, store, mesh_cmd_bus, ha_stats, cancel).await
     } else {
         serve_mqtt_io(tcp, settings, bus, store, mesh_cmd_bus, ha_stats, cancel).await
@@ -416,6 +423,9 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
         if n == 0 {
             bail!("HA MQTT broker closed before CONNACK");
         }
+        if rx_buf.len() + n > 512 * 1024 {
+            bail!("HA MQTT rx buffer overflow");
+        }
         rx_buf.extend_from_slice(&tmp[..n]);
     }
 
@@ -435,7 +445,10 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
         .await?;
 
     // Emit discovery configs & build node_id -> HaDeviceMeta index
-    let mut devices = collect_ha_devices(store);
+    let st_c = Arc::clone(store);
+    let mut devices = tokio::task::spawn_blocking(move || collect_ha_devices(&st_c))
+        .await
+        .unwrap_or_default();
     let mut by_did: HashMap<String, HaDeviceMeta> = HashMap::new();
     let mut by_node: HashMap<String, String> = HashMap::new();
     let mut entity_count = 0usize;
@@ -466,6 +479,8 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
     let mut state_cache: HashMap<String, Map<String, Value>> = HashMap::new();
     let mut ping_tick = tokio::time::interval(Duration::from_secs(30));
     ping_tick.tick().await;
+    let mut last_rx = tokio::time::Instant::now();
+    let mut ping_deadline: Option<tokio::time::Instant> = None;
 
     loop {
         while let Some((pkt, used)) = decode_mqtt_packet(&rx_buf)? {
@@ -509,9 +524,15 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
                 MqttPacket::PingReq => {
                     stream.write_all(&encode_mqtt_packet(&MqttPacket::PingResp)).await?;
                 }
+                MqttPacket::PingResp => {
+                    ping_deadline = None;
+                }
                 _ => {}
             }
         }
+
+        let rx_deadline = last_rx + Duration::from_secs(75);
+        let watchdog_deadline = ping_deadline.map(|p| p.min(rx_deadline)).unwrap_or(rx_deadline);
 
         tokio::select! {
             _ = cancel.cancelled() => {
@@ -519,8 +540,14 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
                 let _ = stream.write_all(&encode_mqtt_packet(&MqttPacket::Disconnect)).await;
                 return Ok(());
             }
+            _ = tokio::time::sleep_until(watchdog_deadline) => {
+                bail!("HA MQTT keepalive/PINGRESP timeout");
+            }
             _ = ping_tick.tick() => {
                 stream.write_all(&encode_mqtt_packet(&MqttPacket::PingReq)).await?;
+                if ping_deadline.is_none() {
+                    ping_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(20));
+                }
             }
             Some(msg) = iot_rx.recv() => {
                 if let Ok(ev) = serde_json::from_slice::<IotNotifyMsg<'_>>(&msg.payload) {
@@ -563,6 +590,7 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
                 if n == 0 {
                     bail!("HA MQTT broker EOF");
                 }
+                last_rx = tokio::time::Instant::now();
                 if rx_buf.len() + n > 512 * 1024 {
                     bail!("HA MQTT rx buffer overflow");
                 }

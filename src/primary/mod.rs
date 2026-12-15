@@ -32,6 +32,16 @@ use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
+const MAX_PRIMARY_MQTT_RX_BYTES: usize = 4 * 1024 * 1024;
+
+async fn stop_task_grace(tok: CancellationToken, mut jh: tokio::task::JoinHandle<()>, grace: Duration) {
+    tok.cancel();
+    if tokio::time::timeout(grace, &mut jh).await.is_err() {
+        jh.abort();
+        let _ = jh.await;
+    }
+}
+
 /// Lazy Primary Hub supervisor: waits silently while Secondary, starts Primary stack on promotion.
 pub async fn run_primary_failover(
     cfg: Arc<RwLock<NativeConfig>>,
@@ -41,24 +51,24 @@ pub async fn run_primary_failover(
     cancel: CancellationToken,
 ) -> Result<()> {
     let mut role_rx = bus.subscribe("local/central/selfRoleChange");
-    let mut primary_tok: Option<CancellationToken> = None;
+    let mut primary_task: Option<(CancellationToken, tokio::task::JoinHandle<()>)> = None;
 
-    let spawn_primary = |parent: &CancellationToken| -> CancellationToken {
+    let spawn_primary = |parent: &CancellationToken| -> (CancellationToken, tokio::task::JoinHandle<()>) {
         let tok = parent.child_token();
         let c2 = tok.clone();
         let cfg_c = Arc::clone(&cfg);
         let bus_c = Arc::clone(&bus);
         let store_c = Arc::clone(&store);
-        tokio::spawn(async move {
+        let jh = tokio::spawn(async move {
             if let Err(e) = run_primary_services(cfg_c, bus_c, store_c, c2).await {
                 tracing::error!(error = %e, "primary services exited with error");
             }
         });
-        tok
+        (tok, jh)
     };
 
     if role_state.get() == ROLE_PRIMARY {
-        primary_tok = Some(spawn_primary(&cancel));
+        primary_task = Some(spawn_primary(&cancel));
     }
 
     loop {
@@ -67,13 +77,13 @@ pub async fn run_primary_failover(
             Some(msg) = role_rx.recv() => {
                 if &*msg.topic == "local/central/selfRoleChange" {
                     let is_primary = role_state.get() == ROLE_PRIMARY;
-                    if is_primary && primary_tok.is_none() {
+                    if is_primary && primary_task.is_none() {
                         tracing::info!("Primary Hub promoted — activating full native Primary suite");
-                        primary_tok = Some(spawn_primary(&cancel));
-                    } else if !is_primary && primary_tok.is_some() {
+                        primary_task = Some(spawn_primary(&cancel));
+                    } else if !is_primary && primary_task.is_some() {
                         tracing::info!("Primary Hub yielded back to Secondary — stopping Primary suite");
-                        if let Some(t) = primary_tok.take() {
-                            t.cancel();
+                        if let Some((t, jh)) = primary_task.take() {
+                            stop_task_grace(t, jh, Duration::from_secs(2)).await;
                         }
                     }
                 }
@@ -81,8 +91,8 @@ pub async fn run_primary_failover(
         }
     }
 
-    if let Some(t) = primary_tok.take() {
-        t.cancel();
+    if let Some((t, jh)) = primary_task.take() {
+        stop_task_grace(t, jh, Duration::from_secs(2)).await;
     }
     Ok(())
 }
@@ -125,24 +135,39 @@ async fn run_primary_services(
     let bus_rpc = Arc::clone(&bus);
     let clients_rpc = Arc::clone(&clients);
     let rpc_tok = cancel.child_token();
+    let rpc_tok_c = rpc_tok.clone();
     let rpc_handle = tokio::spawn(async move {
         let mut sync_seq: u32 = 1;
         loop {
             tokio::select! {
-                _ = rpc_tok.cancelled() => break,
+                _ = rpc_tok_c.cancelled() => break,
                 Some((_req, rep)) = rpc_dev_get.recv() => {
-                    let devs = store_rpc.list_devices().unwrap_or_default();
+                    let st_c = Arc::clone(&store_rpc);
+                    let devs = tokio::task::spawn_blocking(move || st_c.list_devices().unwrap_or_default())
+                        .await
+                        .unwrap_or_default();
                     let _ = rep.send(json!({"result": devs}).to_string().into_bytes());
                 }
                 Some((req, rep)) = rpc_dev_add.recv() => {
-                    if let Ok(d) = serde_json::from_slice::<DeviceRecord>(&req) {
-                        let _ = store_rpc.upsert_device(&d);
+                    let st_c = Arc::clone(&store_rpc);
+                    let req_c = req.clone();
+                    let ok = tokio::task::spawn_blocking(move || {
+                        serde_json::from_slice::<DeviceRecord>(&req_c)
+                            .ok()
+                            .is_some_and(|d| st_c.upsert_device(&d).is_ok())
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if ok {
                         bus_rpc.publish("local/devInfo/devAdd", req);
                     }
                     let _ = rep.send(br#"{"result":"ok"}"#.to_vec());
                 }
                 Some((_req, rep)) = rpc_app_list.recv() => {
-                    let devs = store_rpc.list_devices().unwrap_or_default();
+                    let st_c = Arc::clone(&store_rpc);
+                    let devs = tokio::task::spawn_blocking(move || st_c.list_devices().unwrap_or_default())
+                        .await
+                        .unwrap_or_default();
                     let _ = rep.send(json!({"devList": devs}).to_string().into_bytes());
                 }
                 Some((req, rep)) = rpc_hds_pull.recv() => {
@@ -150,7 +175,11 @@ async fn run_primary_services(
                         .ok()
                         .and_then(|v| v.get("table").and_then(|x| x.as_str()).map(str::to_string))
                         .unwrap_or_else(|| "appMsg".into());
-                    let dump = store_rpc.hot_dump(&tbl).unwrap_or_default();
+                    let st_c = Arc::clone(&store_rpc);
+                    let tbl_c = tbl.clone();
+                    let dump = tokio::task::spawn_blocking(move || st_c.hot_dump(&tbl_c).unwrap_or_default())
+                        .await
+                        .unwrap_or_default();
                     let _ = rep.send(json!({"table": tbl, "items": dump}).to_string().into_bytes());
                 }
                 Some((req, rep)) = rpc_hds_commit.recv() => {
@@ -208,10 +237,11 @@ async fn run_primary_services(
         }
     });
 
+    let auto_tok = cancel.child_token();
     let auto_handle = if enable_auto {
         let st = Arc::clone(&store);
         let b = Arc::clone(&bus);
-        let tok = cancel.child_token();
+        let tok = auto_tok.clone();
         Some(tokio::spawn(async move {
             let _ = automation::run_automation_daemon(st, b, tok).await;
         }))
@@ -221,10 +251,11 @@ async fn run_primary_services(
 
     let fs_store = Arc::clone(&store);
     let fs_tok = cancel.child_token();
+    let fs_tok_c = fs_tok.clone();
     let psk_secret = if miot_key.is_empty() { b"0123456789abcdef".to_vec() } else { miot_key.into_bytes() };
     let fs_handle = if fs_port > 0 {
         Some(tokio::spawn(async move {
-            if let Err(e) = run_primary_filesync_server(fs_port, psk_secret, fs_store, fs_tok).await {
+            if let Err(e) = run_primary_filesync_server(fs_port, psk_secret, fs_store, fs_tok_c).await {
                 tracing::debug!(error = %e, "primary filesync exited");
             }
         }))
@@ -255,12 +286,13 @@ async fn run_primary_services(
         }
     }
 
-    rpc_handle.abort();
+    drop(listener);
+    stop_task_grace(rpc_tok, rpc_handle, Duration::from_millis(500)).await;
     if let Some(h) = auto_handle {
-        h.abort();
+        stop_task_grace(auto_tok, h, Duration::from_millis(500)).await;
     }
     if let Some(h) = fs_handle {
-        h.abort();
+        stop_task_grace(fs_tok, h, Duration::from_millis(500)).await;
     }
     bus.unregister_rpc("local/devInfo/getInfo");
     bus.unregister_rpc("local/devInfo/devAdd");
@@ -324,7 +356,8 @@ async fn handle_primary_mqtt_peer(
                         .unwrap_or_else(|| payload.clone());
 
                     if topic == "master/hotDataSync/secondaryReady" && !peer_did.is_empty() {
-                        if let Ok(all) = store.hot_dump_all_tables() {
+                        let st_c = Arc::clone(&store);
+                        if let Ok(Ok(all)) = tokio::task::spawn_blocking(move || st_c.hot_dump_all_tables()).await {
                             let mut data_map = serde_json::Map::new();
                             for (tbl, kvs) in all {
                                 let mut rep_obj = serde_json::Map::new();
@@ -381,6 +414,9 @@ async fn handle_primary_mqtt_peer(
                 let n = n_res?;
                 if n == 0 {
                     break;
+                }
+                if rx_buf.len() + n > MAX_PRIMARY_MQTT_RX_BYTES {
+                    anyhow::bail!("primary MQTT rx buffer overflow");
                 }
                 rx_buf.extend_from_slice(&tmp[..n]);
             }

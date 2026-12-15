@@ -96,6 +96,9 @@ mod sys {
     const SOL_HCI: c_int = 0;
     const HCI_FILTER_OPT: c_int = 2;
     const POLLIN: c_short = 0x0001;
+    const POLLERR: c_short = 0x0008;
+    const POLLHUP: c_short = 0x0010;
+    const POLLNVAL: c_short = 0x0020;
 
     #[repr(C)]
     struct SockAddrHci {
@@ -147,15 +150,15 @@ mod sys {
         }
     }
 
-    /// Start Linux raw HCI passive LE scan thread (`hci0`). Returns `true` if opened.
+    /// Start Linux raw HCI passive LE scan thread (`hci0`). Returns join handle if opened.
     pub fn spawn_linux_hci_scan(
         adv_tx: mpsc::Sender<(Option<String>, String, u16, i32, Vec<u8>)>,
         cancel: CancellationToken,
-    ) -> bool {
+    ) -> Option<std::thread::JoinHandle<()>> {
         let fd = unsafe { socket(AF_BLUETOOTH, SOCK_RAW, BTPROTO_HCI) };
         if fd < 0 {
             tracing::debug!("Linux HCI socket unavailable (non-fatal)");
-            return false;
+            return None;
         }
         let addr = SockAddrHci {
             hci_family: AF_BLUETOOTH as u16,
@@ -174,7 +177,7 @@ mod sys {
                 close(fd);
             }
             tracing::debug!("Linux HCI hci0 bind unavailable (need CAP_NET_RAW or adapter)");
-            return false;
+            return None;
         }
 
         // Accept HCI Event (0x04), LE Meta Event (0x3E)
@@ -220,7 +223,7 @@ mod sys {
             None
         };
 
-        std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name("xh-linux-hci".into())
             .spawn(move || {
                 let mut buf = [0u8; 512];
@@ -245,9 +248,14 @@ mod sys {
                             }
                             break;
                         }
-                        if (pfds[1].revents & POLLIN) != 0 || cancel.is_cancelled() {
+                        if (pfds[1].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0
+                            || cancel.is_cancelled()
+                        {
                             let mut val = 0u64;
                             let _ = unsafe { read(wake.0, (&mut val as *mut u64).cast::<c_void>(), 8) };
+                            break;
+                        }
+                        if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 {
                             break;
                         }
                         if (pfds[0].revents & POLLIN) == 0 {
@@ -260,7 +268,20 @@ mod sys {
                             events: POLLIN,
                             revents: 0,
                         };
-                        unsafe { poll(&mut pfd, 1, 200) }
+                        let rc = unsafe { poll(&mut pfd, 1, 200) };
+                        if rc < 0 {
+                            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            break;
+                        }
+                        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                            break;
+                        }
+                        if rc == 0 || (pfd.revents & POLLIN) == 0 {
+                            continue;
+                        }
+                        rc
                     };
                     if prc <= 0 {
                         continue;
@@ -287,8 +308,18 @@ mod sys {
                     close(fd);
                 }
                 drop(wake_opt);
-            })
-            .is_ok()
+            }) {
+            Ok(jh) => Some(jh),
+            Err(_) => {
+                unsafe {
+                    let scan_off: [u8; 6] = [0x01, 0x0C, 0x20, 0x02, 0x00, 0x00];
+                    let _ = write(fd, scan_off.as_ptr().cast::<c_void>(), scan_off.len());
+                    close(fd);
+                }
+                drop(wake_opt);
+                None
+            }
+        }
     }
 }
 
@@ -300,8 +331,8 @@ mod sys {
     pub fn spawn_linux_hci_scan(
         _adv_tx: mpsc::Sender<(Option<String>, String, u16, i32, Vec<u8>)>,
         _cancel: CancellationToken,
-    ) -> bool {
-        false
+    ) -> Option<std::thread::JoinHandle<()>> {
+        None
     }
 }
 

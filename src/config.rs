@@ -527,17 +527,19 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     let write_res: Result<()> = (|| {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
         }
         #[cfg(not(unix))]
         let _ = mode;
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
         fs::rename(&tmp, path)?;
         Ok(())
     })();

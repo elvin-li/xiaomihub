@@ -22,7 +22,7 @@ use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering};
@@ -312,17 +312,18 @@ fn sync_write_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut f = std::fs::File::create(path)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    drop(f);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
     }
     #[cfg(not(unix))]
     let _ = mode;
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
     Ok(())
 }
 
@@ -612,22 +613,30 @@ async fn sync_filesync_psk_internal(
         .map_err(|e| anyhow::anyhow!("fileSync recover task panicked: {e}"))??;
 
     let tcp = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect((primary_ip, port))).await??;
-    let mut sess = PskSession::connect(tcp, psk_id, psk, None).await?;
-    sess.write_all_app(br#"{"cmd":"list"}"#).await?;
+    let mut sess = tokio::time::timeout(
+        Duration::from_secs(10),
+        PskSession::connect(tcp, psk_id, psk, None),
+    )
+    .await??;
+    let resp = tokio::time::timeout(Duration::from_secs(30), async {
+        sess.write_all_app(br#"{"cmd":"list"}"#).await?;
 
-    let mut resp = Vec::new();
-    loop {
-        let chunk = tokio::time::timeout(Duration::from_secs(5), sess.read_app_chunk(65536)).await??;
-        if chunk.is_empty() {
-            break;
+        let mut resp = Vec::new();
+        loop {
+            let chunk = tokio::time::timeout(Duration::from_secs(5), sess.read_app_chunk(65536)).await??;
+            if chunk.is_empty() {
+                break;
+            }
+            if resp.len() + chunk.len() > MAX_FILESYNC_WIRE_BYTES {
+                sess.close().await;
+                bail!("fileSync payload exceeds 12 MiB wire limit");
+            }
+            resp.extend_from_slice(&chunk);
         }
-        if resp.len() + chunk.len() > MAX_FILESYNC_WIRE_BYTES {
-            sess.close().await;
-            bail!("fileSync payload exceeds 12 MiB wire limit");
-        }
-        resp.extend_from_slice(&chunk);
-    }
-    sess.close().await;
+        sess.close().await;
+        Ok::<_, anyhow::Error>(resp)
+    })
+    .await??;
 
     let st_apply = store.clone();
     tokio::task::spawn_blocking(move || {
@@ -1214,10 +1223,11 @@ pub async fn run_secondary_hub(
 
     let role_rpc = Arc::clone(&role_state);
     let rpc_tok = cancel.child_token();
-    let rpc_task = tokio::spawn(async move {
+    let rpc_tok_c = rpc_tok.clone();
+    let mut rpc_task = tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = rpc_tok.cancelled() => break,
+                _ = rpc_tok_c.cancelled() => break,
                 Some((_req, rep)) = rpc_status.recv() => {
                     let _ = rep.send(br#"{"version":"v1.1.1","resourceSynced":true}"#.to_vec());
                 }
@@ -1230,7 +1240,7 @@ pub async fn run_secondary_hub(
                 }
                 Some((_req, rep)) = rpc_master.recv() => {
                     let md = role_rpc.master_did.read().unwrap_or_else(|e| e.into_inner()).clone();
-                    let _ = rep.send(format!(r#"{{"did":"{md}"}}"#).into_bytes());
+                    let _ = rep.send(serde_json::to_vec(&serde_json::json!({"did": md})).unwrap_or_default());
                 }
             }
         }
@@ -1246,6 +1256,7 @@ pub async fn run_secondary_hub(
     let mut tracker = FailoverTracker::new(threshold);
     let mut unhealthy_since: Option<Instant> = None;
     let mut abdicate_streak: u32 = 0;
+    let mut tls_cfg_cache: HashMap<String, Arc<rustls::ClientConfig>> = HashMap::new();
 
     if offline || prod_host.trim().is_empty() {
         let prev = role_state.set(ROLE_PRIMARY);
@@ -1303,7 +1314,16 @@ pub async fn run_secondary_hub(
             } else {
                 String::new()
             };
-            let tls_cfg = build_mtls_client_config_with_cn(&ca_pem, &dev_crt, &dev_key, &expected_cn)?;
+            let tls_cfg = if let Some(cached) = tls_cfg_cache.get(&expected_cn) {
+                Arc::clone(cached)
+            } else {
+                let built = build_mtls_client_config_with_cn(&ca_pem, &dev_crt, &dev_key, &expected_cn)?;
+                if tls_cfg_cache.len() >= 16 {
+                    tls_cfg_cache.clear();
+                }
+                tls_cfg_cache.insert(expected_cn, Arc::clone(&built));
+                built
+            };
             let connector = TlsConnector::from(tls_cfg);
 
             let client_id = if !did.trim().is_empty() {
@@ -1397,7 +1417,11 @@ pub async fn run_secondary_hub(
         }
     }
 
-    rpc_task.abort();
+    rpc_tok.cancel();
+    if tokio::time::timeout(Duration::from_millis(300), &mut rpc_task).await.is_err() {
+        rpc_task.abort();
+        let _ = rpc_task.await;
+    }
     bus.unregister_rpc("local/central/getServiceStatus");
     bus.unregister_rpc("local/central/getServiceReady");
     bus.unregister_rpc("local/central/getRole");
@@ -1540,19 +1564,24 @@ async fn connect_and_sync_once(
                     };
 
                     if topic.ends_with("/hotDataSync/sync2") || topic_matches("remote/hotDataSync/#", &topic) {
-                        match serde_json::from_slice::<Value>(&json_bytes) {
-                            Ok(obj) => match apply_hotdata_delta(store, &obj) {
-                                Ok(n) => {
-                                    let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-                                    role_state.last_sync_ts.store(ts, Ordering::Relaxed);
-                                    tracing::debug!(topic = %topic, applied = n, "applied Primary hotDataSync delta");
-                                }
-                                Err(e) => {
-                                    tracing::warn!(topic = %topic, error = %e, "hotDataSync apply failed; preserving previous snapshot");
-                                }
-                            },
+                        let st_c = Arc::clone(store);
+                        let jb = json_bytes.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            let obj: Value = serde_json::from_slice(&jb)?;
+                            apply_hotdata_delta(&st_c, &obj)
+                        })
+                        .await
+                        {
+                            Ok(Ok(n)) => {
+                                let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+                                role_state.last_sync_ts.store(ts, Ordering::Relaxed);
+                                tracing::debug!(topic = %topic, applied = n, "applied Primary hotDataSync delta");
+                            }
+                            Ok(Err(e)) => {
+                                tracing::warn!(topic = %topic, error = %e, "hotDataSync apply failed; preserving previous snapshot");
+                            }
                             Err(e) => {
-                                tracing::warn!(topic = %topic, error = %e, "hotDataSync payload JSON parse failed; preserving previous snapshot");
+                                tracing::warn!(topic = %topic, error = %e, "hotDataSync apply task panicked");
                             }
                         }
                     } else if topic_matches("remote/fileSync/#", &topic) && filesync_port > 0 {

@@ -48,12 +48,13 @@ pub async fn run_cloud_ot(
 
     // Spawn local UDP :54321 responder when configured
     let lan_tok = cancel.child_token();
+    let lan_tok_c = lan_tok.clone();
     let model_lan = model.clone();
     let did_lan = did_str.clone();
     let tok_lan = token_str.clone();
     let lan_handle = if lan_port > 0 {
         Some(tokio::spawn(async move {
-            if let Err(e) = run_lan_miio_udp(lan_port, did_lan, tok_lan, model_lan, lan_ip, lan_tok).await {
+            if let Err(e) = run_lan_miio_udp(lan_port, did_lan, tok_lan, model_lan, lan_ip, lan_tok_c).await {
                 tracing::debug!(error = %e, "lan miio udp exited");
             }
         }))
@@ -161,8 +162,12 @@ pub async fn run_cloud_ot(
     }
 
     role_state.cloud_connected.store(false, Ordering::Relaxed);
-    if let Some(h) = lan_handle {
-        h.abort();
+    lan_tok.cancel();
+    if let Some(mut h) = lan_handle {
+        if tokio::time::timeout(Duration::from_millis(500), &mut h).await.is_err() {
+            h.abort();
+            let _ = h.await;
+        }
     }
     Ok(())
 }
@@ -345,8 +350,15 @@ async fn run_ots_session(
             }
             Some(up) = up_rx.recv() => {
                 if logged_in && !up.topic.starts_with("local/ot/cloudStatus") && !up.topic.starts_with("local/ot/rpcDown") {
-                    sess.write_all_app(&encode_ots_frame(seq, OTS_MSG_RPC_UP, &up.payload)?).await?;
-                    seq = seq.wrapping_add(1);
+                    match encode_ots_frame(seq, OTS_MSG_RPC_UP, &up.payload) {
+                        Ok(frame) => {
+                            sess.write_all_app(&frame).await?;
+                            seq = seq.wrapping_add(1);
+                        }
+                        Err(e) => {
+                            tracing::warn!(topic = %up.topic, bytes = up.payload.len(), error = %e, "dropping oversized Cloud OT upstream frame");
+                        }
+                    }
                 }
             }
             _ = kplv_tick.tick() => {

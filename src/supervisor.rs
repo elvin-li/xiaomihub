@@ -331,7 +331,9 @@ async fn run_with_backoff(
             }
         }
 
-        let jitter = rand::random::<u64>() % (backoff_ms / 4 + 1);
+        let mut rb = [0u8; 8];
+        crate::crypto::random_bytes(&mut rb);
+        let jitter = u64::from_le_bytes(rb) % (backoff_ms / 4 + 1);
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = tokio::time::sleep(Duration::from_millis(backoff_ms + jitter)) => {}

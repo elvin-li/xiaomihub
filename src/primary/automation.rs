@@ -116,6 +116,7 @@ pub fn load_graphs_from_dir(dir: &Path) -> Vec<AutomationGraph> {
 }
 
 const MAX_PROPAGATE_DEPTH: usize = 64;
+const MAX_PENDING_TIMERS: usize = 4096;
 
 #[derive(Debug, Clone)]
 struct PendingTimer {
@@ -492,14 +493,18 @@ impl AutomationEngine {
                         .iter()
                         .any(|t| t.graph_id == graph_id && t.node_id == node.id && t.kind == "duration");
                     if !already_armed {
-                        timers.push(PendingTimer {
-                            fire_at: now_unix_secs.saturating_add(wait_s),
-                            graph_id: graph_id.to_string(),
-                            node_id: node.id.clone(),
-                            kind: "duration",
-                            out_edges: cn.next_edges.clone(),
-                            val,
-                        });
+                        if timers.len() >= MAX_PENDING_TIMERS {
+                            tracing::warn!(limit = MAX_PENDING_TIMERS, "pending_timers cap reached; dropping duration timer");
+                        } else {
+                            timers.push(PendingTimer {
+                                fire_at: now_unix_secs.saturating_add(wait_s),
+                                graph_id: graph_id.to_string(),
+                                node_id: node.id.clone(),
+                                kind: "duration",
+                                out_edges: cn.next_edges.clone(),
+                                val,
+                            });
+                        }
                     }
                 }
             }
@@ -510,14 +515,19 @@ impl AutomationEngine {
                         self.propagate(ig, next_e, val.clone(), now_unix_secs, actions, depth + 1);
                     }
                 } else if !cn.next_edges.is_empty() {
-                    self.pending_timers.write().unwrap_or_else(|e| e.into_inner()).push(PendingTimer {
-                        fire_at: now_unix_secs.saturating_add(wait_s),
-                        graph_id: graph_id.to_string(),
-                        node_id: node.id.clone(),
-                        kind: "delay",
-                        out_edges: cn.next_edges.clone(),
-                        val,
-                    });
+                    let mut timers = self.pending_timers.write().unwrap_or_else(|e| e.into_inner());
+                    if timers.len() >= MAX_PENDING_TIMERS {
+                        tracing::warn!(limit = MAX_PENDING_TIMERS, "pending_timers cap reached; dropping delay timer");
+                    } else {
+                        timers.push(PendingTimer {
+                            fire_at: now_unix_secs.saturating_add(wait_s),
+                            graph_id: graph_id.to_string(),
+                            node_id: node.id.clone(),
+                            kind: "delay",
+                            out_edges: cn.next_edges.clone(),
+                            val,
+                        });
+                    }
                 }
             }
             "legacyRPC" => {
@@ -620,8 +630,16 @@ pub fn eval_number_logic(props: &Value, val: &Value) -> bool {
             let hi = v1.max(v2);
             val.as_f64().map(|x| x >= lo && x <= hi).unwrap_or(false)
         }
-        "eq" => val.as_f64() == props.get("v1").and_then(|v| v.as_f64()),
-        "ne" => val.as_f64() != props.get("v1").and_then(|v| v.as_f64()),
+        "eq" => val
+            .as_f64()
+            .zip(props.get("v1").and_then(|v| v.as_f64()))
+            .map(|(a, b)| a == b)
+            .unwrap_or(false),
+        "ne" => val
+            .as_f64()
+            .zip(props.get("v1").and_then(|v| v.as_f64()))
+            .map(|(a, b)| a != b)
+            .unwrap_or(false),
         "gt" => val.as_f64().zip(props.get("v1").and_then(|v| v.as_f64())).map(|(a, b)| a > b).unwrap_or(false),
         "lt" => val.as_f64().zip(props.get("v1").and_then(|v| v.as_f64())).map(|(a, b)| a < b).unwrap_or(false),
         _ => false,
@@ -936,5 +954,28 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].1["method"], "done");
         assert_eq!(eng.next_deadline_unix_secs(), None);
+    }
+
+    #[test]
+    fn number_logic_none_eq_is_false_and_pending_timers_capped() {
+        assert!(!eval_number_logic(&json!({"operator": "eq"}), &Value::Null));
+        assert!(!eval_number_logic(&json!({"operator": "eq", "v1": 5}), &Value::Null));
+        assert!(!eval_number_logic(&json!({"operator": "ne"}), &Value::Null));
+        assert!(eval_number_logic(&json!({"operator": "eq", "v1": 5}), &json!(5)));
+
+        let g: AutomationGraph = serde_json::from_value(json!({
+            "id": "g_cap",
+            "nodes": [
+                {"id": "p", "type": "property", "props": {"did": "d1", "siid": 2, "piid": 1}, "outputs": {"output": ["dly.in"]}},
+                {"id": "dly", "type": "delay", "props": {"delay": 60}, "outputs": {"next": ["rpc.in"]}},
+                {"id": "rpc", "type": "legacyRPC", "props": {"method": "noop"}}
+            ]
+        }))
+        .unwrap();
+        let eng = AutomationEngine::new(vec![g]);
+        for _ in 0..(MAX_PENDING_TIMERS + 50) {
+            let _ = eng.on_property_change("d1", 2, 1, &Value::Bool(true), 100);
+        }
+        assert_eq!(eng.pending_timer_count(), MAX_PENDING_TIMERS);
     }
 }

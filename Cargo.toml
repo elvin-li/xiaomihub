@@ -9,34 +9,32 @@ description = "Ultra-lean single-binary native Xiaomi Central Hub standby, prima
 anyhow = "1"
 base64 = "0.22"
 bytes = "1.11"
-clap = { version = "4", features = ["derive", "env"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 hex = "0.4"
 http-body-util = "0.1"
 hyper = { version = "1.9", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-mesh-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "01d0566a86f0e9646f37c96fd6bb702b14aa70d0" }
-protocols-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "01d0566a86f0e9646f37c96fd6bb702b14aa70d0", features = ["http-tls", "esphome-proxy", "xiaomi-qr"] }
-rand = "0.8"
+mesh-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "e3aa8f34fb8eec377513c0c817cd8dd6d05ed093", default-features = false, features = ["crypto", "mibeacon", "mesh-pdu", "esphome"] }
+protocols-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "e3aa8f34fb8eec377513c0c817cd8dd6d05ed093", default-features = false, features = ["cloud-ot", "tls-psk", "wire-mips", "wire-mqtt", "wire-link", "json", "http-tls", "esphome-proxy", "xiaomi-qr"] }
 rcgen = "0.13"
 ring = "0.17"
 rusqlite = { version = "0.32", features = ["bundled"] }
 sha1 = "0.10"
-rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
-rustls-pki-types = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 socket2 = "0.6"
 tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "0.7" }
 toml = "0.9"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "smallvec"] }
 
 [build-dependencies]
 cc = "1"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 
 [profile.release]
 opt-level = "z"
@@ -48,28 +46,13 @@ panic = "unwind"
 [profile.release.package.mesh-core]
 opt-level = 3
 
-[profile.release.package.protocols-core]
-opt-level = 3
-
 [profile.release.package.aes]
-opt-level = 3
-
-[profile.release.package.aes-gcm]
 opt-level = 3
 
 [profile.release.package.sha2]
 opt-level = 3
 
-[profile.release.package.sha1]
-opt-level = 3
-
 [profile.release.package.ring]
-opt-level = 3
-
-[profile.release.package.serde_json]
-opt-level = 3
-
-[profile.release.package.zlib-rs]
 opt-level = 3
 
 [profile.release.package.rustc-hash]

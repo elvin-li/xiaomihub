@@ -15,9 +15,10 @@ use crate::secondary::HubRoleState;
 use crate::store::HubStore;
 use crate::supervisor::Supervisor;
 use anyhow::{bail, Result};
+use flate2::read::GzDecoder;
 use geek_ui::GeekUiState;
 use ha_mqtt::HaMqttStats;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -25,6 +26,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use offline_qr::OfflineQrStore;
 use serde_json::json;
+use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
@@ -34,7 +36,7 @@ use tokio_util::sync::CancellationToken;
 use unihome_link::UniHomeLinkHub;
 
 const MAX_HTTP_BODY: usize = 256 * 1024;
-const IDENTITY_HTML: &str = include_str!("console.html");
+const IDENTITY_HTML_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/console.html.gz"));
 
 /// Run UniHome Link v1 (`link-tcp` `:18089` & `link.sock`).
 pub async fn run_unihome_link(
@@ -238,10 +240,38 @@ async fn handle_http(
     };
 
     if method == Method::GET && api == "identity" && !via_luci {
-        return Ok(luci_api::html_resp_bytes(
-            StatusCode::OK,
-            IDENTITY_HTML.as_bytes(),
-        ));
+        let wants_gzip = headers
+            .get("accept-encoding")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_ascii_lowercase().contains("gzip"))
+            .unwrap_or(false);
+        if wants_gzip {
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/html; charset=utf-8")
+                .header("content-encoding", "gzip")
+                .header("vary", "Accept-Encoding")
+                .header("cache-control", "no-store")
+                .header("x-content-type-options", "nosniff")
+                .body(Full::new(Bytes::from_static(IDENTITY_HTML_GZ)))
+                .unwrap());
+        }
+        let mut dec = GzDecoder::new(IDENTITY_HTML_GZ);
+        let mut plain = Vec::with_capacity(68 * 1024);
+        if dec.read_to_end(&mut plain).is_err() {
+            return Ok(json_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"error": "console decompress failed"}),
+            ));
+        }
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/html; charset=utf-8")
+            .header("vary", "Accept-Encoding")
+            .header("cache-control", "no-store")
+            .header("x-content-type-options", "nosniff")
+            .body(Full::new(Bytes::from(plain)))
+            .unwrap());
     }
 
     if method == Method::GET && api == "api/xqsystem/init_info" {
@@ -272,8 +302,12 @@ async fn handle_http(
         let modules = supervisor.snapshot();
         let master_did = role_state.master_did.read().unwrap_or_else(|e| e.into_inner()).clone();
         let master_ip = role_state.master_ip.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let dev_count = store.device_count().unwrap_or(0);
-        let hot_counts = store.hot_table_counts();
+        let st_c = Arc::clone(&store);
+        let (dev_count, hot_counts) = tokio::task::spawn_blocking(move || {
+            (st_c.device_count().unwrap_or(0), st_c.hot_table_counts())
+        })
+        .await
+        .unwrap_or_default();
 
         let body = json!({
             "role": role_state.get(),
@@ -342,37 +376,36 @@ async fn handle_http(
         }
         drop(thr);
 
-        let body_bytes = match req.into_body().collect().await {
+        let body_bytes = match Limited::new(req.into_body(), MAX_HTTP_BODY).collect().await {
             Ok(c) => c.to_bytes(),
+            Err(e) if e.is::<LengthLimitError>() => {
+                return Ok(json_resp(StatusCode::PAYLOAD_TOO_LARGE, &json!({"error": "too large"})));
+            }
             Err(_) => return Ok(json_resp(StatusCode::BAD_REQUEST, &json!({"error": "bad body"}))),
         };
-        if body_bytes.len() > MAX_HTTP_BODY {
-            return Ok(json_resp(StatusCode::PAYLOAD_TOO_LARGE, &json!({"error": "too large"})));
-        }
         let Ok(flags) = serde_json::from_slice::<crate::config::FeatureFlags>(&body_bytes) else {
             return Ok(json_resp(StatusCode::BAD_REQUEST, &json!({"error": "invalid features JSON"})));
         };
-        {
+        let snapshot_cfg = {
             let mut g = cfg.write().unwrap_or_else(|e| e.into_inner());
             g.features = flags.clone();
-            let _ = g.save_atomic(&config_path);
-        }
+            g.clone()
+        };
+        let cp = config_path.clone();
+        let _ = tokio::task::spawn_blocking(move || snapshot_cfg.save_atomic(&cp)).await;
         supervisor.reconcile(&flags).await;
         ble_stats.notify_cfg_changed();
         return Ok(json_resp(StatusCode::OK, &json!({"ok": true, "features": flags})));
     }
 
     let raw_body = if method == Method::POST {
-        match req.into_body().collect().await {
-            Ok(c) => {
-                let b = c.to_bytes();
-                if b.len() > luci_api::MAX_LUCI_BODY {
-                    return Ok(luci_api::json_resp_val(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        &json!({"code": 413, "error": "request body too large"}),
-                    ));
-                }
-                b
+        match Limited::new(req.into_body(), luci_api::MAX_LUCI_BODY).collect().await {
+            Ok(c) => c.to_bytes(),
+            Err(e) if e.is::<LengthLimitError>() => {
+                return Ok(luci_api::json_resp_val(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    &json!({"code": 413, "error": "request body too large"}),
+                ));
             }
             Err(_) => {
                 return Ok(luci_api::json_resp_val(

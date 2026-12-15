@@ -36,6 +36,8 @@ typedef struct {
 } PendingTask;
 
 static pthread_t g_thread;
+static int g_thread_valid = 0;
+static pthread_mutex_t g_life_mu = PTHREAD_MUTEX_INITIALIZER;
 static atomic_int g_running = 0;
 static atomic_int g_stop = 0;
 
@@ -288,15 +290,56 @@ static void *dnssd_worker(void *arg) {
         }
 
         int r = poll(pfds, (nfds_t)n, timeout_ms);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
         if (r > 0) {
-            if (wake_pfd_idx >= 0 && (pfds[wake_pfd_idx].revents & POLLIN)) {
-                uint8_t drain[64];
-                while (read(wake_rfd, drain, sizeof(drain)) > 0) {}
-            }
-            for (int i = 0; i < n; i++) {
-                if (refs[i] && (pfds[i].revents & POLLIN)) {
-                    DNSServiceProcessResult(refs[i]);
+            if (wake_pfd_idx >= 0) {
+                short wrev = pfds[wake_pfd_idx].revents;
+                if (wrev & (POLLERR | POLLHUP | POLLNVAL)) {
+                    break;
                 }
+                if (wrev & POLLIN) {
+                    uint8_t drain[64];
+                    while (read(wake_rfd, drain, sizeof(drain)) > 0) {}
+                }
+            }
+            int fatal_main = 0;
+            for (int i = 0; i < n; i++) {
+                if (!refs[i]) continue;
+                short rev = pfds[i].revents;
+                int is_main = (refs[i] == reg_ref || refs[i] == browse_ref);
+                if (rev & POLLIN) {
+                    if (DNSServiceProcessResult(refs[i]) != kDNSServiceErr_NoError) {
+                        if (is_main) {
+                            fatal_main = 1;
+                            break;
+                        }
+                        for (int k = g_task_cnt - 1; k >= 0; k--) {
+                            if (g_tasks[k].ref == refs[i]) {
+                                drop_task(k);
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if (rev & (POLLERR | POLLHUP | POLLNVAL)) {
+                    if (is_main) {
+                        fatal_main = 1;
+                        break;
+                    }
+                    for (int k = g_task_cnt - 1; k >= 0; k--) {
+                        if (g_tasks[k].ref == refs[i]) {
+                            drop_task(k);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (fatal_main) {
+                break;
             }
         }
         if (g_task_cnt > 0) {
@@ -326,8 +369,14 @@ int32_t xh_dnssd_start(
     uint16_t txt_len,
     xh_dnssd_peer_fn on_peer
 ) {
-    if (atomic_load(&g_running)) {
-        return 0;
+    pthread_mutex_lock(&g_life_mu);
+    if (g_thread_valid) {
+        if (atomic_load(&g_running)) {
+            pthread_mutex_unlock(&g_life_mu);
+            return 0;
+        }
+        pthread_join(g_thread, NULL);
+        g_thread_valid = 0;
     }
     int fds[2] = {-1, -1};
     if (pipe(fds) == 0) {
@@ -356,9 +405,11 @@ int32_t xh_dnssd_start(
     if (pthread_create(&g_thread, NULL, dnssd_worker, NULL) != 0) {
         close_wake_pipe();
         atomic_store(&g_running, 0);
+        pthread_mutex_unlock(&g_life_mu);
         return -1;
     }
-    pthread_detach(g_thread);
+    g_thread_valid = 1;
+    pthread_mutex_unlock(&g_life_mu);
     return 0;
 }
 
@@ -372,6 +423,12 @@ void xh_dnssd_update_txt(const uint8_t *txt, uint16_t txt_len) {
 }
 
 void xh_dnssd_stop(void) {
+    pthread_mutex_lock(&g_life_mu);
     atomic_store(&g_stop, 1);
     wake_worker();
+    if (g_thread_valid) {
+        pthread_join(g_thread, NULL);
+        g_thread_valid = 0;
+    }
+    pthread_mutex_unlock(&g_life_mu);
 }

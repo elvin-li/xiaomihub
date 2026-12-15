@@ -4,7 +4,6 @@
 pub use protocols_core::esphome_proxy as esphome;
 pub mod linux_hci;
 pub mod macos_cb;
-pub mod mesh_provision;
 pub mod mesh_proxy;
 pub mod mibeacon;
 
@@ -380,6 +379,54 @@ impl MeshSeqStore {
         Ok(())
     }
 
+    pub async fn sync_iv_index_async(&mut self, new_iv: u32) -> Result<()> {
+        if let Some(ref reason) = self.corrupted {
+            bail!("mesh_seq store corrupted ({reason}); refusing IV sync overwrite");
+        }
+        if new_iv <= self.iv_index {
+            return Ok(());
+        }
+        let next_end = MESH_SEQ_BLOCK.min(MESH_SEQ_MAX + 1);
+        let bytes = json!({"seq": next_end, "iv_index": new_iv}).to_string();
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || atomic_write_bytes(&path, bytes.as_bytes(), 0o600))
+            .await
+            .map_err(|e| anyhow::anyhow!("mesh_seq IV write task panicked: {e}"))??;
+        self.iv_index = new_iv;
+        self.next_seq = 1;
+        self.persisted_end = next_end;
+        Ok(())
+    }
+
+    pub async fn ensure_headroom_async(&mut self, count: u32) -> Result<()> {
+        if let Some(ref reason) = self.corrupted {
+            bail!("mesh_seq store corrupted ({reason}); allocation paused pending trusted recovery");
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let end = (self.next_seq as u64) + (count as u64);
+        if end > (MESH_SEQ_MAX as u64) + 1 {
+            return Ok(());
+        }
+        let end_u32 = end as u32;
+        if end_u32 > self.persisted_end {
+            let need = end_u32 - self.persisted_end;
+            let blocks = need.div_ceil(MESH_SEQ_BLOCK);
+            let new_end = self
+                .persisted_end
+                .saturating_add(blocks.saturating_mul(MESH_SEQ_BLOCK))
+                .min(MESH_SEQ_MAX + 1);
+            let bytes = json!({"seq": new_end, "iv_index": self.iv_index}).to_string();
+            let path = self.path.clone();
+            tokio::task::spawn_blocking(move || atomic_write_bytes(&path, bytes.as_bytes(), 0o600))
+                .await
+                .map_err(|e| anyhow::anyhow!("mesh_seq block write task panicked: {e}"))??;
+            self.persisted_end = new_end;
+        }
+        Ok(())
+    }
+
     pub fn reserve(&mut self, count: u32) -> Result<u32> {
         if let Some(ref reason) = self.corrupted {
             bail!("mesh_seq store corrupted ({reason}); allocation paused pending trusted recovery");
@@ -445,68 +492,72 @@ pub async fn run_ble_engine(
             g.ble.mode.clone(),
         )
     };
-    let (mesh_rssi_min, mesh_reconn_s, mesh_filter, mesh_prov_enabled) = {
-        let mut rssi = -85i32;
-        let mut reconn = 30u64;
-        let mut filt = String::new();
-        let mut prov = false;
-        if let Ok(raw) = std::fs::read_to_string(data_dir.join("local/ble-gateway.json")) {
-            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                if let Some(n) = v.get("mesh_proxy_rssi_min").and_then(|x| x.as_i64()) {
-                    rssi = n as i32;
-                }
-                if let Some(n) = v.get("mesh_reconnect_s").and_then(|x| x.as_u64()) {
-                    reconn = n;
-                }
-                if let Some(s) = v.get("mesh_proxy_filter").and_then(|x| x.as_str()) {
-                    filt = s.to_string();
-                }
-                if let Some(b) = v.get("mesh_prov_enabled").and_then(|x| x.as_bool()) {
-                    prov = b;
-                }
-            }
-        }
-        (rssi, reconn, filt, prov)
-    };
-
-    // Index authorized BLE beaconkeys by 48-bit MAC integer with pre-expanded AES-128 key schedule
-    let mut authed_by_mac: HashMap<u64, AuthedBle> = HashMap::new();
-    let mut replay_window = MiBeaconReplayWindow::new();
-    if let Ok(okeys) = store.load_offline_keys() {
-        for b in okeys.all_ble_devices() {
-            if let Some(key) = parse_beaconkey_hex(&b.beaconkey) {
-                if let Some(mac_u64) = parse_mac_u64(&b.mac) {
-                    if !b.did.is_empty() {
-                        let expanded = expand_legacy_beaconkey(&key, false).unwrap_or_else(|_| key.clone());
-                        let cipher = <[u8; 16]>::try_from(expanded.as_slice())
-                            .ok()
-                            .map(|k| Aes128Enc::new((&k).into()));
-                        let notify_topic = format!("local/appMsg/notify/iot/{}", b.did);
-                        authed_by_mac.insert(
-                            mac_u64,
-                            AuthedBle {
-                                did: b.did.clone(),
-                                pdid: b.pdid,
-                                key,
-                                cipher,
-                                notify_topic,
-                            },
-                        );
-                        replay_window.pin_device(mac_u64);
+    let dd_c = data_dir.clone();
+    let st_c = Arc::clone(&store);
+    let ((mesh_rssi_min, mesh_reconn_s, mesh_filter, mesh_prov_enabled), (authed_by_mac, mut replay_window)) =
+        tokio::task::spawn_blocking(move || {
+            let mut rssi = -85i32;
+            let mut reconn = 30u64;
+            let mut filt = String::new();
+            let mut prov = false;
+            if let Ok(raw) = std::fs::read_to_string(dd_c.join("local/ble-gateway.json")) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(n) = v.get("mesh_proxy_rssi_min").and_then(|x| x.as_i64()) {
+                        rssi = n as i32;
+                    }
+                    if let Some(n) = v.get("mesh_reconnect_s").and_then(|x| x.as_u64()) {
+                        reconn = n;
+                    }
+                    if let Some(s) = v.get("mesh_proxy_filter").and_then(|x| x.as_str()) {
+                        filt = s.to_string();
+                    }
+                    if let Some(b) = v.get("mesh_prov_enabled").and_then(|x| x.as_bool()) {
+                        prov = b;
                     }
                 }
             }
-        }
-    }
+            let mut authed: HashMap<u64, AuthedBle> = HashMap::new();
+            let mut rw = MiBeaconReplayWindow::new();
+            if let Ok(okeys) = st_c.load_offline_keys() {
+                for b in okeys.all_ble_devices() {
+                    if let Some(key) = parse_beaconkey_hex(&b.beaconkey) {
+                        if let Some(mac_u64) = parse_mac_u64(&b.mac) {
+                            if !b.did.is_empty() {
+                                let expanded = expand_legacy_beaconkey(&key, false).unwrap_or_else(|_| key.clone());
+                                let cipher = <[u8; 16]>::try_from(expanded.as_slice())
+                                    .ok()
+                                    .map(|k| Aes128Enc::new((&k).into()));
+                                let notify_topic = format!("local/appMsg/notify/iot/{}", b.did);
+                                authed.insert(
+                                    mac_u64,
+                                    AuthedBle {
+                                        did: b.did.clone(),
+                                        pdid: b.pdid,
+                                        key,
+                                        cipher,
+                                        notify_topic,
+                                    },
+                                );
+                                rw.pin_device(mac_u64);
+                            }
+                        }
+                    }
+                }
+            }
+            ((rssi, reconn, filt, prov), (authed, rw))
+        })
+        .await
+        .unwrap_or_else(|_| ((-85, 30, String::new(), false), (HashMap::new(), MiBeaconReplayWindow::new())));
     ble_stats.authed_devices.store(authed_by_mac.len(), Ordering::Relaxed);
     tracing::info!(authed_ble = authed_by_mac.len(), esphome_nodes = nodes.len(), ble_mesh = ble_mesh_enabled, "BLE engine armed");
 
+    let engine_tok = cancel.child_token();
     let (adv_tx, mut adv_rx) = tokio::sync::mpsc::channel::<(Option<String>, String, u16, i32, Vec<u8>)>(512);
     let esphome_pool = EsphomeProxyPool::new();
 
     let (mut mesh_adv_tx, mut mesh_tok, mut mesh_handle) = if ble_mesh_enabled {
         let (mtx, mrx) = tokio::sync::mpsc::channel::<MeshAdvCandidate>(256);
-        let tok = cancel.child_token();
+        let tok = engine_tok.child_token();
         let mh = tokio::spawn(run_mesh_proxy_manager(
             data_dir.clone(),
             Arc::clone(&bus),
@@ -534,12 +585,14 @@ pub async fn run_ble_engine(
 
     // Optional macOS CoreBluetooth / Linux raw HCI host radio scanner (passive local RF)
     let want_cb = host_ble_enabled || (ble_gw_enabled && cfg!(target_os = "macos"));
+    let mut hci_handle: Option<std::thread::JoinHandle<()>> = None;
     let mut host_scanning = false;
     if want_cb && cfg!(target_os = "macos") {
         macos_cb::start_scan(adv_tx.clone());
         host_scanning = true;
     } else if host_ble_enabled && cfg!(target_os = "linux") {
-        host_scanning = linux_hci::spawn_linux_hci_scan(adv_tx.clone(), cancel.child_token());
+        hci_handle = linux_hci::spawn_linux_hci_scan(adv_tx.clone(), engine_tok.child_token());
+        host_scanning = hci_handle.is_some();
     }
     ble_stats.scanning.store(host_scanning, Ordering::Relaxed);
 
@@ -548,7 +601,7 @@ pub async fn run_ble_engine(
     if esphome_enabled {
         let specs = load_esphome_specs(&data_dir, &nodes);
         for spec in specs {
-            let tok = cancel.child_token();
+            let tok = engine_tok.child_token();
             let atx = adv_tx.clone();
             let pool = Arc::clone(&esphome_pool);
             let stats = Arc::clone(&ble_stats);
@@ -606,74 +659,59 @@ pub async fn run_ble_engine(
     }
 
     let mut cmd_rx = bus.register_rpc("local/ble/meshWrite");
-    let mut mode_c = ble_mode.clone();
     let role_c = Arc::clone(&role_state);
     let engine_start = Instant::now();
     let mut cfg_rx = ble_stats.subscribe_cfg();
 
     loop {
-        let sync_live_mesh = |cfg: &Arc<RwLock<NativeConfig>>,
-                              ble_mesh_enabled: &mut bool,
-                              mode_c: &mut String,
-                              mesh_adv_tx: &mut Option<tokio::sync::mpsc::Sender<MeshAdvCandidate>>,
-                              mesh_tok: &mut Option<CancellationToken>,
-                              mesh_handle: &mut Option<tokio::task::JoinHandle<()>>| {
-            let (live_mesh, live_mode) = {
-                let g = cfg.read().unwrap_or_else(|e| e.into_inner());
-                (g.features.ble_mesh, g.ble.mode.clone())
-            };
-            *mode_c = live_mode.clone();
-            if live_mesh != *ble_mesh_enabled {
-                *ble_mesh_enabled = live_mesh;
-                if live_mesh {
-                    let (mtx, mrx) = tokio::sync::mpsc::channel::<MeshAdvCandidate>(256);
-                    let tok = cancel.child_token();
-                    let mh = tokio::spawn(run_mesh_proxy_manager(
-                        data_dir.clone(),
-                        Arc::clone(&bus),
-                        Arc::clone(&store),
-                        Arc::clone(&role_state),
-                        Arc::clone(&link_hub),
-                        Arc::clone(&ble_stats),
-                        Arc::clone(&esphome_pool),
-                        Arc::clone(&mesh_cmd_bus),
-                        mrx,
-                        live_mode,
-                        mesh_rssi_min,
-                        mesh_reconn_s,
-                        mesh_filter.clone(),
-                        mesh_prov_enabled,
-                        tok.clone(),
-                    ));
-                    *mesh_adv_tx = Some(mtx);
-                    *mesh_tok = Some(tok);
-                    *mesh_handle = Some(mh);
-                } else {
-                    *mesh_adv_tx = None;
-                    if let Some(t) = mesh_tok.take() {
-                        t.cancel();
-                    }
-                    if let Some(h) = mesh_handle.take() {
-                        h.abort();
-                    }
-                    mesh_cmd_bus.attach(None);
-                    ble_stats.mesh_proxy_connected.store(false, Ordering::Relaxed);
-                    ble_stats.mesh_keys_ready.store(false, Ordering::Relaxed);
-                }
-            }
-        };
-
         tokio::select! {
             _ = cancel.cancelled() => break,
             Ok(()) = cfg_rx.changed() => {
-                sync_live_mesh(
-                    &cfg,
-                    &mut ble_mesh_enabled,
-                    &mut mode_c,
-                    &mut mesh_adv_tx,
-                    &mut mesh_tok,
-                    &mut mesh_handle,
-                );
+                let (live_mesh, live_mode) = {
+                    let g = cfg.read().unwrap_or_else(|e| e.into_inner());
+                    (g.features.ble_mesh, g.ble.mode.clone())
+                };
+                if live_mesh != ble_mesh_enabled {
+                    ble_mesh_enabled = live_mesh;
+                    if live_mesh {
+                        let (mtx, mrx) = tokio::sync::mpsc::channel::<MeshAdvCandidate>(256);
+                        let tok = engine_tok.child_token();
+                        let mh = tokio::spawn(run_mesh_proxy_manager(
+                            data_dir.clone(),
+                            Arc::clone(&bus),
+                            Arc::clone(&store),
+                            Arc::clone(&role_state),
+                            Arc::clone(&link_hub),
+                            Arc::clone(&ble_stats),
+                            Arc::clone(&esphome_pool),
+                            Arc::clone(&mesh_cmd_bus),
+                            mrx,
+                            live_mode,
+                            mesh_rssi_min,
+                            mesh_reconn_s,
+                            mesh_filter.clone(),
+                            mesh_prov_enabled,
+                            tok.clone(),
+                        ));
+                        mesh_adv_tx = Some(mtx);
+                        mesh_tok = Some(tok);
+                        mesh_handle = Some(mh);
+                    } else {
+                        mesh_adv_tx = None;
+                        if let Some(t) = mesh_tok.take() {
+                            t.cancel();
+                        }
+                        if let Some(mut h) = mesh_handle.take() {
+                            if tokio::time::timeout(Duration::from_millis(500), &mut h).await.is_err() {
+                                h.abort();
+                                let _ = h.await;
+                            }
+                        }
+                        mesh_cmd_bus.attach(None);
+                        ble_stats.mesh_proxy_connected.store(false, Ordering::Relaxed);
+                        ble_stats.mesh_keys_ready.store(false, Ordering::Relaxed);
+                    }
+                }
             }
             Some((fb_mac, lname, uuid16, rssi, payload)) = adv_rx.recv() => {
                 ble_stats.frames_rx.fetch_add(1, Ordering::Relaxed);
@@ -752,14 +790,51 @@ pub async fn run_ble_engine(
                 }
             }
             Some((req, rep)) = cmd_rx.recv() => {
-                sync_live_mesh(
-                    &cfg,
-                    &mut ble_mesh_enabled,
-                    &mut mode_c,
-                    &mut mesh_adv_tx,
-                    &mut mesh_tok,
-                    &mut mesh_handle,
-                );
+                let (live_mesh, mode_c) = {
+                    let g = cfg.read().unwrap_or_else(|e| e.into_inner());
+                    (g.features.ble_mesh, g.ble.mode.clone())
+                };
+                if live_mesh != ble_mesh_enabled {
+                    ble_mesh_enabled = live_mesh;
+                    if live_mesh {
+                        let (mtx, mrx) = tokio::sync::mpsc::channel::<MeshAdvCandidate>(256);
+                        let tok = engine_tok.child_token();
+                        let mh = tokio::spawn(run_mesh_proxy_manager(
+                            data_dir.clone(),
+                            Arc::clone(&bus),
+                            Arc::clone(&store),
+                            Arc::clone(&role_state),
+                            Arc::clone(&link_hub),
+                            Arc::clone(&ble_stats),
+                            Arc::clone(&esphome_pool),
+                            Arc::clone(&mesh_cmd_bus),
+                            mrx,
+                            mode_c.clone(),
+                            mesh_rssi_min,
+                            mesh_reconn_s,
+                            mesh_filter.clone(),
+                            mesh_prov_enabled,
+                            tok.clone(),
+                        ));
+                        mesh_adv_tx = Some(mtx);
+                        mesh_tok = Some(tok);
+                        mesh_handle = Some(mh);
+                    } else {
+                        mesh_adv_tx = None;
+                        if let Some(t) = mesh_tok.take() {
+                            t.cancel();
+                        }
+                        if let Some(mut h) = mesh_handle.take() {
+                            if tokio::time::timeout(Duration::from_millis(500), &mut h).await.is_err() {
+                                h.abort();
+                                let _ = h.await;
+                            }
+                        }
+                        mesh_cmd_bus.attach(None);
+                        ble_stats.mesh_proxy_connected.store(false, Ordering::Relaxed);
+                        ble_stats.mesh_keys_ready.store(false, Ordering::Relaxed);
+                    }
+                }
                 if ble_mesh_enabled {
                     // Yield once so a freshly spawned run_mesh_proxy_manager can attach cmd_tx.
                     tokio::task::yield_now().await;
@@ -798,20 +873,34 @@ pub async fn run_ble_engine(
         }
     }
 
+    engine_tok.cancel();
     if want_cb && cfg!(target_os = "macos") {
         macos_cb::stop_scan();
+    }
+    if let Some(jh) = hci_handle.take() {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            tokio::task::spawn_blocking(move || { let _ = jh.join(); }),
+        )
+        .await;
     }
     ble_stats.scanning.store(false, Ordering::Relaxed);
     if let Some(t) = mesh_tok.take() {
         t.cancel();
     }
-    if let Some(h) = mesh_handle {
-        h.abort();
+    if let Some(mut h) = mesh_handle {
+        if tokio::time::timeout(Duration::from_millis(500), &mut h).await.is_err() {
+            h.abort();
+            let _ = h.await;
+        }
     }
     mesh_cmd_bus.attach(None);
     bus.unregister_rpc("local/ble/meshWrite");
-    for h in proxy_handles {
-        h.abort();
+    for mut h in proxy_handles {
+        if tokio::time::timeout(Duration::from_millis(500), &mut h).await.is_err() {
+            h.abort();
+            let _ = h.await;
+        }
     }
     Ok(())
 }

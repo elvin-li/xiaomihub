@@ -5,15 +5,17 @@ use crate::ble::mesh_proxy::{MeshCommandBus, MeshOp};
 use crate::bus::MipsBus;
 use crate::config::{atomic_write_bytes, NativeConfig};
 use crate::crypto::random_bytes;
-use crate::http_client::{send_http, HttpRequest};
+use crate::http_client::{send_http_sync, HttpRequest};
 use crate::integrations::unihome_link::UniHomeLinkHub;
 use crate::secondary::{HubRoleState, ROLE_PRIMARY};
 use crate::store::HubStore;
 use anyhow::Result;
 use base64::Engine;
+use bytes::BytesMut;
 use flate2::{write::GzEncoder, Compression};
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
+use hyper::header::HeaderValue;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -25,16 +27,20 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
-use tokio::io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio_util::sync::CancellationToken;
 
 const MAX_RAM_CACHE_BYTES: usize = 512 * 1024;
 const MAX_DISK_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SINGLE_ASSET_BYTES: usize = 2 * 1024 * 1024;
+const MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
+const FDS_ASSET_TTL: Duration = Duration::from_secs(300);
 const UPSTREAM_HOST: &str = "cnbj1.fds.api.xiaomi.com";
 const UPSTREAM_PREFIX: &str = "/mijia-tob/prod/ai-config/ai-config-v5";
 
@@ -76,6 +82,7 @@ struct CachedAsset {
     content_type: String,
     etag: String,
     body: Bytes,
+    fetched_at: Instant,
 }
 
 #[derive(Default)]
@@ -174,6 +181,15 @@ impl GeekUiState {
         if body.len() > MAX_SINGLE_ASSET_BYTES {
             return None;
         }
+        let now_s = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let age_s = meta
+            .get("ts")
+            .and_then(|v| v.as_u64())
+            .map(|ts| now_s.saturating_sub(ts))
+            .unwrap_or(FDS_ASSET_TTL.as_secs() + 1);
+        let fetched_at = Instant::now()
+            .checked_sub(Duration::from_secs(age_s))
+            .unwrap_or_else(Instant::now);
         Some(CachedAsset {
             content_type: meta
                 .get("ctype")
@@ -186,6 +202,7 @@ impl GeekUiState {
                 .unwrap_or("")
                 .to_string(),
             body: Bytes::from(body),
+            fetched_at,
         })
     }
 
@@ -196,7 +213,14 @@ impl GeekUiState {
         let stem = Self::cache_stem(path);
         let bin_path = disk_cache_dir.join(format!("{stem}.bin"));
         let meta_path = disk_cache_dir.join(format!("{stem}.json"));
-        let meta = serde_json::to_vec(&json!({"ctype": asset.content_type, "etag": asset.etag, "path": path})).ok()?;
+        let now_s = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let meta = serde_json::to_vec(&json!({
+            "ctype": asset.content_type,
+            "etag": asset.etag,
+            "path": path,
+            "ts": now_s,
+        }))
+        .ok()?;
 
         // Enforce 8 MiB total disk cache cap
         if let Ok(entries) = std::fs::read_dir(disk_cache_dir) {
@@ -239,6 +263,7 @@ impl GeekUiState {
             content_type: ctype.to_string(),
             etag: etag.to_string(),
             body: Bytes::from(body),
+            fetched_at: Instant::now(),
         };
         let dir = self.disk_cache_dir.clone();
         let p = path.to_string();
@@ -247,6 +272,11 @@ impl GeekUiState {
             self.cached_count.store(cnt, Ordering::Relaxed);
         }
         self.ram_cache.lock().await.insert(path.to_string(), asset);
+    }
+
+    async fn touch_revalidated(&self, path: &str, asset: &mut CachedAsset) {
+        asset.fetched_at = Instant::now();
+        self.ram_cache.lock().await.insert(path.to_string(), asset.clone());
     }
 
     async fn lookup_cache(&self, path: &str) -> Option<CachedAsset> {
@@ -321,6 +351,86 @@ fn guess_content_type(path: &str) -> &'static str {
     }
 }
 
+struct PrefixedIo<S> {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: S,
+}
+
+impl<S> PrefixedIo<S> {
+    fn new(prefix: Vec<u8>, inner: S) -> Self {
+        Self { prefix, pos: 0, inner }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedIo<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let n = (self.prefix.len() - self.pos).min(buf.remaining());
+            buf.put_slice(&self.prefix[self.pos..self.pos + n]);
+            self.pos += n;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn read_http_head(tcp: &mut TcpStream, timeout_dur: Duration, max_bytes: usize) -> Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 2048];
+    let deadline = tokio::time::Instant::now() + timeout_dur;
+    loop {
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= max_bytes {
+            break;
+        }
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            anyhow::bail!("HTTP header read timeout");
+        }
+        let n = tokio::time::timeout(rem, tcp.read(&mut tmp)).await??;
+        if n == 0 {
+            break;
+        }
+        let take = n.min(max_bytes - buf.len());
+        buf.extend_from_slice(&tmp[..take]);
+    }
+    Ok(buf)
+}
+
+fn is_ws_upgrade_head(head: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(head);
+    text.lines().any(|line| {
+        if let Some((k, v)) = line.split_once(':') {
+            k.trim().eq_ignore_ascii_case("upgrade")
+                && v.to_ascii_lowercase().contains("websocket")
+        } else {
+            false
+        }
+    })
+}
+
 /// Run Geek Web UI (`:18086`) supporting Secondary notice, Primary FDS proxy, and `/centrallinkws/` WS.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_geek_ui_server(
@@ -346,7 +456,7 @@ pub async fn run_geek_ui_server(
         tokio::select! {
             _ = cancel.cancelled() => break,
             accept_res = listener.accept() => {
-                let (tcp, _) = accept_res?;
+                let (mut tcp, _) = accept_res?;
                 let c = Arc::clone(&cfg);
                 let b = Arc::clone(&bus);
                 let st = Arc::clone(&store);
@@ -356,15 +466,17 @@ pub async fn run_geek_ui_server(
                 let gs = Arc::clone(&geek_state);
                 let tok = cancel.child_token();
                 tokio::spawn(async move {
-                    let mut peek = [0u8; 1024];
-                    if let Ok(n) = tcp.peek(&mut peek).await {
-                        let head = String::from_utf8_lossy(&peek[..n]);
-                        if head.to_ascii_lowercase().contains("upgrade: websocket") {
-                            let _ = handle_ws_connection(tcp, c, b, st, rs, lh, mcb, gs, tok).await;
-                            return;
-                        }
+                    let Ok(hdr_buf) = read_http_head(&mut tcp, Duration::from_secs(5), 8192).await else {
+                        return;
+                    };
+                    if hdr_buf.is_empty() {
+                        return;
                     }
-                    let io = TokioIo::new(tcp);
+                    if is_ws_upgrade_head(&hdr_buf) {
+                        let _ = handle_ws_connection(tcp, hdr_buf, c, b, st, rs, lh, mcb, gs, tok).await;
+                        return;
+                    }
+                    let io = TokioIo::new(PrefixedIo::new(hdr_buf, tcp));
                     let svc = service_fn(move |req| {
                         handle_geek_http(req, Arc::clone(&c), Arc::clone(&rs), Arc::clone(&gs))
                     });
@@ -416,7 +528,10 @@ async fn handle_geek_http(
                 g.ports.geek_ui,
             )
         };
-        if !geek_auto_login_enabled(&data_dir) {
+        let auto_on = tokio::task::spawn_blocking(move || geek_auto_login_enabled(&data_dir))
+            .await
+            .unwrap_or(false);
+        if !auto_on {
             return Ok(Response::builder()
                 .status(StatusCode::FORBIDDEN)
                 .header("content-type", "application/json; charset=utf-8")
@@ -456,8 +571,11 @@ async fn handle_geek_http(
     };
 
     let mut chosen = geek_state.lookup_cache(&asset_path).await;
+    let is_fresh = chosen
+        .as_ref()
+        .is_some_and(|c| c.fetched_at.elapsed() < FDS_ASSET_TTL);
 
-    if !offline {
+    if !offline && !is_fresh {
         let upstream_url = format!("https://{UPSTREAM_HOST}{UPSTREAM_PREFIX}{asset_path}");
         let mut hdrs = vec![("User-Agent".into(), "XiaomiHub-Native/0.9.0".into())];
         if let Some(ref c) = chosen {
@@ -465,21 +583,24 @@ async fn handle_geek_http(
                 hdrs.push(("If-None-Match".into(), c.etag.clone()));
             }
         }
-        if let Ok(resp) = send_http(HttpRequest {
-            method: "GET",
-            url: &upstream_url,
-            headers: hdrs,
-            timeout: Duration::from_secs(10),
-            max_body: MAX_SINGLE_ASSET_BYTES,
-            allow_hosts: Some(&[UPSTREAM_HOST]),
-            follow_redirects: 0,
-            ..Default::default()
+        let fetch_res = tokio::task::spawn_blocking(move || {
+            send_http_sync(HttpRequest {
+                method: "GET",
+                url: &upstream_url,
+                headers: hdrs,
+                timeout: Duration::from_secs(10),
+                max_body: MAX_SINGLE_ASSET_BYTES,
+                allow_hosts: Some(&[UPSTREAM_HOST]),
+                follow_redirects: 0,
+                ..Default::default()
+            })
         })
-        .await
-        {
+        .await;
+        if let Ok(Ok(resp)) = fetch_res {
             if resp.status == 200 {
                 let ctype = resp
                     .header("content-type")
+                    .filter(|s| HeaderValue::from_str(s).is_ok())
                     .unwrap_or_else(|| guess_content_type(&asset_path))
                     .to_string();
                 let etag = resp.header("etag").unwrap_or("").to_string();
@@ -490,7 +611,12 @@ async fn handle_geek_http(
                     content_type: ctype,
                     etag,
                     body: Bytes::from(resp.body),
+                    fetched_at: Instant::now(),
                 });
+            } else if resp.status == 304 {
+                if let Some(ref mut c) = chosen {
+                    geek_state.touch_revalidated(&asset_path, c).await;
+                }
             }
         }
     }
@@ -499,18 +625,29 @@ async fn handle_geek_http(
         content_type: "text/html; charset=utf-8".into(),
         etag: String::new(),
         body: Bytes::from_static(PRIMARY_OFFLINE_HTML.as_bytes()),
+        fetched_at: Instant::now(),
     });
 
     let is_html = asset.content_type.to_ascii_lowercase().starts_with("text/html");
-    let final_body = if is_html && geek_auto_login_enabled(&data_dir) {
-        Bytes::from(inject_auto_login(&asset.body))
+    let final_body = if is_html {
+        let dd = data_dir.clone();
+        let auto_on = tokio::task::spawn_blocking(move || geek_auto_login_enabled(&dd))
+            .await
+            .unwrap_or(false);
+        if auto_on {
+            Bytes::from(inject_auto_login(&asset.body))
+        } else {
+            asset.body
+        }
     } else {
         asset.body
     };
 
+    let ctype_hdr = HeaderValue::from_str(&asset.content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static(guess_content_type(&asset_path)));
     let mut builder = Response::builder()
         .status(StatusCode::OK)
-        .header("content-type", asset.content_type)
+        .header("content-type", ctype_hdr)
         .header("x-mijia-geek-version", "2.0.0")
         .header("cache-control", "no-store");
 
@@ -532,7 +669,9 @@ async fn handle_geek_http(
         final_body
     };
 
-    Ok(builder.body(Full::new(wire_bytes)).unwrap())
+    Ok(builder
+        .body(Full::new(wire_bytes))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))))
 }
 
 // ---------------------------------------------------------------------------
@@ -542,6 +681,7 @@ async fn handle_geek_http(
 #[allow(clippy::too_many_arguments)]
 async fn handle_ws_connection(
     mut tcp: TcpStream,
+    hdr_buf: Vec<u8>,
     cfg: Arc<RwLock<NativeConfig>>,
     bus: Arc<MipsBus>,
     store: Arc<HubStore>,
@@ -551,19 +691,6 @@ async fn handle_ws_connection(
     geek_state: Arc<GeekUiState>,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let mut hdr_buf = Vec::with_capacity(2048);
-    let mut byte = [0u8; 1];
-    while hdr_buf.len() < 8192 {
-        let n = tokio::time::timeout(Duration::from_secs(5), tcp.read(&mut byte)).await??;
-        if n == 0 {
-            return Ok(());
-        }
-        hdr_buf.push(byte[0]);
-        if hdr_buf.ends_with(b"\r\n\r\n") {
-            break;
-        }
-    }
-    let req_head = String::from_utf8_lossy(&hdr_buf);
     let data_dir = cfg.read().unwrap_or_else(|e| e.into_inner()).core.data_dir.clone();
 
     // Proxy to local UNIX socket if native Xiaomi geek backend exists
@@ -580,6 +707,13 @@ async fn handle_ws_connection(
             }
         }
     }
+
+    let head_end = hdr_buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)
+        .unwrap_or(hdr_buf.len());
+    let req_head = String::from_utf8_lossy(&hdr_buf[..head_end]);
 
     let ws_key = req_head
         .lines()
@@ -601,7 +735,11 @@ async fn handle_ws_connection(
     );
     tcp.write_all(resp.as_bytes()).await?;
 
-    let mut authed = role_state.get() == ROLE_PRIMARY && geek_auto_login_enabled(&data_dir);
+    let dd_auth = data_dir.clone();
+    let auto_on = tokio::task::spawn_blocking(move || geek_auto_login_enabled(&dd_auth))
+        .await
+        .unwrap_or(false);
+    let mut authed = role_state.get() == ROLE_PRIMARY && auto_on;
     let expected_code = geek_state.passcode();
     let mut bus_rx = bus.subscribe("local/appMsg/#");
 
@@ -614,7 +752,58 @@ async fn handle_ws_connection(
     .to_string();
     ws_write_frame(&mut tcp, 0x1, hello_msg.as_bytes()).await?;
 
+    let mut rx_buf = BytesMut::with_capacity(4096);
+    if head_end < hdr_buf.len() {
+        rx_buf.extend_from_slice(&hdr_buf[head_end..]);
+    }
+
     loop {
+        while let Some((opcode, payload)) = try_parse_ws_frame(&mut rx_buf)? {
+            match opcode {
+                0x8 => {
+                    let _ = ws_write_frame(&mut tcp, 0x8, &[]).await;
+                    return Ok(());
+                }
+                0x9 => ws_write_frame(&mut tcp, 0xA, &payload).await?,
+                0x1 | 0x2 => {
+                    if let Ok(req_v) = serde_json::from_slice::<Value>(&payload) {
+                        let cmd = req_v.get("type").or_else(|| req_v.get("method")).and_then(|x| x.as_str()).unwrap_or("");
+                        if !authed && cmd == "auth" {
+                            let given = req_v.get("passcode").and_then(|x| x.as_str()).unwrap_or("");
+                            if given == expected_code {
+                                authed = true;
+                                ws_write_frame(&mut tcp, 0x1, br#"{"type":"auth","code":0}"#).await?;
+                            } else {
+                                ws_write_frame(&mut tcp, 0x1, br#"{"type":"auth","code":401}"#).await?;
+                            }
+                        } else if !authed {
+                            ws_write_frame(&mut tcp, 0x1, br#"{"code":401,"error":"passcode required"}"#).await?;
+                        } else if matches!(cmd, "list_devices" | "devices") {
+                            let devs = link_hub.snapshot_devices_json();
+                            let out = json!({"type":"devices","devices":devs}).to_string();
+                            ws_write_frame(&mut tcp, 0x1, out.as_bytes()).await?;
+                        } else if cmd == "list_automations" {
+                            let st_c = Arc::clone(&store);
+                            let rules = tokio::task::spawn_blocking(move || st_c.hot_dump("automation").unwrap_or_default())
+                                .await
+                                .unwrap_or_default();
+                            let out = json!({"type":"automations","count":rules.len()}).to_string();
+                            ws_write_frame(&mut tcp, 0x1, out.as_bytes()).await?;
+                        } else if cmd == "set_property" {
+                            let did = req_v.get("did").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                            let siid = req_v.get("siid").and_then(|x| x.as_u64()).unwrap_or(2) as u8;
+                            let piid = req_v.get("piid").and_then(|x| x.as_u64()).unwrap_or(1) as u8;
+                            let value = req_v.get("value").cloned().unwrap_or(Value::Null);
+                            let ok = mesh_cmd_bus.dispatch(MeshOp::Set { did, siid, piid, value, ack: true }).await.is_ok();
+                            let out = json!({"type":"set_result","code": if ok {0} else {-4001}}).to_string();
+                            ws_write_frame(&mut tcp, 0x1, out.as_bytes()).await?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
         tokio::select! {
             _ = cancel.cancelled() => {
                 let _ = ws_write_frame(&mut tcp, 0x8, &[]).await;
@@ -627,47 +816,13 @@ async fn handle_ws_connection(
                     }
                 }
             }
-            frame_res = ws_read_frame(&mut tcp) => {
-                let Some((opcode, payload)) = frame_res? else { break };
-                match opcode {
-                    0x8 => {
-                        let _ = ws_write_frame(&mut tcp, 0x8, &[]).await;
-                        break;
-                    }
-                    0x9 => ws_write_frame(&mut tcp, 0xA, &payload).await?,
-                    0x1 | 0x2 => {
-                        if let Ok(req_v) = serde_json::from_slice::<Value>(&payload) {
-                            let cmd = req_v.get("type").or_else(|| req_v.get("method")).and_then(|x| x.as_str()).unwrap_or("");
-                            if !authed && cmd == "auth" {
-                                let given = req_v.get("passcode").and_then(|x| x.as_str()).unwrap_or("");
-                                if given == expected_code {
-                                    authed = true;
-                                    ws_write_frame(&mut tcp, 0x1, br#"{"type":"auth","code":0}"#).await?;
-                                } else {
-                                    ws_write_frame(&mut tcp, 0x1, br#"{"type":"auth","code":401}"#).await?;
-                                }
-                            } else if !authed {
-                                ws_write_frame(&mut tcp, 0x1, br#"{"code":401,"error":"passcode required"}"#).await?;
-                            } else if matches!(cmd, "list_devices" | "devices") {
-                                let devs = link_hub.snapshot_devices_json();
-                                let out = json!({"type":"devices","devices":devs}).to_string();
-                                ws_write_frame(&mut tcp, 0x1, out.as_bytes()).await?;
-                            } else if cmd == "list_automations" {
-                                let rules = store.hot_dump("automation").unwrap_or_default();
-                                let out = json!({"type":"automations","count":rules.len()}).to_string();
-                                ws_write_frame(&mut tcp, 0x1, out.as_bytes()).await?;
-                            } else if cmd == "set_property" {
-                                let did = req_v.get("did").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                                let siid = req_v.get("siid").and_then(|x| x.as_u64()).unwrap_or(2) as u8;
-                                let piid = req_v.get("piid").and_then(|x| x.as_u64()).unwrap_or(1) as u8;
-                                let value = req_v.get("value").cloned().unwrap_or(Value::Null);
-                                let ok = mesh_cmd_bus.dispatch(MeshOp::Set { did, siid, piid, value, ack: true }).await.is_ok();
-                                let out = json!({"type":"set_result","code": if ok {0} else {-4001}}).to_string();
-                                ws_write_frame(&mut tcp, 0x1, out.as_bytes()).await?;
-                            }
-                        }
-                    }
-                    _ => {}
+            r = tcp.read_buf(&mut rx_buf) => {
+                let n = r?;
+                if n == 0 {
+                    break;
+                }
+                if rx_buf.len() > MAX_WS_FRAME_BYTES + 16 {
+                    anyhow::bail!("WebSocket rx buffer exceeded 1 MiB bound");
                 }
             }
         }
@@ -697,49 +852,87 @@ async fn ws_write_frame(tcp: &mut TcpStream, opcode: u8, payload: &[u8]) -> Resu
     Ok(())
 }
 
-async fn ws_read_frame(tcp: &mut TcpStream) -> Result<Option<(u8, Vec<u8>)>> {
-    let mut b2 = [0u8; 2];
-    match tcp.read_exact(&mut b2).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e.into()),
-    }
-    let opcode = b2[0] & 0x0F;
-    let masked = (b2[1] & 0x80) != 0;
-    let len0 = (b2[1] & 0x7F) as usize;
-    let len = if len0 < 126 {
-        len0
-    } else if len0 == 126 {
-        let mut ext = [0u8; 2];
-        tcp.read_exact(&mut ext).await?;
-        u16::from_be_bytes(ext) as usize
-    } else {
-        let mut ext = [0u8; 8];
-        tcp.read_exact(&mut ext).await?;
-        (u64::from_be_bytes(ext) as usize).min(1024 * 1024)
-    };
-    if len > 1024 * 1024 {
+fn try_parse_ws_frame(buf: &mut BytesMut) -> Result<Option<(u8, Vec<u8>)>> {
+    if buf.len() < 2 {
         return Ok(None);
     }
+    let b0 = buf[0];
+    let b1 = buf[1];
+    let opcode = b0 & 0x0F;
+    let masked = (b1 & 0x80) != 0;
+    let len0 = (b1 & 0x7F) as usize;
+    let mut off = 2usize;
+
+    let len: usize = if len0 < 126 {
+        len0
+    } else if len0 == 126 {
+        if buf.len() < off + 2 {
+            return Ok(None);
+        }
+        let v = u16::from_be_bytes([buf[off], buf[off + 1]]) as usize;
+        off += 2;
+        v
+    } else {
+        if buf.len() < off + 8 {
+            return Ok(None);
+        }
+        let v64 = u64::from_be_bytes([
+            buf[off],
+            buf[off + 1],
+            buf[off + 2],
+            buf[off + 3],
+            buf[off + 4],
+            buf[off + 5],
+            buf[off + 6],
+            buf[off + 7],
+        ]);
+        off += 8;
+        if v64 > MAX_WS_FRAME_BYTES as u64 {
+            anyhow::bail!("WebSocket frame length {v64} exceeds {MAX_WS_FRAME_BYTES}");
+        }
+        v64 as usize
+    };
+    if len > MAX_WS_FRAME_BYTES {
+        anyhow::bail!("WebSocket frame length {len} exceeds {MAX_WS_FRAME_BYTES}");
+    }
+
+    let mask_len = if masked { 4 } else { 0 };
+    let total = off + mask_len + len;
+    if buf.len() < total {
+        return Ok(None);
+    }
+
     let mut mask = [0u8; 4];
     if masked {
-        tcp.read_exact(&mut mask).await?;
+        mask.copy_from_slice(&buf[off..off + 4]);
     }
-    let mut payload = vec![0u8; len];
-    if len > 0 {
-        tcp.read_exact(&mut payload).await?;
-    }
+    let mut payload = buf[off + mask_len..total].to_vec();
     if masked {
         for (i, b) in payload.iter_mut().enumerate() {
             *b ^= mask[i % 4];
         }
     }
+    let _ = buf.split_to(total);
     Ok(Some((opcode, payload)))
+}
+
+#[cfg(test)]
+async fn ws_read_frame(tcp: &mut TcpStream) -> Result<Option<(u8, Vec<u8>)>> {
+    let mut buf = BytesMut::with_capacity(256);
+    loop {
+        if let Some(frame) = try_parse_ws_frame(&mut buf)? {
+            return Ok(Some(frame));
+        }
+        if tcp.read_buf(&mut buf).await? == 0 {
+            return Ok(None);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_client::send_http;
     use crate::secondary::ROLE_SECONDARY;
 
     #[tokio::test]
@@ -859,6 +1052,99 @@ mod tests {
         .await
         .unwrap();
         assert!(String::from_utf8_lossy(&rsec.body).contains("18088/identity"));
+
+        tok.cancel();
+        let _ = h.await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn ws_frame_parser_rejects_oversized_and_survives_split_with_bus_events() {
+        // 1. Oversized 64-bit length frame (> 1 MiB) must be rejected instead of clamped.
+        let mut bad = BytesMut::from(&[0x81u8, 0x7F][..]);
+        bad.extend_from_slice(&(2u64 * 1024 * 1024).to_be_bytes());
+        assert!(try_parse_ws_frame(&mut bad).is_err());
+
+        // 2. Fragmented Upgrade HTTP head + split WS frame interleaved with MipsBus broadcast
+        let root = std::env::temp_dir().join(format!("xh_geek_ws_cs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+
+        let mut cfg = NativeConfig::default();
+        cfg.core.data_dir = root.clone();
+        cfg.core.offline_floor = true;
+        cfg.ports.geek_ui = port;
+        atomic_write_bytes(&root.join("local/ble-gateway.json"), br#"{"geek_auto_login":true}"#, 0o600).unwrap();
+
+        let cfg_rw = Arc::new(RwLock::new(cfg));
+        let bus = Arc::new(MipsBus::new());
+        let store = Arc::new(HubStore::open(&root).unwrap());
+        let role = Arc::new(HubRoleState::new(ROLE_PRIMARY));
+        let link_hub = UniHomeLinkHub::new();
+        let mesh_bus = MeshCommandBus::new();
+        let geek_state = GeekUiState::new(&root);
+        // Seed cache with invalid header value Content-Type to verify no panic on HeaderValue::from_str.
+        geek_state.cache_put("/bad.js", "bad\r\nctype", "\"e2\"", b"console.log(1);".to_vec()).await;
+
+        let tok = CancellationToken::new();
+        let h = tokio::spawn({
+            let c = Arc::clone(&cfg_rw);
+            let b = Arc::clone(&bus);
+            let s = Arc::clone(&store);
+            let r = Arc::clone(&role);
+            let lh = Arc::clone(&link_hub);
+            let mb = Arc::clone(&mesh_bus);
+            let gs = Arc::clone(&geek_state);
+            let t = tok.clone();
+            async move { let _ = run_geek_ui_server(c, b, s, r, lh, mb, gs, t).await; }
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let r_bad_hdr = send_http(HttpRequest {
+            url: &format!("http://127.0.0.1:{port}/bad.js"),
+            ..Default::default()
+        }).await.unwrap();
+        assert_eq!(r_bad_hdr.status, 200);
+        assert_eq!(r_bad_hdr.header("content-type"), Some("application/javascript; charset=utf-8"));
+
+        let mut ws = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        ws.write_all(format!("GET /centrallinkws/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n").as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        ws.write_all(b"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await.unwrap();
+        let mut tmp = [0u8; 512];
+        let n = ws.read(&mut tmp).await.unwrap();
+        assert!(String::from_utf8_lossy(&tmp[..n]).contains("101 Switching Protocols"));
+        // Drain welcome frame
+        let _ = ws_read_frame(&mut ws).await;
+
+        // Send first half of a masked WS frame, trigger bus event while server select! wakes, then send second half.
+        let msg = br#"{"type":"list_devices"}"#;
+        let mask = [0x11u8, 0x22, 0x33, 0x44];
+        let mut cframe = vec![0x81, 0x80 | (msg.len() as u8)];
+        cframe.extend_from_slice(&mask);
+        for (i, b) in msg.iter().enumerate() {
+            cframe.push(b ^ mask[i % 4]);
+        }
+        let mid = cframe.len() / 2;
+        ws.write_all(&cframe[..mid]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        bus.publish("local/appMsg/notify/iot/d1", br#"{"did":"d1"}"#.to_vec());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        ws.write_all(&cframe[mid..]).await.unwrap();
+
+        let mut saw_event = false;
+        let mut saw_devs = false;
+        for _ in 0..6 {
+            if let Ok(Some((_, pl))) = tokio::time::timeout(Duration::from_secs(2), ws_read_frame(&mut ws)).await.unwrap() {
+                let s = String::from_utf8_lossy(&pl);
+                if s.contains("\"event\"") { saw_event = true; }
+                if s.contains("\"devices\"") { saw_devs = true; }
+                if saw_event && saw_devs { break; }
+            }
+        }
+        assert!(saw_event && saw_devs, "split WS frame corrupted after bus wakeup: event={saw_event} devs={saw_devs}");
 
         tok.cancel();
         let _ = h.await;

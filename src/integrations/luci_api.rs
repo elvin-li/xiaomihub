@@ -738,32 +738,56 @@ pub(crate) async fn dispatch_luci_route(
         match api {
             "" | "web" | "web/home" => return Some(html_resp_bytes(StatusCode::OK, HOME_HTML.as_bytes())),
             "api/bootstrap" if !via_luci => {
-                let body = build_bootstrap_state(cfg, role_state, store, link_hub, ble_stats, ha_stats, geek_state);
+                let (c, r, s, l, b, h, g) = (
+                    Arc::clone(cfg),
+                    Arc::clone(role_state),
+                    Arc::clone(store),
+                    Arc::clone(link_hub),
+                    Arc::clone(ble_stats),
+                    Arc::clone(ha_stats),
+                    Arc::clone(geek_state),
+                );
+                let body = tokio::task::spawn_blocking(move || {
+                    build_bootstrap_state(&c, &r, &s, &l, &b, &h, &g)
+                })
+                .await
+                .unwrap_or_else(|_| json!({"ok": false}));
                 return Some(json_resp_val(StatusCode::OK, &body));
             }
             "api/state" if !via_luci => {
-                return Some(json_resp_val(StatusCode::OK, &build_public_state(cfg)));
+                let c = Arc::clone(cfg);
+                let body = tokio::task::spawn_blocking(move || build_public_state(&c))
+                    .await
+                    .unwrap_or_default();
+                return Some(json_resp_val(StatusCode::OK, &body));
             }
             "api/ble-gateway" if !via_luci => {
-                return Some(json_resp_val(
-                    StatusCode::OK,
-                    &build_ble_gateway_state(cfg, role_state, ble_stats),
-                ));
+                let (c, r, b) = (Arc::clone(cfg), Arc::clone(role_state), Arc::clone(ble_stats));
+                let body = tokio::task::spawn_blocking(move || build_ble_gateway_state(&c, &r, &b))
+                    .await
+                    .unwrap_or_default();
+                return Some(json_resp_val(StatusCode::OK, &body));
             }
             "api/ha-bridge" if !via_luci => {
-                return Some(json_resp_val(StatusCode::OK, &build_ha_bridge_state(cfg, ha_stats)));
+                let (c, h) = (Arc::clone(cfg), Arc::clone(ha_stats));
+                let body = tokio::task::spawn_blocking(move || build_ha_bridge_state(&c, &h))
+                    .await
+                    .unwrap_or_default();
+                return Some(json_resp_val(StatusCode::OK, &body));
             }
             "api/unihome-link" if !via_luci => {
-                return Some(json_resp_val(
-                    StatusCode::OK,
-                    &build_unihome_link_state(cfg, link_hub),
-                ));
+                let (c, l) = (Arc::clone(cfg), Arc::clone(link_hub));
+                let body = tokio::task::spawn_blocking(move || build_unihome_link_state(&c, &l))
+                    .await
+                    .unwrap_or_default();
+                return Some(json_resp_val(StatusCode::OK, &body));
             }
             "api/offline-keys" if !via_luci => {
-                return Some(json_resp_val(
-                    StatusCode::OK,
-                    &build_offline_keys_state(cfg, store, geek_state),
-                ));
+                let (c, s, g) = (Arc::clone(cfg), Arc::clone(store), Arc::clone(geek_state));
+                let body = tokio::task::spawn_blocking(move || build_offline_keys_state(&c, &s, &g))
+                    .await
+                    .unwrap_or_default();
+                return Some(json_resp_val(StatusCode::OK, &body));
             }
             _ => return None,
         }
@@ -857,8 +881,10 @@ pub(crate) async fn dispatch_luci_route(
     };
 
     match api {
-        "api/save" | "identity" => Some(handle_save_identity(cfg, config_path, &body)),
-        "api/mesh-reset" => Some(handle_mesh_reset(cfg)),
+        "api/save" | "identity" => {
+            Some(handle_save_identity(cfg, config_path, supervisor, &body).await)
+        }
+        "api/mesh-reset" => Some(handle_mesh_reset(cfg).await),
         "api/ble-gateway" => {
             Some(handle_save_ble_gateway(cfg, config_path, supervisor, role_state, ble_stats, &body).await)
         }
@@ -867,10 +893,21 @@ pub(crate) async fn dispatch_luci_route(
         "api/unihome-link" => {
             Some(handle_save_unihome_link(cfg, config_path, supervisor, link_hub, &body).await)
         }
-        "api/offline-keys" => {
-            Some(handle_save_offline_keys(cfg, config_path, supervisor, store, geek_state, &body).await)
-        }
-        "api/geek-passcode" => Some(handle_geek_passcode(cfg, role_state, geek_state)),
+        "api/offline-keys" => Some(
+            handle_save_offline_keys(
+                cfg,
+                config_path,
+                supervisor,
+                store,
+                link_hub,
+                role_state,
+                ble_stats,
+                geek_state,
+                &body,
+            )
+            .await,
+        ),
+        "api/geek-passcode" => Some(handle_geek_passcode(cfg, role_state, geek_state).await),
         "api/offline-ota" => Some(json_resp_val(
             StatusCode::BAD_REQUEST,
             &json!({"code": 400, "error": "原生单文件版本请直接通过 GitHub Release 二进制更新，无需本地容器固件包"}),
@@ -879,7 +916,7 @@ pub(crate) async fn dispatch_luci_route(
             let action = opt_str(&body, "action");
             let region = opt_str(&body, "region");
             let session_id = opt_str(&body, "session_id");
-            let offline = NativeConfig::env_offline_barrier();
+            let offline = cfg.read().unwrap_or_else(|e| e.into_inner()).offline_barrier();
             let res = qr_store
                 .handle_api(&action, &region, &session_id, store, link_hub, role_state, ble_stats, offline)
                 .await;
@@ -909,9 +946,10 @@ fn valid_mac(mac: &str) -> bool {
             .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn handle_save_identity(
+async fn handle_save_identity(
     cfg: &Arc<RwLock<NativeConfig>>,
     config_path: &PathBuf,
+    supervisor: &Arc<Supervisor>,
     body: &Map<String, Value>,
 ) -> Response<Full<Bytes>> {
     let did = opt_str(body, "did");
@@ -948,65 +986,80 @@ fn handle_save_identity(
         );
     }
 
-    let cur = id_dir.join("current");
-    let mut dinfo = read_json_object(&cur.join("dinfo.json"));
-    if body.contains_key("did") {
-        dinfo.insert("did".into(), Value::String(did.clone()));
-    }
-    if body.contains_key("mac") {
-        dinfo.insert("mac".into(), Value::String(mac.clone()));
-    }
-    if !model.is_empty() {
-        dinfo.insert("model".into(), Value::String(model.clone()));
-    }
-    if !vendor.is_empty() {
-        dinfo.insert("vendor".into(), Value::String(vendor));
-    }
-    if body.contains_key("source_host") {
-        dinfo.insert("source_host".into(), Value::String(source_host));
-    }
-    if body.contains_key("bound") {
-        dinfo.insert("bound".into(), Value::Bool(bound));
-    }
-
-    if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(dinfo)) {
-        if let Err(e) = atomic_write_bytes(&cur.join("dinfo.json"), &bytes, 0o644) {
-            return json_resp_val(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &json!({"code": 503, "error": format!("write dinfo failed: {e}")}),
-            );
+    let body_c = body.clone();
+    let (did_c, mac_c, model_c, miot_c, tok_c, pw_c) = (
+        did.clone(),
+        mac.clone(),
+        model.clone(),
+        miot_key.clone(),
+        token.clone(),
+        luci_pw.clone(),
+    );
+    let io_res: Result<(), (StatusCode, Value)> = tokio::task::spawn_blocking(move || {
+        let cur = id_dir.join("current");
+        let mut dinfo = read_json_object(&cur.join("dinfo.json"));
+        if body_c.contains_key("did") {
+            dinfo.insert("did".into(), Value::String(did_c));
         }
-    }
-
-    if !miot_key.is_empty() || !token.is_empty() {
-        let mut secrets = read_json_object(&cur.join("secrets.json"));
-        if !miot_key.is_empty() {
-            secrets.insert("miot_key".into(), Value::String(miot_key.clone()));
+        if body_c.contains_key("mac") {
+            dinfo.insert("mac".into(), Value::String(mac_c));
         }
-        if !token.is_empty() {
-            secrets.insert("token".into(), Value::String(token.clone()));
+        if !model_c.is_empty() {
+            dinfo.insert("model".into(), Value::String(model_c));
         }
-        if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(secrets)) {
-            if let Err(e) = atomic_write_bytes(&cur.join("secrets.json"), &bytes, 0o600) {
-                return json_resp_val(
+        if !vendor.is_empty() {
+            dinfo.insert("vendor".into(), Value::String(vendor));
+        }
+        if body_c.contains_key("source_host") {
+            dinfo.insert("source_host".into(), Value::String(source_host));
+        }
+        if body_c.contains_key("bound") {
+            dinfo.insert("bound".into(), Value::Bool(bound));
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(dinfo)) {
+            if let Err(e) = atomic_write_bytes(&cur.join("dinfo.json"), &bytes, 0o644) {
+                return Err((
                     StatusCode::SERVICE_UNAVAILABLE,
-                    &json!({"code": 503, "error": format!("write secrets failed: {e}")}),
-                );
+                    json!({"code": 503, "error": format!("write dinfo failed: {e}")}),
+                ));
             }
         }
-    }
-
-    if !luci_pw.is_empty() {
-        if let Err(e) = atomic_write_bytes(&cur.join("luci_password"), format!("{luci_pw}\n").as_bytes(), 0o600) {
-            return json_resp_val(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &json!({"code": 503, "error": format!("write luci_password failed: {e}")}),
-            );
+        if !miot_c.is_empty() || !tok_c.is_empty() {
+            let mut secrets = read_json_object(&cur.join("secrets.json"));
+            if !miot_c.is_empty() {
+                secrets.insert("miot_key".into(), Value::String(miot_c));
+            }
+            if !tok_c.is_empty() {
+                secrets.insert("token".into(), Value::String(tok_c));
+            }
+            if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(secrets)) {
+                if let Err(e) = atomic_write_bytes(&cur.join("secrets.json"), &bytes, 0o600) {
+                    return Err((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        json!({"code": 503, "error": format!("write secrets failed: {e}")}),
+                    ));
+                }
+            }
         }
+        if !pw_c.is_empty() {
+            if let Err(e) = atomic_write_bytes(&cur.join("luci_password"), format!("{pw_c}\n").as_bytes(), 0o600) {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"code": 503, "error": format!("write luci_password failed: {e}")}),
+                ));
+            }
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|e| Err((StatusCode::INTERNAL_SERVER_ERROR, json!({"code": 500, "error": e.to_string()}))));
+    if let Err((code, val)) = io_res {
+        return json_resp_val(code, &val);
     }
 
-    {
+    let (identity_changed, snap_cfg) = {
         let mut g = cfg.write().unwrap_or_else(|e| e.into_inner());
+        let before = g.identity.clone();
         if body.contains_key("did") && !did.is_empty() {
             g.identity.did = did;
         }
@@ -1025,13 +1078,29 @@ fn handle_save_identity(
         if !luci_pw.is_empty() {
             g.identity.admin_password = luci_pw;
         }
-        let _ = g.save_atomic(config_path);
+        let changed = g.identity.did != before.did
+            || g.identity.mac != before.mac
+            || g.identity.model != before.model
+            || g.identity.miot_key != before.miot_key
+            || g.identity.token != before.token;
+        (changed, g.clone())
+    };
+    let cp = config_path.clone();
+    let _ = tokio::task::spawn_blocking(move || snap_cfg.save_atomic(&cp)).await;
+    if identity_changed {
+        for m in ["cloud_ot", "mdns_discovery", "secondary", "primary_failover"] {
+            supervisor.restart(m).await;
+        }
     }
 
-    json_resp_val(StatusCode::OK, &build_public_state(cfg))
+    let cfg_c = Arc::clone(cfg);
+    let state = tokio::task::spawn_blocking(move || build_public_state(&cfg_c))
+        .await
+        .unwrap_or_default();
+    json_resp_val(StatusCode::OK, &state)
 }
 
-fn handle_mesh_reset(cfg: &Arc<RwLock<NativeConfig>>) -> Response<Full<Bytes>> {
+async fn handle_mesh_reset(cfg: &Arc<RwLock<NativeConfig>>) -> Response<Full<Bytes>> {
     let data_dir = cfg.read().unwrap_or_else(|e| e.into_inner()).core.data_dir.clone();
     let payload = json!({
         "role": "alone",
@@ -1041,13 +1110,37 @@ fn handle_mesh_reset(cfg: &Arc<RwLock<NativeConfig>>) -> Response<Full<Bytes>> {
         "join_gate": false,
     });
     let bytes = serde_json::to_vec_pretty(&payload).unwrap_or_default();
-    if let Err(e) = atomic_write_bytes(&data_dir.join("local/mesh_role.json"), &bytes, 0o644) {
-        return json_resp_val(
-            StatusCode::SERVICE_UNAVAILABLE,
-            &json!({"code": 503, "error": format!("mesh reset failed: {e}")}),
-        );
+    let wr = tokio::task::spawn_blocking(move || {
+        atomic_write_bytes(&data_dir.join("local/mesh_role.json"), &bytes, 0o644)
+    })
+    .await;
+    match wr {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            return json_resp_val(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({"code": 503, "error": format!("mesh reset failed: {e}")}),
+            );
+        }
+        Err(e) => {
+            return json_resp_val(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({"code": 503, "error": format!("mesh reset failed: {e}")}),
+            );
+        }
     }
-    json_resp_val(StatusCode::OK, &build_public_state(cfg))
+    let cfg_c = Arc::clone(cfg);
+    let state = tokio::task::spawn_blocking(move || build_public_state(&cfg_c))
+        .await
+        .unwrap_or_default();
+    json_resp_val(StatusCode::OK, &state)
+}
+
+fn ble_features_fp(f: &crate::config::FeatureFlags) -> u64 {
+    (u64::from(f.ble_gateway))
+        | (u64::from(f.ble_mesh) << 1)
+        | (u64::from(f.esphome_proxies) << 2)
+        | (u64::from(f.host_ble) << 3)
 }
 
 async fn handle_save_ble_gateway(
@@ -1093,76 +1186,97 @@ async fn handle_save_ble_gateway(
 
     let data_dir = cfg.read().unwrap_or_else(|e| e.into_inner()).core.data_dir.clone();
     let ble_path = data_dir.join("local/ble-gateway.json");
-    let mut stored = read_json_object(&ble_path);
+    let gw_mode_c = gw_mode.clone();
+    let esp_text_c = esp_text.clone();
+    let node_addrs = tokio::task::spawn_blocking(move || -> Result<Vec<String>, Response<Full<Bytes>>> {
+        let mut stored = read_json_object(&ble_path);
 
-    let mut old_psks: HashMap<String, String> = HashMap::new();
-    if let Some(arr) = stored.get("esphome_proxies").and_then(|v| v.as_array()) {
-        for item in arr {
-            if let Some(obj) = item.as_object() {
-                let h = opt_str(obj, "host");
-                let p = opt_i64(obj, "port", 6053);
-                let k = opt_str(obj, "psk");
-                if !h.is_empty() && !k.is_empty() {
-                    old_psks.insert(format!("{h}:{p}"), k);
+        let mut old_psks: HashMap<String, String> = HashMap::new();
+        if let Some(arr) = stored.get("esphome_proxies").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(obj) = item.as_object() {
+                    let h = opt_str(obj, "host");
+                    let p = opt_i64(obj, "port", 6053);
+                    let k = opt_str(obj, "psk");
+                    if !h.is_empty() && !k.is_empty() {
+                        old_psks.insert(format!("{h}:{p}"), k);
+                    }
                 }
             }
         }
-    }
 
-    let mut proxy_objs = Vec::new();
-    let mut node_addrs = Vec::new();
-    for line in esp_text.lines().take(16) {
-        let l = line.trim();
-        if l.is_empty() || l.starts_with('#') {
-            continue;
+        let mut proxy_objs = Vec::new();
+        let mut node_addrs = Vec::new();
+        for line in esp_text_c.lines().take(16) {
+            let l = line.trim();
+            if l.is_empty() || l.starts_with('#') {
+                continue;
+            }
+            let mut parts = l.splitn(3, ',');
+            let hp = parts.next().unwrap_or("").trim();
+            let psk_in = parts.next().unwrap_or("").trim();
+            let name = parts.next().unwrap_or("").trim();
+            let (host, port) = if let Some((h, ps)) = hp.rsplit_once(':') {
+                (h.trim().to_string(), ps.trim().parse::<i64>().unwrap_or(6053))
+            } else {
+                (hp.to_string(), 6053)
+            };
+            if host.is_empty() {
+                continue;
+            }
+            let key = format!("{host}:{port}");
+            let psk = if psk_in == "***" {
+                old_psks.get(&key).cloned().unwrap_or_default()
+            } else {
+                psk_in.to_string()
+            };
+            node_addrs.push(key);
+            proxy_objs.push(json!({"host": host, "port": port, "psk": psk, "name": name}));
         }
-        let mut parts = l.splitn(3, ',');
-        let hp = parts.next().unwrap_or("").trim();
-        let psk_in = parts.next().unwrap_or("").trim();
-        let name = parts.next().unwrap_or("").trim();
-        let (host, port) = if let Some((h, ps)) = hp.rsplit_once(':') {
-            (h.trim().to_string(), ps.trim().parse::<i64>().unwrap_or(6053))
-        } else {
-            (hp.to_string(), 6053)
-        };
-        if host.is_empty() {
-            continue;
+
+        stored.insert("enabled".into(), Value::Bool(enabled));
+        stored.insert("gateway_mode".into(), Value::String(gw_mode_c));
+        stored.insert("local_ble_enabled".into(), Value::Bool(local_ble));
+        stored.insert("esphome_enabled".into(), Value::Bool(esp_en));
+        stored.insert("esphome_proxies".into(), Value::Array(proxy_objs));
+        stored.insert("rssi_min".into(), Value::Number(rssi_min.into()));
+        stored.insert("keepalive_s".into(), Value::Number(keepalive_s.into()));
+        stored.insert("offline_s".into(), Value::Number(offline_s.into()));
+        stored.insert("mesh_enabled".into(), Value::Bool(mesh_enabled));
+        stored.insert("mesh_prov_enabled".into(), Value::Bool(mesh_prov_enabled));
+        stored.insert("mesh_proxy_rssi_min".into(), Value::Number(mesh_rssi.into()));
+        stored.insert("mesh_reconnect_s".into(), Value::Number(mesh_reconn.into()));
+        stored.insert("mesh_proxy_filter".into(), Value::String(mesh_filter));
+
+        if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(stored)) {
+            if let Err(e) = atomic_write_bytes(&ble_path, &bytes, 0o600) {
+                return Err(json_resp_val(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &json!({"code": 503, "error": format!("write ble-gateway.json failed: {e}")}),
+                ));
+            }
         }
-        let key = format!("{host}:{port}");
-        let psk = if psk_in == "***" {
-            old_psks.get(&key).cloned().unwrap_or_default()
-        } else {
-            psk_in.to_string()
-        };
-        node_addrs.push(key);
-        proxy_objs.push(json!({"host": host, "port": port, "psk": psk, "name": name}));
-    }
-
-    stored.insert("enabled".into(), Value::Bool(enabled));
-    stored.insert("gateway_mode".into(), Value::String(gw_mode.clone()));
-    stored.insert("local_ble_enabled".into(), Value::Bool(local_ble));
-    stored.insert("esphome_enabled".into(), Value::Bool(esp_en));
-    stored.insert("esphome_proxies".into(), Value::Array(proxy_objs));
-    stored.insert("rssi_min".into(), Value::Number(rssi_min.into()));
-    stored.insert("keepalive_s".into(), Value::Number(keepalive_s.into()));
-    stored.insert("offline_s".into(), Value::Number(offline_s.into()));
-    stored.insert("mesh_enabled".into(), Value::Bool(mesh_enabled));
-    stored.insert("mesh_prov_enabled".into(), Value::Bool(mesh_prov_enabled));
-    stored.insert("mesh_proxy_rssi_min".into(), Value::Number(mesh_rssi.into()));
-    stored.insert("mesh_reconnect_s".into(), Value::Number(mesh_reconn.into()));
-    stored.insert("mesh_proxy_filter".into(), Value::String(mesh_filter));
-
-    if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(stored)) {
-        if let Err(e) = atomic_write_bytes(&ble_path, &bytes, 0o600) {
+        Ok(node_addrs)
+    })
+    .await;
+    let node_addrs = match node_addrs {
+        Ok(Ok(v)) => v,
+        Ok(Err(resp)) => return resp,
+        Err(e) => {
             return json_resp_val(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &json!({"code": 503, "error": format!("write ble-gateway.json failed: {e}")}),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"code": 500, "error": e.to_string()}),
             );
         }
-    }
+    };
 
-    let flags = {
+    let (old_fp, old_any, flags, snap_cfg) = {
         let mut g = cfg.write().unwrap_or_else(|e| e.into_inner());
+        let old_fp = ble_features_fp(&g.features);
+        let old_any = g.features.ble_gateway
+            || g.features.ble_mesh
+            || g.features.esphome_proxies
+            || g.features.host_ble;
         g.features.ble_gateway = enabled;
         g.features.host_ble = local_ble;
         g.features.esphome_proxies = esp_en;
@@ -1171,15 +1285,21 @@ async fn handle_save_ble_gateway(
         g.ble.rssi_threshold = rssi_min as i32;
         g.ble.offline_timeout_secs = offline_s as u64;
         g.ble.esphome_nodes = node_addrs;
-        let _ = g.save_atomic(config_path);
-        g.features.clone()
+        (old_fp, old_any, g.features.clone(), g.clone())
     };
+    let cp = config_path.clone();
+    let _ = tokio::task::spawn_blocking(move || snap_cfg.save_atomic(&cp)).await;
     supervisor.reconcile(&flags).await;
+    let new_any = flags.ble_gateway || flags.ble_mesh || flags.esphome_proxies || flags.host_ble;
+    if old_any && new_any && ble_features_fp(&flags) == old_fp {
+        supervisor.restart("ble_gateway").await;
+    }
     ble_stats.notify_cfg_changed();
-    json_resp_val(
-        StatusCode::OK,
-        &build_ble_gateway_state(cfg, role_state, ble_stats),
-    )
+    let (c, r, b) = (Arc::clone(cfg), Arc::clone(role_state), Arc::clone(ble_stats));
+    let state = tokio::task::spawn_blocking(move || build_ble_gateway_state(&c, &r, &b))
+        .await
+        .unwrap_or_default();
+    json_resp_val(StatusCode::OK, &state)
 }
 
 async fn handle_save_ha_bridge(
@@ -1215,33 +1335,49 @@ async fn handle_save_ha_bridge(
 
     let data_dir = cfg.read().unwrap_or_else(|e| e.into_inner()).core.data_dir.clone();
     let ha_path = data_dir.join("local/ha-bridge.json");
-    let mut stored = read_json_object(&ha_path);
-    let password = if !password_in.is_empty() {
-        password_in
-    } else {
-        opt_str(&stored, "password")
-    };
+    let (host_c, username_c, disc_c) = (host.clone(), username.clone(), disc.clone());
+    let pw_res = tokio::task::spawn_blocking(move || -> Result<String, Response<Full<Bytes>>> {
+        let mut stored = read_json_object(&ha_path);
+        let password = if !password_in.is_empty() {
+            password_in
+        } else {
+            opt_str(&stored, "password")
+        };
 
-    stored.insert("enabled".into(), Value::Bool(enabled));
-    stored.insert("host".into(), Value::String(host.clone()));
-    stored.insert("port".into(), Value::Number(port.into()));
-    stored.insert("username".into(), Value::String(username.clone()));
-    stored.insert("password".into(), Value::String(password.clone()));
-    stored.insert("tls".into(), Value::Bool(tls));
-    stored.insert("discovery_prefix".into(), Value::String(disc.clone()));
-    stored.insert("topic_prefix".into(), Value::String(topic));
+        stored.insert("enabled".into(), Value::Bool(enabled));
+        stored.insert("host".into(), Value::String(host_c));
+        stored.insert("port".into(), Value::Number(port.into()));
+        stored.insert("username".into(), Value::String(username_c));
+        stored.insert("password".into(), Value::String(password.clone()));
+        stored.insert("tls".into(), Value::Bool(tls));
+        stored.insert("discovery_prefix".into(), Value::String(disc_c));
+        stored.insert("topic_prefix".into(), Value::String(topic));
 
-    if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(stored)) {
-        if let Err(e) = atomic_write_bytes(&ha_path, &bytes, 0o600) {
+        if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(stored)) {
+            if let Err(e) = atomic_write_bytes(&ha_path, &bytes, 0o600) {
+                return Err(json_resp_val(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &json!({"code": 503, "error": format!("write ha-bridge.json failed: {e}")}),
+                ));
+            }
+        }
+        Ok(password)
+    })
+    .await;
+    let password = match pw_res {
+        Ok(Ok(p)) => p,
+        Ok(Err(resp)) => return resp,
+        Err(e) => {
             return json_resp_val(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &json!({"code": 503, "error": format!("write ha-bridge.json failed: {e}")}),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"code": 500, "error": e.to_string()}),
             );
         }
-    }
+    };
 
-    let flags = {
+    let (was_enabled, flags, snap_cfg) = {
         let mut g = cfg.write().unwrap_or_else(|e| e.into_inner());
+        let was_enabled = g.features.ha_mqtt;
         g.features.ha_mqtt = enabled;
         if !host.is_empty() {
             g.ha_mqtt.broker_host = host;
@@ -1252,11 +1388,19 @@ async fn handle_save_ha_bridge(
             g.ha_mqtt.password = password;
         }
         g.ha_mqtt.discovery_prefix = disc;
-        let _ = g.save_atomic(config_path);
-        g.features.clone()
+        (was_enabled, g.features.clone(), g.clone())
     };
+    let cp = config_path.clone();
+    let _ = tokio::task::spawn_blocking(move || snap_cfg.save_atomic(&cp)).await;
     supervisor.reconcile(&flags).await;
-    json_resp_val(StatusCode::OK, &build_ha_bridge_state(cfg, ha_stats))
+    if was_enabled && enabled {
+        supervisor.restart("ha_mqtt").await;
+    }
+    let (c, h) = (Arc::clone(cfg), Arc::clone(ha_stats));
+    let state = tokio::task::spawn_blocking(move || build_ha_bridge_state(&c, &h))
+        .await
+        .unwrap_or_default();
+    json_resp_val(StatusCode::OK, &state)
 }
 
 async fn handle_ha_mesh_cmd(
@@ -1315,153 +1459,424 @@ async fn handle_save_unihome_link(
 
     let data_dir = cfg.read().unwrap_or_else(|e| e.into_inner()).core.data_dir.clone();
     let link_path = data_dir.join("local/unihome-link.json");
-    let mut stored = read_json_object(&link_path);
-    let key = if clear_key {
-        String::new()
-    } else if !key_in.is_empty() {
-        key_in
-    } else {
-        opt_str(&stored, "key")
-    };
+    let sock_c = sock.clone();
+    let key_res = tokio::task::spawn_blocking(move || -> Result<String, Response<Full<Bytes>>> {
+        let mut stored = read_json_object(&link_path);
+        let key = if clear_key {
+            String::new()
+        } else if !key_in.is_empty() {
+            key_in
+        } else {
+            opt_str(&stored, "key")
+        };
 
-    stored.insert("enabled".into(), Value::Bool(enabled));
-    stored.insert("host".into(), Value::String(host));
-    stored.insert("tcp_port".into(), Value::Number(tcp_port.into()));
-    stored.insert("socket_path".into(), Value::String(sock.clone()));
-    stored.insert("key".into(), Value::String(key.clone()));
-    stored.insert("require_auth_on_unix".into(), Value::Bool(req_unix));
-    if !stored.contains_key("server_name") {
-        stored.insert("server_name".into(), Value::String("xiaomihub".into()));
-    }
+        stored.insert("enabled".into(), Value::Bool(enabled));
+        stored.insert("host".into(), Value::String(host));
+        stored.insert("tcp_port".into(), Value::Number(tcp_port.into()));
+        stored.insert("socket_path".into(), Value::String(sock_c));
+        stored.insert("key".into(), Value::String(key.clone()));
+        stored.insert("require_auth_on_unix".into(), Value::Bool(req_unix));
+        if !stored.contains_key("server_name") {
+            stored.insert("server_name".into(), Value::String("xiaomihub".into()));
+        }
 
-    if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(stored)) {
-        if let Err(e) = atomic_write_bytes(&link_path, &bytes, 0o600) {
+        if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(stored)) {
+            if let Err(e) = atomic_write_bytes(&link_path, &bytes, 0o600) {
+                return Err(json_resp_val(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &json!({"code": 503, "error": format!("write unihome-link.json failed: {e}")}),
+                ));
+            }
+        }
+        Ok(key)
+    })
+    .await;
+    let key = match key_res {
+        Ok(Ok(k)) => k,
+        Ok(Err(resp)) => return resp,
+        Err(e) => {
             return json_resp_val(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &json!({"code": 503, "error": format!("write unihome-link.json failed: {e}")}),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"code": 500, "error": e.to_string()}),
             );
         }
-    }
+    };
 
-    let flags = {
+    let (was_enabled, flags, snap_cfg) = {
         let mut g = cfg.write().unwrap_or_else(|e| e.into_inner());
+        let was_enabled = g.features.unihome_link;
         g.features.unihome_link = enabled;
         g.ports.unihome_link_tcp = tcp_port as u16;
         g.ports.unihome_link_sock = PathBuf::from(sock);
         g.unihome_link.key = key;
         g.unihome_link.require_auth_on_unix = req_unix;
-        let _ = g.save_atomic(config_path);
-        g.features.clone()
+        (was_enabled, g.features.clone(), g.clone())
     };
+    let cp = config_path.clone();
+    let _ = tokio::task::spawn_blocking(move || snap_cfg.save_atomic(&cp)).await;
     supervisor.reconcile(&flags).await;
-    json_resp_val(StatusCode::OK, &build_unihome_link_state(cfg, link_hub))
+    if was_enabled && enabled {
+        supervisor.restart("unihome_link").await;
+    }
+    let (c, l) = (Arc::clone(cfg), Arc::clone(link_hub));
+    let state = tokio::task::spawn_blocking(move || build_unihome_link_state(&c, &l))
+        .await
+        .unwrap_or_default();
+    json_resp_val(StatusCode::OK, &state)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_save_offline_keys(
     cfg: &Arc<RwLock<NativeConfig>>,
     config_path: &PathBuf,
     supervisor: &Arc<Supervisor>,
     store: &Arc<HubStore>,
+    link_hub: &Arc<UniHomeLinkHub>,
+    role_state: &Arc<HubRoleState>,
+    ble_stats: &Arc<BleStats>,
     geek_state: &Arc<GeekUiState>,
     body: &Map<String, Value>,
 ) -> Response<Full<Bytes>> {
     let data_dir = cfg.read().unwrap_or_else(|e| e.into_inner()).core.data_dir.clone();
-    let ble_path = data_dir.join("local/ble-gateway.json");
-    let mut stored = read_json_object(&ble_path);
-    for k in ["offline_mode", "offline_standalone_primary", "geek_auto_login"] {
-        if body.contains_key(k) {
-            stored.insert(k.into(), Value::Bool(opt_bool(body, k, false)));
+    let body_c = body.clone();
+    let st_c = Arc::clone(store);
+    let lh_c = Arc::clone(link_hub);
+    let rs_c = Arc::clone(role_state);
+    let bs_c = Arc::clone(ble_stats);
+    let io_res = tokio::task::spawn_blocking(move || -> Result<bool, Response<Full<Bytes>>> {
+        let ble_path = data_dir.join("local/ble-gateway.json");
+        let mut stored = read_json_object(&ble_path);
+        for k in ["offline_mode", "offline_standalone_primary", "geek_auto_login"] {
+            if body_c.contains_key(k) {
+                stored.insert(k.into(), Value::Bool(opt_bool(&body_c, k, false)));
+            }
         }
-    }
-    if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(stored)) {
-        let _ = atomic_write_bytes(&ble_path, &bytes, 0o600);
-    }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(stored)) {
+            let _ = atomic_write_bytes(&ble_path, &bytes, 0o600);
+        }
 
-    let mut keys_mutated = false;
-    if opt_bool(body, "clear_keys", false) {
-        let _ = store.save_offline_keys(&OfflineKeys::default());
-        keys_mutated = true;
-    } else {
-        let net = opt_str(body, "net_key");
-        let app = opt_str(body, "app_key");
-        let imp = opt_str(body, "import_json");
-        if !net.is_empty() || !app.is_empty() || !imp.is_empty() {
-            let mut okeys = store.load_offline_keys().unwrap_or_default();
-            if !net.is_empty() {
-                okeys.mesh_netkey = net;
-            }
-            if !app.is_empty() {
-                okeys.mesh_appkey = app;
-            }
-            if !imp.is_empty() {
-                if let Ok(parsed) = serde_json::from_str::<OfflineKeys>(&imp) {
-                    if !parsed.ble_devices.is_empty() {
-                        okeys.ble_devices = parsed.ble_devices;
-                    }
-                    if !parsed.legacy_devices.is_empty() {
-                        okeys.legacy_devices = parsed.legacy_devices;
-                    }
-                    if !parsed.mesh_devices.is_empty() {
-                        okeys.mesh_devices = parsed.mesh_devices;
-                    }
-                    if !parsed.mesh_netkey.is_empty() {
-                        okeys.mesh_netkey = parsed.mesh_netkey;
-                    }
-                    if !parsed.mesh_appkey.is_empty() {
-                        okeys.mesh_appkey = parsed.mesh_appkey;
-                    }
-                } else {
-                    return json_resp_val(
-                        StatusCode::BAD_REQUEST,
-                        &json!({"code": 400, "error": "invalid import_json: expected JSON matching OfflineKeys schema"}),
-                    );
-                }
-            }
-            if let Err(e) = store.save_offline_keys(&okeys) {
-                return json_resp_val(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    &json!({"code": 503, "error": format!("save offline keys failed: {e}")}),
-                );
-            }
+        let mut keys_mutated = false;
+        if opt_bool(&body_c, "clear_keys", false) {
+            let empty = OfflineKeys::default();
+            let _ = st_c.save_offline_keys(&empty);
+            bs_c.authed_devices.store(0, Ordering::Relaxed);
+            bs_c.mesh_dev_count.store(0, Ordering::Relaxed);
+            bs_c.mesh_keys_ready.store(false, Ordering::Relaxed);
             keys_mutated = true;
+        } else {
+            let net = opt_str(&body_c, "net_key");
+            let app = opt_str(&body_c, "app_key");
+            let imp = opt_str(&body_c, "import_json");
+            if !net.is_empty() || !app.is_empty() || !imp.is_empty() {
+                let mut okeys = st_c.load_offline_keys().unwrap_or_default();
+                if !net.is_empty() {
+                    okeys.mesh_netkey = net;
+                }
+                if !app.is_empty() {
+                    okeys.mesh_appkey = app;
+                }
+                if !imp.is_empty() {
+                    if let Ok(parsed) = serde_json::from_str::<OfflineKeys>(&imp) {
+                        if !parsed.ble_devices.is_empty() {
+                            okeys.ble_devices = parsed.ble_devices;
+                        }
+                        if !parsed.legacy_devices.is_empty() {
+                            okeys.legacy_devices = parsed.legacy_devices;
+                        }
+                        if !parsed.ble_prods.is_empty() {
+                            okeys.ble_prods = parsed.ble_prods;
+                        }
+                        if !parsed.catalog.is_empty() {
+                            okeys.catalog.extend(parsed.catalog);
+                        }
+                        if !parsed.mesh_ctl.is_empty() {
+                            for (k, v) in parsed.mesh_ctl {
+                                okeys.mesh_ctl.insert(k, v);
+                            }
+                        }
+                        if !parsed.mesh_devices.is_empty() {
+                            okeys.mesh_devices = parsed.mesh_devices;
+                        }
+                        if !parsed.mesh_rules.is_empty() {
+                            okeys.mesh_rules = parsed.mesh_rules;
+                        }
+                        if !parsed.mesh_netkey.is_empty() {
+                            okeys.mesh_netkey = parsed.mesh_netkey;
+                        }
+                        if !parsed.mesh_appkey.is_empty() {
+                            okeys.mesh_appkey = parsed.mesh_appkey;
+                        }
+                        if parsed.mesh_iv_index > okeys.mesh_iv_index {
+                            okeys.mesh_iv_index = parsed.mesh_iv_index;
+                        }
+                    } else {
+                        return Err(json_resp_val(
+                            StatusCode::BAD_REQUEST,
+                            &json!({"code": 400, "error": "invalid import_json: expected JSON matching OfflineKeys schema"}),
+                        ));
+                    }
+                }
+                if let Err(e) = st_c.save_offline_keys(&okeys) {
+                    return Err(json_resp_val(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        &json!({"code": 503, "error": format!("save offline keys failed: {e}")}),
+                    ));
+                }
+                lh_c.seed_from_store(&st_c, &rs_c);
+                bs_c.authed_devices
+                    .store(okeys.all_ble_devices().count(), Ordering::Relaxed);
+                bs_c.mesh_dev_count
+                    .store(okeys.mesh_devices.len(), Ordering::Relaxed);
+                bs_c.mesh_keys_ready.store(
+                    !okeys.mesh_netkey.is_empty() && !okeys.mesh_appkey.is_empty(),
+                    Ordering::Relaxed,
+                );
+                keys_mutated = true;
+            }
         }
-    }
+        Ok(keys_mutated)
+    })
+    .await;
+    let keys_mutated = match io_res {
+        Ok(Ok(m)) => m,
+        Ok(Err(resp)) => return resp,
+        Err(e) => {
+            return json_resp_val(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"code": 500, "error": e.to_string()}),
+            );
+        }
+    };
 
-    let flags = {
+    let (offline_changed, old_cloud_ot, flags, snap_cfg) = {
         let mut g = cfg.write().unwrap_or_else(|e| e.into_inner());
+        let old_offline = g.core.offline_floor;
+        let old_cloud_ot = g.features.cloud_ot;
         if body.contains_key("offline_mode") {
             let om = opt_bool(body, "offline_mode", false);
             g.core.offline_floor = om;
             g.features.cloud_ot = !om;
         }
-        let _ = g.save_atomic(config_path);
-        g.features.clone()
+        (g.core.offline_floor != old_offline, old_cloud_ot, g.features.clone(), g.clone())
     };
+    let cp = config_path.clone();
+    let _ = tokio::task::spawn_blocking(move || snap_cfg.save_atomic(&cp)).await;
     supervisor.reconcile(&flags).await;
+    if offline_changed {
+        for m in ["secondary", "mdns_discovery", "ha_mqtt"] {
+            supervisor.restart(m).await;
+        }
+        if old_cloud_ot && flags.cloud_ot {
+            supervisor.restart("cloud_ot").await;
+        }
+    }
     if keys_mutated {
         supervisor.restart("ble_gateway").await;
     }
-    json_resp_val(StatusCode::OK, &build_offline_keys_state(cfg, store, geek_state))
+    let (c, s, g) = (Arc::clone(cfg), Arc::clone(store), Arc::clone(geek_state));
+    let state = tokio::task::spawn_blocking(move || build_offline_keys_state(&c, &s, &g))
+        .await
+        .unwrap_or_default();
+    json_resp_val(StatusCode::OK, &state)
 }
 
-fn handle_geek_passcode(
+async fn handle_geek_passcode(
     cfg: &Arc<RwLock<NativeConfig>>,
     role_state: &Arc<HubRoleState>,
     geek_state: &Arc<GeekUiState>,
 ) -> Response<Full<Bytes>> {
-    let g = cfg.read().unwrap_or_else(|e| e.into_inner());
-    let ble_obj = read_json_object(&g.core.data_dir.join("local/ble-gateway.json"));
-    let auto_login = opt_bool(&ble_obj, "geek_auto_login", false);
-    if role_state.get() == ROLE_PRIMARY || auto_login {
-        let url = format!("http://{}:{}/", g.effective_lan_ip(), g.ports.geek_ui);
-        json_resp_val(
-            StatusCode::OK,
-            &json!({"code": 0, "passcode": geek_state.passcode(), "url": url}),
+    let (c, r, gs) = (Arc::clone(cfg), Arc::clone(role_state), Arc::clone(geek_state));
+    let res = tokio::task::spawn_blocking(move || {
+        let g = c.read().unwrap_or_else(|e| e.into_inner());
+        let ble_obj = read_json_object(&g.core.data_dir.join("local/ble-gateway.json"));
+        let auto_login = opt_bool(&ble_obj, "geek_auto_login", false);
+        if r.get() == ROLE_PRIMARY || auto_login {
+            let url = format!("http://{}:{}/", g.effective_lan_ip(), g.ports.geek_ui);
+            (
+                StatusCode::OK,
+                json!({"code": 0, "passcode": gs.passcode(), "url": url}),
+            )
+        } else {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"code": 503, "error": "当前为备中枢模式，极客版连接码仅在主中枢或启用免码时可用"}),
+            )
+        }
+    })
+    .await;
+    match res {
+        Ok((code, val)) => json_resp_val(code, &val),
+        Err(e) => json_resp_val(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({"code": 500, "error": e.to_string()}),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn offline_keys_preserves_metadata_and_offline_qr_honors_floor() {
+        let root = std::env::temp_dir().join(format!("xh_luci_w2c_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cfg_path = root.join("config.toml");
+
+        let mut cfg = NativeConfig::default();
+        cfg.core.data_dir = root.clone();
+        cfg.core.offline_floor = true;
+        cfg.features = crate::config::FeatureFlags::minimal();
+        cfg.features.unihome_link = true;
+        cfg.save_atomic(&cfg_path).unwrap();
+
+        let cfg_rw = Arc::new(RwLock::new(cfg.clone()));
+        let store = Arc::new(HubStore::open(&root).unwrap());
+        let role = Arc::new(HubRoleState::new(ROLE_PRIMARY));
+        let link_hub = UniHomeLinkHub::new();
+        let ble_stats = BleStats::new();
+        let ha_stats = HaMqttStats::new();
+        let geek_state = GeekUiState::new(&root);
+        let mesh_bus = MeshCommandBus::new();
+        let qr_store = OfflineQrStore::new();
+        let throttle = Arc::new(tokio::sync::Mutex::new(LoginThrottle::new()));
+        let stoks = Arc::new(tokio::sync::Mutex::new(StokStore::new()));
+        let sup = Arc::new(Supervisor::new(CancellationToken::new()));
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let starts_c = Arc::clone(&starts);
+        sup.register("unihome_link", |f| f.unihome_link, move |tok| {
+            let s = Arc::clone(&starts_c);
+            async move {
+                s.fetch_add(1, Ordering::Relaxed);
+                tok.cancelled().await;
+                Ok(())
+            }
+        })
+        .await;
+        sup.reconcile(&cfg.features).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(starts.load(Ordering::Relaxed), 1);
+
+        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345);
+        let hdrs = HeaderMap::new();
+
+        // 1. POST /api/offline-qr must enforce cfg.core.offline_floor = true -> 403
+        let qr_body = br#"{"action":"start","region":"cn"}"#;
+        let qr_resp = dispatch_luci_route(
+            &hyper::Method::POST,
+            "api/offline-qr",
+            "",
+            false,
+            peer,
+            &hdrs,
+            qr_body,
+            18088,
+            &cfg_rw,
+            &cfg_path,
+            &sup,
+            &role,
+            &store,
+            &link_hub,
+            &ble_stats,
+            &ha_stats,
+            &geek_state,
+            &mesh_bus,
+            &qr_store,
+            &throttle,
+            &stoks,
         )
-    } else {
-        json_resp_val(
-            StatusCode::SERVICE_UNAVAILABLE,
-            &json!({"code": 503, "error": "当前为备中枢模式，极客版连接码仅在主中枢或启用免码时可用"}),
+        .await
+        .unwrap();
+        assert_eq!(qr_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. POST /api/offline-keys import_json preserves mesh_iv_index/catalog/mesh_ctl/mesh_rules/ble_prods & seeds link_hub
+        let imp = serde_json::json!({
+            "mesh_iv_index": 42,
+            "ble_prods": [{"pdid": 2038}],
+            "catalog": {"miaomiaoce.sensor_ht.t2": {"name": "TH"}},
+            "mesh_ctl": {"k1": {"siid": 2}},
+            "mesh_rules": [{"pdid": 3169}],
+            "ble_devices": [{
+                "did": "blt.3.imported",
+                "mac": "11:22:33:44:55:66",
+                "pdid": 2038,
+                "name": "ImportedTH",
+                "model": "miaomiaoce.sensor_ht.t2",
+                "beaconkey": "00112233445566778899aabbccddeeff",
+                "room": "Study",
+                "spec_supported": true
+            }]
+        })
+        .to_string();
+        let save_keys_body = serde_json::json!({ "import_json": imp }).to_string();
+        let sk_resp = dispatch_luci_route(
+            &hyper::Method::POST,
+            "api/offline-keys",
+            "",
+            false,
+            peer,
+            &hdrs,
+            save_keys_body.as_bytes(),
+            18088,
+            &cfg_rw,
+            &cfg_path,
+            &sup,
+            &role,
+            &store,
+            &link_hub,
+            &ble_stats,
+            &ha_stats,
+            &geek_state,
+            &mesh_bus,
+            &qr_store,
+            &throttle,
+            &stoks,
         )
+        .await
+        .unwrap();
+        assert_eq!(sk_resp.status(), StatusCode::OK);
+        let saved = store.load_offline_keys().unwrap();
+        assert_eq!(saved.mesh_iv_index, 42);
+        assert_eq!(saved.ble_prods.len(), 1);
+        assert!(saved.catalog.contains_key("miaomiaoce.sensor_ht.t2"));
+        assert!(saved.mesh_ctl.contains_key("k1"));
+        assert_eq!(saved.mesh_rules.len(), 1);
+        assert_eq!(link_hub.device_count(), 1);
+
+        // 3. In-place unihome_link edit with enabled=true remaining true triggers supervisor.restart("unihome_link")
+        let link_edit = serde_json::json!({"enabled": true, "tcp_port": 18099, "socket_path": ""}).to_string();
+        let le_resp = dispatch_luci_route(
+            &hyper::Method::POST,
+            "api/unihome-link",
+            "",
+            false,
+            peer,
+            &hdrs,
+            link_edit.as_bytes(),
+            18088,
+            &cfg_rw,
+            &cfg_path,
+            &sup,
+            &role,
+            &store,
+            &link_hub,
+            &ble_stats,
+            &ha_stats,
+            &geek_state,
+            &mesh_bus,
+            &qr_store,
+            &throttle,
+            &stoks,
+        )
+        .await
+        .unwrap();
+        assert_eq!(le_resp.status(), StatusCode::OK);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(starts.load(Ordering::Relaxed), 2);
+
+        sup.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

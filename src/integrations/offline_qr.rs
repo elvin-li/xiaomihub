@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 #[derive(Default)]
 pub struct OfflineQrStore {
-    client: XiaomiQrClient,
+    client: Arc<XiaomiQrClient>,
 }
 
 impl OfflineQrStore {
@@ -40,20 +40,53 @@ impl OfflineQrStore {
             return json!({"code": 403, "error": "当前处于离线模式，请先暂时关闭离线保护或改用手动导入 JSON"});
         }
         match action {
-            "start" => match self.client.start_session(region).await {
-                Ok(v) => v,
-                Err(e) => json!({"code": 502, "error": format!("获取小米登录二维码失败: {e}")}),
-            },
-            "poll" => match self.client.poll_session(session_id).await {
-                Ok(QrPollOutcome::Json(v)) => v,
-                Ok(QrPollOutcome::Synced(synced)) => {
-                    match merge_synced_into_store(synced, store, link_hub, role_state, ble_stats) {
-                        Ok(v) => v,
-                        Err(e) => json!({"code": 500, "error": format!("保存离线密钥失败: {e}")}),
-                    }
+            "start" => {
+                let client = Arc::clone(&self.client);
+                let reg = region.to_string();
+                let res = tokio::task::spawn_blocking(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?;
+                    rt.block_on(client.start_session(&reg))
+                })
+                .await;
+                match res {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(e)) => json!({"code": 502, "error": format!("获取小米登录二维码失败: {e}")}),
+                    Err(e) => json!({"code": 502, "error": format!("获取小米登录二维码失败: {e}")}),
                 }
-                Err(e) => json!({"code": 502, "error": format!("扫码状态轮询失败: {e}")}),
-            },
+            }
+            "poll" => {
+                let client = Arc::clone(&self.client);
+                let sid = session_id.to_string();
+                let res = tokio::task::spawn_blocking(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?;
+                    rt.block_on(client.poll_session(&sid))
+                })
+                .await;
+                match res {
+                    Ok(Ok(QrPollOutcome::Json(v))) => v,
+                    Ok(Ok(QrPollOutcome::Synced(synced))) => {
+                        let st = Arc::clone(store);
+                        let lh = Arc::clone(link_hub);
+                        let rs = Arc::clone(role_state);
+                        let bs = Arc::clone(ble_stats);
+                        match tokio::task::spawn_blocking(move || {
+                            merge_synced_into_store(synced, &st, &lh, &rs, &bs)
+                        })
+                        .await
+                        {
+                            Ok(Ok(v)) => v,
+                            Ok(Err(e)) => json!({"code": 500, "error": format!("保存离线密钥失败: {e}")}),
+                            Err(e) => json!({"code": 500, "error": format!("保存离线密钥任务异常: {e}")}),
+                        }
+                    }
+                    Ok(Err(e)) => json!({"code": 502, "error": format!("扫码状态轮询失败: {e}")}),
+                    Err(e) => json!({"code": 502, "error": format!("扫码状态轮询失败: {e}")}),
+                }
+            }
             "cancel" => {
                 self.client.cancel_session(session_id).await;
                 json!({"code": 0, "status": "cancelled"})

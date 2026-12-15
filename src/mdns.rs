@@ -759,6 +759,14 @@ mod macos_dnssd_ffi {
     }
 }
 
+fn last_n_chars(s: &str, n: usize) -> Option<&str> {
+    if n == 0 {
+        return Some("");
+    }
+    let (start, _) = s.char_indices().rev().nth(n - 1)?;
+    Some(&s[start..])
+}
+
 /// Supervised mDNS / Bonjour discovery + UDP `53535` OT beacon task.
 pub async fn run_mdns_discovery(
     cfg: Arc<RwLock<NativeConfig>>,
@@ -773,8 +781,8 @@ pub async fn run_mdns_discovery(
         let prod_did = g.core.production_did.trim().to_string();
         let inst = if !g.core.mdns_instance.trim().is_empty() {
             g.core.mdns_instance.trim().to_string()
-        } else if did.len() >= 4 {
-            format!("xiaomi-gateway-hub1-{}", &did[did.len() - 4..])
+        } else if let Some(suf) = last_n_chars(did.trim(), 4) {
+            format!("xiaomi-gateway-hub1-{suf}")
         } else {
             "xiaomihub-native".to_string()
         };
@@ -791,8 +799,7 @@ pub async fn run_mdns_discovery(
             g.core.miwifi_hostname.clone(),
         )
     };
-    let prod_inst = (prod_did.len() >= 4)
-        .then(|| format!("xiaomi-gateway-hub1-{}", &prod_did[prod_did.len() - 4..]));
+    let prod_inst = last_n_chars(&prod_did, 4).map(|suf| format!("xiaomi-gateway-hub1-{suf}"));
     if offline {
         cancel.cancelled().await;
         return Ok(());
@@ -1225,5 +1232,14 @@ mod tests {
             );
         }
         assert_eq!(stale_db.list().len(), MAX_PEERS);
+    }
+
+    #[test]
+    fn utf8_safe_last_n_chars() {
+        assert_eq!(last_n_chars("123456", 4), Some("3456"));
+        assert_eq!(last_n_chars("123", 4), None);
+        assert_eq!(last_n_chars("a中b", 4), None);
+        assert_eq!(last_n_chars("ab中cd", 4), Some("b中cd"));
+        assert_eq!(last_n_chars("中", 1), Some("中"));
     }
 }

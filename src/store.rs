@@ -1,5 +1,5 @@
 //! Bundled SQLite WAL stores matching official Xiaomi Central Hub schemas
-//! (`devInfo.db`, `hot_data_v2.db`, `bt_service_rpc.db`, and `offline-keys.json`).
+//! (`devInfo.db`, `hot_data_v2.db`, and `offline-keys.json`).
 
 use crate::config::atomic_write_bytes;
 use anyhow::Result;
@@ -96,7 +96,8 @@ pub struct HubStore {
     pub data_dir: PathBuf,
     devinfo_db: Arc<Mutex<Connection>>,
     hotdata_db: Arc<Mutex<Connection>>,
-    btrpc_db: Arc<Mutex<Connection>>,
+    #[cfg(test)]
+    btrpc_db: Arc<Mutex<Option<Connection>>>,
     offline_keys_path: PathBuf,
     pub(crate) filesync_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -105,10 +106,8 @@ impl HubStore {
     pub fn open(data_dir: &Path) -> Result<Self> {
         let devinfo_dir = data_dir.join("share/custom/devInfo");
         let hotdata_dir = data_dir.join("local/hotdatasync");
-        let bt_dir = data_dir.join("share/custom/bt_service");
         std::fs::create_dir_all(&devinfo_dir)?;
         std::fs::create_dir_all(&hotdata_dir)?;
-        std::fs::create_dir_all(&bt_dir)?;
 
         let devinfo_db = open_wal(&devinfo_dir.join("devInfo.db"))?;
         devinfo_db.execute_batch(
@@ -129,16 +128,12 @@ impl HubStore {
                CREATE TABLE IF NOT EXISTS "appMsg"(key CHAR PRIMARY KEY, value CHAR NOT NULL);"#,
         )?;
 
-        let btrpc_db = open_wal(&bt_dir.join("bt_service_rpc.db"))?;
-        btrpc_db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS rpc_method(method TEXT PRIMARY KEY NOT NULL);",
-        )?;
-
         let store = Self {
             data_dir: data_dir.to_path_buf(),
             devinfo_db: Arc::new(Mutex::new(devinfo_db)),
             hotdata_db: Arc::new(Mutex::new(hotdata_db)),
-            btrpc_db: Arc::new(Mutex::new(btrpc_db)),
+            #[cfg(test)]
+            btrpc_db: Arc::new(Mutex::new(None)),
             offline_keys_path: data_dir.join("local/offline-keys.json"),
             filesync_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
@@ -149,17 +144,17 @@ impl HubStore {
     pub fn upsert_device(&self, dev: &DeviceRecord) -> Result<()> {
         let conn = self.devinfo_db.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare_cached(
-            "INSERT INTO device_v4 (did, roomid, dev_name, connect_type, pdid, token, mac, room_name, model, online, ip, homeid)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            "INSERT INTO device_v4 (did, roomid, dev_name, connect_type, pdid, token, mac, room_name, urn, model, online, ip, homeid)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(did) DO UPDATE SET
                roomid=excluded.roomid, dev_name=excluded.dev_name, connect_type=excluded.connect_type,
                pdid=excluded.pdid, token=excluded.token, mac=excluded.mac,
-               room_name=excluded.room_name, model=excluded.model, online=excluded.online,
+               room_name=excluded.room_name, urn=excluded.urn, model=excluded.model, online=excluded.online,
                ip=excluded.ip, homeid=excluded.homeid",
         )?;
         stmt.execute(params![
             dev.did, dev.roomid, dev.dev_name, dev.connect_type, dev.pdid, dev.token,
-            dev.mac, dev.room_name, dev.model, dev.online, dev.ip, dev.homeid
+            dev.mac, dev.room_name, dev.urn, dev.model, dev.online, dev.ip, dev.homeid
         ])?;
         Ok(())
     }
@@ -456,9 +451,18 @@ impl HubStore {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn bt_rpc_upsert(&self, method: &str, req: &str, ack: &str, timeout: i64) -> Result<()> {
         let tbl = sanitize_table_ident(method);
-        let mut conn = self.btrpc_db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.btrpc_db.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            let bt_dir = self.data_dir.join("share/custom/bt_service");
+            std::fs::create_dir_all(&bt_dir)?;
+            let db = open_wal(&bt_dir.join("bt_service_rpc.db"))?;
+            db.execute_batch("CREATE TABLE IF NOT EXISTS rpc_method(method TEXT PRIMARY KEY NOT NULL);")?;
+            *guard = Some(db);
+        }
+        let conn = guard.as_mut().unwrap();
         let tx = conn.transaction()?;
         {
             let mut mstmt = tx.prepare_cached("INSERT OR IGNORE INTO rpc_method(method) VALUES (?1)")?;
@@ -532,6 +536,7 @@ fn valid_hot_table(name: &str) -> Result<&str> {
     }
 }
 
+#[cfg(test)]
 fn sanitize_table_ident(method: &str) -> String {
     method
         .chars()
@@ -561,10 +566,14 @@ mod tests {
                 token: "".into(),
                 mac: "AA:BB:CC:DD:EE:FF".into(),
                 room_name: "客厅".into(),
+                urn: "urn:miot-spec-v2:device:light:0000A001:yeelink-lamp:1".into(),
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(store.list_devices().unwrap().len(), 1);
+        let devs = store.list_devices().unwrap();
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].urn, "urn:miot-spec-v2:device:light:0000A001:yeelink-lamp:1");
+        assert!(!dir.join("share/custom/bt_service/bt_service_rpc.db").exists());
         assert_eq!(store.device_count().unwrap(), 1);
         store.hot_set("appMsg", "1001\u{1f602}2.1", r#"{"value":true,"ts":1}"#).unwrap();
         assert!(store.hot_get("appMsg", "1001\u{1f602}2.1").unwrap().is_some());
