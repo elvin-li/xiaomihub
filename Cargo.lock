@@ -610,7 +610,7 @@ checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
 [[package]]
 name = "mesh-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=f04b78029ab3ee265bdc94ac762056586898a2d8#f04b78029ab3ee265bdc94ac762056586898a2d8"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=01d0566a86f0e9646f37c96fd6bb702b14aa70d0#01d0566a86f0e9646f37c96fd6bb702b14aa70d0"
 dependencies = [
  "aes",
  "anyhow",
@@ -742,7 +742,7 @@ dependencies = [
 [[package]]
 name = "protocols-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=f04b78029ab3ee265bdc94ac762056586898a2d8#f04b78029ab3ee265bdc94ac762056586898a2d8"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=01d0566a86f0e9646f37c96fd6bb702b14aa70d0#01d0566a86f0e9646f37c96fd6bb702b14aa70d0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -766,6 +766,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tracing",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -1285,6 +1286,15 @@ name = "wasi"
 version = "0.11.0+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c8d87e72b64a3b4db28d11ce29237c246188f4f51057d65a7eab63b7987e423"
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+dependencies = [
+ "rustls-pki-types",
+]
 
 [[package]]
 name = "windows-link"

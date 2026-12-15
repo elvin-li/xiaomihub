@@ -15,8 +15,8 @@ hex = "0.4"
 http-body-util = "0.1"
 hyper = { version = "1.9", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-mesh-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "f04b78029ab3ee265bdc94ac762056586898a2d8" }
-protocols-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "f04b78029ab3ee265bdc94ac762056586898a2d8", features = ["http-tls", "esphome-proxy", "xiaomi-qr"] }
+mesh-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "01d0566a86f0e9646f37c96fd6bb702b14aa70d0" }
+protocols-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "01d0566a86f0e9646f37c96fd6bb702b14aa70d0", features = ["http-tls", "esphome-proxy", "xiaomi-qr"] }
 rand = "0.8"
 rcgen = "0.13"
 ring = "0.17"
