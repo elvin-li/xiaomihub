@@ -1,0 +1,348 @@
+#!/bin/sh
+# After S50: pin role, then watch identity (at most one watcher via $PIDFILE).
+# $GW resolves /usr/bin/gw_runlevel or /data/local/gw_runlevel.sh fallback.
+
+GW=/usr/bin/gw_runlevel
+GW_FALLBACK=/data/local/gw_runlevel.sh
+PIDFILE=/tmp/S99local-overrides.watch.pid
+NGINX_CONF=/tmp/autowebconfig/nginx.conf
+NGINX_PIDFILE=/var/run/autowebconfig_nginx.pid
+SOCK_UPSTREAM='http://unix:/tmp/central_link_server.sock'
+LOOPBACK_UPSTREAM='http://127.0.0.1:18765'
+PLATFORM_CONF=/etc/platform.conf
+ETH_IFACE=eth0
+ORBSTACK_IP=192.168.139.2
+ORBSTACK_PFX=24
+ORBSTACK_BRD=192.168.139.255
+ORBSTACK_GW=192.168.139.1
+# /31 is the smallest on-link prefix with a broadcast; claims only .206/.207.
+LANIP_PFX=31
+LANIP_BRD=192.168.1.207
+BR_LAN=br-lan
+BR_LAN_DUMMY=xh-lan0
+SYS_CLASS_NET=/sys/class/net
+# Explicit ASCII digits (avoid locale collation ranges like [0-9]).
+DIGITS='0123456789'
+
+# Read positive PID (<=20 ASCII digits, leading zeros stripped) from non-symlink $1 into $SAFE_PID.
+read_safe_pid() {
+    SAFE_PID=""
+    [ -f "$1" ] || return 0
+    IFS= read -r SAFE_PID 2>/dev/null < "$1" || :
+    case "$SAFE_PID" in
+        '' | *[!$DIGITS]*) SAFE_PID="" ;;
+    esac
+    if [ "${#SAFE_PID}" -gt 20 ]; then
+        SAFE_PID=""
+    fi
+    while [ "${#SAFE_PID}" -gt 1 ] && [ "${SAFE_PID#0}" != "$SAFE_PID" ]; do
+        SAFE_PID="${SAFE_PID#0}"
+    done
+}
+
+stop_watch() {
+    if [ -h "$PIDFILE" ]; then
+        echo "S99local-overrides: $PIDFILE is a symlink; refusing to read a pid through it" >&2
+        rm -f "$PIDFILE"
+        return 0
+    fi
+    read_safe_pid "$PIDFILE"
+    case "$SAFE_PID" in
+        '' | 0) ;;
+        *) kill "$SAFE_PID" 2>/dev/null ;;
+    esac
+    rm -f "$PIDFILE"
+}
+
+start_watch() {
+    rm -f "$PIDFILE"
+    (
+        i=0
+        while [ "$i" -lt 45 ]; do
+            grep -qE ':D432[[:space:]]+00000000:0000[[:space:]]+0A' /proc/net/tcp 2>/dev/null && break
+            i=$((i + 1))
+            sleep 1
+        done
+        "$GW" -s auto
+        while true; do
+            sleep 15
+            # Keep lanip first on eth0 and preserve OrbStack default route.
+            apply_eth0_lanip || :
+            disable_stray_multicast || :
+            ensure_orbstack_default || :
+            "$GW" -s auto >/dev/null 2>&1
+        done
+    ) &
+    watch_pid=$!
+    if ! (set -C; printf '%s\n' "$watch_pid" >"$PIDFILE") 2>/dev/null; then
+        echo "S99local-overrides: cannot create $PIDFILE; stopping the watcher" >&2
+        kill "$watch_pid" 2>/dev/null
+        return 1
+    fi
+}
+
+usage() {
+    echo "Usage: $0 {start|stop|restart}"
+}
+
+case "${1:-}" in
+    start | stop | restart) ;;
+    *)
+        usage
+        exit 1
+        ;;
+esac
+if [ $# -gt 1 ]; then
+    echo "$0: unexpected argument '$2' ($1 takes none)" >&2
+    usage >&2
+    exit 1
+fi
+
+hup_autowebconfig_nginx() {
+    if [ -h "$NGINX_PIDFILE" ]; then
+        echo "S99local-overrides: $NGINX_PIDFILE is a symlink; refusing to HUP through it" >&2
+        return 0
+    fi
+    read_safe_pid "$NGINX_PIDFILE"
+    case "$SAFE_PID" in
+        '' | 0) return 0 ;;
+        *) kill -HUP "$SAFE_PID" 2>/dev/null || : ;;
+    esac
+}
+
+lanip_is_unicast() {
+    _v="${1:-}"
+    case "$_v" in
+        '' | *[!$DIGITS.]* | .* | *. | *..*) return 1 ;;
+    esac
+    if [ "${#_v}" -gt 15 ]; then
+        return 1
+    fi
+    _rest="$_v"
+    _n=0
+    _first=0
+    while [ -n "$_rest" ]; do
+        _n=$((_n + 1))
+        if [ "$_n" -gt 4 ]; then
+            return 1
+        fi
+        case "$_rest" in
+            *.*) _oct="${_rest%%.*}"; _rest="${_rest#*.}" ;;
+            *) _oct="$_rest"; _rest="" ;;
+        esac
+        case "$_oct" in
+            '' | ????* | 0?*) return 1 ;;
+        esac
+        if [ "$_oct" -gt 255 ]; then
+            return 1
+        fi
+        if [ "$_n" = 1 ]; then
+            _first="$_oct"
+        fi
+    done
+    if [ "$_n" != 4 ]; then
+        return 1
+    fi
+    if [ "$_first" -lt 1 ] || [ "$_first" -gt 223 ]; then
+        return 1
+    fi
+    return 0
+}
+
+eth0_inet_info() {
+    ETH0_FIRST=""
+    ETH0_N=0
+    ETH0_HAS_LAN=0
+    _want="${2:-}"
+    while read -r _a _b _rest || [ -n "${_a:-}" ]; do
+        [ "$_a" = "inet" ] || continue
+        _addr="${_b%%/*}"
+        [ -n "$_addr" ] || continue
+        ETH0_N=$((ETH0_N + 1))
+        [ -n "$ETH0_FIRST" ] || ETH0_FIRST="$_addr"
+        if [ "$_addr" = "$_want" ]; then
+            ETH0_HAS_LAN=1
+        fi
+    done <<XH_ETH0
+$1
+XH_ETH0
+}
+
+# Ensure ro.sys.lanip/31 is the primary IPv4 on eth0 while keeping 139.2/24 for outbound NAT.
+apply_eth0_lanip() {
+    command -v ip >/dev/null 2>&1 || return 0
+    [ -f "$PLATFORM_CONF" ] || return 0
+    lanip=""
+    while IFS= read -r _pl || [ -n "${_pl:-}" ]; do
+        case "$_pl" in
+            ro.sys.lanip=*)
+                lanip="${_pl#ro.sys.lanip=}"
+                break
+                ;;
+        esac
+    done < "$PLATFORM_CONF"
+    [ -n "$lanip" ] || return 0
+    lanip_is_unicast "$lanip" || return 0
+
+    _show="$(ip addr show dev "$ETH_IFACE" 2>/dev/null)" || return 0
+    eth0_inet_info "$_show" "$lanip"
+
+    # Drop any non-/31 prefix for lanip so wider masks cannot steal neighbor IPs.
+    if [ "$ETH0_HAS_LAN" = 1 ]; then
+        while read -r _a _b _rest || [ -n "${_a:-}" ]; do
+            [ "$_a" = "inet" ] || continue
+            case "${_b:-}" in
+                "$lanip"/*)
+                    [ "$_b" = "$lanip/$LANIP_PFX" ] || \
+                        ip addr del "$_b" dev "$ETH_IFACE" 2>/dev/null || :
+                    ;;
+            esac
+        done <<XH_ETH0_OLD
+$_show
+XH_ETH0_OLD
+        _show="$(ip addr show dev "$ETH_IFACE" 2>/dev/null)" || return 0
+        eth0_inet_info "$_show" "$lanip"
+    fi
+
+    if [ "$ETH0_FIRST" = "$lanip" ]; then
+        return 0
+    fi
+
+    if [ "$ETH0_HAS_LAN" != 1 ]; then
+        _brd="$LANIP_BRD"
+        _pfx="${lanip%.*}"
+        _last="${lanip##*.}"
+        case "$_last" in
+            '' | 0?* | *[!$DIGITS]*) ;;
+            *)
+                if [ "${#_last}" -le 3 ] && [ "$_last" -le 255 ]; then
+                    _brd="${_pfx}.$((_last | 1))"
+                fi
+                ;;
+        esac
+        ip addr add "$lanip/$LANIP_PFX" brd "$_brd" dev "$ETH_IFACE" \
+            2>/dev/null || :
+        _show="$(ip addr show dev "$ETH_IFACE" 2>/dev/null)" || return 0
+        eth0_inet_info "$_show" "$lanip"
+        if [ "$ETH0_HAS_LAN" != 1 ]; then
+            return 0
+        fi
+    fi
+    if [ "$ETH0_FIRST" = "$lanip" ]; then
+        return 0
+    fi
+
+    # Del+readd 139.2/24 so lanip stays listed first (only when >=2 addresses exist).
+    if [ "$ETH0_FIRST" = "$ORBSTACK_IP" ] && [ "$ETH0_N" -ge 2 ]; then
+        if ip addr del "$ORBSTACK_IP/$ORBSTACK_PFX" dev "$ETH_IFACE" 2>/dev/null; then
+            ip addr add "$ORBSTACK_IP/$ORBSTACK_PFX" brd "$ORBSTACK_BRD" \
+                dev "$ETH_IFACE" 2>/dev/null || :
+        fi
+    fi
+    return 0
+}
+
+ensure_orbstack_default() {
+    command -v ip >/dev/null 2>&1 || return 0
+    if ip route show 2>/dev/null | grep -q '^default '; then
+        return 0
+    fi
+    ip route add default via "$ORBSTACK_GW" dev "$ETH_IFACE" 2>/dev/null || :
+    return 0
+}
+
+# Remove dummy br-lan/xh-lan0 so 206/31 lives on eth0 only for vendor mdnsd.
+apply_br_lan_election() {
+    command -v ip >/dev/null 2>&1 || return 0
+    if [ -d "$SYS_CLASS_NET/$BR_LAN_DUMMY" ]; then
+        ip link set "$BR_LAN_DUMMY" down 2>/dev/null || :
+        ip link del "$BR_LAN_DUMMY" 2>/dev/null || :
+    fi
+    if [ -d "$SYS_CLASS_NET/$BR_LAN" ]; then
+        ip addr del "192.168.1.206/$LANIP_PFX" dev "$BR_LAN" 2>/dev/null || :
+        ip link set "$BR_LAN" down 2>/dev/null || :
+        ip link del "$BR_LAN" 2>/dev/null || :
+    fi
+    return 0
+}
+
+# Disable multicast on virtual interfaces outside lo/eth0 so mdnsd sees only lo+eth0.
+disable_stray_multicast() {
+    command -v ip >/dev/null 2>&1 || return 0
+    _iface=""
+    for _iface in $(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | \
+            sed 's/@.*//'); do
+        case "$_iface" in
+            lo | eth0) continue ;;
+        esac
+        ip link set "$_iface" multicast off 2>/dev/null || :
+    done
+    return 0
+}
+
+gw_is_runnable() {
+    [ -f "$1" ] && [ -x "$1" ]
+}
+
+resolve_gw() {
+    if gw_is_runnable "$GW"; then
+        return 0
+    fi
+    if gw_is_runnable "$GW_FALLBACK"; then
+        echo "S99local-overrides: $GW missing or not executable; using $GW_FALLBACK" >&2
+        GW="$GW_FALLBACK"
+        return 0
+    fi
+    return 1
+}
+
+# Point Geek UI /centrallinkws/ proxy_pass at 127.0.0.1:18765 and HUP nginx.
+rewrite_central_link_proxy() {
+    if [ -h "$NGINX_CONF" ]; then
+        echo "S99local-overrides: $NGINX_CONF is a symlink; leaving it alone" >&2
+        return 0
+    fi
+    [ -f "$NGINX_CONF" ] || return 0
+    tmp="$NGINX_CONF.xh-new"
+    rm -f "$tmp"
+    if ! (set -C; sed "s|$SOCK_UPSTREAM|$LOOPBACK_UPSTREAM|g" "$NGINX_CONF" >"$tmp") 2>/dev/null; then
+        echo "S99local-overrides: cannot create $tmp; leaving nginx.conf alone" >&2
+        rm -f "$tmp"
+        return 0
+    fi
+    if ! mv "$tmp" "$NGINX_CONF"; then
+        rm -f "$tmp"
+        return 0
+    fi
+    hup_autowebconfig_nginx
+}
+
+do_start() {
+    apply_eth0_lanip || :
+    apply_br_lan_election || :
+    disable_stray_multicast || :
+    ensure_orbstack_default || :
+    if [ -d /tmp/external ]; then
+        ln -sfn /tmp/external /tmp/miot_central 2>/dev/null || :
+    fi
+    if ! resolve_gw; then
+        echo "S99local-overrides: $GW missing or not executable, skipping" >&2
+        return 0
+    fi
+    "$GW" -s auto
+    stop_watch
+    start_watch || :
+    rewrite_central_link_proxy || :
+}
+
+# Call functions directly rather than re-execing "$0" so non-executable invocations work.
+case "$1" in
+    start) do_start ;;
+    stop) stop_watch ;;
+    restart)
+        stop_watch
+        do_start
+        ;;
+esac
+
+exit 0

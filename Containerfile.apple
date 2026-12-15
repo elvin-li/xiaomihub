@@ -1,0 +1,59 @@
+ARG BUILD_FROM=public.ecr.aws/docker/library/alpine:3.20
+
+# Stage 1: extract armv7 pack and prune to exact on-demand miio_ota + busybox deps (~8 MB vs 49 MB),
+# keeping the 30 MB tarball out of the final image layers.
+FROM ${BUILD_FROM} AS rootfs-prune
+
+RUN apk add --no-cache python3 \
+    && mkdir -p /opt/miot_rootfs
+
+COPY image/armv7_image.tar /tmp/armv7_image.tar
+COPY ot/ /tmp/prune/ot/
+COPY lib/ /tmp/prune/lib/
+
+RUN tar -xf /tmp/armv7_image.tar -C /opt/miot_rootfs \
+    && PYTHONPATH=/tmp/prune/ot:/tmp/prune/lib python3 -c "from pathlib import Path; import linux_ota_apply as m; p = Path('/opt/miot_rootfs'); n = m.prune_miot_rootfs(p); s = m.patch_rootfs_shebangs(p); b = m.patch_miot_rootfs_bugs(p); print(f'pruned {n} unused entries, patched {s} shebangs and {b} scripts in /opt/miot_rootfs')"
+
+# Stage 2: runtime image (~41 MB PSS with full de-shelled central_software_pack, 0 qemu-arm in secondary mode).
+FROM ${BUILD_FROM}
+
+LABEL org.opencontainers.image.title="XiaomiHub" \
+      org.opencontainers.image.source="https://github.com/elvin-li/xiaomihub" \
+      org.opencontainers.image.licenses="LicenseRef-XiaomiHub-NonCommercial-NoModification"
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONOPTIMIZE=2 \
+    MALLOC_ARENA_MAX=1 \
+    MALLOC_TRIM_THRESHOLD_=65536
+
+# Uses Alpine BusyBox `ip` and Python SSL, with stripped Python stdlib/metadata bloat.
+RUN apk add --no-cache \
+      qemu-arm \
+      python3 \
+      py3-cryptography \
+      ca-certificates \
+      mosquitto \
+      stunnel \
+      rsync \
+    && find /usr/lib/python3* -depth \( -name '__pycache__' -o -name '*.pyc' -o -name '*.pyo' -o -name '*.pyi' -o -name '*.dist-info' \) -exec rm -rf {} + \
+    && rm -rf /usr/lib/python3*/test /usr/lib/python3*/unittest /usr/lib/python3*/pydoc_data \
+              /usr/lib/python3*/idlelib /usr/lib/python3*/tkinter /usr/lib/python3*/turtledemo \
+              /usr/lib/python3*/ensurepip /usr/lib/python3*/lib2to3 \
+              /usr/lib/python3*/xmlrpc /usr/lib/python3*/curses \
+              /usr/lib/python3*/turtle.py /usr/lib/python3*/wsgiref \
+              /usr/lib/python3*/venv /usr/lib/python3*/dbm \
+              /usr/lib/python3*/sqlite3/test \
+              /usr/lib/python3*/pydoc.py /usr/lib/python3*/doctest.py \
+              /usr/share/man /usr/share/doc /usr/share/info \
+              /var/cache/apk/* /tmp/* \
+    && PYTHONDONTWRITEBYTECODE= python3 -OO -m compileall -q -f /usr/lib/python3* \
+    && mkdir -p /opt/miot_rootfs /work /.tools/miio
+
+COPY --from=rootfs-prune /opt/miot_rootfs /opt/miot_rootfs
+
+COPY LICENSE /usr/local/share/xiaomihub/LICENSE
+COPY scripts/apple-container-init.sh /usr/local/bin/xiaomihub-apple-init.sh
+RUN chmod +x /usr/local/bin/xiaomihub-apple-init.sh
+
+WORKDIR /work
+ENTRYPOINT ["/usr/local/bin/xiaomihub-apple-init.sh"]

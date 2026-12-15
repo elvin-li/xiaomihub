@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""Loopback stand-in for vendor central_link on 127.0.0.1:18765.
+
+Geek UI `/centrallinkws/` is proxied by autowebconfig nginx to
+`http://unix:/tmp/central_link_server.sock`. Vendor `central_service` never
+creates that socket in this pack, so every GET is 502. This process binds
+127.0.0.1:18765 only (not 0.0.0.0, not 8086, not 18883). S99 rewrites both
+nginx `proxy_pass` lines to `http://127.0.0.1:18765`. Compose runs this
+sidecar with `network_mode: service:miot_central`, so that address is
+nginx's loopback.
+
+GET without `Upgrade: websocket` → HTTP 200, small body, Connection: close.
+`Upgrade: websocket` → HTTP 101 then the socket stays open until the peer
+closes or a long read times out.
+
+stdlib only. Never logs tokens or certs; request headers are not logged.
+"""
+from __future__ import annotations
+
+import base64
+import contextlib
+import hashlib
+import os
+import signal
+import socket
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+
+_ROOT = Path((os.environ.get("XIAOMIHUB_ROOT") or "").strip() or Path(__file__).resolve().parents[1])
+for _lib in (_ROOT / "lib", (os.environ.get("XIAOMIHUB_LIB") or "").strip()):
+    if _lib and str(_lib) not in sys.path:
+        sys.path.insert(0, str(_lib))
+from loglimit import write_line
+from net import http_server
+import runtime
+
+LISTEN_HOST = "127.0.0.1"
+DEFAULT_PORT = 18765
+MAX_PORT_DIGITS = 5
+# nginx proxy_read_timeout on /centrallinkws/ is 86400s.
+HOLD_TIMEOUT = 86400.0
+MAX_CONNECTIONS = 32
+OK_BODY = b"ok\n"
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_PORT_ENV = "XH_CENTRAL_LINK_PORT"
+_HELP_WORDS = ("-h", "--help", "help")
+USAGE = """usage: central_link.py   (takes no arguments)
+Loopback stand-in for vendor central_link on 127.0.0.1:18765 (Geek UI /centrallinkws/)."""
+
+
+def log(msg: str) -> None:
+    write_line(sys.stderr, f"[central_link] {msg}\n")
+
+
+def listen_port() -> int:
+    """XH_CENTRAL_LINK_PORT, or DEFAULT_PORT.
+
+    ASCII digits, at most five of them, in 0..65535. 0 is ephemeral (tests).
+    A blank or junk value falls back rather than crash-looping the sidecar.
+    """
+    raw = os.environ.get(_PORT_ENV)
+    text = raw.strip() if isinstance(raw, str) else ""
+    if not text:
+        return DEFAULT_PORT
+    if not (text.isascii() and text.isdigit()) or len(text) > MAX_PORT_DIGITS:
+        shown = ascii(text[:64]) + ("..." if len(text) > 64 else "")
+        log(f"{_PORT_ENV} is not a port number: {shown}; using {DEFAULT_PORT}")
+        return DEFAULT_PORT
+    value = int(text)
+    if not 0 <= value <= 65535:
+        log(f"{_PORT_ENV} is out of range 0-65535: {value}; using {DEFAULT_PORT}")
+        return DEFAULT_PORT
+    return value
+
+
+def _is_websocket_upgrade(headers) -> bool:
+    raw = headers.get("Upgrade")
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    return any(part.strip().lower() == "websocket" for part in raw.split(","))
+
+
+def _ws_accept(key: str) -> str | None:
+    """Sec-WebSocket-Accept for a handshake key, or None when unusable.
+
+    The key is a nonce, not a token, and it still never reaches the log.
+    """
+    if not (key.isascii() and 1 <= len(key) <= 64):
+        return None
+    digest = hashlib.sha1((key + WS_GUID).encode("ascii")).digest()
+    return base64.b64encode(digest).decode("ascii")
+
+
+class Handler(http_server.QuietHttpHandlerMixin, BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 30
+    server_version = "central_link"
+    sys_version = ""
+
+    def __getattr__(self, name: str):
+        if name.startswith("do_"):
+            return self._method_not_allowed
+        raise AttributeError(name)
+
+    def _method_not_allowed(self) -> None:
+        self._send_plain(405, b"method not allowed\n", extra=(("Allow", "GET"),))
+
+    def _send_plain(
+        self, code: int, body: bytes, extra: tuple[tuple[str, str], ...] = ()
+    ) -> None:
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            for key, value in extra:
+                self.send_header(key, value)
+            self.end_headers()
+            if body and self.command != "HEAD":
+                self.wfile.write(body)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            pass
+        self.close_connection = True
+
+    def do_GET(self) -> None:
+        if _is_websocket_upgrade(self.headers):
+            self._upgrade_websocket()
+            return
+        self._send_plain(200, OK_BODY)
+
+    def _upgrade_websocket(self) -> None:
+        key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
+        accept = _ws_accept(key) if key else None
+        try:
+            self.send_response(101, "Switching Protocols")
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            if accept is not None:
+                self.send_header("Sec-WebSocket-Accept", accept)
+            self.end_headers()
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            self.close_connection = True
+            return
+        self.close_connection = True
+        self._hold_socket()
+
+    def _hold_socket(self) -> None:
+        """Keep the upgraded socket until the peer closes or HOLD_TIMEOUT."""
+        sock = self.connection
+        try:
+            sock.settimeout(HOLD_TIMEOUT)
+        except OSError:
+            return
+        try:
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+        except (TimeoutError, OSError):
+            pass
+
+
+class Server(http_server.BoundedThreadingHTTPServer):
+    """ThreadingHTTPServer bound to IPv4 loopback, with a live-connection cap."""
+
+    request_queue_size = 128
+    max_connections = MAX_CONNECTIONS
+
+
+_SLOT = runtime.ServerSlot()
+_ACTIVE_LOCK = _SLOT._lock
+_CLOSED = _SLOT.closed
+_ACTIVE_HTTP: Server | None = None
+
+
+def _register(httpd: Server | None) -> bool:
+    global _ACTIVE_HTTP
+    ok = _SLOT.register(httpd)
+    if ok:
+        _ACTIVE_HTTP = httpd
+    return ok
+
+
+def _take() -> Server | None:
+    global _ACTIVE_HTTP
+    httpd = _SLOT.take()
+    _ACTIVE_HTTP = None
+    return httpd  # type: ignore[return-value]
+
+
+def close() -> None:
+    """Shut down the loopback listener from another thread."""
+    global _ACTIVE_HTTP
+    _ACTIVE_HTTP = None
+    _SLOT.close()
+
+
+def make_server(port: int | None = None) -> Server:
+    """Bind LISTEN_HOST:port (env default). port 0 is ephemeral."""
+    if port is None:
+        port = listen_port()
+    return Server((LISTEN_HOST, port), Handler)
+
+
+def _install_signal(sig: int, handler) -> None:
+    with contextlib.suppress(ValueError, OSError):
+        signal.signal(sig, handler)
+
+
+def main(argv: list[str] | None = None) -> int:
+    if argv:
+        if len(argv) == 1 and argv[0] in _HELP_WORDS:
+            write_line(sys.stdout, USAGE + "\n")
+            return 0
+        write_line(
+            sys.stderr,
+            f"central_link.py: unexpected argument {str(argv[0])!r} (this takes none)\n{USAGE}\n",
+        )
+        return 2
+    if _CLOSED.is_set():
+        return 0
+    port = listen_port()
+    try:
+        httpd = make_server(port)
+    except OSError as exc:
+        log(f"bind {LISTEN_HOST}:{port} failed: {exc}")
+        return 1
+    bound = httpd.server_address[1]
+    log(f"listen {LISTEN_HOST}:{bound}")
+
+    def _stop(signum, _frame) -> None:
+        if _CLOSED.is_set():
+            return
+        log(f"signal {signum}; shutting down")
+        close()
+
+    _install_signal(signal.SIGTERM, _stop)
+    _install_signal(signal.SIGINT, _stop)
+    try:
+        if not _register(httpd):
+            return 0
+        httpd.serve_forever()
+    finally:
+        with contextlib.suppress(OSError):
+            httpd.server_close()
+        _take()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

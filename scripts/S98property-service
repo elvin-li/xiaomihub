@@ -1,0 +1,57 @@
+#!/bin/sh
+# 202 runs: property_service -l /etc/platform.conf -d /data/local/miio_prop/
+# Host-like, no LAN bind.
+
+LOG=/tmp/property_service.log
+
+usage() {
+    echo "Usage: $0 {start|stop|restart}"
+}
+
+case "${1:-}" in
+    start | stop | restart) ;;
+    *)
+        usage
+        exit 1
+        ;;
+esac
+if [ $# -gt 1 ]; then
+    echo "$0: unexpected argument '$2' ($1 takes none)" >&2
+    usage >&2
+    exit 1
+fi
+
+do_start() {
+    # Refuse logging through a symlink in /tmp; recreate with noclobber (O_EXCL).
+    if [ -h "$LOG" ]; then
+        echo "S98property-service: $LOG is a symlink; removing it instead of logging through it" >&2
+        rm -f "$LOG"
+    fi
+    if [ -x /usr/bin/property_service ]; then
+        mkdir -p /data/local/miio_prop
+        rm -f "$LOG"
+        if ! (set -C; : >"$LOG") 2>/dev/null; then
+            echo "S98property-service: cannot create $LOG; not logging through a planted path" >&2
+            nohup /usr/bin/property_service -l /etc/platform.conf -d /data/local/miio_prop/ \
+                >/dev/null 2>&1 &
+        else
+            nohup /usr/bin/property_service -l /etc/platform.conf -d /data/local/miio_prop/ \
+                >>"$LOG" 2>&1 &
+        fi
+    fi
+}
+
+do_stop() {
+    killall property_service 2>/dev/null || true
+}
+
+# Call functions directly rather than re-execing "$0" so non-executable invocations work.
+case "$1" in
+    start) do_start ;;
+    stop) do_stop ;;
+    restart)
+        do_stop
+        do_start
+        ;;
+esac
+exit 0

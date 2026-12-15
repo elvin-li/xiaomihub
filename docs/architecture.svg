@@ -1,0 +1,272 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 940" width="1440" height="940" role="img" aria-label="XiaomiHub 中枢网关结构与工作原理（v0.6.0 零 qemu-arm 原生去壳架构）">
+  <defs>
+    <style>
+      text {
+        font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", "Helvetica Neue", Arial, sans-serif;
+      }
+      .title { font-size: 23px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-size: 13px; font-weight: 500; fill: #475569; }
+      .sec-title { font-size: 14px; font-weight: 700; fill: #1e293b; }
+      .box-title { font-size: 14px; font-weight: 700; fill: #0f172a; }
+      .box-sub { font-size: 12px; font-weight: 500; fill: #334155; }
+      .box-mono { font-size: 11.5px; font-weight: 500; fill: #475569; }
+      .pill-text { font-size: 12px; font-weight: 700; fill: #ffffff; }
+      .edge-label { font-size: 11px; font-weight: 600; fill: #1e40af; }
+      .edge-label-green { font-size: 11px; font-weight: 600; fill: #047857; }
+      .edge-label-amber { font-size: 11px; font-weight: 600; fill: #b45309; }
+      .kpi-num { font-size: 18px; font-weight: 700; fill: #047857; }
+      .kpi-lbl { font-size: 11.5px; font-weight: 600; fill: #475569; }
+    </style>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#d97706"/>
+    </marker>
+    <marker id="arr-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#64748b"/>
+    </marker>
+  </defs>
+
+  <!-- Outer Canvas -->
+  <rect x="0" y="0" width="1440" height="940" rx="18" fill="#ffffff" stroke="#e2e8f0" stroke-width="2"/>
+
+  <!-- Header Banner -->
+  <rect x="24" y="20" width="1392" height="72" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="44" y="50" class="title">XiaomiHub 中枢网关结构与工作原理（v0.6.0 零 qemu-arm 原生去壳架构）</text>
+  <text x="44" y="75" class="subtitle">单进程 Python 3 统一守护 · 原生逆向去壳替代官方 ARM 二进制 · 进程内 MIPS Broker &amp; ABI 自适应回退 · 完整保留云/本地 OTA 与主备仲裁</text>
+
+  <!-- Header Metric Badge -->
+  <rect x="975" y="31" width="424" height="50" rx="10" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.5"/>
+  <text x="1187" y="53" text-anchor="middle" font-size="13.5" font-weight="700" fill="#065f46">备中枢实测：4 进程 · 0 qemu-arm · 0 mosquitto</text>
+  <text x="1187" y="72" text-anchor="middle" font-size="12.5" font-weight="600" fill="#047857">总常驻 40.59 MiB PSS（41,566 kB）· Apple 容器上限 200 MiB</text>
+
+  <!-- LAYER 1: External Cloud, Primary Hub, Hardware, Clients -->
+  <text x="28" y="114" class="sec-title">第一层 · 外部云端、局域网主中枢、蓝牙硬件与生态终端</text>
+
+  <!-- 1. Xiaomi Cloud OT -->
+  <rect x="24" y="124" width="320" height="82" rx="10" fill="#fffbeb" stroke="#fcd34d" stroke-width="1.5"/>
+  <rect x="38" y="135" width="96" height="22" rx="6" fill="#d97706"/>
+  <text x="86" y="150" text-anchor="middle" class="pill-text">小米云 OT</text>
+  <text x="144" y="151" class="box-title">Xiaomi Cloud</text>
+  <text x="38" y="175" class="box-sub">ot.io.mi.com:443（TLS-PSK ots）/ UDP :8053</text>
+  <text x="38" y="195" class="box-mono">miio_client 保持云端在线 · XH_OFFLINE=1 完全静默</text>
+
+  <!-- 2. LAN Primary Hub -->
+  <rect x="364" y="124" width="352" height="82" rx="10" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.5"/>
+  <rect x="378" y="135" width="112" height="22" rx="6" fill="#2563eb"/>
+  <text x="434" y="150" text-anchor="middle" class="pill-text">局域网主中枢</text>
+  <text x="500" y="151" class="box-title">Primary Central Hub</text>
+  <text x="378" y="175" class="box-sub">mDNS _miot-central._tcp 仲裁 · mTLS :18883</text>
+  <text x="378" y="195" class="box-mono">hotDataSync v3.4 增量状态 · fileSync TLS-PSK :18873</text>
+
+  <!-- 3. BLE / Mesh Hardware -->
+  <rect x="736" y="124" width="340" height="82" rx="10" fill="#f0fdf4" stroke="#86efac" stroke-width="1.5"/>
+  <rect x="750" y="135" width="116" height="22" rx="6" fill="#059669"/>
+  <text x="808" y="150" text-anchor="middle" class="pill-text">蓝牙 / Mesh 硬件</text>
+  <text x="876" y="151" class="box-title">BLE &amp; Proxy Nodes</text>
+  <text x="750" y="175" class="box-sub">MiBeacon 0xFE95 · BLE Mesh 1.0/2.0 GATT 0x1828</text>
+  <text x="750" y="195" class="box-mono">本机蓝牙（BlueZ/CoreBluetooth）+ 最多 16 台 ESP32 :6053</text>
+
+  <!-- 4. Ecosystem Clients -->
+  <rect x="1096" y="124" width="320" height="82" rx="10" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1.5"/>
+  <rect x="1110" y="135" width="96" height="22" rx="6" fill="#7c3aed"/>
+  <text x="1158" y="150" text-anchor="middle" class="pill-text">生态客户端</text>
+  <text x="1216" y="151" class="box-title">HA / UniHome / 浏览器</text>
+  <text x="1110" y="175" class="box-sub">UniHome Link :18089 · HA MQTT Discovery</text>
+  <text x="1110" y="195" class="box-mono">极客版 :18086 · 一体化管理台 :18088/identity</text>
+
+  <!-- Top Interconnect Arrows (Layer 1 <-> Layer 2, y=206 to y=268) -->
+  <!-- Cloud OT <-> ot/glue_services -->
+  <line x1="184" y1="206" x2="184" y2="262" stroke="#d97706" stroke-width="2" marker-end="url(#arr-amber)" marker-start="url(#arr-amber)"/>
+  <rect x="92" y="219" width="184" height="22" rx="5" fill="#fffbeb" stroke="#fcd34d"/>
+  <text x="184" y="234" text-anchor="middle" class="edge-label-amber">OT RPC / _sync / OTA 事件</text>
+
+  <!-- Primary <-> mDNS + Central Service + HotDataSync -->
+  <line x1="416" y1="206" x2="416" y2="262" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-blue)" marker-start="url(#arr-blue)"/>
+  <rect x="331" y="219" width="170" height="22" rx="5" fill="#eff6ff" stroke="#93c5fd"/>
+  <text x="416" y="234" text-anchor="middle" class="edge-label">mTLS :18883 + hotDataSync</text>
+
+  <line x1="598" y1="206" x2="598" y2="232" stroke="#2563eb" stroke-width="2" stroke-dasharray="5,3"/>
+  <path d="M 598 232 L 512 232 L 512 262" fill="none" stroke="#2563eb" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arr-blue)"/>
+  <rect x="520" y="219" width="156" height="22" rx="5" fill="#eff6ff" stroke="#93c5fd"/>
+  <text x="598" y="234" text-anchor="middle" class="edge-label">stunnel TLS-PSK :18873</text>
+
+  <!-- BLE Hardware <-> BLE Engine -->
+  <line x1="880" y1="206" x2="880" y2="262" stroke="#059669" stroke-width="2" marker-end="url(#arr-green)" marker-start="url(#arr-green)"/>
+  <rect x="788" y="219" width="184" height="22" rx="5" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="880" y="234" text-anchor="middle" class="edge-label-green">广播帧 + GATT 读写 / Proxy</text>
+
+  <!-- Ecosystem Clients <-> Access Plane -->
+  <line x1="1256" y1="206" x2="1256" y2="262" stroke="#64748b" stroke-width="2" marker-end="url(#arr-slate)" marker-start="url(#arr-slate)"/>
+  <rect x="1152" y="219" width="208" height="22" rx="5" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="1256" y="234" text-anchor="middle" class="edge-label">HTTP/WS · Link v1 · MQTT</text>
+
+  <!-- LAYER 2: Unified Single-Process Runtime Container -->
+  <rect x="24" y="268" width="1392" height="476" rx="14" fill="#f8fafc" stroke="#94a3b8" stroke-width="2"/>
+  <rect x="40" y="280" width="1360" height="32" rx="8" fill="#0f172a"/>
+  <text x="58" y="301" font-size="13.5" font-weight="700" fill="#ffffff">第二层 · XiaomiHub 统一单进程守护核心（scripts/supervisor.py，PID 1 原生事件驱动架构）</text>
+  <text x="1384" y="301" text-anchor="end" font-size="12" font-weight="600" fill="#93c5fd">lib/runtime.py · lib/central_certs.py · lib/wire/ · lib/net/</text>
+
+  <!-- COLUMN A (Left): Reverse-Engineered Native MIPS Bus -->
+  <rect x="40" y="324" width="510" height="404" rx="12" fill="#ffffff" stroke="#60a5fa" stroke-width="1.8"/>
+  <text x="56" y="348" class="sec-title">1. 逆向全原生 MIPS 总线核心（ot/mips/ · 零 qemu-arm）</text>
+
+  <!-- In-process Broker Bus Bar -->
+  <rect x="56" y="360" width="478" height="48" rx="9" fill="#1d4ed8"/>
+  <text x="295" y="381" text-anchor="middle" font-size="13.5" font-weight="700" fill="#ffffff">进程内 LocalMipsBroker（ot/mips/broker.py）</text>
+  <text x="295" y="399" text-anchor="middle" font-size="11.5" font-weight="500" fill="#dbeafe">纯 Python selectors 事件驱动 · mosquitto.sock / 127.0.0.1:8884 · 消除独立 mosquitto 子进程</text>
+
+  <!-- Vertical Bus Trunk Dropper -->
+  <line x1="295" y1="408" x2="295" y2="424" stroke="#2563eb" stroke-width="2"/>
+
+  <!-- 2x2 Grid + Bottom Span inside Column A -->
+  <!-- A1: central_service -->
+  <rect x="56" y="424" width="232" height="84" rx="8" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2"/>
+  <text x="68" y="444" class="box-title">central_service.py</text>
+  <text x="68" y="464" class="box-sub">mTLS 备中枢链路 · auth/subMaster</text>
+  <text x="68" y="482" class="box-mono">主备角色仲裁（secondary ↔ primary）</text>
+  <text x="68" y="499" class="box-mono">响应全套 mips_callapi 本地查询</text>
+
+  <!-- A2: hotdatasync -->
+  <rect x="302" y="424" width="232" height="84" rx="8" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2"/>
+  <text x="314" y="444" class="box-title">hotdatasync.py</text>
+  <text x="314" y="464" class="box-sub">hotDataSync v3.4 备机实时同步</text>
+  <text x="314" y="482" class="box-mono">拉取并持久化 hot_data_v2.db</text>
+  <text x="314" y="499" class="box-mono">替代 10 MB QEMU hotdatasync 二进制</text>
+
+  <!-- A3: property_service -->
+  <rect x="56" y="520" width="232" height="86" rx="8" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2"/>
+  <text x="68" y="540" class="box-title">property_service.py</text>
+  <text x="68" y="560" class="box-sub">Android 共享内存协议 · mmap 红黑树</text>
+  <text x="68" y="578" class="box-mono">兼容 mgetprop/msetprop &amp; persist.*</text>
+  <text x="68" y="595" class="box-mono">启动前 ELF 符号与 ABI 自适应探测</text>
+
+  <!-- A4: glue_services + http_service -->
+  <rect x="302" y="520" width="232" height="86" rx="8" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2"/>
+  <text x="314" y="540" class="box-title">glue_services &amp; http</text>
+  <text x="314" y="560" class="box-sub">共享单总线（MipsBusClient）</text>
+  <text x="314" y="578" class="box-mono">合一接管 baseGw / ot / fileSync</text>
+  <text x="314" y="595" class="box-mono">centralCtl / othook / http 客户端</text>
+
+  <!-- A5: bt_bridge & pack/runtime + lazy helpers -->
+  <rect x="56" y="618" width="478" height="96" rx="8" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="70" y="639" class="box-title">bt_bridge.py &amp; ot/pack/runtime.py（Runlevel 状态机 + 按需回退与 OTA）</text>
+  <text x="70" y="659" class="box-sub">• HyperConnect role=2 从网关协同：主中枢在线时注册为备蓝牙节点，故障时升主</text>
+  <text x="70" y="678" class="box-sub">• 原生启动跳过空闲 dnssd_bridge（chroot 回退时按需拉起），证书采用标准库零 Rust 依赖校验</text>
+  <text x="70" y="697" class="box-mono">• ABI 不兼容 / XH_NATIVE_*=0 / 升主时平滑回退 chroot；保留云端 miIO.ota 与本地 tar.xz 原子升级</text>
+
+  <!-- Internal Horizontal Arrow Col A <-> Col B -->
+  <line x1="550" y1="526" x2="584" y2="526" stroke="#059669" stroke-width="2" marker-end="url(#arr-green)" marker-start="url(#arr-green)"/>
+  <text x="567" y="514" text-anchor="middle" font-size="10.5" font-weight="700" fill="#047857">role</text>
+
+  <!-- COLUMN B (Middle): BLE / Mesh 2.0 Engine -->
+  <rect x="584" y="324" width="386" height="404" rx="12" fill="#ffffff" stroke="#34d399" stroke-width="1.8"/>
+  <text x="600" y="348" class="sec-title">2. 蓝牙 &amp; BLE Mesh 2.0 引擎（ot/ble/）</text>
+
+  <rect x="600" y="362" width="354" height="90" rx="8" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.2"/>
+  <text x="614" y="382" class="box-title">ble_gateway.py + ble/mibeacon.py</text>
+  <text x="614" y="402" class="box-sub">0xFE95 AES-CCM 本地解密 · 有界队列与背压控制</text>
+  <text x="614" y="420" class="box-mono">• 60s _registered_seen 防双广播交替误报</text>
+  <text x="614" y="438" class="box-mono">• 支持 auto / central_slave / parallel 三工作模式</text>
+
+  <rect x="600" y="464" width="354" height="94" rx="8" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.2"/>
+  <text x="614" y="484" class="box-title">ble/mesh_proxy.py + mesh_provision.py</text>
+  <text x="614" y="504" class="box-sub">GATT Proxy 0x1828 · 小米 0x038F 厂商帧 + SIG HSL</text>
+  <text x="614" y="522" class="box-mono">• 验密后置 (iv_index, seq, src) 去重，过滤中继重传</text>
+  <text x="614" y="540" class="box-mono">• 256 步块 SEQ 预留 + 扫码/离线一键配置与调光</text>
+
+  <rect x="600" y="570" width="354" height="72" rx="8" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.2"/>
+  <text x="614" y="590" class="box-title">lan/esphome/ 分布式蓝牙代理池</text>
+  <text x="614" y="610" class="box-sub">最多 16 台 ESP32（:6053 明文 / Noise PSK）协同</text>
+  <text x="614" y="628" class="box-mono">集群主备选举 · 25 ms 错峰发包 · Proxy 节点防降级</text>
+
+  <rect x="600" y="654" width="354" height="60" rx="8" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="614" y="674" class="box-title">防双控写入门控（role == 2 只读保护）</text>
+  <text x="614" y="694" class="box-mono">主中枢健康时 Mesh 置只读（ERR_READONLY -4003），接管后立即开放</text>
+
+  <!-- Internal Horizontal Arrow Col B <-> Col C -->
+  <line x1="970" y1="526" x2="1004" y2="526" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-blue)" marker-start="url(#arr-blue)"/>
+  <text x="987" y="514" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e40af">推送</text>
+
+  <!-- COLUMN C (Right): Access, UI, mDNS, Mesh RE -->
+  <rect x="1004" y="324" width="396" height="404" rx="12" fill="#ffffff" stroke="#a78bfa" stroke-width="1.8"/>
+  <text x="1020" y="348" class="sec-title">3. 接入桥接、mDNS 与管理控制台</text>
+
+  <rect x="1020" y="362" width="364" height="84" rx="8" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1.2"/>
+  <text x="1034" y="382" class="box-title">lib/unihome_link.py &amp; lib/ha_mqtt.py</text>
+  <text x="1034" y="402" class="box-sub">UniHome Link v1 二进制长连接（:18089 / link.sock）</text>
+  <text x="1034" y="420" class="box-mono">自动融合 devInfo.db 房间名称 · 状态增量合并下发</text>
+  <text x="1034" y="437" class="box-mono">HA 2026.12 Schema MQTT 自动发现与本地反控</text>
+
+  <rect x="1020" y="458" width="364" height="88" rx="8" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1.2"/>
+  <text x="1034" y="478" class="box-title">luci/{luci_shim,auth,views}.py（:18088）</text>
+  <text x="1034" y="498" class="box-sub">/identity 5 分区控制台 · 登录防爆破 + 热重载保存</text>
+  <text x="1034" y="516" class="box-mono">路径 A 纯离线扫码提密（RC4 用后即焚）/ 路径 B 备机导入</text>
+  <text x="1034" y="534" class="box-mono">硬拦截生产 DID 与 IP · 支持本地 tar.xz 网页一键 OTA</text>
+
+  <rect x="1020" y="558" width="364" height="72" rx="8" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1.2"/>
+  <text x="1034" y="578" class="box-title">lan/geek_ui.py（:18086 极客版 / WS）</text>
+  <text x="1034" y="598" class="box-sub">/centrallinkws/ + 极客版前端静态资源离线持久化缓存</text>
+  <text x="1034" y="616" class="box-mono">支持 6 位码一键读取 &amp; geek_auto_login EC-JPAKE 自动登录</text>
+
+  <rect x="1020" y="642" width="364" height="72" rx="8" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1.2"/>
+  <text x="1034" y="662" class="box-title">lan/mdns/ + central_pass + mesh/</text>
+  <text x="1034" y="682" class="box-sub">状态机严格区分等待/成功/失败，毫秒级触发主备切换</text>
+  <text x="1034" y="700" class="box-mono">:18883 TLS 透传主中枢 · 可选 WHC cab_meshd/tbus 接入</text>
+
+  <!-- Vertical Connectors to Layer 3 (y=744 to y=774) -->
+  <line x1="252" y1="728" x2="252" y2="770" stroke="#64748b" stroke-width="1.8" marker-end="url(#arr-slate)"/>
+  <line x1="720" y1="728" x2="720" y2="770" stroke="#059669" stroke-width="1.8" marker-end="url(#arr-green)"/>
+  <line x1="1188" y1="728" x2="1188" y2="770" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr-blue)"/>
+
+  <!-- LAYER 3: Bottom Cards (Persistence, Measured KPIs, Failover Flow) -->
+  <!-- Bottom Card 1 -->
+  <rect x="24" y="774" width="448" height="144" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="42" y="800" class="sec-title">持久化存储、配置隔离与安全边界</text>
+  <text x="42" y="824" class="box-sub">• 密钥与身份：identity/current/（0600 落盘）· offline-keys.json</text>
+  <text x="42" y="845" class="box-sub">• 同步数据库：hot_data_v2.db · devInfo.db · bt_service_rpc.db</text>
+  <text x="42" y="866" class="box-sub">• 双层门控：hub.yaml 永不改写，allow_primary 等高危门控默认锁死</text>
+  <text x="42" y="887" class="box-sub">• 生产护栏：拒绝生产 DID / 100000001 / XiaoQiang 主机名防抢占</text>
+  <text x="42" y="906" class="box-mono">• 平台支持：HAOS 加载项 · Linux Docker (ARM/x86) · macOS Apple container</text>
+
+  <!-- Bottom Card 2 -->
+  <rect x="492" y="774" width="456" height="144" rx="12" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.5"/>
+  <text x="510" y="800" class="sec-title">v0.6.0 演进成果与实测资源对比</text>
+  <text x="510" y="824" class="box-sub">• 原版 / 早期全容器多进程（10+ QEMU）：~100.8 MiB PSS（384 MiB 限额）</text>
+  <text x="510" y="845" class="box-sub">• v0.5.4 单总线胶水整合（3 QEMU）：~74–76 MiB PSS</text>
+  <text x="510" y="867" font-size="13" font-weight="700" fill="#065f46">• v0.6.0 备中枢全原生去壳（0 QEMU）：40.59 MiB PSS（4 进程）</text>
+
+  <rect x="510" y="879" width="132" height="28" rx="6" fill="#ffffff" stroke="#a7f3d0"/>
+  <text x="576" y="898" text-anchor="middle" font-size="12" font-weight="700" fill="#047857">常驻 4 进程</text>
+  <rect x="652" y="879" width="136" height="28" rx="6" fill="#ffffff" stroke="#a7f3d0"/>
+  <text x="720" y="898" text-anchor="middle" font-size="12" font-weight="700" fill="#047857">内存限额 200 MiB</text>
+  <rect x="798" y="879" width="132" height="28" rx="6" fill="#ffffff" stroke="#a7f3d0"/>
+  <text x="864" y="898" text-anchor="middle" font-size="12" font-weight="700" fill="#047857">回归 9,093 项通过</text>
+
+  <!-- Bottom Card 3 -->
+  <rect x="968" y="774" width="448" height="144" rx="12" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.5"/>
+  <text x="986" y="800" class="sec-title">主备自动容灾与 ABI 自适应切换机制</text>
+
+  <rect x="986" y="814" width="124" height="52" rx="8" fill="#ffffff" stroke="#60a5fa"/>
+  <text x="1048" y="836" text-anchor="middle" font-size="12" font-weight="700" fill="#1e40af">常态备中枢</text>
+  <text x="1048" y="854" text-anchor="middle" font-size="11" fill="#475569">零 QEMU 静默同步</text>
+
+  <line x1="1110" y1="840" x2="1136" y2="840" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-blue)"/>
+
+  <rect x="1140" y="814" width="128" height="52" rx="8" fill="#ffffff" stroke="#f59e0b"/>
+  <text x="1204" y="836" text-anchor="middle" font-size="12" font-weight="700" fill="#b45309">故障自动升主</text>
+  <text x="1204" y="854" text-anchor="middle" font-size="11" fill="#475569">开放控制 + 接管服务</text>
+
+  <line x1="1268" y1="840" x2="1294" y2="840" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-blue)"/>
+
+  <rect x="1298" y="814" width="102" height="52" rx="8" fill="#ffffff" stroke="#10b981"/>
+  <text x="1349" y="836" text-anchor="middle" font-size="12" font-weight="700" fill="#047857">恢复交还</text>
+  <text x="1349" y="854" text-anchor="middle" font-size="11" fill="#475569">退回备角色</text>
+
+  <text x="986" y="888" class="box-sub">• OTA 升级或固件变化时：启动前探测 ELF/符号并校验 mgetprop/msetprop</text>
+  <text x="986" y="906" class="box-mono">• 检测到 ABI 差异或参数不兼容即自动回退官方组件，OTA 升级不中断</text>
+</svg>

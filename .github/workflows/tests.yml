@@ -1,0 +1,91 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+# The three suites are independent — separate runners rather than three steps
+# of one job. They were sequential, and `sh scripts/test.sh` fails the job, so
+# for as long as the unit suite was red for a filesystem reason (see
+# lib/test_stat_key_fine_clock.py) the shell and init suites did not run here
+# at all. Two thousand assertions about the operator-facing entrypoints were
+# not being checked by anything, and nothing said so: the board showed one red
+# job whose first step was the only one anybody looked at.
+#
+# The timeouts are per suite and generous rather than snug. They were five
+# minutes each, set when these suites were a fraction of their current size.
+# The unit suite is 3274 cases over five roots now; run serially it took 16 to
+# 21 minutes on a developer Mac, so what it takes on this runner is not
+# something to quote from here. `sh scripts/test.sh` runs each root a module at
+# a time, and the unit step below passes `-j 2` rather than taking the default
+# of half the runner's cores (one worker on a 2-core runner, which is the serial
+# run it replaced), so the job does not depend on which image it lands on. The
+# soak that was the condition for that is done: three verify runs (int-e6f3a80,
+# int-6919bde, int-743253d) ran the `-j` runner end to end with status 0. A
+# timeout here is a backstop against a hang, not a performance budget; if one
+# of these ever needs the headroom, that is worth seeing as a slow suite rather
+# than as a red one.
+jobs:
+  unit:
+    name: unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the packages the optional-path tests need
+        run: python -m pip install --disable-pip-version-check -r requirements-dev.txt
+      # shellcheck is the third optional dependency and the one pip cannot
+      # supply. ubuntu-latest ships it, and this step is what makes that a
+      # stated requirement rather than a lucky one: without it the
+      # malformed-directive case in lib/test_checked_in_config.py -- the only
+      # thing in the tree that checks this repo's `# shellcheck` grammar against
+      # a real parser instead of restating it -- goes quiet, which is the
+      # failure lib/test_optional_deps.py exists to notice. `|| true` on the
+      # update alone: a stale index must not fail the job, a missing shellcheck
+      # is caught by the suite itself and reported there by name.
+      - name: Install shellcheck if the runner image does not have it
+        run: command -v shellcheck || { sudo apt-get update || true; sudo apt-get install -y shellcheck; }
+      - name: Run unit tests
+        timeout-minutes: 15
+        # A missing optional package or tool is a skip on a developer's box and
+        # a failure here; see lib/test_optional_deps.py.
+        env:
+          XH_REQUIRE_OPTIONAL: "1"
+        # --check-live-store: data/, identity/ and logs/ start empty here and
+        # nothing else writes them, so a test that does fails the job with the
+        # path named. Off by default because in the main tree they are the
+        # live store.
+        run: sh scripts/test.sh -j 2 --check-live-store
+
+  shell:
+    name: shell
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the packages the optional-path tests need
+        run: python -m pip install --disable-pip-version-check -r requirements-dev.txt
+      - name: Run shell tests
+        timeout-minutes: 15
+        run: bash scripts/test-shell.sh
+
+  init:
+    name: init
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the packages the optional-path tests need
+        run: python -m pip install --disable-pip-version-check -r requirements-dev.txt
+      - name: Run init tests
+        timeout-minutes: 15
+        run: bash scripts/test-init.sh

@@ -1,0 +1,119 @@
+XiaomiHub Source-Available Personal Non-Commercial No-Modification License
+
+Copyright (c) 2026 elvin-li. All rights reserved.
+
+This repository ("Software") is source-available, NOT open-source software.
+Access to the source code does not grant permission to copy, modify,
+redistribute, or use the Software commercially.
+
+1. Permitted Use
+
+Subject to strict compliance with all terms of this License, elvin-li grants
+you a limited, personal, non-exclusive, non-transferable, revocable license to:
+
+  a. View and read the source code solely for personal study, inspection, and
+     security auditing.
+  b. Download, install, and run unmodified official copies of the Software
+     (including official container images and Home Assistant OS add-on packages
+     published by elvin-li) solely for personal, non-commercial self-use on
+     hardware and home networks personally owned or controlled by you.
+  c. Create or edit local runtime configuration files (such as `hub.yaml`,
+     `hub.local.yaml`, environment variables, or Home Assistant add-on options)
+     strictly as necessary to operate an unmodified copy of the Software for
+     personal, non-commercial use.
+  d. Submit bug reports, security disclosures, or feedback Issues to the
+     official repository (https://github.com/elvin-li/xiaomihub). No right is
+     granted to modify or create derivative works of the Software without prior
+     written permission.
+
+2. Prohibited Actions (Without Prior Written Permission from elvin-li)
+
+You may NOT, directly or indirectly:
+
+  a. Copy or Extract: Copy, extract, port, translate, or incorporate any part
+     of the source code, protocol implementations, scripts, web UI, icons,
+     configuration templates, or documentation into any other software,
+     project, firmware, or service.
+  b. Modify or Create Derivative Works (Strictly No Modification): Modify,
+     adapt, alter, patch, translate, reverse-engineer, decompile, rebrand,
+     repackage, or create any derivative works based on the Software in whole
+     or in part, for any purpose whatsoever (whether private, internal, or
+     distributed), or run any modified version of the Software.
+  c. Redistribute or Mirror: Redistribute, republish, sublicense, mirror,
+     host, or offer copies of the Software (whether modified or unmodified),
+     including container images, Home Assistant add-on repositories, or
+     binary/source archives, to any third party.
+  d. Commercial Use (Strictly No Commercial Use): Use, deploy, integrate, or
+     exploit the Software in whole or in part for any commercial, business,
+     enterprise, corporate, revenue-generating, monetized, or paid purpose —
+     including but not limited to selling, leasing, or bundling hardware,
+     gateways, or devices with the Software pre-installed or pre-configured;
+     offering paid installation, deployment, maintenance, technical-support, or
+     consulting services; operating SaaS, cloud, or hosted services; bundling
+     the Software into paid tutorials, courses, communities, or memberships;
+     or using the Software for commercial marketing or traffic-driving promotion.
+  e. Remove Notices: Remove, obscure, or alter any copyright, authorship,
+     or license notices in the Software or its documentation.
+
+3. Third-Party Marks & User-Supplied Files
+
+This License applies exclusively to the original code, scripts, templates, UI,
+assets, and documentation authored in XiaomiHub. It grants no rights to any
+third-party trademarks (including "Xiaomi", "Mijia", "MiWiFi", or related
+product names) or to any third-party firmware or binary files that a user
+independently supplies on their own local system.
+
+4. Termination
+
+Your rights under this License terminate automatically and immediately without
+notice if you breach any of its terms. Upon termination, you must cease all
+use of the Software and destroy all copies in your possession or control.
+
+5. No Warranty & Limitation of Liability
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF, OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+6. Commercial & Special Licensing
+
+For commercial licensing, modification permission, redistribution permission,
+or other authorizations beyond the scope of this License, please contact
+elvin-li via the official repository: https://github.com/elvin-li/xiaomihub.
+
+-------------------------------------------------------------------------------
+
+中文说明（仅供参考，如与英文条款有歧义，以英文正文为准）
+
+Copyright (c) 2026 elvin-li. 保留所有权利。
+
+本仓库为「源码公开（Source-Available）」项目，而非开源软件。代码公开可见不代表
+授权复制、修改、分发或商业使用：
+
+1. 允许范围：
+   - 个人学习阅读与安全审计源码；
+   - 在个人自有的设备与家庭网络中，原样部署和运行由 elvin-li 官方发布的未修改
+     版本（含官方 Docker 镜像与 HAOS 加载项），仅限个人非商业自用；
+   - 仅限编辑本地运行配置文件（如 `hub.yaml`、`hub.local.yaml`、环境变量或 HA
+     加载项选项）以原样运行本软件；
+   - 向官方仓库（https://github.com/elvin-li/xiaomihub）提交 Bug 反馈或 Issue。
+
+2. 未经著作权人（elvin-li）事先书面许可，严禁以下行为：
+   - 严禁修改（Strictly No Modification）：禁止以任何目的（含个人私用、内部修改、
+     打补丁、换皮去标识、反编译或重新打包）修改、改编本软件全部或部分代码，禁止
+     制作任何衍生作品，亦禁止运行任何修改版本；
+   - 严禁商用（Strictly No Commercial Use）：禁止将本软件全部或部分用于任何商业用途、
+     企业经营或收费盈利场景（包括但不限于预装/代配置售卖或租赁硬件设备、提供有偿
+     安装/部署/运维/咨询服务、托管或 SaaS 服务、捆绑于付费教程/课程/社群/会员，或
+     用于商业引流推广）；
+   - 严禁复制移植：禁止复制、摘取、移植或集成代码、协议实现、脚本、Web UI、图标、
+     配置模板或文档至其他软件、固件或服务；
+   - 严禁再分发与镜像托管：禁止向任何第三方再分发、公开镜像、二次打包或搭建第三方
+     Docker 镜像与 HAOS 加载项仓库；
+   - 严禁移除声明：禁止删除、隐藏或篡改源码及文档中的版权与本许可声明。
+
+3. 违反本协议任何条款，上述个人使用授权将自动立即终止，并须立即停止使用与销毁全部
+   副本。如需商业授权、修改授权或分发许可，请通过官方仓库联系 elvin-li。

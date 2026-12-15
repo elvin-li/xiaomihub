@@ -1,0 +1,476 @@
+{
+  "version": 1,
+  "kdf": {
+    "s1": [
+      {
+        "m_hex": "74657374",
+        "expected_hex": "b73cefbd641ef2ea598c2b6efb62f79c"
+      },
+      {
+        "m_hex": "736d6b32",
+        "expected_hex": "4f90480c1871bfbffd16971f4d8d10b1"
+      }
+    ],
+    "k1": {
+      "n_hex": "3216d1509884b533248541792b877f98",
+      "salt_hex": "2ba14ffa0df8cfa5d393be5d62189935",
+      "p_hex": "5a09d60797800d6202",
+      "expected_hex": "060aa631c75a08da3cd3730a7b9cfb47"
+    },
+    "k2": [
+      {
+        "net_key_hex": "f7a2a44f8e8a8029064f173ddc1e2b00",
+        "p_hex": "00",
+        "nid": 127,
+        "enc_key_hex": "9f589181a0f50de73c8070c7a6d27f46",
+        "priv_key_hex": "4c715bd4a64b938f99b453351653124f"
+      },
+      {
+        "net_key_hex": "f7a2a44f8e8a8029064f173ddc1e2b00",
+        "p_hex": "010102030405060708",
+        "nid": 34,
+        "enc_key_hex": "b737744332123132fbc5954962c835b3",
+        "priv_key_hex": "0e94a160217fcd8cbd2ee76ef4d85158"
+      }
+    ],
+    "k3": {
+      "net_key_hex": "f7a2a44f8e8a8029064f173ddc1e2b00",
+      "expected_hex": "ff046958233db014"
+    },
+    "k4": {
+      "app_key_hex": "3216d1509884b533248541792b877f98",
+      "expected": 56
+    },
+    "identity_key": {
+      "net_key_hex": "f7a2a44f8e8a8029064f173ddc1e2b00",
+      "expected_hex": "877de1a131c87a8c6767e655061963a7"
+    },
+    "beacon_key": {
+      "net_key_hex": "f7a2a44f8e8a8029064f173ddc1e2b00",
+      "expected_hex": "ccae3c53a3bb6fab728ee94a390dc91f"
+    }
+  },
+  "beacon": {
+    "network_id_hex": "ff046958233db014",
+    "beacon_key_hex": "ccae3c53a3bb6fab728ee94a390dc91f",
+    "valid_hex": "0102ff046958233db01412345678f766a1ff59836eab",
+    "expected": {
+      "key_refresh": false,
+      "iv_update": true,
+      "iv_index": 305419896
+    },
+    "invalid_auth_hex": "0102ff046958233db01412345678f766a1ff59836e54",
+    "wrong_netid_hex": "0102fe046958233db01412345678f766a1ff59836eab"
+  },
+  "sar": [
+    {
+      "msg_type": 0,
+      "payload_hex": "01020304",
+      "mtu": 23,
+      "expected_hex": [
+        "0001020304"
+      ]
+    },
+    {
+      "msg_type": 2,
+      "payload_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c",
+      "mtu": 23,
+      "expected_hex": [
+        "42000102030405060708090a0b0c0d0e0f101112",
+        "82131415161718191a1b1c1d1e1f202122232425",
+        "c2262728292a2b2c"
+      ]
+    },
+    {
+      "msg_type": 0,
+      "payload_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c",
+      "mtu": 69,
+      "expected_hex": [
+        "00000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c"
+      ]
+    }
+  ],
+  "addresses": {
+    "group": [
+      {
+        "input": 49152,
+        "expected": true
+      },
+      {
+        "input": 49443,
+        "expected": true
+      },
+      {
+        "input": 65279,
+        "expected": true
+      },
+      {
+        "input": 32767,
+        "expected": false
+      },
+      {
+        "input": 65535,
+        "expected": false
+      },
+      {
+        "input": true,
+        "expected": false
+      }
+    ],
+    "parse": [
+      {
+        "raw": 161,
+        "allow_group": false,
+        "expected": 161
+      },
+      {
+        "raw": "0x0102",
+        "allow_group": false,
+        "expected": 258
+      },
+      {
+        "raw": "1A2B",
+        "allow_group": false,
+        "expected": 6699
+      },
+      {
+        "raw": "256",
+        "allow_group": false,
+        "expected": 256
+      },
+      {
+        "raw": "0xC001",
+        "allow_group": false,
+        "expected": 0
+      },
+      {
+        "raw": "0xC001",
+        "allow_group": true,
+        "expected": 49153
+      },
+      {
+        "raw": "0",
+        "allow_group": true,
+        "expected": 0
+      },
+      {
+        "raw": true,
+        "allow_group": true,
+        "expected": 0
+      },
+      {
+        "raw": "",
+        "allow_group": true,
+        "expected": 0
+      }
+    ]
+  },
+  "color_hsl": [
+    {
+      "rgb": [
+        255,
+        0,
+        0
+      ],
+      "hsl16": [
+        0,
+        65535,
+        32768
+      ],
+      "roundtrip_rgb": [
+        255,
+        0,
+        0
+      ],
+      "rgb24": 16711680
+    },
+    {
+      "rgb": [
+        64,
+        180,
+        220
+      ],
+      "hsl16": [
+        35569,
+        45237,
+        36494
+      ],
+      "roundtrip_rgb": [
+        64,
+        180,
+        220
+      ],
+      "rgb24": 4240604
+    }
+  ],
+  "hsl_set": [
+    {
+      "lightness": 32768,
+      "hue": 21845,
+      "saturation": 65535,
+      "tid": 7,
+      "ack": true,
+      "expected_hex": "827600805555ffff07"
+    },
+    {
+      "lightness": 0,
+      "hue": 0,
+      "saturation": 0,
+      "tid": 255,
+      "ack": false,
+      "expected_hex": "8277000000000000ff"
+    }
+  ],
+  "miot": {
+    "get_property": [
+      {
+        "siid": 2,
+        "piid": 1,
+        "expected_hex": "c18f030201"
+      },
+      {
+        "siid": 3,
+        "piid": 4,
+        "expected_hex": "c18f030304"
+      }
+    ],
+    "set_property_common": [
+      {
+        "siid": 2,
+        "piid": 1,
+        "value_hex": "01000000",
+        "ack": true,
+        "tid": 5,
+        "miot_type": 1,
+        "expected_hex": "c38f030201010000000501"
+      },
+      {
+        "siid": 2,
+        "piid": 2,
+        "value_hex": "32000000",
+        "ack": false,
+        "tid": null,
+        "miot_type": 0,
+        "expected_with_omit_hex": "c48f03020232000000",
+        "expected_with_tail_hex": "c48f030202320000000000"
+      }
+    ],
+    "typed_values": [
+      {
+        "fmt": "bool",
+        "value": true,
+        "expected_hex": "01000000",
+        "miot_type": 1
+      },
+      {
+        "fmt": "bool",
+        "value": "off",
+        "expected_hex": "00000000",
+        "miot_type": 1
+      },
+      {
+        "fmt": "uint8",
+        "value": 300,
+        "expected_hex": "ff000000",
+        "miot_type": 0
+      },
+      {
+        "fmt": "int8",
+        "value": -200,
+        "expected_hex": "80ffffff",
+        "miot_type": 0
+      },
+      {
+        "fmt": "float",
+        "value": 24.5,
+        "expected_hex": "0000c441",
+        "miot_type": 2
+      },
+      {
+        "fmt": "string",
+        "value": "hi",
+        "expected_hex": "68690000",
+        "miot_type": 3
+      }
+    ],
+    "decode_values": [
+      {
+        "fmt": "bool",
+        "raw_hex": "01",
+        "expected": true
+      },
+      {
+        "fmt": "uint8",
+        "raw_hex": "fe",
+        "expected": 254
+      },
+      {
+        "fmt": "int16",
+        "raw_hex": "9cff",
+        "expected": -100
+      },
+      {
+        "fmt": "uint32",
+        "raw_hex": "78563412",
+        "expected": 305419896
+      },
+      {
+        "fmt": "float",
+        "raw_hex": "0000ba41",
+        "expected": 23.25
+      },
+      {
+        "fmt": "string",
+        "raw_hex": "68690000",
+        "expected": "hi"
+      }
+    ],
+    "values_match": [
+      {
+        "reported": 1,
+        "target": true,
+        "category": "",
+        "piid": 0,
+        "expected": true
+      },
+      {
+        "reported": 0,
+        "target": true,
+        "category": "",
+        "piid": 0,
+        "expected": false
+      },
+      {
+        "reported": 49,
+        "target": 50,
+        "category": "light",
+        "piid": 2,
+        "expected": true
+      },
+      {
+        "reported": 4030,
+        "target": 4000,
+        "category": "cct_light",
+        "piid": 3,
+        "expected": true
+      },
+      {
+        "reported": 4200,
+        "target": 4000,
+        "category": "cct_light",
+        "piid": 3,
+        "expected": false
+      },
+      {
+        "reported": 16385288,
+        "target": 16711680,
+        "category": "rgb_light",
+        "piid": 4,
+        "expected": true
+      },
+      {
+        "reported": 24.05,
+        "target": 24.0,
+        "category": "sensor",
+        "piid": 1,
+        "expected": true
+      }
+    ]
+  },
+  "mibeacon": {
+    "placeholders": [
+      {
+        "input": "00000000000000000000000000000000",
+        "expected": true
+      },
+      {
+        "input": "FFFFFFFFFFFFFFFFFFFFFFFF",
+        "expected": true
+      },
+      {
+        "input": "00112233445566778899aabbccddeeff",
+        "expected": false
+      }
+    ],
+    "legacy_key_expansion": {
+      "short12_hex": "aabbccddeeff001122334455",
+      "expanded16_hex": "aabbccddeeff8d3d3c97001122334455"
+    },
+    "v4_nonce": {
+      "mac_le_hex": "ffeeddccbbaa",
+      "pdid": 1371,
+      "frame_cnt": 42,
+      "ext": [
+        1,
+        2,
+        3
+      ],
+      "expected_hex": "ffeeddccbbaa5b052a010203"
+    },
+    "v2_nonce": {
+      "frame_ctrl": 12376,
+      "pdid": 426,
+      "frame_cnt": 9,
+      "ext": [
+        4,
+        0,
+        0
+      ],
+      "mac_le_hex": "665544332211",
+      "expected_hex": "5830aa01090400006655443322"
+    },
+    "objects_tlv": {
+      "raw_with_zero_and_tail_hex": "041002f5000610000a10020102aa",
+      "expected_stop_zero": [
+        [
+          4100,
+          "f500"
+        ]
+      ],
+      "expected_keep_zero": [
+        [
+          4100,
+          "f500"
+        ],
+        [
+          4102,
+          ""
+        ],
+        [
+          4106,
+          "0102"
+        ]
+      ]
+    },
+    "frames": [
+      {
+        "name": "v5_aes_ccm_temp",
+        "mac": "AA:BB:CC:DD:EE:FF",
+        "service_data_hex": "58505b052affeeddccbbaa8a687e2c3d0102038b9fbb2b",
+        "bindkey_hex": "00112233445566778899aabbccddeeff",
+        "expected_plain_hex": "041002f500",
+        "expected_full_cnt": 50463018,
+        "expected_objects": [
+          [
+            4100,
+            "f500"
+          ]
+        ]
+      },
+      {
+        "name": "v3_legacy_ctr_temp",
+        "mac": "11:22:33:44:55:66",
+        "service_data_hex": "5830aa0109665544332211ba46c204c104000000",
+        "bindkey_hex": "aabbccddeeff001122334455",
+        "expected_plain_hex": "041002d200",
+        "expected_full_cnt": 1033,
+        "expected_objects": [
+          [
+            4100,
+            "d200"
+          ]
+        ]
+      }
+    ]
+  }
+}
