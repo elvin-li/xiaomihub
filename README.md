@@ -28,7 +28,7 @@
 
 ## 直接下载预编译二进制 (无需安装 Rust / 容器)
 
-前往 [Releases (`native-v*`)](https://github.com/elvin-li/xiaomihub/releases/tag/native-v0.9.8) 下载对应平台压缩包并校验 `SHA256SUMS.txt`：
+前往 [Releases (`native-v*`)](https://github.com/elvin-li/xiaomihub/releases/tag/native-v0.9.9) 下载对应平台压缩包并校验 `SHA256SUMS.txt`：
 
 | 平台架构 | 压缩包文件名 | 说明 |
 | --- | --- | --- |
@@ -41,7 +41,7 @@
 
 ```sh
 # 1. 下载解压（以 macOS arm64 为例）
-curl -fLO https://github.com/elvin-li/xiaomihub/releases/download/native-v0.9.8/xiaomihub-darwin-arm64.tar.gz
+curl -fLO https://github.com/elvin-li/xiaomihub/releases/download/native-v0.9.9/xiaomihub-darwin-arm64.tar.gz
 tar -xzf xiaomihub-darwin-arm64.tar.gz
 
 # 2. 准备配置（按需关闭不需要的开关）

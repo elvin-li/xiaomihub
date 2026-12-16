@@ -42,7 +42,7 @@ Add `https://github.com/elvin-li/xiaomihub` in Home Assistant → **Settings →
 
 ## Prebuilt Releases (No Toolchain Required)
 
-Download the archive for your platform from [Releases (`native-v*`)](https://github.com/elvin-li/xiaomihub/releases/tag/native-v0.9.8) and verify `SHA256SUMS.txt`:
+Download the archive for your platform from [Releases (`native-v*`)](https://github.com/elvin-li/xiaomihub/releases/tag/native-v0.9.9) and verify `SHA256SUMS.txt`:
 
 | Platform | Archive | Notes |
 | --- | --- | --- |
@@ -54,7 +54,7 @@ Download the archive for your platform from [Releases (`native-v*`)](https://git
 | Linux `ARMv7` (`armv7hf`) | `xiaomihub-linux-armv7.tar.gz` | 32-bit ARM routers / boxes |
 
 ```sh
-curl -fLO https://github.com/elvin-li/xiaomihub/releases/download/native-v0.9.8/xiaomihub-darwin-arm64.tar.gz
+curl -fLO https://github.com/elvin-li/xiaomihub/releases/download/native-v0.9.9/xiaomihub-darwin-arm64.tar.gz
 tar -xzf xiaomihub-darwin-arm64.tar.gz
 cp config.example.toml config.local.toml
 ./xiaomihub check --config config.local.toml

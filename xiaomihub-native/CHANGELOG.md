@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.9
+
+- Synced `smarthome-core@c46cd54`:
+  - Runtime reconfigure monotonicity & epoch isolation.
+  - Catalog unified memory budget.
+  - Proxy reachability routing & wire protocol upgrades.
+
 ## 0.9.8
 
 - Adopted modular `smarthome-core@c42dd0e` feature-gating (`172 -> 147` dependency crates, ~9.3% smaller stripped binary).
