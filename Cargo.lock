@@ -1159,7 +1159,7 @@ checksum = "09dac053f1cd375980747450bfc7250c264eaae0583872e845c0c7cd578872b5"
 
 [[package]]
 name = "xiaomihub"
-version = "0.9.9-native"
+version = "0.9.10-native"
 dependencies = [
  "anyhow",
  "base64",

@@ -1,5 +1,5 @@
 name: "XiaomiHub Native (小米中枢原生 Rust 版)"
-version: "0.9.9"
+version: "0.9.10"
 slug: "xiaomihub_native"
 description: "超轻量单文件原生 Rust 小米中枢备网关（约 14MB 内存）：主备实时同步、故障升主、本地自动化、BLE/Mesh 2.0、ESPHome 代理池、UniHome Link 与极客版"
 url: "https://github.com/elvin-li/xiaomihub"
