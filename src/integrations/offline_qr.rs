@@ -13,7 +13,14 @@ pub use protocols_core::xiaomi_qr::*;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+const MAX_QR_WORKERS: usize = 4;
+
+fn qr_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_QR_WORKERS)))
+}
 
 #[derive(Default)]
 pub struct OfflineQrStore {
@@ -25,11 +32,18 @@ where
     F: std::future::Future<Output = Result<T>>,
     T: Send + 'static,
 {
+    let permit = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        Arc::clone(qr_semaphore()).acquire_owned(),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("QR HTTP worker queue busy"))??;
     let handle = tokio::runtime::Handle::current();
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("xh-qr-http".into())
         .spawn(move || {
+            let _permit = permit;
             let res = handle.block_on(make_fut());
             let _ = tx.send(res);
         })?;

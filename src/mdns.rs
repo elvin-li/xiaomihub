@@ -244,8 +244,7 @@ impl PeerDiscoveryStore {
         let new_port = svc.port;
         let new_prof = svc.profile_b64.as_deref().and_then(CentralProfile::from_b64);
 
-        let result = if let Some(old_k) = existing_key {
-            let mut merged = g.remove(&old_k).unwrap();
+        let result = if let Some(mut merged) = existing_key.and_then(|old_k| g.remove(&old_k)) {
             if let Some(ip) = new_ip {
                 merged.ip = ip;
             }

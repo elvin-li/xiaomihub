@@ -9,6 +9,7 @@ use crate::secondary::mqtt_wire::{
     MqttPacket,
 };
 use crate::store::HubStore;
+use crate::util::write_all_timed;
 use anyhow::{bail, Result};
 use rustls::pki_types::ServerName;
 use serde_json::{json, Map, Value};
@@ -383,10 +384,7 @@ async fn run_ha_mqtt_session(
 const MAX_HA_CACHED_DEVICES: usize = 4096;
 
 async fn mqtt_write_timed<S: AsyncWrite + Unpin>(stream: &mut S, buf: &[u8]) -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(5), stream.write_all(buf))
-        .await
-        .map_err(|_| anyhow::anyhow!("HA MQTT write timeout"))??;
-    Ok(())
+    write_all_timed(stream, buf, Duration::from_secs(5), "HA MQTT").await
 }
 
 async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
@@ -407,7 +405,7 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
         pw_opt,
         60,
         Some((&avail_topic, b"offline", true)),
-    );
+    )?;
     mqtt_write_timed(&mut stream, &conn_pkt).await?;
 
     let mut rx_buf = Vec::with_capacity(8192);
@@ -444,7 +442,7 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
     // Publish online status & subscribe inbound mesh control topic
     mqtt_write_timed(
         &mut stream,
-        &encode_mqtt_publish_ex(&avail_topic, b"online", 0, None, true),
+        &encode_mqtt_publish_ex(&avail_topic, b"online", 0, None, true)?,
     )
     .await?;
     let sub_filter = format!("{}/mesh/+/set", settings.topic_prefix);
@@ -453,7 +451,7 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
         &encode_mqtt_packet(&MqttPacket::Subscribe {
             packet_id: 1,
             filters: vec![sub_filter],
-        }),
+        })?,
     )
     .await?;
 
@@ -469,7 +467,7 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
     for mut dev in devices.drain(..) {
         dev.state_topic = format!("{}/{}/{}/state", settings.topic_prefix, dev.proto, dev.node_id);
         for (dtopic, dpayload) in build_discovery_messages(settings, &dev) {
-            batch_buf.extend_from_slice(&encode_mqtt_publish_ex(&dtopic, &dpayload, 0, None, true));
+            batch_buf.extend_from_slice(&encode_mqtt_publish_ex(&dtopic, &dpayload, 0, None, true)?);
             entity_count += 1;
             ha_stats.published.fetch_add(1, Ordering::Relaxed);
             if batch_buf.len() >= 16384 {
@@ -515,11 +513,9 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
                 } => {
                     if qos == 1 {
                         if let Some(pid) = packet_id {
-                            let _ = mqtt_write_timed(
-                                &mut stream,
-                                &encode_mqtt_packet(&MqttPacket::PubAck { packet_id: pid }),
-                            )
-                            .await;
+                            if let Ok(ack) = encode_mqtt_packet(&MqttPacket::PubAck { packet_id: pid }) {
+                                let _ = mqtt_write_timed(&mut stream, &ack).await;
+                            }
                         }
                     }
                     if let Some(node_id) = topic
@@ -545,7 +541,7 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                 }
                 MqttPacket::PingReq => {
-                    mqtt_write_timed(&mut stream, &encode_mqtt_packet(&MqttPacket::PingResp)).await?;
+                    mqtt_write_timed(&mut stream, &encode_mqtt_packet(&MqttPacket::PingResp)?).await?;
                 }
                 MqttPacket::PingResp => {
                     ping_deadline = None;
@@ -563,8 +559,12 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
         tokio::select! {
             _ = cancel.cancelled() => {
                 let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                    let _ = stream.write_all(&encode_mqtt_publish_ex(&avail_topic, b"offline", 0, None, true)).await;
-                    let _ = stream.write_all(&encode_mqtt_packet(&MqttPacket::Disconnect)).await;
+                    if let Ok(p) = encode_mqtt_publish_ex(&avail_topic, b"offline", 0, None, true) {
+                        let _ = stream.write_all(&p).await;
+                    }
+                    if let Ok(d) = encode_mqtt_packet(&MqttPacket::Disconnect) {
+                        let _ = stream.write_all(&d).await;
+                    }
                 })
                 .await;
                 return Ok(());
@@ -573,7 +573,7 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
                 bail!("HA MQTT keepalive/PINGRESP timeout");
             }
             _ = ping_tick.tick() => {
-                mqtt_write_timed(&mut stream, &encode_mqtt_packet(&MqttPacket::PingReq)).await?;
+                mqtt_write_timed(&mut stream, &encode_mqtt_packet(&MqttPacket::PingReq)?).await?;
                 if ping_deadline.is_none() {
                     ping_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(20));
                 }
@@ -613,21 +613,21 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
                                 entry.insert(format!("p_{}_{}", ev.siid, ev.piid), ev.value);
                             }
                             if let Ok(st_bytes) = serde_json::to_vec(entry) {
-                                mqtt_write_timed(&mut stream, &encode_mqtt_publish_ex(st_topic, &st_bytes, 0, None, true)).await?;
+                                mqtt_write_timed(&mut stream, &encode_mqtt_publish_ex(st_topic, &st_bytes, 0, None, true)?).await?;
                                 ha_stats.published.fetch_add(1, Ordering::Relaxed);
                             }
                         } else if state_cache.len() < MAX_HA_CACHED_DEVICES {
                             let entry = state_cache.entry(did_str.to_string()).or_default();
                             entry.insert(format!("p_{}_{}", ev.siid, ev.piid), ev.value);
                             if let Ok(st_bytes) = serde_json::to_vec(entry) {
-                                mqtt_write_timed(&mut stream, &encode_mqtt_publish_ex(st_topic, &st_bytes, 0, None, true)).await?;
+                                mqtt_write_timed(&mut stream, &encode_mqtt_publish_ex(st_topic, &st_bytes, 0, None, true)?).await?;
                                 ha_stats.published.fetch_add(1, Ordering::Relaxed);
                             }
                         } else {
                             let mut one = Map::new();
                             one.insert(format!("p_{}_{}", ev.siid, ev.piid), ev.value);
                             if let Ok(st_bytes) = serde_json::to_vec(&one) {
-                                mqtt_write_timed(&mut stream, &encode_mqtt_publish_ex(st_topic, &st_bytes, 0, None, true)).await?;
+                                mqtt_write_timed(&mut stream, &encode_mqtt_publish_ex(st_topic, &st_bytes, 0, None, true)?).await?;
                                 ha_stats.published.fetch_add(1, Ordering::Relaxed);
                             }
                         }
@@ -754,15 +754,18 @@ mod tests {
                     buf.drain(..used);
                     match pkt {
                         MqttPacket::Connect { .. } => {
-                            s.write_all(&encode_mqtt_packet(&MqttPacket::ConnAck { code: 0 }))
+                            s.write_all(&encode_mqtt_packet(&MqttPacket::ConnAck { code: 0 }).unwrap())
                                 .await
                                 .unwrap();
                         }
                         MqttPacket::Subscribe { packet_id, .. } => {
-                            s.write_all(&encode_mqtt_packet(&MqttPacket::SubAck {
-                                packet_id,
-                                codes: vec![0],
-                            }))
+                            s.write_all(
+                                &encode_mqtt_packet(&MqttPacket::SubAck {
+                                    packet_id,
+                                    codes: vec![0],
+                                })
+                                .unwrap(),
+                            )
                             .await
                             .unwrap();
                         }
@@ -773,9 +776,11 @@ mod tests {
                                 .push((topic, String::from_utf8_lossy(&payload).into_owned()));
                             if !sent_cmd && seen_c.read().unwrap().iter().any(|(t, _)| t.ends_with("/config")) {
                                 sent_cmd = true;
-                                s.write_all(&encode_mqtt_publish_ex(&cmd_topic, b"ON", 0, None, false))
-                                    .await
-                                    .unwrap();
+                                s.write_all(
+                                    &encode_mqtt_publish_ex(&cmd_topic, b"ON", 0, None, false).unwrap(),
+                                )
+                                .await
+                                .unwrap();
                             }
                         }
                         _ => {}

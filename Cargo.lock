@@ -461,12 +461,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "log"
-version = "0.4.35"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
-
-[[package]]
 name = "md-5"
 version = "0.10.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -485,7 +479,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 [[package]]
 name = "mesh-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=af1695470b5329e7b4df1a30aca178647074a897#af1695470b5329e7b4df1a30aca178647074a897"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=0479a34a3575238ebc93f0a3870e32c721408d25#0479a34a3575238ebc93f0a3870e32c721408d25"
 dependencies = [
  "aes",
  "anyhow",
@@ -583,7 +577,7 @@ dependencies = [
 [[package]]
 name = "protocols-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=af1695470b5329e7b4df1a30aca178647074a897#af1695470b5329e7b4df1a30aca178647074a897"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=0479a34a3575238ebc93f0a3870e32c721408d25#0479a34a3575238ebc93f0a3870e32c721408d25"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -682,7 +676,6 @@ version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
- "log",
  "once_cell",
  "ring",
  "rustls-pki-types",

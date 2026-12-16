@@ -14,6 +14,8 @@ use crate::integrations::LoginThrottle;
 use crate::secondary::{HubRoleState, ROLE_PRIMARY};
 use crate::store::{HubStore, OfflineKeys};
 use crate::supervisor::Supervisor;
+use crate::util::http_response;
+pub use crate::util::json_resp as json_resp_val;
 use hyper::header::{HeaderMap, ORIGIN, REFERER};
 use hyper::{body::Bytes, Response, StatusCode};
 use http_body_util::Full;
@@ -232,25 +234,16 @@ fn csrf_ok(headers: &HeaderMap, listen_port: u16) -> bool {
     effective == listen_port
 }
 
-pub fn json_resp_val(status: StatusCode, val: &Value) -> Response<Full<Bytes>> {
-    let bytes = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
-    Response::builder()
-        .status(status)
-        .header("content-type", "application/json; charset=utf-8")
-        .header("cache-control", "no-store")
-        .header("x-content-type-options", "nosniff")
-        .body(Full::new(Bytes::from(bytes)))
-        .unwrap()
-}
-
 pub fn html_resp_bytes(status: StatusCode, body: &'static [u8]) -> Response<Full<Bytes>> {
-    Response::builder()
-        .status(status)
-        .header("content-type", "text/html; charset=utf-8")
-        .header("cache-control", "no-store")
-        .header("x-content-type-options", "nosniff")
-        .body(Full::new(Bytes::from_static(body)))
-        .unwrap()
+    http_response(
+        status,
+        "text/html; charset=utf-8",
+        Bytes::from_static(body),
+        &[
+            ("cache-control", "no-store"),
+            ("x-content-type-options", "nosniff"),
+        ],
+    )
 }
 
 async fn deny_identity_write(
@@ -1050,10 +1043,10 @@ async fn handle_save_identity(
     let (identity_changed, snap_cfg) = {
         let mut g = cfg.write().unwrap_or_else(|e| e.into_inner());
         let before = g.identity.clone();
-        if body.contains_key("did") && !did.is_empty() {
+        if body.contains_key("did") {
             g.identity.did = did;
         }
-        if body.contains_key("mac") && !mac.is_empty() {
+        if body.contains_key("mac") {
             g.identity.mac = mac;
         }
         if !model.is_empty() {
@@ -1127,10 +1120,7 @@ async fn handle_mesh_reset(cfg: &Arc<RwLock<NativeConfig>>) -> Response<Full<Byt
 }
 
 fn ble_features_fp(f: &crate::config::FeatureFlags) -> u64 {
-    (u64::from(f.ble_gateway))
-        | (u64::from(f.ble_mesh) << 1)
-        | (u64::from(f.esphome_proxies) << 2)
-        | (u64::from(f.host_ble) << 3)
+    crate::ble::features_bitmask(f)
 }
 
 async fn handle_save_ble_gateway(

@@ -11,7 +11,15 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{ClientConfig, DigitallySignedStruct, DistinguishedName, ServerConfig, SignatureScheme};
 use sha1::{Digest, Sha1};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+fn crypto_provider() -> Arc<CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    Arc::clone(PROVIDER.get_or_init(|| {
+        #[allow(deprecated)]
+        Arc::new(rustls::crypto::ring::default_provider())
+    }))
+}
 
 /// Compute Xiaomi 8-byte little-endian `mid` (`SHA1("{uid}central_service{homeid}")[:8][::-1]`).
 pub fn compute_mid(uid: &str, homeid: &str) -> [u8; 8] {
@@ -132,8 +140,7 @@ pub fn build_mtls_client_config_with_cn(
     let certs = parse_certs(dev_crt_pem)?;
     let key = parse_private_key(dev_key_pem)?;
     let verifier = Arc::new(XiaomiMtlsVerifier::from_ca_pem(ca_pem, expected_cn)?);
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cfg = ClientConfig::builder_with_provider(provider)
+    let cfg = ClientConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
@@ -158,22 +165,23 @@ pub fn build_mtls_server_config(
     let certs = parse_certs(dev_crt_pem)?;
     let key = parse_private_key(dev_key_pem)?;
     let verifier = Arc::new(XiaomiMtlsVerifier::from_ca_pem(ca_pem, "")?);
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
 
-    let cfg = ServerConfig::builder_with_provider(provider)
+    let cfg = ServerConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()?
         .with_client_cert_verifier(verifier)
         .with_single_cert(certs, key)?;
     Ok(Arc::new(cfg))
 }
 
-/// Minimal DER TLV cursor for X.509 ECDSA P-256 signature + CN verification.
+/// Minimal DER TLV cursor for X.509 ECDSA P-256 signature, Validity & CN verification.
 struct X509Parsed<'a> {
     tbs_full: &'a [u8],
     subject_full: &'a [u8],
     subject_cn: String,
     spki_pubkey: &'a [u8],
     signature_der: &'a [u8],
+    not_before_unix: u64,
+    not_after_unix: u64,
 }
 
 type DerTlv<'a> = (u8, &'a [u8], &'a [u8], &'a [u8]);
@@ -264,7 +272,11 @@ fn parse_x509_der(der: &[u8]) -> Result<X509Parsed<'_>> {
     // signature AlgId, issuer, validity
     let (_, _, _, r_sig) = next_tlv(cursor)?;
     let (_, _, _, r_iss) = next_tlv(r_sig)?;
-    let (_, _, _, r_val) = next_tlv(r_iss)?;
+    let (val_tag, _, val_inner, r_val) = next_tlv(r_iss)?;
+    if val_tag != 0x30 {
+        bail!("validity is not SEQUENCE");
+    }
+    let (not_before_unix, not_after_unix) = parse_x509_validity(val_inner)?;
     let (subj_tag, subject_full, subj_val, r_subj) = next_tlv(r_val)?;
     if subj_tag != 0x30 {
         bail!("subject is not SEQUENCE");
@@ -285,13 +297,82 @@ fn parse_x509_der(der: &[u8]) -> Result<X509Parsed<'_>> {
         subject_cn,
         spki_pubkey: &pk_bs[1..],
         signature_der,
+        not_before_unix,
+        not_after_unix,
     })
 }
 
-/// Cryptographic X.509 verifier for Xiaomi Central mTLS certs (no SAN required; validates ECDSA-P256-SHA256 against `ca.crt` + optional CN).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = month as i64;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + (day as i64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn parse_two_digits(b: &[u8]) -> Result<u32> {
+    if b.len() < 2 || !b[0].is_ascii_digit() || !b[1].is_ascii_digit() {
+        bail!("invalid ASN.1 time digits");
+    }
+    Ok(u32::from(b[0] - b'0') * 10 + u32::from(b[1] - b'0'))
+}
+
+fn parse_asn1_time(tag: u8, val: &[u8]) -> Result<u64> {
+    let (year, rest) = match tag {
+        // UTCTime: YYMMDDHHMMSSZ
+        0x17 => {
+            if val.len() != 13 || val[12] != b'Z' {
+                bail!("unsupported UTCTime format");
+            }
+            let yy = parse_two_digits(&val[0..2])?;
+            let yr = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            (yr as i64, &val[2..12])
+        }
+        // GeneralizedTime: YYYYMMDDHHMMSSZ
+        0x18 => {
+            if val.len() != 15 || val[14] != b'Z' {
+                bail!("unsupported GeneralizedTime format");
+            }
+            let hi = parse_two_digits(&val[0..2])?;
+            let lo = parse_two_digits(&val[2..4])?;
+            ((hi * 100 + lo) as i64, &val[4..14])
+        }
+        _ => bail!("invalid X.509 time tag 0x{tag:02x}"),
+    };
+    let month = parse_two_digits(&rest[0..2])?;
+    let day = parse_two_digits(&rest[2..4])?;
+    let hour = parse_two_digits(&rest[4..6])?;
+    let min = parse_two_digits(&rest[6..8])?;
+    let sec = parse_two_digits(&rest[8..10])?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 59 {
+        bail!("out-of-range ASN.1 time component");
+    }
+    let days = days_from_civil(year, month, day);
+    let secs = days * 86400 + i64::from(hour) * 3600 + i64::from(min) * 60 + i64::from(sec);
+    Ok(secs.max(0) as u64)
+}
+
+fn parse_x509_validity(val_inner: &[u8]) -> Result<(u64, u64)> {
+    let (nb_tag, _, nb_val, rest) = next_tlv(val_inner)?;
+    let (na_tag, _, na_val, _) = next_tlv(rest)?;
+    let nb = parse_asn1_time(nb_tag, nb_val)?;
+    let na = parse_asn1_time(na_tag, na_val)?;
+    Ok((nb, na))
+}
+
+#[derive(Debug)]
+struct CaAnchor {
+    spki_pubkey: Vec<u8>,
+    not_before_unix: u64,
+    not_after_unix: u64,
+}
+
+/// Cryptographic X.509 verifier for Xiaomi Central mTLS certs (no SAN required; validates ECDSA-P256-SHA256 against `ca.crt`, Validity window, + optional CN).
 #[derive(Debug)]
 pub struct XiaomiMtlsVerifier {
-    ca_pubkeys: Vec<Vec<u8>>,
+    ca_anchors: Vec<CaAnchor>,
     ca_subjects: Vec<DistinguishedName>,
     expected_cn: String,
     provider: Arc<CryptoProvider>,
@@ -300,32 +381,65 @@ pub struct XiaomiMtlsVerifier {
 impl XiaomiMtlsVerifier {
     pub fn from_ca_pem(ca_pem: &[u8], expected_cn: &str) -> Result<Self> {
         let ca_certs = parse_certs(ca_pem)?;
-        let mut ca_pubkeys = Vec::with_capacity(ca_certs.len());
+        let mut ca_anchors = Vec::with_capacity(ca_certs.len());
         let mut ca_subjects = Vec::with_capacity(ca_certs.len());
         for cert in &ca_certs {
             let parsed = parse_x509_der(cert.as_ref())?;
-            ca_pubkeys.push(parsed.spki_pubkey.to_vec());
+            ca_anchors.push(CaAnchor {
+                spki_pubkey: parsed.spki_pubkey.to_vec(),
+                not_before_unix: parsed.not_before_unix,
+                not_after_unix: parsed.not_after_unix,
+            });
             ca_subjects.push(DistinguishedName::from(parsed.subject_full.to_vec()));
         }
         Ok(Self {
-            ca_pubkeys,
+            ca_anchors,
             ca_subjects,
             expected_cn: expected_cn.trim().to_string(),
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
+            provider: crypto_provider(),
         })
     }
 
     pub fn verify_leaf_der(&self, end_entity: &[u8]) -> std::result::Result<String, rustls::Error> {
+        self.verify_leaf_der_at(end_entity, UnixTime::now())
+    }
+
+    pub fn verify_leaf_der_at(
+        &self,
+        end_entity: &[u8],
+        now: UnixTime,
+    ) -> std::result::Result<String, rustls::Error> {
         let parsed = parse_x509_der(end_entity)
             .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
-        let sig_ok = self.ca_pubkeys.iter().any(|pk| {
-            UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, pk)
+        let now_secs = now.as_secs();
+        if now_secs < parsed.not_before_unix {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidYet,
+            ));
+        }
+        if now_secs > parsed.not_after_unix {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::Expired,
+            ));
+        }
+        let matching_ca = self.ca_anchors.iter().find(|ca| {
+            UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &ca.spki_pubkey)
                 .verify(parsed.tbs_full, parsed.signature_der)
                 .is_ok()
         });
-        if !sig_ok {
+        let Some(ca) = matching_ca else {
             return Err(rustls::Error::InvalidCertificate(
                 rustls::CertificateError::BadSignature,
+            ));
+        };
+        if now_secs < ca.not_before_unix {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidYet,
+            ));
+        }
+        if now_secs > ca.not_after_unix {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::Expired,
             ));
         }
         if !self.expected_cn.is_empty() && parsed.subject_cn != self.expected_cn {
@@ -344,9 +458,9 @@ impl ServerCertVerifier for XiaomiMtlsVerifier {
         _intermediates: &[CertificateDer<'_>],
         _server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
-        _now: UnixTime,
+        now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-        self.verify_leaf_der(end_entity.as_ref())?;
+        self.verify_leaf_der_at(end_entity.as_ref(), now)?;
         Ok(ServerCertVerified::assertion())
     }
 
@@ -384,9 +498,9 @@ impl ClientCertVerifier for XiaomiMtlsVerifier {
         &self,
         end_entity: &CertificateDer<'_>,
         _intermediates: &[CertificateDer<'_>],
-        _now: UnixTime,
+        now: UnixTime,
     ) -> std::result::Result<ClientCertVerified, rustls::Error> {
-        self.verify_leaf_der(end_entity.as_ref())?;
+        self.verify_leaf_der_at(end_entity.as_ref(), now)?;
         Ok(ClientCertVerified::assertion())
     }
 
@@ -455,6 +569,7 @@ fn parse_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
     use super::*;
 
     #[test]
@@ -489,6 +604,17 @@ mod tests {
 
         assert!(build_mtls_client_config_with_cn(&ca, &crt, &key, &expected_cn).is_ok());
         assert!(build_mtls_server_config(&ca, &crt, &key).is_ok());
+
+        // Validity bounds check: rcgen default notBefore is ~1975; timestamp before notBefore or far future must reject.
+        let parsed = parse_x509_der(leaf.as_ref()).unwrap();
+        assert!(matches!(
+            verifier.verify_leaf_der_at(leaf.as_ref(), UnixTime::since_unix_epoch(Duration::from_secs(parsed.not_before_unix.saturating_sub(1)))),
+            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidYet))
+        ));
+        assert!(matches!(
+            verifier.verify_leaf_der_at(leaf.as_ref(), UnixTime::since_unix_epoch(Duration::from_secs(parsed.not_after_unix.saturating_add(1)))),
+            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::Expired))
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

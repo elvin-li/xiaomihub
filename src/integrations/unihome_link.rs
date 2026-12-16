@@ -9,16 +9,17 @@ use crate::config::NativeConfig;
 use crate::crypto::random_bytes;
 use crate::secondary::{HubRoleState, ROLE_PRIMARY};
 use crate::store::HubStore;
+use crate::util::write_all_timed;
 use anyhow::{bail, Result};
 use bytes::Bytes;
 pub use protocols_core::unihome_link::*;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -68,6 +69,9 @@ impl LinkDeviceEntry {
         ])
     }
 }
+
+const MAX_LINK_DEVICES: usize = 2048;
+const MAX_PROPS_PER_DEVICE: usize = 256;
 
 #[derive(Debug, Default)]
 struct LinkTable {
@@ -148,7 +152,7 @@ impl UniHomeLinkHub {
         let mut avail_recs = None;
         {
             let mut g = self.table.write().unwrap_or_else(|e| e.into_inner());
-            let (idx, is_new) = Self::upsert_entry_locked(
+            let Some((idx, is_new)) = Self::upsert_entry_locked(
                 &mut g,
                 did,
                 "mesh",
@@ -160,7 +164,9 @@ impl UniHomeLinkHub {
                 0,
                 true,
                 || ("miot.mesh.dev".into(), did.to_string()),
-            );
+            ) else {
+                return;
+            };
             let was_offline;
             let dev_ref;
             {
@@ -169,8 +175,12 @@ impl UniHomeLinkHub {
                 dev.online = true;
                 dev_ref = dev.r#ref;
                 for (siid, piid, val) in props {
-                    let changed = dev.props.get(&(*siid, *piid)) != Some(val);
-                    dev.props.insert((*siid, *piid), val.clone());
+                    let key = (*siid, *piid);
+                    if !dev.props.contains_key(&key) && dev.props.len() >= MAX_PROPS_PER_DEVICE {
+                        continue;
+                    }
+                    let changed = dev.props.get(&key) != Some(val);
+                    dev.props.insert(key, val.clone());
                     if has_subs && changed {
                         updates.push(LinkVal::List(vec![
                             LinkVal::Int(dev_ref),
@@ -311,7 +321,7 @@ impl UniHomeLinkHub {
         pdid: u32,
         preserve_existing_identity: bool,
         mk_model_name: impl FnOnce() -> (String, String),
-    ) -> (usize, bool) {
+    ) -> Option<(usize, bool)> {
         if let Some(&idx) = g.by_did.get(did) {
             let e = &mut g.devices[idx];
             if !preserve_existing_identity {
@@ -348,7 +358,11 @@ impl UniHomeLinkHub {
                 }
             }
             e.online = online;
-            return (idx, false);
+            return Some((idx, false));
+        }
+        if g.devices.len() >= MAX_LINK_DEVICES {
+            tracing::warn!(limit = MAX_LINK_DEVICES, did = %did, "UniHome Link device table cap reached; ignoring new device");
+            return None;
         }
         let (model, name) = mk_model_name();
         let r = g.next_ref;
@@ -371,7 +385,7 @@ impl UniHomeLinkHub {
         });
         g.by_did.insert(did.to_string(), idx);
         g.by_ref.insert(r, idx);
-        (idx, true)
+        Some((idx, true))
     }
 
     /// Push decrypted MiBeacon properties + RSSI into cache and broadcast `PROPS` / `DEVICES` live.
@@ -386,7 +400,7 @@ impl UniHomeLinkHub {
 
         {
             let mut g = self.table.write().unwrap_or_else(|e| e.into_inner());
-            let (idx, is_new) = Self::upsert_entry_locked(
+            let Some((idx, is_new)) = Self::upsert_entry_locked(
                 &mut g,
                 did,
                 "ble",
@@ -398,7 +412,9 @@ impl UniHomeLinkHub {
                 pdid,
                 true,
                 || (format!("miot.ble.{pdid}"), format!("BLE {pdid}")),
-            );
+            ) else {
+                return;
+            };
             let dev_ref;
             {
                 let d = &mut g.devices[idx];
@@ -408,6 +424,9 @@ impl UniHomeLinkHub {
                 dev_ref = d.r#ref;
                 for (siid, piid, val) in props {
                     let key = (*siid, *piid);
+                    if !d.props.contains_key(&key) && d.props.len() >= MAX_PROPS_PER_DEVICE {
+                        continue;
+                    }
                     let changed = d.props.get(&key) != Some(val);
                     d.props.insert(key, val.clone());
                     if has_subs && (changed || key == (SENSOR_SIID, PIID_ACTION)) {
@@ -419,9 +438,12 @@ impl UniHomeLinkHub {
                         ]));
                     }
                 }
+                let rssi_key = (SENSOR_SIID, PIID_RSSI);
                 let rssi_val = LinkVal::Int(rssi as i64);
-                if d.props.get(&(SENSOR_SIID, PIID_RSSI)) != Some(&rssi_val) {
-                    d.props.insert((SENSOR_SIID, PIID_RSSI), rssi_val.clone());
+                if (d.props.contains_key(&rssi_key) || d.props.len() < MAX_PROPS_PER_DEVICE)
+                    && d.props.get(&rssi_key) != Some(&rssi_val)
+                {
+                    d.props.insert(rssi_key, rssi_val.clone());
                     if has_subs {
                         updates.push(LinkVal::List(vec![
                             LinkVal::Int(dev_ref),
@@ -653,18 +675,21 @@ pub async fn run_unihome_link_server(
             g.unihome_link.server_name.clone(),
         )
     };
-    let bind_host = {
-        let trimmed = bind_host_cfg.trim();
-        if !trimmed.is_empty() && trimmed != "0.0.0.0" {
-            trimmed.to_string()
-        } else {
-            let json_host = std::fs::read_to_string(data_dir.join("local/unihome-link.json"))
+    let dd_c = data_dir.clone();
+    let trimmed = bind_host_cfg.trim().to_string();
+    let bind_host = if !trimmed.is_empty() && trimmed != "0.0.0.0" {
+        trimmed
+    } else {
+        tokio::task::spawn_blocking(move || {
+            let json_host = std::fs::read_to_string(dd_c.join("local/unihome-link.json"))
                 .ok()
                 .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
                 .and_then(|v| v.get("host").and_then(|x| x.as_str()).map(|s| s.trim().to_string()))
                 .filter(|s| !s.is_empty());
-            json_host.unwrap_or_else(|| if trimmed.is_empty() { "0.0.0.0".to_string() } else { trimmed.to_string() })
-        }
+            json_host.unwrap_or_else(|| if trimmed.is_empty() { "0.0.0.0".to_string() } else { trimmed })
+        })
+        .await
+        .unwrap_or_else(|_| "0.0.0.0".to_string())
     };
 
     {
@@ -684,7 +709,11 @@ pub async fn run_unihome_link_server(
     };
 
     let unix_listener = if !sock_path.as_os_str().is_empty() {
-        prepare_unix_listener(&sock_path)
+        let sp = sock_path.clone();
+        let std_opt = tokio::task::spawn_blocking(move || prepare_std_unix_listener(&sp))
+            .await
+            .unwrap_or(None);
+        std_opt.and_then(|std_l| UnixListener::from_std(std_l).ok())
     } else {
         None
     };
@@ -706,22 +735,28 @@ pub async fn run_unihome_link_server(
                     None => std::future::pending().await,
                 }
             } => {
-                if let Ok(stream) = res {
-                    let Ok(permit) = Arc::clone(&client_sem).try_acquire_owned() else {
-                        tracing::warn!("UniHome Link client cap ({MAX_LINK_CLIENTS}) reached; dropping TCP peer");
-                        drop(stream);
-                        continue;
-                    };
-                    let _ = stream.set_nodelay(true);
-                    let hub = Arc::clone(&link_hub);
-                    let rs = Arc::clone(&role_state);
-                    let key = auth_key.clone();
-                    let sname = server_name.clone();
-                    let tok = cancel.child_token();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        let _ = serve_link_client(stream, false, hub, rs, key, false, sname, tok).await;
-                    });
+                match res {
+                    Ok(stream) => {
+                        let Ok(permit) = Arc::clone(&client_sem).try_acquire_owned() else {
+                            tracing::warn!("UniHome Link client cap ({MAX_LINK_CLIENTS}) reached; dropping TCP peer");
+                            drop(stream);
+                            continue;
+                        };
+                        let _ = stream.set_nodelay(true);
+                        let hub = Arc::clone(&link_hub);
+                        let rs = Arc::clone(&role_state);
+                        let key = auth_key.clone();
+                        let sname = server_name.clone();
+                        let tok = cancel.child_token();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _ = serve_link_client(stream, false, hub, rs, key, false, sname, tok).await;
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "UniHome Link TCP accept error; backing off");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
                 }
             }
             res = async {
@@ -730,33 +765,42 @@ pub async fn run_unihome_link_server(
                     None => std::future::pending().await,
                 }
             } => {
-                if let Ok(stream) = res {
-                    let Ok(permit) = Arc::clone(&client_sem).try_acquire_owned() else {
-                        tracing::warn!("UniHome Link client cap ({MAX_LINK_CLIENTS}) reached; dropping Unix peer");
-                        drop(stream);
-                        continue;
-                    };
-                    let hub = Arc::clone(&link_hub);
-                    let rs = Arc::clone(&role_state);
-                    let key = auth_key.clone();
-                    let sname = server_name.clone();
-                    let tok = cancel.child_token();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        let _ = serve_link_client(stream, true, hub, rs, key, req_unix_auth, sname, tok).await;
-                    });
+                match res {
+                    Ok(stream) => {
+                        let Ok(permit) = Arc::clone(&client_sem).try_acquire_owned() else {
+                            tracing::warn!("UniHome Link client cap ({MAX_LINK_CLIENTS}) reached; dropping Unix peer");
+                            drop(stream);
+                            continue;
+                        };
+                        let hub = Arc::clone(&link_hub);
+                        let rs = Arc::clone(&role_state);
+                        let key = auth_key.clone();
+                        let sname = server_name.clone();
+                        let tok = cancel.child_token();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _ = serve_link_client(stream, true, hub, rs, key, req_unix_auth, sname, tok).await;
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "UniHome Link Unix accept error; backing off");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
                 }
             }
         }
     }
 
     if unix_listener.is_some() {
-        let _ = std::fs::remove_file(&sock_path);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = std::fs::remove_file(&sock_path);
+        })
+        .await;
     }
     Ok(())
 }
 
-fn prepare_unix_listener(path: &PathBuf) -> Option<UnixListener> {
+fn prepare_std_unix_listener(path: &Path) -> Option<std::os::unix::net::UnixListener> {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -766,7 +810,8 @@ fn prepare_unix_listener(path: &PathBuf) -> Option<UnixListener> {
         }
         let _ = std::fs::remove_file(path);
     }
-    let listener = UnixListener::bind(path).ok()?;
+    let listener = std::os::unix::net::UnixListener::bind(path).ok()?;
+    listener.set_nonblocking(true).ok()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -814,10 +859,7 @@ impl Drop for LinkClientGuard {
 }
 
 async fn link_write_timed<S: AsyncWrite + Unpin>(stream: &mut S, buf: &[u8]) -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(5), stream.write_all(buf))
-        .await
-        .map_err(|_| anyhow::anyhow!("unihome link write timeout"))??;
-    Ok(())
+    write_all_timed(stream, buf, Duration::from_secs(5), "unihome link").await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -970,7 +1012,9 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
         tokio::select! {
             _ = cancel.cancelled() => {
                 if stage == ClientStage::Ready {
-                    let _ = tokio::time::timeout(Duration::from_millis(200), stream.write_all(&encode_frame(FT_BYE, 0, None)?)).await;
+                    if let Ok(bye) = encode_frame(FT_BYE, 0, None) {
+                        let _ = write_all_timed(&mut stream, &bye, Duration::from_millis(200), "unihome link bye").await;
+                    }
                 }
                 return Ok(());
             }
@@ -1013,6 +1057,7 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
     async fn invalid_hello_closes_cleanly_and_guard_prevents_refcount_leak() {

@@ -3,12 +3,13 @@
 
 use crate::ble::mesh_proxy::{MeshCommandBus, MeshOp};
 use crate::bus::MipsBus;
-use crate::config::{atomic_write_bytes, NativeConfig};
+use crate::config::{atomic_write_bytes, atomic_write_bytes_nosync, NativeConfig};
 use crate::crypto::random_bytes;
 use crate::http_client::{send_http_sync, HttpRequest};
 use crate::integrations::unihome_link::UniHomeLinkHub;
 use crate::secondary::{HubRoleState, ROLE_PRIMARY};
 use crate::store::HubStore;
+use crate::util::{http_response, unix_now_secs};
 use anyhow::Result;
 use base64::Engine;
 use bytes::BytesMut;
@@ -31,12 +32,13 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::io::{copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio_util::sync::CancellationToken;
 
 const MAX_RAM_CACHE_BYTES: usize = 512 * 1024;
+const MAX_RAM_CACHE_ENTRIES: usize = 256;
 const MAX_DISK_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SINGLE_ASSET_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
@@ -105,7 +107,9 @@ impl RamAssetCache {
             self.total_bytes = self.total_bytes.saturating_sub(old.body.len());
             self.order.retain(|k| k != &path);
         }
-        while self.total_bytes + asset.body.len() > MAX_RAM_CACHE_BYTES {
+        while self.total_bytes + asset.body.len() > MAX_RAM_CACHE_BYTES
+            || self.entries.len() >= MAX_RAM_CACHE_ENTRIES
+        {
             let Some(evict_k) = self.order.pop_front() else {
                 break;
             };
@@ -185,7 +189,7 @@ impl GeekUiState {
         if body.len() > MAX_SINGLE_ASSET_BYTES {
             return None;
         }
-        let now_s = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let now_s = unix_now_secs();
         let age_s = meta
             .get("ts")
             .and_then(|v| v.as_u64())
@@ -217,7 +221,7 @@ impl GeekUiState {
         let stem = Self::cache_stem(path);
         let bin_path = disk_cache_dir.join(format!("{stem}.bin"));
         let meta_path = disk_cache_dir.join(format!("{stem}.json"));
-        let now_s = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let now_s = unix_now_secs();
         let meta = serde_json::to_vec(&json!({
             "ctype": asset.content_type,
             "etag": asset.etag,
@@ -253,8 +257,8 @@ impl GeekUiState {
             }
         }
 
-        let _ = atomic_write_bytes(&bin_path, &asset.body, 0o644);
-        let _ = atomic_write_bytes(&meta_path, &meta, 0o644);
+        let _ = atomic_write_bytes_nosync(&bin_path, &asset.body, 0o644);
+        let _ = atomic_write_bytes_nosync(&meta_path, &meta, 0o644);
         std::fs::read_dir(disk_cache_dir).ok().map(|rd| {
             rd.flatten()
                 .filter(|e| e.file_name().to_string_lossy().ends_with(".json"))
@@ -461,7 +465,14 @@ pub async fn run_geek_ui_server(
         tokio::select! {
             _ = cancel.cancelled() => break,
             accept_res = listener.accept() => {
-                let (mut tcp, peer) = accept_res?;
+                let (mut tcp, peer) = match accept_res {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Geek Web UI listener accept error; backing off");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
                 let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
                     tracing::warn!("Geek Web UI connection cap ({MAX_GEEK_CONNS}) reached; dropping connection");
                     drop(tcp);
@@ -510,6 +521,13 @@ pub async fn run_geek_ui_server(
     Ok(())
 }
 
+fn geek_resp(status: StatusCode, content_type: &str, body: impl Into<Bytes>, extra: &[(&str, &str)]) -> Response<Full<Bytes>> {
+    let mut hdrs = Vec::with_capacity(1 + extra.len());
+    hdrs.push(("x-mijia-geek-version", "2.0.0"));
+    hdrs.extend_from_slice(extra);
+    http_response(status, content_type, body, &hdrs)
+}
+
 async fn handle_geek_http(
     req: Request<Incoming>,
     cfg: Arc<RwLock<NativeConfig>>,
@@ -517,20 +535,21 @@ async fn handle_geek_http(
     geek_state: Arc<GeekUiState>,
 ) -> std::result::Result<Response<Full<Bytes>>, hyper::Error> {
     if !matches!(*req.method(), Method::GET | Method::HEAD) {
-        return Ok(Response::builder()
-            .status(StatusCode::METHOD_NOT_ALLOWED)
-            .header("x-mijia-geek-version", "2.0.0")
-            .body(Full::new(Bytes::from_static(b"method not allowed")))
-            .unwrap());
+        return Ok(geek_resp(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "text/plain; charset=utf-8",
+            Bytes::from_static(b"method not allowed"),
+            &[],
+        ));
     }
 
     if role_state.get() != ROLE_PRIMARY {
-        return Ok(Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "text/html; charset=utf-8")
-            .header("x-mijia-geek-version", "2.0.0")
-            .body(Full::new(Bytes::from_static(GEEK_SECONDARY_HTML.as_bytes())))
-            .unwrap());
+        return Ok(geek_resp(
+            StatusCode::OK,
+            "text/html; charset=utf-8",
+            Bytes::from_static(GEEK_SECONDARY_HTML.as_bytes()),
+            &[],
+        ));
     }
 
     let req_path = req.uri().path();
@@ -554,15 +573,12 @@ async fn handle_geek_http(
             .await
             .unwrap_or(false);
         if !auto_on {
-            return Ok(Response::builder()
-                .status(StatusCode::FORBIDDEN)
-                .header("content-type", "application/json; charset=utf-8")
-                .header("cache-control", "no-store")
-                .header("x-mijia-geek-version", "2.0.0")
-                .body(Full::new(Bytes::from_static(
-                    br#"{"code":403,"error":"geek auto login disabled"}"#,
-                )))
-                .unwrap());
+            return Ok(geek_resp(
+                StatusCode::FORBIDDEN,
+                "application/json; charset=utf-8",
+                Bytes::from_static(br#"{"code":403,"error":"geek auto login disabled"}"#),
+                &[("cache-control", "no-store")],
+            ));
         }
         let body = serde_json::to_vec(&json!({
             "code": 0,
@@ -570,13 +586,12 @@ async fn handle_geek_http(
             "url": format!("http://{lan_ip}:{geek_port}/"),
         }))
         .unwrap_or_default();
-        return Ok(Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "application/json; charset=utf-8")
-            .header("cache-control", "no-store")
-            .header("x-mijia-geek-version", "2.0.0")
-            .body(Full::new(Bytes::from(body)))
-            .unwrap());
+        return Ok(geek_resp(
+            StatusCode::OK,
+            "application/json; charset=utf-8",
+            body,
+            &[("cache-control", "no-store")],
+        ));
     }
 
     let (data_dir, offline) = {
@@ -585,11 +600,12 @@ async fn handle_geek_http(
     };
 
     let Some(asset_path) = sanitize_asset_path(req_path) else {
-        return Ok(Response::builder()
-            .status(StatusCode::BAD_REQUEST)
-            .header("x-mijia-geek-version", "2.0.0")
-            .body(Full::new(Bytes::from_static(b"invalid path")))
-            .unwrap());
+        return Ok(geek_resp(
+            StatusCode::BAD_REQUEST,
+            "text/plain; charset=utf-8",
+            Bytes::from_static(b"invalid path"),
+            &[],
+        ));
     };
 
     let mut chosen = geek_state.lookup_cache(&asset_path).await;
@@ -843,6 +859,9 @@ async fn handle_ws_connection(
                 }
                 _ => {}
             }
+        }
+        if rx_buf.is_empty() && rx_buf.capacity() > 16384 {
+            rx_buf = BytesMut::with_capacity(4096);
         }
 
         let idle_deadline = if authed {

@@ -41,8 +41,9 @@ pub fn parse_hci_le_adv_packet(pkt: &[u8]) -> Vec<HciAdvReport> {
                 let clean_rssi = if (-127..0).contains(&rssi) { rssi } else { -75 };
                 let svcs = extract_ble_service_data(ad);
                 if !svcs.is_empty() {
-                    let mac_le: [u8; 6] = addr_le.try_into().unwrap();
-                    out.push((mac_le, clean_rssi, svcs));
+                    if let Ok(mac_le) = <[u8; 6]>::try_from(addr_le) {
+                        out.push((mac_le, clean_rssi, svcs));
+                    }
                 }
                 pos = dend + 1;
             }
@@ -66,8 +67,9 @@ pub fn parse_hci_le_adv_packet(pkt: &[u8]) -> Vec<HciAdvReport> {
                 }
                 let svcs = extract_ble_service_data(&body[dstart..dend]);
                 if !svcs.is_empty() {
-                    let mac_le: [u8; 6] = addr_le.try_into().unwrap();
-                    out.push((mac_le, clean_rssi, svcs));
+                    if let Ok(mac_le) = <[u8; 6]>::try_from(addr_le) {
+                        out.push((mac_le, clean_rssi, svcs));
+                    }
                 }
                 pos = dend;
             }

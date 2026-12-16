@@ -3,6 +3,7 @@
 
 use crate::bus::MipsBus;
 use crate::store::HubStore;
+use crate::util::unix_now_secs;
 use anyhow::{bail, Result};
 use flate2::read::DeflateDecoder;
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 pub const MAX_JSONZ_BYTES: usize = 4 * 1024 * 1024;
@@ -41,7 +42,7 @@ pub fn decode_jsonz(raw: &[u8]) -> Result<Vec<u8>> {
     if raw.len() < 4 {
         bail!("jsonz shorter than 4-byte length prefix");
     }
-    let expected = u32::from_le_bytes(raw[..4].try_into().unwrap()) as usize;
+    let expected = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
     if expected > MAX_JSONZ_BYTES {
         bail!("jsonz uncompressed length {expected} exceeds 4 MiB guard");
     }
@@ -117,6 +118,9 @@ pub fn load_graphs_from_dir(dir: &Path) -> Vec<AutomationGraph> {
 
 const MAX_PROPAGATE_DEPTH: usize = 64;
 const MAX_PENDING_TIMERS: usize = 4096;
+const MAX_BOOL_GRAPHS: usize = 1024;
+const MAX_BOOL_PORTS_PER_GRAPH: usize = 256;
+const MAX_ACTIONS_PER_EVAL: usize = 1024;
 
 #[derive(Debug, Clone)]
 struct PendingTimer {
@@ -532,7 +536,11 @@ impl AutomationEngine {
                 }
             }
             "legacyRPC" => {
-                actions.push((graph_id.to_string(), node.props.clone()));
+                if actions.len() < MAX_ACTIONS_PER_EVAL {
+                    actions.push((graph_id.to_string(), node.props.clone()));
+                } else {
+                    tracing::warn!(graph_id = %ig.id, limit = MAX_ACTIONS_PER_EVAL, "automation actions cap reached; dropping RPC");
+                }
             }
             _ => {}
         }
@@ -543,10 +551,10 @@ impl AutomationEngine {
         if let Some(m) = g.get_mut(gid) {
             if let Some(slot) = m.get_mut(key) {
                 *slot = val;
-            } else {
+            } else if m.len() < MAX_BOOL_PORTS_PER_GRAPH {
                 m.insert(key.to_string(), val);
             }
-        } else {
+        } else if g.len() < MAX_BOOL_GRAPHS {
             let mut m = HashMap::new();
             m.insert(key.to_string(), val);
             g.insert(gid.to_string(), m);
@@ -703,7 +711,7 @@ pub async fn run_automation_daemon(
 
     loop {
         let next_deadline = engine.next_deadline_unix_secs().map(|fire_at| {
-            let now_dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+            let now_dur = Duration::from_secs(unix_now_secs());
             let target_dur = Duration::from_secs(u64::try_from(fire_at).unwrap_or(0));
             let wait = target_dur.saturating_sub(now_dur);
             tokio::time::Instant::now() + wait
@@ -717,7 +725,7 @@ pub async fn run_automation_daemon(
                     None => std::future::pending::<()>().await,
                 }
             } => {
-                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+                let now = unix_now_secs() as i64;
                 for (gid, act) in engine.poll_due(now) {
                     tracing::info!(graph_id = %gid, method = ?act.get("method"), "executing delayed/duration automation RPC");
                     if let Ok(bytes) = serde_json::to_vec(&act) {
@@ -750,7 +758,7 @@ pub async fn run_automation_daemon(
                         v.get("piid").and_then(|x| x.as_u64()),
                         v.get("value"),
                     ) {
-                        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+                        let now = unix_now_secs() as i64;
                         let actions = engine.on_property_change(did, siid, piid, val, now);
                         for (gid, act) in actions {
                             tracing::info!(graph_id = %gid, method = ?act.get("method"), "executing automation RPC");
@@ -762,7 +770,7 @@ pub async fn run_automation_daemon(
                 }
             }
             Some((req, reply)) = rpc_exec.recv() => {
-                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+                let now = unix_now_secs() as i64;
                 if let Ok(v) = serde_json::from_slice::<Value>(&req) {
                     if let Some(sig) = v.get("signature").and_then(|x| x.as_str()) {
                         for (_, act) in engine.on_hyperlink(sig, now) {

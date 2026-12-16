@@ -14,6 +14,7 @@ use crate::config::NativeConfig;
 use crate::secondary::HubRoleState;
 use crate::store::HubStore;
 use crate::supervisor::Supervisor;
+use crate::util::{http_response, json_resp};
 use anyhow::{bail, Result};
 use flate2::read::GzDecoder;
 use geek_ui::GeekUiState;
@@ -190,7 +191,14 @@ pub async fn run_web_console(
         tokio::select! {
             _ = cancel.cancelled() => break,
             accept_res = listener.accept() => {
-                let (tcp, peer) = accept_res?;
+                let (tcp, peer) = match accept_res {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Web console listener accept error; backing off");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
                 let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
                     tracing::warn!("Web console connection cap ({MAX_WEB_CONNS}) reached; dropping connection");
                     drop(tcp);
@@ -289,15 +297,17 @@ async fn handle_http(
             .map(|s| s.to_ascii_lowercase().contains("gzip"))
             .unwrap_or(false);
         if wants_gzip {
-            return Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("content-type", "text/html; charset=utf-8")
-                .header("content-encoding", "gzip")
-                .header("vary", "Accept-Encoding")
-                .header("cache-control", "no-store")
-                .header("x-content-type-options", "nosniff")
-                .body(Full::new(Bytes::from_static(IDENTITY_HTML_GZ)))
-                .unwrap());
+            return Ok(http_response(
+                StatusCode::OK,
+                "text/html; charset=utf-8",
+                Bytes::from_static(IDENTITY_HTML_GZ),
+                &[
+                    ("content-encoding", "gzip"),
+                    ("vary", "Accept-Encoding"),
+                    ("cache-control", "no-store"),
+                    ("x-content-type-options", "nosniff"),
+                ],
+            ));
         }
         let mut dec = GzDecoder::new(IDENTITY_HTML_GZ);
         let mut plain = Vec::with_capacity(68 * 1024);
@@ -307,14 +317,16 @@ async fn handle_http(
                 &json!({"error": "console decompress failed"}),
             ));
         }
-        return Ok(Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "text/html; charset=utf-8")
-            .header("vary", "Accept-Encoding")
-            .header("cache-control", "no-store")
-            .header("x-content-type-options", "nosniff")
-            .body(Full::new(Bytes::from(plain)))
-            .unwrap());
+        return Ok(http_response(
+            StatusCode::OK,
+            "text/html; charset=utf-8",
+            plain,
+            &[
+                ("vary", "Accept-Encoding"),
+                ("cache-control", "no-store"),
+                ("x-content-type-options", "nosniff"),
+            ],
+        ));
     }
 
     if method == Method::GET && api == "api/xqsystem/init_info" {
@@ -506,19 +518,12 @@ async fn handle_http(
         return Ok(resp);
     }
 
-    Ok(Response::builder()
-        .status(StatusCode::NOT_FOUND)
-        .body(Full::new(Bytes::from_static(b"not found")))
-        .unwrap())
-}
-
-fn json_resp<T: serde::Serialize>(status: StatusCode, val: &T) -> Response<Full<Bytes>> {
-    let bytes = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
-    Response::builder()
-        .status(status)
-        .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(bytes)))
-        .unwrap()
+    Ok(http_response(
+        StatusCode::NOT_FOUND,
+        "text/plain; charset=utf-8",
+        Bytes::from_static(b"not found"),
+        &[],
+    ))
 }
 
 /// Read current process resident memory (RSS in KiB) with zero subprocesses.

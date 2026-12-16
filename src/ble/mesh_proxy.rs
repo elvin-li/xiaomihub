@@ -533,41 +533,37 @@ pub async fn run_mesh_proxy_manager(
                                 let rem = env.remaining();
                                 if rem.is_zero() || env.is_expired() {
                                     Err(anyhow::anyhow!("BLE Mesh command expired before transmit"))
-                                } else if active_conn.is_some() {
+                                } else if let Some((ref gatt, h_in, _)) = active_conn {
                                     let _ = seq_store.ensure_headroom_async(32).await;
                                     let mut drop_dead_conn = false;
-                                    let tx_out = if let Some((ref gatt, h_in, _)) = active_conn {
-                                        let mtu = gatt.mtu as usize;
-                                        match build_access_tx_chunks(&decoder.keys, dst, &access, &mut seq_store, 7, mtu) {
-                                            Ok(sar_pkts) => {
-                                                let gatt_ref = gatt;
-                                                let tx_fut = send_sar_chunks(&sar_pkts, |pkt| async move {
-                                                    gatt_ref.write_char(h_in, &pkt, false).await?;
-                                                    tokio::time::sleep(Duration::from_millis(12)).await;
+                                    let mtu = gatt.mtu as usize;
+                                    let tx_out = match build_access_tx_chunks(&decoder.keys, dst, &access, &mut seq_store, 7, mtu) {
+                                        Ok(sar_pkts) => {
+                                            let gatt_ref = gatt;
+                                            let tx_fut = send_sar_chunks(&sar_pkts, |pkt| async move {
+                                                gatt_ref.write_char(h_in, &pkt, false).await?;
+                                                tokio::time::sleep(Duration::from_millis(12)).await;
+                                                Ok(())
+                                            });
+                                            match tokio::time::timeout(rem, tx_fut).await {
+                                                Ok(Ok(n)) => {
+                                                    ble_stats.mesh_tx_pdus.fetch_add(n as u64, Ordering::Relaxed);
+                                                    ble_stats.mesh_cmds_sent.fetch_add(1, Ordering::Relaxed);
                                                     Ok(())
-                                                });
-                                                match tokio::time::timeout(rem, tx_fut).await {
-                                                    Ok(Ok(n)) => {
-                                                        ble_stats.mesh_tx_pdus.fetch_add(n as u64, Ordering::Relaxed);
-                                                        ble_stats.mesh_cmds_sent.fetch_add(1, Ordering::Relaxed);
-                                                        Ok(())
-                                                    }
-                                                    Ok(Err(e)) => {
-                                                        drop_dead_conn = true;
-                                                        Err(e)
-                                                    }
-                                                    Err(_) => {
-                                                        drop_dead_conn = true;
-                                                        Err(anyhow::anyhow!(
-                                                            "dispatched Mesh SAR write unconfirmed before deadline"
-                                                        ))
-                                                    }
+                                                }
+                                                Ok(Err(e)) => {
+                                                    drop_dead_conn = true;
+                                                    Err(e)
+                                                }
+                                                Err(_) => {
+                                                    drop_dead_conn = true;
+                                                    Err(anyhow::anyhow!(
+                                                        "dispatched Mesh SAR write unconfirmed before deadline"
+                                                    ))
                                                 }
                                             }
-                                            Err(e) => Err(e),
                                         }
-                                    } else {
-                                        unreachable!()
+                                        Err(e) => Err(e),
                                     };
                                     if drop_dead_conn {
                                         if let Some((gatt, _, _)) = active_conn.take() {
@@ -751,12 +747,8 @@ pub async fn run_mesh_proxy_manager(
         }
     }
 
-    if let Some((ctok, mut jh)) = pending_connect.take() {
-        ctok.cancel();
-        if tokio::time::timeout(Duration::from_millis(300), &mut jh).await.is_err() {
-            jh.abort();
-            let _ = jh.await;
-        }
+    if let Some((ctok, jh)) = pending_connect.take() {
+        crate::util::stop_task_grace(ctok, jh, Duration::from_millis(300)).await;
     }
     if let Some((gatt, _, _)) = active_conn.take() {
         gatt.disconnect().await;

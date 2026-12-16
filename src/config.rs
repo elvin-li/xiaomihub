@@ -509,10 +509,35 @@ pub fn detect_primary_lan_ip() -> Option<Ipv4Addr> {
     }
 }
 
-/// Write `bytes` atomically via sibling temp file + `rename` with restricted mode on Unix.
+/// Write `bytes` atomically via sibling temp file + `rename` with restricted mode on Unix,
+/// skipping disk I/O and `fsync` when the existing regular file already has identical content and mode.
 pub fn atomic_write_bytes(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    atomic_write_bytes_inner(path, bytes, mode, true)
+}
+
+/// Write `bytes` atomically via sibling temp file + `rename` without `fsync` (for ephemeral caches).
+pub fn atomic_write_bytes_nosync(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    atomic_write_bytes_inner(path, bytes, mode, false)
+}
+
+fn atomic_write_bytes_inner(path: &Path, bytes: &[u8], mode: u32, sync: bool) -> Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.is_file() && meta.len() == bytes.len() as u64 {
+            #[cfg(unix)]
+            let mode_ok = {
+                use std::os::unix::fs::PermissionsExt;
+                (meta.permissions().mode() & 0o777) == (mode & 0o777)
+            };
+            #[cfg(not(unix))]
+            let mode_ok = true;
+            if mode_ok && fs::read(path).ok().as_deref() == Some(bytes) {
+                return Ok(());
+            }
+        }
+    }
 
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -531,7 +556,9 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
         let _ = mode;
         let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
-        f.sync_all()?;
+        if sync {
+            f.sync_all()?;
+        }
         drop(f);
         fs::rename(&tmp, path)?;
         Ok(())

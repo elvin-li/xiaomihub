@@ -17,6 +17,7 @@ use crate::secondary::mqtt_wire::{decode_mqtt_packet, encode_mqtt_packet, MqttPa
 use crate::secondary::{apply_hotdata_delta, HubRoleState, ROLE_PRIMARY};
 use crate::store::{DeviceRecord, HubStore};
 use crate::tls_psk::PskSession;
+use crate::util::{stop_task_grace, write_all_timed};
 use anyhow::Result;
 use base64::Engine;
 use serde_json::{json, Value};
@@ -37,14 +38,6 @@ const MAX_PRIMARY_MQTT_CLIENTS: usize = 64;
 const MAX_SUBS_PER_CLIENT: usize = 128;
 const MAX_FILESYNC_CONCURRENT: usize = 4;
 
-async fn stop_task_grace(tok: CancellationToken, mut jh: tokio::task::JoinHandle<()>, grace: Duration) {
-    tok.cancel();
-    if tokio::time::timeout(grace, &mut jh).await.is_err() {
-        jh.abort();
-        let _ = jh.await;
-    }
-}
-
 /// Lazy Primary Hub supervisor: waits silently while Secondary, starts Primary stack on promotion.
 pub async fn run_primary_failover(
     cfg: Arc<RwLock<NativeConfig>>,
@@ -55,6 +48,8 @@ pub async fn run_primary_failover(
 ) -> Result<()> {
     let mut role_rx = bus.subscribe("local/central/selfRoleChange");
     let mut primary_task: Option<(CancellationToken, tokio::task::JoinHandle<()>)> = None;
+    let mut restart_at: Option<tokio::time::Instant> = None;
+    let mut backoff_ms: u64 = 1000;
 
     let spawn_primary = |parent: &CancellationToken| -> (CancellationToken, tokio::task::JoinHandle<()>) {
         let tok = parent.child_token();
@@ -70,22 +65,63 @@ pub async fn run_primary_failover(
         (tok, jh)
     };
 
+    let mut started_at: Option<std::time::Instant> = None;
     if role_state.get() == ROLE_PRIMARY {
         primary_task = Some(spawn_primary(&cancel));
+        started_at = Some(std::time::Instant::now());
     }
 
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
+            join_res = async {
+                match primary_task {
+                    Some((_, ref mut jh)) => jh.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                primary_task = None;
+                if cancel.is_cancelled() {
+                    break;
+                }
+                if role_state.get() == ROLE_PRIMARY {
+                    if started_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(30)) {
+                        backoff_ms = 1000;
+                    }
+                    if let Err(e) = join_res {
+                        tracing::error!(error = %e, backoff_ms, "primary services panicked; restarting");
+                    } else {
+                        tracing::warn!(backoff_ms, "primary services exited unexpectedly while ROLE_PRIMARY; restarting");
+                    }
+                    restart_at = Some(tokio::time::Instant::now() + Duration::from_millis(backoff_ms));
+                    backoff_ms = (backoff_ms * 2).min(30_000);
+                }
+            }
+            _ = async {
+                match restart_at {
+                    Some(dl) => tokio::time::sleep_until(dl).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                restart_at = None;
+                if role_state.get() == ROLE_PRIMARY && primary_task.is_none() && !cancel.is_cancelled() {
+                    primary_task = Some(spawn_primary(&cancel));
+                    started_at = Some(std::time::Instant::now());
+                }
+            }
             Some(msg) = role_rx.recv() => {
                 if &*msg.topic == "local/central/selfRoleChange" {
                     let is_primary = role_state.get() == ROLE_PRIMARY;
                     if is_primary && primary_task.is_none() {
                         tracing::info!("Primary Hub promoted — activating full native Primary suite");
+                        restart_at = None;
+                        backoff_ms = 1000;
                         primary_task = Some(spawn_primary(&cancel));
-                    } else if !is_primary && primary_task.is_some() {
-                        tracing::info!("Primary Hub yielded back to Secondary — stopping Primary suite");
+                        started_at = Some(std::time::Instant::now());
+                    } else if !is_primary {
+                        restart_at = None;
                         if let Some((t, jh)) = primary_task.take() {
+                            tracing::info!("Primary Hub yielded back to Secondary — stopping Primary suite");
                             stop_task_grace(t, jh, Duration::from_secs(2)).await;
                         }
                     }
@@ -122,8 +158,13 @@ async fn run_primary_services(
         )
     };
 
-    let (ca_pem, dev_crt, dev_key) = load_or_generate_central_certs(&data_dir, &identity_dir, &uid, &did)?;
-    let srv_cfg = build_mtls_server_config(&ca_pem, &dev_crt, &dev_key)?;
+    let (dd_c, id_c, uid_c, did_c) = (data_dir.clone(), identity_dir.clone(), uid.clone(), did.clone());
+    let srv_cfg = tokio::task::spawn_blocking(move || -> Result<_> {
+        let (ca_pem, dev_crt, dev_key) = load_or_generate_central_certs(&dd_c, &id_c, &uid_c, &did_c)?;
+        build_mtls_server_config(&ca_pem, &dev_crt, &dev_key)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("primary cert init task panicked: {e}"))??;
     let acceptor = TlsAcceptor::from(srv_cfg);
 
     let clients: PeerMap = Arc::new(Mutex::new(HashMap::new()));
@@ -216,16 +257,19 @@ async fn run_primary_services(
                                     .unwrap_or(false);
                                 if wants_sync2 {
                                     if let Some(ts) = t_sync2 {
-                                        let wire2 = encode_mqtt_packet(&MqttPacket::Publish {
+                                        if let Ok(wire2) = encode_mqtt_packet(&MqttPacket::Publish {
                                             topic: ts,
                                             payload: mips_sync2.clone(),
                                             qos: 0,
                                             packet_id: None,
-                                        });
-                                        let _ = ptx.try_send(wire2);
+                                        }) {
+                                            let _ = ptx.try_send(wire2);
+                                        }
                                     }
                                 } else if subs.iter().any(|f| topic_matches(f, "remote/hotDataSync/commit")) {
-                                    let _ = ptx.try_send(wire_legacy.clone());
+                                    if let Ok(ref w) = wire_legacy {
+                                        let _ = ptx.try_send(w.clone());
+                                    }
                                 }
                             }
                             let _ = rep.send(json!({"result":"ok","applied": applied}).to_string().into_bytes());
@@ -255,14 +299,18 @@ async fn run_primary_services(
     let fs_store = Arc::clone(&store);
     let fs_tok = cancel.child_token();
     let fs_tok_c = fs_tok.clone();
-    let psk_secret = if miot_key.is_empty() { b"0123456789abcdef".to_vec() } else { miot_key.into_bytes() };
-    let fs_handle = if fs_port > 0 {
+    let trimmed_key = miot_key.trim();
+    let fs_handle = if fs_port > 0 && !trimmed_key.is_empty() {
+        let psk_secret = trimmed_key.as_bytes().to_vec();
         Some(tokio::spawn(async move {
             if let Err(e) = run_primary_filesync_server(fs_port, psk_secret, fs_store, fs_tok_c).await {
                 tracing::debug!(error = %e, "primary filesync exited");
             }
         }))
     } else {
+        if fs_port > 0 {
+            tracing::warn!("identity.miot_key is empty; refusing to expose fileSync TLS-PSK server (fail-closed)");
+        }
         None
     };
 
@@ -275,7 +323,14 @@ async fn run_primary_services(
         tokio::select! {
             _ = cancel.cancelled() => break,
             accept_res = listener.accept() => {
-                let (tcp, _peer) = accept_res?;
+                let (tcp, _peer) = match accept_res {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Primary MQTT listener accept error; backing off");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
                 let Ok(permit) = Arc::clone(&client_sem).try_acquire_owned() else {
                     tracing::warn!("Primary MQTT client cap ({MAX_PRIMARY_MQTT_CLIENTS}) reached; dropping connection");
                     drop(tcp);
@@ -324,10 +379,7 @@ impl Drop for PeerGuard {
 }
 
 async fn primary_write_timed<S: AsyncWriteExt + Unpin>(tls: &mut S, buf: &[u8]) -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(5), tls.write_all(buf))
-        .await
-        .map_err(|_| anyhow::anyhow!("primary MQTT write timeout"))??;
-    Ok(())
+    write_all_timed(tls, buf, Duration::from_secs(5), "primary MQTT").await
 }
 
 async fn handle_primary_mqtt_peer(
@@ -371,7 +423,7 @@ async fn handle_primary_mqtt_peer(
                     if let Some(entry) = clients.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&cid) {
                         entry.0 = peer_did.clone();
                     }
-                    primary_write_timed(&mut tls, &encode_mqtt_packet(&MqttPacket::ConnAck { code: 0 }))
+                    primary_write_timed(&mut tls, &encode_mqtt_packet(&MqttPacket::ConnAck { code: 0 })?)
                         .await?;
                 }
                 MqttPacket::Subscribe { packet_id, filters } => {
@@ -390,13 +442,13 @@ async fn handle_primary_mqtt_peer(
                     } else {
                         codes.resize(filters.len(), 0x80);
                     }
-                    primary_write_timed(&mut tls, &encode_mqtt_packet(&MqttPacket::SubAck { packet_id, codes }))
+                    primary_write_timed(&mut tls, &encode_mqtt_packet(&MqttPacket::SubAck { packet_id, codes })?)
                         .await?;
                 }
                 MqttPacket::Publish { topic, payload, qos, packet_id } => {
                     if qos == 1 {
                         if let Some(pid) = packet_id {
-                            primary_write_timed(&mut tls, &encode_mqtt_packet(&MqttPacket::PubAck { packet_id: pid }))
+                            primary_write_timed(&mut tls, &encode_mqtt_packet(&MqttPacket::PubAck { packet_id: pid })?)
                                 .await?;
                         }
                     }
@@ -419,32 +471,34 @@ async fn handle_primary_mqtt_peer(
                             let snap = json!({"clear": true, "data": data_map}).to_string().into_bytes();
                             let mips_snap = pack_mips_message(1, &snap, None, "master");
                             let target_topic = format!("{peer_did}/hotDataSync/sync2");
-                            let wire = encode_mqtt_packet(&MqttPacket::Publish {
+                            if let Ok(wire) = encode_mqtt_packet(&MqttPacket::Publish {
                                 topic: target_topic,
                                 payload: mips_snap,
                                 qos: 0,
                                 packet_id: None,
-                            });
-                            let _ = tx.try_send(wire);
+                            }) {
+                                let _ = tx.try_send(wire);
+                            }
                         }
                     }
 
                     bus.publish(&topic, inner_bytes);
-                    let wire = encode_mqtt_packet(&MqttPacket::Publish {
+                    if let Ok(wire) = encode_mqtt_packet(&MqttPacket::Publish {
                         topic: topic.clone(),
                         payload,
                         qos: 0,
                         packet_id: None,
-                    });
-                    let peers = clients.lock().unwrap_or_else(|e| e.into_inner());
-                    for (&other_id, (_pdid, subs, ptx)) in peers.iter() {
-                        if other_id != cid && subs.iter().any(|f| topic_matches(f, &topic)) {
-                            let _ = ptx.try_send(wire.clone());
+                    }) {
+                        let peers = clients.lock().unwrap_or_else(|e| e.into_inner());
+                        for (&other_id, (_pdid, subs, ptx)) in peers.iter() {
+                            if other_id != cid && subs.iter().any(|f| topic_matches(f, &topic)) {
+                                let _ = ptx.try_send(wire.clone());
+                            }
                         }
                     }
                 }
                 MqttPacket::PingReq => {
-                    primary_write_timed(&mut tls, &encode_mqtt_packet(&MqttPacket::PingResp))
+                    primary_write_timed(&mut tls, &encode_mqtt_packet(&MqttPacket::PingResp)?)
                         .await?;
                 }
                 MqttPacket::Disconnect => {
@@ -717,7 +771,14 @@ async fn run_primary_filesync_server(
         tokio::select! {
             _ = cancel.cancelled() => break,
             res = listener.accept() => {
-                let (tcp, _) = res?;
+                let (tcp, _) = match res {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Primary fileSync listener accept error; backing off");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
                 let Ok(permit) = Arc::clone(&fs_sem).try_acquire_owned() else {
                     tracing::warn!("primary fileSync concurrency cap ({MAX_FILESYNC_CONCURRENT}) reached");
                     drop(tcp);

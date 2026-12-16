@@ -15,6 +15,7 @@ use crate::primary::automation::{decode_jsonz, AutomationGraph, MAX_JSONZ_BYTES}
 use crate::props::PropertyStore;
 use crate::store::{valid_sync2_table, HubStore, TablePatch};
 use crate::tls_psk::PskSession;
+use crate::util::{stop_task_grace, unix_now_secs, write_all_timed};
 use anyhow::{bail, Result};
 use base64::Engine;
 use mqtt_wire::{decode_mqtt_packet, encode_mqtt_packet, MqttPacket};
@@ -27,8 +28,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
@@ -608,11 +609,18 @@ async fn sync_filesync_psk_internal(
     store: &HubStore,
     #[cfg(test)] fault: Option<FileSyncFault>,
 ) -> Result<FileSyncOutcome> {
-    let _batch_guard = store.filesync_lock.lock().await;
+    if psk.is_empty() {
+        bail!("fileSync PSK cannot be empty");
+    }
+    let guard = store.filesync_lock.clone().lock_owned().await;
     let st_rec = store.clone();
-    tokio::task::spawn_blocking(move || recover_filesync_txn(&st_rec))
-        .await
-        .map_err(|e| anyhow::anyhow!("fileSync recover task panicked: {e}"))??;
+    let (guard, rec_res) = tokio::task::spawn_blocking(move || {
+        let r = recover_filesync_txn(&st_rec);
+        (guard, r)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("fileSync recover task panicked: {e}"))?;
+    rec_res?;
 
     let tcp = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect((primary_ip, port))).await??;
     let mut sess = tokio::time::timeout(
@@ -642,6 +650,7 @@ async fn sync_filesync_psk_internal(
 
     let st_apply = store.clone();
     tokio::task::spawn_blocking(move || {
+        let _guard = guard;
         apply_filesync_payload(
             &st_apply,
             &resp,
@@ -1104,10 +1113,7 @@ pub fn peer_outranks_self(peer: &CentralProfile, self_prof: &CentralProfile) -> 
 }
 
 async fn tls_write_timed<S: tokio::io::AsyncWrite + Unpin>(tls: &mut S, buf: &[u8]) -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(5), tls.write_all(buf))
-        .await
-        .map_err(|_| anyhow::anyhow!("mTLS write timeout"))??;
-    Ok(())
+    write_all_timed(tls, buf, Duration::from_secs(5), "mTLS").await
 }
 
 /// Actively probe a candidate Primary via mTLS + MQTT `CONNECT` / `CONNACK(0)` before abdicating.
@@ -1130,7 +1136,7 @@ pub async fn verify_primary_mtls_mqtt(
         username: None,
         password: None,
         keepalive: 15,
-    });
+    })?;
     tls_write_timed(&mut tls, &connect).await?;
 
     let mut rx_buf = Vec::with_capacity(512);
@@ -1141,7 +1147,9 @@ pub async fn verify_primary_mtls_mqtt(
                 rx_buf.drain(..used);
                 if let MqttPacket::ConnAck { code } = pkt {
                     if code == 0 {
-                        let _ = tls_write_timed(&mut tls, &encode_mqtt_packet(&MqttPacket::Disconnect)).await;
+                        if let Ok(disc) = encode_mqtt_packet(&MqttPacket::Disconnect) {
+                            let _ = tls_write_timed(&mut tls, &disc).await;
+                        }
                         return Ok(());
                     }
                     bail!("primary probe CONNACK rejected: code={code}");
@@ -1164,6 +1172,20 @@ pub async fn verify_primary_mtls_mqtt(
 fn write_gw_role_file(data_dir: &std::path::Path, role_name: &str) {
     let p = data_dir.join("local/gw_role");
     let _ = atomic_write_bytes(&p, format!("{role_name}\n").as_bytes(), 0o644);
+}
+
+async fn persist_role_change_async(
+    data_dir: &Path,
+    props: &Arc<PropertyStore>,
+    role_name: &'static str,
+) {
+    let dd = data_dir.to_path_buf();
+    let pr = Arc::clone(props);
+    let _ = tokio::task::spawn_blocking(move || {
+        write_gw_role_file(&dd, role_name);
+        let _ = pr.set("persist.central.role", role_name);
+    })
+    .await;
 }
 
 /// Run Secondary Central mTLS client + role arbitrator + `local/central/*` MIPS handlers.
@@ -1220,20 +1242,27 @@ pub async fn run_secondary_hub(
         )
     };
     let fallback_port = if prod_port > 0 { prod_port } else { port };
-    let psk_secret = if miot_key.is_empty() {
-        b"0123456789abcdef".to_vec()
+    let trimmed_key = miot_key.trim();
+    let (effective_fs_port, psk_secret) = if fs_port > 0 && trimmed_key.is_empty() {
+        tracing::warn!("identity.miot_key is empty; disabling fileSync TLS-PSK client (fail-closed)");
+        (0u16, Vec::new())
     } else {
-        miot_key.into_bytes()
+        (fs_port, trimmed_key.as_bytes().to_vec())
     };
 
     let mid = compute_mid(&uid, &homeid);
     let self_did_u64: u64 = did.trim().parse().unwrap_or(0);
-    let (ca_pem, dev_crt, dev_key) = load_or_generate_central_certs(&data_dir, &identity_dir, &uid, &did)?;
+    let (dd_c, id_c, uid_c, did_c) = (data_dir.clone(), identity_dir.clone(), uid.clone(), did.clone());
+    let (ca_pem, dev_crt, dev_key) = tokio::task::spawn_blocking(move || {
+        load_or_generate_central_certs(&dd_c, &id_c, &uid_c, &did_c)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("secondary cert init task panicked: {e}"))??;
 
     let role_rpc = Arc::clone(&role_state);
     let rpc_tok = cancel.child_token();
     let rpc_tok_c = rpc_tok.clone();
-    let mut rpc_task = tokio::spawn(async move {
+    let mut rpc_task = Some(tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = rpc_tok_c.cancelled() => break,
@@ -1253,7 +1282,7 @@ pub async fn run_secondary_hub(
                 }
             }
         }
-    });
+    }));
 
     // Failover retry threshold
     let retry_delay = Duration::from_secs(if failover_secs <= 5 { 1 } else { 5 });
@@ -1271,8 +1300,7 @@ pub async fn run_secondary_hub(
         let prev = role_state.set(ROLE_PRIMARY);
         role_state.connected_to_primary.store(false, Ordering::Relaxed);
         if prev != ROLE_PRIMARY {
-            write_gw_role_file(&data_dir, "primary");
-            let _ = props.set("persist.central.role", "primary");
+            persist_role_change_async(&data_dir, &props, "primary").await;
             bus.publish("local/central/selfRoleChange", br#"{"role":1,"source":"offline"}"#.to_vec());
         }
         cancel.cancelled().await;
@@ -1360,8 +1388,7 @@ pub async fn run_secondary_hub(
                     tracing::info!(host = %target_ip, port = target_port, "higher-priority Primary verified healthy via mTLS+MQTT; yielding back to Secondary");
                     abdicate_streak = 0;
                     role_state.set(ROLE_SECONDARY);
-                    write_gw_role_file(&data_dir, "secondary");
-                    let _ = props.set("persist.central.role", "secondary");
+                    persist_role_change_async(&data_dir, &props, "secondary").await;
                     bus.publish("local/central/selfRoleChange", br#"{"role":2,"source":"abdicate"}"#.to_vec());
                     unhealthy_since = None;
                     tracker.record(ProbeState::Healthy);
@@ -1377,7 +1404,7 @@ pub async fn run_secondary_hub(
             let connect_res = connect_and_sync_once(
                 &target_ip,
                 target_port,
-                fs_port,
+                effective_fs_port,
                 &psk_secret,
                 &client_id,
                 &target_did,
@@ -1411,8 +1438,7 @@ pub async fn run_secondary_hub(
                         let prev = role_state.set(ROLE_PRIMARY);
                         if prev != ROLE_PRIMARY {
                             tracing::warn!(host = %target_ip, elapsed_s = elapsed, "primary central unreachable; promoting to PRIMARY takeover");
-                            write_gw_role_file(&data_dir, "primary");
-                            let _ = props.set("persist.central.role", "primary");
+                            persist_role_change_async(&data_dir, &props, "primary").await;
                             bus.publish("local/central/selfRoleChange", br#"{"role":1,"source":"failover"}"#.to_vec());
                         }
                     }
@@ -1426,16 +1452,171 @@ pub async fn run_secondary_hub(
         }
     }
 
-    rpc_tok.cancel();
-    if tokio::time::timeout(Duration::from_millis(300), &mut rpc_task).await.is_err() {
-        rpc_task.abort();
-        let _ = rpc_task.await;
+    if let Some(jh) = rpc_task.take() {
+        stop_task_grace(rpc_tok, jh, Duration::from_millis(300)).await;
     }
     bus.unregister_rpc("local/central/getServiceStatus");
     bus.unregister_rpc("local/central/getServiceReady");
     bus.unregister_rpc("local/central/getRole");
     bus.unregister_rpc("local/central/getMasterInfo");
     Ok(())
+}
+
+fn merge_patch_into(dst: &mut TablePatch, incoming: TablePatch) {
+    if let Some(rep) = incoming.replace {
+        dst.replace = Some(rep);
+        dst.change = None;
+        dst.delete = None;
+        return;
+    }
+    if let Some(ref mut dst_rep) = dst.replace {
+        if let Some(chgs) = incoming.change {
+            for (k, v) in chgs {
+                dst_rep.insert(k, v);
+            }
+        }
+        if let Some(dels) = incoming.delete {
+            for k in dels {
+                dst_rep.remove(&k);
+            }
+        }
+        return;
+    }
+    if let Some(chgs) = incoming.change {
+        let dst_chg = dst.change.get_or_insert_with(BTreeMap::new);
+        for (k, v) in chgs {
+            if let Some(ref mut dst_del) = dst.delete {
+                dst_del.retain(|dk| dk != &k);
+            }
+            dst_chg.insert(k, v);
+        }
+    }
+    if let Some(dels) = incoming.delete {
+        let dst_del = dst.delete.get_or_insert_with(Vec::new);
+        for k in dels {
+            if let Some(ref mut dst_chg) = dst.change {
+                dst_chg.remove(&k);
+            }
+            if !dst_del.iter().any(|dk| dk == &k) {
+                dst_del.push(k);
+            }
+        }
+    }
+}
+
+fn parse_hotdata_to_sync2(obj: &Value) -> Result<(bool, BTreeMap<String, TablePatch>)> {
+    let Some(root) = obj.as_object() else {
+        bail!("Invalid hotDataSync payload");
+    };
+    if root.contains_key("data") || root.contains_key("clear") {
+        return parse_sync2_object(obj);
+    }
+    let table = match root.get("table") {
+        None | Some(Value::Null) => "appMsg",
+        Some(Value::String(s)) if valid_sync2_table(s) => s.as_str(),
+        _ => bail!("Invalid hotDataSync table field"),
+    };
+    let mut chg = BTreeMap::new();
+    if let Some(raw_items) = root.get("items") {
+        let Some(items) = raw_items.as_object() else {
+            bail!("Invalid hotDataSync items field");
+        };
+        for (k, v) in items {
+            chg.insert(k.clone(), encode_hot_value(v));
+        }
+    } else if root.contains_key("key") || root.contains_key("value") {
+        let Some(key) = root.get("key").and_then(|v| v.as_str()) else {
+            bail!("Invalid hotDataSync key field");
+        };
+        let Some(val) = root.get("value") else {
+            bail!("Invalid hotDataSync value field");
+        };
+        chg.insert(key.to_string(), encode_hot_value(val));
+    } else {
+        bail!("Invalid hotDataSync payload");
+    }
+    let mut tables = BTreeMap::new();
+    if !chg.is_empty() {
+        tables.insert(
+            table.to_string(),
+            TablePatch {
+                change: Some(chg),
+                ..Default::default()
+            },
+        );
+    }
+    Ok((false, tables))
+}
+
+fn apply_coalesced_hotdata_batch(store: &HubStore, batch: &[(String, Vec<u8>)]) -> Result<(usize, usize)> {
+    let mut accum_clear = false;
+    let mut accum_tables: BTreeMap<String, TablePatch> = BTreeMap::new();
+    let mut valid_msgs = 0usize;
+
+    for (topic, raw) in batch {
+        let parsed = serde_json::from_slice::<Value>(raw)
+            .map_err(anyhow::Error::from)
+            .and_then(|v| parse_hotdata_to_sync2(&v));
+        match parsed {
+            Ok((clear, tables)) => {
+                valid_msgs += 1;
+                if clear {
+                    accum_clear = true;
+                    accum_tables.clear();
+                }
+                for (tbl, patch) in tables {
+                    if let Some(existing) = accum_tables.get_mut(&tbl) {
+                        merge_patch_into(existing, patch);
+                    } else {
+                        accum_tables.insert(tbl, patch);
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(topic = %topic, error = %e, "hotDataSync apply failed; preserving previous snapshot");
+            }
+        }
+    }
+    if valid_msgs == 0 {
+        return Ok((0, 0));
+    }
+    let ops = if accum_clear || !accum_tables.is_empty() {
+        store.hot_apply_sync2(accum_clear, &accum_tables)?
+    } else {
+        0
+    };
+    Ok((ops, valid_msgs))
+}
+
+async fn flush_hds_batch(
+    pending: &mut Vec<(String, Vec<u8>)>,
+    first_at: &mut Option<tokio::time::Instant>,
+    flush_at: &mut Option<tokio::time::Instant>,
+    store: &Arc<HubStore>,
+    role_state: &Arc<HubRoleState>,
+) {
+    *first_at = None;
+    *flush_at = None;
+    if pending.is_empty() {
+        return;
+    }
+    let batch = std::mem::take(pending);
+    let batch_len = batch.len();
+    let st_c = Arc::clone(store);
+    match tokio::task::spawn_blocking(move || apply_coalesced_hotdata_batch(&st_c, &batch)).await {
+        Ok(Ok((ops, valid_msgs))) => {
+            if valid_msgs > 0 {
+                role_state.last_sync_ts.store(unix_now_secs(), Ordering::Relaxed);
+                tracing::debug!(msgs = batch_len, valid = valid_msgs, applied = ops, "applied coalesced Primary hotDataSync batch");
+            }
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "hotDataSync batch apply failed; preserving previous snapshot");
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "hotDataSync batch apply task panicked");
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1470,12 +1651,21 @@ async fn connect_and_sync_once(
         username: None,
         password: None,
         keepalive: 15,
-    });
+    })?;
     tls_write_timed(&mut tls, &connect).await?;
 
     struct FsRunnerGuard {
         tok: CancellationToken,
         handle: Option<tokio::task::JoinHandle<()>>,
+    }
+    impl FsRunnerGuard {
+        async fn shutdown(&mut self, grace: Duration) {
+            if let Some(jh) = self.handle.take() {
+                stop_task_grace(self.tok.clone(), jh, grace).await;
+            } else {
+                self.tok.cancel();
+            }
+        }
     }
     impl Drop for FsRunnerGuard {
         fn drop(&mut self) {
@@ -1488,7 +1678,7 @@ async fn connect_and_sync_once(
 
     let fs_pending = Arc::new(AtomicBool::new(false));
     let fs_notify = Arc::new(tokio::sync::Notify::new());
-    let _fs_guard = if filesync_port > 0 {
+    let mut fs_guard = if filesync_port > 0 && !psk_secret.is_empty() {
         let fs_tok = cancel.child_token();
         let fs_tok_c = fs_tok.clone();
         let fs_host = host.to_string();
@@ -1538,9 +1728,21 @@ async fn connect_and_sync_once(
     let mut ping_tick = tokio::time::interval(Duration::from_secs(10));
     ping_tick.tick().await;
     let mut last_rx = Instant::now();
+    let mut pending_hds: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut hds_first_at: Option<tokio::time::Instant> = None;
+    let mut hds_flush_at: Option<tokio::time::Instant> = None;
 
-    loop {
-        while let Some((pkt, used)) = decode_mqtt_packet(&rx_buf)? {
+    let session_res: Result<()> = loop {
+        while let Some((pkt, used)) = match decode_mqtt_packet(&rx_buf) {
+            Ok(v) => v,
+            Err(e) => {
+                flush_hds_batch(&mut pending_hds, &mut hds_first_at, &mut hds_flush_at, store, role_state).await;
+                if let Some(ref mut g) = fs_guard {
+                    g.shutdown(Duration::from_millis(500)).await;
+                }
+                return Err(e);
+            }
+        } {
             if used == rx_buf.len() {
                 rx_buf.clear();
             } else {
@@ -1562,8 +1764,7 @@ async fn connect_and_sync_once(
                         *role_state.master_priority.write().unwrap_or_else(|e| e.into_inner()) = target_prio.to_string();
                     }
                     if prev != ROLE_SECONDARY {
-                        write_gw_role_file(data_dir, "secondary");
-                        let _ = props.set("persist.central.role", "secondary");
+                        persist_role_change_async(data_dir, props, "secondary").await;
                         bus.publish("local/central/selfRoleChange", br#"{"role":2,"source":"mtls"}"#.to_vec());
                     }
                     if !sub_sent {
@@ -1580,7 +1781,7 @@ async fn connect_and_sync_once(
                         let sub = encode_mqtt_packet(&MqttPacket::Subscribe {
                             packet_id: 1,
                             filters,
-                        });
+                        })?;
                         tls_write_timed(&mut tls, &sub).await?;
 
                         // Announce hotDataSync/secondaryReady in MIPS TLV framing
@@ -1591,10 +1792,10 @@ async fn connect_and_sync_once(
                             payload: hds_ready,
                             qos: 0,
                             packet_id: None,
-                        });
+                        })?;
                         tls_write_timed(&mut tls, &ready_wire).await?;
                         tracing::info!(primary = %host, port, master_did = %target_did, "connected to Primary mTLS broker & subscribed");
-                        if filesync_port > 0 {
+                        if filesync_port > 0 && !psk_secret.is_empty() {
                             fs_pending.store(true, Ordering::Release);
                             fs_notify.notify_one();
                         }
@@ -1603,7 +1804,7 @@ async fn connect_and_sync_once(
                 MqttPacket::Publish { topic, payload, qos, packet_id } => {
                     if qos == 1 {
                         if let Some(pid) = packet_id {
-                            tls_write_timed(&mut tls, &encode_mqtt_packet(&MqttPacket::PubAck { packet_id: pid }))
+                            tls_write_timed(&mut tls, &encode_mqtt_packet(&MqttPacket::PubAck { packet_id: pid })?)
                                 .await?;
                         }
                     }
@@ -1615,27 +1816,17 @@ async fn connect_and_sync_once(
                     };
 
                     if topic.ends_with("/hotDataSync/sync2") || topic_matches("remote/hotDataSync/#", &topic) {
-                        let st_c = Arc::clone(store);
-                        let jb = json_bytes.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            let obj: Value = serde_json::from_slice(&jb)?;
-                            apply_hotdata_delta(&st_c, &obj)
-                        })
-                        .await
-                        {
-                            Ok(Ok(n)) => {
-                                let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-                                role_state.last_sync_ts.store(ts, Ordering::Relaxed);
-                                tracing::debug!(topic = %topic, applied = n, "applied Primary hotDataSync delta");
-                            }
-                            Ok(Err(e)) => {
-                                tracing::warn!(topic = %topic, error = %e, "hotDataSync apply failed; preserving previous snapshot");
-                            }
-                            Err(e) => {
-                                tracing::warn!(topic = %topic, error = %e, "hotDataSync apply task panicked");
-                            }
+                        let now = tokio::time::Instant::now();
+                        if pending_hds.is_empty() {
+                            hds_first_at = Some(now);
                         }
-                    } else if topic_matches("remote/fileSync/#", &topic) && filesync_port > 0 {
+                        pending_hds.push((topic.clone(), json_bytes.clone()));
+                        let max_dl = hds_first_at.unwrap_or(now) + Duration::from_millis(1800);
+                        hds_flush_at = Some((now + Duration::from_millis(1000)).min(max_dl));
+                        if pending_hds.len() >= 256 {
+                            flush_hds_batch(&mut pending_hds, &mut hds_first_at, &mut hds_flush_at, store, role_state).await;
+                        }
+                    } else if topic_matches("remote/fileSync/#", &topic) && filesync_port > 0 && !psk_secret.is_empty() {
                         fs_pending.store(true, Ordering::Release);
                         fs_notify.notify_one();
                     } else if json_bytes.windows(10).any(|w| w == b"master_did") {
@@ -1648,7 +1839,13 @@ async fn connect_and_sync_once(
                     bus.publish(&topic, json_bytes);
                 }
                 MqttPacket::PingResp | MqttPacket::SubAck { .. } | MqttPacket::PubAck { .. } => {}
-                MqttPacket::Disconnect => bail!("primary sent MQTT DISCONNECT"),
+                MqttPacket::Disconnect => {
+                    flush_hds_batch(&mut pending_hds, &mut hds_first_at, &mut hds_flush_at, store, role_state).await;
+                    if let Some(ref mut g) = fs_guard {
+                        g.shutdown(Duration::from_millis(500)).await;
+                    }
+                    bail!("primary sent MQTT DISCONNECT");
+                }
                 _ => {}
             }
         }
@@ -1657,27 +1854,44 @@ async fn connect_and_sync_once(
         }
 
         if last_rx.elapsed() >= Duration::from_secs(35) {
-            bail!("mTLS primary keepalive rx timeout (>35s)");
+            break Err(anyhow::anyhow!("mTLS primary keepalive rx timeout (>35s)"));
         }
 
         tokio::select! {
-            _ = cancel.cancelled() => return Ok(()),
+            _ = cancel.cancelled() => break Ok(()),
+            _ = async {
+                match hds_flush_at {
+                    Some(dl) => tokio::time::sleep_until(dl).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                flush_hds_batch(&mut pending_hds, &mut hds_first_at, &mut hds_flush_at, store, role_state).await;
+            }
             n_res = tls.read(&mut tmp) => {
-                let n = n_res?;
-                if n == 0 {
-                    bail!("mTLS EOF from primary");
+                match n_res {
+                    Ok(0) => break Err(anyhow::anyhow!("mTLS EOF from primary")),
+                    Ok(n) => {
+                        last_rx = Instant::now();
+                        if rx_buf.len() + n > 4 * 1024 * 1024 {
+                            break Err(anyhow::anyhow!("secondary MQTT buffer overflow"));
+                        }
+                        rx_buf.extend_from_slice(&tmp[..n]);
+                    }
+                    Err(e) => break Err(e.into()),
                 }
-                last_rx = Instant::now();
-                if rx_buf.len() + n > 4 * 1024 * 1024 {
-                    bail!("secondary MQTT buffer overflow");
-                }
-                rx_buf.extend_from_slice(&tmp[..n]);
             }
             _ = ping_tick.tick() => {
-                tls_write_timed(&mut tls, &encode_mqtt_packet(&MqttPacket::PingReq)).await?;
+                if let Err(e) = tls_write_timed(&mut tls, &encode_mqtt_packet(&MqttPacket::PingReq)?).await {
+                    break Err(e);
+                }
             }
         }
+    };
+    flush_hds_batch(&mut pending_hds, &mut hds_first_at, &mut hds_flush_at, store, role_state).await;
+    if let Some(ref mut g) = fs_guard {
+        g.shutdown(Duration::from_millis(500)).await;
     }
+    session_res
 }
 
 #[cfg(test)]

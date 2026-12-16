@@ -225,24 +225,41 @@ impl Supervisor {
         }
     }
 
-    /// Stop all running modules cleanly on shutdown and wait for every task to exit or abort.
+    /// Stop all running modules cleanly on shutdown and wait for every task to exit or abort in parallel.
     pub async fn shutdown_all(&self) {
         self.root_cancel.cancel();
-        let mut mods = self.modules.lock().await;
-        for m in mods.iter_mut() {
-            if let Some(tok) = m.cancel.take() {
-                tok.cancel();
-            }
-        }
-        for m in mods.iter_mut() {
-            if let Some(jh) = m.handle.take() {
-                let _ = jh.await;
-            }
-            m.last_fingerprint = None;
+        let handles = {
+            let mut mods = self.modules.lock().await;
+            let mut out = Vec::new();
             let mut st = self.statuses.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(e) = st.get_mut(m.name) {
-                e.state = ModuleState::Stopped;
-                e.started_at = None;
+            for m in mods.iter_mut() {
+                if let Some(tok) = m.cancel.take() {
+                    tok.cancel();
+                }
+                m.last_fingerprint = None;
+                if let Some(jh) = m.handle.take() {
+                    out.push((m.name, jh));
+                } else if let Some(e) = st.get_mut(m.name) {
+                    e.state = ModuleState::Stopped;
+                    e.started_at = None;
+                }
+            }
+            out
+        };
+        let mut js = tokio::task::JoinSet::new();
+        for (name, jh) in handles {
+            js.spawn(async move {
+                let _ = jh.await;
+                name
+            });
+        }
+        while let Some(res) = js.join_next().await {
+            if let Ok(name) = res {
+                let mut st = self.statuses.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(e) = st.get_mut(name) {
+                    e.state = ModuleState::Stopped;
+                    e.started_at = None;
+                }
             }
         }
     }

@@ -52,6 +52,9 @@ impl PropertyStore {
             let _write_guard = self.persist_write_mu.lock().unwrap_or_else(|e| e.into_inner());
             let persisted = {
                 let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+                if guard.get(key).map(String::as_str) == Some(value) {
+                    return Ok(true);
+                }
                 guard.insert(key.to_string(), value.to_string());
                 let mut persisted = BTreeMap::new();
                 for (k, v) in guard.iter() {
@@ -65,7 +68,9 @@ impl PropertyStore {
             atomic_write_bytes(&self.persist_path, &json, 0o600)?;
         } else {
             let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
-            guard.insert(key.to_string(), value.to_string());
+            if guard.get(key).map(String::as_str) != Some(value) {
+                guard.insert(key.to_string(), value.to_string());
+            }
         }
         Ok(true)
     }

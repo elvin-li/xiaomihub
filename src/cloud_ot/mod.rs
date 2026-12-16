@@ -5,6 +5,7 @@ use crate::config::NativeConfig;
 use crate::crypto::random_bytes;
 use crate::secondary::HubRoleState;
 use crate::tls_psk::PskSession;
+use crate::util::{stop_task_grace, unix_now_millis, unix_now_secs};
 use anyhow::{bail, Result};
 pub use protocols_core::cloud_ot::{
     compute_ots_login_sign, decode_miio_udp_packet, decode_ots_frame, encode_miio_udp_packet,
@@ -17,7 +18,7 @@ use serde_json::{json, Value};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio_util::sync::CancellationToken;
 
@@ -178,12 +179,10 @@ pub async fn run_cloud_ot(
     }
 
     role_state.cloud_connected.store(false, Ordering::Relaxed);
-    lan_tok.cancel();
-    if let Some(mut h) = lan_handle {
-        if tokio::time::timeout(Duration::from_millis(500), &mut h).await.is_err() {
-            h.abort();
-            let _ = h.await;
-        }
+    if let Some(h) = lan_handle {
+        stop_task_grace(lan_tok, h, Duration::from_millis(500)).await;
+    } else {
+        lan_tok.cancel();
     }
     Ok(())
 }
@@ -267,10 +266,7 @@ async fn run_ots_session(
                             logged_in = true;
                             role_state.cloud_connected.store(true, Ordering::Relaxed);
                             bus.publish("local/ot/cloudStatus", br#"{"status":"cloud_connected"}"#.to_vec());
-                            let ms = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_millis() as u64;
+                            let ms = unix_now_millis();
                             let sync_frame = encode_ots_frame(
                                 seq,
                                 OTS_MSG_SYNC,
@@ -299,10 +295,7 @@ async fn run_ots_session(
                             }
                             seq = seq.wrapping_add(1);
                             logged_in = true;
-                            let ms = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_millis() as u64;
+                            let ms = unix_now_millis();
                             let sync_frame = encode_ots_frame(
                                 seq,
                                 OTS_MSG_SYNC,
@@ -498,7 +491,7 @@ pub async fn run_otu_session(
     };
 
     let mut req_id = 1u32;
-    sock.send(&send_info(req_id)).await?;
+    sock.send(&send_info(req_id)?).await?;
     req_id = req_id.wrapping_add(1);
 
     let mut confirmed = false;
@@ -539,15 +532,16 @@ pub async fn run_otu_session(
             _ = cancel.cancelled() => return Ok(()),
             _ = tokio::time::sleep_until(next_guard) => continue,
             _ = ka_tick.tick() => {
-                let pkt = send_info(req_id);
+                let pkt = send_info(req_id)?;
                 req_id = req_id.wrapping_add(1);
                 sock.send(&pkt).await?;
             }
             Some(up) = up_rx.recv() => {
                 if !up.topic.starts_with("local/ot/cloudStatus") && !up.topic.starts_with("local/ot/rpcDown") {
                     let stamp = base_stamp.wrapping_add(probe_at.elapsed().as_secs() as u32);
-                    let pkt = encode_miio_udp_packet(did32, stamp, &tok_key, &up.payload);
-                    let _ = sock.send(&pkt).await;
+                    if let Ok(pkt) = encode_miio_udp_packet(did32, stamp, &tok_key, &up.payload) {
+                        let _ = sock.send(&pkt).await;
+                    }
                 }
             }
             r = sock.recv(&mut hello_buf) => {
@@ -578,8 +572,9 @@ pub async fn run_otu_session(
                                     _ => json!(["ok"]),
                                 }
                             }))?;
-                            let wire = encode_miio_udp_packet(did32, pkt_stamp, &tok_key, &ack);
-                            let _ = sock.send(&wire).await;
+                            if let Ok(wire) = encode_miio_udp_packet(did32, pkt_stamp, &tok_key, &ack) {
+                                let _ = sock.send(&wire).await;
+                            }
                         }
                     }
                 }
@@ -609,7 +604,7 @@ async fn run_lan_miio_udp(
                 if n < 32 || buf[..2] != [0x21, 0x31] {
                     continue;
                 }
-                let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as u32;
+                let stamp = unix_now_secs() as u32;
                 let is_hello = n == 32 && buf[8..12] == [0xff, 0xff, 0xff, 0xff];
                 if is_hello {
                     let mut reply = [0xffu8; 32];
@@ -630,8 +625,9 @@ async fn run_lan_miio_udp(
                                     "fw_ver": env!("CARGO_PKG_VERSION")
                                 }
                             }))?;
-                            let wire = encode_miio_udp_packet(did, stamp, &tok, &resp);
-                            let _ = sock.send_to(&wire, peer).await;
+                            if let Ok(wire) = encode_miio_udp_packet(did, stamp, &tok, &resp) {
+                                let _ = sock.send_to(&wire, peer).await;
+                            }
                         }
                     }
                 }
@@ -674,7 +670,7 @@ mod tests {
     fn miio_udp_0x2131_roundtrip() {
         let tok = *b"0123456789abcdef";
         let payload = br#"{"id":7,"method":"miIO.info","params":{}}"#;
-        let wire = encode_miio_udp_packet(200000002, 1700000000, &tok, payload);
+        let wire = encode_miio_udp_packet(200000002, 1700000000, &tok, payload).unwrap();
         let (did, stamp, pt) = decode_miio_udp_packet(&wire, &tok).unwrap();
         assert_eq!(did, 200000002);
         assert_eq!(stamp, 1700000000);
@@ -712,7 +708,8 @@ mod tests {
                 1700000105,
                 &tok,
                 br#"{"id":99,"method":"local.status","params":[]}"#,
-            );
+            )
+            .unwrap();
             srv.send_to(&rpc, peer).await.unwrap();
 
             let (n3, _) = srv.recv_from(&mut buf).await.unwrap();

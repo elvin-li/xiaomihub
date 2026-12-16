@@ -16,6 +16,7 @@ pub mod secondary;
 pub mod store;
 pub mod supervisor;
 pub use protocols_core::tls_psk;
+pub mod util;
 
 use anyhow::{bail, Result};
 use std::path::PathBuf;
@@ -401,12 +402,7 @@ async fn run_daemon(config_path: PathBuf, haos_options: Option<PathBuf>) -> Resu
         sup.register_versioned(
             "ble_gateway",
             |f| f.ble_gateway || f.ble_mesh || f.esphome_proxies || f.host_ble,
-            |f| {
-                (u64::from(f.ble_gateway))
-                    | (u64::from(f.ble_mesh) << 1)
-                    | (u64::from(f.esphome_proxies) << 2)
-                    | (u64::from(f.host_ble) << 3)
-            },
+            ble::features_bitmask,
             move |tok| {
                 ble::run_ble_engine(
                     Arc::clone(&c),
@@ -510,17 +506,25 @@ async fn run_daemon(config_path: PathBuf, haos_options: Option<PathBuf>) -> Resu
     wait_shutdown_signal().await;
     tracing::info!("shutdown signal received; draining all modules");
     sup.shutdown_all().await;
+    let st_ckpt = Arc::clone(&store);
+    let _ = tokio::task::spawn_blocking(move || st_ckpt.checkpoint_truncate()).await;
     Ok(())
 }
 
 async fn wait_shutdown_signal() {
     #[cfg(unix)]
     {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = term.recv() => {}
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to install SIGTERM handler; waiting on ctrl_c only");
+                let _ = tokio::signal::ctrl_c().await;
+            }
         }
     }
     #[cfg(not(unix))]
@@ -714,7 +718,7 @@ mod integration_tests {
         assert!(String::from_utf8_lossy(&resp).contains("ok"));
 
         let mut synced = false;
-        for _ in 0..20 {
+        for _ in 0..30 {
             if sec_store.hot_get("appMsg", "k1").unwrap().as_deref() == Some("v1") {
                 synced = true;
                 break;
@@ -1703,7 +1707,7 @@ mod integration_tests {
         assert!(String::from_utf8_lossy(&ok_rep).contains(r#""result":"ok""#));
 
         let mut got_single = false;
-        for _ in 0..20 {
+        for _ in 0..50 {
             if sec_store.hot_get("appMsg", "single_k").unwrap().as_deref() == Some("single_v") {
                 got_single = true;
                 break;

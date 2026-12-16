@@ -5,7 +5,7 @@ use crate::config::atomic_write_bytes;
 use anyhow::Result;
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -150,7 +150,19 @@ impl HubStore {
                roomid=excluded.roomid, dev_name=excluded.dev_name, connect_type=excluded.connect_type,
                pdid=excluded.pdid, token=excluded.token, mac=excluded.mac,
                room_name=excluded.room_name, urn=excluded.urn, model=excluded.model, online=excluded.online,
-               ip=excluded.ip, homeid=excluded.homeid",
+               ip=excluded.ip, homeid=excluded.homeid
+             WHERE device_v4.roomid IS NOT excluded.roomid
+                OR device_v4.dev_name IS NOT excluded.dev_name
+                OR device_v4.connect_type IS NOT excluded.connect_type
+                OR device_v4.pdid IS NOT excluded.pdid
+                OR device_v4.token IS NOT excluded.token
+                OR device_v4.mac IS NOT excluded.mac
+                OR device_v4.room_name IS NOT excluded.room_name
+                OR device_v4.urn IS NOT excluded.urn
+                OR device_v4.model IS NOT excluded.model
+                OR device_v4.online IS NOT excluded.online
+                OR device_v4.ip IS NOT excluded.ip
+                OR device_v4.homeid IS NOT excluded.homeid",
         )?;
         stmt.execute(params![
             dev.did, dev.roomid, dev.dev_name, dev.connect_type, dev.pdid, dev.token,
@@ -210,7 +222,8 @@ impl HubStore {
         let conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare_cached(&format!(
             r#"INSERT INTO "{tbl}"(key, value) VALUES (?1, ?2)
-               ON CONFLICT(key) DO UPDATE SET value=excluded.value"#
+               ON CONFLICT(key) DO UPDATE SET value=excluded.value
+               WHERE "{tbl}".value IS NOT excluded.value"#
         ))?;
         stmt.execute(params![key, value])?;
         Ok(())
@@ -227,11 +240,11 @@ impl HubStore {
         {
             let mut stmt = tx.prepare_cached(&format!(
                 r#"INSERT INTO "{tbl}"(key, value) VALUES (?1, ?2)
-                   ON CONFLICT(key) DO UPDATE SET value=excluded.value"#
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                   WHERE "{tbl}".value IS NOT excluded.value"#
             ))?;
             for (k, v) in items {
-                stmt.execute(params![k, v])?;
-                applied += 1;
+                applied += stmt.execute(params![k, v])?;
             }
         }
         tx.commit()?;
@@ -315,8 +328,10 @@ impl HubStore {
                 v
             };
             for old_tbl in existing {
-                tx.execute(&format!(r#"DROP TABLE IF EXISTS "{old_tbl}""#), [])?;
-                ops += 1;
+                if !tables.contains_key(&old_tbl) {
+                    tx.execute(&format!(r#"DROP TABLE IF EXISTS "{old_tbl}""#), [])?;
+                    ops += 1;
+                }
             }
         }
 
@@ -327,26 +342,28 @@ impl HubStore {
             )?;
             if let Some(ref rep) = patch.replace {
                 if !rep.is_empty() {
-                    tx.execute(&format!(r#"DELETE FROM "{tbl}""#), [])?;
-                    let mut stmt = tx.prepare_cached(&format!(r#"REPLACE INTO "{tbl}" (key, value) VALUES (?1, ?2)"#))?;
-                    for (k, v) in rep {
-                        stmt.execute(params![k, v])?;
-                        ops += 1;
-                    }
+                    ops += diff_replace_table(&tx, tbl, rep)?;
+                } else if clear_all {
+                    ops += tx.execute(&format!(r#"DELETE FROM "{tbl}""#), [])?;
                 }
+            } else if clear_all {
+                let target = patch.change.as_ref().cloned().unwrap_or_default();
+                ops += diff_replace_table(&tx, tbl, &target)?;
             } else {
                 if let Some(ref chgs) = patch.change {
-                    let mut stmt = tx.prepare_cached(&format!(r#"REPLACE INTO "{tbl}" (key, value) VALUES (?1, ?2)"#))?;
+                    let mut stmt = tx.prepare_cached(&format!(
+                        r#"INSERT INTO "{tbl}" (key, value) VALUES (?1, ?2)
+                           ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                           WHERE "{tbl}".value IS NOT excluded.value"#
+                    ))?;
                     for (k, v) in chgs {
-                        stmt.execute(params![k, v])?;
-                        ops += 1;
+                        ops += stmt.execute(params![k, v])?;
                     }
                 }
                 if let Some(ref dels) = patch.delete {
                     let mut stmt = tx.prepare_cached(&format!(r#"DELETE FROM "{tbl}" WHERE key = ?1"#))?;
                     for k in dels {
-                        stmt.execute(params![k])?;
-                        ops += 1;
+                        ops += stmt.execute(params![k])?;
                     }
                 }
             }
@@ -416,11 +433,11 @@ impl HubStore {
         if !upserts.is_empty() {
             let mut stmt = tx.prepare_cached(
                 r#"INSERT INTO "config"(key, value) VALUES (?1, ?2)
-                   ON CONFLICT(key) DO UPDATE SET value=excluded.value"#,
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                   WHERE "config".value IS NOT excluded.value"#,
             )?;
             for (k, v) in upserts {
-                stmt.execute(params![k, v])?;
-                ops += 1;
+                ops += stmt.execute(params![k, v])?;
             }
         }
         if !deletes.is_empty() {
@@ -439,16 +456,17 @@ impl HubStore {
         let tbl = valid_hot_table(table)?;
         let mut conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
-        tx.execute(&format!(r#"DELETE FROM "{tbl}""#), [])?;
-        {
-            let mut stmt =
-                tx.prepare_cached(&format!(r#"INSERT INTO "{tbl}"(key, value) VALUES (?1, ?2)"#))?;
-            for (k, v) in entries {
-                stmt.execute(params![k, v])?;
-            }
-        }
+        diff_replace_table(&tx, tbl, entries)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Run `PRAGMA wal_checkpoint(TRUNCATE)` on both SQLite WAL databases during clean shutdown.
+    pub fn checkpoint_truncate(&self) {
+        for db in [&self.devinfo_db, &self.hotdata_db] {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
     }
 
     #[cfg(test)]
@@ -477,7 +495,8 @@ impl HubStore {
         {
             let mut rstmt = tx.prepare_cached(&format!(
                 "INSERT INTO \"{tbl}\"(req, offset, ack, timeout) VALUES (?1, 0, ?2, ?3)
-                 ON CONFLICT(req, offset) DO UPDATE SET ack=excluded.ack, timeout=excluded.timeout"
+                 ON CONFLICT(req, offset) DO UPDATE SET ack=excluded.ack, timeout=excluded.timeout
+                 WHERE \"{tbl}\".ack IS NOT excluded.ack OR \"{tbl}\".timeout IS NOT excluded.timeout"
             ))?;
             rstmt.execute(params![req, ack, timeout])?;
         }
@@ -499,6 +518,53 @@ impl HubStore {
     }
 }
 
+fn diff_replace_table(
+    tx: &rusqlite::Transaction<'_>,
+    tbl: &str,
+    desired: &BTreeMap<String, String>,
+) -> Result<usize> {
+    let existing: HashMap<String, String> = {
+        let mut stmt = tx.prepare_cached(&format!(r#"SELECT key, value FROM "{tbl}""#))?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (k, v) = row?;
+            map.insert(k, v);
+        }
+        map
+    };
+    let mut ops = 0usize;
+    if desired.is_empty() {
+        if !existing.is_empty() {
+            ops += tx.execute(&format!(r#"DELETE FROM "{tbl}""#), [])?;
+        }
+        return Ok(ops);
+    }
+    let has_deletes = existing.keys().any(|k| !desired.contains_key(k));
+    if has_deletes {
+        let mut del_stmt = tx.prepare_cached(&format!(r#"DELETE FROM "{tbl}" WHERE key = ?1"#))?;
+        for k in existing.keys() {
+            if !desired.contains_key(k) {
+                ops += del_stmt.execute(params![k])?;
+            }
+        }
+    }
+    let has_upserts = desired.iter().any(|(k, v)| existing.get(k) != Some(v));
+    if has_upserts {
+        let mut up_stmt = tx.prepare_cached(&format!(
+            r#"INSERT INTO "{tbl}"(key, value) VALUES (?1, ?2)
+               ON CONFLICT(key) DO UPDATE SET value=excluded.value
+               WHERE "{tbl}".value IS NOT excluded.value"#
+        ))?;
+        for (k, v) in desired {
+            if existing.get(k) != Some(v) {
+                ops += up_stmt.execute(params![k, v])?;
+            }
+        }
+    }
+    Ok(ops)
+}
+
 fn open_wal(path: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(
         path,
@@ -509,8 +575,9 @@ fn open_wal(path: &Path) -> Result<Connection> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
-    conn.pragma_update(None, "mmap_size", 16_777_216i64)?;
-    conn.pragma_update(None, "cache_size", -2000i64)?;
+    conn.pragma_update(None, "mmap_size", 2_097_152i64)?;
+    conn.pragma_update(None, "cache_size", -512i64)?;
+    conn.pragma_update(None, "wal_autocheckpoint", 200i64)?;
     conn.pragma_update(None, "journal_size_limit", 4_194_304i64)?;
     conn.busy_timeout(std::time::Duration::from_millis(5000))?;
     Ok(conn)
@@ -602,6 +669,32 @@ mod tests {
         let loaded = store.load_offline_keys().unwrap();
         assert_eq!(loaded.all_ble_devices().count(), 1);
         assert!(loaded.ble_devices[0].spec_supported);
+
+        // Idempotent updates & row-diff replace must cause 0 SQLite changes.
+        let chg_before = store.hot_total_changes();
+        assert_eq!(store.hot_set_batch("appMsg", &[("k1", "v1".into()), ("k2", "v2".into())]).unwrap(), 0);
+        let mut rep_map = BTreeMap::new();
+        rep_map.insert("k1".into(), "v1".into());
+        rep_map.insert("k2".into(), "v2".into());
+        store.hot_replace_all("config", &rep_map).unwrap();
+        let chg_after_set = store.hot_total_changes();
+        assert_eq!(chg_after_set - chg_before, 2);
+        store.hot_replace_all("config", &rep_map).unwrap();
+        assert_eq!(store.hot_total_changes(), chg_after_set);
+
+        let mut patches = BTreeMap::new();
+        for (tbl, map) in store.hot_dump_all_tables().unwrap() {
+            patches.insert(
+                tbl,
+                TablePatch {
+                    replace: Some(map),
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(store.hot_apply_sync2(true, &patches).unwrap(), 0);
+        assert_eq!(store.hot_total_changes(), chg_after_set);
+        store.checkpoint_truncate();
 
         let _ = std::fs::remove_dir_all(&dir);
     }
