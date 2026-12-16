@@ -106,7 +106,9 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           if ! gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release create "$TAG" -R "${{ github.repository }}" --title "$TAG" --latest=false --generate-notes
+            gh release create "$TAG" -R "${{ github.repository }}" --title "$TAG" --latest --generate-notes
+          else
+            gh release edit "$TAG" -R "${{ github.repository }}" --latest
           fi
           gh release upload "$TAG" -R "${{ github.repository }}" release-assets/*.tar.gz --clobber
           mkdir -p all-assets
@@ -219,7 +221,9 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           if ! gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release create "$TAG" -R "${{ github.repository }}" --title "$TAG" --latest=false --generate-notes
+            gh release create "$TAG" -R "${{ github.repository }}" --title "$TAG" --latest --generate-notes
+          else
+            gh release edit "$TAG" -R "${{ github.repository }}" --latest
           fi
           gh release upload "$TAG" -R "${{ github.repository }}" xiaomihub-darwin-*.tar.gz --clobber
           mkdir -p all-assets
