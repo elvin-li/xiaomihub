@@ -660,7 +660,8 @@ mod macos_dnssd_ffi {
         fn xh_dnssd_stop();
     }
 
-    static PEER_CTX: OnceLock<RwLock<Option<(Arc<PeerDiscoveryStore>, Arc<MipsBus>)>>> = OnceLock::new();
+    type PeerCtx = (Arc<PeerDiscoveryStore>, Arc<MipsBus>);
+    static PEER_CTX: OnceLock<RwLock<Option<PeerCtx>>> = OnceLock::new();
 
     extern "C" fn on_dnssd_peer(
         added: i32,
@@ -671,59 +672,61 @@ mod macos_dnssd_ffi {
         txt: *const u8,
         txt_len: u16,
     ) {
-        let Some(lock) = PEER_CTX.get() else {
-            return;
-        };
-        let guard = lock.read().unwrap_or_else(|e| e.into_inner());
-        let Some((ref store, ref bus)) = *guard else {
-            return;
-        };
-        let inst = if instance.is_null() {
-            String::new()
-        } else {
-            unsafe { CStr::from_ptr(instance) }.to_string_lossy().into_owned()
-        };
-        if added == 0 {
-            store.remove_instance(&inst);
-            return;
-        }
-        let host_s = if host.is_null() {
-            String::new()
-        } else {
-            unsafe { CStr::from_ptr(host) }.to_string_lossy().into_owned()
-        };
-        let ip = Ipv4Addr::from(u32::from_be(ip_be));
-        let txt_slice = if txt.is_null() || txt_len == 0 {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(txt, txt_len as usize) }
-        };
-        let kv = parse_txt_records(txt_slice);
-        let prof = kv
-            .get("profile")
-            .and_then(|s| CentralProfile::from_b64(s))
-            .unwrap_or_default();
-        store.upsert(
-            format!("{inst}@{ip}"),
-            DiscoveredPeer {
-                instance: inst.clone(),
-                host: host_s,
-                ip,
-                port: if port == 0 { DEFAULT_MQTT_PORT } else { port },
-                profile: prof.clone(),
-                last_seen: Instant::now(),
-            },
-        );
-        let payload = serde_json::json!({
-            "instance": inst,
-            "ip": ip.to_string(),
-            "port": port,
-            "did": prof.did,
-            "role": prof.role,
-        });
-        if let Ok(bytes) = serde_json::to_vec(&payload) {
-            bus.publish("local/mdns/peer", bytes);
-        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Some(lock) = PEER_CTX.get() else {
+                return;
+            };
+            let guard = lock.read().unwrap_or_else(|e| e.into_inner());
+            let Some((ref store, ref bus)) = *guard else {
+                return;
+            };
+            let inst = if instance.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(instance) }.to_string_lossy().into_owned()
+            };
+            if added == 0 {
+                store.remove_instance(&inst);
+                return;
+            }
+            let host_s = if host.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(host) }.to_string_lossy().into_owned()
+            };
+            let ip = Ipv4Addr::from(u32::from_be(ip_be));
+            let txt_slice = if txt.is_null() || txt_len == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(txt, txt_len as usize) }
+            };
+            let kv = parse_txt_records(txt_slice);
+            let prof = kv
+                .get("profile")
+                .and_then(|s| CentralProfile::from_b64(s))
+                .unwrap_or_default();
+            store.upsert(
+                format!("{inst}@{ip}"),
+                DiscoveredPeer {
+                    instance: inst.clone(),
+                    host: host_s,
+                    ip,
+                    port: if port == 0 { DEFAULT_MQTT_PORT } else { port },
+                    profile: prof.clone(),
+                    last_seen: Instant::now(),
+                },
+            );
+            let payload = serde_json::json!({
+                "instance": inst,
+                "ip": ip.to_string(),
+                "port": port,
+                "did": prof.did,
+                "role": prof.role,
+            });
+            if let Ok(bytes) = serde_json::to_vec(&payload) {
+                bus.publish("local/mdns/peer", bytes);
+            }
+        }));
     }
 
     pub fn start(
@@ -756,6 +759,9 @@ mod macos_dnssd_ffi {
     pub fn stop() {
         unsafe {
             xh_dnssd_stop();
+        }
+        if let Some(cell) = PEER_CTX.get() {
+            *cell.write().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
 }

@@ -231,17 +231,18 @@ impl IndexedGraph {
     }
 }
 
+type PropTriggerMap = HashMap<String, HashMap<(u64, u64), Vec<(String, Vec<CompiledEdge>)>>>;
+
 struct AutomationSnapshot {
     graphs_by_id: HashMap<String, IndexedGraph>,
-    by_prop: HashMap<String, HashMap<(u64, u64), Vec<(String, Vec<CompiledEdge>)>>>,
+    by_prop: PropTriggerMap,
     by_hyperlink: HashMap<String, Vec<(String, Vec<CompiledEdge>)>>,
 }
 
 impl AutomationSnapshot {
     fn from_graphs(graphs: Vec<AutomationGraph>) -> Self {
         let mut graphs_by_id = HashMap::with_capacity(graphs.len());
-        let mut by_prop: HashMap<String, HashMap<(u64, u64), Vec<(String, Vec<CompiledEdge>)>>> =
-            HashMap::new();
+        let mut by_prop: PropTriggerMap = HashMap::new();
         let mut by_hyperlink: HashMap<String, Vec<(String, Vec<CompiledEdge>)>> = HashMap::new();
 
         for g in graphs {
@@ -602,14 +603,14 @@ fn parse_wait_secs(props: &Value) -> i64 {
         }
         if let Some(f) = props.get(k).and_then(|v| v.as_f64()) {
             if f.is_finite() && f > 0.0 {
-                return f.ceil() as i64;
+                return f.ceil().clamp(0.0, i64::MAX as f64) as i64;
             }
             return 0;
         }
     }
     for k in ["ms", "milliseconds"] {
         if let Some(ms) = props.get(k).and_then(|v| v.as_i64()) {
-            return if ms <= 0 { 0 } else { (ms + 999) / 1000 };
+            return if ms <= 0 { 0 } else { ms.saturating_add(999) / 1000 };
         }
     }
     0
@@ -649,11 +650,11 @@ pub fn eval_number_logic(props: &Value, val: &Value) -> bool {
 pub fn eval_in_time_range(props: &Value, unix_secs: i64) -> bool {
     let offset_mins = props.get("offset").and_then(|v| v.as_i64()).unwrap_or(-480);
     // Xiaomi `offset` is minutes behind UTC (e.g. -480 => UTC+8)
-    let local_secs = unix_secs - offset_mins * 60;
+    let local_secs = unix_secs.saturating_sub(offset_mins.saturating_mul(60));
     let secs_of_day = local_secs.rem_euclid(86400);
     let days_since_epoch = local_secs.div_euclid(86400);
     // 1970-01-01 was Thursday (4); Sunday=0..Saturday=6 matches Xiaomi `[0..6]`
-    let weekday = (days_since_epoch + 4).rem_euclid(7);
+    let weekday = days_since_epoch.saturating_add(4).rem_euclid(7);
     if let Some(w_arr) = props.get("w").and_then(|v| v.as_array()) {
         if !w_arr.iter().any(|w| w.as_i64() == Some(weekday)) {
             return false;
@@ -663,7 +664,9 @@ pub fn eval_in_time_range(props: &Value, unix_secs: i64) -> bool {
         let h = obj.and_then(|o| o.get("h")).and_then(|v| v.as_i64()).unwrap_or(0);
         let m = obj.and_then(|o| o.get("m")).and_then(|v| v.as_i64()).unwrap_or(0);
         let s = obj.and_then(|o| o.get("s")).and_then(|v| v.as_i64()).unwrap_or(0);
-        h * 3600 + m * 60 + s
+        h.saturating_mul(3600)
+            .saturating_add(m.saturating_mul(60))
+            .saturating_add(s)
     };
     let start = to_secs(props.get("start"));
     let end = to_secs(props.get("end"));
@@ -811,7 +814,7 @@ mod tests {
     fn jsonz_decode_handles_0x5b_0x7b_lengths_and_rejects_bomb() {
         // Test lengths whose LE byte[0] is '[' (91, 347) or '{' (123, 379) plus neighbors.
         for len in [90usize, 91, 92, 123, 124, 347, 379] {
-            let mut s = format!("{{\"k\":\"");
+            let mut s = "{\"k\":\"".to_string();
             while s.len() + 2 < len {
                 s.push('x');
             }
@@ -977,5 +980,17 @@ mod tests {
             let _ = eng.on_property_change("d1", 2, 1, &Value::Bool(true), 100);
         }
         assert_eq!(eng.pending_timer_count(), MAX_PENDING_TIMERS);
+    }
+
+    #[test]
+    fn time_range_and_wait_secs_saturate_on_extreme_integers() {
+        assert_eq!(parse_wait_secs(&json!({"ms": i64::MAX})), i64::MAX / 1000);
+        let extreme = json!({
+            "offset": i64::MAX,
+            "start": {"h": i64::MAX, "m": i64::MAX, "s": i64::MAX},
+            "end": {"h": i64::MIN, "m": 0, "s": 0}
+        });
+        let _ = eval_in_time_range(&extreme, i64::MAX);
+        let _ = eval_in_time_range(&extreme, i64::MIN);
     }
 }

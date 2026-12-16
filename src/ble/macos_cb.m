@@ -49,11 +49,6 @@ typedef void (*xh_cb_state_fn)(int32_t state);
     if (rssi >= 0 || rssi < -127) {
         rssi = -75;
     }
-    NSString *localName = advertisementData[CBAdvertisementDataLocalNameKey];
-    const char *namePtr = ([localName isKindOfClass:[NSString class]] && localName.length > 0)
-        ? [localName UTF8String]
-        : "";
-
     for (CBUUID *uuid in svcData) {
         NSData *uuidBytes = uuid.data;
         if (uuidBytes.length != 2) {
@@ -67,7 +62,7 @@ typedef void (*xh_cb_state_fn)(int32_t state);
         }
         NSData *payload = svcData[uuid];
         if ([payload isKindOfClass:[NSData class]] && payload.length > 0) {
-            self.on_adv(u16, (const uint8_t *)payload.bytes, (size_t)payload.length, rssi, namePtr);
+            self.on_adv(u16, (const uint8_t *)payload.bytes, (size_t)payload.length, rssi, "");
         }
     }
 }

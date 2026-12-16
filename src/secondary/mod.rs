@@ -162,8 +162,10 @@ pub fn parse_sync2_object(root: &Value) -> Result<(bool, BTreeMap<String, TableP
                 }
             }
             if let Some(rep) = rep_map {
-                let mut patch = TablePatch::default();
-                patch.replace = Some(rep);
+                let patch = TablePatch {
+                    replace: Some(rep),
+                    ..Default::default()
+                };
                 tables.insert(tbl_name.clone(), patch);
                 continue;
             }
@@ -1101,6 +1103,13 @@ pub fn peer_outranks_self(peer: &CentralProfile, self_prof: &CentralProfile) -> 
     compare_profiles(peer, self_prof) == std::cmp::Ordering::Greater
 }
 
+async fn tls_write_timed<S: tokio::io::AsyncWrite + Unpin>(tls: &mut S, buf: &[u8]) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), tls.write_all(buf))
+        .await
+        .map_err(|_| anyhow::anyhow!("mTLS write timeout"))??;
+    Ok(())
+}
+
 /// Actively probe a candidate Primary via mTLS + MQTT `CONNECT` / `CONNACK(0)` before abdicating.
 pub async fn verify_primary_mtls_mqtt(
     host: &str,
@@ -1122,7 +1131,7 @@ pub async fn verify_primary_mtls_mqtt(
         password: None,
         keepalive: 15,
     });
-    tls.write_all(&connect).await?;
+    tls_write_timed(&mut tls, &connect).await?;
 
     let mut rx_buf = Vec::with_capacity(512);
     let mut tmp = [0u8; 256];
@@ -1132,7 +1141,7 @@ pub async fn verify_primary_mtls_mqtt(
                 rx_buf.drain(..used);
                 if let MqttPacket::ConnAck { code } = pkt {
                     if code == 0 {
-                        let _ = tls.write_all(&encode_mqtt_packet(&MqttPacket::Disconnect)).await;
+                        let _ = tls_write_timed(&mut tls, &encode_mqtt_packet(&MqttPacket::Disconnect)).await;
                         return Ok(());
                     }
                     bail!("primary probe CONNACK rejected: code={code}");
@@ -1462,7 +1471,65 @@ async fn connect_and_sync_once(
         password: None,
         keepalive: 15,
     });
-    tls.write_all(&connect).await?;
+    tls_write_timed(&mut tls, &connect).await?;
+
+    struct FsRunnerGuard {
+        tok: CancellationToken,
+        handle: Option<tokio::task::JoinHandle<()>>,
+    }
+    impl Drop for FsRunnerGuard {
+        fn drop(&mut self) {
+            self.tok.cancel();
+            if let Some(h) = self.handle.take() {
+                h.abort();
+            }
+        }
+    }
+
+    let fs_pending = Arc::new(AtomicBool::new(false));
+    let fs_notify = Arc::new(tokio::sync::Notify::new());
+    let _fs_guard = if filesync_port > 0 {
+        let fs_tok = cancel.child_token();
+        let fs_tok_c = fs_tok.clone();
+        let fs_host = host.to_string();
+        let fs_id = format!("DID={client_id}");
+        let fs_psk = psk_secret.to_vec();
+        let fs_store = Arc::clone(store);
+        let fs_bus = Arc::clone(bus);
+        let fs_pend = Arc::clone(&fs_pending);
+        let fs_not = Arc::clone(&fs_notify);
+        let jh = tokio::spawn(async move {
+            loop {
+                if !fs_pend.swap(false, Ordering::AcqRel) {
+                    tokio::select! {
+                        _ = fs_tok_c.cancelled() => break,
+                        _ = fs_not.notified() => continue,
+                    }
+                }
+                let res = tokio::select! {
+                    _ = fs_tok_c.cancelled() => break,
+                    r = sync_filesync_psk_detailed(&fs_host, filesync_port, &fs_id, &fs_psk, &fs_store) => r,
+                };
+                match res {
+                    Ok(out) => {
+                        tracing::debug!(changes = out.total_changes(), rules_changed = out.rules_changed(), "fileSync completed");
+                        if out.rules_changed() {
+                            fs_bus.publish("local/automation/reload", br#"{"source":"fileSync"}"#.to_vec());
+                        }
+                    }
+                    Err(e) => {
+                        tracing::debug!(error = %e, "fileSync skipped/failed");
+                    }
+                }
+            }
+        });
+        Some(FsRunnerGuard {
+            tok: fs_tok,
+            handle: Some(jh),
+        })
+    } else {
+        None
+    };
 
     let mut rx_buf = Vec::with_capacity(16384);
     let mut tmp = [0u8; 8192];
@@ -1514,45 +1581,29 @@ async fn connect_and_sync_once(
                             packet_id: 1,
                             filters,
                         });
-                        tls.write_all(&sub).await?;
+                        tls_write_timed(&mut tls, &sub).await?;
 
                         // Announce hotDataSync/secondaryReady in MIPS TLV framing
                         let hds_ready = pack_mips_message(seq, br#"{"apiLevel":1}"#, None, "local");
                         seq = seq.wrapping_add(1);
-                        tls.write_all(&encode_mqtt_packet(&MqttPacket::Publish {
+                        let ready_wire = encode_mqtt_packet(&MqttPacket::Publish {
                             topic: "master/hotDataSync/secondaryReady".into(),
                             payload: hds_ready,
                             qos: 0,
                             packet_id: None,
-                        }))
-                        .await?;
+                        });
+                        tls_write_timed(&mut tls, &ready_wire).await?;
                         tracing::info!(primary = %host, port, master_did = %target_did, "connected to Primary mTLS broker & subscribed");
                         if filesync_port > 0 {
-                            let fs_host = host.to_string();
-                            let fs_id = format!("DID={client_id}");
-                            let fs_psk = psk_secret.to_vec();
-                            let fs_store = Arc::clone(store);
-                            let fs_bus = Arc::clone(bus);
-                            tokio::spawn(async move {
-                                match sync_filesync_psk_detailed(&fs_host, filesync_port, &fs_id, &fs_psk, &fs_store).await {
-                                    Ok(out) => {
-                                        tracing::debug!(changes = out.total_changes(), rules_changed = out.rules_changed(), "startup fileSync completed");
-                                        if out.rules_changed() {
-                                            fs_bus.publish("local/automation/reload", br#"{"source":"fileSync"}"#.to_vec());
-                                        }
-                                    }
-                                    Err(e) => {
-                                        tracing::debug!(error = %e, "startup fileSync skipped/failed");
-                                    }
-                                }
-                            });
+                            fs_pending.store(true, Ordering::Release);
+                            fs_notify.notify_one();
                         }
                     }
                 }
                 MqttPacket::Publish { topic, payload, qos, packet_id } => {
                     if qos == 1 {
                         if let Some(pid) = packet_id {
-                            tls.write_all(&encode_mqtt_packet(&MqttPacket::PubAck { packet_id: pid }))
+                            tls_write_timed(&mut tls, &encode_mqtt_packet(&MqttPacket::PubAck { packet_id: pid }))
                                 .await?;
                         }
                     }
@@ -1585,25 +1636,13 @@ async fn connect_and_sync_once(
                             }
                         }
                     } else if topic_matches("remote/fileSync/#", &topic) && filesync_port > 0 {
-                        let fs_host = host.to_string();
-                        let fs_id = format!("DID={client_id}");
-                        let fs_psk = psk_secret.to_vec();
-                        let fs_store = Arc::clone(store);
-                        let fs_bus = Arc::clone(bus);
-                        tokio::spawn(async move {
-                            match sync_filesync_psk_detailed(&fs_host, filesync_port, &fs_id, &fs_psk, &fs_store).await {
-                                Ok(out) if out.rules_changed() => {
-                                    fs_bus.publish("local/automation/reload", br#"{"source":"fileSync_notify"}"#.to_vec());
-                                }
-                                Ok(_) => {}
-                                Err(e) => {
-                                    tracing::warn!(error = %e, "fileSync notification update failed; keeping existing files");
-                                }
+                        fs_pending.store(true, Ordering::Release);
+                        fs_notify.notify_one();
+                    } else if json_bytes.windows(10).any(|w| w == b"master_did") {
+                        if let Ok(v) = serde_json::from_slice::<Value>(&json_bytes) {
+                            if let Some(md) = v.get("master_did").and_then(|x| x.as_str()) {
+                                *role_state.master_did.write().unwrap_or_else(|e| e.into_inner()) = md.to_string();
                             }
-                        });
-                    } else if let Ok(v) = serde_json::from_slice::<Value>(&json_bytes) {
-                        if let Some(md) = v.get("master_did").and_then(|x| x.as_str()) {
-                            *role_state.master_did.write().unwrap_or_else(|e| e.into_inner()) = md.to_string();
                         }
                     }
                     bus.publish(&topic, json_bytes);
@@ -1612,6 +1651,9 @@ async fn connect_and_sync_once(
                 MqttPacket::Disconnect => bail!("primary sent MQTT DISCONNECT"),
                 _ => {}
             }
+        }
+        if rx_buf.is_empty() && rx_buf.capacity() > 65536 {
+            rx_buf.shrink_to(16384);
         }
 
         if last_rx.elapsed() >= Duration::from_secs(35) {
@@ -1632,7 +1674,7 @@ async fn connect_and_sync_once(
                 rx_buf.extend_from_slice(&tmp[..n]);
             }
             _ = ping_tick.tick() => {
-                tls.write_all(&encode_mqtt_packet(&MqttPacket::PingReq)).await?;
+                tls_write_timed(&mut tls, &encode_mqtt_packet(&MqttPacket::PingReq)).await?;
             }
         }
     }

@@ -7,11 +7,12 @@ use crate::config::atomic_write_bytes;
 use anyhow::Result;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 pub struct PropertyStore {
     persist_path: PathBuf,
     entries: RwLock<BTreeMap<String, String>>,
+    persist_write_mu: Mutex<()>,
 }
 
 impl PropertyStore {
@@ -31,6 +32,7 @@ impl PropertyStore {
         Self {
             persist_path,
             entries: RwLock::new(map),
+            persist_write_mu: Mutex::new(()),
         }
     }
 
@@ -46,24 +48,24 @@ impl PropertyStore {
         if key.starts_with("ro.") {
             return Ok(false);
         }
-        let persist_snapshot = {
-            let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
-            guard.insert(key.to_string(), value.to_string());
-            if key.starts_with("persist.") {
+        if key.starts_with("persist.") {
+            let _write_guard = self.persist_write_mu.lock().unwrap_or_else(|e| e.into_inner());
+            let persisted = {
+                let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+                guard.insert(key.to_string(), value.to_string());
                 let mut persisted = BTreeMap::new();
                 for (k, v) in guard.iter() {
                     if k.starts_with("persist.") {
                         persisted.insert(k.clone(), v.clone());
                     }
                 }
-                Some(persisted)
-            } else {
-                None
-            }
-        };
-        if let Some(snap) = persist_snapshot {
-            let json = serde_json::to_vec_pretty(&snap)?;
+                persisted
+            };
+            let json = serde_json::to_vec_pretty(&persisted)?;
             atomic_write_bytes(&self.persist_path, &json, 0o600)?;
+        } else {
+            let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+            guard.insert(key.to_string(), value.to_string());
         }
         Ok(true)
     }

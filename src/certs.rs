@@ -176,7 +176,9 @@ struct X509Parsed<'a> {
     signature_der: &'a [u8],
 }
 
-fn next_tlv(buf: &[u8]) -> Result<(u8, &[u8], &[u8], &[u8])> {
+type DerTlv<'a> = (u8, &'a [u8], &'a [u8], &'a [u8]);
+
+fn next_tlv(buf: &[u8]) -> Result<DerTlv<'_>> {
     if buf.len() < 2 {
         bail!("truncated DER TLV");
     }

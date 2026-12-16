@@ -33,6 +33,9 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
 const MAX_PRIMARY_MQTT_RX_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PRIMARY_MQTT_CLIENTS: usize = 64;
+const MAX_SUBS_PER_CLIENT: usize = 128;
+const MAX_FILESYNC_CONCURRENT: usize = 4;
 
 async fn stop_task_grace(tok: CancellationToken, mut jh: tokio::task::JoinHandle<()>, grace: Duration) {
     tok.cancel();
@@ -205,7 +208,7 @@ async fn run_primary_services(
                             sync_seq = sync_seq.wrapping_add(1).max(1);
                             let mips_sync2 = pack_mips_message(msg_id, &req, None, "master");
                             let peers = clients_rpc.lock().unwrap_or_else(|e| e.into_inner());
-                            for (_cid, (peer_did, subs, ptx)) in peers.iter() {
+                            for (peer_did, subs, ptx) in peers.values() {
                                 let t_sync2 = (!peer_did.is_empty()).then(|| format!("{peer_did}/hotDataSync/sync2"));
                                 let wants_sync2 = t_sync2
                                     .as_ref()
@@ -265,6 +268,7 @@ async fn run_primary_services(
 
     let listener = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, mqtt_port))).await?;
     tracing::info!(port = mqtt_port, "Primary mTLS MQTT broker listening");
+    let client_sem = Arc::new(tokio::sync::Semaphore::new(MAX_PRIMARY_MQTT_CLIENTS));
     let mut next_cid = 1u64;
 
     loop {
@@ -272,6 +276,11 @@ async fn run_primary_services(
             _ = cancel.cancelled() => break,
             accept_res = listener.accept() => {
                 let (tcp, _peer) = accept_res?;
+                let Ok(permit) = Arc::clone(&client_sem).try_acquire_owned() else {
+                    tracing::warn!("Primary MQTT client cap ({MAX_PRIMARY_MQTT_CLIENTS}) reached; dropping connection");
+                    drop(tcp);
+                    continue;
+                };
                 let cid = next_cid;
                 next_cid += 1;
                 let acc = acceptor.clone();
@@ -280,6 +289,7 @@ async fn run_primary_services(
                 let bus_c = Arc::clone(&bus);
                 let c_tok = cancel.child_token();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let _ = handle_primary_mqtt_peer(cid, tcp, acc, cl_map, st_c, bus_c, c_tok).await;
                 });
             }
@@ -302,6 +312,24 @@ async fn run_primary_services(
     Ok(())
 }
 
+struct PeerGuard {
+    cid: u64,
+    clients: PeerMap,
+}
+
+impl Drop for PeerGuard {
+    fn drop(&mut self) {
+        self.clients.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.cid);
+    }
+}
+
+async fn primary_write_timed<S: AsyncWriteExt + Unpin>(tls: &mut S, buf: &[u8]) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), tls.write_all(buf))
+        .await
+        .map_err(|_| anyhow::anyhow!("primary MQTT write timeout"))??;
+    Ok(())
+}
+
 async fn handle_primary_mqtt_peer(
     cid: u64,
     tcp: tokio::net::TcpStream,
@@ -314,39 +342,61 @@ async fn handle_primary_mqtt_peer(
     let mut tls = tokio::time::timeout(Duration::from_secs(6), acceptor.accept(tcp)).await??;
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(128);
     clients.lock().unwrap_or_else(|e| e.into_inner()).insert(cid, (String::new(), Vec::new(), tx.clone()));
+    let _peer_guard = PeerGuard {
+        cid,
+        clients: Arc::clone(&clients),
+    };
 
     let mut rx_buf = Vec::new();
     let mut tmp = [0u8; 8192];
     let mut peer_did = String::new();
+    let mut idle_timeout = Duration::from_secs(120);
+    let mut last_rx = tokio::time::Instant::now();
 
     loop {
         while let Some((pkt, used)) = decode_mqtt_packet(&rx_buf)? {
-            rx_buf.drain(..used);
+            if used == rx_buf.len() {
+                rx_buf.clear();
+            } else {
+                rx_buf.drain(..used);
+            }
             match pkt {
-                MqttPacket::Connect { client_id, .. } => {
+                MqttPacket::Connect { client_id, keepalive, .. } => {
                     peer_did = client_id.trim().to_string();
+                    idle_timeout = if keepalive > 0 {
+                        Duration::from_secs(((keepalive as u64) * 3 / 2).max(45))
+                    } else {
+                        Duration::from_secs(120)
+                    };
                     if let Some(entry) = clients.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&cid) {
                         entry.0 = peer_did.clone();
                     }
-                    tls.write_all(&encode_mqtt_packet(&MqttPacket::ConnAck { code: 0 }))
+                    primary_write_timed(&mut tls, &encode_mqtt_packet(&MqttPacket::ConnAck { code: 0 }))
                         .await?;
                 }
                 MqttPacket::Subscribe { packet_id, filters } => {
-                    let codes = vec![0u8; filters.len()];
+                    let mut codes = Vec::with_capacity(filters.len());
                     if let Some((_, subs, _)) = clients.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&cid) {
                         for f in filters {
-                            if !subs.contains(&f) {
+                            if subs.contains(&f) {
+                                codes.push(0x00);
+                            } else if subs.len() < MAX_SUBS_PER_CLIENT {
                                 subs.push(f);
+                                codes.push(0x00);
+                            } else {
+                                codes.push(0x80);
                             }
                         }
+                    } else {
+                        codes.resize(filters.len(), 0x80);
                     }
-                    tls.write_all(&encode_mqtt_packet(&MqttPacket::SubAck { packet_id, codes }))
+                    primary_write_timed(&mut tls, &encode_mqtt_packet(&MqttPacket::SubAck { packet_id, codes }))
                         .await?;
                 }
                 MqttPacket::Publish { topic, payload, qos, packet_id } => {
                     if qos == 1 {
                         if let Some(pid) = packet_id {
-                            tls.write_all(&encode_mqtt_packet(&MqttPacket::PubAck { packet_id: pid }))
+                            primary_write_timed(&mut tls, &encode_mqtt_packet(&MqttPacket::PubAck { packet_id: pid }))
                                 .await?;
                         }
                     }
@@ -394,27 +444,34 @@ async fn handle_primary_mqtt_peer(
                     }
                 }
                 MqttPacket::PingReq => {
-                    tls.write_all(&encode_mqtt_packet(&MqttPacket::PingResp))
+                    primary_write_timed(&mut tls, &encode_mqtt_packet(&MqttPacket::PingResp))
                         .await?;
                 }
                 MqttPacket::Disconnect => {
-                    clients.lock().unwrap_or_else(|e| e.into_inner()).remove(&cid);
                     return Ok(());
                 }
                 _ => {}
             }
         }
+        if rx_buf.is_empty() && rx_buf.capacity() > 65536 {
+            rx_buf.shrink_to(16384);
+        }
 
         tokio::select! {
             _ = cancel.cancelled() => break,
+            _ = tokio::time::sleep_until(last_rx + idle_timeout) => {
+                tracing::debug!(cid, peer_did = %peer_did, "primary MQTT peer idle/keepalive timeout");
+                break;
+            }
             Some(out) = rx.recv() => {
-                tls.write_all(&out).await?;
+                primary_write_timed(&mut tls, &out).await?;
             }
             n_res = tls.read(&mut tmp) => {
                 let n = n_res?;
                 if n == 0 {
                     break;
                 }
+                last_rx = tokio::time::Instant::now();
                 if rx_buf.len() + n > MAX_PRIMARY_MQTT_RX_BYTES {
                     anyhow::bail!("primary MQTT rx buffer overflow");
                 }
@@ -423,7 +480,6 @@ async fn handle_primary_mqtt_peer(
         }
     }
 
-    clients.lock().unwrap_or_else(|e| e.into_inner()).remove(&cid);
     Ok(())
 }
 
@@ -599,7 +655,7 @@ pub fn collect_filesync_snapshot(store: &HubStore) -> Value {
                 break;
             }
             if total_bytes + bytes.len() > MAX_FILESYNC_TOTAL_BYTES {
-                let msg = format!("total fileSync payload exceeds 6 MiB limit during read");
+                let msg = "total fileSync payload exceeds 6 MiB limit during read".to_string();
                 dirs_meta.insert(dir_tag.to_string(), json!({"status": "error", "error": &msg}));
                 overall_err = Some(msg);
                 break;
@@ -656,23 +712,33 @@ async fn run_primary_filesync_server(
     cancel: CancellationToken,
 ) -> Result<()> {
     let listener = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))).await?;
+    let fs_sem = Arc::new(tokio::sync::Semaphore::new(MAX_FILESYNC_CONCURRENT));
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
             res = listener.accept() => {
                 let (tcp, _) = res?;
+                let Ok(permit) = Arc::clone(&fs_sem).try_acquire_owned() else {
+                    tracing::warn!("primary fileSync concurrency cap ({MAX_FILESYNC_CONCURRENT}) reached");
+                    drop(tcp);
+                    continue;
+                };
                 let psk_c = psk.clone();
                 let st_c = Arc::clone(&store);
                 tokio::spawn(async move {
-                    if let Ok((mut sess, _id)) = PskSession::accept(tcp, |_| Some(psk_c.clone())).await {
-                        let _ = sess.read_app_chunk(1024).await;
+                    let _permit = permit;
+                    if let Ok(Ok((mut sess, _id))) = tokio::time::timeout(
+                        Duration::from_secs(6),
+                        PskSession::accept(tcp, |_| Some(psk_c.clone())),
+                    ).await {
+                        let _ = tokio::time::timeout(Duration::from_secs(5), sess.read_app_chunk(1024)).await;
                         let body = tokio::task::spawn_blocking(move || {
                             serde_json::to_vec(&collect_filesync_snapshot(&st_c)).unwrap_or_default()
                         })
                         .await
                         .unwrap_or_default();
-                        let _ = sess.write_all_app(&body).await;
-                        sess.close().await;
+                        let _ = tokio::time::timeout(Duration::from_secs(15), sess.write_all_app(&body)).await;
+                        let _ = tokio::time::timeout(Duration::from_secs(2), sess.close()).await;
                     }
                 });
             }

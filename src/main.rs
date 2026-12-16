@@ -168,7 +168,7 @@ impl RustLogFilter {
                 default_level = Some(lvl);
             }
         }
-        targets.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        targets.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
         let fallback = if targets.is_empty() {
             LevelFilter::INFO
         } else {
@@ -724,8 +724,10 @@ mod integration_tests {
         assert!(synced, "secondary did not receive hotDataSync sync2 delta over mTLS");
 
         let mut patch_map = BTreeMap::new();
-        let mut dels = TablePatch::default();
-        dels.delete = Some(vec!["seed_k".into()]);
+        let dels = TablePatch {
+            delete: Some(vec!["seed_k".into()]),
+            ..Default::default()
+        };
         patch_map.insert("appMsg".to_string(), dels);
         sec_store.hot_apply_sync2(false, &patch_map).unwrap();
         assert!(sec_store.hot_get("appMsg", "seed_k").unwrap().is_none());

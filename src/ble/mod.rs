@@ -16,13 +16,49 @@ use crate::store::HubStore;
 use anyhow::{bail, Result};
 use esphome::{load_esphome_specs, run_esphome_proxy, EsphomeProxyPool, AD_UUID_MESH_BEACON, AD_UUID_MESH_MESSAGE};
 use mesh_core::crypto::{Aes128Enc, AesKeyInit};
+use mesh_core::{format_mac_le, u64_to_mac_le};
 use mesh_proxy::{run_mesh_proxy_manager, MeshAdvCandidate, MeshCommandBus, MeshOp};
 use mibeacon::{
     decode_mibeacon_eid_to_props, expand_legacy_beaconkey, extract_fe95_dedup_fields,
-    extract_mibeacon_full_counter_ref, mac_le_to_u64, parse_beaconkey_hex, parse_mac_le,
-    parse_mac_u64, parse_mibeacon_objects_ref, parse_mibeacon_ref, decrypt_mibeacon_ref_with_cipher,
+    extract_mibeacon_full_counter_ref, mac_le_to_u64, parse_beaconkey_hex, parse_mac_u64,
+    parse_mibeacon_objects_ref, parse_mibeacon_ref, decrypt_mibeacon_ref_with_cipher,
     MiBeaconReplayWindow,
 };
+
+#[derive(Debug, Clone)]
+pub struct BleAdvMsg {
+    pub mac: Option<[u8; 6]>,
+    pub uuid16: u16,
+    pub rssi: i16,
+    pub data: Vec<u8>,
+}
+
+struct EsphomeConnGuard {
+    up: bool,
+    stats: Arc<BleStats>,
+}
+
+impl EsphomeConnGuard {
+    fn mark_up(&mut self) {
+        if !self.up {
+            self.up = true;
+            self.stats.esphome_connected.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn reset(&mut self) {
+        if self.up {
+            self.up = false;
+            self.stats.esphome_connected.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for EsphomeConnGuard {
+    fn drop(&mut self) {
+        self.reset();
+    }
+}
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -216,6 +252,7 @@ impl SeqAllocator {
         self.block_end
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> (u32, Option<u32>) {
         let cur = self.next_seq;
         self.next_seq += 1;
@@ -552,7 +589,7 @@ pub async fn run_ble_engine(
     tracing::info!(authed_ble = authed_by_mac.len(), esphome_nodes = nodes.len(), ble_mesh = ble_mesh_enabled, "BLE engine armed");
 
     let engine_tok = cancel.child_token();
-    let (adv_tx, mut adv_rx) = tokio::sync::mpsc::channel::<(Option<String>, String, u16, i32, Vec<u8>)>(512);
+    let (adv_tx, mut adv_rx) = tokio::sync::mpsc::channel::<BleAdvMsg>(512);
     let esphome_pool = EsphomeProxyPool::new();
 
     let (mut mesh_adv_tx, mut mesh_tok, mut mesh_handle) = if ble_mesh_enabled {
@@ -607,44 +644,41 @@ pub async fn run_ble_engine(
             let stats = Arc::clone(&ble_stats);
             let h = tokio::spawn(async move {
                 while !tok.is_cancelled() {
-                    let mut up = false;
+                    let mut conn_guard = EsphomeConnGuard {
+                        up: false,
+                        stats: Arc::clone(&stats),
+                    };
                     let r = run_esphome_proxy(&spec, Some(Arc::clone(&pool)), tok.clone(), |adv| {
-                        if !up {
-                            up = true;
-                            stats.esphome_connected.fetch_add(1, Ordering::Relaxed);
-                        }
+                        conn_guard.mark_up();
+                        let mac_le = Some(u64_to_mac_le(adv.address));
+                        let rssi = adv.rssi.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
                         for (u16_id, data) in adv.svc_data_16 {
-                            let _ = atx.try_send((
-                                Some(adv.mac.clone()),
-                                adv.local_name.clone(),
-                                u16_id,
-                                adv.rssi,
+                            let _ = atx.try_send(BleAdvMsg {
+                                mac: mac_le,
+                                uuid16: u16_id,
+                                rssi,
                                 data,
-                            ));
+                            });
                         }
                         for msg in adv.mesh_messages {
-                            let _ = atx.try_send((
-                                Some(adv.mac.clone()),
-                                adv.local_name.clone(),
-                                AD_UUID_MESH_MESSAGE,
-                                adv.rssi,
-                                msg,
-                            ));
+                            let _ = atx.try_send(BleAdvMsg {
+                                mac: mac_le,
+                                uuid16: AD_UUID_MESH_MESSAGE,
+                                rssi,
+                                data: msg,
+                            });
                         }
                         for bcn in adv.mesh_beacons {
-                            let _ = atx.try_send((
-                                Some(adv.mac.clone()),
-                                adv.local_name.clone(),
-                                AD_UUID_MESH_BEACON,
-                                adv.rssi,
-                                bcn,
-                            ));
+                            let _ = atx.try_send(BleAdvMsg {
+                                mac: mac_le,
+                                uuid16: AD_UUID_MESH_BEACON,
+                                rssi,
+                                data: bcn,
+                            });
                         }
                     })
                     .await;
-                    if up {
-                        stats.esphome_connected.fetch_sub(1, Ordering::Relaxed);
-                    }
+                    conn_guard.reset();
                     if let Err(e) = r {
                         tracing::debug!(node = %spec.key(), error = %e, "ESPHome node disconnected; retrying");
                     }
@@ -713,11 +747,15 @@ pub async fn run_ble_engine(
                     }
                 }
             }
-            Some((fb_mac, lname, uuid16, rssi, payload)) = adv_rx.recv() => {
+            Some(adv) = adv_rx.recv() => {
                 ble_stats.frames_rx.fetch_add(1, Ordering::Relaxed);
+                let fb_mac_le = adv.mac;
+                let uuid16 = adv.uuid16;
+                let rssi = adv.rssi as i32;
+                let payload = adv.data;
                 if let Some(ref mtx) = mesh_adv_tx {
                     let is_raw_mesh = matches!(uuid16, AD_UUID_MESH_MESSAGE | AD_UUID_MESH_BEACON);
-                    let is_mesh_cand = (is_raw_mesh || fb_mac.is_some())
+                    let is_mesh_cand = (is_raw_mesh || fb_mac_le.is_some())
                         && match uuid16 {
                             0xFE95 => {
                                 payload.len() >= 5 && {
@@ -729,19 +767,20 @@ pub async fn run_ble_engine(
                             _ => false,
                         };
                     if is_mesh_cand {
+                        let mac_str = fb_mac_le.as_ref().map(format_mac_le).unwrap_or_default();
                         if uuid16 == 0xFE95 {
                             let _ = mtx.try_send(MeshAdvCandidate {
-                                mac: fb_mac.clone().unwrap_or_default(),
+                                mac: mac_str,
                                 rssi,
-                                local_name: lname,
+                                local_name: String::new(),
                                 svc_data_16: vec![(uuid16, payload.clone())],
                                 seen_at: Instant::now(),
                             });
                         } else {
                             let _ = mtx.try_send(MeshAdvCandidate {
-                                mac: fb_mac.unwrap_or_default(),
+                                mac: mac_str,
                                 rssi,
-                                local_name: lname,
+                                local_name: String::new(),
                                 svc_data_16: vec![(uuid16, payload)],
                                 seen_at: Instant::now(),
                             });
@@ -750,7 +789,6 @@ pub async fn run_ble_engine(
                     }
                 }
                 if uuid16 == 0xFE95 {
-                    let fb_mac_le = fb_mac.as_deref().filter(|s| !s.is_empty()).and_then(parse_mac_le);
                     let fb_mac_u64 = fb_mac_le.as_ref().map(mac_le_to_u64).unwrap_or(0);
                     if let Some(dedup_f) = extract_fe95_dedup_fields(&payload, fb_mac_u64) {
                         if let Some(dev) = authed_by_mac.get(&dedup_f.mac_u64) {
@@ -771,7 +809,7 @@ pub async fn run_ble_engine(
                                     ble_stats.frames_decrypted.fetch_add(1, Ordering::Relaxed);
                                     let pdid = if dev.pdid > 0 { dev.pdid } else { frame.product_id as u32 };
                                     link_hub.publish_mibeacon(&dev.did, pdid, rssi, &prop_updates);
-                                    if !prop_updates.is_empty() {
+                                    if !prop_updates.is_empty() && bus.has_subscribers(&dev.notify_topic) {
                                         for (siid, piid, val) in &prop_updates {
                                             if let Ok(ev_bytes) = serde_json::to_vec(&json!({
                                                 "did": dev.did,

@@ -23,11 +23,12 @@ use hyper::body::{Bytes, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use offline_qr::OfflineQrStore;
 use serde_json::json;
+use std::collections::HashMap;
 use std::io::Read;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -87,32 +88,52 @@ pub async fn run_geek_ui(
     .await
 }
 
-/// Rate limiter guarding non-loopback admin saves against brute-force guessing.
-pub(crate) struct LoginThrottle {
+#[derive(Default)]
+struct ThrottleSlot {
     failures: u32,
     locked_until: Option<Instant>,
 }
 
+/// Per-IP rate limiter guarding non-loopback admin/passcode attempts against brute-force guessing.
+pub(crate) struct LoginThrottle {
+    by_ip: HashMap<IpAddr, ThrottleSlot>,
+}
+
 impl LoginThrottle {
     pub(crate) fn new() -> Self {
-        Self { failures: 0, locked_until: None }
+        Self { by_ip: HashMap::new() }
     }
 
-    pub(crate) fn check(&self) -> bool {
-        self.locked_until.map(|u| Instant::now() < u).unwrap_or(false)
+    pub(crate) fn check(&self, ip: IpAddr) -> bool {
+        self.by_ip
+            .get(&ip)
+            .and_then(|s| s.locked_until)
+            .is_some_and(|u| Instant::now() < u)
     }
 
-    pub(crate) fn record_fail(&mut self) {
-        self.failures += 1;
-        if self.failures >= 5 {
-            self.locked_until = Some(Instant::now() + Duration::from_secs(60));
-            self.failures = 0;
+    pub(crate) fn record_fail(&mut self, ip: IpAddr) {
+        let now = Instant::now();
+        if self.by_ip.len() >= 1024 && !self.by_ip.contains_key(&ip) {
+            self.by_ip.retain(|_, s| s.locked_until.is_some_and(|u| u > now));
+            if self.by_ip.len() >= 1024 {
+                if let Some(k) = self.by_ip.keys().next().copied() {
+                    self.by_ip.remove(&k);
+                }
+            }
+        }
+        let s = self.by_ip.entry(ip).or_default();
+        if s.locked_until.is_some_and(|u| now >= u) {
+            s.locked_until = None;
+        }
+        s.failures += 1;
+        if s.failures >= 5 {
+            s.locked_until = Some(now + Duration::from_secs(60));
+            s.failures = 0;
         }
     }
 
-    pub(crate) fn reset(&mut self) {
-        self.failures = 0;
-        self.locked_until = None;
+    pub(crate) fn reset(&mut self, ip: IpAddr) {
+        self.by_ip.remove(&ip);
     }
 }
 
@@ -125,16 +146,19 @@ pub(crate) fn check_admin_auth(
     if peer.ip().is_loopback() {
         return Ok(());
     }
-    if thr.check() {
+    let ip = peer.ip();
+    if thr.check(ip) {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
-    if expected.is_empty() || supplied != expected {
-        thr.record_fail();
+    if expected.is_empty() || !mesh_core::crypto::ct_eq(supplied.as_bytes(), expected.as_bytes()) {
+        thr.record_fail(ip);
         return Err(StatusCode::UNAUTHORIZED);
     }
-    thr.reset();
+    thr.reset(ip);
     Ok(())
 }
+
+const MAX_WEB_CONNS: usize = 64;
 
 /// Web Management Console (:18088 `/identity`, LuCI `init_info`, `/api/status`, `/api/devices`, `/api/features`).
 #[allow(clippy::too_many_arguments)]
@@ -158,6 +182,7 @@ pub async fn run_web_console(
     }
     let listener = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))).await?;
     tracing::info!(port, "Web Management Console listening at /identity");
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_WEB_CONNS));
     let throttle = Arc::new(tokio::sync::Mutex::new(LoginThrottle::new()));
     let stoks = Arc::new(tokio::sync::Mutex::new(luci_api::StokStore::new()));
 
@@ -166,6 +191,11 @@ pub async fn run_web_console(
             _ = cancel.cancelled() => break,
             accept_res = listener.accept() => {
                 let (tcp, peer) = accept_res?;
+                let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                    tracing::warn!("Web console connection cap ({MAX_WEB_CONNS}) reached; dropping connection");
+                    drop(tcp);
+                    continue;
+                };
                 let io = TokioIo::new(tcp);
                 let cfg_c = Arc::clone(&cfg);
                 let cp_c = config_path.clone();
@@ -180,7 +210,9 @@ pub async fn run_web_console(
                 let qr_c = Arc::clone(&qr_store);
                 let thr_c = Arc::clone(&throttle);
                 let stok_c = Arc::clone(&stoks);
+                let tok = cancel.child_token();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let svc = service_fn(move |req| {
                         handle_http(
                             req,
@@ -201,7 +233,18 @@ pub async fn run_web_console(
                             port,
                         )
                     });
-                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    let conn = http1::Builder::new()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(Duration::from_secs(10))
+                        .serve_connection(io, svc);
+                    tokio::pin!(conn);
+                    tokio::select! {
+                        _ = tok.cancelled() => {
+                            conn.as_mut().graceful_shutdown();
+                            let _ = tokio::time::timeout(Duration::from_millis(500), conn).await;
+                        }
+                        _ = tokio::time::timeout(Duration::from_secs(120), &mut conn) => {}
+                    }
                 });
             }
         }
@@ -376,12 +419,18 @@ async fn handle_http(
         }
         drop(thr);
 
-        let body_bytes = match Limited::new(req.into_body(), MAX_HTTP_BODY).collect().await {
-            Ok(c) => c.to_bytes(),
-            Err(e) if e.is::<LengthLimitError>() => {
+        let body_bytes = match tokio::time::timeout(
+            Duration::from_secs(15),
+            Limited::new(req.into_body(), MAX_HTTP_BODY).collect(),
+        )
+        .await
+        {
+            Ok(Ok(c)) => c.to_bytes(),
+            Ok(Err(e)) if e.is::<LengthLimitError>() => {
                 return Ok(json_resp(StatusCode::PAYLOAD_TOO_LARGE, &json!({"error": "too large"})));
             }
-            Err(_) => return Ok(json_resp(StatusCode::BAD_REQUEST, &json!({"error": "bad body"}))),
+            Ok(Err(_)) => return Ok(json_resp(StatusCode::BAD_REQUEST, &json!({"error": "bad body"}))),
+            Err(_) => return Ok(json_resp(StatusCode::REQUEST_TIMEOUT, &json!({"error": "body read timeout"}))),
         };
         let Ok(flags) = serde_json::from_slice::<crate::config::FeatureFlags>(&body_bytes) else {
             return Ok(json_resp(StatusCode::BAD_REQUEST, &json!({"error": "invalid features JSON"})));
@@ -399,18 +448,29 @@ async fn handle_http(
     }
 
     let raw_body = if method == Method::POST {
-        match Limited::new(req.into_body(), luci_api::MAX_LUCI_BODY).collect().await {
-            Ok(c) => c.to_bytes(),
-            Err(e) if e.is::<LengthLimitError>() => {
+        match tokio::time::timeout(
+            Duration::from_secs(15),
+            Limited::new(req.into_body(), luci_api::MAX_LUCI_BODY).collect(),
+        )
+        .await
+        {
+            Ok(Ok(c)) => c.to_bytes(),
+            Ok(Err(e)) if e.is::<LengthLimitError>() => {
                 return Ok(luci_api::json_resp_val(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     &json!({"code": 413, "error": "request body too large"}),
                 ));
             }
-            Err(_) => {
+            Ok(Err(_)) => {
                 return Ok(luci_api::json_resp_val(
                     StatusCode::BAD_REQUEST,
                     &json!({"code": 400, "error": "bad body"}),
+                ));
+            }
+            Err(_) => {
+                return Ok(luci_api::json_resp_val(
+                    StatusCode::REQUEST_TIMEOUT,
+                    &json!({"code": 408, "error": "request body timeout"}),
                 ));
             }
         }

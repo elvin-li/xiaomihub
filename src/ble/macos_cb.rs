@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{OnceLock, RwLock};
 use tokio::sync::mpsc;
 
-pub type RawAdvMsg = (Option<String>, String, u16, i32, Vec<u8>);
+pub type RawAdvMsg = super::BleAdvMsg;
 
 static CB_STATE: AtomicI32 = AtomicI32::new(0);
 static CB_TX: OnceLock<RwLock<Option<mpsc::Sender<RawAdvMsg>>>> = OnceLock::new();
@@ -34,7 +34,12 @@ mod ffi {
         if let Some(lock) = CB_TX.get() {
             if let Ok(g) = lock.try_read() {
                 if let Some(ref tx) = *g {
-                    let _ = tx.try_send((None, String::new(), uuid16, rssi, slice.to_vec()));
+                    let _ = tx.try_send(RawAdvMsg {
+                        mac: None,
+                        uuid16,
+                        rssi: rssi.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                        data: slice.to_vec(),
+                    });
                 }
             }
         }

@@ -20,11 +20,29 @@ pub struct OfflineQrStore {
     client: Arc<XiaomiQrClient>,
 }
 
+async fn run_local_future<F, T>(make_fut: impl FnOnce() -> F + Send + 'static) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+    T: Send + 'static,
+{
+    let handle = tokio::runtime::Handle::current();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("xh-qr-http".into())
+        .spawn(move || {
+            let res = handle.block_on(make_fut());
+            let _ = tx.send(res);
+        })?;
+    rx.await
+        .map_err(|_| anyhow::anyhow!("QR HTTP worker thread terminated unexpectedly"))?
+}
+
 impl OfflineQrStore {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn handle_api(
         &self,
         action: &str,
@@ -43,32 +61,17 @@ impl OfflineQrStore {
             "start" => {
                 let client = Arc::clone(&self.client);
                 let reg = region.to_string();
-                let res = tokio::task::spawn_blocking(move || {
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()?;
-                    rt.block_on(client.start_session(&reg))
-                })
-                .await;
-                match res {
-                    Ok(Ok(v)) => v,
-                    Ok(Err(e)) => json!({"code": 502, "error": format!("获取小米登录二维码失败: {e}")}),
+                match run_local_future(move || async move { client.start_session(&reg).await }).await {
+                    Ok(v) => v,
                     Err(e) => json!({"code": 502, "error": format!("获取小米登录二维码失败: {e}")}),
                 }
             }
             "poll" => {
                 let client = Arc::clone(&self.client);
                 let sid = session_id.to_string();
-                let res = tokio::task::spawn_blocking(move || {
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()?;
-                    rt.block_on(client.poll_session(&sid))
-                })
-                .await;
-                match res {
-                    Ok(Ok(QrPollOutcome::Json(v))) => v,
-                    Ok(Ok(QrPollOutcome::Synced(synced))) => {
+                match run_local_future(move || async move { client.poll_session(&sid).await }).await {
+                    Ok(QrPollOutcome::Json(v)) => v,
+                    Ok(QrPollOutcome::Synced(synced)) => {
                         let st = Arc::clone(store);
                         let lh = Arc::clone(link_hub);
                         let rs = Arc::clone(role_state);
@@ -83,7 +86,6 @@ impl OfflineQrStore {
                             Err(e) => json!({"code": 500, "error": format!("保存离线密钥任务异常: {e}")}),
                         }
                     }
-                    Ok(Err(e)) => json!({"code": 502, "error": format!("扫码状态轮询失败: {e}")}),
                     Err(e) => json!({"code": 502, "error": format!("扫码状态轮询失败: {e}")}),
                 }
             }

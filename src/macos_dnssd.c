@@ -27,6 +27,7 @@ typedef void (*xh_dnssd_peer_fn)(
 
 typedef struct {
     DNSServiceRef ref;
+    uint64_t gen;
     char instance[128];
     char host[256];
     uint16_t port;
@@ -51,17 +52,18 @@ static xh_dnssd_peer_fn g_on_peer = NULL;
 
 static PendingTask g_tasks[MAX_PENDING_TASKS];
 static int g_task_cnt = 0;
+static uint64_t g_next_gen = 1;
 static int g_wake_fd[2] = {-1, -1};
 
 static void wake_worker(void) {
     pthread_mutex_lock(&g_cfg_mu);
     int fd = g_wake_fd[1];
-    pthread_mutex_unlock(&g_cfg_mu);
     if (fd >= 0) {
         uint8_t b = 1;
         ssize_t r = write(fd, &b, 1);
         (void)r;
     }
+    pthread_mutex_unlock(&g_cfg_mu);
 }
 
 static void close_wake_pipe(void) {
@@ -70,9 +72,9 @@ static void close_wake_pipe(void) {
     int wfd = g_wake_fd[1];
     g_wake_fd[0] = -1;
     g_wake_fd[1] = -1;
-    pthread_mutex_unlock(&g_cfg_mu);
     if (rfd >= 0) close(rfd);
     if (wfd >= 0) close(wfd);
+    pthread_mutex_unlock(&g_cfg_mu);
 }
 
 static uint64_t now_ms(void) {
@@ -102,11 +104,10 @@ static void DNSSD_API on_addr_info(
     uint32_t ttl,
     void *ctx
 ) {
-    (void)interfaceIndex; (void)hostname; (void)ttl;
-    PendingTask *src = (PendingTask *)ctx;
+    (void)interfaceIndex; (void)hostname; (void)ttl; (void)ctx;
     int idx = -1;
     for (int i = 0; i < g_task_cnt; i++) {
-        if (&g_tasks[i] == src || g_tasks[i].ref == sdRef) {
+        if (g_tasks[i].ref == sdRef) {
             idx = i;
             break;
         }
@@ -117,9 +118,7 @@ static void DNSSD_API on_addr_info(
         uint32_t ip_be = sin->sin_addr.s_addr;
         g_on_peer(1, g_tasks[idx].instance, g_tasks[idx].host, ip_be,
                   g_tasks[idx].port, g_tasks[idx].txt, g_tasks[idx].txt_len);
-        if (idx >= 0) {
-            drop_task(idx);
-        }
+        drop_task(idx);
     }
 }
 
@@ -135,18 +134,17 @@ static void DNSSD_API on_resolve(
     const unsigned char *txtRecord,
     void *ctx
 ) {
-    (void)flags; (void)fullname;
-    PendingTask *src = (PendingTask *)ctx;
+    (void)flags; (void)fullname; (void)ctx;
     int idx = -1;
     for (int i = 0; i < g_task_cnt; i++) {
-        if (&g_tasks[i] == src || g_tasks[i].ref == sdRef) {
+        if (g_tasks[i].ref == sdRef) {
             idx = i;
             break;
         }
     }
     if (idx < 0) return;
 
-    if (err == kDNSServiceErr_NoError && hosttarget && g_task_cnt < MAX_PENDING_TASKS) {
+    if (err == kDNSServiceErr_NoError && hosttarget) {
         PendingTask t;
         memset(&t, 0, sizeof(t));
         snprintf(t.instance, sizeof(t.instance), "%s", g_tasks[idx].instance);
@@ -157,16 +155,16 @@ static void DNSSD_API on_resolve(
             memcpy(t.txt, txtRecord, t.txt_len);
         }
         t.deadline_ms = now_ms() + 2000;
+        t.gen = g_next_gen++;
         drop_task(idx);
 
         DNSServiceRef aref = NULL;
-        // Resolve slot directly in array to preserve stable pointer after drop_task
         if (g_task_cnt < MAX_PENDING_TASKS) {
             int slot = g_task_cnt;
             g_tasks[slot] = t;
             g_task_cnt++;
             if (DNSServiceGetAddrInfo(&aref, 0, interfaceIndex, kDNSServiceProtocol_IPv4,
-                                      g_tasks[slot].host, on_addr_info, &g_tasks[slot]) == kDNSServiceErr_NoError && aref) {
+                                      g_tasks[slot].host, on_addr_info, NULL) == kDNSServiceErr_NoError && aref) {
                 g_tasks[slot].ref = aref;
             } else {
                 g_task_cnt--;
@@ -202,10 +200,11 @@ static void DNSSD_API on_browse(
     memset(&g_tasks[slot], 0, sizeof(PendingTask));
     snprintf(g_tasks[slot].instance, sizeof(g_tasks[slot].instance), "%s", serviceName);
     g_tasks[slot].deadline_ms = now_ms() + 2000;
+    g_tasks[slot].gen = g_next_gen++;
     DNSServiceRef rref = NULL;
     g_task_cnt++;
     if (DNSServiceResolve(&rref, 0, interfaceIndex, serviceName, regtype ? regtype : "_miot-central._tcp",
-                          replyDomain ? replyDomain : "local.", on_resolve, &g_tasks[slot]) == kDNSServiceErr_NoError && rref) {
+                          replyDomain ? replyDomain : "local.", on_resolve, NULL) == kDNSServiceErr_NoError && rref) {
         g_tasks[slot].ref = rref;
         wake_worker();
     } else {
@@ -249,6 +248,7 @@ static void *dnssd_worker(void *arg) {
 
         struct pollfd pfds[3 + MAX_PENDING_TASKS];
         DNSServiceRef refs[3 + MAX_PENDING_TASKS];
+        uint64_t ref_gens[3 + MAX_PENDING_TASKS];
         int n = 0;
         int wake_pfd_idx = -1;
         pthread_mutex_lock(&g_cfg_mu);
@@ -257,19 +257,24 @@ static void *dnssd_worker(void *arg) {
         if (wake_rfd >= 0) {
             wake_pfd_idx = n;
             pfds[n] = (struct pollfd){wake_rfd, POLLIN, 0};
+            ref_gens[n] = 0;
             refs[n++] = NULL;
         }
         if (reg_ref) {
             int fd = DNSServiceRefSockFD(reg_ref);
-            if (fd >= 0) { pfds[n] = (struct pollfd){fd, POLLIN, 0}; refs[n++] = reg_ref; }
+            if (fd >= 0) { pfds[n] = (struct pollfd){fd, POLLIN, 0}; ref_gens[n] = 0; refs[n++] = reg_ref; }
         }
         if (browse_ref) {
             int fd = DNSServiceRefSockFD(browse_ref);
-            if (fd >= 0) { pfds[n] = (struct pollfd){fd, POLLIN, 0}; refs[n++] = browse_ref; }
+            if (fd >= 0) { pfds[n] = (struct pollfd){fd, POLLIN, 0}; ref_gens[n] = 0; refs[n++] = browse_ref; }
         }
         for (int i = 0; i < g_task_cnt && n < 3 + MAX_PENDING_TASKS; i++) {
             int fd = g_tasks[i].ref ? DNSServiceRefSockFD(g_tasks[i].ref) : -1;
-            if (fd >= 0) { pfds[n] = (struct pollfd){fd, POLLIN, 0}; refs[n++] = g_tasks[i].ref; }
+            if (fd >= 0) {
+                pfds[n] = (struct pollfd){fd, POLLIN, 0};
+                ref_gens[n] = g_tasks[i].gen;
+                refs[n++] = g_tasks[i].ref;
+            }
         }
 
         if (n == 0) {
@@ -317,7 +322,7 @@ static void *dnssd_worker(void *arg) {
                             break;
                         }
                         for (int k = g_task_cnt - 1; k >= 0; k--) {
-                            if (g_tasks[k].ref == refs[i]) {
+                            if (g_tasks[k].ref == refs[i] && g_tasks[k].gen == ref_gens[i]) {
                                 drop_task(k);
                                 break;
                             }
@@ -331,7 +336,7 @@ static void *dnssd_worker(void *arg) {
                         break;
                     }
                     for (int k = g_task_cnt - 1; k >= 0; k--) {
-                        if (g_tasks[k].ref == refs[i]) {
+                        if (g_tasks[k].ref == refs[i] && g_tasks[k].gen == ref_gens[i]) {
                             drop_task(k);
                             break;
                         }

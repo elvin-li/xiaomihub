@@ -380,6 +380,15 @@ async fn run_ha_mqtt_session(
     }
 }
 
+const MAX_HA_CACHED_DEVICES: usize = 4096;
+
+async fn mqtt_write_timed<S: AsyncWrite + Unpin>(stream: &mut S, buf: &[u8]) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), stream.write_all(buf))
+        .await
+        .map_err(|_| anyhow::anyhow!("HA MQTT write timeout"))??;
+    Ok(())
+}
+
 async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     settings: &HaBridgeSettings,
@@ -399,7 +408,7 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
         60,
         Some((&avail_topic, b"offline", true)),
     );
-    stream.write_all(&conn_pkt).await?;
+    mqtt_write_timed(&mut stream, &conn_pkt).await?;
 
     let mut rx_buf = Vec::with_capacity(8192);
     let mut tmp = [0u8; 4096];
@@ -433,16 +442,20 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
     *ha_stats.last_error.write().unwrap_or_else(|e| e.into_inner()) = String::new();
 
     // Publish online status & subscribe inbound mesh control topic
-    stream
-        .write_all(&encode_mqtt_publish_ex(&avail_topic, b"online", 0, None, true))
-        .await?;
+    mqtt_write_timed(
+        &mut stream,
+        &encode_mqtt_publish_ex(&avail_topic, b"online", 0, None, true),
+    )
+    .await?;
     let sub_filter = format!("{}/mesh/+/set", settings.topic_prefix);
-    stream
-        .write_all(&encode_mqtt_packet(&MqttPacket::Subscribe {
+    mqtt_write_timed(
+        &mut stream,
+        &encode_mqtt_packet(&MqttPacket::Subscribe {
             packet_id: 1,
             filters: vec![sub_filter],
-        }))
-        .await?;
+        }),
+    )
+    .await?;
 
     // Emit discovery configs & build node_id -> HaDeviceMeta index
     let st_c = Arc::clone(store);
@@ -460,15 +473,19 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
             entity_count += 1;
             ha_stats.published.fetch_add(1, Ordering::Relaxed);
             if batch_buf.len() >= 16384 {
-                stream.write_all(&batch_buf).await?;
+                mqtt_write_timed(&mut stream, &batch_buf).await?;
                 batch_buf.clear();
             }
         }
-        by_node.insert(dev.node_id.clone(), dev.did.clone());
-        by_did.insert(dev.did.clone(), dev);
+        if by_node.len() < MAX_HA_CACHED_DEVICES {
+            by_node.insert(dev.node_id.clone(), dev.did.clone());
+        }
+        if by_did.len() < MAX_HA_CACHED_DEVICES {
+            by_did.insert(dev.did.clone(), dev);
+        }
     }
     if !batch_buf.is_empty() {
-        stream.write_all(&batch_buf).await?;
+        mqtt_write_timed(&mut stream, &batch_buf).await?;
     }
     ha_stats
         .entities_discovered
@@ -484,7 +501,11 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
 
     loop {
         while let Some((pkt, used)) = decode_mqtt_packet(&rx_buf)? {
-            rx_buf.drain(..used);
+            if used == rx_buf.len() {
+                rx_buf.clear();
+            } else {
+                rx_buf.drain(..used);
+            }
             match pkt {
                 MqttPacket::Publish {
                     topic,
@@ -494,9 +515,11 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
                 } => {
                     if qos == 1 {
                         if let Some(pid) = packet_id {
-                            let _ = stream
-                                .write_all(&encode_mqtt_packet(&MqttPacket::PubAck { packet_id: pid }))
-                                .await;
+                            let _ = mqtt_write_timed(
+                                &mut stream,
+                                &encode_mqtt_packet(&MqttPacket::PubAck { packet_id: pid }),
+                            )
+                            .await;
                         }
                     }
                     if let Some(node_id) = topic
@@ -522,7 +545,7 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                 }
                 MqttPacket::PingReq => {
-                    stream.write_all(&encode_mqtt_packet(&MqttPacket::PingResp)).await?;
+                    mqtt_write_timed(&mut stream, &encode_mqtt_packet(&MqttPacket::PingResp)).await?;
                 }
                 MqttPacket::PingResp => {
                     ping_deadline = None;
@@ -530,21 +553,27 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
                 _ => {}
             }
         }
+        if rx_buf.is_empty() && rx_buf.capacity() > 65536 {
+            rx_buf.shrink_to(16384);
+        }
 
         let rx_deadline = last_rx + Duration::from_secs(75);
         let watchdog_deadline = ping_deadline.map(|p| p.min(rx_deadline)).unwrap_or(rx_deadline);
 
         tokio::select! {
             _ = cancel.cancelled() => {
-                let _ = stream.write_all(&encode_mqtt_publish_ex(&avail_topic, b"offline", 0, None, true)).await;
-                let _ = stream.write_all(&encode_mqtt_packet(&MqttPacket::Disconnect)).await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                    let _ = stream.write_all(&encode_mqtt_publish_ex(&avail_topic, b"offline", 0, None, true)).await;
+                    let _ = stream.write_all(&encode_mqtt_packet(&MqttPacket::Disconnect)).await;
+                })
+                .await;
                 return Ok(());
             }
             _ = tokio::time::sleep_until(watchdog_deadline) => {
                 bail!("HA MQTT keepalive/PINGRESP timeout");
             }
             _ = ping_tick.tick() => {
-                stream.write_all(&encode_mqtt_packet(&MqttPacket::PingReq)).await?;
+                mqtt_write_timed(&mut stream, &encode_mqtt_packet(&MqttPacket::PingReq)).await?;
                 if ping_deadline.is_none() {
                     ping_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(20));
                 }
@@ -560,27 +589,47 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
                             let node_id = anonymize_node_id(did_str);
                             let proto = if did_str.starts_with("blt.") { "ble" } else { "mesh" };
                             let state_topic = format!("{}/{}/{}/state", settings.topic_prefix, proto, node_id);
-                            let did_owned = did_str.to_string();
-                            by_node.entry(node_id.clone()).or_insert_with(|| did_owned.clone());
-                            let meta = by_did.entry(did_owned.clone()).or_insert_with(|| HaDeviceMeta {
-                                did: did_owned,
-                                node_id: node_id.clone(),
-                                name: node_id,
-                                model: String::new(),
-                                proto,
-                                state_topic,
-                            });
-                            st_topic_buf = meta.state_topic.clone();
+                            if by_did.len() < MAX_HA_CACHED_DEVICES {
+                                let did_owned = did_str.to_string();
+                                if by_node.len() < MAX_HA_CACHED_DEVICES {
+                                    by_node.entry(node_id.clone()).or_insert_with(|| did_owned.clone());
+                                }
+                                let meta = by_did.entry(did_owned.clone()).or_insert_with(|| HaDeviceMeta {
+                                    did: did_owned,
+                                    node_id: node_id.clone(),
+                                    name: node_id,
+                                    model: String::new(),
+                                    proto,
+                                    state_topic,
+                                });
+                                st_topic_buf = meta.state_topic.clone();
+                            } else {
+                                st_topic_buf = state_topic;
+                            }
                             st_topic_buf.as_str()
                         };
-                        let entry = match state_cache.get_mut(did_str) {
-                            Some(e) => e,
-                            None => state_cache.entry(did_str.to_string()).or_default(),
-                        };
-                        entry.insert(format!("p_{}_{}", ev.siid, ev.piid), ev.value);
-                        if let Ok(st_bytes) = serde_json::to_vec(entry) {
-                            stream.write_all(&encode_mqtt_publish_ex(st_topic, &st_bytes, 0, None, true)).await?;
-                            ha_stats.published.fetch_add(1, Ordering::Relaxed);
+                        if let Some(entry) = state_cache.get_mut(did_str) {
+                            if entry.len() < 128 {
+                                entry.insert(format!("p_{}_{}", ev.siid, ev.piid), ev.value);
+                            }
+                            if let Ok(st_bytes) = serde_json::to_vec(entry) {
+                                mqtt_write_timed(&mut stream, &encode_mqtt_publish_ex(st_topic, &st_bytes, 0, None, true)).await?;
+                                ha_stats.published.fetch_add(1, Ordering::Relaxed);
+                            }
+                        } else if state_cache.len() < MAX_HA_CACHED_DEVICES {
+                            let entry = state_cache.entry(did_str.to_string()).or_default();
+                            entry.insert(format!("p_{}_{}", ev.siid, ev.piid), ev.value);
+                            if let Ok(st_bytes) = serde_json::to_vec(entry) {
+                                mqtt_write_timed(&mut stream, &encode_mqtt_publish_ex(st_topic, &st_bytes, 0, None, true)).await?;
+                                ha_stats.published.fetch_add(1, Ordering::Relaxed);
+                            }
+                        } else {
+                            let mut one = Map::new();
+                            one.insert(format!("p_{}_{}", ev.siid, ev.piid), ev.value);
+                            if let Ok(st_bytes) = serde_json::to_vec(&one) {
+                                mqtt_write_timed(&mut stream, &encode_mqtt_publish_ex(st_topic, &st_bytes, 0, None, true)).await?;
+                                ha_stats.published.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     }
                 }

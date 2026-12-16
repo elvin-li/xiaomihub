@@ -7,7 +7,7 @@ use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct NativeConfig {
     pub core: CoreConfig,
@@ -19,23 +19,10 @@ pub struct NativeConfig {
     pub unihome_link: UniHomeLinkConfig,
 }
 
-impl Default for NativeConfig {
-    fn default() -> Self {
-        Self {
-            core: CoreConfig::default(),
-            identity: IdentityConfig::default(),
-            ports: PortsConfig::default(),
-            features: FeatureFlags::default(),
-            ble: BleConfig::default(),
-            ha_mqtt: HaMqttConfig::default(),
-            unihome_link: UniHomeLinkConfig::default(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct UniHomeLinkConfig {
+    pub host: String,
     pub key: String,
     pub require_auth_on_unix: bool,
     pub server_name: String,
@@ -44,6 +31,7 @@ pub struct UniHomeLinkConfig {
 impl Default for UniHomeLinkConfig {
     fn default() -> Self {
         Self {
+            host: "0.0.0.0".to_string(),
             key: String::new(),
             require_auth_on_unix: false,
             server_name: "xiaomihub".to_string(),
@@ -318,6 +306,11 @@ impl NativeConfig {
         }
         if let Ok(raw) = fs::read_to_string(self.core.data_dir.join("local/unihome-link.json")) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(h) = v.get("host").and_then(|x| x.as_str()) {
+                    if !h.trim().is_empty() && self.unihome_link.host == "0.0.0.0" {
+                        self.unihome_link.host = h.trim().to_string();
+                    }
+                }
                 fill_if_empty(&mut self.unihome_link.key, v.get("key").and_then(|x| x.as_str()));
                 if let Some(sn) = v.get("server_name").and_then(|x| x.as_str()) {
                     if !sn.trim().is_empty() && self.unihome_link.server_name == "xiaomihub" {
@@ -334,7 +327,7 @@ impl NativeConfig {
                 }
                 if let Some(sp) = v.get("socket_path").and_then(|x| x.as_str()) {
                     if !sp.trim().is_empty()
-                        && self.ports.unihome_link_sock == PathBuf::from("/tmp/xiaomihub/link.sock")
+                        && self.ports.unihome_link_sock == Path::new("/tmp/xiaomihub/link.sock")
                     {
                         self.ports.unihome_link_sock = PathBuf::from(sp.trim());
                     }

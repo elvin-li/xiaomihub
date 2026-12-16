@@ -25,12 +25,14 @@ struct SubscriberEntry {
     dropped: Arc<AtomicU64>,
 }
 
+type RpcRequest = (Vec<u8>, oneshot::Sender<Vec<u8>>);
+
 /// Thread-safe in-process MIPS message & RPC bus.
 pub struct MipsBus {
     next_sub_id: AtomicU64,
     pub dropped_messages: AtomicU64,
     subscribers: RwLock<Vec<SubscriberEntry>>,
-    rpc_handlers: RwLock<HashMap<String, mpsc::Sender<(Vec<u8>, oneshot::Sender<Vec<u8>>)>>>,
+    rpc_handlers: RwLock<HashMap<String, mpsc::Sender<RpcRequest>>>,
 }
 
 impl Default for MipsBus {
@@ -118,11 +120,19 @@ impl MipsBus {
         }
     }
 
+    /// Return true if at least one active (non-closed) subscriber matches `topic`.
+    pub fn has_subscribers(&self, topic: &str) -> bool {
+        let guard = self.subscribers.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .any(|sub| !sub.tx.is_closed() && topic_matches(&sub.filter, topic))
+    }
+
     /// Register a request/reply handler for an exact topic (`local/<svc>/<method>`).
     pub fn register_rpc(
         &self,
         topic: impl Into<String>,
-    ) -> mpsc::Receiver<(Vec<u8>, oneshot::Sender<Vec<u8>>)> {
+    ) -> mpsc::Receiver<RpcRequest> {
         let (tx, rx) = mpsc::channel(128);
         let mut guard = self.rpc_handlers.write().unwrap_or_else(|e| e.into_inner());
         guard.insert(topic.into(), tx);
@@ -290,5 +300,11 @@ mod tests {
         }
         bus.publish("other/topic", vec![]);
         assert_eq!(bus.counts().0, 0);
+        assert!(!bus.has_subscribers("local/appMsg/notify/iot/d1"));
+        let sub = bus.subscribe("local/appMsg/#");
+        assert!(bus.has_subscribers("local/appMsg/notify/iot/d1"));
+        assert!(!bus.has_subscribers("local/other/topic"));
+        drop(sub);
+        assert!(!bus.has_subscribers("local/appMsg/notify/iot/d1"));
     }
 }

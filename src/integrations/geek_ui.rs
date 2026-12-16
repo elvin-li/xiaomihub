@@ -19,7 +19,7 @@ use hyper::header::HeaderValue;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
@@ -119,11 +119,14 @@ impl RamAssetCache {
     }
 }
 
+const MAX_GEEK_CONNS: usize = 64;
+
 /// Shared Geek Web UI runtime state (`passcode` + RAM/Disk FDS asset cache).
 pub struct GeekUiState {
     passcode: RwLock<String>,
     disk_cache_dir: PathBuf,
     ram_cache: tokio::sync::Mutex<RamAssetCache>,
+    ws_throttle: tokio::sync::Mutex<crate::integrations::LoginThrottle>,
     pub cached_count: AtomicUsize,
 }
 
@@ -159,6 +162,7 @@ impl GeekUiState {
             passcode: RwLock::new(passcode),
             disk_cache_dir: cache_dir,
             ram_cache: tokio::sync::Mutex::new(RamAssetCache::default()),
+            ws_throttle: tokio::sync::Mutex::new(crate::integrations::LoginThrottle::new()),
             cached_count: AtomicUsize::new(init_cnt),
         })
     }
@@ -451,12 +455,18 @@ pub async fn run_geek_ui_server(
     let listener =
         TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))).await?;
     tracing::info!(port, cached = geek_state.cached_count.load(Ordering::Relaxed), "Geek Web UI listening");
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_GEEK_CONNS));
 
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
             accept_res = listener.accept() => {
-                let (mut tcp, _) = accept_res?;
+                let (mut tcp, peer) = accept_res?;
+                let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                    tracing::warn!("Geek Web UI connection cap ({MAX_GEEK_CONNS}) reached; dropping connection");
+                    drop(tcp);
+                    continue;
+                };
                 let c = Arc::clone(&cfg);
                 let b = Arc::clone(&bus);
                 let st = Arc::clone(&store);
@@ -466,6 +476,7 @@ pub async fn run_geek_ui_server(
                 let gs = Arc::clone(&geek_state);
                 let tok = cancel.child_token();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let Ok(hdr_buf) = read_http_head(&mut tcp, Duration::from_secs(5), 8192).await else {
                         return;
                     };
@@ -473,14 +484,25 @@ pub async fn run_geek_ui_server(
                         return;
                     }
                     if is_ws_upgrade_head(&hdr_buf) {
-                        let _ = handle_ws_connection(tcp, hdr_buf, c, b, st, rs, lh, mcb, gs, tok).await;
+                        let _ = handle_ws_connection(tcp, peer, hdr_buf, c, b, st, rs, lh, mcb, gs, tok).await;
                         return;
                     }
                     let io = TokioIo::new(PrefixedIo::new(hdr_buf, tcp));
                     let svc = service_fn(move |req| {
                         handle_geek_http(req, Arc::clone(&c), Arc::clone(&rs), Arc::clone(&gs))
                     });
-                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    let conn = http1::Builder::new()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(Duration::from_secs(10))
+                        .serve_connection(io, svc);
+                    tokio::pin!(conn);
+                    tokio::select! {
+                        _ = tok.cancelled() => {
+                            conn.as_mut().graceful_shutdown();
+                            let _ = tokio::time::timeout(Duration::from_millis(500), conn).await;
+                        }
+                        _ = tokio::time::timeout(Duration::from_secs(120), &mut conn) => {}
+                    }
                 });
             }
         }
@@ -681,6 +703,7 @@ async fn handle_geek_http(
 #[allow(clippy::too_many_arguments)]
 async fn handle_ws_connection(
     mut tcp: TcpStream,
+    peer: SocketAddr,
     hdr_buf: Vec<u8>,
     cfg: Arc<RwLock<NativeConfig>>,
     bus: Arc<MipsBus>,
@@ -700,9 +723,13 @@ async fn handle_ws_connection(
     ];
     for sp in sock_candidates {
         if sp.exists() {
-            if let Ok(mut unix) = UnixStream::connect(&sp).await {
-                unix.write_all(&hdr_buf).await?;
-                let _ = copy_bidirectional(&mut tcp, &mut unix).await;
+            if let Ok(Ok(mut unix)) = tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(&sp)).await {
+                if tokio::time::timeout(Duration::from_secs(5), unix.write_all(&hdr_buf)).await.is_ok() {
+                    tokio::select! {
+                        _ = cancel.cancelled() => {}
+                        _ = tokio::time::timeout(Duration::from_secs(600), copy_bidirectional(&mut tcp, &mut unix)) => {}
+                    }
+                }
                 return Ok(());
             }
         }
@@ -733,7 +760,7 @@ async fn handle_ws_connection(
     let resp = format!(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
     );
-    tcp.write_all(resp.as_bytes()).await?;
+    tokio::time::timeout(Duration::from_secs(5), tcp.write_all(resp.as_bytes())).await??;
 
     let dd_auth = data_dir.clone();
     let auto_on = tokio::task::spawn_blocking(move || geek_auto_login_enabled(&dd_auth))
@@ -741,7 +768,7 @@ async fn handle_ws_connection(
         .unwrap_or(false);
     let mut authed = role_state.get() == ROLE_PRIMARY && auto_on;
     let expected_code = geek_state.passcode();
-    let mut bus_rx = bus.subscribe("local/appMsg/#");
+    let mut bus_rx = authed.then(|| bus.subscribe("local/appMsg/#"));
 
     let hello_msg = json!({
         "type": "welcome",
@@ -756,6 +783,8 @@ async fn handle_ws_connection(
     if head_end < hdr_buf.len() {
         rx_buf.extend_from_slice(&hdr_buf[head_end..]);
     }
+    let auth_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut last_rx = tokio::time::Instant::now();
 
     loop {
         while let Some((opcode, payload)) = try_parse_ws_frame(&mut rx_buf)? {
@@ -770,10 +799,22 @@ async fn handle_ws_connection(
                         let cmd = req_v.get("type").or_else(|| req_v.get("method")).and_then(|x| x.as_str()).unwrap_or("");
                         if !authed && cmd == "auth" {
                             let given = req_v.get("passcode").and_then(|x| x.as_str()).unwrap_or("");
-                            if given == expected_code {
+                            let peer_ip = peer.ip();
+                            let mut thr = geek_state.ws_throttle.lock().await;
+                            if thr.check(peer_ip) {
+                                drop(thr);
+                                ws_write_frame(&mut tcp, 0x1, br#"{"type":"auth","code":429,"error":"too many failed attempts"}"#).await?;
+                            } else if !expected_code.is_empty() && mesh_core::crypto::ct_eq(given.as_bytes(), expected_code.as_bytes()) {
+                                thr.reset(peer_ip);
+                                drop(thr);
                                 authed = true;
+                                if bus_rx.is_none() {
+                                    bus_rx = Some(bus.subscribe("local/appMsg/#"));
+                                }
                                 ws_write_frame(&mut tcp, 0x1, br#"{"type":"auth","code":0}"#).await?;
                             } else {
+                                thr.record_fail(peer_ip);
+                                drop(thr);
                                 ws_write_frame(&mut tcp, 0x1, br#"{"type":"auth","code":401}"#).await?;
                             }
                         } else if !authed {
@@ -804,12 +845,27 @@ async fn handle_ws_connection(
             }
         }
 
+        let idle_deadline = if authed {
+            last_rx + Duration::from_secs(300)
+        } else {
+            auth_deadline
+        };
         tokio::select! {
             _ = cancel.cancelled() => {
                 let _ = ws_write_frame(&mut tcp, 0x8, &[]).await;
                 break;
             }
-            Some(msg) = bus_rx.recv() => {
+            _ = tokio::time::sleep_until(idle_deadline) => {
+                tracing::debug!(authed, "Geek WS auth/idle timeout");
+                let _ = ws_write_frame(&mut tcp, 0x8, &[]).await;
+                break;
+            }
+            Some(msg) = async {
+                match bus_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 if authed {
                     if let Ok(ev_bytes) = serde_json::to_vec(&json!({"type": "event", "topic": &*msg.topic, "data": String::from_utf8_lossy(&msg.payload)})) {
                         ws_write_frame(&mut tcp, 0x1, &ev_bytes).await?;
@@ -821,6 +877,7 @@ async fn handle_ws_connection(
                 if n == 0 {
                     break;
                 }
+                last_rx = tokio::time::Instant::now();
                 if rx_buf.len() > MAX_WS_FRAME_BYTES + 16 {
                     anyhow::bail!("WebSocket rx buffer exceeded 1 MiB bound");
                 }
@@ -845,10 +902,15 @@ async fn ws_write_frame(tcp: &mut TcpStream, opcode: u8, payload: &[u8]) -> Resu
         hdr[2..10].copy_from_slice(&(payload.len() as u64).to_be_bytes());
         10
     };
-    tcp.write_all(&hdr[..hdr_len]).await?;
-    if !payload.is_empty() {
-        tcp.write_all(payload).await?;
-    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tcp.write_all(&hdr[..hdr_len]).await?;
+        if !payload.is_empty() {
+            tcp.write_all(payload).await?;
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("Geek WS write timeout"))??;
     Ok(())
 }
 
@@ -1145,6 +1207,74 @@ mod tests {
             }
         }
         assert!(saw_event && saw_devs, "split WS frame corrupted after bus wakeup: event={saw_event} devs={saw_devs}");
+
+        tok.cancel();
+        let _ = h.await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn ws_requires_auth_before_bus_subscription_and_locks_out_brute_force() {
+        let root = std::env::temp_dir().join(format!("xh_geek_ws_lock_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+
+        let mut cfg = NativeConfig::default();
+        cfg.core.data_dir = root.clone();
+        cfg.core.offline_floor = true;
+        cfg.ports.geek_ui = port;
+        let cfg_rw = Arc::new(RwLock::new(cfg));
+        let bus = Arc::new(MipsBus::new());
+        let store = Arc::new(HubStore::open(&root).unwrap());
+        let role = Arc::new(HubRoleState::new(ROLE_PRIMARY));
+        let link_hub = UniHomeLinkHub::new();
+        let mesh_bus = MeshCommandBus::new();
+        let geek_state = GeekUiState::new(&root);
+        let tok = CancellationToken::new();
+        let h = tokio::spawn({
+            let c = Arc::clone(&cfg_rw);
+            let b = Arc::clone(&bus);
+            let s = Arc::clone(&store);
+            let r = Arc::clone(&role);
+            let lh = Arc::clone(&link_hub);
+            let mb = Arc::clone(&mesh_bus);
+            let gs = Arc::clone(&geek_state);
+            let t = tok.clone();
+            async move { let _ = run_geek_ui_server(c, b, s, r, lh, mb, gs, t).await; }
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let mut ws = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        ws.write_all(format!("GET /centrallinkws/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").as_bytes()).await.unwrap();
+        let mut tmp = [0u8; 512];
+        let _ = ws.read(&mut tmp).await.unwrap();
+        let _ = ws_read_frame(&mut ws).await; // welcome
+
+        // Before auth, WS must NOT have subscribed to local/appMsg/#
+        assert!(!bus.has_subscribers("local/appMsg/notify/iot/d1"));
+
+        let send_masked = |ws_msg: &[u8]| {
+            let mask = [0x11u8, 0x22, 0x33, 0x44];
+            let mut f = vec![0x81, 0x80 | (ws_msg.len() as u8)];
+            f.extend_from_slice(&mask);
+            for (i, b) in ws_msg.iter().enumerate() {
+                f.push(b ^ mask[i % 4]);
+            }
+            f
+        };
+
+        for _ in 0..5 {
+            ws.write_all(&send_masked(br#"{"type":"auth","passcode":"000000"}"#)).await.unwrap();
+            let (_, pl) = ws_read_frame(&mut ws).await.unwrap().unwrap();
+            assert!(String::from_utf8_lossy(&pl).contains("401"));
+        }
+        // 6th attempt even with real passcode is locked out (429)
+        let real = format!(r#"{{"type":"auth","passcode":"{}"}}"#, geek_state.passcode());
+        ws.write_all(&send_masked(real.as_bytes())).await.unwrap();
+        let (_, pl) = ws_read_frame(&mut ws).await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&pl).contains("429"));
 
         tok.cancel();
         let _ = h.await;

@@ -174,10 +174,8 @@ pub fn encode_xiaomi_action(siid: u8, aiid: u8, tid: u8, in_params: &[Value]) ->
         .filter_map(|v| {
             if let Some(i) = v.as_i64() {
                 Some(MeshValue::Int(i))
-            } else if let Some(b) = v.as_bool() {
-                Some(MeshValue::Bool(b))
             } else {
-                None
+                v.as_bool().map(MeshValue::Bool)
             }
         })
         .collect();
@@ -285,6 +283,7 @@ fn prune_and_cap_cands(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn publish_decoded_mesh_event(
     ev: DecodedMeshEvent,
     decoder: &MeshDecoderState,
@@ -379,14 +378,12 @@ pub async fn run_mesh_proxy_manager(
     let seq_path = data_dir.join("local/mesh_seq.json");
     let Some((okeys, keys, mut seq_store, dev_index)) = tokio::task::spawn_blocking(move || {
         let okeys = st_init.load_offline_keys().unwrap_or_default();
-        let Some(mut keys) = MeshKeySet::from_hex(
+        let mut keys = MeshKeySet::from_hex(
             &okeys.mesh_netkey,
             &okeys.mesh_appkey,
             okeys.mesh_iv_index,
             0x0001,
-        ) else {
-            return None;
-        };
+        )?;
         let seq_store = MeshSeqStore::open(seq_path, keys.iv_index);
         keys.iv_index = keys.iv_index.max(seq_store.iv_index());
         let dev_index = MeshDeviceIndex::load(&st_init);
@@ -415,14 +412,18 @@ pub async fn run_mesh_proxy_manager(
     type PendingGattConnect = tokio::task::JoinHandle<Result<(EsphomeGattConn, u32, mpsc::Receiver<Vec<u8>>, i32)>>;
     let mut pending_connect: Option<(CancellationToken, PendingGattConnect)> = None;
     let reconnect_wait = Duration::from_secs(reconnect_secs.max(10));
-    let mut last_connect_try = Instant::now() - reconnect_wait;
+    let mut last_connect_try: Option<Instant> = None;
     let mut last_cand_prune = Instant::now();
     let proxy_filter_upper = proxy_filter.to_ascii_uppercase();
     let mut tid_counter: u8 = 1;
 
     loop {
         let connect_sleep_dur = if active_conn.is_none() && pending_connect.is_none() && !proxy_cands.is_empty() {
-            Some(reconnect_wait.saturating_sub(last_connect_try.elapsed()))
+            Some(
+                last_connect_try
+                    .map(|t| reconnect_wait.saturating_sub(t.elapsed()))
+                    .unwrap_or(Duration::ZERO),
+            )
         } else {
             None
         };
@@ -713,9 +714,9 @@ pub async fn run_mesh_proxy_manager(
                 last_cand_prune = now;
                 ble_stats.mesh_proxy_count.store(proxy_cands.len(), Ordering::Relaxed);
                 ble_stats.mesh_unprov_count.store(unprov_cands.len(), Ordering::Relaxed);
-                if active_conn.is_none() && pending_connect.is_none() && last_connect_try.elapsed() >= reconnect_wait {
+                if active_conn.is_none() && pending_connect.is_none() && last_connect_try.is_none_or(|t| t.elapsed() >= reconnect_wait) {
                     if let Some((best_mac, (rssi, _))) = proxy_cands.iter().max_by_key(|(_, (r, _))| *r).map(|(m, (r, t))| (m.clone(), (*r, *t))) {
-                        last_connect_try = Instant::now();
+                        last_connect_try = Some(Instant::now());
                         let pool = Arc::clone(&esphome_pool);
                         let ctok = cancel.child_token();
                         let ctok_c = ctok.clone();

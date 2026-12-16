@@ -14,7 +14,6 @@ use bytes::Bytes;
 pub use protocols_core::unihome_link::*;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -152,16 +151,15 @@ impl UniHomeLinkHub {
             let (idx, is_new) = Self::upsert_entry_locked(
                 &mut g,
                 did,
-                "miot.mesh.dev".into(),
-                did.to_string(),
                 "mesh",
                 true,
-                true && is_primary,
+                is_primary,
                 true,
                 String::new(),
                 String::new(),
                 0,
                 true,
+                || ("miot.mesh.dev".into(), did.to_string()),
             );
             let was_offline;
             let dev_ref;
@@ -263,8 +261,6 @@ impl UniHomeLinkHub {
             Self::upsert_entry_locked(
                 &mut g,
                 &d.did,
-                if d.model.is_empty() { format!("miot.{proto}.{pdid}") } else { d.model },
-                if d.dev_name.is_empty() { d.did.clone() } else { d.dev_name },
                 proto,
                 mesh_capable,
                 writable,
@@ -273,6 +269,10 @@ impl UniHomeLinkHub {
                 d.urn,
                 pdid,
                 false,
+                || (
+                    if d.model.is_empty() { format!("miot.{proto}.{pdid}") } else { d.model },
+                    if d.dev_name.is_empty() { d.did.clone() } else { d.dev_name },
+                ),
             );
         }
         for b in keys.all_ble_devices() {
@@ -282,8 +282,6 @@ impl UniHomeLinkHub {
             Self::upsert_entry_locked(
                 &mut g,
                 &b.did,
-                if b.model.is_empty() { format!("miot.ble.{}", b.pdid) } else { b.model.clone() },
-                if b.name.is_empty() { format!("BLE {}", b.pdid) } else { b.name.clone() },
                 "ble",
                 false,
                 false,
@@ -292,6 +290,10 @@ impl UniHomeLinkHub {
                 String::new(),
                 b.pdid,
                 false,
+                || (
+                    if b.model.is_empty() { format!("miot.ble.{}", b.pdid) } else { b.model.clone() },
+                    if b.name.is_empty() { format!("BLE {}", b.pdid) } else { b.name.clone() },
+                ),
             );
         }
     }
@@ -300,8 +302,6 @@ impl UniHomeLinkHub {
     fn upsert_entry_locked(
         g: &mut LinkTable,
         did: &str,
-        model: String,
-        name: String,
         protocol: &str,
         mesh_capable: bool,
         writable: bool,
@@ -310,10 +310,12 @@ impl UniHomeLinkHub {
         urn: String,
         pdid: u32,
         preserve_existing_identity: bool,
+        mk_model_name: impl FnOnce() -> (String, String),
     ) -> (usize, bool) {
         if let Some(&idx) = g.by_did.get(did) {
             let e = &mut g.devices[idx];
             if !preserve_existing_identity {
+                let (model, name) = mk_model_name();
                 if !model.is_empty() {
                     e.model = model;
                 }
@@ -332,11 +334,14 @@ impl UniHomeLinkHub {
                 e.mesh_capable = mesh_capable;
                 e.writable = writable;
             } else {
-                if e.model.trim().is_empty() && !model.is_empty() {
-                    e.model = model;
-                }
-                if e.name.trim().is_empty() && !name.is_empty() {
-                    e.name = name;
+                if e.model.trim().is_empty() || e.name.trim().is_empty() {
+                    let (model, name) = mk_model_name();
+                    if e.model.trim().is_empty() && !model.is_empty() {
+                        e.model = model;
+                    }
+                    if e.name.trim().is_empty() && !name.is_empty() {
+                        e.name = name;
+                    }
                 }
                 if e.pdid == 0 && pdid > 0 {
                     e.pdid = pdid;
@@ -345,6 +350,7 @@ impl UniHomeLinkHub {
             e.online = online;
             return (idx, false);
         }
+        let (model, name) = mk_model_name();
         let r = g.next_ref;
         g.next_ref += 1;
         let idx = g.devices.len();
@@ -383,8 +389,6 @@ impl UniHomeLinkHub {
             let (idx, is_new) = Self::upsert_entry_locked(
                 &mut g,
                 did,
-                format!("miot.ble.{pdid}"),
-                format!("BLE {pdid}"),
                 "ble",
                 false,
                 false,
@@ -393,6 +397,7 @@ impl UniHomeLinkHub {
                 String::new(),
                 pdid,
                 true,
+                || (format!("miot.ble.{pdid}"), format!("BLE {pdid}")),
             );
             let dev_ref;
             {
@@ -482,7 +487,7 @@ impl UniHomeLinkHub {
         ])
     }
 
-    fn resolve_idx<'a>(g: &'a LinkTable, ref_or_did: &LinkVal) -> Option<usize> {
+    fn resolve_idx(g: &LinkTable, ref_or_did: &LinkVal) -> Option<usize> {
         match ref_or_did {
             LinkVal::Int(r) => g.by_ref.get(r).copied(),
             LinkVal::Str(d) => g.by_did.get(d).copied(),
@@ -520,9 +525,10 @@ impl UniHomeLinkHub {
     }
 
     async fn handle_set(&self, records: &[LinkVal], role_state: &HubRoleState) -> LinkVal {
+        type PendingSetOp = (usize, Option<(String, u8, u8, serde_json::Value)>);
         let is_primary = role_state.get() == ROLE_PRIMARY;
         let mesh_bus = self.mesh_bus.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let mut parsed_ops: Vec<(usize, Option<(String, u8, u8, serde_json::Value)>)> = Vec::with_capacity(records.len());
+        let mut parsed_ops: Vec<PendingSetOp> = Vec::with_capacity(records.len());
         let mut pre_codes = Vec::with_capacity(records.len());
         {
             let g = self.table.read().unwrap_or_else(|e| e.into_inner());
@@ -624,6 +630,8 @@ impl UniHomeLinkHub {
     }
 }
 
+const MAX_LINK_CLIENTS: usize = 32;
+
 /// Run UniHome Link v1 TCP (`:18089`) & Unix domain socket server cleanly.
 pub async fn run_unihome_link_server(
     cfg: Arc<RwLock<NativeConfig>>,
@@ -633,15 +641,30 @@ pub async fn run_unihome_link_server(
     link_hub: Arc<UniHomeLinkHub>,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let (tcp_port, sock_path, auth_key, req_unix_auth, server_name) = {
+    let (data_dir, bind_host_cfg, tcp_port, sock_path, auth_key, req_unix_auth, server_name) = {
         let g = cfg.read().unwrap_or_else(|e| e.into_inner());
         (
+            g.core.data_dir.clone(),
+            g.unihome_link.host.clone(),
             g.ports.unihome_link_tcp,
             g.ports.unihome_link_sock.clone(),
             g.unihome_link.key.as_bytes().to_vec(),
             g.unihome_link.require_auth_on_unix,
             g.unihome_link.server_name.clone(),
         )
+    };
+    let bind_host = {
+        let trimmed = bind_host_cfg.trim();
+        if !trimmed.is_empty() && trimmed != "0.0.0.0" {
+            trimmed.to_string()
+        } else {
+            let json_host = std::fs::read_to_string(data_dir.join("local/unihome-link.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| v.get("host").and_then(|x| x.as_str()).map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty());
+            json_host.unwrap_or_else(|| if trimmed.is_empty() { "0.0.0.0".to_string() } else { trimmed.to_string() })
+        }
     };
 
     {
@@ -653,8 +676,8 @@ pub async fn run_unihome_link_server(
     let mut role_rx = bus.subscribe("local/central/selfRoleChange");
 
     let tcp_listener = if tcp_port > 0 {
-        let l = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, tcp_port))).await?;
-        tracing::info!(port = tcp_port, devices = link_hub.device_count(), "UniHome Link v1 TCP listening");
+        let l = TcpListener::bind((bind_host.as_str(), tcp_port)).await?;
+        tracing::info!(host = %bind_host, port = tcp_port, devices = link_hub.device_count(), "UniHome Link v1 TCP listening");
         Some(l)
     } else {
         None
@@ -669,6 +692,8 @@ pub async fn run_unihome_link_server(
         tracing::info!(path = %sock_path.display(), "UniHome Link v1 Unix socket listening");
     }
 
+    let client_sem = Arc::new(tokio::sync::Semaphore::new(MAX_LINK_CLIENTS));
+
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
@@ -682,6 +707,11 @@ pub async fn run_unihome_link_server(
                 }
             } => {
                 if let Ok(stream) = res {
+                    let Ok(permit) = Arc::clone(&client_sem).try_acquire_owned() else {
+                        tracing::warn!("UniHome Link client cap ({MAX_LINK_CLIENTS}) reached; dropping TCP peer");
+                        drop(stream);
+                        continue;
+                    };
                     let _ = stream.set_nodelay(true);
                     let hub = Arc::clone(&link_hub);
                     let rs = Arc::clone(&role_state);
@@ -689,6 +719,7 @@ pub async fn run_unihome_link_server(
                     let sname = server_name.clone();
                     let tok = cancel.child_token();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let _ = serve_link_client(stream, false, hub, rs, key, false, sname, tok).await;
                     });
                 }
@@ -700,12 +731,18 @@ pub async fn run_unihome_link_server(
                 }
             } => {
                 if let Ok(stream) = res {
+                    let Ok(permit) = Arc::clone(&client_sem).try_acquire_owned() else {
+                        tracing::warn!("UniHome Link client cap ({MAX_LINK_CLIENTS}) reached; dropping Unix peer");
+                        drop(stream);
+                        continue;
+                    };
                     let hub = Arc::clone(&link_hub);
                     let rs = Arc::clone(&role_state);
                     let key = auth_key.clone();
                     let sname = server_name.clone();
                     let tok = cancel.child_token();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let _ = serve_link_client(stream, true, hub, rs, key, req_unix_auth, sname, tok).await;
                     });
                 }
@@ -776,6 +813,13 @@ impl Drop for LinkClientGuard {
     }
 }
 
+async fn link_write_timed<S: AsyncWrite + Unpin>(stream: &mut S, buf: &[u8]) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), stream.write_all(buf))
+        .await
+        .map_err(|_| anyhow::anyhow!("unihome link write timeout"))??;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
@@ -788,13 +832,15 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
     cancel: CancellationToken,
 ) -> Result<()> {
     let mut guard = LinkClientGuard::new(Arc::clone(&hub));
-    let mut bcast_rx = hub.broadcast_tx.subscribe();
+    let mut bcast_rx: Option<broadcast::Receiver<Bytes>> = None;
     let mut rx_buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 8192];
     let mut stage = ClientStage::Hello;
     let mut cnonce = [0u8; NONCE_LEN];
     let mut snonce = [0u8; NONCE_LEN];
     let mut need_auth = false;
+    let handshake_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut last_rx = tokio::time::Instant::now();
 
     loop {
         let max_len = if stage == ClientStage::Ready { MAX_FRAME } else { PRE_AUTH_MAX_FRAME };
@@ -807,23 +853,23 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
             match stage {
                 ClientStage::Hello => {
                     if ftype != FT_HELLO {
-                        let _ = stream.write_all(&encode_frame(FT_ERROR, 0, Some(&LinkVal::List(vec![LinkVal::Int(E_PROTOCOL), LinkVal::Str("expected HELLO".into())])))?).await;
+                        let _ = link_write_timed(&mut stream, &encode_frame(FT_ERROR, 0, Some(&LinkVal::List(vec![LinkVal::Int(E_PROTOCOL), LinkVal::Str("expected HELLO".into())])))?).await;
                         return Ok(());
                     }
                     let Some(arr) = body.as_ref().and_then(|v| v.as_list()) else {
-                        let _ = stream.write_all(&encode_frame(FT_ERROR, 0, Some(&LinkVal::List(vec![LinkVal::Int(E_VERSION), LinkVal::Str("need HELLO v1".into())])))?).await;
+                        let _ = link_write_timed(&mut stream, &encode_frame(FT_ERROR, 0, Some(&LinkVal::List(vec![LinkVal::Int(E_VERSION), LinkVal::Str("need HELLO v1".into())])))?).await;
                         return Ok(());
                     };
                     if arr.len() < 3 || arr[0].as_i64() != Some(LINK_VERSION as i64) {
-                        let _ = stream.write_all(&encode_frame(FT_ERROR, 0, Some(&LinkVal::List(vec![LinkVal::Int(E_VERSION), LinkVal::Str("need HELLO v1".into())])))?).await;
+                        let _ = link_write_timed(&mut stream, &encode_frame(FT_ERROR, 0, Some(&LinkVal::List(vec![LinkVal::Int(E_VERSION), LinkVal::Str("need HELLO v1".into())])))?).await;
                         return Ok(());
                     }
                     let Some(cn) = arr[2].as_bytes() else {
-                        let _ = stream.write_all(&encode_frame(FT_ERROR, 0, Some(&LinkVal::List(vec![LinkVal::Int(E_PROTOCOL), LinkVal::Str("bad nonce".into())])))?).await;
+                        let _ = link_write_timed(&mut stream, &encode_frame(FT_ERROR, 0, Some(&LinkVal::List(vec![LinkVal::Int(E_PROTOCOL), LinkVal::Str("bad nonce".into())])))?).await;
                         return Ok(());
                     };
                     if cn.len() != NONCE_LEN {
-                        let _ = stream.write_all(&encode_frame(FT_ERROR, 0, Some(&LinkVal::List(vec![LinkVal::Int(E_PROTOCOL), LinkVal::Str("bad nonce".into())])))?).await;
+                        let _ = link_write_timed(&mut stream, &encode_frame(FT_ERROR, 0, Some(&LinkVal::List(vec![LinkVal::Int(E_PROTOCOL), LinkVal::Str("bad nonce".into())])))?).await;
                         return Ok(());
                     }
                     cnonce.copy_from_slice(cn);
@@ -846,7 +892,7 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
                             sproof_val,
                         ])),
                     )?;
-                    stream.write_all(&welcome).await?;
+                    link_write_timed(&mut stream, &welcome).await?;
                 }
                 ClientStage::Auth => {
                     let mut ok = ftype == FT_AUTH;
@@ -858,58 +904,69 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
                             .and_then(|v| v.as_bytes());
                         let expected = link_client_proof(&key_bytes, &cnonce, &snonce);
                         ok = supplied
-                            .map(|b| b.len() == 32 && constant_time_eq(b, &expected))
+                            .map(|b| b.len() == 32 && mesh_core::crypto::ct_eq(b, &expected))
                             .unwrap_or(false);
                     }
                     if !ok {
-                        let _ = stream.write_all(&encode_frame(FT_ERROR, 0, Some(&LinkVal::List(vec![LinkVal::Int(E_AUTH), LinkVal::Str("auth failed".into())])))?).await;
+                        let _ = link_write_timed(&mut stream, &encode_frame(FT_ERROR, 0, Some(&LinkVal::List(vec![LinkVal::Int(E_AUTH), LinkVal::Str("auth failed".into())])))?).await;
                         return Ok(());
                     }
                     stage = ClientStage::Ready;
-                    stream.write_all(&encode_frame(FT_READY, 0, Some(&LinkVal::List(vec![LinkVal::Int(0)])))?).await?;
+                    link_write_timed(&mut stream, &encode_frame(FT_READY, 0, Some(&LinkVal::List(vec![LinkVal::Int(0)])))?).await?;
                 }
                 ClientStage::Ready => match ftype {
                     FT_BYE => return Ok(()),
                     FT_PING => {
-                        stream.write_all(&encode_frame(FT_PONG, seq, None)?).await?;
+                        link_write_timed(&mut stream, &encode_frame(FT_PONG, seq, None)?).await?;
                     }
                     FT_PONG => {}
                     FT_SUB => {
                         guard.mark_subscribed();
+                        if bcast_rx.is_none() {
+                            bcast_rx = Some(hub.broadcast_tx.subscribe());
+                        }
                         let snap = hub.build_sub_snapshot(&role_state);
                         let reply = encode_frame(FT_RESULT, seq, Some(&snap))?;
-                        stream.write_all(&reply).await?;
+                        link_write_timed(&mut stream, &reply).await?;
                     }
                     FT_GET => {
                         let vals = body.as_ref().and_then(|v| v.as_list()).unwrap_or(&[]);
                         let res_val = hub.handle_get(vals);
-                        stream.write_all(&encode_frame(FT_RESULT, seq, Some(&res_val))?).await?;
+                        link_write_timed(&mut stream, &encode_frame(FT_RESULT, seq, Some(&res_val))?).await?;
                     }
                     FT_SET => {
                         let vals = body.as_ref().and_then(|v| v.as_list()).unwrap_or(&[]);
                         let res_val = hub.handle_set(vals, &role_state).await;
-                        stream.write_all(&encode_frame(FT_RESULT, seq, Some(&res_val))?).await?;
+                        link_write_timed(&mut stream, &encode_frame(FT_RESULT, seq, Some(&res_val))?).await?;
                     }
                     FT_ACTION => {
                         match hub.handle_action(body.as_ref(), &role_state).await {
                             Ok(val) => {
-                                stream.write_all(&encode_frame(FT_RESULT, seq, Some(&val))?).await?;
+                                link_write_timed(&mut stream, &encode_frame(FT_RESULT, seq, Some(&val))?).await?;
                             }
                             Err((code, msg)) => {
                                 let err = LinkVal::List(vec![LinkVal::Int(code), LinkVal::Str(msg)]);
-                                stream.write_all(&encode_frame(FT_ERROR, seq, Some(&err))?).await?;
+                                link_write_timed(&mut stream, &encode_frame(FT_ERROR, seq, Some(&err))?).await?;
                             }
                         }
                     }
                     _ => {
                         let err = LinkVal::List(vec![LinkVal::Int(E_UNKNOWN_TYPE), LinkVal::Str(format!("type {ftype}"))]);
-                        stream.write_all(&encode_frame(FT_ERROR, seq, Some(&err))?).await?;
+                        link_write_timed(&mut stream, &encode_frame(FT_ERROR, seq, Some(&err))?).await?;
                     }
                 },
             }
         }
+        if rx_buf.is_empty() && rx_buf.capacity() > 65536 {
+            rx_buf.shrink_to(16384);
+        }
 
         let rx_cap = if stage == ClientStage::Ready { MAX_FRAME } else { PRE_AUTH_MAX_FRAME };
+        let idle_deadline = if stage == ClientStage::Ready {
+            last_rx + Duration::from_secs(300)
+        } else {
+            handshake_deadline
+        };
         tokio::select! {
             _ = cancel.cancelled() => {
                 if stage == ClientStage::Ready {
@@ -917,9 +974,25 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 return Ok(());
             }
-            bcast_res = bcast_rx.recv(), if guard.subscribed => {
-                if let Ok(frame) = bcast_res {
-                    stream.write_all(&frame).await?;
+            _ = tokio::time::sleep_until(idle_deadline) => {
+                tracing::debug!(ready = (stage == ClientStage::Ready), "UniHome Link client handshake/idle timeout");
+                return Ok(());
+            }
+            bcast_res = async {
+                match bcast_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if guard.subscribed => {
+                match bcast_res {
+                    Ok(frame) => {
+                        link_write_timed(&mut stream, &frame).await?;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        tracing::warn!(lagged = n, "UniHome Link client lagged; disconnecting cleanly for resync");
+                        return Ok(());
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 }
             }
             n_res = stream.read(&mut tmp) => {
@@ -927,6 +1000,7 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
                 if n == 0 {
                     return Ok(());
                 }
+                last_rx = tokio::time::Instant::now();
                 if rx_buf.len() + n > rx_cap {
                     bail!("unihome link rx buffer overflow");
                 }
@@ -934,17 +1008,6 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     }
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 #[cfg(test)]
@@ -1003,6 +1066,40 @@ mod tests {
         assert_eq!(hub.subscribed_count.load(Ordering::Relaxed), 1);
         cli2.write_all(&encode_frame(FT_BYE, 0, None).unwrap()).await.unwrap();
         let _ = h2.await;
+        assert_eq!(hub.clients_count.load(Ordering::Relaxed), 0);
+        assert_eq!(hub.subscribed_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn lagged_subscriber_disconnects_cleanly_for_resync() {
+        let hub = UniHomeLinkHub::new();
+        let role = Arc::new(HubRoleState::new(ROLE_PRIMARY));
+        let (mut cli, srv) = tokio::io::duplex(4096);
+        let tok = CancellationToken::new();
+        let h = tokio::spawn({
+            let hub_c = Arc::clone(&hub);
+            let role_c = Arc::clone(&role);
+            let tok_c = tok.clone();
+            async move {
+                serve_link_client(srv, false, hub_c, role_c, Vec::new(), false, "test".into(), tok_c).await
+            }
+        });
+        cli.write_all(&encode_frame(FT_HELLO, 0, Some(&LinkVal::List(vec![LinkVal::Int(1), LinkVal::Str("ok".into()), LinkVal::Bytes(vec![0x22; 16])]))).unwrap()).await.unwrap();
+        cli.write_all(&encode_frame(FT_AUTH, 0, Some(&LinkVal::List(vec![LinkVal::Null]))).unwrap()).await.unwrap();
+        cli.write_all(&encode_frame(FT_SUB, 1, None).unwrap()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(hub.subscribed_count.load(Ordering::Relaxed), 1);
+
+        // Overflow the 512-slot broadcast channel without draining `cli`
+        for i in 0..700 {
+            hub.publish_mibeacon(
+                "blt.3.lag",
+                2038,
+                -50,
+                &[(SENSOR_SIID, PIID_TEMPERATURE, LinkVal::Int(i))],
+            );
+        }
+        assert!(tokio::time::timeout(Duration::from_secs(2), h).await.unwrap().is_ok());
         assert_eq!(hub.clients_count.load(Ordering::Relaxed), 0);
         assert_eq!(hub.subscribed_count.load(Ordering::Relaxed), 0);
     }

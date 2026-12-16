@@ -5,13 +5,15 @@
 
 use crate::ble::esphome::extract_ble_service_data;
 
-/// Parse an HCI LE Meta Event (`0x04, 0x3E, ...`) into `(mac_upper, rssi, Vec<(uuid16, data)>)`.
-pub fn parse_hci_le_adv_packet(pkt: &[u8]) -> Vec<(String, i32, Vec<(u16, Vec<u8>)>)> {
+pub type HciAdvReport = ([u8; 6], i16, Vec<(u16, Vec<u8>)>);
+
+/// Parse an HCI LE Meta Event (`0x04, 0x3E, ...`) into `(mac_le, rssi, Vec<(uuid16, data)>)`.
+pub fn parse_hci_le_adv_packet(pkt: &[u8]) -> Vec<HciAdvReport> {
     if pkt.len() < 5 || pkt[0] != 0x04 || pkt[1] != 0x3E {
         return Vec::new();
     }
     let plen = pkt[2] as usize;
-    if 3 + plen > pkt.len() {
+    if plen == 0 || 3 + plen > pkt.len() {
         return Vec::new();
     }
     let body = &pkt[3..3 + plen];
@@ -35,15 +37,12 @@ pub fn parse_hci_le_adv_packet(pkt: &[u8]) -> Vec<(String, i32, Vec<(u16, Vec<u8
                     break;
                 }
                 let ad = &body[dstart..dend];
-                let rssi = (body[dend] as i8) as i32;
+                let rssi = (body[dend] as i8) as i16;
                 let clean_rssi = if (-127..0).contains(&rssi) { rssi } else { -75 };
                 let svcs = extract_ble_service_data(ad);
                 if !svcs.is_empty() {
-                    let mac = format!(
-                        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-                        addr_le[5], addr_le[4], addr_le[3], addr_le[2], addr_le[1], addr_le[0]
-                    );
-                    out.push((mac, clean_rssi, svcs));
+                    let mac_le: [u8; 6] = addr_le.try_into().unwrap();
+                    out.push((mac_le, clean_rssi, svcs));
                 }
                 pos = dend + 1;
             }
@@ -57,7 +56,7 @@ pub fn parse_hci_le_adv_packet(pkt: &[u8]) -> Vec<(String, i32, Vec<(u16, Vec<u8
                     break;
                 }
                 let addr_le = &body[pos + 3..pos + 9];
-                let rssi = (body[pos + 13] as i8) as i32;
+                let rssi = (body[pos + 13] as i8) as i16;
                 let clean_rssi = if (-127..0).contains(&rssi) { rssi } else { -75 };
                 let dlen = body[pos + 23] as usize;
                 let dstart = pos + 24;
@@ -67,11 +66,8 @@ pub fn parse_hci_le_adv_packet(pkt: &[u8]) -> Vec<(String, i32, Vec<(u16, Vec<u8
                 }
                 let svcs = extract_ble_service_data(&body[dstart..dend]);
                 if !svcs.is_empty() {
-                    let mac = format!(
-                        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-                        addr_le[5], addr_le[4], addr_le[3], addr_le[2], addr_le[1], addr_le[0]
-                    );
-                    out.push((mac, clean_rssi, svcs));
+                    let mac_le: [u8; 6] = addr_le.try_into().unwrap();
+                    out.push((mac_le, clean_rssi, svcs));
                 }
                 pos = dend;
             }
@@ -152,7 +148,7 @@ mod sys {
 
     /// Start Linux raw HCI passive LE scan thread (`hci0`). Returns join handle if opened.
     pub fn spawn_linux_hci_scan(
-        adv_tx: mpsc::Sender<(Option<String>, String, u16, i32, Vec<u8>)>,
+        adv_tx: mpsc::Sender<crate::ble::BleAdvMsg>,
         cancel: CancellationToken,
     ) -> Option<std::thread::JoinHandle<()>> {
         let fd = unsafe { socket(AF_BLUETOOTH, SOCK_RAW, BTPROTO_HCI) };
@@ -290,15 +286,14 @@ mod sys {
                     if n <= 0 {
                         break;
                     }
-                    for (mac, rssi, svcs) in parse_hci_le_adv_packet(&buf[..n as usize]) {
+                    for (mac_le, rssi, svcs) in parse_hci_le_adv_packet(&buf[..n as usize]) {
                         for (uuid16, payload) in svcs {
-                            let _ = adv_tx.try_send((
-                                Some(mac.clone()),
-                                String::new(),
+                            let _ = adv_tx.try_send(crate::ble::BleAdvMsg {
+                                mac: Some(mac_le),
                                 uuid16,
                                 rssi,
-                                payload,
-                            ));
+                                data: payload,
+                            });
                         }
                     }
                 }
@@ -328,7 +323,7 @@ mod sys {
     use tokio_util::sync::CancellationToken;
 
     pub fn spawn_linux_hci_scan(
-        _adv_tx: mpsc::Sender<(Option<String>, String, u16, i32, Vec<u8>)>,
+        _adv_tx: mpsc::Sender<crate::ble::BleAdvMsg>,
         _cancel: CancellationToken,
     ) -> Option<std::thread::JoinHandle<()>> {
         None
@@ -353,7 +348,7 @@ mod tests {
 
         let r1 = parse_hci_le_adv_packet(&legacy);
         assert_eq!(r1.len(), 1);
-        assert_eq!(r1[0].0, "11:22:33:44:55:66");
+        assert_eq!(r1[0].0, [0x66, 0x55, 0x44, 0x33, 0x22, 0x11]);
         assert_eq!(r1[0].1, -58);
         assert_eq!(r1[0].2[0].0, 0xFE95);
 
@@ -368,8 +363,18 @@ mod tests {
 
         let r2 = parse_hci_le_adv_packet(&ext);
         assert_eq!(r2.len(), 1);
-        assert_eq!(r2[0].0, "FF:EE:DD:CC:BB:AA");
+        assert_eq!(r2[0].0, [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
         assert_eq!(r2[0].1, -62);
         assert_eq!(r2[0].2[0].0, 0x1828);
+    }
+
+    #[test]
+    fn parse_hci_le_adv_rejects_zero_plen_and_truncated_packets() {
+        // plen == 0 with >= 5 bytes previously panicked indexing body[0]
+        assert!(parse_hci_le_adv_packet(&[0x04, 0x3E, 0x00, 0x02, 0x01]).is_empty());
+        // plen exceeding pkt.len()
+        assert!(parse_hci_le_adv_packet(&[0x04, 0x3E, 0x10, 0x02, 0x01]).is_empty());
+        // short packet
+        assert!(parse_hci_le_adv_packet(&[0x04, 0x3E, 0x01, 0x02]).is_empty());
     }
 }

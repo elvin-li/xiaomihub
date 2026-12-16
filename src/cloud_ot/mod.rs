@@ -28,11 +28,12 @@ pub async fn run_cloud_ot(
     role_state: Arc<HubRoleState>,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let (lan_port, model, mac_str, did_str, prod_did, token_str, key_str, country, offline, lan_ip) = {
+    let (lan_port, model, hw_raw, mac_str, did_str, prod_did, token_str, key_str, country, offline, lan_ip) = {
         let g = cfg.read().unwrap_or_else(|e| e.into_inner());
         (
             g.ports.miio_udp,
             g.identity.model.clone(),
+            g.identity.hardware.clone(),
             g.identity.mac.clone(),
             g.identity.did.clone(),
             g.core.production_did.clone(),
@@ -42,6 +43,11 @@ pub async fn run_cloud_ot(
             g.offline_barrier(),
             g.effective_lan_ip(),
         )
+    };
+    let hw = if hw_raw.trim().is_empty() {
+        "RD08".to_string()
+    } else {
+        hw_raw
     };
 
     role_state.cloud_connected.store(false, Ordering::Relaxed);
@@ -68,24 +74,12 @@ pub async fn run_cloud_ot(
     let matches_prod = !prod_did.trim().is_empty() && prod_did.trim() != "0" && did_str.trim() == prod_did.trim();
     let psk = parse_key16(&key_str);
 
-    if offline || did_num == 0 || psk.is_none() || matches_prod {
-        tracing::info!(
-            offline,
-            has_did = did_num > 0,
-            has_psk = psk.is_some(),
-            matches_prod,
-            "cloud_ot running in local-only standby mode"
-        );
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                Some(msg) = rpc_rx.recv() => {
-                    tracing::trace!(topic = %msg.topic, "cloud_ot offline absorbed upstream msg");
-                }
-            }
-        }
-    } else {
-        let psk_bytes = psk.unwrap();
+    let psk_bytes = match psk {
+        Some(k) if !offline && did_num > 0 && !matches_prod => Some(k),
+        _ => None,
+    };
+
+    if let Some(psk_bytes) = psk_bytes {
         let host = resolve_ot_host(&country);
         let otu_host = resolve_otu_host(&country);
         let psk_id = format!("DID={did_num}");
@@ -99,6 +93,7 @@ pub async fn run_cloud_ot(
                 &psk_id,
                 &psk_bytes,
                 &model,
+                &hw,
                 &mac_str,
                 &token_str,
                 lan_ip,
@@ -126,7 +121,11 @@ pub async fn run_cloud_ot(
             }
 
             if ots_consec_fails >= 3 && !cancel.is_cancelled() {
-                if let Ok(mut addrs) = tokio::net::lookup_host((otu_host.as_str(), 8053)).await {
+                let lookup_res = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    r = tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((otu_host.as_str(), 8053))) => r,
+                };
+                if let Ok(Ok(mut addrs)) = lookup_res {
                     if let Some(otu_addr) = addrs.next() {
                         tracing::info!(host = %otu_host, addr = %otu_addr, "falling back to cloud otu UDP :8053");
                         if let Err(e) = run_otu_session(
@@ -134,6 +133,7 @@ pub async fn run_cloud_ot(
                             did_num,
                             &psk_bytes,
                             &model,
+                            &hw,
                             &mac_str,
                             &token_str,
                             lan_ip,
@@ -159,6 +159,22 @@ pub async fn run_cloud_ot(
             }
             backoff = (backoff * 2).min(Duration::from_secs(60));
         }
+    } else {
+        tracing::info!(
+            offline,
+            has_did = did_num > 0,
+            has_psk = psk.is_some(),
+            matches_prod,
+            "cloud_ot running in local-only standby mode"
+        );
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                Some(msg) = rpc_rx.recv() => {
+                    tracing::trace!(topic = %msg.topic, "cloud_ot offline absorbed upstream msg");
+                }
+            }
+        }
     }
 
     role_state.cloud_connected.store(false, Ordering::Relaxed);
@@ -172,6 +188,20 @@ pub async fn run_cloud_ot(
     Ok(())
 }
 
+async fn ots_write_timed(
+    sess: &mut PskSession<TcpStream>,
+    frame: &[u8],
+    cancel: &CancellationToken,
+) -> Result<bool> {
+    tokio::select! {
+        _ = cancel.cancelled() => Ok(false),
+        r = tokio::time::timeout(Duration::from_secs(10), sess.write_all_app(frame)) => {
+            r.map_err(|_| anyhow::anyhow!("ots TLS-PSK write timeout"))??;
+            Ok(true)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_ots_session(
     host: &str,
@@ -179,6 +209,7 @@ async fn run_ots_session(
     psk_id: &str,
     psk: &[u8; 16],
     model: &str,
+    hw: &str,
     mac: &str,
     token: &str,
     lan_ip: Ipv4Addr,
@@ -188,8 +219,14 @@ async fn run_ots_session(
     cancel: CancellationToken,
 ) -> Result<bool> {
     tracing::debug!(host, psk_id, "connecting ots TCP :443");
-    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((host, 443))).await??;
-    let mut sess = PskSession::connect(tcp, psk_id, psk, Some(host)).await?;
+    let tcp = tokio::select! {
+        _ = cancel.cancelled() => return Ok(false),
+        r = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((host, 443))) => r??,
+    };
+    let mut sess = tokio::select! {
+        _ = cancel.cancelled() => return Ok(false),
+        r = tokio::time::timeout(Duration::from_secs(10), PskSession::connect(tcp, psk_id, psk, Some(host))) => r??,
+    };
     tracing::debug!(host, "ots TLS-PSK handshake finished; sending login");
 
     let mut rand_raw = [0u8; 16];
@@ -200,13 +237,18 @@ async fn run_ots_session(
     let did_s = did.to_string();
     let login_req = encode_ots_psk_login(model);
     tracing::debug!(len = login_req.len(), model, "ots tx psk login");
-    sess.write_all_app(&encode_ots_frame(seq, OTS_MSG_LOGIN, &login_req)?)
-        .await?;
+    let login_frame = encode_ots_frame(seq, OTS_MSG_LOGIN, &login_req)?;
+    if !ots_write_timed(&mut sess, &login_frame, &cancel).await? {
+        let _ = tokio::time::timeout(Duration::from_millis(500), sess.close()).await;
+        return Ok(false);
+    }
     seq = seq.wrapping_add(1);
 
     let mut rx_buf = Vec::new();
     let mut logged_in = false;
     let mut kplv_tick = tokio::time::interval(Duration::from_secs(45));
+    kplv_tick.tick().await;
+    let mut last_rx = tokio::time::Instant::now();
 
     loop {
         while let Some((pkt_seq, mtype, payload, used)) = decode_ots_frame(&rx_buf)? {
@@ -229,12 +271,15 @@ async fn run_ots_session(
                                 .duration_since(UNIX_EPOCH)
                                 .unwrap_or_default()
                                 .as_millis() as u64;
-                            sess.write_all_app(&encode_ots_frame(
+                            let sync_frame = encode_ots_frame(
                                 seq,
                                 OTS_MSG_SYNC,
                                 &encode_ots_sync_payload(ms),
-                            )?)
-                            .await?;
+                            )?;
+                            if !ots_write_timed(&mut sess, &sync_frame, &cancel).await? {
+                                let _ = tokio::time::timeout(Duration::from_millis(500), sess.close()).await;
+                                return Ok(logged_in);
+                            }
                             seq = seq.wrapping_add(1);
                             tracing::info!(host, did, "native ots TLS-PSK session online");
                         } else {
@@ -247,20 +292,26 @@ async fn run_ots_session(
                                 "did": did_s,
                                 "sign": sign,
                             }))?;
-                            sess.write_all_app(&encode_ots_frame(seq, OTS_MSG_LOGIN, &verify)?)
-                                .await?;
+                            let verify_frame = encode_ots_frame(seq, OTS_MSG_LOGIN, &verify)?;
+                            if !ots_write_timed(&mut sess, &verify_frame, &cancel).await? {
+                                let _ = tokio::time::timeout(Duration::from_millis(500), sess.close()).await;
+                                return Ok(logged_in);
+                            }
                             seq = seq.wrapping_add(1);
                             logged_in = true;
                             let ms = SystemTime::now()
                                 .duration_since(UNIX_EPOCH)
                                 .unwrap_or_default()
                                 .as_millis() as u64;
-                            sess.write_all_app(&encode_ots_frame(
+                            let sync_frame = encode_ots_frame(
                                 seq,
                                 OTS_MSG_SYNC,
                                 &encode_ots_sync_payload(ms),
-                            )?)
-                            .await?;
+                            )?;
+                            if !ots_write_timed(&mut sess, &sync_frame, &cancel).await? {
+                                let _ = tokio::time::timeout(Duration::from_millis(500), sess.close()).await;
+                                return Ok(logged_in);
+                            }
                             seq = seq.wrapping_add(1);
                             role_state.cloud_connected.store(true, Ordering::Relaxed);
                             bus.publish("local/ot/cloudStatus", br#"{"status":"cloud_connected"}"#.to_vec());
@@ -293,7 +344,7 @@ async fn run_ots_session(
                                     "token": token,
                                     "mac": mac,
                                     "fw_ver": env!("CARGO_PKG_VERSION"),
-                                    "hw_ver": "RD08",
+                                    "hw_ver": hw,
                                     "model": model,
                                     "netif": { "localIp": lan_ip.to_string(), "mask": "255.255.255.0" }
                                 }),
@@ -308,8 +359,11 @@ async fn run_ots_session(
                                 "id": v.get("id").cloned().unwrap_or(json!(pkt_seq)),
                                 "result": result_val
                             }))?;
-                            sess.write_all_app(&encode_ots_frame(pkt_seq, OTS_MSG_RPC_ACK, &ack)?)
-                                .await?;
+                            let ack_frame = encode_ots_frame(pkt_seq, OTS_MSG_RPC_ACK, &ack)?;
+                            if !ots_write_timed(&mut sess, &ack_frame, &cancel).await? {
+                                let _ = tokio::time::timeout(Duration::from_millis(500), sess.close()).await;
+                                return Ok(logged_in);
+                            }
                         } else {
                             bus.publish("local/ot/rpcAck", payload.clone());
                         }
@@ -332,8 +386,13 @@ async fn run_ots_session(
 
         tokio::select! {
             _ = cancel.cancelled() => {
-                sess.close().await;
+                let _ = tokio::time::timeout(Duration::from_millis(500), sess.close()).await;
                 return Ok(logged_in);
+            }
+            _ = tokio::time::sleep_until(last_rx + Duration::from_secs(120)) => {
+                role_state.cloud_connected.store(false, Ordering::Relaxed);
+                let _ = tokio::time::timeout(Duration::from_millis(500), sess.close()).await;
+                bail!("ots session stale (no rx >120s)");
             }
             chunk_res = sess.read_app_chunk(8192) => {
                 let chunk = chunk_res?;
@@ -343,6 +402,7 @@ async fn run_ots_session(
                     }
                     bail!("ots TLS-PSK closed by remote");
                 }
+                last_rx = tokio::time::Instant::now();
                 if rx_buf.len() + chunk.len() > 256 * 1024 {
                     bail!("ots receive buffer exceeded 256 KiB bound");
                 }
@@ -352,7 +412,10 @@ async fn run_ots_session(
                 if logged_in && !up.topic.starts_with("local/ot/cloudStatus") && !up.topic.starts_with("local/ot/rpcDown") {
                     match encode_ots_frame(seq, OTS_MSG_RPC_UP, &up.payload) {
                         Ok(frame) => {
-                            sess.write_all_app(&frame).await?;
+                            if !ots_write_timed(&mut sess, &frame, &cancel).await? {
+                                let _ = tokio::time::timeout(Duration::from_millis(500), sess.close()).await;
+                                return Ok(logged_in);
+                            }
                             seq = seq.wrapping_add(1);
                         }
                         Err(e) => {
@@ -363,7 +426,11 @@ async fn run_ots_session(
             }
             _ = kplv_tick.tick() => {
                 if logged_in {
-                    sess.write_all_app(&encode_ots_frame(seq, OTS_MSG_KPLV, &[])?).await?;
+                    let kplv_frame = encode_ots_frame(seq, OTS_MSG_KPLV, &[])?;
+                    if !ots_write_timed(&mut sess, &kplv_frame, &cancel).await? {
+                        let _ = tokio::time::timeout(Duration::from_millis(500), sess.close()).await;
+                        return Ok(logged_in);
+                    }
                     seq = seq.wrapping_add(1);
                 }
             }
@@ -378,6 +445,7 @@ pub async fn run_otu_session(
     did: u64,
     psk: &[u8; 16],
     model: &str,
+    hw: &str,
     mac: &str,
     token: &str,
     lan_ip: Ipv4Addr,
@@ -420,7 +488,7 @@ pub async fn run_otu_session(
                 "token": token,
                 "mac": mac,
                 "fw_ver": env!("CARGO_PKG_VERSION"),
-                "hw_ver": "RD08",
+                "hw_ver": hw,
                 "model": model,
                 "netif": { "localIp": lan_ip.to_string(), "mask": "255.255.255.0" }
             }
@@ -538,7 +606,7 @@ async fn run_lan_miio_udp(
             _ = cancel.cancelled() => break,
             recv_res = sock.recv_from(&mut buf) => {
                 let (n, peer) = recv_res?;
-                if n < 32 || &buf[..2] != &[0x21, 0x31] {
+                if n < 32 || buf[..2] != [0x21, 0x31] {
                     continue;
                 }
                 let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as u32;
@@ -559,7 +627,7 @@ async fn run_lan_miio_udp(
                                 "result": {
                                     "model": model,
                                     "netif": { "localIp": lan_ip.to_string() },
-                                    "fw_ver": "0.8.0-native"
+                                    "fw_ver": env!("CARGO_PKG_VERSION")
                                 }
                             }))?;
                             let wire = encode_miio_udp_packet(did, stamp, &tok, &resp);
@@ -664,6 +732,7 @@ mod tests {
             200000002,
             &tok,
             "xiaomi.router.rd08",
+            "RD08",
             "00:11:22:33:44:55",
             "30313233343536373839616263646566",
             Ipv4Addr::new(127, 0, 0, 1),
@@ -708,6 +777,7 @@ mod tests {
             200000002,
             &tok,
             "xiaomi.router.rd08",
+            "RD08",
             "00:11:22:33:44:55",
             "30313233343536373839616263646566",
             Ipv4Addr::new(127, 0, 0, 1),
