@@ -4320,6 +4320,7 @@ class UnihomeLinkRouteTests(unittest.TestCase):
                 "host": "0.0.0.0",
                 "tcp_port": 18099,
                 "socket_path": "/tmp/xh-test.sock",
+                "key": "test-link-secret",
                 "require_auth_on_unix": True,
             },
         )
@@ -4329,6 +4330,8 @@ class UnihomeLinkRouteTests(unittest.TestCase):
         self.assertEqual(updated["tcp_port"], 18099)
         self.assertEqual(updated["socket_path"], "/tmp/xh-test.sock")
         self.assertTrue(updated["require_auth_on_unix"])
+        self.assertTrue(updated["has_key"])
+        self.assertNotIn("key", updated)
         self.assertFalse(updated["status"]["running"])
         self.assertTrue(self.cfg_path.exists())
         self.assertEqual(stat.S_IMODE(self.cfg_path.stat().st_mode), 0o600)
@@ -4376,6 +4379,7 @@ class UnihomeLinkRouteTests(unittest.TestCase):
             {"require_auth_on_unix": "nope"},
             {"clear_key": "nope"},
             {"enabled": True, "host": "", "tcp_port": 0, "socket_path": ""},
+            {"enabled": True, "host": "0.0.0.0", "tcp_port": 18099},
         )
         for bad in invalid_cases:
             with self.subTest(bad=bad):
