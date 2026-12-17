@@ -2,6 +2,14 @@
 
 记录本仓库面向用户的核心功能演进与修复摘要；加载项版本号对应 `xiaomihub/config.yaml` 中的 `version`。
 
+## 0.6.5 - 2026-12-17
+
+### Fixed
+
+- **UniHome Link 协议契约与解包边界修复 (`lib/unihome_link.py`)**：
+  - 修复 `siid == 0` 动作/事件广播去重、无状态属性不写入 `dev.props` 与 `SUB` 快照回放防护，防止重连后误触发历史按钮事件（`1ac2fcb`, `d2649bd`）。
+  - 加固 `dec_uvarint` 64 位无符号整数溢出校验（拒绝第 10 字节 `b > 1` 的超限编码），并完善 handler 为 `None` 的对称行为与回环认证逻辑。
+
 ## 0.6.4 - 2026-12-15
 
 ### Fixed
