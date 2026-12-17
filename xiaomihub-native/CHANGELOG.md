@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.9.13
+
+- Synced `smarthome-core@a3050f3`:
+  - `tls_psk` handshake record/header reassembly, bounds enforcement (`16384` plaintext / max handshake size), peer alert reporting, and trailing-byte rejection.
+  - `http_client` case-insensitive schemes, port `0` / malformed IPv6 rejection, conflicting `Content-Length` detection, and chunked framing validation.
+  - `mesh_pdu` RPL replay protection beyond 512 PDUs, out-of-order SAR reassembly hardening, and `IV=0` / IVI / invalid `src` checks.
+  - `mibeacon` rejection of encrypted empty-object frames and placeholder `bindkey` with pre-expanded ciphers.
+  - `cloud_rc4` empty `signed_nonce` guard & base64 ASCII whitespace tolerance, `mqtt_wire` truncated `CONNACK` guard, and `Rc4Keystream::apply_advance`.
+- Made `PIID_ACTION` (`(SENSOR_SIID, PIID_ACTION)` = `(90, 10)`) live-only in `unihome_link::publish_mibeacon` so stateless button/action events are never stored in `d.props` or replayed on reconnect snapshots.
+- Aligned `xiaomihub-native` add-on manifest, `build.yaml`, and `Dockerfile` versions to `0.9.13`.
+
 ## 0.9.9
 
 - Synced `smarthome-core@c46cd54`:

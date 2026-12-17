@@ -424,12 +424,23 @@ impl UniHomeLinkHub {
                 dev_ref = d.r#ref;
                 for (siid, piid, val) in props {
                     let key = (*siid, *piid);
+                    if key == (SENSOR_SIID, PIID_ACTION) {
+                        if has_subs {
+                            updates.push(LinkVal::List(vec![
+                                LinkVal::Int(dev_ref),
+                                LinkVal::Int(*siid as i64),
+                                LinkVal::Int(*piid as i64),
+                                val.clone(),
+                            ]));
+                        }
+                        continue;
+                    }
                     if !d.props.contains_key(&key) && d.props.len() >= MAX_PROPS_PER_DEVICE {
                         continue;
                     }
                     let changed = d.props.get(&key) != Some(val);
                     d.props.insert(key, val.clone());
-                    if has_subs && (changed || key == (SENSOR_SIID, PIID_ACTION)) {
+                    if has_subs && changed {
                         updates.push(LinkVal::List(vec![
                             LinkVal::Int(dev_ref),
                             LinkVal::Int(*siid as i64),
@@ -1147,5 +1158,82 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_secs(2), h).await.unwrap().is_ok());
         assert_eq!(hub.clients_count.load(Ordering::Relaxed), 0);
         assert_eq!(hub.subscribed_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn piid_action_broadcasts_without_dedup_and_is_excluded_from_snapshots() {
+        let hub = UniHomeLinkHub::new();
+        let role = HubRoleState::new(ROLE_PRIMARY);
+        let mut rx = hub.broadcast_tx.subscribe();
+        hub.subscribed_count.store(1, Ordering::Relaxed);
+
+        for _ in 0..2 {
+            hub.publish_mibeacon(
+                "blt.3.btn",
+                2038,
+                -55,
+                &[
+                    (SENSOR_SIID, PIID_BATTERY, LinkVal::Int(88)),
+                    (SENSOR_SIID, PIID_ACTION, LinkVal::Str("single".into())),
+                ],
+            );
+        }
+
+        let mut action_pushes = 0usize;
+        let mut battery_pushes = 0usize;
+        while let Ok(frame) = rx.try_recv() {
+            if let Ok(Some((ft, _, Some(body), _))) = try_decode_frame(&frame, MAX_FRAME) {
+                if ft == FT_PROPS {
+                    if let Some(items) = body.as_list() {
+                        for item in items {
+                            if let Some(arr) = item.as_list() {
+                                if arr.len() >= 4 {
+                                    let siid = arr[1].as_i64().unwrap_or(-1) as u32;
+                                    let piid = arr[2].as_i64().unwrap_or(-1) as u32;
+                                    if siid == SENSOR_SIID && piid == PIID_ACTION {
+                                        action_pushes += 1;
+                                    } else if siid == SENSOR_SIID && piid == PIID_BATTERY {
+                                        battery_pushes += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(action_pushes, 2, "repeated PIID_ACTION must push every time");
+        assert_eq!(battery_pushes, 1, "stateful PIID_BATTERY should still dedup");
+
+        let snap = hub.build_sub_snapshot(&role);
+        let LinkVal::Map(snap_entries) = &snap else {
+            panic!("expected LinkVal::Map for snapshot");
+        };
+        let snap_props = snap_entries
+            .iter()
+            .find(|(k, _)| k == "props")
+            .and_then(|(_, v)| v.as_list())
+            .expect("snapshot props list");
+        let mut has_battery = false;
+        let mut has_action = false;
+        for item in snap_props {
+            if let Some(arr) = item.as_list() {
+                let siid = arr[1].as_i64().unwrap_or(-1) as u32;
+                let piid = arr[2].as_i64().unwrap_or(-1) as u32;
+                if siid == SENSOR_SIID && piid == PIID_BATTERY {
+                    has_battery = true;
+                }
+                if siid == SENSOR_SIID && piid == PIID_ACTION {
+                    has_action = true;
+                }
+            }
+        }
+        assert!(has_battery);
+        assert!(!has_action, "PIID_ACTION must not persist into SUB snapshot");
+
+        let devs = hub.snapshot_devices_json();
+        let props_obj = devs[0]["props"].as_object().unwrap();
+        assert_eq!(props_obj.get("90.3").and_then(|v| v.as_i64()), Some(88));
+        assert!(!props_obj.contains_key("90.10"));
     }
 }
