@@ -15,6 +15,7 @@ from __future__ import annotations
 import collections
 import hashlib
 import hmac
+import ipaddress
 import math
 import os
 import re
@@ -539,10 +540,10 @@ class FrameDecoder:
             else:
                 try:
                     n, pos = dec_uvarint(src, off)
-                except CodecError:
-                    if end - off > 10:
-                        raise
-                    break
+                except CodecError as exc:
+                    if exc.args == ("truncated varint",) and end - off < 10:
+                        break
+                    raise
             if n == 0 or n > self._max:
                 raise CodecError("bad frame length")
             if end - pos < n:
@@ -597,6 +598,22 @@ def _valid_socket_path(sp: str) -> bool:
     if not sp.startswith("/") or sp.rstrip("/") == "":
         return False
     return ".." not in Path(sp).parts
+
+
+def _is_loopback_host(host: str) -> bool:
+    """Return True if *host* resolves syntactically to a local loopback address."""
+    h = host.strip().strip("[]").lower()
+    if h == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    return ip.is_loopback or (
+        isinstance(ip, ipaddress.IPv6Address)
+        and ip.ipv4_mapped is not None
+        and ip.ipv4_mapped.is_loopback
+    )
 
 
 _RAW_CFG_LOCK = threading.Lock()
@@ -1466,8 +1483,8 @@ class UniHomeLinkServer:
                     prop_key = (0, int(eid))
                     if self._set_prop_locked(dev, prop_key, val):
                         state_changed = True
-                        if has_clients:
-                            updates.append([dev.ref, 0, int(eid), val])
+                    if has_clients:
+                        updates.append([dev.ref, 0, int(eid), val])
             if _is_int(rssi):
                 if self._set_prop_locked(dev, _RSSI_KEY, rssi):
                     state_changed = True
@@ -1685,30 +1702,37 @@ class UniHomeLinkServer:
                 _link_log(err)
         port = int(cfg.get("tcp_port") or 0)
         host = str(cfg.get("host") or "").strip()
+        has_key = bool(str(cfg.get("key") or ""))
         if host and (port > 0 or cfg.get("_allow_ephemeral_port")):
-            ts: socket.socket | None = None
-            try:
-                fam = socket.AF_INET6 if ":" in host else socket.AF_INET
-                ts = socket.socket(fam, socket.SOCK_STREAM)
-                ts.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                ts.bind((host.strip("[]"), port))
-                ts.listen(8)
-                ts.setblocking(False)
-                sel.register(ts, selectors.EVENT_READ, data=("accept", False))
-                listeners.append(ts)
-                with self._lock:
-                    self._tcp_port_bound = ts.getsockname()[1]
-                ts = None
-            except (OSError, UnicodeError) as exc:
-                if ts is not None:
-                    try:
-                        ts.close()
-                    except OSError:
-                        pass
-                err = f"tcp listener failed ({type(exc).__name__})"
+            if not _is_loopback_host(host) and not has_key:
+                err = "refusing non-loopback tcp listener without key"
                 with self._lock:
                     self._last_error = err
                 _link_log(err)
+            else:
+                ts: socket.socket | None = None
+                try:
+                    fam = socket.AF_INET6 if ":" in host else socket.AF_INET
+                    ts = socket.socket(fam, socket.SOCK_STREAM)
+                    ts.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    ts.bind((host.strip("[]"), port))
+                    ts.listen(8)
+                    ts.setblocking(False)
+                    sel.register(ts, selectors.EVENT_READ, data=("accept", False))
+                    listeners.append(ts)
+                    with self._lock:
+                        self._tcp_port_bound = ts.getsockname()[1]
+                    ts = None
+                except (OSError, UnicodeError) as exc:
+                    if ts is not None:
+                        try:
+                            ts.close()
+                        except OSError:
+                            pass
+                    err = f"tcp listener failed ({type(exc).__name__})"
+                    with self._lock:
+                        self._last_error = err
+                    _link_log(err)
         if not listeners:
             with self._lock:
                 if not self._last_error:
@@ -2169,7 +2193,7 @@ class UniHomeLinkServer:
                 ):
                     codes[idx] = ERR_UNREADABLE
                 elif handler is None:
-                    codes[idx] = -1
+                    codes[idx] = ERR_READONLY
                 else:
                     pending.append((idx, d.did, d.ref, siid, piid, val))
         if not pending or handler is None:
@@ -2337,6 +2361,14 @@ def save_config(body: dict[str, Any]) -> dict[str, Any]:
         cur["require_auth_on_unix"] = rau
     if cur["enabled"] and not ((cur["host"] and cur["tcp_port"] > 0) or cur["socket_path"]):
         raise ValueError("enabled link requires TCP host+port or socket_path")
+    if (
+        cur["enabled"]
+        and cur["host"]
+        and cur["tcp_port"] > 0
+        and not _is_loopback_host(cur["host"])
+        and not cur["key"]
+    ):
+        raise ValueError("non-loopback TCP listener requires a non-empty key")
     safeio.atomic_write_json(config_path(), cur, mode=0o600, sync=True)
     return server().reload_config()
 

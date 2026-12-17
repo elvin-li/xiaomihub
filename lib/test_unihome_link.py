@@ -201,6 +201,20 @@ class TestUnihomeLinkCodec(unittest.TestCase):
             (ul.PROPS, 150, [1, "ok"]),
         )
 
+    def test_frame_decoder_rejects_10_byte_all_continuation_varint(self) -> None:
+        with self.assertRaises(ul.CodecError):
+            ul.FrameDecoder().feed(b"\x80" * 10)
+
+        dec = ul.FrameDecoder()
+        self.assertEqual(dec.feed(b"\x80" * 9), [])
+        with self.assertRaises(ul.CodecError):
+            dec.feed(b"\x80")
+
+        dec2 = ul.FrameDecoder()
+        self.assertEqual(dec2.feed(b"\x80" * 9), [])
+        with self.assertRaises(ul.CodecError):
+            dec2.feed(b"\x01")
+
 
 class TestUnihomeLinkConfig(unittest.TestCase):
     def setUp(self) -> None:
@@ -270,6 +284,38 @@ class TestUnihomeLinkConfig(unittest.TestCase):
         self.assertTrue(st2["has_key"])
         raw = json.loads(self.cfg_file.read_text(encoding="utf-8"))
         self.assertEqual(raw["key"], "keep-me-123")
+
+    def test_non_loopback_tcp_requires_non_empty_key(self) -> None:
+        for bad_host in ("0.0.0.0", "[::]", "192.168.1.10", "hub.local"):
+            with self.subTest(host=bad_host), self.assertRaisesRegex(ValueError, "key"):
+                ul.save_config({"enabled": True, "host": bad_host, "tcp_port": 18089, "key": ""})
+
+        # Non-loopback with non-empty key succeeds, and clear_key is refused while active
+        st = ul.save_config({"enabled": True, "host": "0.0.0.0", "tcp_port": 18089, "key": "lan-secret"})
+        self.assertTrue(st["has_key"])
+        with self.assertRaisesRegex(ValueError, "key"):
+            ul.save_config({"clear_key": True})
+        raw = json.loads(self.cfg_file.read_text(encoding="utf-8"))
+        self.assertEqual(raw["key"], "lan-secret")
+
+        # Loopback hosts and TCP-disabled unix-only configs remain allowed without key
+        for ok_host in ("127.0.0.1", "[::1]", "localhost"):
+            with self.subTest(loopback_host=ok_host):
+                st_ok = ul.save_config(
+                    {"enabled": True, "host": ok_host, "tcp_port": 18089, "clear_key": True}
+                )
+                self.assertFalse(st_ok["has_key"])
+
+        st_unix = ul.save_config(
+            {
+                "enabled": True,
+                "host": "0.0.0.0",
+                "tcp_port": 0,
+                "socket_path": "/tmp/xiaomihub/test-link.sock",
+                "clear_key": True,
+            }
+        )
+        self.assertFalse(st_unix["has_key"])
 
 
 class TestUnihomeLinkServer(unittest.TestCase):
@@ -1237,6 +1283,137 @@ class TestUnihomeLinkServer(unittest.TestCase):
             self.assertTrue(dev.writable)
             self.assertEqual(dev.extra.get("room"), "次卧")
             self.assertEqual(dev.extra.get("pdid"), 3169)
+
+    def test_siid0_mibeacon_eid_does_not_dedup_stateless_events(self) -> None:
+        srv = ul.UniHomeLinkServer({
+            "enabled": True,
+            "host": "127.0.0.1",
+            "tcp_port": 0,
+            "_allow_ephemeral_port": True,
+            "socket_path": "",
+            "key": "",
+            "require_auth_on_unix": False,
+            "server_name": "xh-siid0",
+        })
+        self.addCleanup(srv.stop)
+        self.assertTrue(srv.start())
+
+        with socket.create_connection(("127.0.0.1", srv.bound_tcp_port), timeout=2.0) as s:
+            dec, _ = _handshake(s)
+            srv.register_ble_device(did="blt.3.btn1", pdid=2443, rssi=-50)
+            s.sendall(ul.encode_frame(ul.SUB, 1, None))
+            ft, sq, snap = _recv_frame(s, dec)
+            self.assertEqual((ft, sq), (ul.RESULT, 1))
+            ref = {rec[1]: rec[0] for rec in snap["devices"]}["blt.3.btn1"]
+
+            # Repeated identical siid=0 passthrough EIDs must all push without state dedup
+            for eid, payload in (
+                (0x1002, b"\x01"),
+                (0x4A0C, b"\x01"),
+                (0x5606, b"\x01\x02"),
+                (0x0006, b"\x01\x00\x00\x00\x00"),
+            ):
+                srv.publish_mibeacon(did="blt.3.btn1", pdid=2443, rssi=-50, objs=[(eid, payload)])
+                f1 = _recv_frame(s, dec)
+                rev_after_first = srv._state_rev
+                srv.publish_mibeacon(did="blt.3.btn1", pdid=2443, rssi=-50, objs=[(eid, payload)])
+                f2 = _recv_frame(s, dec)
+                self.assertEqual(f1[0], ul.PROPS)
+                self.assertIn([ref, 0, eid, payload.hex()], f1[2])
+                self.assertEqual(f2, (ul.PROPS, 0, [[ref, 0, eid, payload.hex()]]))
+                self.assertEqual(srv._state_rev, rev_after_first)
+
+            # Decoded stateful sensor EID (e.g. temperature 0x1004) still deduplicates identical values
+            srv.publish_mibeacon(did="blt.3.btn1", pdid=2443, rssi=-50, objs=[(0x1004, struct.pack("<h", 215))])
+            f_temp = _recv_frame(s, dec)
+            self.assertEqual(f_temp, (ul.PROPS, 0, [[ref, 90, 1, 21.5]]))
+            srv.publish_mibeacon(did="blt.3.btn1", pdid=2443, rssi=-50, objs=[(0x1004, struct.pack("<h", 215))])
+            srv.publish_mibeacon(did="blt.3.btn1", pdid=2443, rssi=-50, objs=[(0x4A0C, b"\x01")])
+            f_next = _recv_frame(s, dec)
+            self.assertEqual(f_next, (ul.PROPS, 0, [[ref, 0, 0x4A0C, "01"]]))
+
+    def test_set_and_action_handler_none_return_readonly_inactive(self) -> None:
+        srv = ul.UniHomeLinkServer({
+            "enabled": True,
+            "host": "127.0.0.1",
+            "tcp_port": 0,
+            "_allow_ephemeral_port": True,
+            "socket_path": "",
+            "key": "",
+            "require_auth_on_unix": False,
+            "server_name": "xh-set-none",
+        })
+        srv.register_mesh_device(did="200009011", pdid=4101, rssi=-50)
+        srv.register_ble_device(did="blt.3.ro2", pdid=2038, rssi=-60)
+        self.addCleanup(srv.stop)
+        self.assertTrue(srv.start())
+
+        with socket.create_connection(("127.0.0.1", srv.bound_tcp_port), timeout=2.0) as s:
+            dec, _ = _handshake(s)
+            # handler is None -> SET returns ERR_READONLY (-4003), matching ACTION's inactive error
+            s.sendall(
+                ul.encode_frame(
+                    ul.SET,
+                    40,
+                    [["200009011", 2, 1, True], ["blt.3.ro2", 90, 1, 1.0], ["missing", 2, 1, True]],
+                )
+            )
+            self.assertEqual(_recv_frame(s, dec), (ul.RESULT, 40, [ul.ERR_READONLY, ul.ERR_READONLY, ul.ERR_NOT_FOUND]))
+
+            s.sendall(ul.encode_frame(ul.ACTION, 41, ["200009011", 2, 1, []]))
+            ft, sq, body = _recv_frame(s, dec)
+            self.assertEqual((ft, sq), (ul.ERROR, 41))
+            self.assertEqual(body, [ul.E_BAD_REQUEST, "mesh command handler inactive"])
+
+            # Once handler is installed and later removed, SET falls back to ERR_READONLY again
+            srv.set_mesh_command_handler(lambda _rpc: False)
+            s.sendall(ul.encode_frame(ul.SET, 42, [["200009011", 2, 1, True]]))
+            self.assertEqual(_recv_frame(s, dec), (ul.RESULT, 42, [-1]))
+            srv.set_mesh_command_handler(None)
+            s.sendall(ul.encode_frame(ul.SET, 43, [["200009011", 2, 1, True]]))
+            self.assertEqual(_recv_frame(s, dec), (ul.RESULT, 43, [ul.ERR_READONLY]))
+
+    def test_server_rejects_10_byte_varint_wire_frame(self) -> None:
+        srv = ul.UniHomeLinkServer({
+            "enabled": True,
+            "host": "127.0.0.1",
+            "tcp_port": 0,
+            "_allow_ephemeral_port": True,
+            "socket_path": "",
+            "key": "",
+            "require_auth_on_unix": False,
+            "server_name": "xh-varint",
+        })
+        self.addCleanup(srv.stop)
+        self.assertTrue(srv.start())
+        with socket.create_connection(("127.0.0.1", srv.bound_tcp_port), timeout=2.0) as s:
+            dec, _ = _handshake(s)
+            s.sendall(b"\x80" * 10)
+            ft, sq, body = _recv_frame(s, dec)
+            self.assertEqual((ft, sq), (ul.ERROR, 0))
+            self.assertEqual(body[0], ul.E_PROTOCOL)
+
+    def test_open_listeners_refuses_non_loopback_tcp_without_key(self) -> None:
+        sock_path = str(Path(self._tmp.name) / "link.sock")
+        srv = ul.UniHomeLinkServer({
+            "enabled": True,
+            "host": "0.0.0.0",
+            "tcp_port": 18089,
+            "socket_path": sock_path,
+            "key": "",
+            "require_auth_on_unix": False,
+            "server_name": "xh-sec",
+        })
+        self.addCleanup(srv.stop)
+        self.assertTrue(srv.start())
+        self.assertEqual(srv.bound_tcp_port, 0)
+        self.assertEqual(srv.bound_unix_path, sock_path)
+        self.assertEqual(srv.public_state()["status"]["error"], "refusing non-loopback tcp listener without key")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as us:
+            us.settimeout(2.0)
+            us.connect(sock_path)
+            _dec, authed = _handshake(us, key=b"")
+            self.assertFalse(authed)
 
 
 if __name__ == "__main__":
