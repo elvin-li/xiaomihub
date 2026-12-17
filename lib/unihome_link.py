@@ -166,6 +166,8 @@ def dec_uvarint(
             raise CodecError("truncated varint")
         b = buf[pos]
         pos += 1
+        if shift == 63 and b > 1:
+            raise CodecError("varint overflow")
         n |= (b & 0x7F) << shift
         if not b & 0x80:
             return n, pos
@@ -1479,12 +1481,9 @@ class UniHomeLinkServer:
                         if has_clients and (changed or prop_key == _ACTION_KEY):
                             updates.append([dev.ref, SENSOR_SIID, piid, val])
                 else:
-                    val = edata.hex()
-                    prop_key = (0, int(eid))
-                    if self._set_prop_locked(dev, prop_key, val):
-                        state_changed = True
+                    # Stateless siid=0 MiBeacon EIDs are live-only passthroughs; never persist in dev.props.
                     if has_clients:
-                        updates.append([dev.ref, 0, int(eid), val])
+                        updates.append([dev.ref, 0, int(eid), edata.hex()])
             if _is_int(rssi):
                 if self._set_prop_locked(dev, _RSSI_KEY, rssi):
                     state_changed = True
@@ -2123,6 +2122,7 @@ class UniHomeLinkServer:
                         [d.ref, s, p, v]
                         for d in self._devices.values()
                         for (s, p), v in d.props.items()
+                        if s != 0
                     ]
                     bridge_on = self._bridge_online
             if cached_wire is not None:

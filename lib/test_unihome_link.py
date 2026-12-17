@@ -215,6 +215,14 @@ class TestUnihomeLinkCodec(unittest.TestCase):
         with self.assertRaises(ul.CodecError):
             dec2.feed(b"\x01")
 
+    def test_dec_uvarint_rejects_u64_overflow(self) -> None:
+        self.assertEqual(ul.dec_uvarint(b"\xff" * 9 + b"\x01", 0), ((1 << 64) - 1, 10))
+        for bad in (b"\x80" * 9 + b"\x02", b"\xff" * 9 + b"\x02", b"\x80" * 10):
+            with self.assertRaisesRegex(ul.CodecError, "varint overflow"):
+                ul.dec_uvarint(bad, 0)
+        with self.assertRaisesRegex(ul.CodecError, "varint overflow"):
+            ul.decode_frame_inner(b"\x05" + b"\x80" * 9 + b"\x02")
+
 
 class TestUnihomeLinkConfig(unittest.TestCase):
     def setUp(self) -> None:
@@ -1331,6 +1339,58 @@ class TestUnihomeLinkServer(unittest.TestCase):
             srv.publish_mibeacon(did="blt.3.btn1", pdid=2443, rssi=-50, objs=[(0x4A0C, b"\x01")])
             f_next = _recv_frame(s, dec)
             self.assertEqual(f_next, (ul.PROPS, 0, [[ref, 0, 0x4A0C, "01"]]))
+
+    def test_siid0_mibeacon_eid_live_only_not_replayed_in_sub_snapshot(self) -> None:
+        srv = ul.UniHomeLinkServer({
+            "enabled": True,
+            "host": "127.0.0.1",
+            "tcp_port": 0,
+            "_allow_ephemeral_port": True,
+            "socket_path": "",
+            "key": "",
+            "require_auth_on_unix": False,
+            "server_name": "xh-siid0-noreplay",
+        })
+        self.addCleanup(srv.stop)
+        self.assertTrue(srv.start())
+        srv.register_ble_device(did="blt.3.btn2", pdid=2443, rssi=-50)
+
+        with socket.create_connection(("127.0.0.1", srv.bound_tcp_port), timeout=2.0) as s1:
+            dec1, _ = _handshake(s1)
+            s1.sendall(ul.encode_frame(ul.SUB, 1, None))
+            ft, sq, snap1 = _recv_frame(s1, dec1)
+            self.assertEqual((ft, sq), (ul.RESULT, 1))
+            ref = {rec[1]: rec[0] for rec in snap1["devices"]}["blt.3.btn2"]
+
+            # Live updates deliver both stateless siid=0 EIDs and decoded stateful siid=90 props
+            srv.publish_mibeacon(
+                did="blt.3.btn2",
+                pdid=2443,
+                rssi=-48,
+                objs=[(0x4A0C, b"\x01"), (0x5606, b"\x01\x02"), (0x1004, struct.pack("<h", 225))],
+            )
+            live = _recv_frame(s1, dec1)
+            self.assertEqual(live[0], ul.PROPS)
+            self.assertIn([ref, 0, 0x4A0C, "01"], live[2])
+            self.assertIn([ref, 0, 0x5606, "0102"], live[2])
+            self.assertIn([ref, 90, 1, 22.5], live[2])
+            self.assertIn([ref, 90, 11, -48], live[2])
+
+        # Server state must not persist stateless siid=0 EIDs in LinkDevice.props
+        dev = srv._devices["blt.3.btn2"]
+        self.assertNotIn((0, 0x4A0C), dev.props)
+        self.assertNotIn((0, 0x5606), dev.props)
+        self.assertEqual(dev.props.get((90, 1)), 22.5)
+
+        # Reconnecting client issuing SUB must not replay siid=0 events in snap['props']
+        with socket.create_connection(("127.0.0.1", srv.bound_tcp_port), timeout=2.0) as s2:
+            dec2, _ = _handshake(s2)
+            s2.sendall(ul.encode_frame(ul.SUB, 2, None))
+            ft2, sq2, snap2 = _recv_frame(s2, dec2)
+            self.assertEqual((ft2, sq2), (ul.RESULT, 2))
+            self.assertEqual([p for p in snap2["props"] if p[1] == 0], [])
+            self.assertIn([ref, 90, 1, 22.5], snap2["props"])
+            self.assertIn([ref, 90, 11, -48], snap2["props"])
 
     def test_set_and_action_handler_none_return_readonly_inactive(self) -> None:
         srv = ul.UniHomeLinkServer({
