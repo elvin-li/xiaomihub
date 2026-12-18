@@ -14,8 +14,8 @@ hex = "0.4"
 http-body-util = "0.1"
 hyper = { version = "1.9", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-mesh-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "47673b904232668b7ed4e6d84aaa913a679ef617", default-features = false, features = ["crypto", "mibeacon", "mesh-pdu", "esphome"] }
-protocols-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "47673b904232668b7ed4e6d84aaa913a679ef617", default-features = false, features = ["cloud-ot", "tls-psk", "wire-mips", "wire-mqtt", "wire-link", "json", "http-tls", "esphome-proxy", "xiaomi-qr"] }
+mesh-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "9f42076d8cef3adc1224b378b023214204b2e757", default-features = false, features = ["crypto", "mibeacon", "mesh-pdu", "esphome"] }
+protocols-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "9f42076d8cef3adc1224b378b023214204b2e757", default-features = false, features = ["cloud-ot", "tls-psk", "wire-mips", "wire-mqtt", "wire-link", "json", "http-tls", "esphome-proxy", "xiaomi-qr"] }
 rcgen = "0.13"
 ring = "0.17"
 rusqlite = { version = "0.32", features = ["bundled"] }
