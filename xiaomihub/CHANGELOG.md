@@ -2,6 +2,14 @@
 
 记录本仓库面向用户的核心功能演进与修复摘要；加载项版本号对应 `xiaomihub/config.yaml` 中的 `version`。
 
+## 0.6.6 - 2026-12-18
+
+### Fixed
+
+- **SIG Mesh `0..100` 百分比刻度亮度兼容 (`ot/ble/mesh_proxy.py`)**：
+  - 为 `MeshDevice` 新增可选 `model` 字段并在 `register_device()` 中记录，对 4 款已抓包实证的 `wy0*` OEM 灯具（`lemesh.light.wy0c09`、`lemesh.light.wy0c15`、`lemesh.light.wy0d02`、`trzn.light.wy0a01`）在 `0x824C`/`0x824E`/`0x825E`/`0x8260` 编解码时直接使用 `0..100` 亮度刻度，避免 16 位值写入后约 6 秒被灯具规整回 `1%`（`0x8278` HSL 保持标准 16 位不变，`0db9877`）。
+  - 补充非回环 `unihome-link` POST 密钥校验测试用例（`245b251`）。
+
 ## 0.6.5 - 2026-12-17
 
 ### Fixed
