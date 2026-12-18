@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.14
+
+- Synced `smarthome-core@d706d0b`:
+  - `tls_psk` ECDHE-PSK / plain-PSK strict negotiation isolation and bracketed IPv6 literal normalization across `tls_psk`, `io_mqtt`, `io_ws`, `io_net`, and `io_hub`.
+  - `io_mqtt` disjoint QoS 2 packet-ID ownership, `CONNACK`-coalesced trailing error handling, graceful `DISCONNECT` flush, and `mqtt_wire` partial decode support.
+- Aligned `xiaomihub-native` add-on manifest, `build.yaml`, and `Dockerfile` versions to `0.9.14` (zero new external crates).
+
 ## 0.9.13
 
 - Synced `smarthome-core@a3050f3`:
