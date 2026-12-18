@@ -2243,6 +2243,80 @@ class Mesh2EnhancementsAndGatewayHardeningTests(unittest.TestCase):
         self.assertEqual(len(gw.ingest_proxy_chunk(bytes([bmp.PROXY_MSG_NETWORK]) + hop1)), 1)
         self.assertEqual(gw.ingest_proxy_chunk(bytes([bmp.PROXY_MSG_NETWORK]) + hop2), [])
 
+    def test_pct_scale_sig_lightness_models(self):
+        gw, node = self._make_mesh_pair()
+        gw.load_format_rules(
+            {
+                "pdid": 13525,
+                "key": ["siid", "piid", "format", "index", "notify"],
+                "value": [
+                    [2, 1, "bool", 0, "8204"],
+                    [2, 2, "uint8", 0, "824E"],
+                    [2, 3, "uint16", 1, "8266"],
+                ],
+                "total": 3,
+            }
+        )
+        gw.load_format_rules(
+            {
+                "pdid": 7700,
+                "key": ["siid", "piid", "format", "index", "notify"],
+                "value": [
+                    [2, 1, "bool", 0, "8204"],
+                    [2, 2, "uint8", 0, "824E"],
+                ],
+                "total": 2,
+            }
+        )
+        dev_pct = gw.register_device(
+            {
+                "did": "wy0c15_1",
+                "mac": "AA:BB:CC:DD:EE:81",
+                "pdid": 13525,
+                "pri_address": 0x0050,
+                "ele_num": 2,
+                "model": "lemesh.light.wy0c15",
+            },
+            now=1.0,
+        )
+        dev_u16 = gw.register_device(
+            {
+                "did": "sig_u16_1",
+                "mac": "AA:BB:CC:DD:EE:82",
+                "pdid": 7700,
+                "pri_address": 0x0060,
+                "ele_num": 1,
+                "model": "yeelink.light.light3",
+            },
+            now=1.0,
+        )
+        assert dev_pct is not None and dev_u16 is not None
+
+        chunks_pct = gw.build_set_property_tx("wy0c15_1", 2, 2, 25, ack=True, mtu=69)
+        self.assertEqual(len(chunks_pct), 1)
+        dec_pct = node.ingest_proxy_chunk(chunks_pct[0])[0]
+        self.assertEqual(dec_pct["opcode"], "824c")
+        self.assertEqual(struct.unpack_from("<H", bytes.fromhex(dec_pct["data_hex"]), 0)[0], 25)
+
+        chunks_u16 = gw.build_set_property_tx("sig_u16_1", 2, 2, 25, ack=True, mtu=69)
+        dec_u16 = node.ingest_proxy_chunk(chunks_u16[0])[0]
+        self.assertEqual(dec_u16["opcode"], "824c")
+        self.assertEqual(struct.unpack_from("<H", bytes.fromhex(dec_u16["data_hex"]), 0)[0], 16384)
+
+        node.uni_address = 0x0050
+        raw_rx_pct = gw.ingest_proxy_chunk(
+            node.build_mesh_access_tx(0x0001, bmp.OP_LIGHTNESS_STATUS + struct.pack("<H", 25), mtu=69)[0]
+        )[0]
+        _, props_pct, _ = gw.resolve_decoded_event(raw_rx_pct, now=2.0, wall_ts=1700000002)
+        self.assertEqual(props_pct[0]["value"], 25)
+
+        node.uni_address = 0x0060
+        raw_rx_u16 = gw.ingest_proxy_chunk(
+            node.build_mesh_access_tx(0x0001, bmp.OP_LIGHTNESS_STATUS + struct.pack("<H", 32768), mtu=69)[0]
+        )[0]
+        _, props_u16, _ = gw.resolve_decoded_event(raw_rx_u16, now=2.1, wall_ts=1700000002)
+        self.assertEqual(props_u16[0]["value"], 50)
+
     def test_registered_suppresses_alternating_unprov_and_inflight_rid_guard(self):
         gw = bg.BleGatewayState(local_did="100000001")
         gw.apply_config({"enabled": True, "mesh_enabled": True, "mesh_prov_enabled": True})

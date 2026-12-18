@@ -488,6 +488,7 @@ class MeshDevice:
     pri_address: int
     ele_num: int = 1
     mesh_type: int = 0  # 0 = Mesh 1.0, 1 = Mesh 2.0
+    model: str = ""
     last_rssi: int = -75
     last_seen: float = 0.0
     last_keepalive: float = 0.0
@@ -562,15 +563,35 @@ def decode_miot_value(fmt: str, raw: bytes) -> object | None:
     return _pc.decode_miot_value(fmt, raw, strict_len=False)
 
 
-def _pct_to_lightness(val: int, fmt: str) -> int:
+_SIG_LIGHTNESS_PCT_MODELS = frozenset({
+    "lemesh.light.wy0c09",
+    "lemesh.light.wy0c15",
+    "lemesh.light.wy0d02",
+    "trzn.light.wy0a01",
+})
+
+
+def _is_pct_sig_lightness_model(model: str) -> bool:
+    """Return True for OEM BLE Mesh light models whose 0x824C/0x824E uses 0..100."""
+    m = (model or "").strip().lower()
+    return m in _SIG_LIGHTNESS_PCT_MODELS
+
+
+def _pct_to_lightness(val: int, fmt: str, *, pct_scale: bool = False) -> int:
     if fmt in ("uint8", ""):
         pct = max(0, min(100, val))
+        if pct_scale:
+            return pct
         return 0 if pct == 0 else max(1, min(65535, int(round(pct * 65535 / 100))))
     return max(0, min(65535, val))
 
 
-def _lightness_to_spec(raw_u16: int, fmt: str) -> int:
+def _lightness_to_spec(raw_u16: int, fmt: str, *, pct_scale: bool = False) -> int:
     if fmt in ("uint8", ""):
+        if pct_scale:
+            if raw_u16 <= 100:
+                return max(0, raw_u16)
+            return max(1, min(100, int(round(raw_u16 * 100 / 65535))))
         return 0 if raw_u16 == 0 else max(1, min(100, int(round(raw_u16 * 100 / 65535))))
     return raw_u16
 
@@ -640,6 +661,7 @@ def encode_property_set(
     tid: int,
     *,
     ack: bool = True,
+    pct_lightness: bool = False,
 ) -> bytes | None:
     """Encode a SIG Mesh or Xiaomi `0x038F` Set PDU for `(siid, piid, value)`."""
     notify = rule.notify.upper() if rule is not None else "C5"
@@ -655,7 +677,7 @@ def encode_property_set(
             return op + _ST_hB_LE.pack(lvl, t)
         if notify == "824E":
             op = OP_LIGHTNESS_SET if ack else OP_LIGHTNESS_SET_UNACK
-            u16 = _pct_to_lightness(int(value), fmt)  # type: ignore[arg-type]
+            u16 = _pct_to_lightness(int(value), fmt, pct_scale=pct_lightness)  # type: ignore[arg-type]
             return op + _ST_HB_LE.pack(u16, t)
         if notify == "8266":
             op = OP_CTL_TEMP_SET if ack else OP_CTL_TEMP_SET_UNACK
@@ -664,7 +686,7 @@ def encode_property_set(
         if notify == "8260":
             op = OP_CTL_SET if ack else OP_CTL_SET_UNACK
             if rule is not None and (rule.piid == 2 or rule.fmt == "uint8"):
-                u16 = _pct_to_lightness(int(value), fmt)  # type: ignore[arg-type]
+                u16 = _pct_to_lightness(int(value), fmt, pct_scale=pct_lightness)  # type: ignore[arg-type]
                 return op + _ST_HHhB_LE.pack(u16, 0xFFFF, 0, t)
             kelvin = max(800, min(20000, int(value)))  # type: ignore[arg-type]
             return op + _ST_HHhB_LE.pack(0xFFFF, kelvin, 0, t)
@@ -946,6 +968,7 @@ class BleMeshProxyState:
             pri = result.get("uni_address")
         ele_num = result.get("ele_num", 1)
         mesh_type = result.get("mesh_type", 0)
+        model = str(result.get("model") or "").strip()
         if not did or not isinstance(pdid, int) or isinstance(pdid, bool):
             return None
         if not isinstance(pri, int) or isinstance(pri, bool) or not (1 <= pri <= 0x7FFF) or self.is_provisioner_address(pri):
@@ -969,6 +992,7 @@ class BleMeshProxyState:
             prev.pri_address = pri
             prev.ele_num = n_ele
             prev.mesh_type = mtype
+            prev.model = model or prev.model
             prev.last_rssi = rval
             prev.last_seen = now
             dev = prev
@@ -987,6 +1011,7 @@ class BleMeshProxyState:
                 pri_address=pri,
                 ele_num=n_ele,
                 mesh_type=mtype,
+                model=model,
                 last_rssi=rval,
                 last_seen=now,
             )
@@ -1201,7 +1226,15 @@ class BleMeshProxyState:
         if dev is None or not self.keys_ready:
             return []
         rule = self.get_rule(dev.pdid, siid, piid)
-        access = encode_property_set(rule, siid, piid, value, self.next_tid(), ack=ack)
+        access = encode_property_set(
+            rule,
+            siid,
+            piid,
+            value,
+            self.next_tid(),
+            ack=ack,
+            pct_lightness=_is_pct_sig_lightness_model(dev.model),
+        )
         if not access:
             return []
         dst = dev.pri_address + (rule.index if rule is not None else 0)
@@ -1345,7 +1378,11 @@ class BleMeshProxyState:
             _emit(
                 rule.siid if rule is not None else (2 + elem_idx),
                 rule.piid if rule is not None else 2,
-                _lightness_to_spec(raw_li, rule.fmt if rule is not None else "uint8"),
+                _lightness_to_spec(
+                    raw_li,
+                    rule.fmt if rule is not None else "uint8",
+                    pct_scale=_is_pct_sig_lightness_model(dev.model),
+                ),
             )
         elif kind == "ctl_temp_status":
             rules = self._get_notify_rules(dev.pdid, elem_idx, "8266") or self._get_notify_rules(
@@ -1386,7 +1423,11 @@ class BleMeshProxyState:
                     if in_trans and "target_lightness" in evt
                     else int(evt.get("present_lightness") or 0)
                 )
-                _emit(r_l.siid, r_l.piid, _lightness_to_spec(raw_li, r_l.fmt))
+                _emit(
+                    r_l.siid,
+                    r_l.piid,
+                    _lightness_to_spec(raw_li, r_l.fmt, pct_scale=_is_pct_sig_lightness_model(dev.model)),
+                )
             if r_t is not None:
                 temp_val = (
                     int(evt["target_temperature"])
