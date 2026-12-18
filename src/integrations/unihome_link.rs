@@ -152,6 +152,7 @@ impl UniHomeLinkHub {
         let mut avail_recs = None;
         {
             let mut g = self.table.write().unwrap_or_else(|e| e.into_inner());
+            let prev_online = g.by_did.get(did).map(|&i| g.devices[i].online).unwrap_or(false);
             let Some((idx, is_new)) = Self::upsert_entry_locked(
                 &mut g,
                 did,
@@ -167,11 +168,10 @@ impl UniHomeLinkHub {
             ) else {
                 return;
             };
-            let was_offline;
+            let was_offline = !prev_online;
             let dev_ref;
             {
                 let dev = &mut g.devices[idx];
-                was_offline = !dev.online;
                 dev.online = true;
                 dev_ref = dev.r#ref;
                 for (siid, piid, val) in props {
@@ -268,13 +268,25 @@ impl UniHomeLinkHub {
                 _ => continue,
             };
             let pdid = d.pdid.parse::<u32>().unwrap_or(0);
+            let db_online = d.online != "0" && d.online != "false";
+            let online = if !db_online && proto == "ble" {
+                g.by_did
+                    .get(&d.did)
+                    .map(|&idx| {
+                        let e = &g.devices[idx];
+                        e.online && (e.rssi.is_some() || !e.props.is_empty())
+                    })
+                    .unwrap_or(false)
+            } else {
+                db_online
+            };
             Self::upsert_entry_locked(
                 &mut g,
                 &d.did,
                 proto,
                 mesh_capable,
                 writable,
-                d.online != "0" && d.online != "false",
+                online,
                 d.room_name,
                 d.urn,
                 pdid,
@@ -289,13 +301,18 @@ impl UniHomeLinkHub {
             if b.did.is_empty() {
                 continue;
             }
+            let online = g
+                .by_did
+                .get(&b.did)
+                .map(|&idx| g.devices[idx].online)
+                .unwrap_or(false);
             Self::upsert_entry_locked(
                 &mut g,
                 &b.did,
                 "ble",
                 false,
                 false,
-                true,
+                online,
                 b.room.clone(),
                 String::new(),
                 b.pdid,
@@ -400,6 +417,7 @@ impl UniHomeLinkHub {
 
         {
             let mut g = self.table.write().unwrap_or_else(|e| e.into_inner());
+            let prev_online = g.by_did.get(did).map(|&i| g.devices[i].online).unwrap_or(false);
             let Some((idx, is_new)) = Self::upsert_entry_locked(
                 &mut g,
                 did,
@@ -415,10 +433,10 @@ impl UniHomeLinkHub {
             ) else {
                 return;
             };
+            let was_offline = !prev_online;
             let dev_ref;
             {
                 let d = &mut g.devices[idx];
-                let was_offline = !d.online;
                 d.online = true;
                 d.rssi = Some(rssi);
                 dev_ref = d.r#ref;
@@ -1235,5 +1253,187 @@ mod tests {
         let props_obj = devs[0]["props"].as_object().unwrap();
         assert_eq!(props_obj.get("90.3").and_then(|v| v.as_i64()), Some(88));
         assert!(!props_obj.contains_key("90.10"));
+    }
+
+    fn drain_avail_frames(rx: &mut broadcast::Receiver<Bytes>) -> Vec<(i64, bool)> {
+        let mut out = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            if let Ok(Some((ft, _, Some(body), _))) = try_decode_frame(&frame, MAX_FRAME) {
+                if ft == FT_AVAIL {
+                    if let Some(items) = body.as_list() {
+                        for item in items {
+                            if let Some(arr) = item.as_list() {
+                                if arr.len() >= 2 {
+                                    if let (Some(r), LinkVal::Bool(on)) = (arr[0].as_i64(), &arr[1]) {
+                                        out.push((r, *on));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn seed_from_store_preserves_offline_ble_status_and_live_heard_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "xiaomihub_unihome_link_seed_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = crate::store::HubStore::open(&dir).expect("open HubStore");
+        store
+            .upsert_device(&crate::store::DeviceRecord {
+                did: "blt.3.off".into(),
+                dev_name: "Offline Sensor".into(),
+                connect_type: "6".into(),
+                pdid: "1371".into(),
+                model: "miaomiaoce.sensor_ht.t2".into(),
+                online: "false".into(),
+                ..Default::default()
+            })
+            .expect("upsert offline");
+        store
+            .upsert_device(&crate::store::DeviceRecord {
+                did: "blt.3.on".into(),
+                dev_name: "Online Sensor".into(),
+                connect_type: "6".into(),
+                pdid: "1371".into(),
+                model: "miaomiaoce.sensor_ht.t2".into(),
+                online: "true".into(),
+                ..Default::default()
+            })
+            .expect("upsert online");
+        store
+            .upsert_device(&crate::store::DeviceRecord {
+                did: "blt.3.reheard".into(),
+                dev_name: "Reheard Sensor".into(),
+                connect_type: "6".into(),
+                pdid: "1371".into(),
+                model: "miaomiaoce.sensor_ht.t2".into(),
+                online: "0".into(),
+                ..Default::default()
+            })
+            .expect("upsert reheard");
+        let keys = crate::store::OfflineKeys {
+            ble_devices: vec![
+                crate::store::OfflineBleKey {
+                    did: "blt.3.off".into(),
+                    pdid: 1371,
+                    name: "Offline Sensor".into(),
+                    model: "miaomiaoce.sensor_ht.t2".into(),
+                    ..Default::default()
+                },
+                crate::store::OfflineBleKey {
+                    did: "blt.3.on".into(),
+                    pdid: 1371,
+                    name: "Online Sensor".into(),
+                    model: "miaomiaoce.sensor_ht.t2".into(),
+                    ..Default::default()
+                },
+                crate::store::OfflineBleKey {
+                    did: "blt.3.keyonly".into(),
+                    pdid: 2038,
+                    name: "KeyOnly Sensor".into(),
+                    model: "yeelink.light.nl1".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        store.save_offline_keys(&keys).expect("save offline keys");
+
+        let hub = UniHomeLinkHub::new();
+        let role = HubRoleState::new(ROLE_PRIMARY);
+        // Simulate live BLE reading already heard before re-seed
+        hub.publish_mibeacon(
+            "blt.3.reheard",
+            1371,
+            -55,
+            &[(SENSOR_SIID, PIID_TEMPERATURE, LinkVal::Float(24.5))],
+        );
+
+        hub.seed_from_store(&store, &role);
+
+        let g = hub.table.read().unwrap();
+        let is_online = |did: &str| g.by_did.get(did).map(|&i| g.devices[i].online);
+        assert_eq!(is_online("blt.3.off"), Some(false));
+        assert_eq!(is_online("blt.3.on"), Some(true));
+        assert_eq!(is_online("blt.3.keyonly"), Some(false));
+        assert_eq!(is_online("blt.3.reheard"), Some(true));
+        drop(g);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_from_offline_broadcasts_ft_avail_once_for_ble_and_mesh() {
+        let dir = std::env::temp_dir().join(format!(
+            "xiaomihub_unihome_link_avail_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = crate::store::HubStore::open(&dir).expect("open HubStore");
+        store
+            .upsert_device(&crate::store::DeviceRecord {
+                did: "blt.3.rec".into(),
+                dev_name: "Recover BLE".into(),
+                connect_type: "6".into(),
+                pdid: "1371".into(),
+                model: "miaomiaoce.sensor_ht.t2".into(),
+                online: "false".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_device(&crate::store::DeviceRecord {
+                did: "mesh.rec.1".into(),
+                dev_name: "Recover Mesh".into(),
+                connect_type: "16".into(),
+                pdid: "100".into(),
+                model: "yeelink.light.mesh1".into(),
+                online: "false".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let hub = UniHomeLinkHub::new();
+        let role = HubRoleState::new(ROLE_PRIMARY);
+        hub.seed_from_store(&store, &role);
+
+        let mut rx = hub.broadcast_tx.subscribe();
+        hub.subscribed_count.store(1, Ordering::Relaxed);
+
+        hub.publish_mibeacon(
+            "blt.3.rec",
+            1371,
+            -60,
+            &[(SENSOR_SIID, PIID_TEMPERATURE, LinkVal::Float(22.0))],
+        );
+        let avail_ble = drain_avail_frames(&mut rx);
+        assert_eq!(avail_ble.len(), 1);
+        assert_eq!(avail_ble[0].1, true);
+
+        // Second packet when already online must not re-emit FT_AVAIL
+        hub.publish_mibeacon(
+            "blt.3.rec",
+            1371,
+            -59,
+            &[(SENSOR_SIID, PIID_TEMPERATURE, LinkVal::Float(22.1))],
+        );
+        assert!(drain_avail_frames(&mut rx).is_empty());
+
+        hub.publish_mesh_props("mesh.rec.1", &[(2, 1, LinkVal::Bool(true))]);
+        let avail_mesh = drain_avail_frames(&mut rx);
+        assert_eq!(avail_mesh.len(), 1);
+        assert_eq!(avail_mesh[0].1, true);
+
+        // Second mesh update when already online must not re-emit FT_AVAIL
+        hub.publish_mesh_props("mesh.rec.1", &[(2, 1, LinkVal::Bool(false))]);
+        assert!(drain_avail_frames(&mut rx).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
