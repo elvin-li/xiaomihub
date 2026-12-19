@@ -209,6 +209,17 @@ impl Default for HealthMonitorConfig {
     }
 }
 
+pub const WIFI_OVERRIDE_MODELS: &[&str] = &[
+    "jdjz.light.grf2",
+    "xiaomi.light.bar2",
+    "xiaomi.light.lamp34",
+];
+
+pub fn is_wifi_override_model(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    WIFI_OVERRIDE_MODELS.contains(&m.as_str())
+}
+
 pub fn classify_power_source(
     model: &str,
     category: &str,
@@ -218,6 +229,14 @@ pub fn classify_power_source(
 ) -> PowerSource {
     let m = model.trim().to_ascii_lowercase();
     let cat = category.trim().to_ascii_lowercase();
+    const MAINS_OCCUPANCY_MODELS: &[&str] = &[
+        "090615.sensor_occupy.mw",
+        "090615.sensor_occupy.xw",
+    ];
+    const MAINS_OCCUPANCY_PREFIXES: &[&str] = &[
+        "linp.sensor_occupy.",
+        "isa.sensor_occupy.",
+    ];
     const EVENT_CATS: &[&str] = &["remote", "button", "knob", "wireless_switch", "doorbell"];
     const EVENT_TOKS: &[&str] = &["wireless_switch", "remote", "button", "knob", "doorbell", ".switch.b"];
     const MAINS_CATS: &[&str] = &[
@@ -237,7 +256,7 @@ pub fn classify_power_source(
         "mesh_gateway",
     ];
     const BAT_CATS: &[&str] = &["sensor", "binary_sensor", "lock"];
-    const BAT_TOKS: &[&str] = &[".sensor_", ".magnet.", ".motion.", ".lock.", "door_lock"];
+    const BAT_TOKS: &[&str] = &[".sensor_", ".magnet.", ".motion.", ".lock.", "door_lock", "cateye"];
 
     if is_event_only || EVENT_CATS.contains(&cat.as_str()) {
         return PowerSource::EventOnly;
@@ -245,7 +264,13 @@ pub fn classify_power_source(
     if EVENT_TOKS.iter().any(|t| m.contains(t)) && !MAINS_CATS.contains(&cat.as_str()) {
         return PowerSource::EventOnly;
     }
+    if MAINS_OCCUPANCY_MODELS.contains(&m.as_str())
+        || MAINS_OCCUPANCY_PREFIXES.iter().any(|p| m.starts_with(p))
+    {
+        return PowerSource::Mains;
+    }
     if BAT_CATS.contains(&cat.as_str())
+        || m.starts_with("lock.")
         || (BAT_TOKS.iter().any(|t| m.contains(t)) && !MAINS_TOKS.iter().any(|t| m.contains(t)))
     {
         return PowerSource::Battery;
@@ -899,6 +924,15 @@ impl MeshHealthTracker {
     pub fn has_active_devices(&self) -> bool {
         self.records.values().any(|r| !r.power_source.is_passive_only())
     }
+
+    pub fn is_device_offline_authoritative(&self, did: &str, proxy_up: bool) -> bool {
+        if !proxy_up || did.starts_with("blt.") {
+            return false;
+        }
+        self.records
+            .get(did)
+            .is_some_and(|rec| rec.state == HealthState::Offline && !rec.power_source.is_passive_only())
+    }
 }
 
 #[cfg(test)]
@@ -1017,5 +1051,47 @@ mod tests {
         // Trusted frame restores Online immediately.
         assert!(!tracker.record_seen("l1", TrafficSource::PassivePropEvent, t0 + Duration::from_secs(3), None, None, Some((2, 1))));
         assert_eq!(tracker.records["l1"].state, HealthState::Online);
+    }
+
+    #[test]
+    fn wifi_override_and_mains_occupancy_classification() {
+        assert!(is_wifi_override_model("jdjz.light.grf2"));
+        assert!(is_wifi_override_model("xiaomi.light.bar2"));
+        assert!(is_wifi_override_model("XIAOMI.LIGHT.LAMP34"));
+        assert!(!is_wifi_override_model("lemesh.light.wy0c15"));
+
+        assert_eq!(
+            classify_power_source("090615.sensor_occupy.mw", "sensor", false, false, false),
+            PowerSource::Mains
+        );
+        assert_eq!(
+            classify_power_source("linp.sensor_occupy.hb01", "sensor", false, false, false),
+            PowerSource::Mains
+        );
+        assert_eq!(
+            classify_power_source("lock.foo.v1", "", true, false, false),
+            PowerSource::Battery
+        );
+        assert_eq!(
+            classify_power_source("madv.cateye.1", "", true, false, false),
+            PowerSource::Battery
+        );
+    }
+
+    #[test]
+    fn offline_authoritative_requires_active_proxy_and_non_passive_offline() {
+        let mut cfg = HealthMonitorConfig::default();
+        cfg.startup_grace_min_s = 0.0;
+        cfg.probe_max_retries = 1;
+        let t0 = Instant::now();
+        let mut tracker = MeshHealthTracker::new(cfg);
+        tracker.register("l1", PowerSource::Mains, t0, false);
+        tracker.register("b1", PowerSource::Battery, t0, false);
+        tracker.register("blt.3.abc", PowerSource::Mains, t0, false);
+
+        assert!(!tracker.is_device_offline_authoritative("l1", false));
+        assert!(tracker.is_device_offline_authoritative("l1", true));
+        assert!(!tracker.is_device_offline_authoritative("b1", true));
+        assert!(!tracker.is_device_offline_authoritative("blt.3.abc", true));
     }
 }

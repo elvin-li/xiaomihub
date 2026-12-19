@@ -4,8 +4,8 @@ use crate::ble::esphome::{
     EsphomeGattConn, EsphomeProxyPool, AD_UUID_MESH_BEACON, AD_UUID_MESH_MESSAGE,
 };
 use crate::ble::mesh_health::{
-    classify_power_source, HealthMonitorConfig, LifeguardObserver, MeshHealthTracker,
-    PowerSource, ProbeOutcome, TrafficSource,
+    classify_power_source, is_wifi_override_model, HealthMonitorConfig, LifeguardObserver,
+    MeshHealthTracker, PowerSource, ProbeOutcome, TrafficSource,
 };
 use crate::ble::{BleStats, MeshSeqStore};
 use crate::bus::MipsBus;
@@ -241,7 +241,11 @@ impl MeshDeviceIndex {
                     .unwrap_or("")
                     .trim()
                     .to_string();
-                if !did.is_empty() && uni > 0 {
+                if !did.is_empty()
+                    && uni > 0
+                    && !did.starts_with("blt.")
+                    && !is_wifi_override_model(&model)
+                {
                     idx.by_unicast.insert(uni, did.clone());
                     idx.by_did.insert(
                         did.clone(),
@@ -469,6 +473,9 @@ pub async fn run_mesh_proxy_manager(
     let mut last_probe_sent: Option<Instant> = None;
     let init_now = Instant::now();
     for entry in dev_index.by_did.values() {
+        if entry.unicast == 0 || entry.did.starts_with("blt.") {
+            continue;
+        }
         if !entry.mac.is_empty() {
             mac_to_did.insert(entry.mac.clone(), entry.did.clone());
         }
@@ -753,13 +760,19 @@ pub async fn run_mesh_proxy_manager(
                             pver,
                             now,
                         ) {
-                            link_hub.set_device_availability(&pd, false);
+                            if health_tracker.is_device_offline_authoritative(&pd, proxy_up)
+                                && dev_index.by_did.get(&pd).is_some_and(|e| e.unicast > 0)
+                            {
+                                link_hub.set_device_availability(&pd, false);
+                            }
                         }
                     }
                 }
                 let (due_probes, newly_offline) = health_tracker.evaluate_due(now);
                 for off_did in newly_offline {
-                    link_hub.set_device_availability(&off_did, false);
+                    if dev_index.by_did.get(&off_did).is_some_and(|e| e.unicast > 0) {
+                        link_hub.set_device_availability(&off_did, false);
+                    }
                 }
                 if active_probe.is_none()
                     && proxy_up
@@ -1236,6 +1249,32 @@ mod tests {
 
         tok.cancel();
         let _ = mgr.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn device_index_skips_zero_unicast_blt_and_wifi_overrides() {
+        let dir = std::env::temp_dir().join(format!("xh_mesh_idx_filter_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("local")).unwrap();
+        let okeys_json = json!({
+            "mesh_devices": [
+                { "did": "mesh_ok", "mac": "AA:BB:CC:00:00:01", "pri_address": 16, "model": "lemesh.light.wy0c15" },
+                { "did": "mesh_zero", "mac": "AA:BB:CC:00:00:02", "pri_address": 0, "model": "lemesh.light.wy0c15" },
+                { "did": "blt.3.skip", "mac": "AA:BB:CC:00:00:03", "pri_address": 17, "model": "miaomiaoce.sensor_ht.t2" },
+                { "did": "wifi_1", "mac": "AA:BB:CC:00:00:04", "pri_address": 18, "model": "jdjz.light.grf2" },
+                { "did": "wifi_2", "mac": "AA:BB:CC:00:00:05", "pri_address": 19, "model": "xiaomi.light.lamp34" }
+            ]
+        });
+        std::fs::write(dir.join("local/offline-keys.json"), okeys_json.to_string()).unwrap();
+        let store = HubStore::open(&dir).unwrap();
+        let idx = MeshDeviceIndex::load(&store);
+        assert_eq!(idx.by_did.len(), 1);
+        assert!(idx.by_did.contains_key("mesh_ok"));
+        assert!(!idx.by_did.contains_key("mesh_zero"));
+        assert!(!idx.by_did.contains_key("blt.3.skip"));
+        assert!(!idx.by_did.contains_key("wifi_1"));
+        assert!(!idx.by_did.contains_key("wifi_2"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
