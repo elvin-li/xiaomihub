@@ -330,28 +330,20 @@ async fn run_ots_session(
                         if let Some(method) = v.get("method").and_then(|x| x.as_str()) {
                             let topic = format!("local/ot/rpcDown/{method}");
                             bus.publish(&topic, payload.clone());
-                            let result_val = match method {
-                                "miIO.info" | "_otc.info" => json!({
-                                    "life": 600,
-                                    "cfg_time": 0,
-                                    "token": token,
-                                    "mac": mac,
-                                    "fw_ver": env!("CARGO_PKG_VERSION"),
-                                    "hw_ver": hw,
-                                    "model": model,
-                                    "netif": { "localIp": lan_ip.to_string(), "mask": "255.255.255.0" }
-                                }),
-                                "local.status" => json!([{
-                                    "role": role_state.role_name(),
-                                    "model": model,
-                                    "did": did.to_string()
-                                }]),
-                                _ => json!(["ok"]),
-                            };
-                            let ack = serde_json::to_vec(&json!({
-                                "id": v.get("id").cloned().unwrap_or(json!(pkt_seq)),
-                                "result": result_val
-                            }))?;
+                            let resp = build_miio_rpc_response(
+                                &v,
+                                method,
+                                json!(pkt_seq),
+                                did,
+                                model,
+                                token,
+                                mac,
+                                hw,
+                                lan_ip,
+                                Some(role_state.role_name()),
+                                false,
+                            );
+                            let ack = serde_json::to_vec(&resp)?;
                             let ack_frame = encode_ots_frame(pkt_seq, OTS_MSG_RPC_ACK, &ack)?;
                             if !ots_write_timed(&mut sess, &ack_frame, &cancel).await? {
                                 let _ = tokio::time::timeout(Duration::from_millis(500), sess.close()).await;
@@ -560,18 +552,20 @@ pub async fn run_otu_session(
                         }
                         if let Some(method) = v.get("method").and_then(|x| x.as_str()) {
                             bus.publish(&format!("local/ot/rpcDown/{method}"), pt.clone());
-                            let ack = serde_json::to_vec(&json!({
-                                "id": v.get("id").cloned().unwrap_or(json!(1)),
-                                "result": match method {
-                                    "miIO.info" | "_otc.info" => json!({
-                                        "model": model,
-                                        "fw_ver": env!("CARGO_PKG_VERSION"),
-                                        "netif": { "localIp": lan_ip.to_string() }
-                                    }),
-                                    "local.status" => json!([{"role": role_state.role_name(), "did": did.to_string()}]),
-                                    _ => json!(["ok"]),
-                                }
-                            }))?;
+                            let resp = build_miio_rpc_response(
+                                &v,
+                                method,
+                                json!(1),
+                                did,
+                                model,
+                                "",
+                                mac,
+                                hw,
+                                lan_ip,
+                                Some(role_state.role_name()),
+                                false,
+                            );
+                            let ack = serde_json::to_vec(&resp)?;
                             if let Ok(wire) = encode_miio_udp_packet(did32, pkt_stamp, &tok_key, &ack) {
                                 let _ = sock.send(&wire).await;
                             }
@@ -583,6 +577,90 @@ pub async fn run_otu_session(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_miio_rpc_response(
+    req: &Value,
+    method: &str,
+    fallback_id: Value,
+    did: u64,
+    model: &str,
+    token: &str,
+    mac: &str,
+    hw: &str,
+    lan_ip: Ipv4Addr,
+    role_name: Option<&str>,
+    lan_mode: bool,
+) -> Value {
+    let id = req.get("id").cloned().unwrap_or(fallback_id);
+    let result_val = match method {
+        "miIO.info" | "_otc.info" => {
+            let mut info = json!({
+                "life": 600,
+                "cfg_time": 0,
+                "fw_ver": env!("CARGO_PKG_VERSION"),
+                "model": model,
+                "netif": { "localIp": lan_ip.to_string(), "mask": "255.255.255.0" }
+            });
+            if !token.is_empty() {
+                info["token"] = json!(token);
+            }
+            if !mac.is_empty() {
+                info["mac"] = json!(mac);
+            }
+            if !hw.is_empty() {
+                info["hw_ver"] = json!(hw);
+            }
+            info
+        }
+        "local.status" => json!([{
+            "role": role_name.unwrap_or("secondary"),
+            "model": model,
+            "did": did.to_string()
+        }]),
+        "get_properties" | "set_properties" => {
+            let did_s = did.to_string();
+            let items: Vec<Value> = req
+                .get("params")
+                .and_then(|p| p.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|item| {
+                            json!({
+                                "did": item.get("did").cloned().unwrap_or_else(|| json!(did_s)),
+                                "siid": item.get("siid").cloned().unwrap_or(json!(0)),
+                                "piid": item.get("piid").cloned().unwrap_or(json!(0)),
+                                "code": -4001
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Value::Array(items)
+        }
+        "action" => {
+            let params = req.get("params");
+            json!({
+                "did": params.and_then(|p| p.get("did")).cloned().unwrap_or_else(|| json!(did.to_string())),
+                "siid": params.and_then(|p| p.get("siid")).cloned().unwrap_or(json!(0)),
+                "aiid": params.and_then(|p| p.get("aiid")).cloned().unwrap_or(json!(0)),
+                "code": -4001,
+                "out": []
+            })
+        }
+        _ if lan_mode => {
+            return json!({
+                "id": id,
+                "error": { "code": -32601, "message": "Method not found" }
+            });
+        }
+        _ => json!(["ok"]),
+    };
+    json!({
+        "id": id,
+        "result": result_val
+    })
+}
+
 async fn run_lan_miio_udp(
     port: u16,
     did_str: String,
@@ -592,9 +670,22 @@ async fn run_lan_miio_udp(
     cancel: CancellationToken,
 ) -> Result<()> {
     let sock = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))).await?;
-    let mut buf = [0u8; 2048];
-    let did: u32 = did_str.trim().parse::<u64>().unwrap_or(0) as u32;
+    let did: u64 = did_str.trim().parse::<u64>().unwrap_or(0);
     let tok = parse_key16(&token_str).unwrap_or([0xffu8; 16]);
+    serve_lan_miio_sock(sock, did, tok, token_str, model, lan_ip, cancel).await
+}
+
+async fn serve_lan_miio_sock(
+    sock: UdpSocket,
+    did: u64,
+    tok: [u8; 16],
+    token_str: String,
+    model: String,
+    lan_ip: Ipv4Addr,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let mut buf = [0u8; 2048];
+    let did32 = did as u32;
 
     loop {
         tokio::select! {
@@ -611,22 +702,29 @@ async fn run_lan_miio_udp(
                     reply[0..2].copy_from_slice(&0x2131u16.to_be_bytes());
                     reply[2..4].copy_from_slice(&32u16.to_be_bytes());
                     reply[4..8].copy_from_slice(&0u32.to_be_bytes());
-                    reply[8..12].copy_from_slice(&did.to_be_bytes());
+                    reply[8..12].copy_from_slice(&did32.to_be_bytes());
                     reply[12..16].copy_from_slice(&stamp.to_be_bytes());
                     let _ = sock.send_to(&reply, peer).await;
                 } else if let Ok((_, _, Some(pt))) = decode_miio_udp_packet(&buf[..n], &tok) {
                     if let Ok(req) = serde_json::from_slice::<Value>(&pt) {
-                        if req.get("method").and_then(|v| v.as_str()) == Some("miIO.info") {
-                            let resp = serde_json::to_vec(&json!({
-                                "id": req.get("id").cloned().unwrap_or(json!(1)),
-                                "result": {
-                                    "model": model,
-                                    "netif": { "localIp": lan_ip.to_string() },
-                                    "fw_ver": env!("CARGO_PKG_VERSION")
+                        if let Some(method) = req.get("method").and_then(|v| v.as_str()) {
+                            let resp_val = build_miio_rpc_response(
+                                &req,
+                                method,
+                                json!(1),
+                                did,
+                                &model,
+                                &token_str,
+                                "",
+                                "",
+                                lan_ip,
+                                None,
+                                true,
+                            );
+                            if let Ok(resp) = serde_json::to_vec(&resp_val) {
+                                if let Ok(wire) = encode_miio_udp_packet(did32, stamp, &tok, &resp) {
+                                    let _ = sock.send_to(&wire, peer).await;
                                 }
-                            }))?;
-                            if let Ok(wire) = encode_miio_udp_packet(did, stamp, &tok, &resp) {
-                                let _ = sock.send_to(&wire, peer).await;
                             }
                         }
                     }
@@ -789,5 +887,93 @@ mod tests {
         assert!(!role.cloud_connected.load(Ordering::Relaxed));
         assert!(status_rx.try_recv().is_err());
         srv_task.await.unwrap();
+    }
+
+    #[test]
+    fn miio_rpc_response_handles_get_set_action_and_unknown_methods() {
+        let ip = Ipv4Addr::new(192, 168, 1, 206);
+        let get_req = json!({
+            "id": 11,
+            "method": "get_properties",
+            "params": [
+                { "did": "729061043", "siid": 2, "piid": 1 },
+                { "siid": 5, "piid": 1 }
+            ]
+        });
+        let get_resp = build_miio_rpc_response(&get_req, "get_properties", json!(1), 729061043, "xiaomi.router.rd08", "", "", "", ip, None, true);
+        assert_eq!(get_resp["id"], 11);
+        assert_eq!(get_resp["result"][0], json!({ "did": "729061043", "siid": 2, "piid": 1, "code": -4001 }));
+        assert_eq!(get_resp["result"][1], json!({ "did": "729061043", "siid": 5, "piid": 1, "code": -4001 }));
+
+        let set_req = json!({
+            "id": 12,
+            "method": "set_properties",
+            "params": [{ "did": "729061043", "siid": 5, "piid": 1, "value": true }]
+        });
+        let set_resp = build_miio_rpc_response(&set_req, "set_properties", json!(1), 729061043, "xiaomi.router.rd08", "", "", "", ip, None, true);
+        assert_eq!(set_resp["id"], 12);
+        assert_eq!(set_resp["result"][0]["code"], -4001);
+
+        let act_req = json!({
+            "id": 13,
+            "method": "action",
+            "params": { "did": "729061043", "siid": 7, "aiid": 1, "in": [] }
+        });
+        let act_resp = build_miio_rpc_response(&act_req, "action", json!(1), 729061043, "xiaomi.router.rd08", "", "", "", ip, None, true);
+        assert_eq!(act_resp["result"], json!({ "did": "729061043", "siid": 7, "aiid": 1, "code": -4001, "out": [] }));
+
+        let info_req = json!({ "id": 14, "method": "miIO.info", "params": [] });
+        let info_resp = build_miio_rpc_response(&info_req, "miIO.info", json!(1), 729061043, "xiaomi.router.rd08", "abc", "aa:bb", "RD08", ip, None, true);
+        assert_eq!(info_resp["result"]["model"], "xiaomi.router.rd08");
+        assert_eq!(info_resp["result"]["token"], "abc");
+        assert_eq!(info_resp["result"]["netif"]["localIp"], "192.168.1.206");
+
+        let unk_req = json!({ "id": 15, "method": "unknown.cmd", "params": [] });
+        let unk_lan = build_miio_rpc_response(&unk_req, "unknown.cmd", json!(1), 729061043, "xiaomi.router.rd08", "", "", "", ip, None, true);
+        assert_eq!(unk_lan["error"]["code"], -32601);
+        let unk_ot = build_miio_rpc_response(&unk_req, "unknown.cmd", json!(1), 729061043, "xiaomi.router.rd08", "", "", "", ip, None, false);
+        assert_eq!(unk_ot["result"], json!(["ok"]));
+    }
+
+    #[tokio::test]
+    async fn miio_lan_udp_replies_to_get_properties() {
+        let tok = *b"0123456789abcdef";
+        let tok_hex = "30313233343536373839616263646566".to_string();
+        let srv_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv_sock.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let srv_task = tokio::spawn(serve_lan_miio_sock(
+            srv_sock,
+            729061043,
+            tok,
+            tok_hex,
+            "xiaomi.router.rd08".into(),
+            Ipv4Addr::new(192, 168, 1, 206),
+            cancel.clone(),
+        ));
+
+        let cli = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let req = serde_json::to_vec(&json!({
+            "id": 42,
+            "method": "get_properties",
+            "params": [{ "did": "729061043", "siid": 2, "piid": 1 }]
+        }))
+        .unwrap();
+        let pkt = encode_miio_udp_packet(729061043, 1700000123, &tok, &req).unwrap();
+        cli.send_to(&pkt, srv_addr).await.unwrap();
+
+        let mut buf = [0u8; 2048];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), cli.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, _, pt) = decode_miio_udp_packet(&buf[..n], &tok).unwrap();
+        let resp: Value = serde_json::from_slice(&pt.unwrap()).unwrap();
+        assert_eq!(resp["id"], 42);
+        assert_eq!(resp["result"][0]["did"], "729061043");
+        assert_eq!(resp["result"][0]["code"], -4001);
+
+        cancel.cancel();
+        let _ = srv_task.await;
     }
 }
