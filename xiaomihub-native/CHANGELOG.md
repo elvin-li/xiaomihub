@@ -1,11 +1,24 @@
-# Changelog
+# Changelog / 更新日志
 
-## 0.9.14
+Release history for **XiaomiHub Native (`native` default branch, single-binary Rust)**. Bilingual entries (English first) from `0.9.14`.
 
-- Synced `smarthome-core@d706d0b`:
-  - `tls_psk` ECDHE-PSK / plain-PSK strict negotiation isolation and bracketed IPv6 literal normalization across `tls_psk`, `io_mqtt`, `io_ws`, `io_net`, and `io_hub`.
+**XiaomiHub Native（`native` 默认主分支，单文件 Rust 原生版）**更新日志。
+
+## 0.9.14 - 2026-12-19
+
+### Added & Changed / 新增与变更
+
+- **Phase-2 Lifeguard three-state BLE Mesh health monitor (`src/ble/mesh_health.rs`, `038ebde`)** / **移植 Phase-2 Lifeguard 三态健康监测至原生 Rust**：
+  - Power-aware classification (`Mains`, `Battery`, `Sleepy`, `EventOnly`, `Unknown`), `Online`/`Suspect`/`Offline` state machine, adaptive EMA/p75 silence & p90 RTT probe timeouts, circuit breaker, canary checks, learned probe verification, and Hardwired vs. Flex switch (`灵动开关`) supply bindings.
+- **Canonical Docker & HAOS packages switched to Native Rust (`01cd735`)** / **主线 Docker 与 HAOS 应用统一切换为原生 Rust**：
+  - Both `xiaomihub` and `xiaomihub_native` (`0.9.14`) and `ghcr.io/elvin-li/xiaomihub:latest` (`amd64`/`arm64`/`armv7`) now deploy the single-binary Rust runtime (~14 MB RAM, zero Python / `qemu-arm`).
+- **UniHome Link offline seed status fix (`945517b`)** / **修复 UniHome Link 离线种子状态与恢复通知**：
+  - Preserved offline BLE status on initial seed and emitted `avail` cleanly on recovery.
+- **Synced `smarthome-core@d706d0b` (`b57c5dd`)**:
+  - `tls_psk` ECDHE-PSK / plain-PSK strict negotiation isolation and bracketed IPv6 normalization across `tls_psk`, `io_mqtt`, `io_ws`, `io_net`, and `io_hub`.
   - `io_mqtt` disjoint QoS 2 packet-ID ownership, `CONNACK`-coalesced trailing error handling, graceful `DISCONNECT` flush, and `mqtt_wire` partial decode support.
-- Aligned `xiaomihub-native` add-on manifest, `build.yaml`, and `Dockerfile` versions to `0.9.14` (zero new external crates).
+- **Documentation & HAOS Translations / 文档与翻译补全**：
+  - Upgraded `native` branch docs to English-first bilingual parity (`README.md`, `README_ZH.md`, `docs/{INSTALL,TUTORIAL,FAQ}.md`, bilingual SVGs, `xiaomihub/DOCS.md`, `xiaomihub-native/DOCS.md`) and synced `xiaomihub/translations/{en,zh-Hans}.yaml` to the 21-option Native Rust schema.
 
 ## 0.9.13
 
@@ -17,6 +30,12 @@
   - `cloud_rc4` empty `signed_nonce` guard & base64 ASCII whitespace tolerance, `mqtt_wire` truncated `CONNACK` guard, and `Rc4Keystream::apply_advance`.
 - Made `PIID_ACTION` (`(SENSOR_SIID, PIID_ACTION)` = `(90, 10)`) live-only in `unihome_link::publish_mibeacon` so stateless button/action events are never stored in `d.props` or replayed on reconnect snapshots.
 - Aligned `xiaomihub-native` add-on manifest, `build.yaml`, and `Dockerfile` versions to `0.9.13`.
+
+## 0.9.10 – 0.9.12
+
+- **0.9.12**: Low-RAM SQLite / Mesh SEQ hardening, removed runtime `unwrap`/`expect`, pinned `smarthome-core@0479a34`.
+- **0.9.11**: Synced `smarthome-core@af16954` with `esphome-proxy` fixes; CI marks `native-v*` releases as latest.
+- **0.9.10**: Wave 2 P0 safety and P1 stability/security fixes; synced `smarthome-core@a58049d`.
 
 ## 0.9.9
 
@@ -37,5 +56,5 @@
 - Upgraded core crate (`smarthome-core@f04b780`) with ARMv8 hardware-accelerated AES decryption (`aes_armv8` / `polyval_armv8`, ~10x speedup on ARMv8/ARM64), single-pass AES-CCM, zero-copy MiBeacon decoding, and `zlib-rs`.
 - Stage 2D runtime optimizations: event-driven idle wakeup elimination, BLE pre-decrypt deduplication, O(1) internal bus dispatch, SQLite WAL/transaction tuning, and ~13% smaller release binary (~4.6 MB).
 - Added official Home Assistant OS App (`xiaomihub_native`) with native `/data/options.json` overlay support (`--haos-options`).
-- Restored HAOS App Store `repository.yaml` and dual app manifests on the default `native` branch (`xiaomihub` container edition + `xiaomihub-native` single-binary Rust edition) compliant with Home Assistant 2026+ schemas.
+- Restored HAOS App Store `repository.yaml` and dual app manifests on the default `native` branch (`xiaomihub` + `xiaomihub_native`) compliant with Home Assistant 2026+ schemas.
 - Automated multi-arch (`amd64` / `aarch64`) GHCR image publishing alongside binary release archives.

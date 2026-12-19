@@ -1,46 +1,64 @@
 configuration:
   lan_ip:
     name: "Host LAN IP"
-    description: "Leave empty to auto-detect the host IPv4 address; set it on multi-NIC hosts. An invalid address is treated as empty."
+    description: "Leave empty to auto-detect the primary IPv4 address."
   production_host:
-    name: "Primary Router / CAP IP"
-    description: "Fallback address used before mDNS finds the live primary hub, or for WHC Mesh; empty or invalid falls back to 192.168.1.1."
+    name: "Primary Hub LAN IP"
+    description: "Fallback LAN IP for the production router when mDNS discovery is not ready."
   production_did:
     name: "Production Router DID Guard"
-    description: "Optional, 4-16 digits. DID of your live primary router; the identity panel refuses to import it."
+    description: "Optional DID of your active primary router to prevent accidental import."
   miwifi_hostname:
     name: "MiWiFi mDNS Hostname"
-    description: "Own mDNS hostname: letters, digits and hyphens, up to 63 characters, not starting with XiaoQiang; otherwise the default is used."
+    description: "Unique hostname advertised over mDNS (must not start with XiaoQiang)."
+  offline_floor:
+    name: "Hard Offline Mode"
+    description: "Block all outbound non-loopback cloud connections."
+  luci_port:
+    name: "Web Console Port"
+    description: "Management UI and identity console port (default 18088)."
   geek_ui_port:
     name: "Geek UI Port"
-    description: "Port of the built-in Geek UI automation panel at http://<HAOS-IP>:<port>/ (default 18086; 0 turns it off)."
-  luci_port:
-    name: "Management Console & LuCI Port (Web UI)"
-    description: "Primary Web UI and two-path onboarding console at http://<HAOS-IP>:<port>/identity (default 18088, range 1-65535)."
+    description: "Geek automation UI port (default 18086; 0 disables listener)."
+  unihome_link_port:
+    name: "UniHome Link v1 Port"
+    description: "Binary link protocol TCP port (default 18089; 0 disables TCP)."
   mqtt_lan_port:
-    name: "Central MQTT TLS Splice Port"
-    description: "Forwards connections on this port to the auto-negotiated primary hub :18883 (default 18883; 0 turns it off)."
-  enable_secondary:
-    name: "Enable Secondary Hub Mode"
-    description: "Connect over mTLS to the live primary hub as a backup hub. The official election decides the roles: it takes over only when it can no longer see the primary hub on the LAN (the primary is off, or this box lost its own network), and hands back when that hub returns."
-  enable_mdns_auto_negotiate:
-    name: "Enable mDNS Auto-Negotiation"
-    description: "Listen for _miot-central._tcp.local. and track the current primary hub."
-  enable_miwifi_mdns:
-    name: "Enable MiWiFi mDNS Responder"
-    description: "Advertise only your own MiWiFi hostname, never a competing _miot-central._tcp service."
-  enable_miio_udp:
-    name: "Enable miIO UDP 54321 Discovery"
-    description: "Answer local miIO discovery probes on UDP 54321 so the app can find this node."
-  enable_mqtt_splice:
-    name: "Enable LAN MQTT TLS Splice"
-    description: "Forward mqtt_lan_port to the primary hub; turning it off is the same as mqtt_lan_port 0."
-  enable_mesh_re:
-    name: "Enable WHC Mesh RE Plane (Advanced)"
-    description: "Joining changes the live WHC Mesh; enable only with a dedicated spare identity and WHC Mesh know-how."
+    name: "Central mTLS MQTT Port"
+    description: "Central hub mTLS sync/broker port (default 18883)."
   enable_cloud_ot:
-    name: "Enable Vendor Cloud OT (Bring Your Own miio_client)"
-    description: "Requires your own arch-matched miio_client at /share/xiaomihub/miio_client."
+    name: "Enable Native Cloud OT"
+    description: "Native TLS-PSK Cloud OT client + local :54321 discovery."
+  enable_secondary:
+    name: "Enable Standby Secondary Sync"
+    description: "Real-time mTLS hotDataSync v3.4 and fileSync receiver."
+  enable_primary_failover:
+    name: "Enable Automatic Primary Failover"
+    description: "Promote automatically if the primary hub goes offline, and abdicate on recovery."
+  enable_primary_automation:
+    name: "Enable Local DAG Automation"
+    description: "Run synced .jsonz automation graphs locally when acting as Primary."
   enable_ble_gateway:
-    name: "Enable MiBeacon BLE Broadcast Gateway (Optional)"
-    description: "Passively scan 0xFE95 MiBeacon advertisements and report them via Cloud OT (enable Cloud OT too)."
+    name: "Enable MiBeacon BLE Gateway"
+    description: "Decrypt 0xFE95 MiBeacon v2-v5 broadcasts locally."
+  enable_ble_mesh:
+    name: "Enable BLE Mesh Proxy & Control"
+    description: "Active Xiaomi 0x038F / SIG Mesh control and 0xFE95 RDT provisioning."
+  enable_esphome_proxies:
+    name: "Enable ESPHome Proxy Pool"
+    description: "Connect to up to 16 ESPHome :6053 Bluetooth proxies."
+  enable_host_ble:
+    name: "Enable Host Bluetooth Adapter"
+    description: "Use local BlueZ HCI adapter (requires host Bluetooth permissions)."
+  enable_unihome_link:
+    name: "Enable UniHome Link v1"
+    description: "Sub-ms binary telemetry stream for UniHome."
+  enable_ha_mqtt:
+    name: "Enable HA MQTT Discovery"
+    description: "Publish BLE/Mesh entities to Home Assistant MQTT."
+  enable_geek_ui:
+    name: "Enable Geek Web UI"
+    description: "Local Geek automation proxy, cache, and passcode lookup."
+  ble_mode:
+    name: "BLE Mesh Write Arbitration Mode"
+    description: "auto (readonly while standby), central_slave, or parallel."

@@ -1,6 +1,28 @@
-# Changelog
+# Changelog / 更新日志
 
-记录本仓库面向用户的核心功能演进与修复摘要；加载项版本号对应 `xiaomihub/config.yaml` 中的 `version`。
+Starting with **`0.9.14`**, the canonical `xiaomihub` HAOS App and Docker image (`ghcr.io/elvin-li/xiaomihub:latest`) run the **single-binary Native Rust** edition from the default `native` branch. Earlier entries (`0.6.4`–`0.2.0`) document the legacy Python container edition preserved on `main`.
+
+自 **`0.9.14`** 起，主线 `xiaomihub` HAOS 应用与 Docker 镜像已统一切换为 **`native` 默认主分支的单文件 Rust 原生版**；下方 `0.6.4`–`0.2.0` 为历史 Python 容器版记录（归档于 `main` 分支）。
+
+## 0.9.14 - 2026-12-19
+
+### Changed & Added / 重大切换与新增
+
+- **Canonical `xiaomihub` switched to Native Rust (`01cd735`)** / **主线镜像切换为原生 Rust 单文件版**：
+  - `xiaomihub` now ships the identical `0.9.14` Native Rust image (~14 MB RAM, ~4.6 MB binary, zero Python / `qemu-arm` / proprietary files) across `aarch64`, `amd64`, and `armv7`.
+  - Automatically migrates unset fields from legacy `identity/current/*`, `basegw_state.json`, and `unihome-link.json`.
+  - Synced `xiaomihub/translations/{en,zh-Hans}.yaml` to all 21 Native Rust configuration options.
+- **Phase-2 Lifeguard three-state BLE Mesh health monitor (`038ebde`)** / **Phase-2 Lifeguard 三态健康监测**：
+  - Power-aware `Mains`/`Battery`/`Sleepy`/`EventOnly` classification, `Online`/`Suspect`/`Offline`, adaptive EMA/p90 timeouts, circuit breaker, canary checks, and Flex switch bindings.
+- **UniHome Link & `smarthome-core@d706d0b` (`945517b`, `b57c5dd`)**:
+  - Preserved offline BLE status on seed and emitted `avail` on recovery; `PIID_ACTION (90,10)` live-only (no button replay on reconnect).
+  - Strict `tls_psk` ECDHE-PSK / plain-PSK isolation, IPv6 normalization, and `io_mqtt` QoS 2 / `CONNACK` / `DISCONNECT` hardening.
+
+> See [xiaomihub-native/CHANGELOG.md](../xiaomihub-native/CHANGELOG.md) for `0.9.7`–`0.9.13` Native Rust release notes.
+
+---
+
+### Legacy Python Container Edition History (`main` branch)
 
 ## 0.6.4 - 2026-12-15
 

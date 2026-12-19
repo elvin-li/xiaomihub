@@ -1,7 +1,7 @@
 name: "XiaomiHub (小米中枢备网关 · 原生 Rust 版)"
 version: "0.9.14"
 slug: "xiaomihub"
-description: "超轻量单文件原生 Rust 小米中枢备网关（约 14MB 内存）：主备实时同步、故障升主、本地自动化、BLE/Mesh 2.0、ESPHome 代理池、UniHome Link 与极客版"
+description: "Ultra-lean single-binary Rust Xiaomi Central Hub standby, failover & local BLE/Mesh 2.0 gateway (~14 MB RAM, zero Python/qemu-arm, ESP32 proxies, DAG automation, MQTT & UniHome Link) · 原生 Rust 小米中枢备网关"
 url: "https://github.com/elvin-li/xiaomihub"
 arch:
   - aarch64
