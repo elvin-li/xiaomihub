@@ -4,6 +4,7 @@
 pub use protocols_core::esphome_proxy as esphome;
 pub mod linux_hci;
 pub mod macos_cb;
+pub mod mesh_health;
 pub mod mesh_proxy;
 pub mod mibeacon;
 

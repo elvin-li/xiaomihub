@@ -141,6 +141,38 @@ impl UniHomeLinkHub {
         }
     }
 
+    pub fn set_device_availability(&self, did: &str, online: bool) {
+        if did.is_empty() {
+            return;
+        }
+        let has_subs = self.subscribed_count.load(Ordering::Relaxed) > 0;
+        let avail_recs = {
+            let mut g = self.table.write().unwrap_or_else(|e| e.into_inner());
+            let Some(&idx) = g.by_did.get(did) else {
+                return;
+            };
+            let dev = &mut g.devices[idx];
+            if dev.online == online {
+                return;
+            }
+            dev.online = online;
+            if has_subs {
+                Some(LinkVal::List(vec![LinkVal::List(vec![
+                    LinkVal::Int(dev.r#ref),
+                    LinkVal::Bool(online),
+                ])]))
+            } else {
+                None
+            }
+        };
+        if let Some(av) = avail_recs {
+            if let Ok(frame) = encode_frame(FT_AVAIL, 0, Some(&av)) {
+                self.tx_frames.fetch_add(1, Ordering::Relaxed);
+                let _ = self.broadcast_tx.send(Bytes::from(frame));
+            }
+        }
+    }
+
     pub fn publish_mesh_props(&self, did: &str, props: &[(u32, u32, LinkVal)]) {
         if did.is_empty() || props.is_empty() {
             return;

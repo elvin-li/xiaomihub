@@ -3,6 +3,10 @@
 use crate::ble::esphome::{
     EsphomeGattConn, EsphomeProxyPool, AD_UUID_MESH_BEACON, AD_UUID_MESH_MESSAGE,
 };
+use crate::ble::mesh_health::{
+    classify_power_source, HealthMonitorConfig, LifeguardObserver, MeshHealthTracker,
+    PowerSource, ProbeOutcome, TrafficSource,
+};
 use crate::ble::{BleStats, MeshSeqStore};
 use crate::bus::MipsBus;
 use crate::integrations::unihome_link::{LinkVal, UniHomeLinkHub};
@@ -188,6 +192,8 @@ pub struct MeshDeviceEntry {
     pub unicast: u16,
     pub mac: String,
     pub use_sig: bool,
+    pub model: String,
+    pub category: String,
 }
 
 #[derive(Default)]
@@ -223,6 +229,18 @@ impl MeshDeviceIndex {
                     })
                     .unwrap_or(0) as u16;
                 let use_sig = item.get("sig").and_then(|v| v.as_bool()).unwrap_or(false);
+                let model = item
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let category = item
+                    .get("category")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
                 if !did.is_empty() && uni > 0 {
                     idx.by_unicast.insert(uni, did.clone());
                     idx.by_did.insert(
@@ -232,6 +250,8 @@ impl MeshDeviceIndex {
                             unicast: uni,
                             mac,
                             use_sig,
+                            model,
+                            category,
                         },
                     );
                 }
@@ -293,6 +313,9 @@ async fn publish_decoded_mesh_event(
     ble_stats: &BleStats,
     link_hub: &UniHomeLinkHub,
     bus: &MipsBus,
+    health_tracker: &mut MeshHealthTracker,
+    lifeguard: &mut LifeguardObserver,
+    active_probe: &mut Option<(String, Instant, u64, Option<Instant>, (u32, u32), bool)>,
 ) {
     if let Some(ref ack_params) = ev.ind_ack_params {
         let ack_pdu = encode_xiaomi_ind_ack(ack_params);
@@ -325,12 +348,37 @@ async fn publish_decoded_mesh_event(
         }
     }
     if let Some(did) = dev_index.by_unicast.get(&ev.src).cloned() {
+        let now = Instant::now();
+        lifeguard.record_rx(now);
         ble_stats.mesh_events_sent.fetch_add(1, Ordering::Relaxed);
         let link_props: Vec<(u32, u32, LinkVal)> = ev
             .props
             .into_iter()
             .map(|(s, p, v)| (s, p, LinkVal::from(v)))
             .collect();
+        let cmd_key = link_props.first().map(|(s, p, _)| (*s, *p));
+        let is_probe_reply = active_probe.as_ref().is_some_and(|(pd, ..)| pd == &did);
+        if is_probe_reply {
+            if let Some((_, t0, gen, tr, pcmd, pver)) = active_probe.take() {
+                let rtt_ms = now.saturating_duration_since(t0).as_secs_f64() * 1000.0;
+                lifeguard.record_tx_result(true, now, health_tracker.config.tx_fail_breaker_threshold, health_tracker.config.breaker_cooldown_s);
+                if let Some(true) = health_tracker.record_probe_result(
+                    &did,
+                    ProbeOutcome::Responded,
+                    Some(gen),
+                    tr,
+                    Some(rtt_ms),
+                    None,
+                    Some(pcmd),
+                    pver,
+                    now,
+                ) {
+                    link_hub.set_device_availability(&did, true);
+                }
+            }
+        } else if health_tracker.record_seen(&did, TrafficSource::PassivePropEvent, now, None, None, cmd_key) {
+            link_hub.set_device_availability(&did, true);
+        }
         link_hub.publish_mesh_props(&did, &link_props);
         for (siid, piid, val) in &link_props {
             let payload = json!({
@@ -413,6 +461,25 @@ pub async fn run_mesh_proxy_manager(
     let mut pending_connect: Option<(CancellationToken, PendingGattConnect)> = None;
     let reconnect_wait = Duration::from_secs(reconnect_secs.max(10));
     let mut last_connect_try: Option<Instant> = None;
+    let mut health_tracker = MeshHealthTracker::new(HealthMonitorConfig::default());
+    let mut lifeguard = LifeguardObserver::default();
+    let mut mac_to_did: HashMap<String, String> = HashMap::new();
+    let mut last_adv_health: HashMap<String, Instant> = HashMap::new();
+    let mut active_probe: Option<(String, Instant, u64, Option<Instant>, (u32, u32), bool)> = None;
+    let mut last_probe_sent: Option<Instant> = None;
+    let init_now = Instant::now();
+    for entry in dev_index.by_did.values() {
+        if !entry.mac.is_empty() {
+            mac_to_did.insert(entry.mac.clone(), entry.did.clone());
+        }
+        let ps = classify_power_source(&entry.model, &entry.category, false, false, false);
+        health_tracker.register(&entry.did, ps, init_now, true);
+        if !ps.is_passive_only() && (entry.use_sig || matches!(ps, PowerSource::Mains)) {
+            health_tracker.register_probe_candidate(&entry.did, 2, 1, false);
+        }
+    }
+    let mut health_tick = tokio::time::interval(Duration::from_secs(1));
+    health_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_cand_prune = Instant::now();
     let proxy_filter_upper = proxy_filter.to_ascii_uppercase();
     let mut tid_counter: u8 = 1;
@@ -431,6 +498,20 @@ pub async fn run_mesh_proxy_manager(
             _ = cancel.cancelled() => break,
             Some(cand) = adv_rx.recv() => {
                 let now = Instant::now();
+                lifeguard.record_rx(now);
+                if !cand.mac.is_empty() {
+                    if let Some(did) = mac_to_did.get(&cand.mac) {
+                        let allow = last_adv_health
+                            .get(did)
+                            .is_none_or(|prev| now.duration_since(*prev) >= Duration::from_secs(5));
+                        if allow {
+                            last_adv_health.insert(did.clone(), now);
+                            if health_tracker.record_seen(did, TrafficSource::PassiveBeacon, now, None, None, None) {
+                                link_hub.set_device_availability(did, true);
+                            }
+                        }
+                    }
+                }
                 for (u16_id, data) in &cand.svc_data_16 {
                     if *u16_id == SVC_MESH_PROXY && decoder.keys.matches_proxy_service_data(data) {
                         if cand.rssi >= proxy_rssi_min && (proxy_filter.is_empty() || cand.mac.contains(&proxy_filter_upper) || cand.local_name.contains(&proxy_filter)) {
@@ -448,6 +529,9 @@ pub async fn run_mesh_proxy_manager(
                                 &ble_stats,
                                 &link_hub,
                                 &bus,
+                                &mut health_tracker,
+                                &mut lifeguard,
+                                &mut active_probe,
                             )
                             .await;
                         }
@@ -616,7 +700,134 @@ pub async fn run_mesh_proxy_manager(
                     }
                 };
                 if let Some(tx) = env.reply {
+                    if res.is_err() {
+                        let cmd_did = match &env.op {
+                            MeshOp::Set { did, .. }
+                            | MeshOp::Get { did, .. }
+                            | MeshOp::Action { did, .. } => Some(did.as_str()),
+                        };
+                        if let Some(did) = cmd_did {
+                            health_tracker.submit_suspect_evidence(did, "control_timeout", Instant::now(), None);
+                        }
+                    }
                     let _ = tx.send(res);
+                }
+            }
+            _ = health_tick.tick() => {
+                let now = Instant::now();
+                let proxy_up = active_conn.is_some();
+                lifeguard.proxy_connected = proxy_up;
+                if let Some((pd, t0, gen, tr, pcmd, pver)) = active_probe.as_ref() {
+                    let timeout_s = health_tracker
+                        .records
+                        .get(pd)
+                        .map(|r| health_tracker.probe_timeout_s(r))
+                        .unwrap_or(health_tracker.config.probe_timeout_s);
+                    if now.saturating_duration_since(*t0).as_secs_f64() >= timeout_s {
+                        let pd = pd.clone();
+                        let (gen, tr, pcmd, pver) = (*gen, *tr, *pcmd, *pver);
+                        active_probe = None;
+                        if let Some(rec) = health_tracker.records.get_mut(&pd) {
+                            rec.probe_inflight = false;
+                        }
+                        let rx_ok = lifeguard.is_rx_healthy(
+                            now,
+                            health_tracker.config.scanner_stale_timeout_s,
+                            health_tracker.has_active_devices(),
+                        );
+                        let outcome = if !proxy_up {
+                            ProbeOutcome::ProxyDisconnected
+                        } else if !rx_ok {
+                            ProbeOutcome::ScannerUnhealthy
+                        } else {
+                            ProbeOutcome::NoResponse
+                        };
+                        if let Some(false) = health_tracker.record_probe_result(
+                            &pd,
+                            outcome,
+                            Some(gen),
+                            tr,
+                            None,
+                            None,
+                            Some(pcmd),
+                            pver,
+                            now,
+                        ) {
+                            link_hub.set_device_availability(&pd, false);
+                        }
+                    }
+                }
+                let (due_probes, newly_offline) = health_tracker.evaluate_due(now);
+                for off_did in newly_offline {
+                    link_hub.set_device_availability(&off_did, false);
+                }
+                if active_probe.is_none()
+                    && proxy_up
+                    && !lifeguard.is_breaker_open(now)
+                    && last_probe_sent.is_none_or(|t| {
+                        now.duration_since(t).as_secs_f64() >= health_tracker.config.probe_min_interval_s
+                    })
+                {
+                    if let Some(did) = due_probes.into_iter().next() {
+                        if !(health_tracker.avalanche_detected()
+                            && !lifeguard.is_rx_healthy(
+                                now,
+                                health_tracker.config.scanner_stale_timeout_s,
+                                health_tracker.has_active_devices(),
+                            ))
+                        {
+                            if let (Some(entry), Some(cmd)) = (
+                                dev_index.by_did.get(&did),
+                                health_tracker.select_probe_command(&did),
+                            ) {
+                                let pdu = encode_xiaomi_get(cmd.siid as u8, cmd.piid as u8);
+                                let _ = seq_store.ensure_headroom_async(4).await;
+                                let sent = if let Some((ref gatt, h_in, _)) = active_conn {
+                                    if let Ok(pks) = build_access_tx_chunks(
+                                        &decoder.keys,
+                                        entry.unicast,
+                                        &pdu,
+                                        &mut seq_store,
+                                        7,
+                                        gatt.mtu as usize,
+                                    ) {
+                                        let gatt_ref = gatt;
+                                        send_sar_chunks(&pks, |p| async move {
+                                            gatt_ref.write_char(h_in, &p, false).await?;
+                                            tokio::time::sleep(Duration::from_millis(12)).await;
+                                            Ok(())
+                                        })
+                                        .await
+                                        .is_ok()
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                };
+                                last_probe_sent = Some(now);
+                                lifeguard.record_tx_result(
+                                    sent,
+                                    now,
+                                    health_tracker.config.tx_fail_breaker_threshold,
+                                    health_tracker.config.breaker_cooldown_s,
+                                );
+                                if sent {
+                                    if let Some(rec) = health_tracker.records.get_mut(&did) {
+                                        rec.probe_inflight = true;
+                                        active_probe = Some((
+                                            did,
+                                            now,
+                                            rec.generation,
+                                            rec.last_trusted,
+                                            (cmd.siid, cmd.piid),
+                                            cmd.verified,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             n_res = async {
@@ -643,6 +854,9 @@ pub async fn run_mesh_proxy_manager(
                             &ble_stats,
                             &link_hub,
                             &bus,
+                            &mut health_tracker,
+                            &mut lifeguard,
+                            &mut active_probe,
                         )
                         .await;
                     }
