@@ -129,10 +129,11 @@ jobs:
       - name: Stage multi-arch native binaries & read version
         id: meta
         run: |
-          mkdir -p bin/amd64 bin/arm64
+          mkdir -p bin/amd64 bin/arm64 bin/arm
           tar -xzf release-assets/xiaomihub-linux-amd64.tar.gz -C bin/amd64 ./xiaomihub 2>/dev/null || tar -xzf release-assets/xiaomihub-linux-amd64.tar.gz -C bin/amd64 xiaomihub
           tar -xzf release-assets/xiaomihub-linux-arm64.tar.gz -C bin/arm64 ./xiaomihub 2>/dev/null || tar -xzf release-assets/xiaomihub-linux-arm64.tar.gz -C bin/arm64 xiaomihub
-          chmod +x bin/amd64/xiaomihub bin/arm64/xiaomihub
+          tar -xzf release-assets/xiaomihub-linux-armv7.tar.gz -C bin/arm ./xiaomihub 2>/dev/null || tar -xzf release-assets/xiaomihub-linux-armv7.tar.gz -C bin/arm xiaomihub
+          chmod +x bin/amd64/xiaomihub bin/arm64/xiaomihub bin/arm/xiaomihub
           VERSION="$(awk -F'"' '/^version:/ {print $2; exit}' xiaomihub-native/config.yaml)"
           if [ -z "$VERSION" ]; then
             echo "Could not parse version from xiaomihub-native/config.yaml" >&2
@@ -143,7 +144,7 @@ jobs:
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
         with:
-          platforms: arm64
+          platforms: arm64,arm
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
       - name: Log in to GitHub Container Registry
@@ -152,17 +153,19 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build & push multi-arch xiaomihub-native image
+      - name: Build & push multi-arch canonical & native Docker images (amd64 / arm64 / armv7)
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile.haos-native
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
           push: true
           tags: |
+            ghcr.io/${{ steps.meta.outputs.owner }}/xiaomihub:latest
+            ghcr.io/${{ steps.meta.outputs.owner }}/xiaomihub:${{ steps.meta.outputs.version }}
             ghcr.io/${{ steps.meta.outputs.owner }}/xiaomihub-native:latest
             ghcr.io/${{ steps.meta.outputs.owner }}/xiaomihub-native:${{ steps.meta.outputs.version }}
-      - name: Build & push HAOS Native App image (amd64)
+      - name: Build & push HAOS App images (amd64)
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -170,9 +173,11 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: |
+            ghcr.io/${{ steps.meta.outputs.owner }}/xiaomihub-addon-amd64:latest
+            ghcr.io/${{ steps.meta.outputs.owner }}/xiaomihub-addon-amd64:${{ steps.meta.outputs.version }}
             ghcr.io/${{ steps.meta.outputs.owner }}/xiaomihub-native-addon-amd64:latest
             ghcr.io/${{ steps.meta.outputs.owner }}/xiaomihub-native-addon-amd64:${{ steps.meta.outputs.version }}
-      - name: Build & push HAOS Native App image (aarch64)
+      - name: Build & push HAOS App images (aarch64)
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -180,8 +185,22 @@ jobs:
           platforms: linux/arm64
           push: true
           tags: |
+            ghcr.io/${{ steps.meta.outputs.owner }}/xiaomihub-addon-aarch64:latest
+            ghcr.io/${{ steps.meta.outputs.owner }}/xiaomihub-addon-aarch64:${{ steps.meta.outputs.version }}
             ghcr.io/${{ steps.meta.outputs.owner }}/xiaomihub-native-addon-aarch64:latest
             ghcr.io/${{ steps.meta.outputs.owner }}/xiaomihub-native-addon-aarch64:${{ steps.meta.outputs.version }}
+      - name: Build & push HAOS App images (armv7)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.haos-native
+          platforms: linux/arm/v7
+          push: true
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.owner }}/xiaomihub-addon-armv7:latest
+            ghcr.io/${{ steps.meta.outputs.owner }}/xiaomihub-addon-armv7:${{ steps.meta.outputs.version }}
+            ghcr.io/${{ steps.meta.outputs.owner }}/xiaomihub-native-addon-armv7:latest
+            ghcr.io/${{ steps.meta.outputs.owner }}/xiaomihub-native-addon-armv7:${{ steps.meta.outputs.version }}
 
   build-macos:
     name: Test, Build & Publish (macOS arm64 + x86_64)
