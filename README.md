@@ -22,7 +22,7 @@
 > [!IMPORTANT]
 > **许可声明 / License**：本项目为 **源码公开・仅限个人非商用原样自用（严禁商用、严禁修改）**（Source-Available, Personal Non-Commercial, No-Modification），**并非开源软件**。未经 `elvin-li` 书面许可，禁止任何商业用途、禁止任何形式的代码修改或制作/运行修改版、禁止复制移植、禁止再分发或发布第三方镜像。详见 [LICENSE](LICENSE)。
 
-**XiaomiHub**（当前版本 `v0.6.5`）是面向 **Home Assistant OS（HAOS）**、**通用 Linux（ARM / x86_64 Docker）** 与 **macOS（Apple Silicon `container`）** 的小米中枢**备网关、容灾网关与纯本地蓝牙 / BLE Mesh 2.0 接入网关**。整个运行时收拢为单进程 Python 3 统一守护进程（`scripts/supervisor.py`），以极低资源占用实现与小米中枢生态的无缝协同及断网本地化控制。
+**XiaomiHub**（当前版本 `v0.6.6`）是面向 **Home Assistant OS（HAOS）**、**通用 Linux（ARM / x86_64 Docker）** 与 **macOS（Apple Silicon `container`）** 的小米中枢**备网关、容灾网关与纯本地蓝牙 / BLE Mesh 2.0 接入网关**。整个运行时收拢为单进程 Python 3 统一守护进程（`scripts/supervisor.py`），以极低资源占用实现与小米中枢生态的无缝协同及断网本地化控制。
 
 ---
 
