@@ -1,5 +1,5 @@
 name: "XiaomiHub (小米中枢备网关)"
-version: "0.6.6"
+version: "0.6.7"
 slug: "xiaomihub"
 description: "Standby Xiaomi Central Hub, failover & local BLE/Mesh 2.0 gateway (~27 MB sidecar / ~41 MB zero-qemu-arm secondary, ESP32 proxies, MQTT & UniHome Link) · 小米中枢备网关与纯本地蓝牙/Mesh 2.0 网关"
 url: "https://github.com/elvin-li/xiaomihub"

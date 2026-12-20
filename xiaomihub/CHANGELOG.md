@@ -2,6 +2,20 @@
 
 记录本仓库面向用户的核心功能演进与修复摘要；加载项版本号对应 `xiaomihub/config.yaml` 中的 `version`。
 
+## 0.6.7 - 2026-12-20
+
+### Fixed / Security
+
+- **全面安全与协议审计加固（第一轮 & 第二轮，`bcc8696`）**：
+  - **打包与容器安全（`PKG-01..13`, `SEC-01..05`）**：移除 `hub.yaml` 硬编码默认密码，改用首次启动随机强密码（`0600`）；`docker-compose.yml` 挂载改为只读并固定 `EXTERNAL_DIR`；`.dockerignore` 放行 `scripts/patch-mosq-plugin.py`；同步 `homeassistant: "2026.9.0"` 与 `share:ro` 配置（`xiaomihub/config.yaml`、`xiaomihub/DOCS.md`）；补充 `luci/test_auth_security.py` 鉴权安全回归测试。
+  - **ESPHome API 与连接池（`ESP-01..16`）**：加固帧边界校验、并发连接管理与异常清理（`lan/esphome/api.py`、`lan/esphome/pool.py`）。
+  - **BLE / Mesh / MiBeacon（`BLE-01..10`, `X-01..06`）**：修复 `lan/ble_scanner.py` `RLock` 死锁风险，加固 BLE 配网、Mesh Proxy 与 MiBeacon 解码/边界检查（`ot/ble/*`、`ot/ble_gateway.py`），新增 `ot/test_mesh_proxy_and_mibeacon.py`。
+  - **UniHome Link（`LINK-01..15`）**：进一步收紧帧解码、认证、状态同步与并发边界（`lib/unihome_link.py`）。
+  - **WHC Mesh（`MESH-01..16`）**：加固 `tbus_ubus`、`xiaomi_cab`、`meshctl`、`mqtt_whc`、`tbus_apinfo`、`tbus_netapi` 协议校验与错误处理（`mesh/*`）。
+  - **LAN 与公共基础库（`LAN-01..08`, `LIB-01..06`）**：加固 `apple_bridge`、`central_*`、`geek_ui`、`mdns/*`、`miio_*`、`prod_splice`、`ble_config`、`central_certs`、`ha_mqtt`、`identity_store`、`safeio`、`offline/*` 与 `wire/*`。
+  - **原生 MIPS 服务与 OTA（`MIPS-01..10`, `OTA-01..11`）**：加固 `ot/mips/*`、`ot/ota/*`、`ot/pack/runtime.py`、`ot/centralctl_peer.py`、`ot/cloud_bind.py`、`ot/miio_spec_responder.py` 及 `scripts/*` 启动与监管流程。
+  - **代码质量**：清理全仓库 `ruff check --isolated --select E9,F .` 检查项并保持零告警。
+
 ## 0.6.6 - 2026-12-18
 
 ### Fixed
