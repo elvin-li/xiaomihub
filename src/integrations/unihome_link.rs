@@ -629,7 +629,9 @@ impl UniHomeLinkHub {
                 dev_ref = d.r#ref;
                 for (siid, piid, val) in props {
                     let key = (*siid, *piid);
-                    if key == (SENSOR_SIID, PIID_ACTION) {
+                    let is_live_event = key == (SENSOR_SIID, PIID_ACTION)
+                        || (*siid == 0 && crate::ble::mibeacon::is_mibeacon_event_eid(*piid));
+                    if is_live_event {
                         if has_subs {
                             updates.push(LinkVal::List(vec![
                                 LinkVal::Int(dev_ref),
@@ -1569,6 +1571,76 @@ mod tests {
         let props_obj = devs[0]["props"].as_object().unwrap();
         assert_eq!(props_obj.get("90.3").and_then(|v| v.as_i64()), Some(88));
         assert!(!props_obj.contains_key("90.10"));
+    }
+
+    #[test]
+    fn raw_siid0_event_eid_pushes_every_time_and_prop_eid_persists() {
+        let hub = UniHomeLinkHub::new();
+        let role = HubRoleState::new(ROLE_PRIMARY);
+        let mut rx = hub.broadcast_tx.subscribe();
+        hub.subscribed_count.store(1, Ordering::Relaxed);
+
+        for _ in 0..2 {
+            hub.publish_mibeacon(
+                "blt.3.raw",
+                2001,
+                -52,
+                &[
+                    (0, 0x560C, LinkVal::Str("01".into())),
+                    (0, 0x5413, LinkVal::Str("01".into())),
+                ],
+            );
+        }
+
+        let mut btn_pushes = 0usize;
+        let mut occ_pushes = 0usize;
+        while let Ok(raw) = rx.try_recv() {
+            if let Ok(Some((ft, _, Some(LinkVal::List(items)), _))) = try_decode_frame(&raw, MAX_FRAME) {
+                if ft == FT_PROPS {
+                    for rec in items {
+                        if let Some(arr) = rec.as_list() {
+                            if arr.len() >= 4 {
+                                let siid = arr[1].as_i64().unwrap_or(-1) as u32;
+                                let piid = arr[2].as_i64().unwrap_or(-1) as u32;
+                                if (siid, piid) == (0, 0x560C) {
+                                    btn_pushes += 1;
+                                } else if (siid, piid) == (0, 0x5413) {
+                                    occ_pushes += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(btn_pushes, 2, "raw event EID 0x560C must push every time");
+        assert_eq!(occ_pushes, 1, "raw stateful EID 0x5413 should dedup");
+
+        let snap = hub.build_sub_snapshot(&role);
+        let LinkVal::Map(snap_entries) = &snap else {
+            panic!("expected LinkVal::Map for snapshot");
+        };
+        let snap_props = snap_entries
+            .iter()
+            .find(|(k, _)| k == "props")
+            .and_then(|(_, v)| v.as_list())
+            .expect("snapshot props list");
+        let mut has_btn = false;
+        let mut has_occ = false;
+        for item in snap_props {
+            if let Some(arr) = item.as_list() {
+                let siid = arr[1].as_i64().unwrap_or(-1) as u32;
+                let piid = arr[2].as_i64().unwrap_or(-1) as u32;
+                if (siid, piid) == (0, 0x560C) {
+                    has_btn = true;
+                }
+                if (siid, piid) == (0, 0x5413) {
+                    has_occ = true;
+                }
+            }
+        }
+        assert!(!has_btn, "raw event EID 0x560C must not persist in SUB snapshot");
+        assert!(has_occ, "raw stateful EID 0x5413 must persist in SUB snapshot");
     }
 
     fn drain_avail_frames(rx: &mut broadcast::Receiver<Bytes>) -> Vec<(i64, bool)> {

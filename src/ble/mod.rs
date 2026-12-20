@@ -21,10 +21,10 @@ use mesh_core::crypto::{Aes128Enc, AesKeyInit};
 use mesh_core::{format_mac_le, u64_to_mac_le};
 use mesh_proxy::{run_mesh_proxy_manager, MeshAdvCandidate, MeshCommandBus, MeshOp};
 use mibeacon::{
-    decode_mibeacon_eid_to_props, expand_legacy_beaconkey, extract_fe95_dedup_fields,
-    extract_mibeacon_full_counter_ref, mac_le_to_u64, parse_beaconkey_hex, parse_mac_u64,
-    parse_mibeacon_objects_ref, parse_mibeacon_ref, decrypt_mibeacon_ref_with_cipher,
-    MiBeaconReplayWindow,
+    decode_mibeacon_eid_for_link, decode_mibeacon_eid_to_props, expand_legacy_beaconkey,
+    extract_fe95_dedup_fields, extract_mibeacon_full_counter_ref, mac_le_to_u64,
+    parse_beaconkey_hex, parse_mac_u64, parse_mibeacon_objects_ref, parse_mibeacon_ref,
+    decrypt_mibeacon_ref_with_cipher, MiBeaconReplayWindow,
 };
 
 #[derive(Debug, Clone)]
@@ -886,17 +886,32 @@ pub async fn run_ble_engine(
                                 }
                                 if let Ok((pt, dec_cnt)) = decrypt_mibeacon_ref_with_cipher(&frame, dev.cipher.as_ref(), &dev.key) {
                                     replay_window.commit(frame.mac_u64, dec_cnt, now_ms, frame.payload);
-                                    let objs = parse_mibeacon_objects_ref(&pt, true);
-                                    let mut prop_updates = Vec::new();
+                                    let stop_on_zero = !(frame.encrypted && frame.version >= 4);
+                                    let objs = parse_mibeacon_objects_ref(&pt, stop_on_zero);
+                                    let mut link_props = Vec::new();
                                     for (eid, edata) in &objs {
-                                        prop_updates.extend(decode_mibeacon_eid_to_props(*eid, edata));
+                                        if *eid == 0 {
+                                            continue;
+                                        }
+                                        link_props.extend(decode_mibeacon_eid_for_link(*eid, edata));
                                     }
-                                    tracing::debug!(did = %dev.did, pdid = frame.product_id, obj_cnt = objs.len(), props = prop_updates.len(), "mibeacon decoded");
+                                    tracing::debug!(did = %dev.did, pdid = frame.product_id, obj_cnt = objs.len(), props = link_props.len(), "mibeacon decoded");
                                     ble_stats.frames_decrypted.fetch_add(1, Ordering::Relaxed);
                                     let pdid = if dev.pdid > 0 { dev.pdid } else { frame.product_id as u32 };
-                                    link_hub.publish_mibeacon(&dev.did, pdid, rssi, &prop_updates);
-                                    if !prop_updates.is_empty() && bus.has_subscribers(&dev.notify_topic) {
-                                        for (siid, piid, val) in &prop_updates {
+                                    link_hub.publish_mibeacon(&dev.did, pdid, rssi, &link_props);
+                                    if bus.has_subscribers(&dev.notify_topic) {
+                                        let mut bus_props = Vec::new();
+                                        for (eid, edata) in &objs {
+                                            if *eid == 0 {
+                                                continue;
+                                            }
+                                            bus_props.extend(
+                                                decode_mibeacon_eid_to_props(*eid, edata)
+                                                    .into_iter()
+                                                    .filter(|(siid, _, _)| *siid > 0),
+                                            );
+                                        }
+                                        for (siid, piid, val) in &bus_props {
                                             if let Ok(ev_bytes) = serde_json::to_vec(&json!({
                                                 "did": dev.did,
                                                 "siid": siid,

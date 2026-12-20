@@ -6,9 +6,9 @@
 
 ## English
 
-**XiaomiHub (`0.9.16`)** runs the **single-binary Native Rust** runtime (`~14 MB RAM`, `~4.6 MB` stripped binary) on **Home Assistant OS `2026.9.0+`** (`aarch64`, `amd64`, `armv7`) — zero Python, zero `qemu-arm`, zero external `mosquitto` / `stunnel` / `nginx`, and **zero proprietary Xiaomi binaries required**.
+**XiaomiHub (`0.9.17`)** runs the **single-binary Native Rust** runtime (`~14 MB RAM`, `~4.6 MB` stripped binary) on **Home Assistant OS `2026.9.0+`** (`aarch64`, `amd64`, `armv7`) — zero Python, zero `qemu-arm`, zero external `mosquitto` / `stunnel` / `nginx`, and **zero proprietary Xiaomi binaries required**.
 
-> Both App Store entries (`xiaomihub` and `xiaomihub_native`) ship the **identical `0.9.16` Native Rust image**. The legacy Python container edition (`v0.6.6`) remains preserved on the [`main` branch](https://github.com/elvin-li/xiaomihub/tree/main).
+> Both App Store entries (`xiaomihub` and `xiaomihub_native`) ship the **identical `0.9.17` Native Rust image**. The legacy Python container edition (`v0.6.6`) remains preserved on the [`main` branch](https://github.com/elvin-li/xiaomihub/tree/main).
 
 ![XiaomiHub Native Single-Binary Rust Architecture](https://raw.githubusercontent.com/elvin-li/xiaomihub/native/docs/architecture.svg)
 
@@ -73,9 +73,9 @@
 
 ## 简体中文
 
-**XiaomiHub（`0.9.16`）** 运行在 **Home Assistant OS `2026.9.0+`**（`aarch64`、`amd64`、`armv7`）上，现已切换为**单文件原生 Rust 运行时**（常驻约 **14 MB 内存**、发布二进制约 **4.6 MB**）：无需 Python、无需 `qemu-arm`、无需外部 `mosquitto`/`stunnel`/`nginx`，**且无需任何自备小米私有二进制文件**。
+**XiaomiHub（`0.9.17`）** 运行在 **Home Assistant OS `2026.9.0+`**（`aarch64`、`amd64`、`armv7`）上，现已切换为**单文件原生 Rust 运行时**（常驻约 **14 MB 内存**、发布二进制约 **4.6 MB**）：无需 Python、无需 `qemu-arm`、无需外部 `mosquitto`/`stunnel`/`nginx`，**且无需任何自备小米私有二进制文件**。
 
-> 应用商店中的 `xiaomihub` 与 `xiaomihub_native` 均运行**完全相同的 `0.9.16` 原生 Rust 镜像**。旧版 Python 容器版（`v0.6.6`）保留在 [`main` 分支](https://github.com/elvin-li/xiaomihub/tree/main)。
+> 应用商店中的 `xiaomihub` 与 `xiaomihub_native` 均运行**完全相同的 `0.9.17` 原生 Rust 镜像**。旧版 Python 容器版（`v0.6.6`）保留在 [`main` 分支](https://github.com/elvin-li/xiaomihub/tree/main)。
 
 ![XiaomiHub Native 单文件原生 Rust 架构](https://raw.githubusercontent.com/elvin-li/xiaomihub/native/docs/architecture_zh.svg)
 

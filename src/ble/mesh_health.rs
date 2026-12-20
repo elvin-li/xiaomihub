@@ -232,10 +232,21 @@ pub fn classify_power_source(
     const MAINS_OCCUPANCY_MODELS: &[&str] = &[
         "090615.sensor_occupy.mw",
         "090615.sensor_occupy.xw",
+        "ainice.sensor_occupy.rd",
+        "izq.sensor_occupy.24",
+        "izq.sensor_occupy.24n",
+        "linp.sensor_occupy.es4b",
+        "linp.sensor_occupy.hb01",
+        "lumi.motion.ac01",
+        "lumi.sensor_occupy.acn01",
+        "lumi.sensor_occupy.agl1",
+        "rhj.sensor_occupy.l730a",
+        "yeelink.sensor_occupy.a",
     ];
     const MAINS_OCCUPANCY_PREFIXES: &[&str] = &[
         "linp.sensor_occupy.",
         "isa.sensor_occupy.",
+        "rhj.sensor_occupy.",
     ];
     const EVENT_CATS: &[&str] = &["remote", "button", "knob", "wireless_switch", "doorbell"];
     const EVENT_TOKS: &[&str] = &["wireless_switch", "remote", "button", "knob", "doorbell", ".switch.b"];
@@ -944,7 +955,7 @@ impl MeshHealthTracker {
     }
 
     pub fn is_device_offline_authoritative(&self, did: &str, proxy_up: bool) -> bool {
-        if !proxy_up || did.starts_with("blt.") {
+        if !proxy_up || did.starts_with("blt.") || did.starts_with("proxy.") {
             return false;
         }
         self.records
@@ -1087,6 +1098,14 @@ mod tests {
             PowerSource::Mains
         );
         assert_eq!(
+            classify_power_source("linp.sensor_occupy.es4b", "sensor", false, false, false),
+            PowerSource::Mains
+        );
+        assert_eq!(
+            classify_power_source("rhj.sensor_occupy.l730a", "sensor", false, false, false),
+            PowerSource::Mains
+        );
+        assert_eq!(
             classify_power_source("lock.foo.v1", "", true, false, false),
             PowerSource::Battery
         );
@@ -1106,11 +1125,13 @@ mod tests {
         tracker.register("l1", PowerSource::Mains, t0, false);
         tracker.register("b1", PowerSource::Battery, t0, false);
         tracker.register("blt.3.abc", PowerSource::Mains, t0, false);
+        tracker.register("proxy.3.abc", PowerSource::Mains, t0, false);
 
         assert!(!tracker.is_device_offline_authoritative("l1", false));
         assert!(tracker.is_device_offline_authoritative("l1", true));
         assert!(!tracker.is_device_offline_authoritative("b1", true));
         assert!(!tracker.is_device_offline_authoritative("blt.3.abc", true));
+        assert!(!tracker.is_device_offline_authoritative("proxy.3.abc", true));
     }
 
     #[test]

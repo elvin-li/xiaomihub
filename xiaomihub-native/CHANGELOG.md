@@ -4,6 +4,20 @@ Release history for **XiaomiHub Native (`native` default branch, single-binary R
 
 **XiaomiHub Native（`native` 默认主分支，单文件 Rust 原生版）**更新日志。
 
+## 0.9.17 - 2026-12-21
+
+### Fixed / 修复
+
+- **MiBeacon Extended Decoders & Raw EID Passthrough (`src/ble/mibeacon.rs`, `src/ble/mod.rs`)** / **MiBeacon 扩展解码与原始 EID 透传**：
+  - Added direct `SENSOR_SIID=90` decoders for `0x5C01` (temperature), `0x5C02` (humidity), `0x484F` (no-one minutes), and `0x4850` (has-someone minutes).
+  - Parsed AES-CCM authenticated v4/v5 frames with `stop_on_zero = false` so zero-length button/reset/doorbell event TLVs are preserved.
+  - Passed through unmapped EIDs and richer UniHome `objects.py` EIDs (`0x484F`, `0x4850`, `0x5412`, `0x5413`, `0x560C/D/E`, `0x5661`, `0x561C`, etc.) to UniHome Link as raw `(0, eid, hex)` (with `"00"` for zero-length event TLVs) while keeping `local/appMsg/notify/iot/*` strictly on `siid > 0`.
+- **Live Event EID Push & Non-Caching (`src/integrations/unihome_link.rs`)** / **事件类原始 EID 实时推送与免缓存**：
+  - Classified legacy (`0x0003`/`0x0006`/`0x0007`/`0x000B`/`0x000F`/`0x0010`/`0x1001`/`0x3003`) and MIoT Spec v2 BLE event EIDs (`0x4800..=0x7FFF` with bit `0x0200`) as live events so repeated presses broadcast every time and never persist in `SUB` snapshots, while stateful raw property EIDs (`0x5413`, `0x484F`, etc.) remain cached and deduplicated.
+- **Occupancy Power Classification & `proxy.*` Offline Parity (`src/ble/mesh_health.rs`, `src/ble/mesh_proxy.rs`)** / **存在传感器供电分类与 `proxy.*` 离线判定对齐**：
+  - Synced `MAINS_OCCUPANCY_MODELS` / `MAINS_OCCUPANCY_PREFIXES` with UniHome `v0.6.20` (including `rhj.sensor_occupy.l730a` and `linp.sensor_occupy.es4b` as `PowerSource::Mains`).
+  - Exempted `proxy.*` alongside `blt.*` from authoritative Mesh offline veto and Mesh unicast tracking.
+
 ## 0.9.16 - 2026-12-20
 
 ### Security & Fixed / 安全与修复

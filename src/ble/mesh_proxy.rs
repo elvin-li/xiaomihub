@@ -244,6 +244,7 @@ impl MeshDeviceIndex {
                 if !did.is_empty()
                     && uni > 0
                     && !did.starts_with("blt.")
+                    && !did.starts_with("proxy.")
                     && !is_wifi_override_model(&model)
                 {
                     idx.by_unicast.insert(uni, did.clone());
@@ -473,7 +474,7 @@ pub async fn run_mesh_proxy_manager(
     let mut last_probe_sent: Option<Instant> = None;
     let init_now = Instant::now();
     for entry in dev_index.by_did.values() {
-        if entry.unicast == 0 || entry.did.starts_with("blt.") {
+        if entry.unicast == 0 || entry.did.starts_with("blt.") || entry.did.starts_with("proxy.") {
             continue;
         }
         if !entry.mac.is_empty() {
