@@ -8,7 +8,7 @@
 - **[docs/TUTORIAL.md](docs/TUTORIAL.md)** — Step-by-Step Tutorials, EN ↔ ZH Console Cheat Sheet, JSON APIs, 11-Node `.jsonz` DAG Engine, Phase-2 Lifeguard Health Monitor, UniHome Link & HA MQTT
 - **[docs/FAQ.md](docs/FAQ.md)** — Frequently Asked Questions & Troubleshooting
 - **[xiaomihub/DOCS.md](xiaomihub/DOCS.md)** · **[xiaomihub-native/DOCS.md](xiaomihub-native/DOCS.md)** · **[xiaomihub-native/CHANGELOG.md](xiaomihub-native/CHANGELOG.md)** — HAOS App Store docs & release history
-- **[Legacy Python Container Branch (`main`)](https://github.com/elvin-li/xiaomihub/tree/main)** — Archived `v0.6.6` container edition
+- **[Legacy Python Container Branch (`main`)](https://github.com/elvin-li/xiaomihub/tree/main)** — **Discontinued** (frozen at `v0.6.7`); retained solely to track official Xiaomi update libraries as a reference for updating Rust `native`
 
 ---
 

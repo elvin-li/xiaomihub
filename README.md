@@ -26,7 +26,7 @@
 
 **XiaomiHub Native (`v0.9.16-native`) is now the default and canonical branch of this repository.** Both the Home Assistant OS App Store packages (`xiaomihub` and `xiaomihub_native`) and the multi-arch Docker images (`ghcr.io/elvin-li/xiaomihub:latest` & `xiaomihub-native:latest`) ship the compiled **single-binary Rust** runtime (`~14 MB RAM`, `~4.6 MB` stripped binary) — with **zero Python, zero Docker requirement, zero `qemu-arm` / `mosquitto` / `stunnel` / `nginx`, and zero proprietary Xiaomi binaries ever required**.
 
-> The previous Python container edition (`v0.6.6`) remains preserved on the [`main` branch](https://github.com/elvin-li/xiaomihub/tree/main) for reference or legacy deployments.
+> **Notice**: The previous Python container branch ([`main`](https://github.com/elvin-li/xiaomihub/tree/main), frozen at `v0.6.7`) is **discontinued** and receives no further feature updates, bug fixes, or releases. It is retained solely to track official Xiaomi central-hub update libraries/firmware changes as a reference for updating the Rust `native` edition.
 
 ### Why XiaomiHub Native?
 

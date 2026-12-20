@@ -25,7 +25,7 @@
 
 **XiaomiHub Native（`v0.9.16-native`）现已成为本仓库默认主分支。** HAOS 应用商店双入口（`xiaomihub` 与 `xiaomihub_native`）以及多架构 Docker 镜像（`ghcr.io/elvin-li/xiaomihub:latest` 与 `xiaomihub-native:latest`）均已统一切换为**单文件编译型 Rust 原生运行时**（常驻仅约 **14 MB 内存**、发布二进制约 **4.6 MB**）：**无需 Python、无需 Docker/容器、无需 `qemu-arm` / `mosquitto` / `stunnel` / `nginx`，且无需任何自备小米私有二进制文件。**
 
-> 历史 Python 容器版（`v0.6.6`）仍保留在 [`main` 分支](https://github.com/elvin-li/xiaomihub/tree/main) 供查阅或旧环境回退。
+> **停更说明**：旧版 Python 容器分支（[`main`](https://github.com/elvin-li/xiaomihub/tree/main)，止步于 `v0.6.7`）**已停更**，不再接收新功能、修复或新版本发布；未来仅用于跟踪获取小米官方中枢更新库，辅助 Rust 原生版（`native`）持续更新。
 
 ### 为什么选择 XiaomiHub Native？
 
