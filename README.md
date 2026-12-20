@@ -22,7 +22,12 @@
 > [!IMPORTANT]
 > **许可声明 / License**：本项目为 **源码公开・仅限个人非商用原样自用（严禁商用、严禁修改）**（Source-Available, Personal Non-Commercial, No-Modification），**并非开源软件**。未经 `elvin-li` 书面许可，禁止任何商业用途、禁止任何形式的代码修改或制作/运行修改版、禁止复制移植、禁止再分发或发布第三方镜像。详见 [LICENSE](LICENSE)。
 
-**XiaomiHub**（当前版本 `v0.6.6`）是面向 **Home Assistant OS（HAOS）**、**通用 Linux（ARM / x86_64 Docker）** 与 **macOS（Apple Silicon `container`）** 的小米中枢**备网关、容灾网关与纯本地蓝牙 / BLE Mesh 2.0 接入网关**。整个运行时收拢为单进程 Python 3 统一守护进程（`scripts/supervisor.py`），以极低资源占用实现与小米中枢生态的无缝协同及断网本地化控制。
+> [!WARNING]
+> **停更说明 / Discontinued**：本 Python 容器分支（`main`，止步于 `v0.6.7`）**已停止更新**，不再接收新功能、修复或新版本发布。请使用活跃维护的 **[原生 Rust 版（`native` 分支）](https://github.com/elvin-li/xiaomihub/tree/native)**（`~14 MB` 内存、零容器/零 `qemu-arm`）。本分支未来仅用于跟踪获取小米官方中枢更新库，辅助 Rust `native` 版本持续迭代。
+>
+> *This Python container branch (`main`, frozen at `v0.6.7`) is **discontinued** and receives no further features, bug fixes, or releases. Please switch to the actively maintained **[Native Rust edition (`native` branch)](https://github.com/elvin-li/xiaomihub/tree/native)**. This branch is retained solely to track official Xiaomi central-hub update libraries as a reference for updating the Rust `native` version.*
+
+**XiaomiHub**（最终冻结版本 `v0.6.7`）是面向 **Home Assistant OS（HAOS）**、**通用 Linux（ARM / x86_64 Docker）** 与 **macOS（Apple Silicon `container`）** 的小米中枢**备网关、容灾网关与纯本地蓝牙 / BLE Mesh 2.0 接入网关**。整个运行时收拢为单进程 Python 3 统一守护进程（`scripts/supervisor.py`），以极低资源占用实现与小米中枢生态的无缝协同及断网本地化控制。
 
 ---
 

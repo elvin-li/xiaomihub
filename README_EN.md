@@ -22,7 +22,10 @@
 > [!IMPORTANT]
 > **License Notice**: This repository is **Source-Available, Personal Non-Commercial, No-Modification**, **NOT open-source software**. Without prior written permission from `elvin-li`, any commercial use, any modification (including private patches, rebranding, or running modified versions), copying, derivative works, redistribution, or publishing third-party container images/add-on repositories is strictly prohibited. See [LICENSE](LICENSE) for full terms.
 
-**XiaomiHub** (`v0.6.6`) is a lightweight **standby Xiaomi Central Hub, failover gateway, and local-first BLE / Mesh 2.0 bridge** for **Home Assistant OS (HAOS)**, **generic Linux (ARM / x86_64 Docker)**, and **macOS (Apple Silicon `container`)**. The entire runtime is consolidated into a single-process Python 3 unified supervisor (`scripts/supervisor.py`), delivering seamless interoperability with the Xiaomi Central Hub ecosystem and fully offline local control at minimal resource cost.
+> [!WARNING]
+> **Discontinued / 停更说明**: This Python container branch (`main`, frozen at `v0.6.7`) is **discontinued** and receives no further feature updates, bug fixes, or releases. Please use the actively maintained **[Native Rust edition (`native` branch)](https://github.com/elvin-li/xiaomihub/tree/native)** (`~14 MB` RAM, zero container / zero `qemu-arm`). This branch is retained solely to track official Xiaomi central-hub update libraries as a reference for updating the Rust `native` version.
+
+**XiaomiHub** (final frozen version `v0.6.7`) is a lightweight **standby Xiaomi Central Hub, failover gateway, and local-first BLE / Mesh 2.0 bridge** for **Home Assistant OS (HAOS)**, **generic Linux (ARM / x86_64 Docker)**, and **macOS (Apple Silicon `container`)**. The entire runtime is consolidated into a single-process Python 3 unified supervisor (`scripts/supervisor.py`), delivering seamless interoperability with the Xiaomi Central Hub ecosystem and fully offline local control at minimal resource cost.
 
 ---
 
