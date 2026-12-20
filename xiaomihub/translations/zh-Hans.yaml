@@ -62,3 +62,6 @@ configuration:
   ble_mode:
     name: "BLE Mesh 写入仲裁模式"
     description: "auto（备机只读防冲突，推荐）、central_slave 或 parallel。"
+  luci_password:
+    name: "Web 管理控制台密码"
+    description: "选填，用于局域网直连登录控制台（留空首次启动自动随机生成至 /data/identity/current/luci_password；通过 HA Ingress 访问无需密码）。"

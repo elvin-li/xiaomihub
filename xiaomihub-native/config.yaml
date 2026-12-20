@@ -1,5 +1,5 @@
 name: "XiaomiHub Native (小米中枢原生 Rust 版)"
-version: "0.9.15"
+version: "0.9.16"
 slug: "xiaomihub_native"
 description: "Ultra-lean single-binary Rust Xiaomi Central Hub standby, failover & local BLE/Mesh 2.0 gateway (~14 MB RAM, zero Python/qemu-arm, ESP32 proxies, DAG automation, MQTT & UniHome Link) · 原生 Rust 小米中枢备网关"
 url: "https://github.com/elvin-li/xiaomihub"
@@ -12,7 +12,12 @@ init: false
 tmpfs: true
 startup: services
 boot: auto
+homeassistant: "2026.9.0"
 host_network: true
+host_dbus: true
+ingress: true
+ingress_port: 18088
+ingress_entry: /identity
 webui: "http://[HOST]:[PORT:18088]/identity"
 panel_icon: "mdi:router-wireless"
 privileged:
@@ -43,6 +48,7 @@ options:
   enable_ha_mqtt: false
   enable_geek_ui: true
   ble_mode: "auto"
+  luci_password: ""
 schema:
   lan_ip: str?
   production_host: str?
@@ -65,3 +71,4 @@ schema:
   enable_ha_mqtt: bool
   enable_geek_ui: bool
   ble_mode: list(auto|central_slave|parallel)
+  luci_password: password?

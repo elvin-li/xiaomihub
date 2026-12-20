@@ -4,6 +4,19 @@ Release history for **XiaomiHub Native (`native` default branch, single-binary R
 
 **XiaomiHub Native（`native` 默认主分支，单文件 Rust 原生版）**更新日志。
 
+## 0.9.16 - 2026-12-20
+
+### Security & Fixed / 安全与修复
+
+- **`LINK-01` (`src/integrations/unihome_link.rs`)**: Implemented byte-exact UniHome `v0.6.18` feature-bound HMAC-SHA256 proofs (`FEATURE_FRAME_AUTH = 0x01`), directional session MAC keys (`xhl1-mac-c2s` / `xhl1-mac-s2c`), and framed integrity envelopes (`[uvarint len][dir(1B)][seq(8B BE)][inner][hmac(32B)]`) for all post-`READY` traffic including broadcasts; keyed TCP rejects unframed downgrade by default unless `allow_unframed_tcp_auth = true`.
+- **`LINK-07` (`src/integrations/ha_mqtt.rs`)**: Tracked per-topic SHA-256 discovery payload hashes and periodically refreshed device metadata so updated names/models re-publish retained HA MQTT discovery without reconnecting.
+- **`PKG-01` / `PKG-05` (`src/integrations/luci_api.rs`, `src/integrations/mod.rs`, `src/integrations/console.html`, `xiaomihub*/config.yaml`)**: Enabled verified HA Supervisor Ingress (`ingress: true`, `ingress_port: 18088`, `ingress_entry: /identity`, `host_dbus: true`, `homeassistant: "2026.9.0"`) trusting only `172.30.32.2`/loopback with validated `X-Ingress-Path`, rejecting spoofed LAN headers.
+- **`LAN-09` (`src/integrations/luci_api.rs`)**: Enforced `Origin`/`Referer` CSRF checks on loopback identity/config writes even when a valid `stok` token is supplied.
+- **`LAN-05` (`src/integrations/geek_ui.rs`, `src/integrations/luci_api.rs`)**: Blocked cross-origin and anonymous non-loopback access to `/__xh_geek_passcode` and added single-use 60s handoff tokens (`?xh_handoff=...`) issued by authenticated LuCI `/api/geek-passcode`.
+- **Random first-boot admin password (`src/config.rs`, `config.example.toml`)**: Removed hardcoded `"XiaomiHub"` default password fallback; generates a strong random password to `identity/current/luci_password` (`0600`) on first boot while honoring `LUCI_PASSWORD` env var and HAOS `luci_password` option.
+- **`PKG-04` (`xiaomihub*/build.yaml`, `xiaomihub*/Dockerfile`)**: Replaced circular `build_from` references with `ghcr.io/elvin-li/xiaomihub:0.9.16`.
+- **`PKG-07`**: Synced documentation versions to `0.9.16` / `0.9.16-native` with HA `2026.9.0+` floor.
+
 ## 0.9.15 - 2026-12-20
 
 ### Fixed / 修复

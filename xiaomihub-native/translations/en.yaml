@@ -62,3 +62,6 @@ configuration:
   ble_mode:
     name: "BLE Mesh Write Arbitration Mode"
     description: "auto (readonly while standby), central_slave, or parallel."
+  luci_password:
+    name: "Web Console Admin Password"
+    description: "Optional password for direct LAN Web Console login (auto-generated in /data/identity/current/luci_password if left empty; Ingress does not need it)."

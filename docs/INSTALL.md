@@ -172,7 +172,7 @@ Simply point `core.data_dir` and `core.identity_dir` at your existing directorie
 | `[identity]` | `did`, `uid`, `homeid`, `mac`, `sn` | `""` | Spare router identity metadata |
 | | `token`, `miot_key`, `partner_id`, `bind_key` | `""` | Spare router credentials (`miot_key`: 16-byte Cloud OT PSK) |
 | | `country` / `model` / `hardware` / `display_name` | `"cn"` / `"xiaomi.router.rd08"` / `"RD08"` / `"XiaomiHub Native"` | Region & device profile |
-| | `priority` / `admin_password` | `"160.0.0"` / `"XiaomiHub"` | mDNS election priority & console password |
+| | `priority` / `admin_password` | `"160.0.0"` / `""` | mDNS election priority & console password (auto-generated in `identity/current/luci_password` `0600` if empty) |
 | `[ports]` | `luci_http` / `geek_ui` | `18088` / `18086` | Web Console & Geek UI ports |
 | | `unihome_link_tcp` / `unihome_link_sock` | `18089` / `"/tmp/xiaomihub/link.sock"` | UniHome Link v1 listeners |
 | | `central_mqtt_tls` / `filesync_tls_psk` / `miio_udp` | `18883` / `18873` / `54321` | mTLS sync/broker, `fileSync` & miIO UDP |
@@ -378,7 +378,7 @@ Native Rust 启动时自动通过 `NativeConfig::hydrate_from_legacy_dirs()` 回
 | `[identity]` | `did`, `uid`, `homeid`, `mac`, `sn` | `""` | 备用路由器身份信息 |
 | | `token`, `miot_key`, `partner_id`, `bind_key` | `""` | 备用路由器密钥（`miot_key` 为 16 字节 Cloud OT PSK） |
 | | `country` / `model` / `hardware` / `display_name` | `"cn"` / `"xiaomi.router.rd08"` / `"RD08"` / `"XiaomiHub Native"` | 区域与机型元数据 |
-| | `priority` / `admin_password` | `"160.0.0"` / `"XiaomiHub"` | mDNS 选举优先级与管理密码 |
+| | `priority` / `admin_password` | `"160.0.0"` / `""` | mDNS 选举优先级与管理密码（留空则首次启动随机生成至 `identity/current/luci_password` `0600`） |
 | `[ports]` | `luci_http` / `geek_ui` | `18088` / `18086` | 控制台与极客版端口 |
 | | `unihome_link_tcp` / `unihome_link_sock` | `18089` / `"/tmp/xiaomihub/link.sock"` | UniHome Link v1 监听 |
 | | `central_mqtt_tls` / `filesync_tls_psk` / `miio_udp` | `18883` / `18873` / `54321` | mTLS 协同、`fileSync` 与 miIO UDP |
@@ -405,7 +405,7 @@ Native Rust 启动时自动通过 `NativeConfig::hydrate_from_legacy_dirs()` 回
 
 ### 7. 首次启动安全清单、端口与升级备份
 
-1. 打开 `http://<IP>:18088/identity`，使用默认密码 **`XiaomiHub`** 解锁。
+1. 打开 `http://<IP>:18088/identity`，使用 `identity/current/luci_password` 中首次启动生成的随机密码（或 HAOS `luci_password` / `LUCI_PASSWORD` 配置）解锁；通过 HA Ingress 访问无需密码。
 2. 局域网部署请**立即在「身份与容灾」页修改 `admin_password`**。
 3. 跨机接入 UniHome Link 建议配置 `[unihome_link].key` HMAC-SHA256 共享密钥。
 4. 路径 B 导入前请务必设置 `production_did` 防护栏。

@@ -1,6 +1,6 @@
 [package]
 name = "xiaomihub"
-version = "0.9.15-native"
+version = "0.9.16-native"
 edition = "2021"
 license = "LicenseRef-XiaomiHub-NonCommercial-NoModification"
 description = "Ultra-lean single-binary native Xiaomi Central Hub standby, primary failover, Cloud OT & local BLE/Mesh 2.0 gateway"
