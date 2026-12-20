@@ -4,6 +4,17 @@ Starting with **`0.9.14`**, the canonical `xiaomihub` HAOS App and Docker image 
 
 自 **`0.9.14`** 起，主线 `xiaomihub` HAOS 应用与 Docker 镜像已统一切换为 **`native` 默认主分支的单文件 Rust 原生版**；下方 `0.6.4`–`0.2.0` 为历史 Python 容器版记录（归档于 `main` 分支）。
 
+## 0.9.15 - 2026-12-20
+
+### Fixed / 修复
+
+- **Virtual central hub MiIO LAN UDP & OT RPC replies (`src/cloud_ot/mod.rs`, `adaff75`)** / **虚拟中枢 MiIO LAN UDP 与 OT RPC 应答修复**：
+  - Unified `build_miio_rpc_response` and added `serve_lan_miio_sock` so `get_properties`, `set_properties`, and `action` return structured MiIO responses (`code: -4001` for unsupported hub-level properties/actions) instead of generic `["ok"]`, alongside `miIO.info` / `_otc.info` / `local.status`.
+- **Audit fixes (`UH-05`, `LINK-06`, `PKG-11/12`, `dd2178d`)** / **审计问题修复**：
+  - **`UH-05` (`src/ble/mesh_health.rs`)**: Advanced `next_probe_at` by `offline_backoff_s` when an `Offline` device yields a non-failure or unverified probe result (and `Suspect` retry backoff on unverified commands) to prevent tight probe loops.
+  - **`LINK-06` (`src/integrations/unihome_link.rs`)**: Failed closed with `FT_ERROR` (`E_AUTH`) when `require_auth_on_unix` is enabled and the auth key is empty.
+  - **`PKG-11/12` (`xiaomihub/config.yaml`)**: Added `homeassistant: "2026.9.0"` minimum version floor and set `/share` mapping to `read_only: true`.
+
 ## 0.9.14 - 2026-12-19
 
 ### Changed & Added / 重大切换与新增
