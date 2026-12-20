@@ -3,6 +3,7 @@
 use crate::ble::mesh_proxy::{MeshCommandBus, MeshOp};
 use crate::bus::MipsBus;
 use crate::config::NativeConfig;
+use crate::crypto::sha256_bytes;
 use crate::http_client::build_tls_client_config;
 use crate::secondary::mqtt_wire::{
     decode_mqtt_packet, encode_mqtt_connect_with_will, encode_mqtt_packet, encode_mqtt_publish_ex,
@@ -306,6 +307,56 @@ fn build_discovery_messages(
     msgs
 }
 
+fn collect_discovery_updates(
+    settings: &HaBridgeSettings,
+    store: &HubStore,
+    discovery_hashes: &mut HashMap<String, [u8; 32]>,
+    by_did: &mut HashMap<String, HaDeviceMeta>,
+    by_node: &mut HashMap<String, String>,
+) -> Vec<(String, Vec<u8>)> {
+    let mut devices = collect_ha_devices(store);
+    let mut pending = Vec::new();
+    for mut dev in devices.drain(..) {
+        dev.state_topic = format!("{}/{}/{}/state", settings.topic_prefix, dev.proto, dev.node_id);
+        for (dtopic, dpayload) in build_discovery_messages(settings, &dev) {
+            let digest = sha256_bytes(&dpayload);
+            if discovery_hashes.get(&dtopic) != Some(&digest) {
+                discovery_hashes.insert(dtopic.clone(), digest);
+                pending.push((dtopic, dpayload));
+            }
+        }
+        if by_node.contains_key(&dev.node_id) || by_node.len() < MAX_HA_CACHED_DEVICES {
+            by_node.insert(dev.node_id.clone(), dev.did.clone());
+        }
+        if by_did.contains_key(&dev.did) || by_did.len() < MAX_HA_CACHED_DEVICES {
+            by_did.insert(dev.did.clone(), dev);
+        }
+    }
+    pending
+}
+
+async fn emit_discovery_updates<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    updates: Vec<(String, Vec<u8>)>,
+    ha_stats: &Arc<HaMqttStats>,
+) -> Result<usize> {
+    let mut emitted = 0usize;
+    let mut batch_buf = Vec::with_capacity(4096);
+    for (dtopic, dpayload) in updates {
+        batch_buf.extend_from_slice(&encode_mqtt_publish_ex(&dtopic, &dpayload, 0, None, true)?);
+        emitted += 1;
+        ha_stats.published.fetch_add(1, Ordering::Relaxed);
+        if batch_buf.len() >= 16384 {
+            mqtt_write_timed(stream, &batch_buf).await?;
+            batch_buf.clear();
+        }
+    }
+    if !batch_buf.is_empty() {
+        mqtt_write_timed(stream, &batch_buf).await?;
+    }
+    Ok(emitted)
+}
+
 /// Run the supervised HA MQTT Discovery client loop until cancelled.
 pub async fn run_ha_mqtt_bridge(
     cfg: Arc<RwLock<NativeConfig>>,
@@ -455,45 +506,38 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
     )
     .await?;
 
-    // Emit discovery configs & build node_id -> HaDeviceMeta index
-    let st_c = Arc::clone(store);
-    let mut devices = tokio::task::spawn_blocking(move || collect_ha_devices(&st_c))
-        .await
-        .unwrap_or_default();
+    // Emit discovery configs & build node_id -> HaDeviceMeta index (tracking SHA-256 hashes for metadata updates)
+    let mut discovery_hashes: HashMap<String, [u8; 32]> = HashMap::new();
     let mut by_did: HashMap<String, HaDeviceMeta> = HashMap::new();
     let mut by_node: HashMap<String, String> = HashMap::new();
-    let mut entity_count = 0usize;
-    let mut batch_buf = Vec::with_capacity(4096);
-    for mut dev in devices.drain(..) {
-        dev.state_topic = format!("{}/{}/{}/state", settings.topic_prefix, dev.proto, dev.node_id);
-        for (dtopic, dpayload) in build_discovery_messages(settings, &dev) {
-            batch_buf.extend_from_slice(&encode_mqtt_publish_ex(&dtopic, &dpayload, 0, None, true)?);
-            entity_count += 1;
-            ha_stats.published.fetch_add(1, Ordering::Relaxed);
-            if batch_buf.len() >= 16384 {
-                mqtt_write_timed(&mut stream, &batch_buf).await?;
-                batch_buf.clear();
-            }
-        }
-        if by_node.len() < MAX_HA_CACHED_DEVICES {
-            by_node.insert(dev.node_id.clone(), dev.did.clone());
-        }
-        if by_did.len() < MAX_HA_CACHED_DEVICES {
-            by_did.insert(dev.did.clone(), dev);
-        }
-    }
-    if !batch_buf.is_empty() {
-        mqtt_write_timed(&mut stream, &batch_buf).await?;
-    }
+    let (init_updates, next_hashes, next_by_did, next_by_node) = {
+        let st_c = Arc::clone(store);
+        let settings_c = settings.clone();
+        let mut h = std::mem::take(&mut discovery_hashes);
+        let mut bd = std::mem::take(&mut by_did);
+        let mut bn = std::mem::take(&mut by_node);
+        tokio::task::spawn_blocking(move || {
+            let upd = collect_discovery_updates(&settings_c, &st_c, &mut h, &mut bd, &mut bn);
+            (upd, h, bd, bn)
+        })
+        .await
+        .unwrap_or_default()
+    };
+    discovery_hashes = next_hashes;
+    by_did = next_by_did;
+    by_node = next_by_node;
+    emit_discovery_updates(&mut stream, init_updates, ha_stats).await?;
     ha_stats
         .entities_discovered
-        .store(entity_count, Ordering::Relaxed);
+        .store(discovery_hashes.len(), Ordering::Relaxed);
 
     let mesh_cmd_prefix = format!("{}/mesh/", settings.topic_prefix);
     let mut iot_rx = bus.subscribe("local/appMsg/notify/iot/#");
     let mut state_cache: HashMap<String, Map<String, Value>> = HashMap::new();
     let mut ping_tick = tokio::time::interval(Duration::from_secs(30));
     ping_tick.tick().await;
+    let mut discovery_tick = tokio::time::interval(Duration::from_secs(60));
+    discovery_tick.tick().await;
     let mut last_rx = tokio::time::Instant::now();
     let mut ping_deadline: Option<tokio::time::Instant> = None;
 
@@ -576,6 +620,28 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
                 mqtt_write_timed(&mut stream, &encode_mqtt_packet(&MqttPacket::PingReq)?).await?;
                 if ping_deadline.is_none() {
                     ping_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(20));
+                }
+            }
+            _ = discovery_tick.tick() => {
+                let st_c = Arc::clone(store);
+                let settings_c = settings.clone();
+                let mut h = std::mem::take(&mut discovery_hashes);
+                let mut bd = std::mem::take(&mut by_did);
+                let mut bn = std::mem::take(&mut by_node);
+                let (updates, next_h, next_bd, next_bn) = tokio::task::spawn_blocking(move || {
+                    let upd = collect_discovery_updates(&settings_c, &st_c, &mut h, &mut bd, &mut bn);
+                    (upd, h, bd, bn)
+                })
+                .await
+                .unwrap_or_default();
+                discovery_hashes = next_h;
+                by_did = next_bd;
+                by_node = next_bn;
+                if !updates.is_empty() {
+                    emit_discovery_updates(&mut stream, updates, ha_stats).await?;
+                    ha_stats
+                        .entities_discovered
+                        .store(discovery_hashes.len(), Ordering::Relaxed);
                 }
             }
             Some(msg) = iot_rx.recv() => {
@@ -846,6 +912,67 @@ mod tests {
         tok.cancel();
         let _ = h.await;
         let _ = srv.await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ha_mqtt_discovery_republishes_on_metadata_change() {
+        let root = std::env::temp_dir().join(format!("xh_hamqtt_meta_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = HubStore::open(&root).unwrap();
+        let settings = HaBridgeSettings {
+            host: "127.0.0.1".into(),
+            port: 1883,
+            username: String::new(),
+            password: String::new(),
+            tls: false,
+            discovery_prefix: "homeassistant".into(),
+            topic_prefix: "xiaomihub".into(),
+        };
+        let mut hashes = HashMap::new();
+        let mut by_did = HashMap::new();
+        let mut by_node = HashMap::new();
+
+        store
+            .upsert_device(&DeviceRecord {
+                did: "mesh.meta.1".into(),
+                dev_name: "Old Name".into(),
+                connect_type: "16".into(),
+                pdid: "3169".into(),
+                model: "yeelink.light.old".into(),
+                online: "1".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let first = collect_discovery_updates(&settings, &store, &mut hashes, &mut by_did, &mut by_node);
+        assert_eq!(first.len(), 1);
+        let p1 = String::from_utf8_lossy(&first[0].1);
+        assert!(p1.contains("Old Name"));
+        assert!(p1.contains("yeelink.light.old"));
+
+        // Unchanged metadata must not re-publish
+        let second = collect_discovery_updates(&settings, &store, &mut hashes, &mut by_did, &mut by_node);
+        assert!(second.is_empty());
+
+        // Updated name/model must re-publish retained discovery with new metadata
+        store
+            .upsert_device(&DeviceRecord {
+                did: "mesh.meta.1".into(),
+                dev_name: "New Name".into(),
+                connect_type: "16".into(),
+                pdid: "3169".into(),
+                model: "yeelink.light.new".into(),
+                online: "1".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let third = collect_discovery_updates(&settings, &store, &mut hashes, &mut by_did, &mut by_node);
+        assert_eq!(third.len(), 1);
+        let p3 = String::from_utf8_lossy(&third[0].1);
+        assert!(p3.contains("New Name"));
+        assert!(p3.contains("yeelink.light.new"));
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

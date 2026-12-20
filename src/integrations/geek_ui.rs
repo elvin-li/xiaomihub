@@ -77,7 +77,7 @@ const PRIMARY_OFFLINE_HTML: &str = r#"<!DOCTYPE html>
 <a href="/identity" id="con">前往控制台 (:18088/identity)</a>
 </main><script>(function(){var c=document.getElementById("con");if(c){c.href=location.protocol+"//"+location.hostname+":18088/identity";}})();</script></body></html>"#;
 
-const AUTO_LOGIN_SNIPPET: &[u8] = br#"<script>(function(){if(window.__xhGeekAutoLogin)return;window.__xhGeekAutoLogin=1;var busy=0,tries=0,obs=null;function fill(){if(busy||tries>=5)return;var pw=document.querySelector('input[type="password"],input[maxlength="6"],input[name*="pass" i]');if(!pw&&location.pathname==="/"){}busy=1;tries++;fetch("/__xh_geek_passcode",{cache:"no-store"}).then(function(r){return r.json();}).then(function(d){if(!d||d.code!==0||!d.passcode)return;var c=d.passcode;for(var i=0;i<6;i++){var n=48+c.charCodeAt(i)-48;document.dispatchEvent(new KeyboardEvent("keydown",{keyCode:n,which:n,key:c[i],bubbles:true}));}if(obs){obs.disconnect();obs=null;}}).catch(function(){}).finally(function(){busy=0;});}if(typeof MutationObserver!=="undefined"){obs=new MutationObserver(fill);obs.observe(document.documentElement||document,{childList:true,subtree:true});}fill();})();</script>"#;
+const AUTO_LOGIN_SNIPPET: &[u8] = br#"<script>(function(){if(window.__xhGeekAutoLogin)return;window.__xhGeekAutoLogin=1;var htok="";try{var sp=new URLSearchParams(location.search);htok=sp.get("xh_handoff")||"";if(htok&&history.replaceState){sp.delete("xh_handoff");var q=sp.toString();history.replaceState(null,"",location.pathname+(q?"?"+q:"")+location.hash);}}catch(_){}var busy=0,tries=0,obs=null;function fill(){if(busy||tries>=5)return;var pw=document.querySelector('input[type="password"],input[maxlength="6"],input[name*="pass" i]');if(!pw&&location.pathname==="/"){}busy=1;tries++;var hdrs={};if(htok){hdrs["X-XH-Geek-Handoff"]=htok;htok="";}fetch("/__xh_geek_passcode",{cache:"no-store",headers:hdrs}).then(function(r){return r.json();}).then(function(d){if(!d||d.code!==0||!d.passcode)return;var c=d.passcode;for(var i=0;i<6;i++){var n=48+c.charCodeAt(i)-48;document.dispatchEvent(new KeyboardEvent("keydown",{keyCode:n,which:n,key:c[i],bubbles:true}));}if(obs){obs.disconnect();obs=null;}}).catch(function(){}).finally(function(){busy=0;});}if(typeof MutationObserver!=="undefined"){obs=new MutationObserver(fill);obs.observe(document.documentElement||document,{childList:true,subtree:true});}fill();})();</script>"#;
 
 #[derive(Clone)]
 struct CachedAsset {
@@ -124,10 +124,13 @@ impl RamAssetCache {
 }
 
 const MAX_GEEK_CONNS: usize = 64;
+const MAX_HANDOFF_TOKENS: usize = 32;
+const HANDOFF_TTL: Duration = Duration::from_secs(60);
 
-/// Shared Geek Web UI runtime state (`passcode` + RAM/Disk FDS asset cache).
+/// Shared Geek Web UI runtime state (`passcode`, single-use handoff tokens, and RAM/Disk FDS asset cache).
 pub struct GeekUiState {
     passcode: RwLock<String>,
+    handoffs: RwLock<HashMap<String, Instant>>,
     disk_cache_dir: PathBuf,
     ram_cache: tokio::sync::Mutex<RamAssetCache>,
     ws_throttle: tokio::sync::Mutex<crate::integrations::LoginThrottle>,
@@ -164,6 +167,7 @@ impl GeekUiState {
 
         Arc::new(Self {
             passcode: RwLock::new(passcode),
+            handoffs: RwLock::new(HashMap::new()),
             disk_cache_dir: cache_dir,
             ram_cache: tokio::sync::Mutex::new(RamAssetCache::default()),
             ws_throttle: tokio::sync::Mutex::new(crate::integrations::LoginThrottle::new()),
@@ -173,6 +177,47 @@ impl GeekUiState {
 
     pub fn passcode(&self) -> String {
         self.passcode.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Issue a short-lived single-use handoff token (60s TTL) for authenticated LuCI -> Geek UI auto-login.
+    pub fn issue_handoff(&self) -> String {
+        let now = Instant::now();
+        let mut g = self.handoffs.write().unwrap_or_else(|e| e.into_inner());
+        g.retain(|_, exp| *exp > now);
+        if g.len() >= MAX_HANDOFF_TOKENS {
+            if let Some(oldest) = g
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+            {
+                g.remove(&oldest);
+            }
+        }
+        let mut raw = [0u8; 24];
+        random_bytes(&mut raw);
+        let tok = hex::encode(raw);
+        g.insert(tok.clone(), now + HANDOFF_TTL);
+        tok
+    }
+
+    /// Consume a single-use handoff token in constant time (always removes on match or expiry).
+    pub fn consume_handoff(&self, supplied: &str) -> bool {
+        if supplied.len() != 48 || !supplied.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        let now = Instant::now();
+        let mut g = self.handoffs.write().unwrap_or_else(|e| e.into_inner());
+        g.retain(|_, exp| *exp > now);
+        let matched = g
+            .keys()
+            .find(|k| mesh_core::crypto::ct_eq(k.as_bytes(), supplied.as_bytes()))
+            .cloned();
+        if let Some(k) = matched {
+            g.remove(&k);
+            true
+        } else {
+            false
+        }
     }
 
     fn cache_stem(path: &str) -> String {
@@ -500,7 +545,7 @@ pub async fn run_geek_ui_server(
                     }
                     let io = TokioIo::new(PrefixedIo::new(hdr_buf, tcp));
                     let svc = service_fn(move |req| {
-                        handle_geek_http(req, Arc::clone(&c), Arc::clone(&rs), Arc::clone(&gs))
+                        handle_geek_http(req, peer, port, Arc::clone(&c), Arc::clone(&rs), Arc::clone(&gs))
                     });
                     let conn = http1::Builder::new()
                         .timer(TokioTimer::new())
@@ -528,8 +573,66 @@ fn geek_resp(status: StatusCode, content_type: &str, body: impl Into<Bytes>, ext
     http_response(status, content_type, body, &hdrs)
 }
 
+fn geek_same_origin_ok(headers: &hyper::HeaderMap, listen_port: u16) -> bool {
+    let raw = headers
+        .get(hyper::header::ORIGIN)
+        .or_else(|| headers.get(hyper::header::REFERER))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    if raw.is_empty() {
+        return true;
+    }
+    if raw.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let Some(rest) = raw
+        .strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let is_https = raw.starts_with("https://");
+    let authority = rest.split('/').next().unwrap_or("");
+    let (host, port_opt) = if let Some(after) = authority.strip_prefix('[') {
+        let Some((h, tail)) = after.split_once(']') else {
+            return false;
+        };
+        let p = tail.strip_prefix(':').and_then(|s| s.parse::<u16>().ok());
+        (h, p)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        let Ok(p) = p_str.parse::<u16>() else {
+            return false;
+        };
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+    let effective = port_opt.unwrap_or(if is_https { 443 } else { 80 });
+    if let Some(host_hdr) = headers.get(hyper::header::HOST).and_then(|v| v.to_str().ok()) {
+        if authority.eq_ignore_ascii_case(host_hdr.trim()) {
+            return true;
+        }
+    }
+    let hl = host.to_ascii_lowercase();
+    matches!(hl.as_str(), "127.0.0.1" | "localhost" | "::1") && effective == listen_port
+}
+
+fn extract_query_param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == name && !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
 async fn handle_geek_http(
     req: Request<Incoming>,
+    peer: SocketAddr,
+    listen_port: u16,
     cfg: Arc<RwLock<NativeConfig>>,
     role_state: Arc<HubRoleState>,
     geek_state: Arc<GeekUiState>,
@@ -553,6 +656,7 @@ async fn handle_geek_http(
     }
 
     let req_path = req.uri().path();
+    let req_query = req.uri().query().unwrap_or("");
     let wants_gzip = req
         .headers()
         .get("accept-encoding")
@@ -561,6 +665,30 @@ async fn handle_geek_http(
         .unwrap_or(false);
 
     if req_path == "/__xh_geek_passcode" {
+        if !geek_same_origin_ok(req.headers(), listen_port) {
+            return Ok(geek_resp(
+                StatusCode::FORBIDDEN,
+                "application/json; charset=utf-8",
+                Bytes::from_static(br#"{"code":403,"error":"cross-origin request rejected"}"#),
+                &[("cache-control", "no-store")],
+            ));
+        }
+        let handoff_tok = req
+            .headers()
+            .get("x-xh-geek-handoff")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| extract_query_param(req_query, "handoff"));
+        let valid_handoff = handoff_tok.is_some_and(|t| geek_state.consume_handoff(t));
+        if !valid_handoff && !peer.ip().to_canonical().is_loopback() {
+            return Ok(geek_resp(
+                StatusCode::UNAUTHORIZED,
+                "application/json; charset=utf-8",
+                Bytes::from_static(br#"{"code":401,"error":"authenticated handoff token required"}"#),
+                &[("cache-control", "no-store")],
+            ));
+        }
         let (data_dir, lan_ip, geek_port) = {
             let g = cfg.read().unwrap_or_else(|e| e.into_inner());
             (
@@ -569,16 +697,18 @@ async fn handle_geek_http(
                 g.ports.geek_ui,
             )
         };
-        let auto_on = tokio::task::spawn_blocking(move || geek_auto_login_enabled(&data_dir))
-            .await
-            .unwrap_or(false);
-        if !auto_on {
-            return Ok(geek_resp(
-                StatusCode::FORBIDDEN,
-                "application/json; charset=utf-8",
-                Bytes::from_static(br#"{"code":403,"error":"geek auto login disabled"}"#),
-                &[("cache-control", "no-store")],
-            ));
+        if !valid_handoff {
+            let auto_on = tokio::task::spawn_blocking(move || geek_auto_login_enabled(&data_dir))
+                .await
+                .unwrap_or(false);
+            if !auto_on {
+                return Ok(geek_resp(
+                    StatusCode::FORBIDDEN,
+                    "application/json; charset=utf-8",
+                    Bytes::from_static(br#"{"code":403,"error":"geek auto login disabled"}"#),
+                    &[("cache-control", "no-store")],
+                ));
+            }
         }
         let body = serde_json::to_vec(&json!({
             "code": 0,
@@ -1294,6 +1424,80 @@ mod tests {
         ws.write_all(&send_masked(real.as_bytes())).await.unwrap();
         let (_, pl) = ws_read_frame(&mut ws).await.unwrap().unwrap();
         assert!(String::from_utf8_lossy(&pl).contains("429"));
+
+        tok.cancel();
+        let _ = h.await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn geek_passcode_blocks_cross_origin_and_uses_single_use_handoff() {
+        let root = std::env::temp_dir().join(format!("xh_geek_lan05_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+
+        let mut cfg = NativeConfig::default();
+        cfg.core.data_dir = root.clone();
+        cfg.core.offline_floor = true;
+        cfg.ports.geek_ui = port;
+        atomic_write_bytes(&root.join("local/ble-gateway.json"), br#"{"geek_auto_login":true}"#, 0o600).unwrap();
+
+        let cfg_rw = Arc::new(RwLock::new(cfg));
+        let bus = Arc::new(MipsBus::new());
+        let store = Arc::new(HubStore::open(&root).unwrap());
+        let role = Arc::new(HubRoleState::new(ROLE_PRIMARY));
+        let link_hub = UniHomeLinkHub::new();
+        let mesh_bus = MeshCommandBus::new();
+        let geek_state = GeekUiState::new(&root);
+
+        // Single-use handoff token verification
+        let htok = geek_state.issue_handoff();
+        assert!(geek_state.consume_handoff(&htok));
+        assert!(!geek_state.consume_handoff(&htok), "handoff token must be single-use");
+
+        let tok = CancellationToken::new();
+        let h = tokio::spawn({
+            let c = Arc::clone(&cfg_rw);
+            let b = Arc::clone(&bus);
+            let s = Arc::clone(&store);
+            let r = Arc::clone(&role);
+            let lh = Arc::clone(&link_hub);
+            let mb = Arc::clone(&mesh_bus);
+            let gs = Arc::clone(&geek_state);
+            let t = tok.clone();
+            async move { let _ = run_geek_ui_server(c, b, s, r, lh, mb, gs, t).await; }
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Cross-origin request to /__xh_geek_passcode must be rejected with 403
+        let r_cross = send_http(HttpRequest {
+            url: &format!("http://127.0.0.1:{port}/__xh_geek_passcode"),
+            headers: vec![("Origin".into(), "https://evil.example".into())],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(r_cross.status, 403);
+
+        // Same-origin header with single-use handoff works once
+        let htok2 = geek_state.issue_handoff();
+        let r_ok = send_http(HttpRequest {
+            url: &format!("http://127.0.0.1:{port}/__xh_geek_passcode"),
+            headers: vec![("X-XH-Geek-Handoff".into(), htok2.clone())],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(r_ok.status, 200);
+        // Same-origin check passes for matching Host
+        let mut hdrs = hyper::HeaderMap::new();
+        hdrs.insert(hyper::header::HOST, HeaderValue::from_str(&format!("192.168.1.10:{port}")).unwrap());
+        hdrs.insert(hyper::header::ORIGIN, HeaderValue::from_str(&format!("http://192.168.1.10:{port}")).unwrap());
+        assert!(geek_same_origin_ok(&hdrs, port));
+        hdrs.insert(hyper::header::ORIGIN, HeaderValue::from_static("https://evil.example"));
+        assert!(!geek_same_origin_ok(&hdrs, port));
 
         tok.cancel();
         let _ = h.await;

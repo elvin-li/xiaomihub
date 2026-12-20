@@ -180,7 +180,7 @@ footer.hint{text-align:center;margin:20px 0 0;font-size:12px}
 <main class="workspace">
 <section class="auth-bar" id="auth-box" hidden aria-labelledby="auth-heading">
 <h2 id="auth-heading">管理密码解锁</h2>
-<p class="hint">跨网段保存配置需先用管理密码解锁当前标签页（默认见 hub.yaml <code>identity.default_admin_password</code>）。</p>
+<p class="hint">跨网段保存配置需先用管理密码解锁当前标签页（首次启动自动生成于 <code>identity/current/luci_password</code>，或通过 HAOS <code>luci_password</code> 选项设置）。</p>
 <form id="auth-form" method="POST" aria-labelledby="auth-heading">
 <div class="row">
 <div class="field grow"><label for="auth-pwd">管理密码</label><div class="pw-wrap"><input id="auth-pwd" name="admin_password" type="password" autocomplete="current-password" required><button type="button" class="pw-btn" id="pw-auth" data-pw="auth-pwd" aria-label="显示密码" aria-pressed="false">👁</button></div></div>
@@ -250,7 +250,7 @@ footer.hint{text-align:center;margin:20px 0 0;font-size:12px}
 <div class="grid-3">
 <div class="field"><label for="id-miot-key">miot_key（出厂密钥）</label><div class="pw-wrap"><input id="id-miot-key" name="miot_key" type="password" autocomplete="new-password" aria-describedby="id-miot-key-hint"><button type="button" class="pw-btn" id="pw-key" data-pw="id-miot-key" aria-label="显示密码" aria-pressed="false">👁</button></div><span id="id-miot-key-hint" class="field-hint">留空保持原值。</span></div>
 <div class="field"><label for="id-token">token</label><div class="pw-wrap"><input id="id-token" name="token" type="password" autocomplete="new-password" aria-describedby="id-token-hint"><button type="button" class="pw-btn" id="pw-tok" data-pw="id-token" aria-label="显示密码" aria-pressed="false">👁</button></div><span id="id-token-hint" class="field-hint">留空保持原值。</span></div>
-<div class="field"><label for="id-luci-pwd">管理密码</label><div class="pw-wrap"><input id="id-luci-pwd" name="luci_password" type="password" autocomplete="new-password" aria-describedby="id-luci-pwd-hint"><button type="button" class="pw-btn" id="pw-luci" data-pw="id-luci-pwd" aria-label="显示密码" aria-pressed="false">👁</button></div><span id="id-luci-pwd-hint" class="field-hint">留空保持原值；默认见 hub.yaml <code>identity.default_admin_password</code>。</span></div>
+<div class="field"><label for="id-luci-pwd">管理密码</label><div class="pw-wrap"><input id="id-luci-pwd" name="luci_password" type="password" autocomplete="new-password" aria-describedby="id-luci-pwd-hint"><button type="button" class="pw-btn" id="pw-luci" data-pw="id-luci-pwd" aria-label="显示密码" aria-pressed="false">👁</button></div><span id="id-luci-pwd-hint" class="field-hint">留空保持原值；首次启动随机生成于 <code>identity/current/luci_password</code>，或通过 HAOS <code>luci_password</code> 选项设置。</span></div>
 </div>
 </fieldset>
 </section>
@@ -482,11 +482,15 @@ const on=(s,e,f)=>$(s).addEventListener(e,f);
 const XQ_KEY='a2ffa5c9be07488bbb04a3a47d3c5f6a';
 const _rt={};
 const _snap={st:null,ble:null,ha:null,link:null,off:null,lan:null};
+const INGRESS_BASE=(typeof window.__XH_INGRESS_BASE__==='string'?window.__XH_INGRESS_BASE__.replace(/\/+$/,''):'');
 let stok='';
 try{stok=sessionStorage.getItem('xh_stok')||'';}catch(_){}
 
+function baseUrl(path) {
+  return INGRESS_BASE + path;
+}
 function apiUrl(path) {
-  return stok ? '/;stok=' + encodeURIComponent(stok) + path : path;
+  return INGRESS_BASE + (stok ? '/;stok=' + encodeURIComponent(stok) + path : path);
 }
 
 function sched(k,fn,ms){clearTimeout(_rt[k]);_rt[k]=setTimeout(()=>fn().catch(()=>{}),ms);}
@@ -645,13 +649,13 @@ function renderOff(j){
   renderOverview();
 }
 
-async function load(){applyState(await(await fetch('/api/state')).json());}
-async function loadBle(){applyBle(await(await fetch('/api/ble-gateway')).json());}
-async function loadHa(){applyHa(await(await fetch('/api/ha-bridge')).json());}
-async function loadLink(){applyLink(await(await fetch('/api/unihome-link')).json());}
-async function loadOff(){renderOff(await(await fetch('/api/offline-keys')).json());}
+async function load(){applyState(await(await fetch(baseUrl('/api/state'))).json());}
+async function loadBle(){applyBle(await(await fetch(baseUrl('/api/ble-gateway'))).json());}
+async function loadHa(){applyHa(await(await fetch(baseUrl('/api/ha-bridge'))).json());}
+async function loadLink(){applyLink(await(await fetch(baseUrl('/api/unihome-link'))).json());}
+async function loadOff(){renderOff(await(await fetch(baseUrl('/api/offline-keys'))).json());}
 async function loadBootstrap(){
-  const j=await(await fetch('/api/bootstrap')).json();
+  const j=await(await fetch(baseUrl('/api/bootstrap'))).json();
   if(j.hub_lan)_snap.lan=j.hub_lan;
   if(j.identity)applyState(j.identity);
   if(j.ble)applyBle(j.ble);
@@ -782,7 +786,7 @@ on('#auth-form','submit',async(ev)=>{
   btn.disabled=true;setMsg('#auth-msg','验证中…','');
   try{
     const nonce='0_'+Math.floor(Date.now()/1000)+'_'+Math.floor(Math.random()*1000000),hash=sha256Hex(nonce+sha256Hex(pwd+XQ_KEY));
-    const r=await fetch('/cgi-bin/luci/api/xqsystem/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:'admin',nonce,password:hash})});
+    const r=await fetch(baseUrl('/cgi-bin/luci/api/xqsystem/login'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:'admin',nonce,password:hash})});
     const j=await r.json();
     if(r.ok&&j.code===0&&j.token){stok=j.token;try{sessionStorage.setItem('xh_stok',stok);}catch(_){}$('#auth-pwd').value='';setMsg('#auth-msg','已解锁。','ok');$('#auth-box').hidden=true;syncAuth();toast('管理会话已解锁','ok');}
     else setMsg('#auth-msg',j.msg||'密码错误','err');
@@ -856,7 +860,7 @@ on('#off-qr-btn','click',()=>{
   clearTimeout(_qt);_qsid='';
   postJson('/api/offline-qr',{action:'start',region:($('#off-region').value||'cn').trim()},'#off-msg','#off-qr-btn','获取二维码…','请先解锁管理密码。','请用米家扫码确认（仅保存本地密钥）。',(j)=>{if(j.qr_rows&&j.session_id){_qsid=j.session_id;drawQrRows(j.qr_rows);_qt=setTimeout(()=>pollQr(j.session_id,60),2000);}});
 });
-on('#off-passcode-btn','click',()=>postJson('/api/geek-passcode',null,'#off-msg','#off-passcode-btn','读取连接码…','请先解锁管理密码。',(j)=>'极客版 6 位连接码: '+j.passcode+(j.url?' · '+j.url:''),null));
+on('#off-passcode-btn','click',()=>postJson('/api/geek-passcode',null,'#off-msg','#off-passcode-btn','读取连接码…','请先解锁管理密码。',(j)=>'极客版 6 位连接码: '+j.passcode+((j.handoff_url||j.url)?' · '+(j.handoff_url||j.url):''),null));
 on('#off-ota-btn','click',()=>postJson('/api/offline-ota',null,'#off-msg','#off-ota-btn','提交固件更新…','请先解锁管理密码。',(j)=>'已安排本地 OTA（当前 '+(j.pack_version||'未安装')+'），将自动验签重启。',null));
 on('#off-form','submit',(ev)=>{
   ev.preventDefault();

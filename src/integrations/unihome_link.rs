@@ -6,13 +6,168 @@
 use crate::ble::mesh_proxy::{MeshCommandBus, MeshOp};
 use crate::bus::MipsBus;
 use crate::config::NativeConfig;
-use crate::crypto::random_bytes;
+use crate::crypto::{hmac_sha256_parts, random_bytes};
 use crate::secondary::{HubRoleState, ROLE_PRIMARY};
 use crate::store::HubStore;
 use crate::util::write_all_timed;
 use anyhow::{bail, Result};
 use bytes::Bytes;
 pub use protocols_core::unihome_link::*;
+
+// ---------------------------------------------------------------------------
+// LINK-01: Frame Auth & Feature-Bound Proof (byte-exact with UniHome v0.6.18)
+// ---------------------------------------------------------------------------
+
+pub const FEATURE_FRAME_AUTH: u64 = 0x01;
+pub const MAC_DIR_C2S: u8 = 0x01;
+pub const MAC_DIR_S2C: u8 = 0x02;
+pub const CTX_MAC_C2S: &[u8] = b"xhl1-mac-c2s";
+pub const CTX_MAC_S2C: &[u8] = b"xhl1-mac-s2c";
+pub const MAC_TAG_LEN: usize = 32;
+pub const MAC_HDR_LEN: usize = 9; // direction (1B) + uint64 BE seq (8B)
+pub const MAC_OVERHEAD: usize = MAC_HDR_LEN + MAC_TAG_LEN; // 41
+
+pub fn link_server_proof_features(key: &[u8], cnonce: &[u8], snonce: &[u8], features: u64) -> [u8; 32] {
+    if (features & 0xFFFF_FFFF) == 0 {
+        hmac_sha256_parts(key, &[b"xhl1-server", cnonce, snonce])
+    } else {
+        let fbytes = (features as u32).to_be_bytes();
+        hmac_sha256_parts(key, &[b"xhl1-server", cnonce, snonce, &fbytes])
+    }
+}
+
+pub fn link_client_proof_features(key: &[u8], cnonce: &[u8], snonce: &[u8], features: u64) -> [u8; 32] {
+    if (features & 0xFFFF_FFFF) == 0 {
+        hmac_sha256_parts(key, &[b"xhl1-client", snonce, cnonce])
+    } else {
+        let fbytes = (features as u32).to_be_bytes();
+        hmac_sha256_parts(key, &[b"xhl1-client", snonce, cnonce, &fbytes])
+    }
+}
+
+pub fn derive_session_mac_keys(key: &[u8], cnonce: &[u8], snonce: &[u8]) -> ([u8; 32], [u8; 32]) {
+    let c2s_key = hmac_sha256_parts(key, &[CTX_MAC_C2S, cnonce, snonce]);
+    let s2c_key = hmac_sha256_parts(key, &[CTX_MAC_S2C, snonce, cnonce]);
+    (c2s_key, s2c_key)
+}
+
+pub fn strip_frame_length(frame: &[u8]) -> Result<&[u8]> {
+    let (_, pos) = dec_uvarint(frame, 0, frame.len())?;
+    Ok(&frame[pos..])
+}
+
+pub fn wrap_auth_frame(key: &[u8; 32], direction: u8, seq: u64, inner: &[u8]) -> Result<Vec<u8>> {
+    if direction != MAC_DIR_C2S && direction != MAC_DIR_S2C {
+        bail!("bad auth direction");
+    }
+    if seq == 0 {
+        bail!("bad auth seq");
+    }
+    let payload_len = MAC_HDR_LEN
+        .checked_add(inner.len())
+        .and_then(|v| v.checked_add(MAC_TAG_LEN))
+        .ok_or_else(|| anyhow::anyhow!("auth frame length overflow"))?;
+    if payload_len > MAX_FRAME + MAC_OVERHEAD {
+        bail!("frame too large");
+    }
+    let mut hdr = [0u8; MAC_HDR_LEN];
+    hdr[0] = direction;
+    hdr[1..9].copy_from_slice(&seq.to_be_bytes());
+    let tag = hmac_sha256_parts(key, &[&hdr, inner]);
+
+    let mut out = Vec::with_capacity(5 + payload_len);
+    enc_uvarint_into(payload_len as u64, &mut out);
+    out.extend_from_slice(&hdr);
+    out.extend_from_slice(inner);
+    out.extend_from_slice(&tag);
+    Ok(out)
+}
+
+pub fn unwrap_auth_frame<'a>(
+    key: &[u8; 32],
+    expected_direction: u8,
+    last_seq: u64,
+    payload: &'a [u8],
+) -> Result<(u64, &'a [u8])> {
+    if payload.len() < MAC_OVERHEAD + 1 {
+        bail!("truncated auth frame");
+    }
+    if payload[0] != expected_direction {
+        bail!("auth direction mismatch");
+    }
+    let seq = u64::from_be_bytes(payload[1..9].try_into().unwrap());
+    if seq <= last_seq {
+        bail!("auth replay or out-of-order frame");
+    }
+    let body_end = payload.len() - MAC_TAG_LEN;
+    let inner = &payload[MAC_HDR_LEN..body_end];
+    let tag = &payload[body_end..];
+    let expected_tag = hmac_sha256_parts(key, &[&payload[..body_end]]);
+    if !mesh_core::crypto::ct_eq(tag, &expected_tag) {
+        bail!("auth tag mismatch");
+    }
+    Ok((seq, inner))
+}
+
+fn decode_uvarint_streaming(buf: &[u8]) -> Result<Option<(u64, usize)>> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    for (i, &b) in buf.iter().enumerate() {
+        if i == 9 {
+            if b > 0x01 {
+                bail!("varint overflow");
+            }
+            return Ok(Some((val | ((b as u64) << 63), 10)));
+        }
+        val |= ((b & 0x7F) as u64) << shift;
+        if (b & 0x80) == 0 {
+            return Ok(Some((val, i + 1)));
+        }
+        shift += 7;
+    }
+    if buf.len() >= 10 {
+        bail!("varint too long");
+    }
+    Ok(None)
+}
+
+pub fn try_decode_raw_frame(buf: &[u8], max_frame: usize) -> Result<Option<(&[u8], usize)>> {
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    let Some((len_u, hdr_end)) = decode_uvarint_streaming(buf)? else {
+        return Ok(None);
+    };
+    let len = usize::try_from(len_u).map_err(|_| anyhow::anyhow!("bad frame length"))?;
+    if len == 0 || len > max_frame {
+        bail!("bad frame length {len}");
+    }
+    let Some(limit) = hdr_end.checked_add(len) else {
+        bail!("frame length overflow");
+    };
+    if buf.len() < limit {
+        return Ok(None);
+    }
+    Ok(Some((&buf[hdr_end..limit], limit)))
+}
+
+pub fn decode_frame_inner(inner: &[u8]) -> Result<(u8, u64, Option<LinkVal>)> {
+    if inner.is_empty() {
+        bail!("truncated inner frame");
+    }
+    let ftype = inner[0];
+    let (seq, pos) = dec_uvarint(inner, 1, inner.len())?;
+    let body = if pos == inner.len() {
+        None
+    } else {
+        let (v, end_pos) = decode_value(inner, pos, 0, inner.len())?;
+        if end_pos != inner.len() {
+            bail!("trailing bytes after frame value");
+        }
+        Some(v)
+    };
+    Ok((ftype, seq, body))
+}
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -724,7 +879,7 @@ pub async fn run_unihome_link_server(
     link_hub: Arc<UniHomeLinkHub>,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let (data_dir, bind_host_cfg, tcp_port, sock_path, auth_key, req_unix_auth, server_name) = {
+    let (data_dir, bind_host_cfg, tcp_port, sock_path, auth_key, req_unix_auth, allow_unframed_tcp_auth, server_name) = {
         let g = cfg.read().unwrap_or_else(|e| e.into_inner());
         (
             g.core.data_dir.clone(),
@@ -733,6 +888,7 @@ pub async fn run_unihome_link_server(
             g.ports.unihome_link_sock.clone(),
             g.unihome_link.key.as_bytes().to_vec(),
             g.unihome_link.require_auth_on_unix,
+            g.unihome_link.allow_unframed_tcp_auth,
             g.unihome_link.server_name.clone(),
         )
     };
@@ -811,7 +967,7 @@ pub async fn run_unihome_link_server(
                         let tok = cancel.child_token();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            let _ = serve_link_client(stream, false, hub, rs, key, false, sname, tok).await;
+                            let _ = serve_link_client(stream, false, hub, rs, key, false, allow_unframed_tcp_auth, sname, tok).await;
                         });
                     }
                     Err(e) => {
@@ -840,7 +996,7 @@ pub async fn run_unihome_link_server(
                         let tok = cancel.child_token();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            let _ = serve_link_client(stream, true, hub, rs, key, req_unix_auth, sname, tok).await;
+                            let _ = serve_link_client(stream, true, hub, rs, key, req_unix_auth, allow_unframed_tcp_auth, sname, tok).await;
                         });
                     }
                     Err(e) => {
@@ -923,6 +1079,28 @@ async fn link_write_timed<S: AsyncWrite + Unpin>(stream: &mut S, buf: &[u8]) -> 
     write_all_timed(stream, buf, Duration::from_secs(5), "unihome link").await
 }
 
+struct FrameAuthSession {
+    c2s_key: [u8; 32],
+    s2c_key: [u8; 32],
+    tx_seq: u64,
+    rx_seq: u64,
+}
+
+async fn write_link_wire<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    raw_frame: &[u8],
+    auth: &mut Option<FrameAuthSession>,
+) -> Result<()> {
+    if let Some(ref mut fa) = auth {
+        fa.tx_seq = fa.tx_seq.checked_add(1).ok_or_else(|| anyhow::anyhow!("auth tx seq overflow"))?;
+        let inner = strip_frame_length(raw_frame)?;
+        let wrapped = wrap_auth_frame(&fa.s2c_key, MAC_DIR_S2C, fa.tx_seq, inner)?;
+        link_write_timed(stream, &wrapped).await
+    } else {
+        link_write_timed(stream, raw_frame).await
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
@@ -931,6 +1109,7 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
     role_state: Arc<HubRoleState>,
     key_bytes: Vec<u8>,
     req_unix_auth: bool,
+    allow_unframed_tcp_auth: bool,
     server_name: String,
     cancel: CancellationToken,
 ) -> Result<()> {
@@ -942,17 +1121,46 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
     let mut cnonce = [0u8; NONCE_LEN];
     let mut snonce = [0u8; NONCE_LEN];
     let mut need_auth = false;
+    let mut server_features: u64 = 0;
+    let mut frame_auth: Option<FrameAuthSession> = None;
     let handshake_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut last_rx = tokio::time::Instant::now();
 
     loop {
-        let max_len = if stage == ClientStage::Ready { MAX_FRAME } else { PRE_AUTH_MAX_FRAME };
-        while let Some((ftype, seq, body, used)) = try_decode_frame(&rx_buf, max_len)? {
-            if used == rx_buf.len() {
-                rx_buf.clear();
-            } else {
-                rx_buf.drain(..used);
+        let max_len = if stage == ClientStage::Ready {
+            if frame_auth.is_some() { MAX_FRAME + MAC_OVERHEAD } else { MAX_FRAME }
+        } else {
+            PRE_AUTH_MAX_FRAME
+        };
+        while let Some((ftype, seq, body)) = if stage == ClientStage::Ready && frame_auth.is_some() {
+            match try_decode_raw_frame(&rx_buf, max_len)? {
+                Some((payload, used)) => {
+                    let fa = frame_auth.as_mut().unwrap();
+                    let (new_seq, inner) = unwrap_auth_frame(&fa.c2s_key, MAC_DIR_C2S, fa.rx_seq, payload)?;
+                    fa.rx_seq = new_seq;
+                    let dec = decode_frame_inner(inner)?;
+                    if used == rx_buf.len() {
+                        rx_buf.clear();
+                    } else {
+                        rx_buf.drain(..used);
+                    }
+                    Some(dec)
+                }
+                None => None,
             }
+        } else {
+            match try_decode_frame(&rx_buf, max_len)? {
+                Some((ft, sq, bd, used)) => {
+                    if used == rx_buf.len() {
+                        rx_buf.clear();
+                    } else {
+                        rx_buf.drain(..used);
+                    }
+                    Some((ft, sq, bd))
+                }
+                None => None,
+            }
+        } {
             match stage {
                 ClientStage::Hello => {
                     if ftype != FT_HELLO {
@@ -975,6 +1183,17 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
                         let _ = link_write_timed(&mut stream, &encode_frame(FT_ERROR, 0, Some(&LinkVal::List(vec![LinkVal::Int(E_PROTOCOL), LinkVal::Str("bad nonce".into())])))?).await;
                         return Ok(());
                     }
+                    let client_features: u64 = if arr.len() >= 4 {
+                        match arr[3].as_i64() {
+                            Some(n) if n >= 0 => n as u64,
+                            _ => {
+                                let _ = link_write_timed(&mut stream, &encode_frame(FT_ERROR, 0, Some(&LinkVal::List(vec![LinkVal::Int(E_PROTOCOL), LinkVal::Str("bad client features".into())])))?).await;
+                                return Ok(());
+                            }
+                        }
+                    } else {
+                        0
+                    };
                     cnonce.copy_from_slice(cn);
                     random_bytes(&mut snonce);
                     if is_unix && req_unix_auth && key_bytes.is_empty() {
@@ -992,9 +1211,27 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
                         .await;
                         return Ok(());
                     }
-                    need_auth = !key_bytes.is_empty() && (!is_unix || req_unix_auth);
+                    let client_wants_frame_auth = (client_features & FEATURE_FRAME_AUTH) != 0;
+                    if !key_bytes.is_empty() && !is_unix && !client_wants_frame_auth && !allow_unframed_tcp_auth {
+                        let _ = link_write_timed(
+                            &mut stream,
+                            &encode_frame(
+                                FT_ERROR,
+                                0,
+                                Some(&LinkVal::List(vec![
+                                    LinkVal::Int(E_AUTH),
+                                    LinkVal::Str("frame auth required on keyed TCP link".into()),
+                                ])),
+                            )?,
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                    let use_frame_auth = !key_bytes.is_empty() && client_wants_frame_auth;
+                    server_features = if use_frame_auth { FEATURE_FRAME_AUTH } else { 0 };
+                    need_auth = (!key_bytes.is_empty() && (!is_unix || req_unix_auth)) || use_frame_auth;
                     let sproof_val = if !key_bytes.is_empty() {
-                        LinkVal::Bytes(link_server_proof(&key_bytes, &cnonce, &snonce).to_vec())
+                        LinkVal::Bytes(link_server_proof_features(&key_bytes, &cnonce, &snonce, server_features).to_vec())
                     } else {
                         LinkVal::Null
                     };
@@ -1008,6 +1245,7 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
                             LinkVal::Bytes(snonce.to_vec()),
                             LinkVal::Bool(need_auth),
                             sproof_val,
+                            LinkVal::Int(server_features as i64),
                         ])),
                     )?;
                     link_write_timed(&mut stream, &welcome).await?;
@@ -1020,7 +1258,7 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
                             .and_then(|v| v.as_list())
                             .and_then(|arr| arr.first())
                             .and_then(|v| v.as_bytes());
-                        let expected = link_client_proof(&key_bytes, &cnonce, &snonce);
+                        let expected = link_client_proof_features(&key_bytes, &cnonce, &snonce, server_features);
                         ok = supplied
                             .map(|b| b.len() == 32 && mesh_core::crypto::ct_eq(b, &expected))
                             .unwrap_or(false);
@@ -1029,13 +1267,26 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
                         let _ = link_write_timed(&mut stream, &encode_frame(FT_ERROR, 0, Some(&LinkVal::List(vec![LinkVal::Int(E_AUTH), LinkVal::Str("auth failed".into())])))?).await;
                         return Ok(());
                     }
+                    let ready_flags = if (server_features & FEATURE_FRAME_AUTH) != 0 {
+                        let (c2s_key, s2c_key) = derive_session_mac_keys(&key_bytes, &cnonce, &snonce);
+                        frame_auth = Some(FrameAuthSession {
+                            c2s_key,
+                            s2c_key,
+                            tx_seq: 0,
+                            rx_seq: 0,
+                        });
+                        FEATURE_FRAME_AUTH as i64
+                    } else {
+                        0
+                    };
                     stage = ClientStage::Ready;
-                    link_write_timed(&mut stream, &encode_frame(FT_READY, 0, Some(&LinkVal::List(vec![LinkVal::Int(0)])))?).await?;
+                    link_write_timed(&mut stream, &encode_frame(FT_READY, 0, Some(&LinkVal::List(vec![LinkVal::Int(ready_flags)])))?).await?;
                 }
                 ClientStage::Ready => match ftype {
                     FT_BYE => return Ok(()),
                     FT_PING => {
-                        link_write_timed(&mut stream, &encode_frame(FT_PONG, seq, None)?).await?;
+                        let raw = encode_frame(FT_PONG, seq, None)?;
+                        write_link_wire(&mut stream, &raw, &mut frame_auth).await?;
                     }
                     FT_PONG => {}
                     FT_SUB => {
@@ -1045,32 +1296,37 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
                         }
                         let snap = hub.build_sub_snapshot(&role_state);
                         let reply = encode_frame(FT_RESULT, seq, Some(&snap))?;
-                        link_write_timed(&mut stream, &reply).await?;
+                        write_link_wire(&mut stream, &reply, &mut frame_auth).await?;
                     }
                     FT_GET => {
                         let vals = body.as_ref().and_then(|v| v.as_list()).unwrap_or(&[]);
                         let res_val = hub.handle_get(vals);
-                        link_write_timed(&mut stream, &encode_frame(FT_RESULT, seq, Some(&res_val))?).await?;
+                        let reply = encode_frame(FT_RESULT, seq, Some(&res_val))?;
+                        write_link_wire(&mut stream, &reply, &mut frame_auth).await?;
                     }
                     FT_SET => {
                         let vals = body.as_ref().and_then(|v| v.as_list()).unwrap_or(&[]);
                         let res_val = hub.handle_set(vals, &role_state).await;
-                        link_write_timed(&mut stream, &encode_frame(FT_RESULT, seq, Some(&res_val))?).await?;
+                        let reply = encode_frame(FT_RESULT, seq, Some(&res_val))?;
+                        write_link_wire(&mut stream, &reply, &mut frame_auth).await?;
                     }
                     FT_ACTION => {
                         match hub.handle_action(body.as_ref(), &role_state).await {
                             Ok(val) => {
-                                link_write_timed(&mut stream, &encode_frame(FT_RESULT, seq, Some(&val))?).await?;
+                                let reply = encode_frame(FT_RESULT, seq, Some(&val))?;
+                                write_link_wire(&mut stream, &reply, &mut frame_auth).await?;
                             }
                             Err((code, msg)) => {
                                 let err = LinkVal::List(vec![LinkVal::Int(code), LinkVal::Str(msg)]);
-                                link_write_timed(&mut stream, &encode_frame(FT_ERROR, seq, Some(&err))?).await?;
+                                let reply = encode_frame(FT_ERROR, seq, Some(&err))?;
+                                write_link_wire(&mut stream, &reply, &mut frame_auth).await?;
                             }
                         }
                     }
                     _ => {
                         let err = LinkVal::List(vec![LinkVal::Int(E_UNKNOWN_TYPE), LinkVal::Str(format!("type {ftype}"))]);
-                        link_write_timed(&mut stream, &encode_frame(FT_ERROR, seq, Some(&err))?).await?;
+                        let reply = encode_frame(FT_ERROR, seq, Some(&err))?;
+                        write_link_wire(&mut stream, &reply, &mut frame_auth).await?;
                     }
                 },
             }
@@ -1079,7 +1335,11 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
             rx_buf.shrink_to(16384);
         }
 
-        let rx_cap = if stage == ClientStage::Ready { MAX_FRAME } else { PRE_AUTH_MAX_FRAME };
+        let rx_cap = if stage == ClientStage::Ready {
+            if frame_auth.is_some() { MAX_FRAME + MAC_OVERHEAD } else { MAX_FRAME }
+        } else {
+            PRE_AUTH_MAX_FRAME
+        };
         let idle_deadline = if stage == ClientStage::Ready {
             last_rx + Duration::from_secs(300)
         } else {
@@ -1089,7 +1349,16 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
             _ = cancel.cancelled() => {
                 if stage == ClientStage::Ready {
                     if let Ok(bye) = encode_frame(FT_BYE, 0, None) {
-                        let _ = write_all_timed(&mut stream, &bye, Duration::from_millis(200), "unihome link bye").await;
+                        let wire = if let Some(ref mut fa) = frame_auth {
+                            fa.tx_seq = fa.tx_seq.wrapping_add(1).max(1);
+                            strip_frame_length(&bye)
+                                .ok()
+                                .and_then(|inner| wrap_auth_frame(&fa.s2c_key, MAC_DIR_S2C, fa.tx_seq, inner).ok())
+                                .unwrap_or(bye)
+                        } else {
+                            bye
+                        };
+                        let _ = write_all_timed(&mut stream, &wire, Duration::from_millis(200), "unihome link bye").await;
                     }
                 }
                 return Ok(());
@@ -1106,7 +1375,7 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
             }, if guard.subscribed => {
                 match bcast_res {
                     Ok(frame) => {
-                        link_write_timed(&mut stream, &frame).await?;
+                        write_link_wire(&mut stream, &frame, &mut frame_auth).await?;
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         tracing::warn!(lagged = n, "UniHome Link client lagged; disconnecting cleanly for resync");
@@ -1146,7 +1415,7 @@ mod tests {
             let role_c = Arc::clone(&role);
             let tok_c = tok.clone();
             async move {
-                serve_link_client(srv, false, hub_c, role_c, Vec::new(), false, "test".into(), tok_c).await
+                serve_link_client(srv, false, hub_c, role_c, Vec::new(), false, false, "test".into(), tok_c).await
             }
         });
         // Send FT_PING instead of FT_HELLO with a HELLO-shaped list -> must reject & close!
@@ -1176,7 +1445,7 @@ mod tests {
             let role_c = Arc::clone(&role);
             let tok_c = tok.clone();
             async move {
-                serve_link_client(srv2, false, hub_c, role_c, Vec::new(), false, "test".into(), tok_c).await
+                serve_link_client(srv2, false, hub_c, role_c, Vec::new(), false, false, "test".into(), tok_c).await
             }
         });
         cli2.write_all(&encode_frame(FT_HELLO, 0, Some(&LinkVal::List(vec![LinkVal::Int(1), LinkVal::Str("ok".into()), LinkVal::Bytes(vec![0x11; 16])]))).unwrap()).await.unwrap();
@@ -1202,7 +1471,7 @@ mod tests {
             let role_c = Arc::clone(&role);
             let tok_c = tok.clone();
             async move {
-                serve_link_client(srv, false, hub_c, role_c, Vec::new(), false, "test".into(), tok_c).await
+                serve_link_client(srv, false, hub_c, role_c, Vec::new(), false, false, "test".into(), tok_c).await
             }
         });
         cli.write_all(&encode_frame(FT_HELLO, 0, Some(&LinkVal::List(vec![LinkVal::Int(1), LinkVal::Str("ok".into()), LinkVal::Bytes(vec![0x22; 16])]))).unwrap()).await.unwrap();
@@ -1496,6 +1765,7 @@ mod tests {
             role,
             Vec::new(),
             true,
+            false,
             "test-hub".into(),
             CancellationToken::new(),
         ));
@@ -1522,5 +1792,320 @@ mod tests {
         let arr = body.unwrap();
         assert_eq!(arr.as_list().unwrap()[0].as_i64(), Some(E_AUTH));
         let _ = task.await;
+    }
+
+    async fn read_one_plain_frame<S: AsyncRead + Unpin>(stream: &mut S, buf: &mut Vec<u8>) -> (u8, u64, Option<LinkVal>) {
+        let mut tmp = [0u8; 4096];
+        loop {
+            if let Some((ft, seq, body, used)) = try_decode_frame(buf, MAX_FRAME).unwrap() {
+                buf.drain(..used);
+                return (ft, seq, body);
+            }
+            let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut tmp))
+                .await
+                .expect("read timeout")
+                .expect("read err");
+            assert!(n > 0, "unexpected EOF");
+            buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+
+    async fn read_one_auth_frame<S: AsyncRead + Unpin>(
+        stream: &mut S,
+        buf: &mut Vec<u8>,
+        s2c_key: &[u8; 32],
+        last_seq: &mut u64,
+    ) -> (u8, u64, Option<LinkVal>) {
+        let mut tmp = [0u8; 4096];
+        loop {
+            if let Some((payload, used)) = try_decode_raw_frame(buf, MAX_FRAME + MAC_OVERHEAD).unwrap() {
+                let payload_owned = payload.to_vec();
+                buf.drain(..used);
+                let (new_seq, inner) = unwrap_auth_frame(s2c_key, MAC_DIR_S2C, *last_seq, &payload_owned).unwrap();
+                *last_seq = new_seq;
+                return decode_frame_inner(inner).unwrap();
+            }
+            let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut tmp))
+                .await
+                .expect("read timeout")
+                .expect("read err");
+            assert!(n > 0, "unexpected EOF");
+            buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+
+    #[tokio::test]
+    async fn link01_frame_auth_handshake_roundtrip_and_broadcast_framing() {
+        let key = b"super-secret-link-key-012345".to_vec();
+        let cnonce = [0x42u8; NONCE_LEN];
+        let hub = UniHomeLinkHub::new();
+        hub.publish_mibeacon(
+            "blt.3.fa",
+            1371,
+            -55,
+            &[(SENSOR_SIID, PIID_TEMPERATURE, LinkVal::Float(23.5))],
+        );
+        let role = Arc::new(HubRoleState::new(ROLE_PRIMARY));
+        let (mut cli, srv) = tokio::io::duplex(16384);
+        let tok = CancellationToken::new();
+        let task = tokio::spawn(serve_link_client(
+            srv,
+            false,
+            Arc::clone(&hub),
+            role,
+            key.clone(),
+            false,
+            false,
+            "test-hub".into(),
+            tok.clone(),
+        ));
+
+        let hello = encode_frame(
+            FT_HELLO,
+            0,
+            Some(&LinkVal::List(vec![
+                LinkVal::Int(LINK_VERSION as i64),
+                LinkVal::Str("unihome".into()),
+                LinkVal::Bytes(cnonce.to_vec()),
+                LinkVal::Int(FEATURE_FRAME_AUTH as i64),
+            ])),
+        )
+        .unwrap();
+        cli.write_all(&hello).await.unwrap();
+
+        let mut rx = Vec::new();
+        let (ft, _, body) = read_one_plain_frame(&mut cli, &mut rx).await;
+        assert_eq!(ft, FT_WELCOME);
+        let w = body.unwrap();
+        let w_arr = w.as_list().unwrap();
+        assert_eq!(w_arr.len(), 6, "WELCOME must have 6 elements");
+        let snonce = w_arr[2].as_bytes().unwrap().to_vec();
+        assert_eq!(w_arr[3], LinkVal::Bool(true));
+        let sproof = w_arr[4].as_bytes().unwrap();
+        assert_eq!(w_arr[5].as_i64(), Some(FEATURE_FRAME_AUTH as i64));
+        assert_eq!(
+            sproof,
+            &link_server_proof_features(&key, &cnonce, &snonce, FEATURE_FRAME_AUTH)
+        );
+        // Feature-bound proof must differ from legacy un-featured proof
+        assert_ne!(sproof, &link_server_proof(&key, &cnonce, &snonce));
+
+        let cproof = link_client_proof_features(&key, &cnonce, &snonce, FEATURE_FRAME_AUTH);
+        cli.write_all(&encode_frame(FT_AUTH, 0, Some(&LinkVal::List(vec![LinkVal::Bytes(cproof.to_vec())]))).unwrap())
+            .await
+            .unwrap();
+
+        let (ft, _, body) = read_one_plain_frame(&mut cli, &mut rx).await;
+        assert_eq!(ft, FT_READY);
+        assert_eq!(body.unwrap().as_list().unwrap()[0].as_i64(), Some(FEATURE_FRAME_AUTH as i64));
+
+        let (c2s_key, s2c_key) = derive_session_mac_keys(&key, &cnonce, &snonce);
+        let mut rx_seq = 0u64;
+        let mut tx_seq = 0u64;
+
+        let mut send_auth = |ftype: u8, seq: u64, b: Option<&LinkVal>| {
+            tx_seq += 1;
+            let raw = encode_frame(ftype, seq, b).unwrap();
+            let inner = strip_frame_length(&raw).unwrap();
+            wrap_auth_frame(&c2s_key, MAC_DIR_C2S, tx_seq, inner).unwrap()
+        };
+
+        // SUB
+        cli.write_all(&send_auth(FT_SUB, 1, None)).await.unwrap();
+        let (ft, sq, body) = read_one_auth_frame(&mut cli, &mut rx, &s2c_key, &mut rx_seq).await;
+        assert_eq!(ft, FT_RESULT);
+        assert_eq!(sq, 1);
+        assert!(body.is_some());
+
+        // GET
+        let get_req = LinkVal::List(vec![LinkVal::List(vec![
+            LinkVal::Int(0),
+            LinkVal::Int(SENSOR_SIID as i64),
+            LinkVal::Int(PIID_TEMPERATURE as i64),
+        ])]);
+        cli.write_all(&send_auth(FT_GET, 2, Some(&get_req))).await.unwrap();
+        let (ft, sq, body) = read_one_auth_frame(&mut cli, &mut rx, &s2c_key, &mut rx_seq).await;
+        assert_eq!(ft, FT_RESULT);
+        assert_eq!(sq, 2);
+        assert_eq!(
+            body.unwrap().as_list().unwrap()[0].as_list().unwrap()[0],
+            LinkVal::Float(23.5)
+        );
+
+        // PING
+        cli.write_all(&send_auth(FT_PING, 3, None)).await.unwrap();
+        let (ft, sq, _) = read_one_auth_frame(&mut cli, &mut rx, &s2c_key, &mut rx_seq).await;
+        assert_eq!(ft, FT_PONG);
+        assert_eq!(sq, 3);
+
+        // Broadcast must also be wrapped with MAC_DIR_S2C & monotonic seq!
+        hub.publish_mibeacon(
+            "blt.3.fa",
+            1371,
+            -50,
+            &[(SENSOR_SIID, PIID_TEMPERATURE, LinkVal::Float(24.0))],
+        );
+        let (ft, _, body) = read_one_auth_frame(&mut cli, &mut rx, &s2c_key, &mut rx_seq).await;
+        assert_eq!(ft, FT_PROPS);
+        assert!(body.is_some());
+        assert_eq!(rx_seq, 4);
+
+        tok.cancel();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn link01_keyed_tcp_rejects_downgrade_unless_opted_in() {
+        let key = b"downgrade-test-key".to_vec();
+        let hub = UniHomeLinkHub::new();
+        let role = Arc::new(HubRoleState::new(ROLE_PRIMARY));
+        let (mut cli, srv) = tokio::io::duplex(4096);
+        let task = tokio::spawn(serve_link_client(
+            srv,
+            false,
+            hub,
+            role,
+            key,
+            false,
+            false,
+            "test-hub".into(),
+            CancellationToken::new(),
+        ));
+        // 3-element HELLO (no FEATURE_FRAME_AUTH) on keyed TCP must be rejected with E_AUTH
+        let downgrade_hello = encode_frame(
+            FT_HELLO,
+            0,
+            Some(&LinkVal::List(vec![
+                LinkVal::Int(LINK_VERSION as i64),
+                LinkVal::Str("mitm".into()),
+                LinkVal::Bytes(vec![0x55; NONCE_LEN]),
+            ])),
+        )
+        .unwrap();
+        cli.write_all(&downgrade_hello).await.unwrap();
+        let mut rx = Vec::new();
+        let (ft, _, body) = read_one_plain_frame(&mut cli, &mut rx).await;
+        assert_eq!(ft, FT_ERROR);
+        assert_eq!(body.unwrap().as_list().unwrap()[0].as_i64(), Some(E_AUTH));
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn link01_rejects_tampered_mac_and_replayed_seq() {
+        let key = b"mac-tamper-key".to_vec();
+        let cnonce = [0x33u8; NONCE_LEN];
+        for tamper_mode in ["mac", "replay"] {
+            let hub = UniHomeLinkHub::new();
+            let role = Arc::new(HubRoleState::new(ROLE_PRIMARY));
+            let (mut cli, srv) = tokio::io::duplex(8192);
+            let task = tokio::spawn(serve_link_client(
+                srv,
+                false,
+                hub,
+                role,
+                key.clone(),
+                false,
+                false,
+                "test-hub".into(),
+                CancellationToken::new(),
+            ));
+            let hello = encode_frame(
+                FT_HELLO,
+                0,
+                Some(&LinkVal::List(vec![
+                    LinkVal::Int(LINK_VERSION as i64),
+                    LinkVal::Str("u".into()),
+                    LinkVal::Bytes(cnonce.to_vec()),
+                    LinkVal::Int(FEATURE_FRAME_AUTH as i64),
+                ])),
+            )
+            .unwrap();
+            cli.write_all(&hello).await.unwrap();
+            let mut rx = Vec::new();
+            let (ft, _, body) = read_one_plain_frame(&mut cli, &mut rx).await;
+            assert_eq!(ft, FT_WELCOME);
+            let snonce = body.unwrap().as_list().unwrap()[2].as_bytes().unwrap().to_vec();
+            let cproof = link_client_proof_features(&key, &cnonce, &snonce, FEATURE_FRAME_AUTH);
+            cli.write_all(&encode_frame(FT_AUTH, 0, Some(&LinkVal::List(vec![LinkVal::Bytes(cproof.to_vec())]))).unwrap())
+                .await
+                .unwrap();
+            let (ft, _, _) = read_one_plain_frame(&mut cli, &mut rx).await;
+            assert_eq!(ft, FT_READY);
+
+            let (c2s_key, s2c_key) = derive_session_mac_keys(&key, &cnonce, &snonce);
+            let raw_ping = encode_frame(FT_PING, 1, None).unwrap();
+            let inner = strip_frame_length(&raw_ping).unwrap();
+
+            if tamper_mode == "mac" {
+                let mut bad = wrap_auth_frame(&c2s_key, MAC_DIR_C2S, 1, inner).unwrap();
+                let last = bad.len() - 1;
+                bad[last] ^= 0xFF;
+                cli.write_all(&bad).await.unwrap();
+                let res = tokio::time::timeout(Duration::from_secs(2), task).await.unwrap();
+                assert!(res.unwrap().is_err(), "tampered MAC must abort session");
+            } else {
+                let f1 = wrap_auth_frame(&c2s_key, MAC_DIR_C2S, 2, inner).unwrap();
+                cli.write_all(&f1).await.unwrap();
+                let mut rx_seq = 0u64;
+                let (ft, _, _) = read_one_auth_frame(&mut cli, &mut rx, &s2c_key, &mut rx_seq).await;
+                assert_eq!(ft, FT_PONG);
+                // Replayed / out-of-order seq=1 after seq=2 must be rejected
+                let f_replay = wrap_auth_frame(&c2s_key, MAC_DIR_C2S, 1, inner).unwrap();
+                cli.write_all(&f_replay).await.unwrap();
+                let res = tokio::time::timeout(Duration::from_secs(2), task).await.unwrap();
+                assert!(res.unwrap().is_err(), "out-of-order/replayed seq must abort session");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn link01_unkeyed_unix_socket_stays_compatible() {
+        let hub = UniHomeLinkHub::new();
+        let role = Arc::new(HubRoleState::new(ROLE_PRIMARY));
+        let (mut cli, srv) = tokio::io::duplex(4096);
+        let task = tokio::spawn(serve_link_client(
+            srv,
+            true,
+            hub,
+            role,
+            Vec::new(),
+            false,
+            false,
+            "unix-hub".into(),
+            CancellationToken::new(),
+        ));
+        let hello = encode_frame(
+            FT_HELLO,
+            0,
+            Some(&LinkVal::List(vec![
+                LinkVal::Int(LINK_VERSION as i64),
+                LinkVal::Str("local".into()),
+                LinkVal::Bytes(vec![0x11; NONCE_LEN]),
+            ])),
+        )
+        .unwrap();
+        cli.write_all(&hello).await.unwrap();
+        let mut rx = Vec::new();
+        let (ft, _, body) = read_one_plain_frame(&mut cli, &mut rx).await;
+        assert_eq!(ft, FT_WELCOME);
+        let w = body.unwrap();
+        let w_arr = w.as_list().unwrap();
+        assert_eq!(w_arr[3], LinkVal::Bool(false));
+        assert_eq!(w_arr[5].as_i64(), Some(0));
+
+        cli.write_all(&encode_frame(FT_AUTH, 0, Some(&LinkVal::List(vec![LinkVal::Null]))).unwrap())
+            .await
+            .unwrap();
+        let (ft, _, body) = read_one_plain_frame(&mut cli, &mut rx).await;
+        assert_eq!(ft, FT_READY);
+        assert_eq!(body.unwrap().as_list().unwrap()[0].as_i64(), Some(0));
+
+        cli.write_all(&encode_frame(FT_PING, 9, None).unwrap()).await.unwrap();
+        let (ft, sq, _) = read_one_plain_frame(&mut cli, &mut rx).await;
+        assert_eq!(ft, FT_PONG);
+        assert_eq!(sq, 9);
+
+        cli.write_all(&encode_frame(FT_BYE, 0, None).unwrap()).await.unwrap();
+        assert!(task.await.unwrap().is_ok());
     }
 }

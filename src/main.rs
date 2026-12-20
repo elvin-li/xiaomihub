@@ -311,6 +311,12 @@ async fn run_daemon(config_path: PathBuf, haos_options: Option<PathBuf>) -> Resu
         loaded.apply_haos_options(hp)?;
     }
     loaded.hydrate_from_legacy_dirs();
+    if loaded.ensure_admin_password()? {
+        tracing::info!(
+            path = %loaded.core.identity_dir.join("current/luci_password").display(),
+            "generated random Web Console admin password on first boot (mode 0600)"
+        );
+    }
     loaded.validate()?;
     if haos_options.is_some() && !config_path.is_file() {
         if let Some(parent) = config_path.parent() {
@@ -781,6 +787,7 @@ mod integration_tests {
         let mut cfg = NativeConfig::default();
         cfg.core.data_dir = root.join("data");
         cfg.core.identity_dir = root.join("identity");
+        cfg.identity.admin_password = "TestStrongPassword!42".into();
         cfg.ports.luci_http = http_port;
         cfg.ports.geek_ui = geek_port;
         cfg.features = FeatureFlags {
@@ -914,7 +921,7 @@ mod integration_tests {
 
         // Test Xiaoqiang LuCI SHA-256 login -> ;stok=... session + endpoints
         let nonce = "0_1700000000_123456";
-        let admin_pw = NativeConfig::default().identity.admin_password;
+        let admin_pw = cfg.identity.admin_password.clone();
         let inner = hex::encode(crate::crypto::sha256_bytes(
             format!("{}{}", admin_pw, crate::integrations::luci_api::XQ_KEY).as_bytes(),
         ));

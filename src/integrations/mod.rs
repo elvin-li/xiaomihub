@@ -29,7 +29,7 @@ use offline_qr::OfflineQrStore;
 use serde_json::json;
 use std::collections::HashMap;
 use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -177,12 +177,23 @@ pub async fn run_web_console(
     qr_store: Arc<OfflineQrStore>,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let port = cfg.read().unwrap_or_else(|e| e.into_inner()).ports.luci_http;
+    let (port, bind_str) = {
+        let g = cfg.read().unwrap_or_else(|e| e.into_inner());
+        (g.ports.luci_http, g.core.luci_bind.clone())
+    };
     if port == 0 {
         bail!("ports.luci_http cannot be 0 when web_console is enabled");
     }
-    let listener = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))).await?;
-    tracing::info!(port, "Web Management Console listening at /identity");
+    let bind_ip: IpAddr = if bind_str.trim().is_empty() {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else {
+        bind_str
+            .trim()
+            .parse::<IpAddr>()
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+    };
+    let listener = TcpListener::bind(SocketAddr::new(bind_ip, port)).await?;
+    tracing::info!(bind = %bind_ip, port, "Web Management Console listening at /identity");
     let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_WEB_CONNS));
     let throttle = Arc::new(tokio::sync::Mutex::new(LoginThrottle::new()));
     let stoks = Arc::new(tokio::sync::Mutex::new(luci_api::StokStore::new()));
@@ -291,12 +302,13 @@ async fn handle_http(
     };
 
     if method == Method::GET && api == "identity" && !via_luci {
+        let ingress_base = luci_api::verified_ingress_path(peer, &headers);
         let wants_gzip = headers
             .get("accept-encoding")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_ascii_lowercase().contains("gzip"))
             .unwrap_or(false);
-        if wants_gzip {
+        if wants_gzip && ingress_base.is_none() {
             return Ok(http_response(
                 StatusCode::OK,
                 "text/html; charset=utf-8",
@@ -316,6 +328,15 @@ async fn handle_http(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &json!({"error": "console decompress failed"}),
             ));
+        }
+        if let Some(base) = ingress_base {
+            let tag = format!("<script>window.__XH_INGRESS_BASE__=\"{base}\";</script>");
+            if let Ok(mut html_str) = String::from_utf8(plain.clone()) {
+                if let Some(pos) = html_str.find("<head>") {
+                    html_str.insert_str(pos + 6, &tag);
+                    plain = html_str.into_bytes();
+                }
+            }
         }
         return Ok(http_response(
             StatusCode::OK,
@@ -419,17 +440,19 @@ async fn handle_http(
     }
 
     if method == Method::POST && api == "api/features" && !via_luci {
-        let expected = cfg.read().unwrap_or_else(|e| e.into_inner()).identity.admin_password.clone();
-        let supplied = headers
-            .get("x-xiaomihub-pass")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let mut thr = throttle.lock().await;
-        if let Err(code) = check_admin_auth(peer, supplied, &expected, &mut thr) {
-            let msg = if code == StatusCode::TOO_MANY_REQUESTS { "locked" } else { "auth required" };
-            return Ok(json_resp(code, &json!({"error": msg})));
+        if !luci_api::is_verified_ingress(peer, &headers) {
+            let expected = cfg.read().unwrap_or_else(|e| e.into_inner()).identity.admin_password.clone();
+            let supplied = headers
+                .get("x-xiaomihub-pass")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let mut thr = throttle.lock().await;
+            if let Err(code) = check_admin_auth(peer, supplied, &expected, &mut thr) {
+                let msg = if code == StatusCode::TOO_MANY_REQUESTS { "locked" } else { "auth required" };
+                return Ok(json_resp(code, &json!({"error": msg})));
+            }
+            drop(thr);
         }
-        drop(thr);
 
         let body_bytes = match tokio::time::timeout(
             Duration::from_secs(15),

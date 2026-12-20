@@ -246,6 +246,36 @@ pub fn html_resp_bytes(status: StatusCode, body: &'static [u8]) -> Response<Full
     )
 }
 
+/// Returns `Some(ingress_path)` ONLY when the request comes from the verified HA Supervisor
+/// ingress proxy (`172.30.32.2` or loopback) with a valid `/api/hassio_ingress/<token>` header.
+/// Spoofed `X-Ingress-Path` headers from arbitrary LAN peers always return `None`.
+pub(crate) fn verified_ingress_path(peer: SocketAddr, headers: &HeaderMap) -> Option<String> {
+    let raw = headers
+        .get("x-ingress-path")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)?;
+    if !raw.starts_with("/api/hassio_ingress/") || raw.contains("..") || raw.len() > 256 {
+        return None;
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_'))
+    {
+        return None;
+    }
+    let ip = peer.ip().to_canonical();
+    let supervisor_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(172, 30, 32, 2));
+    if ip == supervisor_ip || ip.is_loopback() {
+        Some(raw.trim_end_matches('/').to_string())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn is_verified_ingress(peer: SocketAddr, headers: &HeaderMap) -> bool {
+    verified_ingress_path(peer, headers).is_some()
+}
+
 async fn deny_identity_write(
     peer: SocketAddr,
     tok: &str,
@@ -253,19 +283,24 @@ async fn deny_identity_write(
     listen_port: u16,
     stoks: &Arc<tokio::sync::Mutex<StokStore>>,
 ) -> Option<Response<Full<Bytes>>> {
-    if stoks.lock().await.is_valid(tok) {
+    if is_verified_ingress(peer, headers) {
         return None;
     }
-    if !peer.ip().is_loopback() {
-        return Some(json_resp_val(
-            StatusCode::OK,
-            &json!({"code": 401, "msg": "Invalid token"}),
-        ));
-    }
-    if !csrf_ok(headers, listen_port) {
+    let is_loop = peer.ip().to_canonical().is_loopback();
+    // LAN-09: Enforce Origin/Referer CSRF check on loopback writes even when a valid stok is present.
+    if is_loop && !csrf_ok(headers, listen_port) {
         return Some(json_resp_val(
             StatusCode::FORBIDDEN,
             &json!({"code": 403, "error": "cross-origin request rejected", "msg": "cross-origin request rejected"}),
+        ));
+    }
+    if stoks.lock().await.is_valid(tok) {
+        return None;
+    }
+    if !is_loop {
+        return Some(json_resp_val(
+            StatusCode::OK,
+            &json!({"code": 401, "msg": "Invalid token"}),
         ));
     }
     None
@@ -780,7 +815,7 @@ pub(crate) async fn dispatch_luci_route(
     }
 
     if api == "api/xqsystem/login" {
-        if peer.ip().is_loopback() && !csrf_ok(headers, listen_port) {
+        if !is_verified_ingress(peer, headers) && peer.ip().to_canonical().is_loopback() && !csrf_ok(headers, listen_port) {
             let msg = "cross-origin request rejected";
             return Some(json_resp_val(
                 StatusCode::FORBIDDEN,
@@ -1686,9 +1721,11 @@ async fn handle_geek_passcode(
         let auto_login = opt_bool(&ble_obj, "geek_auto_login", false);
         if r.get() == ROLE_PRIMARY || auto_login {
             let url = format!("http://{}:{}/", g.effective_lan_ip(), g.ports.geek_ui);
+            let handoff = gs.issue_handoff();
+            let handoff_url = format!("{url}?xh_handoff={handoff}");
             (
                 StatusCode::OK,
-                json!({"code": 0, "passcode": gs.passcode(), "url": url}),
+                json!({"code": 0, "passcode": gs.passcode(), "url": url, "handoff_url": handoff_url}),
             )
         } else {
             (
@@ -1908,5 +1945,60 @@ mod tests {
 
         sup.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn lan09_csrf_enforced_even_with_valid_stok_on_loopback() {
+        let stoks = Arc::new(tokio::sync::Mutex::new(StokStore::new()));
+        let tok = stoks.lock().await.issue();
+        let loop_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 44444);
+
+        let mut evil_hdrs = HeaderMap::new();
+        evil_hdrs.insert(ORIGIN, hyper::header::HeaderValue::from_static("https://evil.example"));
+        let res = deny_identity_write(loop_peer, &tok, &evil_hdrs, 18088, &stoks).await;
+        assert_eq!(res.expect("must reject cross-origin even with valid stok").status(), StatusCode::FORBIDDEN);
+
+        let mut same_hdrs = HeaderMap::new();
+        same_hdrs.insert(ORIGIN, hyper::header::HeaderValue::from_static("http://127.0.0.1:18088"));
+        assert!(deny_identity_write(loop_peer, &tok, &same_hdrs, 18088, &stoks).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn pkg01_verified_ingress_allowed_and_spoofed_lan_rejected() {
+        let stoks = Arc::new(tokio::sync::Mutex::new(StokStore::new()));
+        let mut ingress_hdrs = HeaderMap::new();
+        ingress_hdrs.insert(
+            "x-ingress-path",
+            hyper::header::HeaderValue::from_static("/api/hassio_ingress/abcDEF_123-xyz"),
+        );
+
+        let sup_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 30, 32, 2)), 51000);
+        let loop_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 51001);
+        let lan_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 51002);
+
+        // Verified Supervisor peer & loopback allowed
+        assert!(is_verified_ingress(sup_peer, &ingress_hdrs));
+        assert!(deny_identity_write(sup_peer, "", &ingress_hdrs, 18088, &stoks).await.is_none());
+        assert!(is_verified_ingress(loop_peer, &ingress_hdrs));
+        assert!(deny_identity_write(loop_peer, "", &ingress_hdrs, 18088, &stoks).await.is_none());
+
+        // Arbitrary LAN peer spoofing X-Ingress-Path must be rejected!
+        assert!(!is_verified_ingress(lan_peer, &ingress_hdrs));
+        let denied = deny_identity_write(lan_peer, "", &ingress_hdrs, 18088, &stoks)
+            .await
+            .expect("spoofed LAN ingress must be rejected");
+        assert_eq!(denied.status(), StatusCode::OK);
+        // Body carries code=401
+        let body = http_body_util::BodyExt::collect(denied.into_body()).await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["code"], 401);
+
+        // Traversal / malformed X-Ingress-Path rejected even from Supervisor IP
+        let mut bad_hdrs = HeaderMap::new();
+        bad_hdrs.insert(
+            "x-ingress-path",
+            hyper::header::HeaderValue::from_static("/api/hassio_ingress/../admin"),
+        );
+        assert!(!is_verified_ingress(sup_peer, &bad_hdrs));
     }
 }

@@ -25,6 +25,7 @@ pub struct UniHomeLinkConfig {
     pub host: String,
     pub key: String,
     pub require_auth_on_unix: bool,
+    pub allow_unframed_tcp_auth: bool,
     pub server_name: String,
 }
 
@@ -34,6 +35,7 @@ impl Default for UniHomeLinkConfig {
             host: "0.0.0.0".to_string(),
             key: String::new(),
             require_auth_on_unix: false,
+            allow_unframed_tcp_auth: false,
             server_name: "xiaomihub".to_string(),
         }
     }
@@ -43,6 +45,7 @@ impl Default for UniHomeLinkConfig {
 #[serde(default)]
 pub struct CoreConfig {
     pub lan_ip: String,
+    pub luci_bind: String,
     pub production_host: String,
     pub production_did: String,
     pub production_port: u16,
@@ -58,6 +61,7 @@ impl Default for CoreConfig {
     fn default() -> Self {
         Self {
             lan_ip: String::new(),
+            luci_bind: String::new(),
             production_host: "192.168.1.1".to_string(),
             production_did: "0".to_string(),
             production_port: 0,
@@ -108,7 +112,7 @@ impl Default for IdentityConfig {
             hardware: "RD08".to_string(),
             display_name: "XiaomiHub Native".to_string(),
             priority: "160.0.0".to_string(),
-            admin_password: "XiaomiHub".to_string(),
+            admin_password: String::new(),
         }
     }
 }
@@ -289,11 +293,25 @@ impl NativeConfig {
                 }
             }
         }
-        if self.identity.admin_password == "XiaomiHub" || self.identity.admin_password.is_empty() {
+        if let Ok(env_pw) = std::env::var("LUCI_PASSWORD") {
+            let t = env_pw.trim();
+            if !t.is_empty() {
+                self.identity.admin_password = t.to_string();
+            }
+        }
+        if self.identity.admin_password.is_empty() {
             if let Ok(pw) = fs::read_to_string(cur_dir.join("luci_password")) {
                 let t = pw.trim();
                 if !t.is_empty() {
                     self.identity.admin_password = t.to_string();
+                }
+            }
+        }
+        if self.core.luci_bind.trim().is_empty() {
+            if let Ok(b) = std::env::var("LUCI_BIND") {
+                let t = b.trim();
+                if !t.is_empty() {
+                    self.core.luci_bind = t.to_string();
                 }
             }
         }
@@ -320,6 +338,9 @@ impl NativeConfig {
                 if let Some(ra) = v.get("require_auth_on_unix").and_then(|x| x.as_bool()) {
                     self.unihome_link.require_auth_on_unix = ra;
                 }
+                if let Some(au) = v.get("allow_unframed_tcp_auth").and_then(|x| x.as_bool()) {
+                    self.unihome_link.allow_unframed_tcp_auth = au;
+                }
                 if let Some(p) = v.get("tcp_port").and_then(|x| x.as_u64()) {
                     if self.ports.unihome_link_tcp == 18089 && p > 0 && p <= 65535 {
                         self.ports.unihome_link_tcp = p as u16;
@@ -334,6 +355,37 @@ impl NativeConfig {
                 }
             }
         }
+    }
+
+    /// Ensure a strong non-empty admin password exists on first boot, generating and
+    /// persisting a random password to `identity/current/luci_password` (`0600`) when unset.
+    /// Returns `Ok(true)` if a new random password was generated and persisted.
+    pub fn ensure_admin_password(&mut self) -> Result<bool> {
+        if let Ok(env_pw) = std::env::var("LUCI_PASSWORD") {
+            let t = env_pw.trim();
+            if !t.is_empty() {
+                self.identity.admin_password = t.to_string();
+                return Ok(false);
+            }
+        }
+        if !self.identity.admin_password.trim().is_empty() {
+            return Ok(false);
+        }
+        let pw_path = self.core.identity_dir.join("current/luci_password");
+        if let Ok(pw) = fs::read_to_string(&pw_path) {
+            let t = pw.trim();
+            if !t.is_empty() {
+                self.identity.admin_password = t.to_string();
+                return Ok(false);
+            }
+        }
+        use base64::Engine;
+        let mut raw = [0u8; 18];
+        crate::crypto::random_bytes(&mut raw);
+        let generated = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+        atomic_write_bytes(&pw_path, format!("{generated}\n").as_bytes(), 0o600)?;
+        self.identity.admin_password = generated;
+        Ok(true)
     }
 
     /// Persist configuration atomically with `0600` permissions on Unix.
@@ -370,6 +422,15 @@ impl NativeConfig {
 
         if let Some(s) = obj.get("lan_ip").and_then(|v| v.as_str()) {
             self.core.lan_ip = s.trim().to_string();
+        }
+        if let Some(s) = obj.get("luci_bind").and_then(|v| v.as_str()) {
+            self.core.luci_bind = s.trim().to_string();
+        }
+        if let Some(s) = obj.get("luci_password").and_then(|v| v.as_str()) {
+            let t = s.trim();
+            if !t.is_empty() {
+                self.identity.admin_password = t.to_string();
+            }
         }
         if let Some(s) = obj.get("production_host").and_then(|v| v.as_str()) {
             let t = s.trim();
@@ -667,6 +728,62 @@ mod tests {
         assert!(!cfg.features.geek_ui);
         assert_eq!(cfg.ble.mode, "parallel");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_password_is_empty_and_first_boot_generates_0600_random_password() {
+        let dir = std::env::temp_dir().join(format!("xh_pw_gen_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut cfg = NativeConfig::default();
+        cfg.core.identity_dir = dir.join("identity");
+        assert!(cfg.identity.admin_password.is_empty());
+
+        let generated = cfg.ensure_admin_password().unwrap();
+        assert!(generated);
+        assert!(cfg.identity.admin_password.len() >= 20);
+        assert_ne!(cfg.identity.admin_password, "XiaomiHub");
+
+        let pw_path = cfg.core.identity_dir.join("current/luci_password");
+        assert!(pw_path.is_file());
+        let saved = fs::read_to_string(&pw_path).unwrap();
+        assert_eq!(saved.trim(), cfg.identity.admin_password);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&pw_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Second call preserves existing password without regenerating
+        let first_pw = cfg.identity.admin_password.clone();
+        cfg.identity.admin_password.clear();
+        let regen = cfg.ensure_admin_password().unwrap();
+        assert!(!regen);
+        assert_eq!(cfg.identity.admin_password, first_pw);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn haos_options_honors_luci_password_and_luci_bind() {
+        let dir = std::env::temp_dir().join(format!("xh_haos_pw_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let opts_path = dir.join("options.json");
+        fs::write(
+            &opts_path,
+            serde_json::json!({
+                "luci_password": "StrongOptionPassword!9",
+                "luci_bind": "127.0.0.1"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut cfg = NativeConfig::default();
+        cfg.apply_haos_options(&opts_path).unwrap();
+        assert_eq!(cfg.identity.admin_password, "StrongOptionPassword!9");
+        assert_eq!(cfg.core.luci_bind, "127.0.0.1");
         let _ = fs::remove_dir_all(&dir);
     }
 }
