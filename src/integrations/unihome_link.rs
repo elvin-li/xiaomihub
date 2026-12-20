@@ -977,6 +977,21 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                     cnonce.copy_from_slice(cn);
                     random_bytes(&mut snonce);
+                    if is_unix && req_unix_auth && key_bytes.is_empty() {
+                        let _ = link_write_timed(
+                            &mut stream,
+                            &encode_frame(
+                                FT_ERROR,
+                                0,
+                                Some(&LinkVal::List(vec![
+                                    LinkVal::Int(E_AUTH),
+                                    LinkVal::Str("require_auth_on_unix enabled but auth key is empty".into()),
+                                ])),
+                            )?,
+                        )
+                        .await;
+                        return Ok(());
+                    }
                     need_auth = !key_bytes.is_empty() && (!is_unix || req_unix_auth);
                     let sproof_val = if !key_bytes.is_empty() {
                         LinkVal::Bytes(link_server_proof(&key_bytes, &cnonce, &snonce).to_vec())
@@ -1467,5 +1482,45 @@ mod tests {
         assert!(drain_avail_frames(&mut rx).is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unix_require_auth_with_empty_key_fails_closed() {
+        let (srv, mut cli) = tokio::io::duplex(4096);
+        let hub = UniHomeLinkHub::new();
+        let role = Arc::new(HubRoleState::new(ROLE_PRIMARY));
+        let task = tokio::spawn(serve_link_client(
+            srv,
+            true,
+            hub,
+            role,
+            Vec::new(),
+            true,
+            "test-hub".into(),
+            CancellationToken::new(),
+        ));
+
+        let hello = encode_frame(
+            FT_HELLO,
+            0,
+            Some(&LinkVal::List(vec![
+                LinkVal::Int(LINK_VERSION as i64),
+                LinkVal::Str("unihome".into()),
+                LinkVal::Bytes(vec![7u8; NONCE_LEN]),
+            ])),
+        )
+        .unwrap();
+        cli.write_all(&hello).await.unwrap();
+
+        let mut buf = vec![0u8; 1024];
+        let n = tokio::time::timeout(Duration::from_secs(2), cli.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let (ft, _, body, _) = try_decode_frame(&buf[..n], PRE_AUTH_MAX_FRAME).unwrap().unwrap();
+        assert_eq!(ft, FT_ERROR);
+        let arr = body.unwrap();
+        assert_eq!(arr.as_list().unwrap()[0].as_i64(), Some(E_AUTH));
+        let _ = task.await;
     }
 }

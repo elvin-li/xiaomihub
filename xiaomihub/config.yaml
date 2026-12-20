@@ -12,6 +12,7 @@ init: false
 tmpfs: true
 startup: services
 boot: auto
+homeassistant: "2026.9.0"
 host_network: true
 webui: "http://[HOST]:[PORT:18088]/identity"
 panel_icon: "mdi:router-wireless"
@@ -20,7 +21,7 @@ privileged:
   - NET_RAW
 map:
   - type: share
-    read_only: false
+    read_only: true
 options:
   lan_ip: ""
   production_host: "192.168.1.1"

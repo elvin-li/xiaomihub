@@ -855,15 +855,33 @@ impl MeshHealthTracker {
         }
         if outcome.is_non_failure() {
             if let Some(rec) = self.records.get_mut(did) {
-                if rec.state == HealthState::Suspect {
-                    let delay = cfg.retry_backoff_base_s * 1.5_f64.powi(rec.retry_count.min(4) as i32);
-                    rec.next_probe_at = Some(now + Duration::from_secs_f64(delay));
+                match rec.state {
+                    HealthState::Suspect => {
+                        let delay = cfg.retry_backoff_base_s * 1.5_f64.powi(rec.retry_count.min(4) as i32);
+                        rec.next_probe_at = Some(now + Duration::from_secs_f64(delay));
+                    }
+                    HealthState::Offline => {
+                        rec.next_probe_at = Some(now + Duration::from_secs_f64(cfg.offline_backoff_s.max(0.0)));
+                    }
+                    HealthState::Online => {}
                 }
             }
             return None;
         }
         if !cmd_verified {
             *self.outcome_counts.entry(ProbeOutcome::UnverifiedCommand).or_insert(0) += 1;
+            if let Some(rec) = self.records.get_mut(did) {
+                match rec.state {
+                    HealthState::Suspect => {
+                        let delay = cfg.retry_backoff_base_s * 1.5_f64.powi(rec.retry_count.min(4) as i32);
+                        rec.next_probe_at = Some(now + Duration::from_secs_f64(delay));
+                    }
+                    HealthState::Offline => {
+                        rec.next_probe_at = Some(now + Duration::from_secs_f64(cfg.offline_backoff_s.max(0.0)));
+                    }
+                    HealthState::Online => {}
+                }
+            }
             return None;
         }
         let mut mark_offline = false;
@@ -1093,5 +1111,35 @@ mod tests {
         assert!(tracker.is_device_offline_authoritative("l1", true));
         assert!(!tracker.is_device_offline_authoritative("b1", true));
         assert!(!tracker.is_device_offline_authoritative("blt.3.abc", true));
+    }
+
+    #[test]
+    fn offline_non_failure_probe_advances_backoff() {
+        let mut cfg = HealthMonitorConfig::default();
+        cfg.startup_grace_min_s = 0.0;
+        cfg.offline_backoff_s = 180.0;
+        let t0 = Instant::now();
+        let mut tracker = MeshHealthTracker::new(cfg);
+        tracker.register("spot_off", PowerSource::Mains, t0, false);
+        tracker.records.get_mut("spot_off").unwrap().next_probe_at = Some(t0);
+
+        assert_eq!(
+            tracker.record_probe_result("spot_off", ProbeOutcome::TxFailed, None, None, None, None, Some((2, 1)), true, t0),
+            None
+        );
+        assert_eq!(
+            tracker.records["spot_off"].next_probe_at,
+            Some(t0 + Duration::from_secs(180))
+        );
+
+        tracker.records.get_mut("spot_off").unwrap().next_probe_at = Some(t0);
+        assert_eq!(
+            tracker.record_probe_result("spot_off", ProbeOutcome::NoResponse, None, None, None, None, Some((2, 1)), false, t0),
+            None
+        );
+        assert_eq!(
+            tracker.records["spot_off"].next_probe_at,
+            Some(t0 + Duration::from_secs(180))
+        );
     }
 }
