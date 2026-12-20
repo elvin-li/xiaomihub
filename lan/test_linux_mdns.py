@@ -314,9 +314,10 @@ class MdnsWireAndFamilyMidTests(unittest.TestCase):
 
     def test_learn_family_mid_adopts_prod_primary_mid_for_negotiation(self) -> None:
         prod_mid = bytes.fromhex("a1a2a3a4a5a6a7a8")
-        own_mid = bytes.fromhex("b1b2b3b4b5b6b7b8")
+        placeholder_mid = linux_mdns.mdns_common._PLACEHOLDER_PROFILE_MID
+        non_placeholder_mid = bytes.fromhex("b1b2b3b4b5b6b7b8")
         state = linux_mdns.NegotiatorState(
-            own_mid=own_mid,
+            own_mid=placeholder_mid,
             own_inst="xiaomi-gateway-hub1-0002",
             self_ip="192.0.2.50",
         )
@@ -330,8 +331,16 @@ class MdnsWireAndFamilyMidTests(unittest.TestCase):
             )
         )
         state.ingest_records(recs, now=10.0)
-        learned = linux_mdns.apple_hostd.learn_family_mid(state.peers(), own_mid, 100000001)
+        # Learns from unconfigured placeholder when prod_host matches
+        learned = linux_mdns.apple_hostd.learn_family_mid(
+            state.peers(), placeholder_mid, 100000001, prod_host="192.0.2.10"
+        )
         self.assertEqual(learned, prod_mid)
+        # Never overwrites a configured non-placeholder family_mid from unverified mDNS
+        kept = linux_mdns.apple_hostd.learn_family_mid(
+            state.peers(), non_placeholder_mid, 100000001, prod_host="192.0.2.10"
+        )
+        self.assertEqual(kept, non_placeholder_mid)
         primary = linux_mdns.apple_hostd.select_primary(
             state.peers(), learned, "xiaomi-gateway-hub1-0002", "192.0.2.50"
         )
@@ -422,6 +431,52 @@ class MdnsWireAndFamilyMidTests(unittest.TestCase):
         )
         self.assertIsNotNone(primary)
         self.assertEqual(primary.ip, "192.168.1.202")
+
+    def test_ttl_is_capped_and_spoofed_prod_did_and_family_mid_are_rejected(self):
+        mid = bytes.fromhex("aabbccddeeff0011")
+        other_mid = bytes.fromhex("1122334455667788")
+        state = linux_mdns.NegotiatorState(own_mid=mid, own_inst="xiaomi-gateway-hub1-0002", self_ip="192.168.1.206")
+        pkt = _make_central_announcement(
+            "xiaomi-gateway-hub1-0001",
+            "MiHub-0001.local",
+            18883,
+            "192.168.1.99",
+            _make_profile(0x14, 100000001, "aabbccddeeff0011", (255, 0, 0)),
+            ttl=999999,
+        )
+        _, recs = linux_mdns.parse_packet(pkt)
+        state.ingest_records(recs, now=10.0, src_ip="192.168.1.99")
+        # TTL must be capped at _MAX_MDNS_TTL_S (300s)
+        srv_exp = state._srv["xiaomi-gateway-hub1-0001"][2]
+        self.assertLessEqual(srv_exp, 10.0 + linux_mdns._MAX_MDNS_TTL_S)
+        peers = state.peers()
+        # Spoofed prod_did from non-prod_host must not be selected as primary
+        self.assertIsNone(
+            linux_mdns.mdns_common.select_primary(
+                peers,
+                mid,
+                "xiaomi-gateway-hub1-0002",
+                "192.168.1.206",
+                prod_did=100000001,
+                prod_host="192.168.1.202",
+            )
+        )
+        # Non-placeholder family_mid must never be overwritten from unverified mDNS
+        spoofed = dict(peers)
+        spoofed["xiaomi-gateway-hub1-0001"] = linux_mdns.mdns_common.PeerHub(
+            instance="xiaomi-gateway-hub1-0001",
+            host="evil.local",
+            ip="192.168.1.99",
+            port=18883,
+            role_byte=0x14,
+            did=100000001,
+            mid=other_mid,
+            priority=(255, 0, 0),
+        )
+        self.assertEqual(
+            linux_mdns.mdns_common.learn_family_mid(spoofed, mid, 100000001, prod_host="192.168.1.202"),
+            mid,
+        )
 
 
 if __name__ == "__main__":

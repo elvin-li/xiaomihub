@@ -35,6 +35,7 @@ for _p in (_FILE_ROOT, _LIB):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+import hubconf
 import lanplane
 import safeio
 
@@ -125,7 +126,7 @@ _CFG_WRITE_LOCK = threading.Lock()
 _STATUS_WRITE_LOCK = threading.RLock()
 _LISTENERS_LOCK = threading.Lock()
 _CHANGE_LISTENERS: list = []
-_CFG_CACHE: tuple[str, tuple[int, int, int] | None, bool, bool, dict] | None = None
+_CFG_CACHE: tuple[str, tuple[int, int, int] | None, bool, bool, bool, bool | None, dict] | None = None
 _STATUS_CACHE: tuple[tuple, dict] | None = None
 _MEM_GW_STATUS: tuple[str, tuple[int, int, int] | None, dict] | None = None
 _LAST_STATUS_BYTES: dict[str, tuple[tuple[int, int, int], bytes]] = {}
@@ -325,12 +326,24 @@ def _format_masked_proxies_text(proxies: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def default_config(mesh_gate: bool | None = None) -> dict:
-    """Default config: standard BLE enabled (True), Mesh 2.0 gated by ``hub.yaml``."""
+def _ble_gateway_gate() -> bool | None:
+    """Return authoritative ``lan_plane.ble_gateway`` gate when explicitly set in ``hub.yaml``."""
+    raw = hubconf.get("lan_plane.ble_gateway", "")
+    parsed = safeio.parse_bool(raw)
+    if parsed is None:
+        return None
+    return bool(lanplane.enabled() and parsed)
+
+
+def default_config(mesh_gate: bool | None = None, *, ble_gate: bool | None = None) -> dict:
+    """Default config: standard BLE follows ``lan_plane.ble_gateway`` when set, else True; Mesh 2.0 gated by ``hub.yaml``."""
     if mesh_gate is None:
         mesh_gate = bool(lanplane.open_gate("ble_mesh"))
+    if ble_gate is None:
+        ble_gate = _ble_gateway_gate()
+    enabled = DEFAULT_ENABLED if ble_gate is None else bool(ble_gate)
     return {
-        "enabled": DEFAULT_ENABLED,
+        "enabled": enabled,
         "rssi_min": DEFAULT_RSSI_MIN,
         "keepalive_s": DEFAULT_KEEPALIVE_S,
         "offline_s": DEFAULT_OFFLINE_S,
@@ -346,7 +359,7 @@ def default_config(mesh_gate: bool | None = None) -> dict:
         "local_ble_enabled": DEFAULT_LOCAL_BLE_ENABLED,
         "esphome_enabled": DEFAULT_ESPHOME_ENABLED,
         "esphome_proxies": [],
-        "source": "hub.yaml" if mesh_gate else "default",
+        "source": "hub.yaml" if (mesh_gate or ble_gate is not None) else "default",
     }
 
 
@@ -366,25 +379,36 @@ def load_config() -> dict:
         cached = _CFG_CACHE
     if sig is None or sig[0] == -1:
         mesh_gate = bool(lanplane.open_gate("ble_mesh"))
-        if cached is not None and cached[0] == cpath_str and cached[1] is None and cached[3] == mesh_gate:
-            return dict(cached[4])
-        out = default_config(mesh_gate=mesh_gate)
+        ble_gate = _ble_gateway_gate()
+        if (
+            cached is not None
+            and cached[0] == cpath_str
+            and cached[1] is None
+            and cached[3] == mesh_gate
+            and cached[5] == ble_gate
+            and (cached[6].get("source") == "hub.yaml") == (mesh_gate or ble_gate is not None)
+        ):
+            return dict(cached[6])
+        out = default_config(mesh_gate=mesh_gate, ble_gate=ble_gate)
         with _CACHE_LOCK:
-            _CFG_CACHE = (cpath_str, None, False, mesh_gate, dict(out))
+            _CFG_CACHE = (cpath_str, None, False, mesh_gate, False, ble_gate, dict(out))
         return out
     if (
         cached is not None
         and cached[0] == cpath_str
         and cached[1] == sig
         and (cached[2] or bool(lanplane.open_gate("ble_mesh")) == cached[3])
+        and (cached[4] or _ble_gateway_gate() == cached[5])
     ):
-        return dict(cached[4])
+        return dict(cached[6])
     raw = _read_json_capped(cpath)
     if raw is None:
         return default_config()
     mesh_enabled = safeio.parse_bool(raw.get("mesh_enabled"))
+    enabled_explicit = safeio.parse_bool(raw.get("enabled"))
     mesh_gate = False if mesh_enabled is not None else bool(lanplane.open_gate("ble_mesh"))
-    out = default_config(mesh_gate=mesh_gate)
+    ble_gate = None if enabled_explicit is not None else _ble_gateway_gate()
+    out = default_config(mesh_gate=mesh_gate, ble_gate=ble_gate)
     for key, _default in _BOOL_DEFAULTS:
         parsed_b = safeio.parse_bool(raw.get(key))
         if parsed_b is not None:
@@ -405,7 +429,15 @@ def load_config() -> dict:
     out["source"] = "file"
     if _stat_sig(cpath) == sig:
         with _CACHE_LOCK:
-            _CFG_CACHE = (cpath_str, sig, mesh_enabled is not None, mesh_gate, dict(out))
+            _CFG_CACHE = (
+                cpath_str,
+                sig,
+                mesh_enabled is not None,
+                mesh_gate,
+                enabled_explicit is not None,
+                ble_gate,
+                dict(out),
+            )
     return out
 
 
@@ -524,9 +556,10 @@ def save_config(body: dict) -> dict:
         sig = _stat_sig(cpath)
         clean_out = {**clean, "source": "file"}
         mesh_gate = bool(clean_out.get("mesh_enabled", False))
+        ble_gate = bool(clean_out.get("enabled", DEFAULT_ENABLED))
         with _CACHE_LOCK:
             _CFG_CACHE = (
-                (str(cpath), sig, "mesh_enabled" in clean, mesh_gate, dict(clean_out))
+                (str(cpath), sig, "mesh_enabled" in clean, mesh_gate, "enabled" in clean, ble_gate, dict(clean_out))
                 if sig is not None and sig[0] != -1
                 else None
             )

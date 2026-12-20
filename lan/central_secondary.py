@@ -20,7 +20,6 @@ import errno
 import ipaddress
 import json
 import os
-import re
 import selectors
 import signal
 import socket
@@ -35,6 +34,7 @@ _LIB = ROOT / "lib"
 if str(_LIB) not in sys.path:
     sys.path.insert(0, str(_LIB))
 
+import central_certs
 import hubconf
 import identity_store
 import lanplane
@@ -59,7 +59,6 @@ _POLL_TIMEOUT_S = 1.0
 _MAX_STATE_BYTES = 4096
 _MAX_CERT_BYTES = 16 * 1024
 _MAX_PACKET_BYTES = 64 * 1024
-_CERT_UID_RE = re.compile(rb"mips\.(\d+)\.[0-9a-fA-F]{40}\.\d+")
 
 _RELAY_LOCK = threading.Lock()
 _ACTIVE_RELAY: "_MipsSessionRelay | None" = None
@@ -280,18 +279,24 @@ def _extract_cn_uid(cn: str) -> str:
 
 
 def _own_cert_uid(device_crt: Path) -> str:
+    """Extract Xiaomi home UID from local X.509 certificate CN using ASN.1/X.509 parsing."""
     raw = _read_bytes_capped(device_crt, _MAX_CERT_BYTES)
     if not raw:
         return ""
+    info = central_certs._decode_cert_stdlib(device_crt)
+    if info is not None:
+        return _extract_cn_uid(central_certs.extract_peer_cn(info))
     try:
-        import ssl
-        der = ssl.PEM_cert_to_DER_cert(raw.decode("ascii", "ignore"))
-        m = _CERT_UID_RE.search(der)
-        if m:
-            return m.group(1).decode("ascii")
+        from cryptography import x509  # type: ignore[import-not-found]
+        from cryptography.x509.oid import NameOID  # type: ignore[import-not-found]
+
+        cert = x509.load_pem_x509_certificate(raw) if b"-----BEGIN" in raw else x509.load_der_x509_certificate(raw)
+        attrs = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+        if not attrs:
+            return ""
+        return _extract_cn_uid(str(attrs[0].value))
     except Exception:
-        pass
-    return ""
+        return ""
 
 
 def _peer_cert_cn(sock) -> str:
@@ -484,17 +489,25 @@ def _read_until_suback(
     sock,
     buf: bytearray,
     *,
+    expected_packet_id: int = 1,
     stream_timeout: float = _CONNECT_TIMEOUT_S,
     max_packets: int = 32,
 ) -> tuple[int, list[tuple[int, bytes]]]:
-    """Read packets until SUBACK, acknowledging any QoS-1 PUBLISH delivered first."""
+    """Read packets until SUBACK, acknowledging any QoS-1 PUBLISH delivered first.
+
+    Returns ``(-1, early_publishes)`` on truncated/malformed/wrong-packet-ID SUBACK.
+    """
     early_publishes: list[tuple[int, bytes]] = []
     for _ in range(max_packets):
         hdr, body = read_mqtt_packet(sock, stream_timeout=stream_timeout, buf=buf)
         ptype = hdr & 0xF0
         if ptype == 0x90:
-            sub_rc = body[2] if len(body) >= 3 else -1
-            return sub_rc, early_publishes
+            if len(body) != 3:
+                return -1, early_publishes
+            pkt_id = (body[0] << 8) | body[1]
+            if pkt_id != expected_packet_id:
+                return -1, early_publishes
+            return body[2], early_publishes
         if ptype == 0x30:
             pid = _parse_publish_packet_id(hdr, body)
             if pid is not None:
@@ -538,8 +551,12 @@ def run_session(
         raise
     primary_moved = False
     try:
+        if not expected_uid:
+            raise ConnectionError("local certificate home UID missing")
         peer_uid = _extract_cn_uid(_peer_cert_cn(sock))
-        if expected_uid and peer_uid != expected_uid:
+        if not peer_uid:
+            raise ConnectionError("peer certificate home UID missing")
+        if peer_uid != expected_uid:
             raise ConnectionError(f"peer home UID mismatch ({peer_uid} != {expected_uid})")
 
         rbuf = bytearray()
@@ -552,7 +569,9 @@ def run_session(
             raise ConnectionError(f"MQTT CONNACK refused rc={body[1]}")
         sub_topic = f"{did}/#"
         _ssl_send_all(sock, build_subscribe_packet(1, sub_topic, qos=1))
-        sub_rc, early_publishes = _read_until_suback(sock, rbuf)
+        sub_rc, early_publishes = _read_until_suback(sock, rbuf, expected_packet_id=1)
+        if sub_rc not in (0x00, 0x01):
+            raise ConnectionError(f"MQTT SUBACK invalid or refused rc={sub_rc}")
         log(f"connected primary={host}:{port} did={did} tls={sock.version()} sub={sub_topic} rc={sub_rc}")
 
         last_tx = time.monotonic()
@@ -753,6 +772,9 @@ def serve_forever(stop: threading.Event, root: Path | None = None) -> int:
                 cert_cache_sig = sig
                 cert_cache_ctx = ctx
                 cert_cache_uid = own_uid
+            if not own_uid:
+                _wait_step("uid", "local certificate missing valid mips.<uid> CN; refusing to connect")
+                continue
             moved = bool(run_session(host, port, did, ctx, stop, root=base, expected_uid=own_uid))
             if (time.monotonic() - started_at) >= 10.0:
                 backoff_s = _RECONNECT_S

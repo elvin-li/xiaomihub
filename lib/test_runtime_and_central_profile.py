@@ -1,12 +1,9 @@
 """Unit tests for lib/runtime.py, lib/wire/central_profile.py, lib/central_certs.py, and wire/mqtt.py."""
 from __future__ import annotations
 
-import base64
-import datetime
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -132,6 +129,23 @@ class CentralCertsTests(unittest.TestCase):
             self.assertTrue(info["ok_good"])
             self.assertFalse(info["ok_bad"])
             self.assertFalse(info["crypto"], "validate_cert_pair should not import cryptography on CPython")
+
+    def test_device_key_mode_0600_and_mismatched_ca_rejected(self):
+        with tempfile.TemporaryDirectory() as td1, tempfile.TemporaryDirectory() as td2:
+            d1, d2 = Path(td1), Path(td2)
+            self.assertTrue(central_certs.ensure_offline_certs(d1, did="200000002"))
+            self.assertTrue(central_certs.ensure_offline_certs(d2, did="200000003"))
+            c1 = d1 / "local" / "central_service"
+            c2 = d2 / "local" / "central_service"
+            # Creation enforces 0600
+            self.assertEqual((c1 / "device.key").stat().st_mode & 0o777, 0o600)
+            # Reuse tightens loosened 0644 back to 0600
+            os.chmod(c1 / "device.key", 0o644)
+            self.assertTrue(central_certs.ensure_offline_certs(d1, did="200000002"))
+            self.assertEqual((c1 / "device.key").stat().st_mode & 0o777, 0o600)
+            # Valid matching CA passes; mismatched CA fails
+            self.assertTrue(central_certs.validate_cert_pair(c1 / "ca.crt", c1 / "device.crt", c1 / "device.key"))
+            self.assertFalse(central_certs.validate_cert_pair(c2 / "ca.crt", c1 / "device.crt", c1 / "device.key"))
 
 
 class MqttWildcardTests(unittest.TestCase):

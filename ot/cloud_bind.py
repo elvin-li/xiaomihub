@@ -515,14 +515,15 @@ def send_bind_rpc(
 ) -> dict:
     """send_line: one JSON line, no `_internal.hello`.
 
-    `wait_reply=False` matches vendor miio_send_line / `ubus send miio_proxy`:
-    write and close. miio_client does not answer bind on the helper socket.
+    Never synthesizes a fake ``{"result": "ok"}`` when ``wait_reply=False``;
+    returns ``{"id": ..., "pending": True}`` so callers keep pending/old state
+    until a matching RPC confirmation is actually received.
     """
     line = json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n"
     with socket.create_connection((host, port), timeout=timeout) as sock:
         sock.sendall(line.encode("utf-8"))
         if not wait_reply:
-            return {"id": payload.get("id"), "result": "ok"}
+            return {"id": payload.get("id"), "pending": True}
         return _recv_rpc(sock, timeout, payload.get("id"))
 
 
@@ -537,9 +538,9 @@ def try_bind(
     now: int | None = None,
     force: bool = False,
 ) -> bool:
-    """Send bind_v2. Persist bound only on RPC ok. False on transport failure.
+    """Send bind_v2. Persist bound only on matching RPC ok. False on failure/unconfirmed.
 
-    Raises BindUsageError / BindRefused; those leave the store unbound.
+    Raises BindUsageError / BindRefused; those leave the store unchanged.
     Local bound=true skips unless `force` or env XH_BIND_FORCE: a prior
     rd08/中枢 bind must be rewritten as rp02 RE (mesh_id=CAP DEVICE_ID)
     or App keeps a 盲网关 and the family mesh list stays empty.
@@ -566,17 +567,23 @@ def try_bind(
     if is_production_host(host):
         raise BindRefused("refusing production host")
     try:
-        # Official RE bind is ubus send / miio_send_line: write one JSON
-        # line and close. Waiting on 54322 hangs in helper-hello. Force
-        # rebind (rewrite 中枢 → WHC RE) uses that send_line path.
+        # Always wait for a matching RPC confirmation before persisting bound=true,
+        # including force/migration re-binds.
         reply = send_bind_rpc(
-            payload, host, int(port), float(timeout), wait_reply=not force
+            payload, host, int(port), float(timeout), wait_reply=True
         )
     except (OSError, TimeoutError, ValueError, socket.timeout) as exc:
         log(f"bind rpc failed: {type(exc).__name__}; bound not set")
         return False
-    if not rpc_ok(reply):
-        log("bind rpc not ok; bound not set")
+    req_id = payload.get("id")
+    reply_id = reply.get("id") if isinstance(reply, dict) else None
+    id_mismatch = (
+        reply_id is not None
+        and req_id is not None
+        and (isinstance(reply_id, bool) or isinstance(req_id, bool) or reply_id != req_id)
+    )
+    if id_mismatch or not rpc_ok(reply):
+        log("bind rpc not confirmed; keeping previous state")
         return False
     persist_bound(store, key, uid_int)
     log("bound persisted")

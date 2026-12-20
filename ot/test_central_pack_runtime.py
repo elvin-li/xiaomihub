@@ -184,6 +184,38 @@ class CentralPackRuntimeTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"XH_OFFLINE": "1"}, clear=False):
                 self.assertFalse(cpr.is_available(rfs, rfs))
 
+    def test_prepare_native_filesync_refuses_symlinked_tmp(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            outside = Path(td) / "outside"
+            outside.mkdir()
+            rfs = Path(td) / "rootfs"
+            rfs.mkdir()
+            (rfs / "tmp").symlink_to(outside)
+            data_dir = Path(td) / "data"
+            data_dir.mkdir()
+            with self.assertRaises(OSError):
+                cpr.prepare_native_filesync(rfs, data_dir, "200000002")
+            self.assertEqual(list(outside.iterdir()), [])
+
+    def test_is_available_requires_primary_role_exec_binaries(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rfs = Path(td) / "rootfs"
+            (rfs / "usr" / "bin").mkdir(parents=True)
+            (rfs / "usr" / "sbin").mkdir(parents=True)
+            for name in ("central_service", "property_service"):
+                p = rfs / "usr" / "bin" / name
+                p.write_bytes(b"#!/bin/sh\n")
+                os.chmod(p, 0o755)
+            with mock.patch.dict(os.environ, {"XH_ENABLE_CENTRAL_PACK": "1", "XH_OFFLINE": "0"}, clear=False):
+                # Missing bridge_service / proxy_service / mosquitto for primary role
+                self.assertFalse(cpr.is_available(rfs, Path(td), allow_offline_primary=True, role="primary"))
+                # Add remaining required primary binaries as regular exec files
+                for rel in (("usr", "bin", "bridge_service"), ("usr", "bin", "proxy_service"), ("usr", "sbin", "mosquitto")):
+                    p = rfs.joinpath(*rel)
+                    p.write_bytes(b"#!/bin/sh\n")
+                    os.chmod(p, 0o755)
+                self.assertTrue(cpr.is_available(rfs, Path(td), allow_offline_primary=True, role="primary"))
+
 
 class _Proc:
     """Stands in for subprocess.Popen."""

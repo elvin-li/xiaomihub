@@ -32,6 +32,8 @@ _DEFAULT_PORT = 8884
 _MQTT_KEEPALIVE_S = 120
 _DEFAULT_PING_S = 30.0
 _PACKET_LIMIT_BYTES = 2 * 1024 * 1024
+_MAX_SUB_RETRIES = 3
+_SUB_RETRY_BASE_S = 1.0
 
 
 def _default_log(msg: str) -> None:
@@ -76,6 +78,11 @@ class MipsBusClient:
         self._subscribe_topics: list[str] = []
         self._dynamic_subs: set[str] = set()
         self._wire_subs: set[str] = set()
+        self._pending_subs: dict[int, list[str]] = {}
+        self._rejected_subs: set[str] = set()
+        self._sub_retries: dict[str, int] = {}
+        self._sub_retry_due: dict[str, float] = {}
+        self._on_sub_reject_cbs: list[Callable[[str, int], None]] = []
 
         self._topic_handlers: dict[str, list[Callable[[str, mips_wire.MipsMessage], None]]] = {}
         self._prefix_handlers: list[tuple[str, Callable[[str, mips_wire.MipsMessage], None]]] = []
@@ -146,6 +153,20 @@ class MipsBusClient:
     def register_on_disconnect(self, fn: Callable[[], None]) -> None:
         with self._lock:
             self._on_disconnect_cbs.append(fn)
+
+    def register_on_sub_reject(self, fn: Callable[[str, int], None]) -> None:
+        with self._lock:
+            self._on_sub_reject_cbs.append(fn)
+
+    @property
+    def rejected_subs(self) -> frozenset[str]:
+        with self._lock:
+            return frozenset(self._rejected_subs)
+
+    @property
+    def wire_subs(self) -> frozenset[str]:
+        with self._lock:
+            return frozenset(self._wire_subs)
 
     def register_on_ping(self, fn: Callable[[], None]) -> None:
         with self._lock:
@@ -258,23 +279,27 @@ class MipsBusClient:
                 self._pending_calls.pop(mid, None)
 
     def subscribe_dynamic(self, topics: tuple[str, ...] | list[str]) -> bool:
-        req = [t for t in topics if t]
+        req = list(dict.fromkeys(t for t in topics if t))
         if not req:
             return True
         with self._lock:
             self._dynamic_subs.update(req)
-            missing = [t for t in req if t not in self._wire_subs]
+            inflight = {t for ts in self._pending_subs.values() for t in ts}
+            missing = [t for t in req if t not in self._wire_subs and t not in inflight]
             if not missing:
                 return True
             pkt_id = self._alloc_pkt_id_locked()
+            self._pending_subs[pkt_id] = list(missing)
         with self._send_lock:
             if self._sock is None:
+                with self._lock:
+                    self._pending_subs.pop(pkt_id, None)
                 self.poke()
                 return False
         if not self.send_raw(mqtt_wire.build_subscribe(pkt_id, missing)):
+            with self._lock:
+                self._pending_subs.pop(pkt_id, None)
             return False
-        with self._lock:
-            self._wire_subs.update(missing)
         return True
 
     def unsubscribe_dynamic(self, topics: tuple[str, ...] | list[str]) -> bool:
@@ -283,6 +308,10 @@ class MipsBusClient:
             return True
         with self._lock:
             self._dynamic_subs.difference_update(req)
+            self._rejected_subs.difference_update(req)
+            for t in req:
+                self._sub_retries.pop(t, None)
+                self._sub_retry_due.pop(t, None)
             active = [t for t in req if t in self._wire_subs]
             if not active:
                 return True
@@ -295,6 +324,60 @@ class MipsBusClient:
         with self._lock:
             self._wire_subs.difference_update(active)
         return True
+
+    def _handle_suback(self, body: bytes) -> None:
+        if len(body) < 2:
+            self._log("malformed SUBACK (short body)")
+            return
+        pkt_id = int.from_bytes(body[:2], "big")
+        rcs = body[2:]
+        rejected_events: list[tuple[str, int]] = []
+        now_mono = time.monotonic()
+        with self._lock:
+            topics = self._pending_subs.pop(pkt_id, None)
+            if topics is None:
+                return
+            if len(rcs) != len(topics):
+                self._log(f"SUBACK length mismatch pkt_id={pkt_id}: got {len(rcs)}, expected {len(topics)}")
+            wanted = set(self._subscribe_topics) | self._dynamic_subs
+            cbs = list(self._on_sub_reject_cbs)
+            for idx, topic in enumerate(topics):
+                rc = rcs[idx] if idx < len(rcs) else 0x80
+                if rc in (0, 1, 2):
+                    self._wire_subs.add(topic)
+                    self._rejected_subs.discard(topic)
+                    self._sub_retries.pop(topic, None)
+                    self._sub_retry_due.pop(topic, None)
+                else:
+                    self._wire_subs.discard(topic)
+                    self._rejected_subs.add(topic)
+                    rejected_events.append((topic, rc))
+                    self._log(f"SUBACK rejected topic={topic!r} rc=0x{rc:02x}")
+                    attempts = self._sub_retries.get(topic, 0)
+                    if topic in wanted and attempts < _MAX_SUB_RETRIES:
+                        self._sub_retries[topic] = attempts + 1
+                        self._sub_retry_due[topic] = now_mono + (_SUB_RETRY_BASE_S * (2 ** attempts))
+        for topic, rc in rejected_events:
+            for cb in cbs:
+                cb(topic, rc)
+
+    def _flush_due_sub_retries(self, now_mono: float) -> None:
+        with self._lock:
+            due = [t for t, ts in self._sub_retry_due.items() if now_mono >= ts]
+            for t in due:
+                self._sub_retry_due.pop(t, None)
+            if not due:
+                return
+            wanted = set(self._subscribe_topics) | self._dynamic_subs
+            inflight = {t for ts in self._pending_subs.values() for t in ts}
+            retry = [t for t in due if t in wanted and t not in self._wire_subs and t not in inflight]
+            if not retry:
+                return
+            pkt_id = self._alloc_pkt_id_locked()
+            self._pending_subs[pkt_id] = list(retry)
+        if not self.send_raw(mqtt_wire.build_subscribe(pkt_id, retry)):
+            with self._lock:
+                self._pending_subs.pop(pkt_id, None)
 
     def dispatch_publish(self, topic: str, raw_payload: bytes) -> None:
         msg = mips_wire.unpack_mips_message(raw_payload)
@@ -366,9 +449,14 @@ class MipsBusClient:
                             with self._send_lock:
                                 pkt_id = self._alloc_pkt_id_locked()
                                 all_topics = list(dict.fromkeys([*self._subscribe_topics, *sorted(self._dynamic_subs)]))
+                                self._wire_subs.clear()
+                                self._pending_subs.clear()
+                                self._rejected_subs.clear()
+                                self._sub_retries.clear()
+                                self._sub_retry_due.clear()
                                 if all_topics:
+                                    self._pending_subs[pkt_id] = list(all_topics)
                                     tcp_splice.send_all_nb(sock, mqtt_wire.build_subscribe(pkt_id, all_topics), stall_s=5.0)
-                                self._wire_subs = set(all_topics)
                                 self._sock = sock
                             on_connects = list(self._on_connect_cbs)
 
@@ -414,6 +502,11 @@ class MipsBusClient:
                                 due = periodic_last[p_idx] + iv
                                 if due < next_due:
                                     next_due = due
+                            with self._lock:
+                                if self._sub_retry_due:
+                                    retry_due = min(self._sub_retry_due.values())
+                                    if retry_due < next_due:
+                                        next_due = retry_due
                             events = sel.select(timeout=max(0.01, next_due - now_sel))
                             now_mono = time.monotonic()
                             wake_hit = False
@@ -477,6 +570,8 @@ class MipsBusClient:
                                             parsed = mqtt_wire.parse_publish_body(first_byte, body)
                                             if parsed is not None:
                                                 self.dispatch_publish(parsed[0], parsed[2])
+                                        elif (first_byte & 0xF0) == mqtt_wire.SUBACK:
+                                            self._handle_suback(body)
                                     if pos:
                                         del buf[:pos]
 
@@ -499,6 +594,7 @@ class MipsBusClient:
                                 if now_mono - periodic_last[p_idx] >= iv:
                                     periodic_last[p_idx] = now_mono
                                     fn(now_mono)
+                            self._flush_due_sub_retries(now_mono)
                 except (OSError, TimeoutError) as exc:
                     if not bad_connack:
                         self._log(f"broker loop error: {type(exc).__name__}")
@@ -515,6 +611,8 @@ class MipsBusClient:
                     with self._lock:
                         with self._send_lock:
                             self._wire_subs.clear()
+                            self._pending_subs.clear()
+                            self._sub_retry_due.clear()
                             if self._sock is sock:
                                 self._sock = None
                         for wait_evt, _box in self._pending_calls.values():

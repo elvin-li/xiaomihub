@@ -300,6 +300,55 @@ class BleScannerTests(unittest.TestCase):
         self.assertEqual(bs._trim_seen_devices(sc, force=True), 1)
         self.assertEqual(sc._backend.seen_devices, {})
 
+    def test_wake_gate_monotonic_sequence_and_get_or_wake_disable_guard(self) -> None:
+        import asyncio as _aio
+        import threading
+
+        async def _check() -> None:
+            gate = bs._AsyncWakeGate()
+            seq0 = gate.snapshot()
+            # Simulate wake occurring between snapshot and prepare_wait
+            gate.set()
+            self.assertFalse(gate.prepare_wait(seq0))
+            seq1 = gate.snapshot()
+            self.assertTrue(gate.prepare_wait(seq1))
+
+            # Thread wake gate does not lose wakeup between snapshot and wait
+            tgate = bs._ThreadWakeGate()
+            tseq0 = tgate.snapshot()
+            tgate.set()
+            self.assertTrue(tgate.wait_if_unchanged(tseq0, 0.5))
+
+            # _get_or_wake returns None immediately when disabled, without consuming queue item
+            lock = threading.Lock()
+            seq = [0]
+            q: _aio.Queue[str] = _aio.Queue()
+            ev = _aio.Event()
+            q.put_nowait("stale")
+            res_disabled = await bs._get_or_wake(
+                q,
+                ev,
+                wake_lock=lock,
+                get_seq=lambda: seq[0],
+                should_wake=lambda: True,
+            )
+            self.assertIsNone(res_disabled)
+            self.assertEqual(q.qsize(), 1)
+
+            # Sequence bump between lock snapshot and wait does not block
+            def _bump_on_read() -> int:
+                seq[0] += 1
+                return seq[0]
+
+            empty_q: _aio.Queue[str] = _aio.Queue()
+            res_bumped = await _aio.wait_for(
+                bs._get_or_wake(empty_q, ev, wake_lock=lock, get_seq=_bump_on_read, should_wake=lambda: False),
+                timeout=0.5,
+            )
+            self.assertIsNone(res_bumped)
+
+        _aio.run(_check())
+
 
 if __name__ == "__main__":
     unittest.main()

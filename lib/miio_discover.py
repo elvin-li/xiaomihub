@@ -20,6 +20,7 @@ import math
 import os
 import re
 import socket
+import threading
 import time
 import urllib.request
 from http.client import HTTPException
@@ -125,16 +126,59 @@ def _default_targets() -> list[str]:
     return out
 
 
-def resolve(host: str, port: int) -> tuple:
-    """Resolve ``host`` to an AF_INET sockaddr tuple. Raises OSError / UnicodeError."""
+_RESOLVE_SLOTS = threading.BoundedSemaphore(4)
+
+
+def resolve(host: str, port: int, timeout: float | None = None) -> tuple:
+    """Resolve ``host`` to an AF_INET sockaddr tuple. Raises OSError / UnicodeError.
+
+    IPv4 literals bypass DNS entirely. When ``timeout`` is provided, hostname
+    resolution runs in a bounded daemon worker so a stalled NSS/DNS call cannot
+    exceed the caller's deadline.
+    """
     try:
         ipaddress.IPv4Address(host)
     except ValueError:
         pass
     else:
         return (host, port)
-    infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_DGRAM)
-    if not infos:  # pragma: no cover - getaddrinfo raises instead
+    if timeout is None:
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_DGRAM)
+        if not infos:  # pragma: no cover - getaddrinfo raises instead
+            raise OSError(f"no address for {host}")
+        return infos[0][4]
+    wait_s = float(timeout)
+    if wait_s <= 0:
+        raise TimeoutError(f"lookup deadline expired for {host}")
+    t0 = time.monotonic()
+    if not _RESOLVE_SLOTS.acquire(timeout=wait_s):
+        raise TimeoutError(f"DNS resolver busy for {host}")
+    rem = wait_s - (time.monotonic() - t0)
+    if rem <= 0:
+        _RESOLVE_SLOTS.release()
+        raise TimeoutError(f"lookup deadline expired for {host}")
+    done = threading.Event()
+    box: dict[str, object] = {}
+
+    def _run() -> None:
+        try:
+            box["infos"] = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_DGRAM)
+        except BaseException as exc:  # pragma: no cover - re-raised in caller
+            box["err"] = exc
+        finally:
+            done.set()
+            _RESOLVE_SLOTS.release()
+
+    threading.Thread(target=_run, name="miio-dns-resolve", daemon=True).start()
+    if not done.wait(rem):
+        raise TimeoutError(f"lookup timed out for {host}")
+    if "err" in box:
+        err = box["err"]
+        if isinstance(err, BaseException):
+            raise err
+        raise OSError(f"lookup failed for {host}")
+    infos = box.get("infos")
+    if not infos:
         raise OSError(f"no address for {host}")
     return infos[0][4]
 
@@ -171,11 +215,12 @@ def _destinations(
         if not host or host in seen_hosts:
             continue
         seen_hosts.add(host)
-        if now() >= deadline:
+        remaining = deadline - now()
+        if remaining <= 0:
             _note(on_drop, host, "the scan's budget was gone before its turn")
             continue
         try:
-            dest = resolve(host, port)
+            dest = resolve(host, port, timeout=remaining)
         except (OSError, UnicodeError, TypeError) as exc:
             _note(on_drop, host, f"lookup failed: {exc}")
             continue

@@ -180,6 +180,51 @@ class AppleBridgeTests(unittest.TestCase):
             backend.close()
             bt.join(timeout=2)
 
+    def test_tcp_bridge_idle_timeout_and_per_peer_cap(self):
+        backend = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        backend.bind(("127.0.0.1", 0))
+        backend.listen(8)
+        bport = backend.getsockname()[1]
+        accepted: list[socket.socket] = []
+        stop = mod.wake_loop.WakeableEvent()
+
+        def serve_backend():
+            backend.settimeout(0.2)
+            while not stop.is_set():
+                try:
+                    conn, _ = backend.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                accepted.append(conn)
+
+        bt = threading.Thread(target=serve_backend, daemon=True)
+        bt.start()
+        bridge = mod.TcpBridge("127.0.0.1", 0, bport, idle_timeout=0.15, max_per_peer=1)
+        t = threading.Thread(target=bridge.serve, args=(stop,), daemon=True)
+        t.start()
+        try:
+            c1 = socket.create_connection(("127.0.0.1", bridge.port), timeout=2)
+            self.addCleanup(c1.close)
+            time.sleep(0.05)
+            # Second concurrent connection from same peer exceeds max_per_peer=1 and closes immediately
+            c2 = socket.create_connection(("127.0.0.1", bridge.port), timeout=2)
+            self.addCleanup(c2.close)
+            c2.settimeout(1.0)
+            self.assertEqual(c2.recv(16), b"")
+            # Silent first client expires cleanly after idle_timeout=0.15s
+            c1.settimeout(1.5)
+            self.assertEqual(c1.recv(16), b"")
+        finally:
+            stop.set()
+            bridge.close()
+            for sc in accepted:
+                sc.close()
+            backend.close()
+            bt.join(timeout=2)
+            t.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

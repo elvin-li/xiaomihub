@@ -271,6 +271,9 @@ class MipsGlueServicesTests(unittest.TestCase):
                 st_ctl = rpc("local/centralCtl/getServiceStatus", "{}", 102)
                 self.assertEqual(st_ctl["version"], "v0.0.5")
 
+                pkg_path = data_dir / "ota_package.tar.xz"
+                data_dir.mkdir(parents=True, exist_ok=True)
+                pkg_path.write_bytes(b"dummy-ota-package")
                 upd = rpc("local/centralCtl/update", '{"package":"/data/ota_package.tar.xz"}', 103)
                 self.assertEqual(upd, {"leftTime": 2000})
                 req_file = data_dir / "external" / "ota-apply.request"
@@ -632,3 +635,118 @@ class MipsGlueServicesTests(unittest.TestCase):
                 t.join(timeout=2.0)
                 peer.close()
                 broker.close()
+
+    def test_glue_auth_hooks_deny_unauthorized_privileged_actions(self) -> None:
+        replies: list[tuple[str, int, str]] = []
+        errors: list[tuple[int, int, str]] = []
+        hooks_called: list[str] = []
+
+        class _StubBus:
+            def reply(self, msg, payload, **_kw):
+                replies.append((msg.reply_topic or "", msg.msg_id, payload))
+                return True
+
+            def reply_error(self, msg, code, message):
+                errors.append((msg.msg_id, code, message))
+                return True
+
+            def publish_mips(self, topic, payload, msg_id=None, **_kw):
+                replies.append((topic, msg_id or 0, payload))
+                return True
+
+            def subscribe_dynamic(self, _topics):
+                return True
+
+            def unsubscribe_dynamic(self, _topics):
+                return True
+
+            def is_connected(self):
+                return True
+
+        stub = _StubBus()
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            deny = lambda _t, _m: False  # noqa: E731
+            ctl = mgs.CentralCtlHandler(stub, base, auth_check=deny)  # type: ignore[arg-type]
+            ctl.handle(
+                "local/centralCtl/update",
+                mips_wire.MipsMessage(msg_id=1, version="evil", reply_topic="r/1", payload=b'{"package":"/x"}'),
+            )
+            fs = mgs.FileSyncSecondaryHandler(stub, base, auth_check=deny)  # type: ignore[arg-type]
+            fs.set_enabled(True, did="123")
+            fs.handle(
+                "local/fileSync/getDevicePSK",
+                mips_wire.MipsMessage(msg_id=2, version="evil", reply_topic="r/2", payload=b"{}"),
+            )
+            oh = mgs.OtHookHandler(stub, base, {}, hook_runner=lambda c, *_: hooks_called.append(c) or 0, auth_check=deny)  # type: ignore[arg-type]
+            oh.handle(
+                "local/ot/rpcDown/miIO.ota_central",
+                mips_wire.MipsMessage(msg_id=3, version="evil", reply_topic="r/3", payload=b"{}"),
+            )
+            oh.shutdown()
+
+        self.assertEqual([(m, c) for m, c, _ in errors], [(1, -10005), (2, -10005)])
+        self.assertEqual(hooks_called, [])
+
+    def test_ot_bridge_structured_errors_on_full_send_fail_expiry_and_shutdown(self) -> None:
+        published: list[tuple[str, int, dict]] = []
+
+        class _StubBus:
+            def publish_mips(self, topic, payload, msg_id=None, **_kw):
+                published.append((topic, msg_id or 0, json.loads(payload)))
+                return True
+
+            def poke(self):
+                pass
+
+            def alloc_msg_id(self):
+                return 999
+
+        ot = mgs.OtBridgeHandler(_StubBus(), None)  # type: ignore[arg-type]
+
+        # 1. Send failure sends structured error
+        ot.handle(
+            "local/ot/rpcReq",
+            mips_wire.MipsMessage(msg_id=10, version="local", reply_topic="local/r/10", payload=b'{"id":1,"method":"ping"}'),
+        )
+        self.assertEqual(published[-1][0], "local/r/10")
+        self.assertEqual(published[-1][1], 10)
+        self.assertEqual(published[-1][2]["id"], 1)
+        self.assertEqual(published[-1][2]["error"]["code"], mgs._ERR_UNAVAILABLE)
+
+        # 2. Full pending queue rejects NEW request without evicting existing ones
+        with mock.patch.object(ot, "_send_ot_json", return_value=True):
+            for i in range(mgs._OT_MAX_PENDING):
+                ot.handle(
+                    "local/ot/rpcReq",
+                    mips_wire.MipsMessage(msg_id=1000 + i, version="local", reply_topic=f"local/r/{i}", payload=f'{{"id":{i}}}'.encode()),
+                )
+            existing_keys = set(ot._pending.keys())
+            ot.handle(
+                "local/ot/rpcReq",
+                mips_wire.MipsMessage(msg_id=9999, version="local", reply_topic="local/r/new", payload=b'{"id":777}'),
+            )
+            self.assertEqual(set(ot._pending.keys()), existing_keys)
+            self.assertEqual(published[-1], ("local/r/new", 9999, {"error": {"code": mgs._ERR_BUSY, "message": "OT bridge pending limit reached"}, "id": 777}))
+
+        # 3. Expiry sends structured timeout error
+        expired_mid = 1000
+        with ot._lock:
+            first_key = next(iter(ot._pending))
+            orig = ot._pending[first_key]
+            expired_mid = orig[2]
+            ot._pending[first_key] = (orig[0], orig[1], orig[2], orig[3], 0.0)
+        ot._sweep_expired(10.0)
+        self.assertEqual(published[-1][1], expired_mid)
+        self.assertEqual(published[-1][2]["error"]["code"], mgs._ERR_TIMEOUT)
+
+        # 4. Shutdown drains all remaining pending requests with structured error
+        rem_count = len(ot._pending)
+        before = len(published)
+        ot.close()
+        self.assertEqual(len(published) - before, rem_count)
+        self.assertEqual(published[-1][2]["error"]["code"], mgs._ERR_UNAVAILABLE)
+
+
+if __name__ == "__main__":
+    unittest.main()

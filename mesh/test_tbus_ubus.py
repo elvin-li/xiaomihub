@@ -10,6 +10,7 @@ import json
 import os
 import socket
 import struct
+import tempfile
 import threading
 import time
 import unittest
@@ -27,6 +28,7 @@ from mesh.backends.tbus_ubus import (
     NETAPI_METHOD_INIT,
     NETAPI_PATH,
     UBUS_ATTR_DATA,
+    UBUS_STATUS_NOT_FOUND,
     UBUS_STATUS_OK,
     _blobmsg_name_hdr,
     c_string,
@@ -623,6 +625,106 @@ class DeadlineAndTemplateTests(unittest.TestCase):
         )
         msg = decode_msg(encode_msg(MSG_DATA, 1, OBJ_ID, inner))
         self.assertEqual(msg.invoke_data(), "second")
+
+
+class TbusAuditHardeningTests(unittest.TestCase):
+    def test_ubus_rejects_unknown_version_and_non_unspec_wrapper(self):
+        bad_ver = struct.pack("<BBHI", 1, MSG_LOOKUP, 1, 0) + struct.pack(">I", 4)
+        with self.assertRaisesRegex(ValueError, "version"):
+            decode_msg(bad_ver)
+        bad_wrap = struct.pack("<BBHI", 0, MSG_LOOKUP, 1, 0) + struct.pack(">I", (2 << 24) | 4)
+        with self.assertRaisesRegex(ValueError, "wrapper"):
+            decode_msg(bad_wrap)
+        # Also verify read_message() enforces both.
+        for frame, pat in ((bad_ver, "version"), (bad_wrap, "wrapper")):
+            a, b = socket.socketpair()
+            self.addCleanup(a.close)
+            self.addCleanup(b.close)
+            a.sendall(frame)
+            with self.assertRaisesRegex(ValueError, pat):
+                read_message(b, timeout=1.0)
+
+    def test_truncated_whc_quire_json_is_rejected(self):
+        self.assertFalse(is_whc_quire('{"method":"whc_quire",'))
+        self.assertFalse(is_whc_quire('{"method":"whc_quire","payload":123}'))
+        self.assertFalse(is_whc_quire('{"method":"whc_quire"'))
+        self.assertTrue(is_whc_quire('{"method":"whc_quire","payload":{}}'))
+
+    def test_invoke_rejects_wrong_obj_id_and_wrong_method(self):
+        srv = NetapiServer(bind="127.0.0.1", port=0, identity=TEST_IDENT, timeout=1.0)
+        self.addCleanup(srv.close)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(t.join, 2.0)
+
+        s = socket.create_connection(("127.0.0.1", srv.port), timeout=2.0)
+        self.addCleanup(s.close)
+        s.settimeout(2.0)
+        self.assertEqual(read_message(s).type, MSG_HELLO)
+
+        # Wrong object ID
+        s.sendall(encode_invoke_request(0xDEADBEEF, NETAPI_METHOD_INIT, '{"method":"whc_quire"}', seq=1))
+        st1 = read_message(s)
+        self.assertEqual(st1.type, MSG_STATUS)
+        self.assertEqual(st1.status(), UBUS_STATUS_NOT_FOUND)
+
+        # Wrong method on valid object ID
+        s.sendall(encode_invoke_request(srv.obj_id, "other_method", '{"method":"whc_quire"}', seq=2))
+        st2 = read_message(s)
+        self.assertEqual(st2.type, MSG_STATUS)
+        self.assertNotEqual(st2.status(), UBUS_STATUS_OK)
+
+    def test_eight_idle_clients_do_not_starve_active_client(self):
+        srv = NetapiServer(bind="127.0.0.1", port=0, identity=TEST_IDENT, timeout=2.0)
+        self.addCleanup(srv.close)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(t.join, 2.0)
+
+        idle_clients = []
+        for _ in range(8):
+            c = socket.create_connection(("127.0.0.1", srv.port), timeout=2.0)
+            self.addCleanup(c.close)
+            c.settimeout(2.0)
+            self.assertEqual(read_message(c).type, MSG_HELLO)
+            idle_clients.append(c)
+
+        # 9th active client must be served immediately without waiting for idle timeout.
+        t0 = time.monotonic()
+        active = socket.create_connection(("127.0.0.1", srv.port), timeout=1.0)
+        self.addCleanup(active.close)
+        active.settimeout(1.0)
+        self.assertEqual(read_message(active).type, MSG_HELLO)
+        active.sendall(encode_lookup_request(seq=1))
+        reply = read_message(active)
+        done = read_message(active)
+        self.assertEqual(reply.type, MSG_DATA)
+        self.assertEqual(done.status(), UBUS_STATUS_OK)
+        self.assertLess(time.monotonic() - t0, 0.5)
+
+    def test_listen_target_refuses_hostname_resolving_to_production_ip(self):
+        import identity_store
+
+        prod_infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.202", 784))]
+        with patch("mesh.tbus_netapi.lanplane.open_gate", return_value=True):
+            with patch("mesh.tbus_netapi.offline_mode", return_value=False):
+                with patch("mesh.backends.xiaomi_cab.socket.getaddrinfo", return_value=prod_infos):
+                    with self.assertRaisesRegex(RuntimeError, "production CAP"):
+                        listen_target("alias.example", 784)
+        with patch("socket.getaddrinfo", return_value=prod_infos):
+            self.assertTrue(identity_store.is_production_host("alias.example", resolve=True))
+            self.assertFalse(identity_store.is_production_host("alias.example", resolve=False))
+
+    def test_load_identity_without_mac_uses_random_unique_mac(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = {k: v for k, v in os.environ.items() if k != "XH_CAB_MAC"}
+            env["IDENTITY_DIR"] = td
+            env["XIAOMIHUB_ROOT"] = td
+            with patch.dict(os.environ, env, clear=True):
+                with patch("mesh.tbus_netapi._profile_mac", return_value=""):
+                    macs = {load_identity().wanmac for _ in range(5)}
+        self.assertEqual(len(macs), 5)
+        self.assertNotIn(FALLBACK_MAC, macs)
 
 
 if __name__ == "__main__":

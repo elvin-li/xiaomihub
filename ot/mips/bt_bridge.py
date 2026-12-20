@@ -16,7 +16,6 @@ import errno
 import json
 import math
 import os
-import re
 import socket
 import sys
 import time
@@ -150,12 +149,68 @@ def _extract_msg_did(method: str, params: object) -> str:
     return ""
 
 
-def _forward_mips_to_unihome_link(did: str, method: str, params: object) -> None:
-    """Forward local/remote MIPS `properties_changed` / `event_occured` notifications onto `unihome_link`."""
-    if not did or method not in ("properties_changed", "event_occured"):
+def _infer_link_protocol(did: str, protocol: str = "") -> str:
+    if protocol:
+        return protocol
+    if did.startswith("blt."):
+        return "ble"
+    return "mesh"
+
+
+def _forward_mips_to_unihome_link(
+    did: str,
+    method: str,
+    params: object,
+    *,
+    protocol: str = "",
+) -> None:
+    """Forward remote MIPS notifications onto `unihome_link` with true source protocol."""
+    if not did or method not in ("_async.ble_event", "properties_changed", "event_occured"):
         return
     try:
         srv = unihome_link.server()
+        if method == "_async.ble_event":
+            if not isinstance(params, dict):
+                return
+            dev_info = params.get("dev")
+            if not isinstance(dev_info, dict):
+                return
+            item_did = str(dev_info.get("did") or did).strip()
+            if not item_did:
+                return
+            raw_pdid = dev_info.get("pdid", 0)
+            pdid = raw_pdid if isinstance(raw_pdid, int) and not isinstance(raw_pdid, bool) and raw_pdid > 0 else 0
+            raw_rssi = params.get("rssi", dev_info.get("rssi", -128))
+            rssi = (
+                max(-127, min(0, raw_rssi))
+                if isinstance(raw_rssi, int) and not isinstance(raw_rssi, bool)
+                else -128
+            )
+            raw_evts = params.get("evt")
+            if not isinstance(raw_evts, list) or not raw_evts:
+                return
+            objs: list[tuple[int, bytes]] = []
+            for ev in raw_evts[:32]:
+                if not isinstance(ev, dict):
+                    continue
+                eid = ev.get("eid")
+                edata_hex = ev.get("edata")
+                if not (
+                    isinstance(eid, int)
+                    and not isinstance(eid, bool)
+                    and isinstance(edata_hex, str)
+                    and 0 < len(edata_hex) <= 512
+                ):
+                    continue
+                try:
+                    edata = bytes.fromhex(edata_hex)
+                except ValueError:
+                    continue
+                objs.append((eid, edata))
+            if objs:
+                srv.publish_mibeacon(did=item_did, pdid=pdid, rssi=rssi, objs=objs)
+            return
+
         items = params if isinstance(params, list) else ([params] if isinstance(params, dict) else [])
         if not items:
             return
@@ -178,7 +233,11 @@ def _forward_mips_to_unihome_link(did: str, method: str, params: object) -> None
                         {"siid": siid, "piid": piid, "value": item.get("value")}
                     )
             for item_did, props in by_did.items():
-                srv.publish_mips_props(did=item_did, props=props)
+                srv.publish_mips_props(
+                    did=item_did,
+                    props=props,
+                    protocol=_infer_link_protocol(item_did, protocol),
+                )
             return
         by_did_ev: dict[str, list[dict]] = {}
         for item in items:
@@ -199,9 +258,23 @@ def _forward_mips_to_unihome_link(did: str, method: str, params: object) -> None
                     {"siid": siid, "eiid": eiid, "arguments": list(args) if isinstance(args, list) else []}
                 )
         for item_did, evs in by_did_ev.items():
-            srv.publish_mips_props(did=item_did, props=[], events=evs)
-    except Exception:
-        pass
+            srv.publish_mips_props(
+                did=item_did,
+                props=[],
+                events=evs,
+                protocol=_infer_link_protocol(item_did, protocol),
+            )
+    except Exception as exc:
+        _drop_log(f"unihome_link forward failed method={method} err={type(exc).__name__}")
+
+
+def _notify_link_offline(did: str) -> None:
+    if not did:
+        return
+    try:
+        unihome_link.server().set_device_online(did, False)
+    except Exception as exc:
+        _drop_log(f"unihome_link offline notify failed err={type(exc).__name__}")
 
 
 def log(msg: str) -> None:
@@ -784,11 +857,12 @@ class MipsBtBridge:
                     params = rpc.get("params")
                     did = _extract_msg_did(method, params)
                     if did:
+                        # Local events are published directly to UniHome Link by ble_gateway.py
+                        # (single owner); only mirror onto local MIPS bus here to avoid duplicates.
                         self._publish_mips(
                             "local/bt/devMsg",
                             {"did": did, "method": method, "params": params},
                         )
-                        _forward_mips_to_unihome_link(did, method, params)
 
     def flush_pending_replies(self) -> None:
         """Publish any deferred MIPS replies queued by BleGatewayState onto their reply_topic."""
@@ -843,6 +917,7 @@ class MipsBtBridge:
             for did in dict.fromkeys(gone):
                 if did not in self._announced_local_dids and not self._is_did_on_any_remote(did):
                     self._publish_mips("local/bt/devOffline", {"did": did})
+                    _notify_link_offline(did)
 
     def _is_did_on_any_remote(self, did: str) -> bool:
         return any(did in devs for devs in self._remote_devs.values())
@@ -1292,6 +1367,7 @@ class MipsBtBridge:
                         rmap.pop(did, None)
                         if self.role == 1 and did not in self._announced_local_dids and not self._is_did_on_any_remote(did):
                             self._publish_mips("local/bt/devOffline", {"did": did})
+                            _notify_link_offline(did)
             self._reply_rpc(msg, rid, ["ok"])
             return
 
@@ -1299,8 +1375,16 @@ class MipsBtBridge:
             params = obj.get("params")
             did = _extract_msg_did(method, params)
             if self.role == 1 and did:
+                proto = ""
+                rmap = self._remote_devs.get(src_gw)
+                if rmap is not None and did in rmap:
+                    proto = "ble" if rmap[did][0] == 6 else "mesh"
+                elif did in self.state.mesh.devices_by_did:
+                    proto = "mesh"
+                elif method == "_async.ble_event":
+                    proto = "ble"
                 self._publish_mips("local/bt/devMsg", {"did": did, "method": method, "params": params})
-                _forward_mips_to_unihome_link(did, method, params)
+                _forward_mips_to_unihome_link(did, method, params, protocol=proto)
             self._reply_rpc(msg, rid, ["ok"])
             return
 

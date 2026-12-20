@@ -9,10 +9,12 @@ from __future__ import annotations
 import base64
 import contextlib
 import datetime
+import os
 from pathlib import Path
 import re
 import shutil
 import ssl
+import stat
 import subprocess
 import tempfile
 
@@ -68,6 +70,74 @@ def _decode_cert_stdlib(crt_path: Path) -> dict | None:
         return None
 
 
+def _enforce_file_mode(path: Path, mode: int = 0o600) -> bool:
+    """Enforce ``mode`` on a regular non-symlink file without following symlinks."""
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return False
+            if (stat.S_IMODE(st.st_mode) & 0o777) != mode:
+                os.fchmod(fd, mode)
+            return True
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+
+
+def _verify_cert_chain_openssl(ca_path: Path, crt_path: Path) -> bool | None:
+    """Verify ``crt_path`` chains to a CA cert in ``ca_path`` via ``openssl verify``.
+
+    Returns ``True``/``False`` when ``openssl`` is available, or ``None`` if unavailable.
+    """
+    openssl_bin = shutil.which("openssl")
+    if not openssl_bin:
+        return None
+    try:
+        res = subprocess.run(
+            [openssl_bin, "verify", "-CAfile", str(ca_path), str(crt_path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5.0,
+            check=False,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _verify_cert_chain_cryptography(ca_path: Path, crt_path: Path) -> bool:
+    """Verify ``crt_path`` is directly issued by a CA cert in ``ca_path`` (fallback)."""
+    try:
+        from cryptography import x509  # type: ignore[import-not-found]
+        from cryptography.x509.oid import ExtensionOID  # type: ignore[import-not-found]
+
+        raw_ca = safeio.read_bytes_capped(ca_path, CERT_MAX_BYTES, follow_symlinks=False) or b""
+        raw_crt = safeio.read_bytes_capped(crt_path, CERT_MAX_BYTES, follow_symlinks=False) or b""
+        if not raw_ca or not raw_crt:
+            return False
+        leaf = x509.load_pem_x509_certificate(raw_crt)
+        ca_certs = x509.load_pem_x509_certificates(raw_ca)
+        for ca_cert in ca_certs:
+            try:
+                bc = ca_cert.extensions.get_extension_for_oid(ExtensionOID.BASIC_CONSTRAINTS).value
+                if not bc.ca:
+                    continue
+            except x509.ExtensionNotFound:
+                continue
+            try:
+                leaf.verify_directly_issued_by(ca_cert)
+                return True
+            except Exception:
+                continue
+        return False
+    except Exception:
+        return False
+
+
 def validate_cert_pair(
     ca_path: Path,
     crt_path: Path,
@@ -85,6 +155,12 @@ def validate_cert_pair(
         ctx.load_verify_locations(cafile=str(ca_path))
         ctx.load_cert_chain(certfile=str(crt_path), keyfile=str(key_path))
     except Exception:
+        return False
+
+    chain_ok = _verify_cert_chain_openssl(ca_path, crt_path)
+    if chain_ok is False:
+        return False
+    if chain_ok is None and not _verify_cert_chain_cryptography(ca_path, crt_path):
         return False
 
     info = _decode_cert_stdlib(crt_path)
@@ -191,10 +267,13 @@ def ensure_offline_certs(data_dir: Path, did: str = "800000001") -> bool:
     ca_crt = cert_dir / "ca.crt"
     dev_crt = cert_dir / "device.crt"
     dev_key = cert_dir / "device.key"
+    ca_key = cert_dir / "ca.key"
     if ca_crt.is_file() and dev_crt.is_file() and dev_key.is_file():
+        _enforce_file_mode(dev_key, 0o600)
+        if ca_key.is_file():
+            _enforce_file_mode(ca_key, 0o600)
         return True
     cert_dir.mkdir(parents=True, exist_ok=True)
-    ca_key = cert_dir / "ca.key"
     clean_did = _SAFE_IDENT_RE.sub("", did) or "800000001"
     cn = f"mips.{clean_did}.0000000000000000000000000000000000000000.2"
     try:
@@ -258,7 +337,7 @@ def ensure_offline_certs(data_dir: Path, did: str = "800000001") -> bool:
                 serialization.PrivateFormat.TraditionalOpenSSL,
                 serialization.NoEncryption(),
             ),
-            mode=0o644,
+            mode=0o600,
             sync=False,
         )
         safeio.atomic_write_bytes(
@@ -274,27 +353,43 @@ def ensure_offline_certs(data_dir: Path, did: str = "800000001") -> bool:
     openssl = shutil.which("openssl")
     if not openssl:
         return False
-    csr = cert_dir / "device.csr"
     try:
-        for cmd in (
-            [openssl, "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(ca_key)],
-            [openssl, "req", "-new", "-x509", "-days", "3650", "-key", str(ca_key), "-out", str(ca_crt), "-subj", "/CN=XiaomiHub Offline Root CA"],
-            [openssl, "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(dev_key)],
-            [openssl, "req", "-new", "-key", str(dev_key), "-out", str(csr), "-subj", f"/CN={cn}"],
-            [openssl, "x509", "-req", "-days", "3650", "-in", str(csr), "-CA", str(ca_crt), "-CAkey", str(ca_key), "-CAcreateserial", "-out", str(dev_crt)],
-        ):
-            r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10.0, check=False)
-            if r.returncode != 0:
-                return False
-        with contextlib.suppress(OSError):
-            import os
-
-            os.chmod(ca_key, 0o600)
-            os.chmod(dev_key, 0o644)
+        with tempfile.TemporaryDirectory(prefix="xh-offline-ca-") as td:
+            td_path = Path(td)
+            tmp_ca_key = td_path / "ca.key"
+            tmp_ca_crt = td_path / "ca.crt"
+            tmp_dev_key = td_path / "device.key"
+            tmp_csr = td_path / "device.csr"
+            tmp_dev_crt = td_path / "device.crt"
+            for cmd in (
+                [openssl, "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(tmp_ca_key)],
+                [
+                    openssl, "req", "-new", "-x509", "-days", "3650",
+                    "-key", str(tmp_ca_key), "-out", str(tmp_ca_crt),
+                    "-subj", "/CN=XiaomiHub Offline Root CA",
+                    "-addext", "basicConstraints=critical,CA:TRUE",
+                ],
+                [openssl, "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(tmp_dev_key)],
+                [openssl, "req", "-new", "-key", str(tmp_dev_key), "-out", str(tmp_csr), "-subj", f"/CN={cn}"],
+                [
+                    openssl, "x509", "-req", "-days", "3650",
+                    "-in", str(tmp_csr), "-CA", str(tmp_ca_crt), "-CAkey", str(tmp_ca_key),
+                    "-CAcreateserial", "-out", str(tmp_dev_crt),
+                ],
+            ):
+                r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10.0, check=False)
+                if r.returncode != 0:
+                    return False
+            for src, dst, mode in (
+                (tmp_ca_key, ca_key, 0o600),
+                (tmp_ca_crt, ca_crt, 0o644),
+                (tmp_dev_key, dev_key, 0o600),
+                (tmp_dev_crt, dev_crt, 0o644),
+            ):
+                data = safeio.read_bytes_capped(src, CERT_MAX_BYTES, follow_symlinks=False)
+                if not data:
+                    return False
+                safeio.atomic_write_bytes(dst, data, mode=mode, sync=False)
         return ca_crt.is_file() and dev_crt.is_file() and dev_key.is_file()
     except (OSError, subprocess.SubprocessError):
         return False
-    finally:
-        with contextlib.suppress(OSError):
-            csr.unlink(missing_ok=True)
-            (cert_dir / "ca.srl").unlink(missing_ok=True)

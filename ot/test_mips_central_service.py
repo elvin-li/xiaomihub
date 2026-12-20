@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import base64
 import json
-import os
 import shutil
 import socket
 import ssl
@@ -611,6 +610,98 @@ class CentralServiceRuntimeTests(unittest.TestCase):
             with svc._lock:
                 self.assertNotIn("gw_sub1", svc._clients)
                 self.assertNotIn("gw_sub1", svc._client_identities)
+
+    def test_beacon_hmac_replay_and_no_demote_on_unsigned_beacon(self) -> None:
+        from wire.central_profile import (
+            BeaconReplayGuard,
+            derive_beacon_key,
+            parse_ot_beacon_ex,
+        )
+
+        mid = mcs.compute_mid("1039821910", "782001005070")
+        key = derive_beacon_key("home-secret", mid)
+        other_key = derive_beacon_key("wrong-secret", mid)
+        prof = mcs.CentralProfile(online=1, did=864676799, mid=mid, priority=(192, 0, 0), role=mcs.ROLE_PRIMARY)
+
+        signed = mcs.pack_ot_beacon(prof, 18883, auth_key=key, counter=10)
+        parsed = parse_ot_beacon_ex(signed, auth_key=key)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed[0].pack(), prof.pack())
+        self.assertEqual(parsed[1], 18883)
+        self.assertTrue(parsed[2])
+        self.assertEqual(parsed[3], 10)
+
+        # Wrong key and tampered packet fail auth
+        bad_key = parse_ot_beacon_ex(signed, auth_key=other_key)
+        assert bad_key is not None
+        self.assertFalse(bad_key[2])
+        tampered = bytearray(signed)
+        tampered[10] ^= 0x01
+        bad_mac = parse_ot_beacon_ex(bytes(tampered), auth_key=key)
+        assert bad_mac is not None
+        self.assertFalse(bad_mac[2])
+
+        # Trailing unauthenticated TLV after HMAC is rejected
+        with_trailing = signed[:1] + (int.from_bytes(signed[1:3], "big") + 4).to_bytes(2, "big") + signed[3:] + b"\x11\x02\x00\x50"
+        self.assertIsNone(parse_ot_beacon_ex(with_trailing, auth_key=key))
+
+        # Replay guard rejects duplicate/older counter
+        guard = BeaconReplayGuard()
+        self.assertTrue(guard.check_and_record(864676799, 10))
+        self.assertFalse(guard.check_and_record(864676799, 10))
+        self.assertFalse(guard.check_and_record(864676799, 9))
+        self.assertTrue(guard.check_and_record(864676799, 11))
+
+        # Unsigned beacon never demotes UNKNOWN->SECONDARY or PRIMARY->UNKNOWN before mTLS verification
+        with tempfile.TemporaryDirectory() as td:
+            svc = mcs.MipsCentralService(
+                rootfs=Path(td) / "rfs",
+                data_dir=Path(td) / "data",
+                did="729061043",
+                lan_ip="192.168.1.206",
+                bind_udp=False,
+                beacon_key="home-secret",
+            )
+            svc._uid = "1039821910"
+            svc._homeid = "782001005070"
+            svc._certs_ready = True
+            with mock.patch.object(svc._remote_mtls, "open_mtls", return_value=False) as m_open:
+                svc._on_peer_signal(prof, "192.168.1.99", 18883, authenticated=False)
+                self.assertEqual(svc._role, mcs.ROLE_UNKNOWN)
+                m_open.assert_called_once()
+
+                svc._role = mcs.ROLE_PRIMARY
+                svc._on_peer_signal(prof, "192.168.1.99", 18883, authenticated=False)
+                self.assertEqual(svc._role, mcs.ROLE_PRIMARY)
+
+    def test_acl_update_persists_with_fsync_before_swap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rfs = Path(td) / "rootfs"
+            data = Path(td) / "data"
+            (rfs / "etc" / "central_service").mkdir(parents=True)
+            (rfs / "etc" / "central_service" / "acl.json").write_text(
+                json.dumps({"version": 10, "model": {"old": {"role": 1, "acl": []}}, "template": {}}),
+                encoding="utf-8",
+            )
+            store = mcs.CentralAclStore(rfs, data)
+            self.assertEqual(store.version, 10)
+            cand = json.dumps({"version": 11, "model": {"new": {"role": 2, "acl": []}}, "template": {}}).encode()
+
+            # Persistence failure must preserve old ACL and allow retrying v11
+            with mock.patch.object(mcs.safeio, "atomic_write_bytes", side_effect=OSError("no space")):
+                self.assertFalse(store.try_update_from_json(cand))
+            self.assertEqual(store.version, 10)
+            self.assertIsNotNone(store.build_auth_response("old"))
+            self.assertIsNone(store.build_auth_response("new"))
+
+            # Retry succeeds with sync=True and fsync_parent=True
+            with mock.patch.object(mcs.safeio, "atomic_write_bytes", wraps=mcs.safeio.atomic_write_bytes) as m_write:
+                self.assertTrue(store.try_update_from_json(cand))
+            self.assertEqual(store.version, 11)
+            self.assertIsNotNone(store.build_auth_response("new"))
+            self.assertIs(m_write.call_args.kwargs.get("sync"), True)
+            self.assertIs(m_write.call_args.kwargs.get("fsync_parent"), True)
 
 
 if __name__ == "__main__":

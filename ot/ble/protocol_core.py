@@ -111,12 +111,21 @@ def has_crypto() -> bool:
     return (_CRYPTO_CACHE or _crypto()) is not None
 
 
-def _ecb_encryptor(key: bytes):
+def _as_bytes(raw: bytes | bytearray | memoryview) -> bytes:
+    return raw if type(raw) is bytes else bytes(raw)
+
+
+def _round_half_up(x: float) -> int:
+    return int(math.floor(x + 0.5))
+
+
+def _ecb_encryptor(key: bytes | bytearray | memoryview):
+    key_b = _as_bytes(key)
     cache: dict[bytes, Any] | None = getattr(_ECB_TLS, "cache", None)
     if cache is None:
         cache = {}
         _ECB_TLS.cache = cache
-    enc = cache.get(key)
+    enc = cache.get(key_b)
     if enc is None:
         mod = _CRYPTO_CACHE or _crypto()
         if mod is None:
@@ -126,84 +135,103 @@ def _ecb_encryptor(key: bytes):
             old_enc = cache.pop(next(iter(cache)))
             with contextlib.suppress(Exception):
                 old_enc.finalize()
-        enc = cipher_cls(algorithms.AES(key), modes.ECB()).encryptor()
-        cache[key] = enc
+        enc = cipher_cls(algorithms.AES(key_b), modes.ECB()).encryptor()
+        cache[key_b] = enc
     return enc
 
 
 def aes_ecb(
-    key: bytes,
-    block: bytes,
+    key: bytes | bytearray | memoryview,
+    block: bytes | bytearray | memoryview,
     *,
     cipher_obj: Any = None,
     encryptor_obj: Any = None,
 ) -> bytes:
     """Encrypt a 16-byte block (or multi-block buffer) using AES-128-ECB."""
-    if encryptor_obj is not None and len(block) == 16:
-        return encryptor_obj.update(block)
+    key_b = _as_bytes(key)
+    block_b = _as_bytes(block)
+    if encryptor_obj is not None and len(block_b) == 16:
+        return encryptor_obj.update(block_b)
     if cipher_obj is not None:
         enc = cipher_obj.encryptor()
-        return enc.update(block) + enc.finalize()
-    if len(block) == 16:
-        return _ecb_encryptor(key).update(block)
+        return enc.update(block_b) + enc.finalize()
+    if len(block_b) == 16:
+        return _ecb_encryptor(key_b).update(block_b)
     mod = _CRYPTO_CACHE or _crypto()
     if mod is None:
         raise RuntimeError("cryptography unavailable")
     _cmac, cipher_cls, algorithms, modes, _aesccm = mod
-    enc = cipher_cls(algorithms.AES(key), modes.ECB()).encryptor()
-    return enc.update(block) + enc.finalize()
+    enc = cipher_cls(algorithms.AES(key_b), modes.ECB()).encryptor()
+    return enc.update(block_b) + enc.finalize()
 
 
-def aes_cmac(key: bytes, msg: bytes, *, _aes_alg: Any = None) -> bytes:
+def aes_cmac(
+    key: bytes | bytearray | memoryview,
+    msg: bytes | bytearray | memoryview,
+    *,
+    _aes_alg: Any = None,
+) -> bytes:
     """Compute AES-128-CMAC."""
     mod = _CRYPTO_CACHE or _crypto()
     if mod is None:
         raise RuntimeError("cryptography unavailable")
     cmac_mod, _cipher_cls, algorithms, _modes, _aesccm = mod
-    alg = _aes_alg if _aes_alg is not None else algorithms.AES(key)
+    alg = _aes_alg if _aes_alg is not None else algorithms.AES(_as_bytes(key))
     c = cmac_mod.CMAC(alg)
-    c.update(msg)
+    c.update(_as_bytes(msg))
     return c.finalize()
 
 
 @functools.lru_cache(maxsize=32)
-def s1(m: bytes) -> bytes:
+def _s1_cached(m: bytes) -> bytes:
+    return aes_cmac(b"\x00" * 16, m)
+
+
+def s1(m: bytes | bytearray | memoryview) -> bytes:
     """SIG Mesh ``s1`` salt generation function (Section 3.8.2.4)."""
-    return aes_cmac(b"\x00" * 16, bytes(m))
+    return _s1_cached(_as_bytes(m))
 
 
-def k1(n: bytes, salt: bytes, p: bytes) -> bytes:
+def k1(
+    n: bytes | bytearray | memoryview,
+    salt: bytes | bytearray | memoryview,
+    p: bytes | bytearray | memoryview,
+) -> bytes:
     """SIG Mesh ``k1`` derivation function (Section 3.8.2.5)."""
-    return aes_cmac(aes_cmac(salt, n), p)
+    return aes_cmac(aes_cmac(_as_bytes(salt), _as_bytes(n)), _as_bytes(p))
 
 
-def k2(net_key: bytes, p: bytes = b"\x00") -> tuple[int, bytes, bytes]:
+def k2(
+    net_key: bytes | bytearray | memoryview,
+    p: bytes | bytearray | memoryview = b"\x00",
+) -> tuple[int, bytes, bytes]:
     """Derive ``(NID, EncryptionKey, PrivacyKey)`` from 16-byte ``NetKey`` (Section 3.8.2.6)."""
-    t = aes_cmac(s1(b"smk2"), net_key)
-    t1 = aes_cmac(t, p + b"\x01")
-    t2 = aes_cmac(t, t1 + p + b"\x02")
-    t3 = aes_cmac(t, t2 + p + b"\x03")
+    p_b = _as_bytes(p)
+    t = aes_cmac(s1(b"smk2"), _as_bytes(net_key))
+    t1 = aes_cmac(t, p_b + b"\x01")
+    t2 = aes_cmac(t, t1 + p_b + b"\x02")
+    t3 = aes_cmac(t, t2 + p_b + b"\x03")
     return t1[15] & 0x7F, t2, t3
 
 
-def k3(net_key: bytes) -> bytes:
+def k3(net_key: bytes | bytearray | memoryview) -> bytes:
     """Derive 8-byte ``NetworkID`` from 16-byte ``NetKey`` (Section 3.8.2.7)."""
-    return aes_cmac(aes_cmac(s1(b"smk3"), net_key), b"id64\x01")[-8:]
+    return aes_cmac(aes_cmac(s1(b"smk3"), _as_bytes(net_key)), b"id64\x01")[-8:]
 
 
-def k4(app_key: bytes) -> int:
+def k4(app_key: bytes | bytearray | memoryview) -> int:
     """Derive 6-bit ``AID`` from 16-byte ``AppKey`` (Section 3.8.2.8)."""
-    return aes_cmac(aes_cmac(s1(b"smk4"), app_key), b"id6\x01")[15] & 0x3F
+    return aes_cmac(aes_cmac(s1(b"smk4"), _as_bytes(app_key)), b"id6\x01")[15] & 0x3F
 
 
-def derive_identity_key(net_key: bytes) -> bytes:
+def derive_identity_key(net_key: bytes | bytearray | memoryview) -> bytes:
     """Derive 16-byte ``IdentityKey`` for Node Identity matching (Section 3.8.6.3.2)."""
-    return k1(net_key, s1(b"nkik"), b"id128\x01")
+    return k1(_as_bytes(net_key), s1(b"nkik"), b"id128\x01")
 
 
-def derive_beacon_key(net_key: bytes) -> bytes:
+def derive_beacon_key(net_key: bytes | bytearray | memoryview) -> bytes:
     """Derive 16-byte ``BeaconKey`` for Secure Network Beacon authentication (Section 3.8.6.3.1)."""
-    return k1(net_key, s1(b"nkbk"), b"id128\x01")
+    return k1(_as_bytes(net_key), s1(b"nkbk"), b"id128\x01")
 
 
 @functools.lru_cache(maxsize=64)
@@ -215,20 +243,23 @@ def _verify_beacon_cached(beacon22: bytes, beacon_key: bytes) -> tuple[int, int]
 
 
 def verify_secure_network_beacon(
-    beacon: bytes,
-    network_id: bytes,
-    beacon_key: bytes,
+    beacon: bytes | bytearray | memoryview,
+    network_id: bytes | bytearray | memoryview,
+    beacon_key: bytes | bytearray | memoryview,
 ) -> dict[str, Any] | None:
     """Verify a 22-byte Secure Network Beacon (``0x01 | flags | net_id[8] | iv_index[4] | auth[8]``)."""
+    beacon_b = _as_bytes(beacon)
+    net_id_b = _as_bytes(network_id)
+    bkey_b = _as_bytes(beacon_key)
     if (
-        len(beacon) < 22
-        or beacon[0] != 0x01
-        or len(beacon_key) != 16
-        or len(network_id) != 8
-        or not hmac.compare_digest(beacon[2:10], network_id)
+        len(beacon_b) < 22
+        or beacon_b[0] != 0x01
+        or len(bkey_b) != 16
+        or len(net_id_b) != 8
+        or not hmac.compare_digest(beacon_b[2:10], net_id_b)
     ):
         return None
-    verified = _verify_beacon_cached(bytes(beacon[:22]), bytes(beacon_key))
+    verified = _verify_beacon_cached(beacon_b[:22], bkey_b)
     if verified is None:
         return None
     flags, iv_index = verified
@@ -240,13 +271,18 @@ def verify_secure_network_beacon(
     }
 
 
-def sar_encode(msg_type: int, payload: bytes, mtu: int = 23) -> list[bytes]:
+def sar_encode(
+    msg_type: int,
+    payload: bytes | bytearray | memoryview,
+    mtu: int = 23,
+) -> list[bytes]:
     """Split a Proxy PDU into GATT Proxy SAR chunks (Section 6.3.1)."""
-    body_max = max(4, int(mtu) - 3) - 1
+    payload_b = _as_bytes(payload)
+    body_max = max(1, int(mtu) - 4)
     mtype = msg_type & 0x3F
-    total = len(payload)
+    total = len(payload_b)
     if total <= body_max:
-        return [bytes((mtype,)) + payload]
+        return [bytes((mtype,)) + payload_b]
     chunks: list[bytes] = []
     pos = 0
     while pos < total:
@@ -257,7 +293,7 @@ def sar_encode(msg_type: int, payload: bytes, mtu: int = 23) -> list[bytes]:
             sar = 0b11
         else:
             sar = 0b10
-        chunks.append(bytes(((sar << 6) | mtype,)) + payload[pos:end])
+        chunks.append(bytes(((sar << 6) | mtype,)) + payload_b[pos:end])
         pos = end
     return chunks
 
@@ -347,9 +383,9 @@ def rgb_to_hsl16(r: int, g: int, b: int) -> tuple[int, int, int]:
     bb = max(0, min(255, int(b))) / 255.0
     h, lv, s = colorsys.rgb_to_hls(rr, gg, bb)
     return (
-        round(h * 65536.0) & 0xFFFF,
-        max(0, min(65535, round(s * 65535.0))),
-        max(0, min(65535, round(lv * 65535.0))),
+        _round_half_up(h * 65536.0) & 0xFFFF,
+        max(0, min(65535, _round_half_up(s * 65535.0))),
+        max(0, min(65535, _round_half_up(lv * 65535.0))),
     )
 
 
@@ -481,7 +517,7 @@ def encode_miot_typed_value(
         if f == "hex":
             raw = (
                 bytes(value)[:64]
-                if isinstance(value, (bytes, bytearray))
+                if isinstance(value, (bytes, bytearray, memoryview))
                 else bytes.fromhex(str(value).strip())[:64]
             )
             return (raw.ljust(4, b"\x00") if len(raw) < 4 else raw), MIOT_TYPE_STRING
@@ -495,13 +531,14 @@ def encode_miot_typed_value(
 
 def decode_miot_value(
     fmt: str,
-    raw: bytes,
+    raw: bytes | bytearray | memoryview,
     *,
     miot_type: int | None = None,
     strict_len: bool = True,
 ) -> Any:
     """Decode little-endian Xiaomi MIoT wire bytes into a typed Python value."""
-    if not raw:
+    raw_b = _as_bytes(raw)
+    if not raw_b:
         return None
     f = (fmt or "").strip().lower()
     if not f and miot_type is not None:
@@ -511,37 +548,37 @@ def decode_miot_value(
             f = "float"
         elif miot_type == MIOT_TYPE_STRING:
             f = "string"
-        elif miot_type == MIOT_TYPE_NUMBER and len(raw) >= 4:
+        elif miot_type == MIOT_TYPE_NUMBER and len(raw_b) >= 4:
             f = "uint32"
     try:
         if f == "bool":
-            return bool(raw[0] != 0)
+            return bool(raw_b[0] != 0)
         spec = _DECODE_INT_SPECS.get(f)
         if spec is not None:
-            if len(raw) >= spec.size:
-                return spec.unpack_from(raw, 0)[0]
+            if len(raw_b) >= spec.size:
+                return spec.unpack_from(raw_b, 0)[0]
             if strict_len:
                 return None
         elif f == "float":
-            if len(raw) >= 4:
-                fv = _ST_F32_LE.unpack_from(raw, 0)[0]
+            if len(raw_b) >= 4:
+                fv = _ST_F32_LE.unpack_from(raw_b, 0)[0]
                 return round(fv, 4) if math.isfinite(fv) else None
             if strict_len:
                 return None
         elif f == "string":
-            return raw.decode("utf-8", "replace").rstrip("\x00")
+            return raw_b.decode("utf-8", "replace").rstrip("\x00")
         elif f == "hex":
-            return raw.hex()
+            return raw_b.hex()
     except struct.error:
         return None
-    n = len(raw)
+    n = len(raw_b)
     if n == 1:
-        return raw[0]
+        return raw_b[0]
     if n == 2:
-        return _ST_U16_LE.unpack_from(raw, 0)[0]
+        return _ST_U16_LE.unpack_from(raw_b, 0)[0]
     if n == 4:
-        return _ST_U32_LE.unpack_from(raw, 0)[0]
-    return raw.hex()
+        return _ST_U32_LE.unpack_from(raw_b, 0)[0]
+    return raw_b.hex()
 
 
 def encode_miot_get_property(siid: int, piid: int) -> bytes:
@@ -552,7 +589,7 @@ def encode_miot_get_property(siid: int, piid: int) -> bytes:
 def encode_miot_set_property(
     siid: int,
     piid: int,
-    value: bytes,
+    value: bytes | bytearray | memoryview,
     *,
     ack: bool = True,
     tid: int | None = None,
@@ -562,11 +599,12 @@ def encode_miot_set_property(
 ) -> bytes:
     """Encode Xiaomi ``0xC3038F``/``0xC4038F`` MIoT Set Property payload."""
     op = OP_MIOT_SET if ack else OP_MIOT_SET_UNACK
+    raw_val = _as_bytes(value)
     if miot_type is None:
-        val_b = (value.ljust(4, b"\x00") if len(value) < 4 else value) if pad_to_4 else value
+        val_b = (raw_val.ljust(4, b"\x00") if len(raw_val) < 4 else raw_val) if pad_to_4 else raw_val
         tail = bytes((tid & 0xFF,)) if tid is not None else b""
         return op + bytes((siid & 0xFF, piid & 0xFF)) + val_b + tail
-    val4 = value.ljust(4, b"\x00") if (pad_to_4 and len(value) < 4) else value
+    val4 = raw_val.ljust(4, b"\x00") if (pad_to_4 and len(raw_val) < 4) else raw_val
     if tid is None and len(val4) == 4 and pad_to_4 and omit_tail_when_no_tid:
         return op + bytes((siid & 0xFF, piid & 0xFF)) + val4
     t = 0 if tid is None else (tid & 0xFF)
@@ -577,15 +615,16 @@ def encode_miot_action(
     siid: int,
     aiid: int,
     tid: int,
-    in_bytes: bytes = b"",
+    in_bytes: bytes | bytearray | memoryview = b"",
     *,
     tid_after: bool = True,
 ) -> bytes:
     """Encode Xiaomi ``0xCA038F`` MIoT Action payload."""
     hdr = OP_MIOT_ACTION + bytes((siid & 0xFF, aiid & 0xFF))
+    in_b = _as_bytes(in_bytes)
     if tid_after:
-        return hdr + in_bytes + bytes((tid & 0xFF,))
-    return hdr + bytes((tid & 0xFF,)) + in_bytes
+        return hdr + in_b + bytes((tid & 0xFF,))
+    return hdr + bytes((tid & 0xFF,)) + in_b
 
 
 def is_placeholder_beaconkey(raw: str | bytes | bytearray | memoryview | None) -> bool:
@@ -593,23 +632,28 @@ def is_placeholder_beaconkey(raw: str | bytes | bytearray | memoryview | None) -
     if raw is None:
         return False
     if isinstance(raw, (bytes, bytearray, memoryview)):
-        return len(raw) in (12, 16) and bytes(raw) in _PLACEHOLDER_BKEY_BYTES
+        return len(raw) in (12, 16) and _as_bytes(raw) in _PLACEHOLDER_BKEY_BYTES
     if isinstance(raw, str):
         return raw.strip().lower() in _PLACEHOLDER_BKEY_STRS
     return False
 
 
-def expand_legacy_beaconkey(beaconkey: bytes, *, strict: bool = False) -> bytes:
+def expand_legacy_beaconkey(
+    beaconkey: bytes | bytearray | memoryview,
+    *,
+    strict: bool = False,
+) -> bytes:
     """Expand a 12-byte MiBeacon v2/v3 token into a 16-byte AES key."""
-    if len(beaconkey) == 12:
-        return beaconkey[:6] + LEGACY_MIBEACON_KEY_PAD + beaconkey[6:12]
-    if strict and len(beaconkey) != 16:
+    bk = _as_bytes(beaconkey)
+    if len(bk) == 12:
+        return bk[:6] + LEGACY_MIBEACON_KEY_PAD + bk[6:12]
+    if strict and len(bk) != 16:
         raise ValueError("bindkey must be 16 bytes (or a 12 byte legacy token)")
-    return beaconkey
+    return bk
 
 
 def build_mibeacon_v4_nonce(
-    mac_le: bytes,
+    mac_le: bytes | bytearray | memoryview,
     pdid: int,
     frame_cnt: int,
     ext0: int,
@@ -617,7 +661,7 @@ def build_mibeacon_v4_nonce(
     ext2: int,
 ) -> bytes:
     """Build the 13-byte AES-CCM nonce for MiBeacon v4/v5."""
-    return _ST_NONCE_MB_V4.pack(mac_le, pdid & 0xFFFF, frame_cnt & 0xFF, ext0 & 0xFF, ext1 & 0xFF, ext2 & 0xFF)
+    return _ST_NONCE_MB_V4.pack(_as_bytes(mac_le), pdid & 0xFFFF, frame_cnt & 0xFF, ext0 & 0xFF, ext1 & 0xFF, ext2 & 0xFF)
 
 
 def build_mibeacon_v2_nonce(
@@ -627,7 +671,7 @@ def build_mibeacon_v2_nonce(
     ext0: int,
     ext1: int,
     ext2: int,
-    mac_le: bytes,
+    mac_le: bytes | bytearray | memoryview,
 ) -> bytes:
     """Build the 13-byte AES-CCM CTR nonce for legacy MiBeacon v2/v3."""
     return _ST_NONCE_MB_V2.pack(
@@ -637,27 +681,28 @@ def build_mibeacon_v2_nonce(
         ext0 & 0xFF,
         ext1 & 0xFF,
         ext2 & 0xFF,
-        mac_le[:5],
+        _as_bytes(mac_le)[:5],
     )
 
 
 def parse_mibeacon_objects(
-    plaintext: bytes,
+    plaintext: bytes | bytearray | memoryview,
     *,
     stop_on_zero_len: bool = True,
 ) -> list[tuple[int, bytes]]:
     """Decode TLV objects ``[eid:u16le][len:u8][data:len]`` from decrypted MiBeacon plaintext."""
+    pt = _as_bytes(plaintext)
     out: list[tuple[int, bytes]] = []
     pos = 0
-    n = len(plaintext)
+    n = len(pt)
     unpack_tlv = _ST_TLV_LE.unpack_from
     while pos + 3 <= n:
-        eid, elen = unpack_tlv(plaintext, pos)
+        eid, elen = unpack_tlv(pt, pos)
         pos += 3
         end = pos + elen
         if (stop_on_zero_len and elen == 0) or end > n:
             break
-        out.append((eid, plaintext[pos:end]))
+        out.append((eid, pt[pos:end]))
         pos = end
     return out
 

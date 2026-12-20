@@ -61,6 +61,8 @@ Refuses to listen while lan_plane.mosquitto_18883 is true or offline mode is pin
 # OrbStack Linux VM / Mac vnet — not a LAN address the App can use.
 ORBSTACK_IPS = frozenset({"192.168.139.2", "192.168.139.3"})
 MAX_WORKERS = 16
+MAX_PER_PEER = 4
+IDLE_TIMEOUT_S = 180.0
 DIAL_TIMEOUT_S = 8.0
 ACCEPT_POLL_S = 0.5
 COPY_BUF = 65536
@@ -165,7 +167,11 @@ def dial_host(override: object = None) -> str:
 
 
 def splice(
-    left: socket.socket, right: socket.socket, stop: threading.Event | None = None
+    left: socket.socket,
+    right: socket.socket,
+    stop: threading.Event | None = None,
+    *,
+    idle_timeout: float | None = IDLE_TIMEOUT_S,
 ) -> None:
     """Bidirectional byte copy. Closes both sockets. Never logs payloads."""
     tcp_splice.splice(
@@ -178,6 +184,7 @@ def splice(
         abort_on_eof=True,
         join_timeout=2.0,
         buf_size=max(COPY_BUF, 65536),
+        idle_timeout=idle_timeout,
     )
 
 
@@ -192,6 +199,8 @@ class CentralPass:
         dial_port: object,
         *,
         dial_timeout: float = DIAL_TIMEOUT_S,
+        idle_timeout: float | None = IDLE_TIMEOUT_S,
+        max_per_peer: int = MAX_PER_PEER,
     ) -> None:
         why = refuse_reason()
         if why:
@@ -214,8 +223,11 @@ class CentralPass:
         self.dial_host = dest
         self.dial_port = dport
         self.dial_timeout = dial_timeout
+        self.idle_timeout = idle_timeout
+        self.max_per_peer = max(1, int(max_per_peer))
         self._stop = wake_loop.WakeableEvent()
         self._active = 0
+        self._by_peer: dict[str, int] = {}
         self._lock = threading.Lock()
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
@@ -242,7 +254,7 @@ class CentralPass:
         if not self._serving:
             self._wake.close()
 
-    def _handle(self, client: socket.socket) -> None:
+    def _handle(self, client: socket.socket, peer_ip: str = "") -> None:
         upstream = None
         try:
             try:
@@ -254,7 +266,7 @@ class CentralPass:
                 tcp_splice.close_sock(client)
                 return
             # Shared WakeableEvent wakes active splices on server.close(); EOF never sets it.
-            splice(client, upstream, self._stop)
+            splice(client, upstream, self._stop, idle_timeout=self.idle_timeout)
             client = None
             upstream = None
         finally:
@@ -262,6 +274,12 @@ class CentralPass:
             tcp_splice.close_sock(upstream)
             with self._lock:
                 self._active = max(0, self._active - 1)
+                if peer_ip:
+                    left = self._by_peer.get(peer_ip, 1) - 1
+                    if left <= 0:
+                        self._by_peer.pop(peer_ip, None)
+                    else:
+                        self._by_peer[peer_ip] = left
 
     def serve_forever(self, stop: threading.Event | None = None) -> None:
         if stop is None:
@@ -288,7 +306,7 @@ class CentralPass:
                 if not any(key.data == "accept" for key, _ in events):
                     continue
                 try:
-                    conn, _addr = self._listen.accept()
+                    conn, addr = self._listen.accept()
                 except BlockingIOError:
                     continue
                 except OSError:
@@ -296,23 +314,33 @@ class CentralPass:
                         break
                     continue
                 conn.setblocking(True)
+                peer_ip = str(addr[0]) if addr else ""
                 with self._lock:
-                    busy = self._active >= MAX_WORKERS
+                    peer_n = self._by_peer.get(peer_ip, 0) if peer_ip else 0
+                    busy = self._active >= MAX_WORKERS or (bool(peer_ip) and peer_n >= self.max_per_peer)
                     if not busy:
                         self._active += 1
+                        if peer_ip:
+                            self._by_peer[peer_ip] = peer_n + 1
                 if busy:
                     tcp_splice.close_sock(conn)
                     continue
                 try:
                     threading.Thread(
                         target=self._handle,
-                        args=(conn,),
+                        args=(conn, peer_ip),
                         name="central-pass-conn",
                         daemon=True,
                     ).start()
                 except BaseException:
                     with self._lock:
                         self._active = max(0, self._active - 1)
+                        if peer_ip:
+                            left = self._by_peer.get(peer_ip, 1) - 1
+                            if left <= 0:
+                                self._by_peer.pop(peer_ip, None)
+                            else:
+                                self._by_peer[peer_ip] = left
                     tcp_splice.close_sock(conn)
                     raise
         finally:

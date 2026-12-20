@@ -278,6 +278,20 @@ class BleConfigTests(unittest.TestCase):
         finally:
             ble_config.remove_change_listener(_on_change)
 
+    def test_hub_yaml_ble_gateway_gate_disables_default_enabled(self):
+        with tempfile.TemporaryDirectory() as td:
+            hub = Path(td) / "hub.yaml"
+            hub.write_text("lan_plane:\n  enabled: true\n  ble_gateway: false\n  ble_mesh: false\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"XIAOMIHUB_CONFIG": str(hub)}, clear=False):
+                ble_config.hubconf.invalidate_cache()
+                try:
+                    cfg = ble_config.load_config()
+                    self.assertFalse(cfg["enabled"])
+                    self.assertFalse(cfg["mesh_enabled"])
+                    self.assertEqual(cfg["source"], "hub.yaml")
+                finally:
+                    ble_config.hubconf.invalidate_cache()
+
     def test_atomic_write_json_concurrent_sync_false_keeps_last_bytes_consistent(self):
         target = Path(self.tmp.name) / "concurrent-status.json"
         errs: list[Exception] = []

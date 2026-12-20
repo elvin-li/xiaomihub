@@ -29,7 +29,11 @@ UBUS_ATTR_SIGNATURE = 6
 UBUS_ATTR_DATA = 7
 
 UBUS_STATUS_OK = 0
+UBUS_STATUS_INVALID_ARGUMENT = 2
+UBUS_STATUS_METHOD_NOT_FOUND = 3
 UBUS_STATUS_NOT_FOUND = 4
+
+ALLOWED_UBUS_VERSIONS = frozenset({0})
 
 BLOBMSG_TYPE_TABLE = 2
 BLOBMSG_TYPE_STRING = 3
@@ -332,15 +336,17 @@ def decode_msg(data: bytes) -> UbusMessage:
     if len(data) < HDR_LEN + BLOB_HDR_LEN:
         raise ValueError("short ubus message")
     ver, msg_type, seq, peer = _HDR_STRUCT.unpack_from(data, 0)
+    if ver not in ALLOWED_UBUS_VERSIONS:
+        raise ValueError(f"unsupported ubus version: {ver}")
     mv = memoryview(data)[HDR_LEN:]
     id_len = _U32_STRUCT.unpack_from(mv, 0)[0]
     wrap_id = (id_len >> 24) & 0xFF
     length = id_len & 0xFFFFFF
-    if wrap_id == UBUS_ATTR_UNSPEC and length >= BLOB_HDR_LEN:
-        end = min(len(mv), length)
-        attrs = tuple(iter_blob_attrs(mv[BLOB_HDR_LEN:end]))
-    else:
-        attrs = tuple(iter_blob_attrs(mv))
+    if wrap_id != UBUS_ATTR_UNSPEC:
+        raise ValueError(f"unsupported ubus outer wrapper: {wrap_id}")
+    if length < BLOB_HDR_LEN or length > len(mv):
+        raise ValueError("invalid ubus outer blob length")
+    attrs = tuple(iter_blob_attrs(mv[BLOB_HDR_LEN:length]))
     return UbusMessage(
         version=ver,
         type=msg_type,
@@ -468,9 +474,13 @@ def read_message(sock, max_blob: int = MAX_BLOB, *, timeout: float | None = None
         if len(head) < HDR_LEN + BLOB_HDR_LEN:
             raise ValueError("short blob header")
         ver, msg_type, seq, peer = _HDR_STRUCT.unpack_from(head, 0)
+        if ver not in ALLOWED_UBUS_VERSIONS:
+            raise ValueError(f"unsupported ubus version: {ver}")
         id_len = _U32_STRUCT.unpack_from(head, HDR_LEN)[0]
         wrap_id = (id_len >> 24) & 0xFF
         length = id_len & 0xFFFFFF
+        if wrap_id != UBUS_ATTR_UNSPEC:
+            raise ValueError(f"unsupported ubus outer wrapper: {wrap_id}")
         if length < BLOB_HDR_LEN or length > max_blob:
             raise ValueError("invalid blob length")
         need = length - BLOB_HDR_LEN
@@ -481,11 +491,9 @@ def read_message(sock, max_blob: int = MAX_BLOB, *, timeout: float | None = None
             raise ValueError("truncated blob")
         if len(raw_rest) < body_len:
             raise ValueError("truncated blob padding")
-        if wrap_id == UBUS_ATTR_UNSPEC:
-            payload_mv = memoryview(raw_rest)[:need]
-            attrs = tuple(iter_blob_attrs(payload_mv))
-            return UbusMessage(version=ver, type=msg_type, seq=seq, peer=peer, attrs=attrs)
-        return decode_msg(head + raw_rest[:need])
+        payload_mv = memoryview(raw_rest)[:need]
+        attrs = tuple(iter_blob_attrs(payload_mv))
+        return UbusMessage(version=ver, type=msg_type, seq=seq, peer=peer, attrs=attrs)
     finally:
         if budget is not None and callable(set_to):
             try:

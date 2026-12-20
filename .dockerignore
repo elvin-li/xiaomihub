@@ -47,6 +47,7 @@ scripts/*
 !scripts/docker-entrypoint.sh
 !scripts/docker_config.py
 !scripts/supervisor.py
+!scripts/patch-mosq-plugin.py
 .ruff_cache/
 *.orig
 *.bak

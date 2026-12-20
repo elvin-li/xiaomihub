@@ -277,6 +277,8 @@ services:
     labels:
       xiaomihub.plane: local
     stop_grace_period: 20s
+    environment:
+      EXTERNAL_DIR: /tmp/external
     tmpfs:
       - /tmp:mode=1777
       - /run:mode=0755
@@ -302,6 +304,7 @@ services:
   # in-container 127.0.0.1:54322. Not host-network (Mac already has UDP
   # 54321 via sidecar's LAN child after `xh lan start`). Never publishes :18883.
   cloud_ot:
+    # Set XIAOMIHUB_PYTHON_IMAGE to a pinned tag or sha256 digest for reproducible builds.
     image: ${XIAOMIHUB_PYTHON_IMAGE:-ghcr.io/music-assistant/server:latest}
     pull_policy: never
     container_name: xiaomihub_cloud_ot
@@ -324,7 +327,7 @@ services:
       XH_BIND_KEY: "${XH_BIND_KEY:-}"
       XH_MESH_ID: "${XH_MESH_ID:-}"
     volumes:
-      - ./:/work
+      - ./:/work:ro
       - ./identity/current:/work/identity/current
       - ./.tools/miio:/.tools/miio:ro
     entrypoint: ["/bin/sh", "/work/scripts/miio_cloud_ot.sh", "inside"]

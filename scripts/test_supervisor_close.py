@@ -140,6 +140,41 @@ class SupervisorWorkerExitAndCloseTests(unittest.TestCase):
         self.assertIn("mesh_server.close()", src)
         self.assertNotIn("mesh_server.server_close()", src)
 
+    def test_supervisor_defaults_luci_bind_to_loopback(self) -> None:
+        src = (ROOT / "scripts" / "supervisor.py").read_text(encoding="utf-8")
+        self.assertIn('os.environ.setdefault("LUCI_BIND", "127.0.0.1")', src)
+        self.assertNotIn('os.environ.setdefault("LUCI_BIND", "0.0.0.0")', src)
+
+    def test_worker_registry_marks_fatal_and_degraded_workers(self) -> None:
+        stop_f = threading.Event()
+        failed_f = threading.Event()
+        reg_f = core_sup.WorkerRegistry(stop_f, failed_f)
+        t_f = reg_f.register("fatal-w", lambda: (_ for _ in ()).throw(RuntimeError("boom")), fatal=True)
+        t_f.start()
+        t_f.join(2.0)
+        self.assertTrue(stop_f.is_set())
+        self.assertTrue(failed_f.is_set())
+        self.assertEqual(reg_f.status_snapshot()["fatal-w"]["state"], "failed")
+
+        stop_o = threading.Event()
+        failed_o = threading.Event()
+        reg_o = core_sup.WorkerRegistry(stop_o, failed_o)
+        calls = {"n": 0}
+
+        def _flaky():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("transient")
+            return 0
+
+        t_o = reg_o.register("opt-w", _flaky, optional=True, restart_max=1)
+        t_o.start()
+        t_o.join(3.0)
+        self.assertFalse(failed_o.is_set())
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(reg_o.status_snapshot()["opt-w"]["restarts"], 1)
+        self.assertEqual(reg_o.status_snapshot()["opt-w"]["state"], "degraded")
+
 
 if __name__ == "__main__":
     unittest.main()

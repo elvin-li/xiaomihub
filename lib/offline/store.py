@@ -890,9 +890,15 @@ def _merge_by_key(db_items: list[dict], bnd_items: list[dict], key: str, limit: 
         return _clone_json(db_items[:limit])
     if not db_items:
         return _clone_json(bnd_items[:limit])
-    merged = {x[key]: x for x in db_items}
+    merged: dict[object, dict] = {}
     for item in bnd_items:
         merged[item[key]] = item
+    for item in db_items:
+        k = item[key]
+        if k not in merged:
+            if len(merged) >= limit:
+                break
+            merged[k] = item
     return _clone_json(list(merged.values())[:limit])
 
 

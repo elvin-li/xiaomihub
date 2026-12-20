@@ -223,11 +223,45 @@ def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o644) -> None:
     safeio.atomic_write_bytes(path, data, mode=mode, sync=False)
 
 
+def _confined_rootfs_write(rootfs: Path, rel_parts: tuple[str, ...], data: bytes, mode: int = 0o644) -> Path:
+    return safeio.confined_write_bytes(rootfs, rel_parts, data, mode=mode, sync=False)
+
+
+def _confined_rootfs_mkdir(rootfs: Path, rel_parts: tuple[str, ...], mode: int = 0o755) -> Path:
+    return safeio.confined_mkdir(rootfs, *rel_parts, mode=mode)
+
+
+def _confined_rootfs_write_if_changed(rootfs: Path, rel_parts: tuple[str, ...], data: bytes, mode: int = 0o644) -> None:
+    target = safeio.confined_path(rootfs, *rel_parts)
+    if target is None:
+        raise OSError(f"refusing symlinked rootfs path: {'/'.join(rel_parts)}")
+    try:
+        st = os.lstat(target)
+        if not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode) and st.st_size == len(data):
+            if _read_bytes_nofollow(target, len(data) + 1) == data:
+                return
+    except OSError:
+        pass
+    _confined_rootfs_write(rootfs, rel_parts, data, mode)
+
+
+def _is_exec_regular(rootfs: Path, *parts: str) -> bool:
+    p = safeio.confined_path(rootfs, *parts)
+    if p is None:
+        return False
+    try:
+        st = p.lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and bool(st.st_mode & 0o111)
+
+
 def is_available(
     rootfs: Path | None = None,
     root: Path | None = None,
     *,
     allow_offline_primary: bool = False,
+    role: str | None = None,
 ) -> bool:
     """Return True when full `central_software_pack` runtime should run."""
     if not safeio.env_flag("XH_ENABLE_CENTRAL_PACK", default=True) or safeio.is_offline_env():
@@ -235,12 +269,27 @@ def is_available(
     if not allow_offline_primary and not lanplane.open_gate("allow_secondary"):
         return False
     rfs = rootfs if rootfs is not None else _rootfs_dir()
-    if not (
-        (rfs / "usr" / "bin" / "central_service").is_file()
-        and (rfs / "usr" / "bin" / "property_service").is_file()
-    ):
-        return False
     base = root if root is not None else ROOT
+    eff_role = (role or "").strip().lower()
+    if not eff_role:
+        if allow_offline_primary:
+            eff_role = "primary"
+        else:
+            raw_role = _read_bytes_nofollow(base / "data" / "local" / "gw_role", 64)
+            eff_role = raw_role.decode("utf-8", "ignore").strip().lower() if raw_role else "secondary"
+    required: tuple[tuple[str, ...], ...] = (
+        ("usr", "bin", "central_service"),
+        ("usr", "bin", "property_service"),
+    )
+    if eff_role == "primary":
+        required += (
+            ("usr", "bin", "bridge_service"),
+            ("usr", "bin", "proxy_service"),
+            ("usr", "sbin", "mosquitto"),
+        )
+    for rel in required:
+        if not _is_exec_regular(rfs, *rel):
+            return False
     cs = globals().get("central_secondary") or __getattr__("central_secondary")
     did = cs.resolve_did(base)
     if not did and not allow_offline_primary:
@@ -293,7 +342,9 @@ def build_platform_conf(
 
 def patch_stunnel_conf(rootfs: Path, stunnel_port: int = STUNNEL_PORT) -> None:
     """Pin `accept = 0.0.0.0:18873` and bounded `TIMEOUTidle` in `/etc/file_sync/stunnel_server.conf`."""
-    conf = rootfs / "etc" / "file_sync" / "stunnel_server.conf"
+    conf = safeio.confined_path(rootfs, "etc", "file_sync", "stunnel_server.conf")
+    if conf is None:
+        return
     raw = _read_bytes_nofollow(conf, 4096)
     if not raw:
         return
@@ -304,7 +355,7 @@ def patch_stunnel_conf(rootfs: Path, stunnel_port: int = STUNNEL_PORT) -> None:
     if not updated.endswith("\n"):
         updated += "\n"
     if updated != text:
-        _atomic_write_bytes(conf, updated.encode("utf-8"), 0o644)
+        _confined_rootfs_write(rootfs, ("etc", "file_sync", "stunnel_server.conf"), updated.encode("utf-8"), 0o644)
 
 
 def install_netstat_shim(rootfs: Path) -> None:
@@ -339,16 +390,17 @@ def install_netstat_shim(rootfs: Path) -> None:
         "{ print }\n"
         "'\n"
     ).encode("utf-8")
-    for rel in (Path("bin/netstat"), Path("usr/bin/netstat")):
-        target = rootfs / rel
-        if not target.parent.is_dir() or target.parent.is_symlink():
+    for rel_parts in (("bin", "netstat"), ("usr", "bin", "netstat")):
+        parent = safeio.confined_path(rootfs, *rel_parts[:-1])
+        if parent is None or not parent.is_dir() or parent.is_symlink():
             continue
+        target = parent / rel_parts[-1]
         if target.is_symlink():
             try:
                 target.unlink()
             except OSError:
                 continue
-        _write_if_changed(target, shim, 0o755)
+        _confined_rootfs_write_if_changed(rootfs, rel_parts, shim, 0o755)
 
 
 def build_deshelled_gw_runlevel() -> str:
@@ -389,14 +441,16 @@ def prepare_native_filesync(
     stunnel_port: int = STUNNEL_PORT,
 ) -> tuple[Path, Path]:
     """Generate PSK + on-demand `exec = /usr/bin/rsync` config for native `stunnel`."""
-    psk_file = rootfs / "tmp" / "stunnel" / "PSK" / "serverpsk.txt"
     psk_b64 = base64.b64encode(os.urandom(32)).decode("ascii")
-    _atomic_write_bytes(psk_file, f"{did}:{psk_b64}\n".encode("utf-8"), 0o600)
+    psk_file = _confined_rootfs_write(
+        rootfs,
+        ("tmp", "stunnel", "PSK", "serverpsk.txt"),
+        f"{did}:{psk_b64}\n".encode("utf-8"),
+        0o600,
+    )
 
-    fs_dir = rootfs / "tmp" / "file_sync"
-    fs_dir.mkdir(parents=True, exist_ok=True)
+    _confined_rootfs_mkdir(rootfs, ("tmp", "file_sync"))
     share_root = (data_dir / "share").resolve()
-    rsync_conf = fs_dir / "native_rsyncd.conf"
     rsync_text = (
         "uid = root\n"
         "gid = root\n"
@@ -417,9 +471,13 @@ def prepare_native_filesync(
         f"path = {share_root / 'custom'}/\n"
         "comment = deprecated\n"
     )
-    _atomic_write_bytes(rsync_conf, rsync_text.encode("utf-8"), 0o644)
+    rsync_conf = _confined_rootfs_write(
+        rootfs,
+        ("tmp", "file_sync", "native_rsyncd.conf"),
+        rsync_text.encode("utf-8"),
+        0o644,
+    )
 
-    stunnel_conf = fs_dir / "native_stunnel_server.conf"
     stunnel_text = (
         "foreground = yes\n"
         "[StunnelRsyncServer]\n"
@@ -431,29 +489,36 @@ def prepare_native_filesync(
         "ciphers = PSK:!kDHEPSK:!eNULL\n"
         f"PSKsecrets = {psk_file}\n"
     )
-    _atomic_write_bytes(stunnel_conf, stunnel_text.encode("utf-8"), 0o600)
+    stunnel_conf = _confined_rootfs_write(
+        rootfs,
+        ("tmp", "file_sync", "native_stunnel_server.conf"),
+        stunnel_text.encode("utf-8"),
+        0o600,
+    )
     return stunnel_conf, rsync_conf
 
 
 def prepare_primary_mosquitto_conf(rootfs: Path, mqtt_port: int = MQTT_PORT) -> Path:
     """Prepare `/tmp/mqtt_server_service/mosquitto.conf` inside `rootfs` for Primary `:18883`."""
-    orig = rootfs / "etc" / "mqtt_server_service" / "mosquitto.conf"
-    dst = rootfs / "tmp" / "mqtt_server_service" / "mosquitto.conf"
-    raw = _read_bytes_nofollow(orig, 16384)
+    orig = safeio.confined_path(rootfs, "etc", "mqtt_server_service", "mosquitto.conf")
+    raw = _read_bytes_nofollow(orig, 16384) if orig is not None else b""
     text = raw.decode("utf-8", "replace") if raw else ""
     updated = re.sub(r"(?m)^listener\b.*$", f"listener {mqtt_port} 0.0.0.0", text)
     updated = re.sub(r"(?m)^(?:log_dest|log_type|sys_interval|persistence)\b.*$\n?", "", updated)
     if not updated.endswith("\n"):
         updated += "\n"
     updated += "persistence false\nsys_interval 0\nlog_type none\n"
-    _atomic_write_bytes(dst, updated.encode("utf-8"), 0o600)
-    return dst
+    return _confined_rootfs_write(
+        rootfs,
+        ("tmp", "mqtt_server_service", "mosquitto.conf"),
+        updated.encode("utf-8"),
+        0o600,
+    )
 
 
 def _patch_mosq_plugin_if_present(rootfs: Path, data_dir: Path) -> None:
-    so_path = rootfs / "usr" / "lib" / "libmosq_central_plugin.so"
-    patcher_path = ROOT / "scripts" / "patch-mosq-plugin.py"
-    if not (so_path.is_file() and not so_path.is_symlink() and patcher_path.is_file()):
+    so_path = safeio.confined_path(rootfs, "usr", "lib", "libmosq_central_plugin.so")
+    if so_path is None or not (so_path.is_file() and not so_path.is_symlink()):
         return
     # Keep official plugin untouched when issued a real Xiaomi Mijia Root / MIOT CENTRAL GATEWAY cert
     ca_raw = _read_bytes_nofollow(data_dir / "local" / "central_service" / "ca.crt", 8192)
@@ -467,17 +532,27 @@ def _patch_mosq_plugin_if_present(rootfs: Path, data_dir: Path) -> None:
         except Exception:
             if b"Mijia Root" in ca_raw:
                 return
+    patcher_path = ROOT / "scripts" / "patch-mosq-plugin.py"
+    if not patcher_path.is_file():
+        log("WARNING: scripts/patch-mosq-plugin.py missing; keeping unmodified libmosq_central_plugin.so (strict cert/ACL enforcement)")
+        return
+    if not safeio.env_flag("XH_ALLOW_UNSAFE_MOSQ_PLUGIN_PATCH"):
+        log("libmosq_central_plugin.so left unmodified (set XH_ALLOW_UNSAFE_MOSQ_PLUGIN_PATCH=1 only for isolated lab CN-only mode; ACL fail-closed is always preserved)")
+        return
     try:
         spec = importlib.util.spec_from_file_location("_xh_patch_mosq", str(patcher_path))
         if spec is None or spec.loader is None:
+            log("ERROR: failed to load scripts/patch-mosq-plugin.py spec")
             return
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        rc = mod.main(["patch-mosq-plugin.py", str(so_path), str(so_path)])
+        rc = mod.main(["patch-mosq-plugin.py", "--unsafe-cn-only", str(so_path), str(so_path)])
         if rc == 0:
-            log("verified/patched libmosq_central_plugin.so for self-signed lab App MQTT")
+            log("applied CN-only lab patch to libmosq_central_plugin.so (auth_device_block and ACL fail-closed retained)")
+        else:
+            log(f"ERROR: libmosq_central_plugin patch exited {rc}")
     except Exception as exc:
-        log(f"libmosq_central_plugin patch skipped: {type(exc).__name__}")
+        log(f"ERROR: libmosq_central_plugin patch failed: {type(exc).__name__}")
 
 
 def _ensure_model_in_acl(dst_acl: Path, model: str) -> None:
@@ -533,15 +608,15 @@ def prepare_rootfs(rootfs: Path, data_dir: Path, lan_ip: str) -> None:
     if dst_acl.is_file() and not dst_acl.is_symlink():
         _ensure_model_in_acl(dst_acl, model)
 
-    _write_if_changed(rootfs / "etc" / "platform.conf", build_platform_conf(lan_ip, prio, model), 0o644)
+    _confined_rootfs_write_if_changed(rootfs, ("etc", "platform.conf"), build_platform_conf(lan_ip, prio, model), 0o644)
 
     patch_stunnel_conf(rootfs, STUNNEL_PORT)
     install_netstat_shim(rootfs)
     linux_ota_apply.patch_miot_rootfs_bugs(rootfs)
 
-    gw_path = rootfs / "usr" / "bin" / "gw_runlevel"
-    if gw_path.parent.is_dir() and not gw_path.is_symlink():
-        _write_if_changed(gw_path, build_deshelled_gw_runlevel().encode("utf-8"), 0o755)
+    gw_parent = safeio.confined_path(rootfs, "usr", "bin")
+    if gw_parent is not None and gw_parent.is_dir() and not gw_parent.is_symlink():
+        _confined_rootfs_write_if_changed(rootfs, ("usr", "bin", "gw_runlevel"), build_deshelled_gw_runlevel().encode("utf-8"), 0o755)
 
     off_mode, off_pri = ble_config.load_offline_flags()
     if off_mode and off_pri:
@@ -579,14 +654,13 @@ def _terminate(proc: subprocess.Popen | None) -> None:
 
 def _start_mosquitto_subprocess(rootfs: Path) -> subprocess.Popen:
     """Run native host-arch `/usr/sbin/mosquitto` for `/tmp/mosquitto.sock` + `127.0.0.1:8884`."""
-    sock_path = rootfs / "tmp" / "mosquitto.sock"
+    sock_path = safeio.confined_path(rootfs, "tmp", "mosquitto.sock")
+    if sock_path is None:
+        raise OSError("refusing symlinked rootfs tmp/mosquitto.sock")
     try:
         sock_path.unlink(missing_ok=True)
     except OSError:
         pass
-    conf_dir = rootfs / "tmp" / "mips"
-    conf_dir.mkdir(parents=True, exist_ok=True)
-    conf_path = conf_dir / "native_mosquitto.conf"
     conf_text = (
         "user root\n"
         "per_listener_settings true\n"
@@ -598,7 +672,7 @@ def _start_mosquitto_subprocess(rootfs: Path) -> subprocess.Popen:
         "allow_anonymous true\n"
         "log_type none\n"
     )
-    _atomic_write_bytes(conf_path, conf_text.encode("utf-8"), 0o600)
+    conf_path = _confined_rootfs_write(rootfs, ("tmp", "mips", "native_mosquitto.conf"), conf_text.encode("utf-8"), 0o600)
     mosq_env = dict(os.environ)
     mosq_env.setdefault("MALLOC_ARENA_MAX", "1")
     mosq_env.setdefault("MALLOC_TRIM_THRESHOLD_", "65536")
@@ -756,7 +830,7 @@ class RunlevelSupervisor:
                 )
             except (subprocess.TimeoutExpired, OSError) as exc:
                 log_limited("autolocal-upgrader", f"autolocal_upgrader.sh did not finish: {exc!r}; starting autoLocal_service anyway")
-            (rfs / "tmp" / "autoLocal" / "log").mkdir(parents=True, exist_ok=True)
+            _confined_rootfs_mkdir(rfs, ("tmp", "autoLocal", "log"))
             cmd = _chroot_cmd(rfs, "/usr/bin/autoLocal_service", "--logPath", "/tmp/autoLocal/log")
         elif name == "fds_backup_service":
             if not (rfs / "usr" / "bin" / "fds_backup_service").is_file():

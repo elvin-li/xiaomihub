@@ -224,7 +224,8 @@ class MacRunTests(unittest.TestCase):
         self.assertTrue(why)
         self.assertIn("already running", why)
 
-    def test_legacy_pidfile_reaping_sigterms_live(self):
+    def test_legacy_pidfile_reaping_verifies_identity_before_sigterm(self):
+        # 1) Bare-PID file pointing at unrelated `sleep 60` must NOT be signalled.
         dummy = subprocess.Popen(["sleep", "60"])
         self.addCleanup(dummy.kill)
         pf = self.root / "data" / "local" / "mdns-advertise.pid"
@@ -233,12 +234,62 @@ class MacRunTests(unittest.TestCase):
         lease.write_text(f"{int(time.time())} {dummy.pid}\n", encoding="ascii")
         seen: list[str] = []
         pids = self.mod.reap_legacy(self.root, log_fn=seen.append)
-        self.assertIn(dummy.pid, pids)
-        self.assertTrue(any("mdns-advertise.pid" in line for line in seen))
+        self.assertEqual(pids, [])
+        self.assertIsNone(dummy.poll(), "unrelated process must not be killed")
         self.assertFalse(pf.exists())
         self.assertFalse(lease.exists())
-        dummy.wait(timeout=2.0)
-        self.assertIsNotNone(dummy.poll())
+
+        # 2) Validated start-time + module + repo-root pidfile IS signalled.
+        tagged = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "mdns_advertise", str(self.root)])
+        self.addCleanup(tagged.kill)
+        start_tok = self.mod.mdns_advertise._proc_start_token(tagged.pid)
+        self.assertTrue(start_tok)
+        pf.write_text(f"{tagged.pid} {start_tok} deadbeef01020304\n", encoding="ascii")
+        pids2 = self.mod.reap_legacy(self.root, log_fn=seen.append)
+        self.assertIn(tagged.pid, pids2)
+        tagged.wait(timeout=2.0)
+        self.assertIsNotNone(tagged.poll())
+
+    def test_supervise_stops_running_child_when_gate_closes_and_restarts_on_reopen(self):
+        spec = next(s for s in self.mod.CHILDREN if s.name == "miio-pass")
+        lines: list[str] = []
+        state = self.mod.ChildState(spec, lines.append)
+        spawned: list[FakeProc] = []
+        gate = {"open": True}
+        ticks = [0]
+        stop = threading.Event()
+
+        def spawn(_spec):
+            p = FakeProc(pid=200 + len(spawned), exit_code=None)
+            spawned.append(p)
+            return p
+
+        def fake_wait(_t=None):
+            ticks[0] += 1
+            if ticks[0] == 1:
+                gate["open"] = False
+            elif ticks[0] == 2:
+                gate["open"] = True
+            elif ticks[0] >= 4:
+                stop.set()
+            return stop.is_set()
+
+        orig_wait = stop.wait
+        stop.wait = fake_wait  # type: ignore[method-assign]
+        try:
+            self.mod._supervise(
+                [state],
+                self.mod.MODE_ALL,
+                stop,
+                self.root,
+                poll=0.0,
+                spawn=spawn,
+                gate_open=lambda _name: gate["open"],
+            )
+        finally:
+            stop.wait = orig_wait  # type: ignore[method-assign]
+        self.assertEqual(len(spawned), 2)
+        self.assertIn(self.mod.signal.SIGTERM, spawned[0].signals)
 
     def test_observe_reap_set_is_observer_only(self):
         self.assertEqual(self.mod.OBSERVE_REAP, ("mdns-observer.pid",))

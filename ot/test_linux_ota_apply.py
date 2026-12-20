@@ -17,6 +17,40 @@ for _p in (ROOT / "lib", ROOT / "ot", ROOT):
         sys.path.insert(0, str(_p))
 
 import linux_ota_apply  # noqa: E402
+import ota_apply  # noqa: E402
+
+
+def _minimal_arm_elf(e_machine: int = 40) -> bytes:
+    """Return a minimal valid 64-byte little-endian ELF header with ``e_machine``."""
+    hdr = bytearray(64)
+    hdr[0:4] = b"\x7fELF"
+    hdr[4] = 1  # ELFCLASS32
+    hdr[5] = 1  # ELFDATA2LSB
+    hdr[6] = 1  # EV_CURRENT
+    hdr[16:18] = (2).to_bytes(2, "little")  # ET_EXEC
+    hdr[18:20] = e_machine.to_bytes(2, "little")
+    return bytes(hdr)
+
+
+def _valid_pack_files(extra: dict[str, tuple[bytes, int]] | None = None, *, primary: bool = False) -> dict[str, tuple[bytes, int]]:
+    files: dict[str, tuple[bytes, int]] = {
+        "usr/lib/os-release": (b'XIAOMI_VERSION="v0.11.5"\n', 0o644),
+        "usr/bin/central_service": (_minimal_arm_elf(40), 0o755),
+        "usr/bin/property_service": (_minimal_arm_elf(40), 0o755),
+    }
+    if primary:
+        files["usr/bin/bridge_service"] = (_minimal_arm_elf(40), 0o755)
+        files["usr/bin/proxy_service"] = (_minimal_arm_elf(40), 0o755)
+        files["usr/sbin/mosquitto"] = (_minimal_arm_elf(40), 0o755)
+    if extra:
+        files.update(extra)
+    return files
+
+
+def _write_signed_request(data: Path, ext: Path, package: str = "/data/ota_package.tar.xz") -> dict:
+    rec = ota_apply.sign_receipt(package, data, ext)
+    (ext / "ota-apply.request").write_text(json.dumps(rec), encoding="utf-8")
+    return rec
 
 
 def _build_oci_tar_xz(dest: Path, files: dict[str, tuple[bytes, int]]) -> None:
@@ -53,13 +87,15 @@ class LinuxOtaApplyTests(unittest.TestCase):
             pkg = data / "ota_package.tar.xz"
             _build_oci_tar_xz(
                 pkg,
-                {
-                    "usr/lib/os-release": (b'XIAOMI_VERSION="v0.11.5"\n', 0o644),
-                    "usr/bin/miio_ota.sh": (b"echo ok\n", 0o755),
-                },
+                _valid_pack_files(
+                    {
+                        "usr/lib/os-release": (b'XIAOMI_VERSION="v0.11.5"\n', 0o644),
+                        "usr/bin/miio_ota.sh": (b"echo ok\n", 0o755),
+                    }
+                ),
             )
             req = ext / "ota-apply.request"
-            req.write_text(json.dumps({"package": "/data/ota_package.tar.xz"}), encoding="utf-8")
+            _write_signed_request(data, ext)
 
             status = linux_ota_apply.process_once(data, rootfs, ext)
             self.assertEqual(status, "applied")
@@ -69,6 +105,8 @@ class LinuxOtaApplyTests(unittest.TestCase):
             # Previous rootfs preserved for rollback
             prev = data / "miot_rootfs.prev" / "usr" / "lib" / "os-release"
             self.assertIn("v0.10.8", prev.read_text(encoding="utf-8"))
+            phase = linux_ota_apply.read_ota_phase(rootfs)
+            self.assertEqual(phase["phase"], "pending_health")
 
     def test_refuses_package_escaping_data_root(self):
         with tempfile.TemporaryDirectory() as td:
@@ -94,6 +132,138 @@ class LinuxOtaApplyTests(unittest.TestCase):
     def test_help_and_bad_arg(self):
         self.assertEqual(linux_ota_apply.main(["--help"]), 0)
         self.assertEqual(linux_ota_apply.main(["--bogus"]), 2)
+
+    def test_rejects_unsigned_and_tampered_requests(self):
+        with tempfile.TemporaryDirectory() as td:
+            data = Path(td) / "data"
+            ext = data / "external"
+            rootfs = data / "miot_rootfs"
+            ext.mkdir(parents=True)
+            (rootfs / "usr" / "lib").mkdir(parents=True)
+            (rootfs / "usr" / "lib" / "os-release").write_text('XIAOMI_VERSION="v0.10.8"\n', encoding="utf-8")
+            pkg = data / "ota_package.tar.xz"
+            _build_oci_tar_xz(pkg, _valid_pack_files())
+
+            # Unsigned legacy request must fail
+            (ext / "ota-apply.request").write_text(json.dumps({"package": "/data/ota_package.tar.xz"}), encoding="utf-8")
+            self.assertEqual(linux_ota_apply.process_once(data, rootfs, ext), "failed")
+            self.assertIn("v0.10.8", (rootfs / "usr" / "lib" / "os-release").read_text(encoding="utf-8"))
+
+            # Tampered HMAC must fail
+            rec = _write_signed_request(data, ext)
+            rec["hmac"] = "f" * 64
+            (ext / "ota-apply.request").write_text(json.dumps(rec), encoding="utf-8")
+            self.assertEqual(linux_ota_apply.process_once(data, rootfs, ext), "failed")
+            self.assertIn("v0.10.8", (rootfs / "usr" / "lib" / "os-release").read_text(encoding="utf-8"))
+
+    def test_safe_extract_rejects_escaping_and_absolute_symlinks(self):
+        for bad in ("/data", "../../etc/passwd", "usr/../../outside"):
+            with self.subTest(linkname=bad), tempfile.TemporaryDirectory() as td:
+                bad_tar = Path(td) / "sym.tar"
+                with tarfile.open(bad_tar, "w") as tf:
+                    si = tarfile.TarInfo(name="tmp")
+                    si.type = tarfile.SYMTYPE
+                    si.linkname = bad
+                    tf.addfile(si)
+                with self.assertRaises(ValueError):
+                    linux_ota_apply._safe_extract_tar(bad_tar, Path(td) / "out")
+
+    def test_crash_recovery_preserves_and_restores_missing_live_rootfs(self):
+        with tempfile.TemporaryDirectory() as td:
+            data = Path(td) / "data"
+            rootfs = data / "miot_rootfs"
+            prev = data / "miot_rootfs.prev"
+            nxt = data / "miot_rootfs.next"
+            (prev / "usr" / "lib").mkdir(parents=True)
+            (prev / "usr" / "lib" / "os-release").write_text("prev-ok\n", encoding="utf-8")
+            (nxt / "usr" / "lib").mkdir(parents=True)
+            (nxt / "usr" / "lib" / "os-release").write_text("next-new\n", encoding="utf-8")
+            # Simulate crash between the two renames (live rootfs missing!)
+            linux_ota_apply._write_ota_phase(rootfs, "swapping_old")
+            linux_ota_apply._cleanup_stale_ota_trees(rootfs)
+            self.assertTrue(rootfs.is_dir())
+            self.assertEqual((rootfs / "usr" / "lib" / "os-release").read_text(encoding="utf-8"), "prev-ok\n")
+
+            # Now simulate crash during swapping_new: should finish swapping .next
+            linux_ota_apply._write_ota_phase(rootfs, "swapping_new")
+            (rootfs / "usr" / "lib" / "os-release").unlink()
+            (rootfs / "usr" / "lib").rmdir()
+            (rootfs / "usr").rmdir()
+            rootfs.rmdir()
+            (nxt / "usr" / "lib").mkdir(parents=True, exist_ok=True)
+            (nxt / "usr" / "lib" / "os-release").write_text("next-new\n", encoding="utf-8")
+            linux_ota_apply._cleanup_stale_ota_trees(rootfs)
+            self.assertTrue(rootfs.is_dir())
+            self.assertEqual((rootfs / "usr" / "lib" / "os-release").read_text(encoding="utf-8"), "next-new\n")
+
+            # While phase is pending_health, .prev MUST NOT be deleted
+            (prev / "usr" / "lib").mkdir(parents=True, exist_ok=True)
+            (prev / "usr" / "lib" / "os-release").write_text("prev-keep\n", encoding="utf-8")
+            linux_ota_apply._cleanup_stale_ota_trees(rootfs)
+            self.assertTrue(prev.is_dir())
+
+            # After explicit commit, .prev may be reclaimed
+            linux_ota_apply._write_ota_phase(rootfs, "committed")
+            linux_ota_apply._cleanup_stale_ota_trees(rootfs)
+            self.assertFalse(prev.exists())
+
+    def test_pre_swap_validation_rejects_empty_missing_role_nonexec_and_wrong_arch(self):
+        cases = (
+            ("empty", {}, "secondary"),
+            ("missing_primary_bins", _valid_pack_files(primary=False), "primary"),
+            (
+                "non_executable",
+                _valid_pack_files({"usr/bin/central_service": (_minimal_arm_elf(40), 0o644)}),
+                "secondary",
+            ),
+            (
+                "wrong_arch_x86_64",
+                _valid_pack_files({"usr/bin/central_service": (_minimal_arm_elf(62), 0o755)}),
+                "secondary",
+            ),
+        )
+        for name, files, role in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as td:
+                data = Path(td) / "data"
+                ext = data / "external"
+                rootfs = data / "miot_rootfs"
+                ext.mkdir(parents=True)
+                (rootfs / "usr" / "lib").mkdir(parents=True)
+                (rootfs / "usr" / "lib" / "os-release").write_text('XIAOMI_VERSION="v0.10.8"\n', encoding="utf-8")
+                pkg = data / "ota_package.tar.xz"
+                _build_oci_tar_xz(pkg, files)
+                _write_signed_request(data, ext)
+                status = linux_ota_apply.process_once(data, rootfs, ext, role=role)
+                self.assertEqual(status, "failed", f"expected {name} to be rejected before swap")
+                self.assertIn("v0.10.8", (rootfs / "usr" / "lib" / "os-release").read_text(encoding="utf-8"))
+
+    def test_ota_request_dir_contract_writer_equals_applier_and_compose(self):
+        import centralctl_peer
+        import miio_spec_responder
+
+        with mock.patch.dict(os.environ, {"EXTERNAL_DIR": "/shared/external", "XH_DATA_DIR": "/data"}):
+            self.assertEqual(centralctl_peer.request_path(), linux_ota_apply.request_path(Path("/data")))
+            self.assertEqual(centralctl_peer.request_path(), miio_spec_responder._ota_request_path(Path("/data")))
+        with mock.patch.dict(os.environ, {"XH_DATA_DIR": "/custom_data"}, clear=False):
+            env_copy = dict(os.environ)
+            env_copy.pop("EXTERNAL_DIR", None)
+            with mock.patch.dict(os.environ, env_copy, clear=True):
+                self.assertEqual(
+                    centralctl_peer.request_path(),
+                    linux_ota_apply.request_path(Path("/custom_data")),
+                )
+                self.assertEqual(
+                    centralctl_peer.request_path(),
+                    miio_spec_responder._ota_request_path(Path("/custom_data")),
+                )
+        # Verify docker-compose.yml maps ot_host and miot_central EXTERNAL_DIR to the same host path (./external).
+        compose_text = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+        ot_block = compose_text.split("  ot_host:\n", 1)[1].split("  miot_central:\n", 1)[0]
+        mc_block = compose_text.split("  miot_central:\n", 1)[1].split("\n  cloud_ot:\n", 1)[0]
+        self.assertIn("EXTERNAL_DIR: /work/external", ot_block)
+        self.assertIn("- ./external:/work/external", ot_block)
+        self.assertIn("EXTERNAL_DIR: /tmp/external", mc_block)
+        self.assertIn("- ./external:/tmp/external", mc_block)
 
 
 class _ScriptedStop:
@@ -127,7 +297,10 @@ class FailingRequestTests(unittest.TestCase):
         ext.mkdir(parents=True)
         (data / "ota_package.tar.xz").write_bytes(b"not an xz archive")
         req = ext / "ota-apply.request"
-        req.write_text(json.dumps(request or {"package": "/data/ota_package.tar.xz"}), encoding="utf-8")
+        if request is not None:
+            req.write_text(json.dumps(request), encoding="utf-8")
+        else:
+            _write_signed_request(data, ext)
         return data, ext, rootfs, req
 
     def test_gives_up_after_five_attempts_and_moves_request_aside(self):
@@ -166,7 +339,7 @@ class FailingRequestTests(unittest.TestCase):
             def fail(*_a: object, **_k: object) -> None:
                 calls.append(1)
                 if len(calls) == 4:  # a newer request arrives during the 4th attempt
-                    req.write_text(json.dumps({"package": "/data/other.tar.xz"}), encoding="utf-8")
+                    _write_signed_request(data, ext, "/data/other.tar.xz")
                 raise OSError("boom")
 
             stop = _ScriptedStop(max_waits=50)
@@ -188,7 +361,7 @@ class RmtreeConfinedTests(unittest.TestCase):
 
     def _pkg(self, data: Path) -> Path:
         pkg = data / "ota_package.tar.xz"
-        _build_oci_tar_xz(pkg, {"usr/lib/os-release": (b'XIAOMI_VERSION="v9"\n', 0o644)})
+        _build_oci_tar_xz(pkg, _valid_pack_files({"usr/lib/os-release": (b'XIAOMI_VERSION="v9"\n', 0o644)}))
         return pkg
 
     def test_prev_tree_with_a_mount_point_is_refused_not_deleted(self):
@@ -639,11 +812,9 @@ class PruneAndBugPatchTests(unittest.TestCase):
             pkg = data / "ota_package.tar.xz"
             _build_oci_tar_xz(
                 pkg,
-                {
-                    "usr/lib/os-release": (b'XIAOMI_VERSION="v0.11.6"\n', 0o644),
-                },
+                _valid_pack_files({"usr/lib/os-release": (b'XIAOMI_VERSION="v0.11.6"\n', 0o644)}),
             )
-            (ext / "ota-apply.request").write_text(json.dumps({"package": "/data/ota_package.tar.xz"}), encoding="utf-8")
+            _write_signed_request(data, ext)
 
             with mock.patch.object(linux_ota_apply, "log"):
                 status = linux_ota_apply.process_once(data, rootfs, ext)

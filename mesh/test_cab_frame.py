@@ -206,7 +206,15 @@ class JoinTests(unittest.TestCase):
     def test_injected_join_with_x_key_cap_auth_and_800_byte_sync(self):
         cap_auth = make_auth_req("eab0d828a09ccc", CAP_MAC, FAKE_SEED, cap=True)
         self.assertTrue(verify_auth_hmac(cap_auth, FAKE_SEED, cap=True))
-        sent = self._join(_exchange_chunks(sync_body=b"C" * 800, cap_auth=cap_auth))
+        profile = CabHandshakeProfile(
+            hmac_seed=FAKE_SEED,
+            expected_cap_id_sha256=hashlib.sha256(cap_auth[:16]).hexdigest(),
+            re_mac=FAKE_MAC,
+        )
+        sent = self._join(
+            _exchange_chunks(sync_body=b"C" * 800, cap_auth=cap_auth),
+            profile=profile,
+        )
         self.assertEqual(len(sent), 3)
         _assert_generated_re_auth(self, decode_frame(sent[0])[1])
         self.assertEqual(decode_frame(sent[1]), (MSG_AUTH_REPLY, AUTH_REPLY_OK))
@@ -230,12 +238,58 @@ class JoinTests(unittest.TestCase):
         sent = self._join(replies)
         self.assertEqual(decode_frame(sent[1]), (MSG_AUTH_REPLY, AUTH_REPLY_OK))
 
-    def test_cap_auth_hmac_mismatch_still_replies(self):
-        # Length 163 is required; x_key HMAC is checked but a miss is not fatal.
-        bogus = b"B" * 163
+    def test_cap_auth_hmac_mismatch_is_refused(self):
+        # MESH-02: HMAC and expected_cap_id_sha256 must always be enforced,
+        # regardless of XH_CAB_DEBUG.
+        bogus = CAP_ID + base64.b64encode(b"B" * 32) + b"\x00" * 84 + CAP_MAC.encode("ascii").ljust(19, b"\x00")
         self.assertFalse(verify_auth_hmac(bogus, FAKE_SEED, cap=True))
-        sent = self._join(_exchange_chunks(cap_auth=bogus))
-        self.assertEqual(decode_frame(sent[1]), (MSG_AUTH_REPLY, AUTH_REPLY_OK))
+        sent = []
+        with patch.dict(os.environ, {"XH_CAB_DEBUG": ""}, clear=False):
+            with patch("mesh.backends.xiaomi_cab.lanplane.open_gate", return_value=True):
+                with patch(
+                    "mesh.backends.xiaomi_cab.CabHandshakeProfile.load",
+                    return_value=PROFILE,
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "HMAC mismatch"):
+                        iterator = iter(_exchange_chunks(cap_auth=bogus))
+                        XiaomiCabBackend().join(
+                            reader=lambda _n: next(iterator, b""), writer=sent.append
+                        )
+        # Only RE's initial AUTH_REQ was sent; AUTH_REPLY_OK must NOT be sent.
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(decode_frame(sent[0])[0], MSG_AUTH_REQ)
+
+    def test_cap_auth_fingerprint_mismatch_is_refused(self):
+        wrong_cap = make_auth_req("fedcba98765432", CAP_MAC, FAKE_SEED, cap=True)
+        self.assertTrue(verify_auth_hmac(wrong_cap, FAKE_SEED, cap=True))
+        sent = []
+        with patch.dict(os.environ, {"XH_CAB_DEBUG": ""}, clear=False):
+            with patch("mesh.backends.xiaomi_cab.lanplane.open_gate", return_value=True):
+                with patch(
+                    "mesh.backends.xiaomi_cab.CabHandshakeProfile.load",
+                    return_value=PROFILE,
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "fingerprint mismatch"):
+                        iterator = iter(_exchange_chunks(cap_auth=wrong_cap))
+                        XiaomiCabBackend().join(
+                            reader=lambda _n: next(iterator, b""), writer=sent.append
+                        )
+        self.assertEqual(len(sent), 1)
+
+    def test_cap_auth_empty_or_tampered_mac_is_refused(self):
+        # Empty MAC slot
+        empty_mac = CAP_AUTH[:144] + b"\x00" * 19
+        self.assertFalse(verify_auth_hmac(empty_mac, FAKE_SEED, cap=True))
+        # Tampered trailing byte in MAC slot
+        tampered_mac = CAP_AUTH[:-1] + b"X"
+        self.assertFalse(verify_auth_hmac(tampered_mac, FAKE_SEED, cap=True))
+        # Mismatched expected_mac
+        self.assertFalse(
+            verify_auth_hmac(CAP_AUTH, FAKE_SEED, cap=True, expected_mac="02:00:00:00:00:99")
+        )
+        self.assertTrue(
+            verify_auth_hmac(CAP_AUTH, FAKE_SEED, cap=True, expected_mac=CAP_MAC)
+        )
 
     def test_cap_auth_fingerprint_is_required(self):
         replies = _exchange_chunks()
@@ -360,7 +414,7 @@ class ResolveMacTests(unittest.TestCase):
         profile = CabHandshakeProfile(
             hmac_seed=FAKE_SEED,
             re_mac="02:00:00:00:00:99",
-            expected_cap_id_sha256="ab" * 32,
+            expected_cap_id_sha256=hashlib.sha256(CAP_ID).hexdigest(),
         )
         with patch("mesh.backends.xiaomi_cab.lanplane.open_gate", return_value=True):
             with patch(
@@ -378,7 +432,8 @@ class ResolveMacTests(unittest.TestCase):
         sent = []
         chunks = iter(_exchange_chunks())
         profile = CabHandshakeProfile(
-            hmac_seed=FAKE_SEED, expected_cap_id_sha256="ab" * 32
+            hmac_seed=FAKE_SEED,
+            expected_cap_id_sha256=hashlib.sha256(CAP_ID).hexdigest(),
         )
         with tempfile.TemporaryDirectory() as tmp:
             ident = Path(tmp) / "identity" / "current"
@@ -406,7 +461,8 @@ class ResolveMacTests(unittest.TestCase):
     def test_missing_mac_raises_before_any_write(self):
         sent = []
         profile = CabHandshakeProfile(
-            hmac_seed=FAKE_SEED, expected_cap_id_sha256="ab" * 32
+            hmac_seed=FAKE_SEED,
+            expected_cap_id_sha256=hashlib.sha256(CAP_ID).hexdigest(),
         )
         with tempfile.TemporaryDirectory() as tmp:
             ident = Path(tmp) / "identity" / "current"

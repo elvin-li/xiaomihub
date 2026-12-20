@@ -9,7 +9,9 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass
 import hashlib
+import hmac
 import struct
+import time
 
 from runtime import DC_SLOTS
 
@@ -19,6 +21,42 @@ ROLE_SECONDARY = 2
 
 DEFAULT_MQTT_PORT = 18883
 DEFAULT_OT_BEACON_PORT = 53535
+
+BEACON_TAG_PROFILE = 0x10
+BEACON_TAG_MQTT_PORT = 0x11
+BEACON_TAG_COUNTER = 0x12
+BEACON_TAG_HMAC = 0x13
+_BEACON_HMAC_LEN = 32
+_BEACON_REPLAY_MAX_PEERS = 128
+
+
+def derive_beacon_key(secret: str | bytes, mid: bytes = b"") -> bytes:
+    """Derive a 32-byte home-scoped HMAC key for UDP 53535 election beacons."""
+    raw = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
+    if not raw:
+        return b""
+    return hmac.new(raw, b"xh-central-beacon-v1:" + bytes(mid), hashlib.sha256).digest()
+
+
+class BeaconReplayGuard:
+    """Tracks per-DID highest accepted beacon counter to reject replayed packets."""
+
+    def __init__(self, max_peers: int = _BEACON_REPLAY_MAX_PEERS) -> None:
+        self._max_peers = max(1, int(max_peers))
+        self._last_counter: dict[int, int] = {}
+
+    def check_and_record(self, did: int, counter: int | None) -> bool:
+        if counter is None or counter <= 0:
+            return False
+        key = int(did)
+        prev = self._last_counter.get(key)
+        if prev is not None and counter <= prev:
+            return False
+        if key not in self._last_counter and len(self._last_counter) >= self._max_peers:
+            oldest = next(iter(self._last_counter))
+            self._last_counter.pop(oldest, None)
+        self._last_counter[key] = int(counter)
+        return True
 
 
 def compute_mid(uid: str, homeid: str) -> bytes:
@@ -128,15 +166,43 @@ def compare_profiles(a: CentralProfile, b: CentralProfile) -> int:
     return 0
 
 
-def pack_ot_beacon(profile: CentralProfile, mqtt_port: int = DEFAULT_MQTT_PORT) -> bytes:
-    """Encode 32-byte UDP 53535 central OT election beacon."""
+def pack_ot_beacon(
+    profile: CentralProfile,
+    mqtt_port: int = DEFAULT_MQTT_PORT,
+    *,
+    auth_key: bytes | None = None,
+    counter: int | None = None,
+) -> bytes:
+    """Encode UDP 53535 central OT election beacon (optionally HMAC-SHA256 authenticated).
+
+    Without ``auth_key``, produces the legacy 32-byte beacon for wire compatibility.
+    With ``auth_key``, appends TLV ``0x12`` (8-byte counter) and TLV ``0x13`` (32-byte HMAC-SHA256).
+    """
     prof = profile.pack()
-    body = b"\x10\x17" + prof + b"\x11\x02" + struct.pack(">H", int(mqtt_port) & 0xFFFF)
+    body = (
+        bytes((BEACON_TAG_PROFILE, 0x17))
+        + prof
+        + bytes((BEACON_TAG_MQTT_PORT, 0x02))
+        + struct.pack(">H", int(mqtt_port) & 0xFFFF)
+    )
+    if auth_key:
+        ctr = (int(counter) if counter is not None else time.time_ns()) & 0xFFFFFFFFFFFFFFFF
+        if ctr == 0:
+            ctr = 1
+        signed_body = body + bytes((BEACON_TAG_COUNTER, 0x08)) + struct.pack(">Q", ctr)
+        mac_input = struct.pack(">BH", 1, len(signed_body)) + signed_body
+        tag = hmac.new(bytes(auth_key), mac_input, hashlib.sha256).digest()
+        full_body = signed_body + bytes((BEACON_TAG_HMAC, _BEACON_HMAC_LEN)) + tag
+        return struct.pack(">BH", 1, len(full_body)) + full_body
     return struct.pack(">BH", 1, len(body)) + body
 
 
-def parse_ot_beacon(pkt: bytes) -> tuple[CentralProfile, int] | None:
-    """Decode UDP 53535 central OT election beacon into ``(profile, mqtt_port)``."""
+def parse_ot_beacon_ex(
+    pkt: bytes,
+    *,
+    auth_key: bytes | None = None,
+) -> tuple[CentralProfile, int, bool, int | None] | None:
+    """Decode UDP 53535 beacon into ``(profile, mqtt_port, authenticated, counter)``."""
     if len(pkt) < 5 or pkt[0] != 1:
         return None
     body_len = struct.unpack_from(">H", pkt, 1)[0]
@@ -146,6 +212,9 @@ def parse_ot_beacon(pkt: bytes) -> tuple[CentralProfile, int] | None:
     pos = 3
     prof: CentralProfile | None = None
     mqtt_port = DEFAULT_MQTT_PORT
+    counter: int | None = None
+    mac_tag: bytes | None = None
+    signed_body: bytes | None = None
     while pos + 2 <= end:
         tag = pkt[pos]
         tlen = pkt[pos + 1]
@@ -154,14 +223,37 @@ def parse_ot_beacon(pkt: bytes) -> tuple[CentralProfile, int] | None:
         if val_end > end:
             return None
         val = pkt[val_start:val_end]
-        if tag == 0x10 and tlen >= 23:
+        if mac_tag is not None:
+            # No unauthenticated TLVs are allowed after the HMAC trailer.
+            return None
+        if tag == BEACON_TAG_PROFILE and tlen >= 23:
             prof = CentralProfile.unpack(val)
-        elif tag == 0x11 and tlen == 2:
+        elif tag == BEACON_TAG_MQTT_PORT and tlen == 2:
             mqtt_port = struct.unpack_from(">H", val, 0)[0]
+        elif tag == BEACON_TAG_COUNTER and tlen == 8:
+            counter = struct.unpack_from(">Q", val, 0)[0]
+        elif tag == BEACON_TAG_HMAC:
+            if tlen != _BEACON_HMAC_LEN:
+                return None
+            signed_body = pkt[3:pos]
+            mac_tag = val
         pos = val_end
     if prof is None:
         return None
-    return prof, mqtt_port
+    authenticated = False
+    if auth_key and mac_tag is not None and signed_body is not None and counter is not None and counter > 0:
+        mac_input = struct.pack(">BH", 1, len(signed_body)) + signed_body
+        expected = hmac.new(bytes(auth_key), mac_input, hashlib.sha256).digest()
+        authenticated = hmac.compare_digest(mac_tag, expected)
+    return prof, mqtt_port, authenticated, counter
+
+
+def parse_ot_beacon(pkt: bytes) -> tuple[CentralProfile, int] | None:
+    """Decode UDP 53535 central OT election beacon into ``(profile, mqtt_port)``."""
+    parsed = parse_ot_beacon_ex(pkt)
+    if parsed is None:
+        return None
+    return parsed[0], parsed[1]
 
 
 def parse_txt_profile(rdata: bytes) -> str:

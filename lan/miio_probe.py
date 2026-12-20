@@ -35,7 +35,7 @@ for _lib in (ROOT / "lib", _env_dir("XIAOMIHUB_LIB")):
 
 import jsonout
 import lanplane
-from miio_discover import OFFLINE_ENV_VARS, offline_mode, safe_target
+from miio_discover import OFFLINE_ENV_VARS, offline_mode, resolve as _discover_resolve, safe_target
 from miio_frame import HELLO, parse_hello_reply
 
 DEFAULT_HOST = "127.0.0.1"
@@ -97,12 +97,9 @@ def refusal(host: str) -> str:
     return ""
 
 
-def resolve(host: str, port: int) -> tuple:
-    """Resolve `host:port` for IPv4 UDP before arming the socket. Raises OSError."""
-    infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_DGRAM)
-    if not infos:
-        raise OSError(f"no address for {host}")
-    return infos[0][4]
+def resolve(host: str, port: int, timeout: float | None = None) -> tuple:
+    """Resolve `host:port` for IPv4 UDP within optional `timeout`. Raises OSError."""
+    return _discover_resolve(host, port, timeout=timeout)
 
 
 def read_reply(sock, timeout: float, now=time.monotonic):
@@ -153,7 +150,7 @@ def main(argv: list[str] | None = None, now=time.monotonic) -> int:
         return 3
     deadline = now() + TIMEOUT
     try:
-        dest = resolve(host, port)
+        dest = resolve(host, port, timeout=max(0.0, deadline - now()))
     except (OSError, UnicodeError) as exc:
         _say(f"{host}:{port} lookup failed: {exc}")
         return 1

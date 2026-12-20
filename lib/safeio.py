@@ -115,6 +115,60 @@ def _close_quietly(fd: int) -> None:
             os.close(fd)
 
 
+def read_json_status_capped(
+    path: Path,
+    max_bytes: int = 65536,
+    *,
+    expect_dict: bool = True,
+    follow_symlinks: bool = False,
+    nonblock: bool = True,
+) -> tuple[str, dict | object | None]:
+    """Read a bounded JSON file, distinguishing ``missing``, ``invalid``, and ``ok``."""
+    if isinstance(path, int):
+        return ("invalid", None)
+    flags = os.O_RDONLY
+    if not follow_symlinks:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    if nonblock:
+        flags |= getattr(os, "O_NONBLOCK", 0)
+    try:
+        target = os.fspath(path)
+        fd = os.open(target, flags)
+    except FileNotFoundError:
+        return ("missing", None)
+    except (OSError, TypeError, ValueError, UnicodeError):
+        return ("invalid", None)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return ("invalid", None)
+        if st.st_size > max_bytes:
+            return ("invalid", None)
+        chunks: list[bytes] = []
+        total = 0
+        limit = max_bytes + 1
+        while total < limit:
+            chunk = os.read(fd, min(65536, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    except OSError:
+        return ("invalid", None)
+    finally:
+        _close_quietly(fd)
+    raw = b"".join(chunks)
+    if not raw or len(raw) > max_bytes:
+        return ("invalid", None)
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return ("invalid", None)
+    if expect_dict and not isinstance(obj, dict):
+        return ("invalid", None)
+    return ("ok", obj)
+
+
 def read_json_capped(
     path: Path,
     max_bytes: int = 65536,
@@ -124,21 +178,14 @@ def read_json_capped(
     nonblock: bool = True,
 ) -> dict | object | None:
     """Read and parse a bounded JSON file; return ``None`` on error."""
-    raw = read_bytes_capped(
+    status, obj = read_json_status_capped(
         path,
-        max_bytes,
+        max_bytes=max_bytes,
+        expect_dict=expect_dict,
         follow_symlinks=follow_symlinks,
         nonblock=nonblock,
     )
-    if not raw:
-        return None
-    try:
-        obj = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError, RecursionError):
-        return None
-    if expect_dict and not isinstance(obj, dict):
-        return None
-    return obj
+    return obj if status == "ok" else None
 
 
 def fsync_dir(path: Path) -> None:
@@ -296,6 +343,159 @@ def _matches_existing_nofollow(
     finally:
         _close_quietly(fd)
     return True
+
+
+def confined_path(root: Path, *parts: str) -> Path | None:
+    """Return ``root.joinpath(*parts)`` if no component is a symlink and target stays under ``root``."""
+    try:
+        root_real = root.resolve()
+        cur = root
+        for part in parts:
+            if not part or part in (".", "..") or "/" in part or "\\" in part or "\x00" in part:
+                return None
+            cur = cur / part
+            if cur.is_symlink():
+                return None
+        resolved = cur.resolve()
+        if resolved != root_real and root_real not in resolved.parents:
+            return None
+        return cur
+    except OSError:
+        return None
+
+
+def _open_dir_nofollow(name: str, *, dir_fd: int | None = None, create: bool = False, mode: int = 0o755) -> int:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        return os.open(name, flags, dir_fd=dir_fd)
+    except FileNotFoundError:
+        if not create:
+            raise
+    try:
+        os.mkdir(name, mode, dir_fd=dir_fd)
+    except FileExistsError:
+        pass
+    return os.open(name, flags, dir_fd=dir_fd)
+
+
+def _normalize_rel_parts(rel_parts: tuple[str, ...] | list[str] | str) -> tuple[str, ...]:
+    if isinstance(rel_parts, str):
+        if not rel_parts or rel_parts.startswith("/") or "\x00" in rel_parts:
+            raise OSError(f"invalid confined relative path: {rel_parts!r}")
+        raw = Path(rel_parts).parts
+    else:
+        raw = tuple(rel_parts)
+    if not raw:
+        raise OSError("empty confined relative path")
+    out: list[str] = []
+    for part in raw:
+        if not part or part in (".", "..") or "/" in part or "\\" in part or "\x00" in part:
+            raise OSError(f"unsafe confined path component: {part!r}")
+        out.append(part)
+    return tuple(out)
+
+
+def confined_mkdir(root: Path, *parts: str, mode: int = 0o755) -> Path:
+    """Create ``root.joinpath(*parts)`` walking each component with ``O_DIRECTORY | O_NOFOLLOW``."""
+    clean = _normalize_rel_parts(parts)
+    if root.is_symlink():
+        raise OSError(f"refusing symlink root: {root}")
+    root.mkdir(parents=True, exist_ok=True)
+    dfd = _open_dir_nofollow(os.fspath(root), create=False)
+    try:
+        for part in clean:
+            next_fd = _open_dir_nofollow(part, dir_fd=dfd, create=True, mode=mode)
+            os.close(dfd)
+            dfd = next_fd
+    finally:
+        _close_quietly(dfd)
+    return root.joinpath(*clean)
+
+
+def confined_write_bytes(
+    root: Path,
+    rel_parts: tuple[str, ...] | list[str] | str,
+    data: bytes,
+    *,
+    mode: int = 0o600,
+    sync: bool = True,
+    fsync_parent: bool = False,
+    dir_mode: int = 0o755,
+) -> Path:
+    """Atomically write ``data`` strictly inside ``root`` using component-wise ``O_NOFOLLOW`` ``dir_fd`` walks.
+
+    Refuses symlinks at every parent component and at the leaf, preventing
+    writes from escaping ``root`` via e.g. ``tmp -> /data`` or ``usr -> /mnt``.
+    """
+    clean = _normalize_rel_parts(rel_parts)
+    if root.is_symlink():
+        raise OSError(f"refusing symlink root: {root}")
+    root.mkdir(parents=True, exist_ok=True)
+    dfd = _open_dir_nofollow(os.fspath(root), create=False)
+    fd = -1
+    tmp_name = ""
+    try:
+        for part in clean[:-1]:
+            next_fd = _open_dir_nofollow(part, dir_fd=dfd, create=True, mode=dir_mode)
+            os.close(dfd)
+            dfd = next_fd
+        leaf = clean[-1]
+        try:
+            lst = os.lstat(leaf, dir_fd=dfd)
+        except FileNotFoundError:
+            lst = None
+        if lst is not None:
+            if stat.S_ISLNK(lst.st_mode):
+                raise OSError(f"refusing to write symlink: {leaf}")
+            if stat.S_ISDIR(lst.st_mode):
+                raise OSError(f"refusing to overwrite directory: {leaf}")
+        create_flags = (
+            os.O_RDWR
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        for _ in range(32):
+            cand = f".{leaf}.{os.urandom(8).hex()}.tmp"
+            try:
+                fd = os.open(cand, create_flags, mode=0o600, dir_fd=dfd)
+                tmp_name = cand
+                break
+            except FileExistsError:
+                continue
+        if fd < 0:
+            raise FileExistsError(f"could not allocate confined temp file for {leaf}")
+        os.fchmod(fd, mode)
+        view = memoryview(data)
+        while view:
+            n = os.write(fd, view)
+            if n <= 0:
+                raise OSError("short write")
+            view = view[n:]
+        if sync:
+            os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_name, leaf, src_dir_fd=dfd, dst_dir_fd=dfd)
+        tmp_name = ""
+        if fsync_parent:
+            with contextlib.suppress(OSError):
+                os.fsync(dfd)
+    except BaseException:
+        _close_quietly(fd)
+        if tmp_name:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name, dir_fd=dfd)
+        raise
+    finally:
+        _close_quietly(dfd)
+    return root.joinpath(*clean)
 
 
 def atomic_write_bytes(

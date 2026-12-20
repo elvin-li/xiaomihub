@@ -171,8 +171,26 @@ def _decode_utf8_prefix(buf: bytes) -> tuple[str, bytes]:
     return buf.decode("utf-8", errors="replace"), b""
 
 
-def extract_json_objects(buf: bytes) -> tuple[list[dict], bytes]:
-    """Extract complete newline-delimited or concatenated JSON dicts from ``buf``."""
+MAX_BUFFER_BYTES = 64 * 1024
+MAX_OBJECTS_PER_BATCH = 64
+MAX_PARAMS_ITEMS = 64
+
+
+def extract_json_objects(
+    buf: bytes,
+    *,
+    max_buf_bytes: int = MAX_BUFFER_BYTES,
+    max_objects: int = MAX_OBJECTS_PER_BATCH,
+    max_params: int = MAX_PARAMS_ITEMS,
+) -> tuple[list[dict], bytes]:
+    """Extract complete newline-delimited or concatenated JSON dicts from ``buf``.
+
+    Enforces ``max_buf_bytes`` BEFORE decoding/parsing so oversized single JSON
+    objects cannot bypass unread-buffer limits, and caps decoded objects and
+    ``params`` entry counts.
+    """
+    if len(buf) > max_buf_bytes:
+        raise ValueError(f"buffer exceeds {max_buf_bytes} bytes")
     objs: list[dict] = []
     dec = _JSON_DECODER
     text, utf8_tail = _decode_utf8_prefix(buf)
@@ -198,6 +216,11 @@ def extract_json_objects(buf: bytes) -> tuple[list[dict], bytes]:
             pos = nl + 1
             continue
         if isinstance(obj, dict):
+            params = obj.get("params")
+            if isinstance(params, (list, dict)) and len(params) > max_params:
+                raise ValueError(f"params exceeds {max_params} entries")
+            if len(objs) >= max_objects:
+                raise ValueError(f"batch exceeds {max_objects} objects")
             objs.append(obj)
         pos = end
     return objs, text[pos:].encode("utf-8") + utf8_tail

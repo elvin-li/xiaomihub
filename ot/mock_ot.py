@@ -55,6 +55,19 @@ _MIN_SECRET_LEN = 6
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _MAX_LINE = 64 * 1024
 _MAX_CERT_BYTES = 64 * 1024
+_MAX_OBJECTS_PER_BATCH = 128
+_MAX_PARAMS = 64
+_SECRET_READ_METHODS = frozenset({
+    "_sync.get_access_token",
+    "_sync.device_get_cert",
+    "_internal.request_dinfo",
+    "_internal.response_dinfo",
+})
+_STATE_MUTATION_METHODS = frozenset({
+    "_internal.request_ot_config",
+    "_internal.update_dtoken",
+    "local.bind",
+})
 # Idle timeout before the peer sends a complete JSON object; cleared once spoken.
 _HANDSHAKE_TIMEOUT = 30.0
 _MAX_CONNECTIONS = 32
@@ -404,12 +417,23 @@ def _decode_json_at(buf: bytes, start: int) -> tuple[object, bytes]:
     return obj, buf[consumed:]
 
 
+def _is_loopback_peer(host: str) -> bool:
+    """Return True when peer address is loopback (handles IPv4, IPv6, and v4-mapped v6)."""
+    addr = _unbracket((host or "").strip().lower())
+    if addr.startswith("::ffff:"):
+        addr = addr[7:]
+    return _is_loopback(addr)
+
+
 def _take_request(buf: bytes) -> tuple[object | None, bytes, bytes | None]:
     """Pull one JSON value from a mixed helper-line / binary-MQTT buffer.
 
     Returns ``(obj, rest, None)`` on success, ``(None, rest, skipped)`` on a
     newline-terminated invalid line, or ``(None, buf, None)`` when incomplete.
+    Raises ``ValueError`` BEFORE parsing when ``len(buf) > _MAX_LINE``.
     """
+    if len(buf) > _MAX_LINE:
+        raise ValueError(f"request buffer exceeds {_MAX_LINE} bytes")
     stripped_ws = buf.lstrip(b" \t\r\n")
     if stripped_ws.startswith(b"["):
         arr_idx = len(buf) - len(stripped_ws)
@@ -485,11 +509,35 @@ def _discard_unread(sock: socket.socket) -> None:
         pass
 
 
-def reply_for(req: dict) -> dict | None:
+def reply_for(
+    req: dict,
+    *,
+    remote_peer: bool = False,
+    authenticated: bool = False,
+) -> dict | None:
     if not isinstance(req, dict):
         return None
     method = _method(req)
     req_id = req.get("id")
+    params_raw = req.get("params")
+    if isinstance(params_raw, (list, dict)) and len(params_raw) > _MAX_PARAMS:
+        err_body: dict = {
+            "method": method or "unknown",
+            "error": {"code": -400, "message": f"params exceeds {_MAX_PARAMS} entries"},
+        }
+        if req_id is not None:
+            err_body["id"] = req_id
+        return err_body
+    if remote_peer and not authenticated:
+        if method in _SECRET_READ_METHODS or method in _STATE_MUTATION_METHODS:
+            log(f"refused {_safe(method)} over unauthenticated non-loopback socket")
+            denied: dict = {
+                "method": method,
+                "error": {"code": -401, "message": "forbidden over unauthenticated non-loopback socket"},
+            }
+            if req_id is not None:
+                denied["id"] = req_id
+            return denied
     body: dict
 
     # Lazy: STORE.dinfo() takes the cross-process flock and reads both store
@@ -567,7 +615,7 @@ def reply_for(req: dict) -> dict | None:
     elif method == "_internal.req_wifi_conf_status":
         body = {"method": "_internal.res_wifi_conf_status", "params": 1}
     elif method == "_internal.info":
-        sec = STORE.secrets()
+        sec = STORE.secrets() if (not remote_peer or authenticated) else {}
         partner = sec.get("partner_id")
         bind_key = sec.get("bind_key")
         params = {
@@ -585,7 +633,7 @@ def reply_for(req: dict) -> dict | None:
                 "gw": "",
             },
         }
-        if isinstance(bind_key, str) and bind_key:
+        if (not remote_peer or authenticated) and isinstance(bind_key, str) and bind_key:
             params["bind_key"] = bind_key
         body = {"method": "_internal.info", "params": params}
     elif method == "_internal.config_tz":
@@ -626,6 +674,8 @@ class LineHandler(socketserver.StreamRequestHandler):
 
     def handle(self) -> None:
         peer = self.client_address
+        peer_host = peer[0] if isinstance(peer, tuple) and peer else ""
+        remote_peer = not _is_loopback_peer(str(peer_host))
         peer_log(f"accept {self.server.server_address[1]} from {peer}")
         buf = b""
         spoke = False
@@ -640,9 +690,22 @@ class LineHandler(socketserver.StreamRequestHandler):
             if not chunk:
                 break
             buf = chunk if not buf else buf + chunk
+            # Enforce the 64 KiB unread buffer cap BEFORE parsing JSON.
+            if len(buf) > _MAX_LINE:
+                peer_log(f"line over {_MAX_LINE} bytes from {peer}; closing")
+                _discard_unread(self.request)
+                break
             if b"}" in chunk or b"\n" in chunk:
+                batch_count = 0
+                close_conn = False
                 while True:
-                    req, buf, skipped = _take_request(buf)
+                    try:
+                        req, buf, skipped = _take_request(buf)
+                    except ValueError:
+                        peer_log(f"oversized request from {peer}; closing")
+                        _discard_unread(self.request)
+                        close_conn = True
+                        break
                     if skipped is not None:
                         if skipped:
                             peer_log(
@@ -650,6 +713,12 @@ class LineHandler(socketserver.StreamRequestHandler):
                             )
                         continue
                     if req is None:
+                        break
+                    batch_count += 1
+                    if batch_count > _MAX_OBJECTS_PER_BATCH:
+                        peer_log(f"batch over {_MAX_OBJECTS_PER_BATCH} objects from {peer}; closing")
+                        _discard_unread(self.request)
+                        close_conn = True
                         break
                     # Echo trailing \n only when the peer sent newline-delimited JSON.
                     line_terminated = buf.startswith(b"\n")
@@ -666,7 +735,11 @@ class LineHandler(socketserver.StreamRequestHandler):
                             pass
                     peer_log(f"rx {_safe(req.get('method'))}")
                     try:
-                        resp = reply_for(req)
+                        resp = (
+                            reply_for(req, remote_peer=True, authenticated=False)
+                            if remote_peer
+                            else reply_for(req)
+                        )
                     except Exception as exc:
                         peer_log(
                             f"reply error for {_safe(req.get('method'))!r}:"
@@ -696,10 +769,8 @@ class LineHandler(socketserver.StreamRequestHandler):
                         self.wfile.flush()
                     except OSError:
                         return
-            if len(buf) > _MAX_LINE:
-                peer_log(f"line over {_MAX_LINE} bytes from {peer}; closing")
-                _discard_unread(self.request)
-                break
+                if close_conn:
+                    break
         peer_log(f"close {self.server.server_address[1]} {peer}")
 
 
@@ -765,6 +836,8 @@ def serve_tcp(port: int) -> ThreadedTCP:
         log(f"bind {LISTEN_HOST}:{port} failed: {exc}")
         raise SystemExit(1) from exc
     bound = srv.server_address[1]
+    if not _is_loopback_peer(LISTEN_HOST):
+        log(f"WARNING: non-loopback listener {LISTEN_HOST}:{bound}; secret/mutation RPCs refused for remote peers")
     threading.Thread(target=srv.serve_forever, name=f"ot-{bound}", daemon=True).start()
     log(f"listen {LISTEN_HOST}:{bound}")
     return srv

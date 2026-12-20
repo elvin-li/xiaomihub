@@ -140,8 +140,8 @@ CURRENT = _identity_root(ROOT / "identity" / "current")
 STORE = IdentityStore(CURRENT)
 PROFILE_PATH = CURRENT / "luci_profile.json"
 PASSWORD_PATH = CURRENT / "luci_password"
-# Factory LuCI admin password (never logged or returned).
-FACTORY_ADMIN_PASSWORD = "XiaomiHub"
+# Generated on first boot and persisted to PASSWORD_PATH (mode 0600) when unset.
+_GENERATED_PASSWORD_BYTES = 18
 
 DEFAULT_BIND = "127.0.0.1"
 _LINE_RE = re.compile(r"\r\n|\r|\n")
@@ -483,12 +483,17 @@ def profile() -> dict:
 
 
 def _default_admin_password() -> str:
-    """Return hub.yaml identity.default_admin_password or FACTORY_ADMIN_PASSWORD (never logged)."""
+    """Return configured hub.yaml identity.default_admin_password, or "" to auto-generate."""
     raw = get("identity.default_admin_password", "")
     pw = str(raw or "").strip()
     if len(pw) > MAX_PASSWORD_BYTES:
         pw = pw[:MAX_PASSWORD_BYTES]
-    return pw or FACTORY_ADMIN_PASSWORD
+    return pw
+
+
+def _generate_admin_password() -> str:
+    """Generate a cryptographically strong random admin password (never logged)."""
+    return secrets.token_urlsafe(_GENERATED_PASSWORD_BYTES)
 
 
 def _has_luci_password() -> bool:
@@ -582,7 +587,7 @@ def password() -> str:
                     _password_key, _password_val = key, stored
             return stored
         with _password_lock:
-            pw = _password_unsaved or _default_admin_password()
+            pw = _password_unsaved or _default_admin_password() or _generate_admin_password()
         if unreadable and not file_missing:
             with _password_lock:
                 _password_unsaved = pw
@@ -593,10 +598,10 @@ def password() -> str:
             with _password_lock:
                 _password_unsaved = pw
             access_log(f"cannot write {PASSWORD_PATH.name} ({exc}); "
-                       f"the default admin password exists only in memory — "
+                       f"the generated admin password exists only in memory — "
                        f"set LUCI_PASSWORD to pin one")
             return pw
-        log("wrote default admin password (identity/current/luci_password)")
+        log("wrote admin password (identity/current/luci_password, mode 0600)")
         key = _stat_key(PASSWORD_PATH)
         if key is not None:
             with _password_lock:
@@ -645,6 +650,8 @@ def bind_is_loopback(bind: str | None = None) -> bool:
 
 LoginThrottle = _luci_auth.LoginThrottle
 LOGIN_THROTTLE = LoginThrottle()
+ChallengeStore = _luci_auth.ChallengeStore
+LOGIN_CHALLENGES = ChallengeStore()
 
 
 FEATURES = {
@@ -1837,13 +1844,11 @@ class Handler(BaseHTTPRequestHandler):
             return PORT
 
     def _deny_identity_write(self, tok: str) -> bool:
-        """Enforce stok or loopback+CSRF auth for state-changing routes. True = denied."""
-        if stok_valid(tok):
-            return False
-        if not self._is_loopback():
+        """Enforce valid stok on all mutating routes regardless of peer address, plus loopback CSRF."""
+        if not stok_valid(tok):
             self._unauthorized()
             return True
-        if not self._csrf_ok():
+        if self._is_loopback() and not self._csrf_ok():
             msg = "cross-origin request rejected"
             self._json({"code": 403, "error": msg, "msg": msg}, code=403)
             return True
@@ -2112,6 +2117,15 @@ class Handler(BaseHTTPRequestHandler):
             self._json(init_info() if api.endswith("init_info") else fac_info(),
                        content_type="text/html; charset=utf-8")
             return
+        if api == "api/xqsystem/login_challenge" or (api == "api/login-challenge" and not via_luci):
+            source = (self.client_address[0] if self.client_address else "") or "?"
+            if self._is_loopback() and not self._csrf_ok():
+                msg = "cross-origin request rejected"
+                self._json({"code": 403, "error": msg, "msg": msg}, code=403)
+                return
+            nonce, expires_in = LOGIN_CHALLENGES.issue(client=source)
+            self._json({"code": 0, "nonce": nonce, "expires_in": int(expires_in)})
+            return
         if api == "api/misystem/topo_graph":
             self._json(topo_graph())
             return
@@ -2279,13 +2293,20 @@ class Handler(BaseHTTPRequestHandler):
             LOGIN_THROTTLE.fail(source, loopback_peer=loopback)
             self._json({"code": 401, "msg": "Invalid login"})
             return
-        # Read password once per login attempt; compare bytes so non-ASCII input cannot raise TypeError.
+        if not nonce or not given or user != "admin":
+            LOGIN_THROTTLE.fail(source, loopback_peer=loopback)
+            self._json({"code": 401, "msg": "Invalid login"})
+            return
+        if not LOGIN_CHALLENGES.consume(nonce, client=source):
+            delay = LOGIN_THROTTLE.fail(source, loopback_peer=loopback)
+            login_log(f"login refused (invalid or expired challenge); throttled {delay:.1f}s")
+            self._json({"code": 401, "msg": "Invalid or expired login challenge"})
+            return
+        # Read password once per login attempt; compare bytes (SHA-256 only).
         pwd = password()
         expect = hash_password(nonce, pwd, 1)
-        legacy = hash_password(nonce, pwd, 0)
         sent = _utf8(given)
-        if not (hmac.compare_digest(sent, _utf8(expect))
-                or hmac.compare_digest(sent, _utf8(legacy))):
+        if not hmac.compare_digest(sent, _utf8(expect)):
             delay = LOGIN_THROTTLE.fail(source, loopback_peer=loopback)
             # No credential material in this line: delay only.
             login_log(f"login refused (bad password hash); throttled {delay:.1f}s")

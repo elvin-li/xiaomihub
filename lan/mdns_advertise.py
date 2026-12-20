@@ -28,10 +28,12 @@ import fcntl
 import ipaddress
 import os
 import re
+import secrets
 import signal
 import socket
 import stat
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -663,11 +665,122 @@ def _pid_live(pid: int) -> bool:
     return True
 
 
-def _read_pidfile(path: Path) -> int:
+def _proc_start_token(pid: int) -> str:
+    """Return a normalized process start-time token for ``pid``, or ``""``."""
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.is_file():
+        try:
+            raw = stat_path.read_text(encoding="ascii", errors="ignore")
+            rparen = raw.rfind(")")
+            if rparen != -1:
+                fields = raw[rparen + 2:].split()
+                if len(fields) >= 20:
+                    return fields[19]
+        except OSError:
+            return ""
+    try:
+        res = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return "_".join(res.stdout.strip().split())
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return ""
+
+
+def _proc_cmdline(pid: int) -> str:
+    """Return process command line text for ``pid``, or ``""``."""
+    cmd_path = Path(f"/proc/{pid}/cmdline")
+    if cmd_path.is_file():
+        try:
+            return cmd_path.read_bytes().replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+        except OSError:
+            return ""
+    try:
+        res = subprocess.run(
+            ["ps", "-o", "command=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if res.returncode == 0:
+            return res.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return ""
+
+
+def _proc_matches_root(pid: int, root: Path, cmdline: str) -> bool:
+    """Verify ``pid`` belongs to ``root`` via cmdline, ``/proc/<pid>/environ``, or cwd."""
+    root_str = str(root)
+    if root_str and root_str in cmdline:
+        return True
+    env_path = Path(f"/proc/{pid}/environ")
+    if env_path.is_file():
+        try:
+            env_raw = env_path.read_bytes()
+            if f"XIAOMIHUB_ROOT={root_str}".encode("utf-8", "replace") in env_raw:
+                return True
+        except OSError:
+            pass
+    cwd_link = Path(f"/proc/{pid}/cwd")
+    if cwd_link.is_symlink():
+        try:
+            if os.readlink(cwd_link) == root_str:
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _parse_pidfile(path: Path) -> tuple[int, str, str]:
+    """Parse ``<pid> [<start_time> <gen_token>]`` from ``path``; returns ``(0, '', '')`` if invalid."""
     line = _first_line(path, encoding="ascii")
-    if not line or not line.isascii() or not line.isdigit() or len(line) > 20:
-        return 0
-    return int(line)
+    if not line:
+        return 0, "", ""
+    parts = line.split()
+    if len(parts) not in (1, 3):
+        return 0, "", ""
+    pid_s = parts[0]
+    if not pid_s.isascii() or not pid_s.isdigit() or len(pid_s) > 20:
+        return 0, "", ""
+    pid = int(pid_s)
+    if len(parts) == 3:
+        return pid, parts[1], parts[2]
+    return pid, "", ""
+
+
+def _read_pidfile(path: Path) -> int:
+    return _parse_pidfile(path)[0]
+
+
+def _verify_pid_identity(
+    pid: int,
+    *,
+    expected_start: str = "",
+    expected_modules: tuple[str, ...] = (),
+    root: Path | None = None,
+) -> bool:
+    """Verify PID start time, module/executable, and optional repo root before signalling."""
+    if not expected_start or not _pid_live(pid):
+        return False
+    actual_start = _proc_start_token(pid)
+    if not actual_start or actual_start != expected_start:
+        return False
+    cmdline = _proc_cmdline(pid)
+    if not cmdline:
+        return False
+    if expected_modules and not any(mod in cmdline for mod in expected_modules):
+        return False
+    if root is not None and not _proc_matches_root(pid, root, cmdline):
+        return False
+    return True
 
 
 def _lease_path(pidfile: Path) -> Path:
@@ -785,9 +898,12 @@ def claim_pidfile(path: Path, *, role: str, what: str = "") -> str:
             f"refusing {refuse}"
         )
     try:
+        my_pid = os.getpid()
+        start_tok = _proc_start_token(my_pid) or "0"
+        gen_tok = secrets.token_hex(8)
         fh.seek(0)
         fh.truncate()
-        fh.write(f"{os.getpid()}\n".encode("ascii"))
+        fh.write(f"{my_pid} {start_tok} {gen_tok}\n".encode("ascii"))
         fh.flush()
     except OSError as exc:
         try:
@@ -1514,16 +1630,29 @@ def _main_claimed() -> int:
     if observer_mode():
         observe_production()
         return 0
-    miot, miwifi = active_flags()
-    if not miot and not miwifi:
-        idle_closed()
-        return 0
+    while not _CLOSED.is_set():
+        miot, miwifi = active_flags()
+        if not miot and not miwifi:
+            log(f"not advertising: {_idle_why()}")
+            while not _CLOSED.wait(min(ROLE_LEASE_REFRESH_S, 1.0)):
+                refresh_role_lease()
+                miot, miwifi = active_flags()
+                if miot or miwifi:
+                    break
+            if _CLOSED.is_set():
+                return 0
+        if not _serve_active_round(miot=miot, miwifi=miwifi):
+            return 0
+    return 0
+
+
+def _serve_active_round(*, miot: bool, miwifi: bool) -> bool:
+    """Advertise active records until gates close (returns True) or stop (False)."""
     ip = local_ip()
     table = answers(ip, include_miot=miot, include_miwifi=miwifi)
     if not table:
-        log("nothing publishable after validating instance/host/ip; not joining multicast")
-        _park()
-        return 0
+        log("nothing publishable after validating instance/host/ip; waiting for config change")
+        return not _CLOSED.wait(1.0)
     miot_set = miot_keys(table)
     miwifi_only = {k: v for k, v in table.items() if k not in miot_set} if miot_set else table
 
@@ -1551,13 +1680,14 @@ def _main_claimed() -> int:
     log("advertising " + "; ".join(parts))
     if _CLOSED.is_set():
         log("stop requested before bind; no socket opened")
-        return 0
+        return False
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     _register(sock)
+    reopen = False
     try:
         if _CLOSED.is_set():
             log("stop requested during bind; releasing the socket")
-            return 0
+            return False
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         if hasattr(socket, "SO_REUSEPORT"):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
@@ -1599,16 +1729,17 @@ def _main_claimed() -> int:
                 except OSError as exc:
                     if sock.fileno() < 0:
                         log("socket closed; exiting")
-                        return 0
+                        return False
                     log(f"announce failed: {exc}")
                 else:
                     limiter.mark(served_table)
             if _CLOSED.wait(1):
                 log("socket closed; exiting")
-                return 0
+                return False
         errors = 0
         txt_checked_at = 0.0
         gate_checked_at = _mono()
+        flags_checked_at = gate_checked_at
         flaps = 0
         holddown_until = 0.0
         held_logged = False
@@ -1641,6 +1772,16 @@ def _main_claimed() -> int:
                     break
                 continue
             now = _mono()
+            if now - flags_checked_at >= 1.0:
+                flags_checked_at = now
+                cur_miot, cur_miwifi = active_flags()
+                if (cur_miot, cur_miwifi) != (miot, miwifi):
+                    if gate_open:
+                        send_goodbye(sock)
+                        gate_open = False
+                    log(f"lan_plane gates changed ({miot},{miwifi}) -> ({cur_miot},{cur_miwifi}); closing socket")
+                    reopen = True
+                    break
             if miot_set and now - gate_checked_at >= RECORD_MIN_INTERVAL:
                 gate_checked_at = now
                 why_closed = central_gate_why()
@@ -1710,6 +1851,7 @@ def _main_claimed() -> int:
                 continue
             query_log(f"answered query from {peer[0]}")
     except KeyboardInterrupt:
+        reopen = False
         log("interrupted; shutting down")
     finally:
         _register(None)
@@ -1717,7 +1859,7 @@ def _main_claimed() -> int:
         send_goodbye(sock)
         sock.close()
         flush_all()
-    return 0
+    return reopen and not _CLOSED.is_set()
 
 
 def _term(_signum, _frame):

@@ -98,13 +98,22 @@ def _is_valid_xz(path: Path) -> bool:
     return ok
 
 
-def find_staged_ota(data_dir: Path | None = None) -> Path | None:
-    """Return path to staged valid ``ota_package.tar.xz`` in ``/data`` or ``/share/xiaomihub``."""
+def find_staged_ota(
+    data_dir: Path | None = None,
+    *,
+    share_dir: Path | None = None,
+) -> Path | None:
+    """Return path to staged valid ``ota_package.tar.xz`` in ``data_dir`` or ``/share/xiaomihub``."""
     base = data_dir if data_dir is not None else store.data_dir()
-    candidates = [base / "ota_package.tar.xz"]
-    if data_dir is None:
-        share_root = (os.environ.get("XH_SHARE_DIR") or "/share").strip() or "/share"
-        candidates.append(Path(share_root) / "xiaomihub" / "ota_package.tar.xz")
+    env_share = (os.environ.get("XH_SHARE_DIR") or "").strip()
+    candidates: list[Path] = [base / "ota_package.tar.xz"]
+    if share_dir is not None:
+        candidates.append(Path(share_dir) / "xiaomihub" / "ota_package.tar.xz")
+    elif env_share:
+        candidates.append(Path(env_share) / "xiaomihub" / "ota_package.tar.xz")
+    default_share = Path("/share") / "xiaomihub" / "ota_package.tar.xz"
+    if default_share not in candidates:
+        candidates.append(default_share)
     for cand in candidates:
         if _is_valid_xz(cand):
             return cand

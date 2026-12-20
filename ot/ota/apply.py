@@ -12,13 +12,18 @@ this repo's compose files; tag whatever was loaded as `miot_central:local`.
 """
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import hmac
 import json
 import os
+import secrets
 import signal
 import stat
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -44,6 +49,15 @@ _RequestRetryTracker = _ota_common.RequestRetryTracker
 import safeio
 
 _REQUEST_NAME = "ota-apply.request"
+_HMAC_KEY_NAME = ".ota-hmac.key"
+_NONCES_NAME = ".ota-nonces.json"
+_HMAC_KEY_ENV = "XH_OTA_HMAC_KEY"
+_RECEIPT_CANONICAL_FIELDS = ("package", "canonical_path", "size", "sha256", "nonce", "ts", "signer")
+RECEIPT_MAX_AGE_S = 3600
+_RECEIPT_MAX_FUTURE_S = 60
+_MAX_NONCES = 256
+_MIN_HMAC_KEY_BYTES = 16
+_HASH_CHUNK = 64 * 1024
 _PLATFORM_REL = Path("data") / "local" / "compose.platform.yml"
 _LOCAL_TAG = "miot_central:local"
 _MAX_REQUEST = 64 * 1024
@@ -209,24 +223,305 @@ def read_request(path: Path) -> dict | None:
     return msg if isinstance(msg, dict) else None
 
 
+def ensure_request_dir(ext_dir: Path) -> Path:
+    """Ensure request directory exists with owner-only ``0700`` permissions (when owned)."""
+    if ext_dir.is_symlink():
+        raise OSError(f"refusing symlink request dir: {ext_dir}")
+    ext_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        st = ext_dir.lstat()
+        if stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid() and (stat.S_IMODE(st.st_mode) & 0o077):
+            os.chmod(ext_dir, 0o700)
+    except OSError:
+        pass
+    return ext_dir
+
+
+def resolve_hmac_key(ext_dir: Path, *, create: bool = False) -> bytes | None:
+    """Load the OTA receipt HMAC key from ``XH_OTA_HMAC_KEY`` or ``ext_dir/.ota-hmac.key``.
+
+    Never creates a key when ``create=False`` (verifier fails closed).
+    Refuses symlinked or group/world-accessible key files.
+    """
+    env_raw = _env_dir(_HMAC_KEY_ENV)
+    if env_raw:
+        key_bytes = env_raw.encode("utf-8")
+        return key_bytes if len(key_bytes) >= _MIN_HMAC_KEY_BYTES else None
+    key_path = ext_dir / _HMAC_KEY_NAME
+    try:
+        st = key_path.lstat()
+    except FileNotFoundError:
+        st = None
+    except OSError:
+        return None
+    if st is not None:
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            return None
+        raw = safeio.read_bytes_capped(key_path, 1024, follow_symlinks=False, nonblock=True)
+        if not raw:
+            return None
+        text = raw.decode("utf-8", "strict").strip()
+        try:
+            decoded = bytes.fromhex(text)
+        except ValueError:
+            decoded = text.encode("utf-8")
+        return decoded if len(decoded) >= _MIN_HMAC_KEY_BYTES else None
+    if not create:
+        return None
+    ensure_request_dir(ext_dir)
+    new_key = secrets.token_bytes(32)
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(key_path, flags, 0o600)
+    except FileExistsError:
+        return resolve_hmac_key(ext_dir, create=False)
+    except OSError:
+        return None
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, new_key.hex().encode("ascii") + b"\n")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return new_key
+
+
+def _canonical_receipt_bytes(receipt: dict) -> bytes:
+    body = {k: receipt[k] for k in _RECEIPT_CANONICAL_FIELDS}
+    return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
+
+
+def _compute_hmac(key: bytes, receipt: dict) -> str:
+    return hmac.new(key, _canonical_receipt_bytes(receipt), hashlib.sha256).hexdigest()
+
+
+def _is_hex(val: object, length: int | None = None, min_length: int = 1) -> bool:
+    if not isinstance(val, str):
+        return False
+    if length is not None and len(val) != length:
+        return False
+    if len(val) < min_length:
+        return False
+    try:
+        int(val, 16)
+    except ValueError:
+        return False
+    return val == val.lower()
+
+
+def _load_consumed_nonces(ext_dir: Path) -> list[str]:
+    path = ext_dir / _NONCES_NAME
+    obj = safeio.read_json_capped(path, 65536, expect_dict=False, follow_symlinks=False, nonblock=True)
+    if isinstance(obj, list):
+        return [str(x) for x in obj if isinstance(x, str)][-_MAX_NONCES:]
+    return []
+
+
+def mark_nonce_consumed(ext_dir: Path, nonce: str) -> None:
+    if not _is_hex(nonce, min_length=16):
+        return
+    nonces = _load_consumed_nonces(ext_dir)
+    if nonce in nonces:
+        return
+    nonces.append(nonce)
+    nonces = nonces[-_MAX_NONCES:]
+    try:
+        ensure_request_dir(ext_dir)
+        safeio.atomic_write_json(
+            ext_dir / _NONCES_NAME,
+            nonces,
+            mode=0o600,
+            sync=True,
+            fsync_parent=True,
+            refuse_symlink=True,
+            skip_if_unchanged=False,
+        )
+    except OSError as exc:
+        log(f"cannot persist consumed nonce: {exc}")
+
+
+def _hash_fd(fd: int) -> tuple[int, str]:
+    os.lseek(fd, 0, os.SEEK_SET)
+    h = hashlib.sha256()
+    total = 0
+    while True:
+        chunk = os.read(fd, _HASH_CHUNK)
+        if not chunk:
+            break
+        h.update(chunk)
+        total += len(chunk)
+    os.lseek(fd, 0, os.SEEK_SET)
+    return total, h.hexdigest()
+
+
+def sign_receipt(
+    package: str,
+    data_root: Path,
+    ext_dir: Path,
+    *,
+    key: bytes | None = None,
+    signer: str = "centralctl_peer",
+    ts: int | None = None,
+    nonce: str | None = None,
+) -> dict:
+    """Open ``package`` under ``data_root`` with ``O_NOFOLLOW``, hash the fd, and sign an HMAC receipt."""
+    pkg_path = _ota_common.resolve_data_package(package, data_root, allow_symlinks=False)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(pkg_path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"package is not a regular file: {package}")
+        size, digest = _hash_fd(fd)
+    finally:
+        os.close(fd)
+    mac_key = key if key is not None else resolve_hmac_key(ext_dir, create=True)
+    if mac_key is None or len(mac_key) < _MIN_HMAC_KEY_BYTES:
+        raise ValueError("OTA HMAC key unavailable or too short")
+    receipt: dict = {
+        "package": package.strip(),
+        "canonical_path": os.path.realpath(pkg_path),
+        "size": size,
+        "sha256": digest,
+        "nonce": nonce if nonce is not None else secrets.token_hex(16),
+        "ts": int(time.time()) if ts is None else int(ts),
+        "signer": str(signer or "centralctl_peer").strip()[:64],
+    }
+    receipt["hmac"] = _compute_hmac(mac_key, receipt)
+    return receipt
+
+
+def verify_receipt_envelope(
+    receipt: object,
+    ext_dir: Path,
+    *,
+    key: bytes | None = None,
+    max_age_s: int = RECEIPT_MAX_AGE_S,
+    now: int | None = None,
+    check_nonce: bool = True,
+) -> tuple[bool, str]:
+    """Validate receipt schema, expiry, HMAC-SHA256 signature, and optional nonce freshness."""
+    if not isinstance(receipt, dict):
+        return False, "receipt is not a dict"
+    for field in (*_RECEIPT_CANONICAL_FIELDS, "hmac"):
+        if field not in receipt:
+            return False, f"missing field {field}"
+    package = receipt["package"]
+    canonical_path = receipt["canonical_path"]
+    size = receipt["size"]
+    sha256_hex = receipt["sha256"]
+    nonce = receipt["nonce"]
+    ts = receipt["ts"]
+    signer = receipt["signer"]
+    mac = receipt["hmac"]
+    if not isinstance(package, str) or not package.strip() or "\x00" in package:
+        return False, "invalid package"
+    if not isinstance(canonical_path, str) or not canonical_path.startswith("/") or "\x00" in canonical_path:
+        return False, "invalid canonical_path"
+    if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+        return False, "invalid size"
+    if not _is_hex(sha256_hex, length=64):
+        return False, "invalid sha256"
+    if not _is_hex(nonce, min_length=16):
+        return False, "invalid nonce"
+    if not isinstance(ts, int) or isinstance(ts, bool):
+        return False, "invalid ts"
+    if not isinstance(signer, str) or not signer.strip():
+        return False, "invalid signer"
+    if not _is_hex(mac, length=64):
+        return False, "invalid hmac"
+    cur_ts = int(time.time()) if now is None else int(now)
+    if ts < cur_ts - max_age_s or ts > cur_ts + _RECEIPT_MAX_FUTURE_S:
+        return False, "receipt expired or future-dated"
+    mac_key = key if key is not None else resolve_hmac_key(ext_dir, create=False)
+    if mac_key is None or len(mac_key) < _MIN_HMAC_KEY_BYTES:
+        return False, "HMAC key missing or insecure permissions"
+    expected = _compute_hmac(mac_key, receipt)
+    if not hmac.compare_digest(expected, mac):
+        return False, "HMAC verification failed"
+    if check_nonce and nonce in _load_consumed_nonces(ext_dir):
+        return False, "receipt nonce already consumed"
+    return True, "ok"
+
+
+@contextlib.contextmanager
+def open_verified_package(
+    receipt: dict,
+    data_root: Path,
+    ext_dir: Path,
+    *,
+    key: bytes | None = None,
+    max_age_s: int = RECEIPT_MAX_AGE_S,
+    now: int | None = None,
+    check_nonce: bool = True,
+):
+    """Verify HMAC receipt and reopen package with ``O_NOFOLLOW``, verifying size and SHA-256 on the open fd."""
+    ok, reason = verify_receipt_envelope(
+        receipt,
+        ext_dir,
+        key=key,
+        max_age_s=max_age_s,
+        now=now,
+        check_nonce=check_nonce,
+    )
+    if not ok:
+        raise ValueError(f"OTA receipt rejected: {reason}")
+    pkg_path = _ota_common.resolve_data_package(receipt["package"], data_root, allow_symlinks=False)
+    real_pkg = os.path.realpath(pkg_path)
+    if real_pkg != receipt["canonical_path"]:
+        raise ValueError("OTA receipt rejected: canonical_path mismatch")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(pkg_path, flags)
+    except OSError as exc:
+        raise ValueError(f"OTA receipt rejected: cannot open package nofollow: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("OTA receipt rejected: package is not a regular file")
+        if st.st_size != receipt["size"]:
+            raise ValueError("OTA receipt rejected: size mismatch")
+        actual_size, actual_sha = _hash_fd(fd)
+        if actual_size != receipt["size"]:
+            raise ValueError("OTA receipt rejected: read size mismatch")
+        if not hmac.compare_digest(actual_sha, receipt["sha256"]):
+            raise ValueError("OTA receipt rejected: sha256 mismatch")
+        yield fd, pkg_path
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
 def apply_request(
     root: Path,
     payload: dict,
     *,
     docker_fn=docker,
+    ext_dir: Path | None = None,
+    hmac_key: bytes | None = None,
 ) -> bool:
-    """docker load + retag + compose recreate. Returns True on success."""
+    """Verify HMAC receipt on open fd, then docker load + retag + compose recreate."""
     package = payload.get("package") if isinstance(payload, dict) else None
     if not isinstance(package, str) or not package.strip():
         log("request missing string package")
         return False
+    req_ext = ext_dir if ext_dir is not None else request_path(root).parent
+    data_root = root / "data"
     try:
-        tar_path = map_package(package, root)
+        with open_verified_package(payload, data_root, req_ext, key=hmac_key) as (_fd, tar_path):
+            log(f"docker load -i {tar_path}")
+            loaded = docker_fn(["load", "-i", str(tar_path)], timeout=600.0)
     except ValueError as exc:
         log(f"refusing package: {exc}")
         return False
-    log(f"docker load -i {tar_path}")
-    loaded = docker_fn(["load", "-i", str(tar_path)], timeout=600.0)
     if loaded.returncode != 0:
         err = (loaded.stderr or loaded.stdout or "").strip()
         log(f"docker load failed: {err[:300]}")
@@ -262,10 +557,13 @@ def apply_request(
 
 
 def consume_request(path: Path, payload: dict) -> None:
-    """Unlink if the file still holds the payload we applied."""
+    """Record nonce consumed and unlink if the file still holds the payload we applied."""
     current = read_request(path)
     if current != payload:
         return
+    nonce = payload.get("nonce")
+    if isinstance(nonce, str):
+        mark_nonce_consumed(path.parent, nonce)
     try:
         path.unlink()
     except OSError as exc:

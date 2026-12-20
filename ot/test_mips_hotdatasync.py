@@ -7,7 +7,6 @@ import os
 import sqlite3
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from pathlib import Path
@@ -166,14 +165,19 @@ class HotDataSyncHandlerTests(unittest.TestCase):
                 self.assertEqual(bus.replies[1][2], '{"version":"v3.4","resourceSynced":true}')
                 self.assertEqual(bus.replies[2][2], '{"apiLevel":1}')
 
-                # Replace populates table
+                # Replace populates table and replies ONLY after SQLite commit succeeds
+                db_path = data / "local" / "hotdatasync" / "hot_data_v2.db"
                 h.handle(
                     "local/hotDataSync/sync2",
                     _msg(4, {"data": {"appMsg": {"replace": {"k1": {"v": 1}, "k2": {"v": 2}}}}}),
                 )
-                self.assertEqual(bus.replies[-1][2], '{"result":true}')
-                db_path = data / "local" / "hotdatasync" / "hot_data_v2.db"
-                self.assertEqual(self._wait_rows(db_path, "appMsg", {"k1": {"v": 1}, "k2": {"v": 2}}), {"k1": {"v": 1}, "k2": {"v": 2}})
+                deadline = time.monotonic() + 3.0
+                while not any(r[0] == 4 for r in bus.replies) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual([r for r in bus.replies if r[0] == 4][-1][2], '{"result":true}')
+                with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+                    rows = {k: json.loads(v) for k, v in conn.execute('SELECT key, value FROM "appMsg"').fetchall()}
+                self.assertEqual(rows, {"k1": {"v": 1}, "k2": {"v": 2}})
 
                 # Empty replace falls through without wiping existing keys; change + delete work
                 h.handle(
@@ -256,6 +260,84 @@ class HotDataSyncHandlerTests(unittest.TestCase):
         c2, t2 = mhd._merge_batch(c, t, True, {"cfg": mhd._TablePatch(replace={"x": "9"})})
         self.assertTrue(c2)
         self.assertEqual(t2["cfg"].replace, {"x": "9"})
+
+    def test_sync2_errors_when_conn_unavailable_or_commit_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            data = Path(td) / "data"
+            bus = _FakeBus()
+            h = mhd.HotDataSyncSecondaryHandler(bus, data)  # type: ignore[arg-type]
+            h.attach()
+            h.set_enabled(True)
+            try:
+                # Commit failure replies error instead of result=true
+                with mock.patch.object(h, "_apply_batch", side_effect=sqlite3.OperationalError("disk I/O error")):
+                    h.handle("local/hotDataSync/sync2", _msg(21, {"data": {"t": {"change": {"a": 1}}}}))
+                    deadline = time.monotonic() + 3.0
+                    while not any(e[0] == 21 for e in bus.errors) and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                self.assertFalse(any(r[0] == 21 for r in bus.replies))
+                self.assertTrue(any(e[0] == 21 and "commit failed" in e[2].lower() for e in bus.errors))
+
+                # _conn=None replies error immediately without false success
+                saved_conn = h._conn
+                h._conn = None
+                try:
+                    h.handle("local/hotDataSync/sync2", _msg(22, {"data": {"t": {"change": {"b": 2}}}}))
+                finally:
+                    h._conn = saved_conn
+                self.assertFalse(any(r[0] == 22 for r in bus.replies))
+                self.assertTrue(any(e[0] == 22 and "unavailable" in e[2].lower() for e in bus.errors))
+            finally:
+                h.close()
+
+    def test_stop_keeps_ownership_and_prevents_concurrent_writer_if_alive(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            data = Path(td) / "data"
+            bus = _FakeBus()
+            h = mhd.HotDataSyncSecondaryHandler(bus, data)  # type: ignore[arg-type]
+            h.attach()
+
+            class _FakeConn:
+                def __init__(self) -> None:
+                    self.interrupted = False
+                    self.closed = False
+
+                def interrupt(self) -> None:
+                    self.interrupted = True
+
+                def close(self) -> None:
+                    self.closed = True
+
+            class _StuckThread:
+                def __init__(self) -> None:
+                    self.alive = True
+
+                def is_alive(self) -> bool:
+                    return self.alive
+
+                def join(self, timeout: float | None = None) -> None:
+                    pass
+
+            fake_conn = _FakeConn()
+            stuck = _StuckThread()
+            h._enabled = True
+            h._conn = fake_conn  # type: ignore[assignment]
+            h._writer_thread = stuck  # type: ignore[assignment]
+            h._writer_gen = 1
+            h._active_gen = 1
+            h._pending_waiters = [(1, _msg(99, {}))]
+
+            h.set_enabled(False)
+            self.assertTrue(fake_conn.interrupted)
+            self.assertFalse(fake_conn.closed)
+            self.assertIs(h._writer_thread, stuck)
+            self.assertTrue(any(e[0] == 99 for e in bus.errors))
+
+            # Attempting to re-enable while stuck writer is alive must NOT start a second writer
+            with mock.patch("ot.mips.hotdatasync.threading.Thread") as m_th:
+                h.set_enabled(True)
+                m_th.assert_not_called()
+            stuck.alive = False
 
 
 if __name__ == "__main__":

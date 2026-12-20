@@ -140,17 +140,26 @@ class ApplyTests(unittest.TestCase):
         self.tar.write_bytes(b"tar-bytes")
         self.fake = FakeDocker()
 
-    def _apply(self):
+    def _signed_receipt(self, **overrides):
+        rec = ota_apply.sign_receipt(
+            "/data/ota_package.tar.xz",
+            self.root / "data",
+            self.root / "external",
+        )
+        rec.update(overrides)
+        return rec
+
+    def _apply(self, payload=None):
         return ota_apply.apply_request(
             self.root,
-            {"package": "/data/ota_package.tar.xz", "ts": 1},
+            self._signed_receipt() if payload is None else payload,
             docker_fn=self.fake,
         )
 
     def test_load_tag_and_compose_recreate_this_repo(self):
         self.assertTrue(self._apply())
         self.assertEqual(self.fake.calls[0][:2], ["load", "-i"])
-        self.assertEqual(self.fake.calls[0][2], str(self.tar))
+        self.assertEqual(Path(self.fake.calls[0][2]).resolve(), self.tar.resolve())
         self.assertEqual(
             self.fake.calls[1],
             [
@@ -211,7 +220,7 @@ class ApplyTests(unittest.TestCase):
     def test_watch_consumes_request_after_success(self):
         req = self.root / "external" / "ota-apply.request"
         req.write_text(
-            json.dumps({"package": "/data/ota_package.tar.xz", "ts": 9}),
+            json.dumps(self._signed_receipt()),
             encoding="utf-8",
         )
         stop = threading.Event()
@@ -235,6 +244,45 @@ class ApplyTests(unittest.TestCase):
         t.join(2.0)
         self.assertFalse(req.exists())
         self.assertTrue(any(c[:1] == ["load"] for c in self.fake.calls))
+
+    def test_rejects_unsigned_tampered_expired_replayed_and_swapped_receipts(self):
+        # Unsigned legacy {package, ts}
+        self.assertFalse(self._apply({"package": "/data/ota_package.tar.xz", "ts": int(time.time())}))
+        self.assertEqual(self.fake.calls, [])
+
+        # Tampered HMAC
+        bad_mac = self._signed_receipt()
+        bad_mac["hmac"] = "0" * 64
+        self.assertFalse(self._apply(bad_mac))
+
+        # Tampered size / sha256
+        bad_size = self._signed_receipt(size=999)
+        self.assertFalse(self._apply(bad_size))
+
+        # Expired receipt
+        expired = ota_apply.sign_receipt(
+            "/data/ota_package.tar.xz",
+            self.root / "data",
+            self.root / "external",
+            ts=int(time.time()) - ota_apply.RECEIPT_MAX_AGE_S - 60,
+        )
+        self.assertFalse(self._apply(expired))
+
+        # File modified after signing (sha256 mismatch on open fd)
+        valid = self._signed_receipt()
+        self.tar.write_bytes(b"tampered-bytes")
+        self.assertFalse(self._apply(valid))
+        self.tar.write_bytes(b"tar-bytes")
+
+        # Nonce replay rejected after consume_request
+        rec = self._signed_receipt()
+        req = self.root / "external" / "ota-apply.request"
+        req.write_text(json.dumps(rec), encoding="utf-8")
+        self.assertTrue(self._apply(rec))
+        ota_apply.consume_request(req, rec)
+        self.fake.calls.clear()
+        self.assertFalse(self._apply(rec))
+        self.assertEqual(self.fake.calls, [])
 
     def test_request_symlink_is_not_followed(self):
         target = self.root / "external" / "other.json"

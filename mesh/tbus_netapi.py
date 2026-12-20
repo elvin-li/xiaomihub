@@ -13,16 +13,20 @@ stdlib only. Never logs SYNC_REQ, webpasswd, tokens, or hmac seeds.
 from __future__ import annotations
 
 import argparse
+import collections
 import errno
 import functools
 import ipaddress
 import json
 import os
+import secrets
+import select
 import selectors
 import signal
 import socket
 import sys
 import threading
+import time
 import urllib.parse
 import uuid
 from dataclasses import dataclass
@@ -47,6 +51,9 @@ from mesh.backends.tbus_ubus import (
     MSG_STATUS,
     NETAPI_METHOD_INIT,
     NETAPI_PATH,
+    UBUS_ATTR_DATA,
+    UBUS_STATUS_INVALID_ARGUMENT,
+    UBUS_STATUS_METHOD_NOT_FOUND,
     UBUS_STATUS_NOT_FOUND,
     UBUS_STATUS_OK,
     UbusMessage,
@@ -65,6 +72,7 @@ from mesh.backends.xiaomi_cab import (
     handshake_profile_path,
     offline_mode,
     offline_reason,
+    resolve_and_check_bind_host,
     resolve_re_mac,
     safe_host,
     safe_port,
@@ -79,7 +87,12 @@ from miio_info import advertise_ip
 DEFAULT_BIND = "127.0.0.1"
 DEFAULT_PORT = 784
 DEFAULT_TIMEOUT = 30.0
+DEFAULT_IDLE_TIMEOUT = 5.0
+DEFAULT_READ_TIMEOUT = 5.0
 MAX_WORKERS = 8
+MAX_CONNS = 64
+MAX_PENDING_CONNS = 32
+MAX_INVOKE_DATA_LEN = 16 * 1024
 # accept() timeout on a readable listener.
 ACCEPT_POLL_S = 0.5
 
@@ -185,6 +198,8 @@ def listen_target(bind: object = None, port: object = None) -> tuple[str, int]:
             raise RuntimeError(
                 f"tbus netapi: {shown_port(port)} is not a TCP port in 1-65535"
             )
+
+    host = resolve_and_check_bind_host(host, parsed, label="tbus netapi")
 
     if not is_loopback_bind(host):
         if offline_mode():
@@ -336,6 +351,12 @@ def _identity_quire_blobmsg(ident: NetapiIdentity) -> bytes:
     return encode_blobmsg_strings(_identity_quire_items(ident))
 
 
+def random_fallback_mac() -> str:
+    """Unique random locally-administered unicast MAC for MAC-less instances."""
+    tail = secrets.token_bytes(5)
+    return "02:" + ":".join(f"{b:02x}" for b in tail)
+
+
 def load_identity() -> NetapiIdentity:
     """wanmac / ip / devid for a live listener. Tests inject instead."""
     mac = canonicalize_mac(os.environ.get("XH_CAB_MAC"))
@@ -343,8 +364,8 @@ def load_identity() -> NetapiIdentity:
         try:
             mac = resolve_re_mac(None, _profile_mac())
         except RuntimeError:
-            mac = FALLBACK_MAC
-            log("no wanmac from env/profile/identity; using local-admin fallback")
+            mac = random_fallback_mac()
+            log("no wanmac from env/profile/identity; using random local-admin MAC")
     ip = _local_ip()
     locale = _locale()
     devid = devid_from_mac(mac)
@@ -357,17 +378,23 @@ def load_identity() -> NetapiIdentity:
 
 
 def is_whc_quire(data: str) -> bool:
-    """True when INVOKE `data` names method whc_quire. Never logs `data`."""
-    text = "" if data is None else str(data).strip()
-    if not text or ("whc_quire" not in text and "\\u" not in text):
+    """True when INVOKE `data` is valid JSON naming method `whc_quire`. Never logs `data`."""
+    if not isinstance(data, str):
+        return False
+    text = data.strip()
+    if not text or len(text) > MAX_INVOKE_DATA_LEN:
         return False
     try:
         obj = json.loads(text)
     except (TypeError, ValueError, RecursionError):
-        obj = None
-    if isinstance(obj, dict):
-        return obj.get("method") == "whc_quire"
-    return '"method":"whc_quire"' in "".join(text.split())
+        return False
+    if not isinstance(obj, dict):
+        return False
+    if obj.get("method") != "whc_quire":
+        return False
+    if "payload" in obj and not isinstance(obj["payload"], (dict, str, type(None))):
+        return False
+    return True
 
 
 def _default_obj_id() -> int:
@@ -393,6 +420,8 @@ class NetapiServer:
         self.timeout = safe_timeout(
             DEFAULT_TIMEOUT if timeout is None else timeout
         )
+        self.idle_timeout = min(self.timeout, DEFAULT_IDLE_TIMEOUT)
+        self.read_timeout = min(self.timeout, DEFAULT_READ_TIMEOUT)
         self.obj_id = int(obj_id) & 0xFFFFFFFF if obj_id is not None else _default_obj_id()
         if self.obj_id == 0:
             self.obj_id = _default_obj_id()
@@ -406,6 +435,9 @@ class NetapiServer:
         self._wake: wake_loop.WakePipe | None = None
         self._serving = False
         self._conns: set[socket.socket] = set()
+        self._resume_conns: dict[socket.socket, float] = {}
+        self._newly_parked: list[tuple[socket.socket, float]] = []
+        self._pending: collections.deque[tuple[socket.socket, float, bool]] = collections.deque()
         self._owned = False
         if sock is not None:
             self._sock = sock
@@ -424,6 +456,8 @@ class NetapiServer:
                 raise
         self._hello_frame = encode_hello(self.hello_peer)
         self._status_ok_blob = encode_status_blob(UBUS_STATUS_OK)
+        self._status_invalid_arg_blob = encode_status_blob(UBUS_STATUS_INVALID_ARGUMENT)
+        self._status_method_not_found_blob = encode_status_blob(UBUS_STATUS_METHOD_NOT_FOUND)
         self._status_not_found_blob = encode_status_blob(UBUS_STATUS_NOT_FOUND)
         self._lookup_reply_blob = encode_lookup_reply_blob(
             NETAPI_PATH, self.obj_id, _LOOKUP_METHODS
@@ -444,12 +478,57 @@ class NetapiServer:
         if wake is not None:
             wake.poke()
 
+    def _park_conn(self, conn, deadline: float) -> bool:
+        """Return an idle socket to serve_forever()'s selector loop."""
+        with self._wake_lock:
+            if not self._serving or self._stop.is_set() or conn not in self._conns:
+                return False
+            self._newly_parked.append((conn, deadline))
+            wake = self._wake
+        if wake is not None:
+            wake.poke()
+        return True
+
+    def _discard_conn(self, conn) -> None:
+        with self._wake_lock:
+            self._conns.discard(conn)
+            self._resume_conns.pop(conn, None)
+        _close_quietly(conn)
+
+    def _spawn_worker(self, workers: list[threading.Thread], conn, *, send_hello: bool, deadline: float) -> bool:
+        with self._wake_lock:
+            if not self._serving or self._stop.is_set():
+                self._conns.discard(conn)
+                self._resume_conns.pop(conn, None)
+                _close_quietly(conn)
+                return False
+            if send_hello:
+                self._resume_conns.pop(conn, None)
+            else:
+                self._resume_conns[conn] = deadline
+        t = threading.Thread(
+            target=self._handle_safe,
+            args=(conn,),
+            daemon=True,
+        )
+        workers.append(t)
+        try:
+            t.start()
+        except RuntimeError:
+            workers.pop()
+            self._discard_conn(conn)
+            return False
+        return True
+
     def close(self) -> None:
         self._stop.set()
         with self._wake_lock:
             serving = self._serving
             sock = self._sock
             conns = list(self._conns)
+            self._newly_parked.clear()
+            self._pending.clear()
+            self._resume_conns.clear()
         self._poke()
         for c in conns:
             _shutdown_close(c)
@@ -474,6 +553,7 @@ class NetapiServer:
         wake = wake_loop.WakePipe()
         unbind_stop = lambda: None
         workers: list[threading.Thread] = []
+        idle_map: dict[socket.socket, float] = {}
         try:
             with self._wake_lock:
                 if stop.is_set() or own.is_set():
@@ -489,12 +569,89 @@ class NetapiServer:
                 if wake.r is not None:
                     sel.register(wake.r, selectors.EVENT_READ)
                 while not (stop.is_set() or own.is_set()):
+                    # Compute earliest idle deadline so completely idle servers block indefinitely.
+                    sel_timeout: float | None = None
+                    if idle_map:
+                        earliest = min(idle_map.values())
+                        sel_timeout = max(0.01, earliest - time.monotonic())
                     try:
-                        ready = sel.select()
+                        ready = sel.select(timeout=sel_timeout)
                     except (OSError, ValueError):
                         break
-                    if not any(key.fileobj is sock for key, _ev in ready):
-                        wake.drain(64)
+                    if stop.is_set() or own.is_set():
+                        break
+                    now_m = time.monotonic()
+                    sock_ready = False
+                    for key, _ev in ready:
+                        obj = key.fileobj
+                        if obj is sock:
+                            sock_ready = True
+                        elif wake.r is not None and obj is wake.r:
+                            wake.drain(64)
+                        elif obj in idle_map:
+                            deadline = idle_map.pop(obj)
+                            try:
+                                sel.unregister(obj)
+                            except (OSError, ValueError, KeyError):
+                                pass
+                            if deadline <= now_m:
+                                self._discard_conn(obj)
+                            else:
+                                with self._wake_lock:
+                                    if len(self._pending) >= MAX_PENDING_CONNS:
+                                        drop = True
+                                    else:
+                                        self._pending.append((obj, deadline, False))
+                                        drop = False
+                                if drop:
+                                    self._discard_conn(obj)
+
+                    # Absorb sockets parked by workers since last tick.
+                    with self._wake_lock:
+                        parked = list(self._newly_parked)
+                        self._newly_parked.clear()
+                    for pconn, pdeadline in parked:
+                        if pdeadline <= now_m or stop.is_set() or own.is_set():
+                            self._discard_conn(pconn)
+                            continue
+                        if not tcp_splice.usable_fileno(pconn):
+                            self._discard_conn(pconn)
+                            continue
+                        try:
+                            sel.register(pconn, selectors.EVENT_READ)
+                            idle_map[pconn] = pdeadline
+                        except (OSError, ValueError):
+                            self._discard_conn(pconn)
+
+                    # Expire timed-out idle connections.
+                    if idle_map:
+                        expired = [c for c, dl in idle_map.items() if dl <= now_m]
+                        for c in expired:
+                            idle_map.pop(c, None)
+                            try:
+                                sel.unregister(c)
+                            except (OSError, ValueError, KeyError):
+                                pass
+                            self._discard_conn(c)
+
+                    # Reap finished workers and promote bounded pending queue.
+                    workers = [t for t in workers if t.is_alive()]
+                    while len(workers) < MAX_WORKERS:
+                        with self._wake_lock:
+                            if not self._pending:
+                                break
+                            pconn, pdeadline, needs_hello = self._pending.popleft()
+                        if pdeadline <= now_m:
+                            self._discard_conn(pconn)
+                            continue
+                        self._spawn_worker(
+                            workers,
+                            pconn,
+                            send_hello=needs_hello,
+                            deadline=pdeadline,
+                        )
+
+                    if not sock_ready:
                         continue
                     try:
                         conn, _addr = sock.accept()
@@ -525,27 +682,26 @@ class NetapiServer:
                         continue
                     # Reap finished workers after accept() so idle sleep does not pin slots.
                     workers = [t for t in workers if t.is_alive()]
-                    if len(workers) >= MAX_WORKERS:
-                        _close_quietly(conn)
-                        continue
+                    deadline = time.monotonic() + self.idle_timeout
                     with self._wake_lock:
                         if not self._serving or own.is_set() or stop.is_set():
                             _close_quietly(conn)
                             break
+                        if len(self._conns) >= MAX_CONNS:
+                            _close_quietly(conn)
+                            continue
                         self._conns.add(conn)
-                    t = threading.Thread(
-                        target=self._handle_safe,
-                        args=(conn,),
-                        daemon=True,
-                    )
-                    workers.append(t)
-                    try:
-                        t.start()
-                    except RuntimeError:
-                        workers.pop()
+                    if len(workers) < MAX_WORKERS:
+                        self._spawn_worker(workers, conn, send_hello=True, deadline=deadline)
+                    else:
                         with self._wake_lock:
-                            self._conns.discard(conn)
-                        _close_quietly(conn)
+                            if len(self._pending) >= MAX_PENDING_CONNS:
+                                drop = True
+                            else:
+                                self._pending.append((conn, deadline, True))
+                                drop = False
+                        if drop:
+                            self._discard_conn(conn)
         except (OSError, ValueError):
             pass  # listener closed under us
         finally:
@@ -555,6 +711,9 @@ class NetapiServer:
                 self._wake = None
                 conns = list(self._conns)
                 self._conns.clear()
+                self._newly_parked.clear()
+                self._pending.clear()
+                self._resume_conns.clear()
             for c in conns:
                 _close_quietly(c)
             _close_quietly(self._sock)
@@ -568,38 +727,90 @@ class NetapiServer:
         with self._wake_lock:
             if not self._serving or self._stop.is_set() or (eff_stop is not None and eff_stop.is_set()):
                 self._conns.discard(conn)
+                self._resume_conns.pop(conn, None)
                 _close_quietly(conn)
                 return
             self._conns.add(conn)
+            resume_dl = self._resume_conns.pop(conn, None)
+            wake = self._wake
+        parked = False
         try:
-            self.handle(conn, eff_stop)
+            parked = bool(
+                self.handle(
+                    conn,
+                    eff_stop,
+                    _send_hello=(resume_dl is None),
+                    _idle_deadline=resume_dl,
+                    _allow_park=True,
+                )
+            )
         except Exception:
             pass
         finally:
-            with self._wake_lock:
-                self._conns.discard(conn)
-            _close_quietly(conn)
+            if not parked:
+                with self._wake_lock:
+                    self._conns.discard(conn)
+                _close_quietly(conn)
+            if wake is not None:
+                wake.poke()
 
-    def handle(self, conn, stop: threading.Event | None = None) -> None:
-        """One accepted client. HELLO first, then LOOKUP/INVOKE until drop."""
-        if self._stop.is_set() or (stop is not None and stop.is_set()):
-            return
+    def _is_readable_now(self, conn) -> bool:
         try:
-            tcp_splice.tune_socket(conn, keepalive=False, nodelay=True)
-            conn.settimeout(self.timeout)
-            if self._stop.is_set() or (stop is not None and stop.is_set()):
-                return
-            conn.sendall(self._hello_frame)
+            r, _, _ = select.select([conn], [], [], 0.0)
+            return bool(r)
+        except (OSError, ValueError):
+            return True
+
+    def handle(
+        self,
+        conn,
+        stop: threading.Event | None = None,
+        *,
+        _send_hello: bool = True,
+        _idle_deadline: float | None = None,
+        _allow_park: bool = False,
+    ) -> bool:
+        """One accepted client. HELLO first, then LOOKUP/INVOKE until drop.
+
+        Returns True when the idle socket was parked back into the selector loop.
+        """
+        if self._stop.is_set() or (stop is not None and stop.is_set()):
+            return False
+        idle_deadline = (
+            _idle_deadline
+            if _idle_deadline is not None
+            else (time.monotonic() + self.idle_timeout)
+        )
+        try:
+            if _send_hello:
+                tcp_splice.tune_socket(conn, keepalive=False, nodelay=True)
+                conn.settimeout(min(self.read_timeout, max(0.01, idle_deadline - time.monotonic())))
+                if self._stop.is_set() or (stop is not None and stop.is_set()):
+                    return False
+                conn.sendall(self._hello_frame)
             while not self._stop.is_set() and (stop is None or not stop.is_set()):
-                msg = read_message(conn, max_blob=MAX_BLOB)
+                if _allow_park and not self._is_readable_now(conn):
+                    rem = idle_deadline - time.monotonic()
+                    if rem <= 0:
+                        return False
+                    if self._park_conn(conn, idle_deadline):
+                        return True
+                rem = idle_deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                msg = read_message(
+                    conn, max_blob=MAX_BLOB, timeout=min(self.read_timeout, rem)
+                )
                 if msg is None:
-                    return
+                    return False
+                idle_deadline = time.monotonic() + self.idle_timeout
                 if msg.type == MSG_LOOKUP:
                     self._on_lookup(conn, msg)
                 elif msg.type == MSG_INVOKE:
                     self._on_invoke(conn, msg)
         except (OSError, ValueError, TimeoutError):
-            return
+            return False
+        return False
 
     def _on_lookup(self, conn, msg: UbusMessage) -> None:
         path = msg.path()
@@ -612,9 +823,37 @@ class NetapiServer:
         )
 
     def _on_invoke(self, conn, msg: UbusMessage) -> None:
+        obj_id = msg.obj_id()
+        peer = msg.peer or obj_id or self.obj_id
+        if obj_id != self.obj_id:
+            conn.sendall(
+                encode_msg_with_blob(MSG_STATUS, msg.seq, peer, self._status_not_found_blob)
+            )
+            return
+        if msg.method() != NETAPI_METHOD_INIT:
+            conn.sendall(
+                encode_msg_with_blob(
+                    MSG_STATUS, msg.seq, peer, self._status_method_not_found_blob
+                )
+            )
+            return
+        raw_data_attr = msg.attr(UBUS_ATTR_DATA)
+        if raw_data_attr is not None and len(raw_data_attr) > MAX_INVOKE_DATA_LEN + 64:
+            conn.sendall(
+                encode_msg_with_blob(
+                    MSG_STATUS, msg.seq, peer, self._status_invalid_arg_blob
+                )
+            )
+            return
         data = msg.invoke_data()
+        if len(data) > MAX_INVOKE_DATA_LEN:
+            conn.sendall(
+                encode_msg_with_blob(
+                    MSG_STATUS, msg.seq, peer, self._status_invalid_arg_blob
+                )
+            )
+            return
         body_blob = self._invoke_quire_blob if is_whc_quire(data) else self._invoke_empty_blob
-        peer = msg.peer or self.obj_id
         conn.sendall(
             encode_msg_with_blob(MSG_DATA, msg.seq, peer, body_blob)
             + encode_msg_with_blob(MSG_STATUS, msg.seq, peer, self._invoke_status_blob)

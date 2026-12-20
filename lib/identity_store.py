@@ -225,10 +225,87 @@ def is_production_did(did) -> bool:
     return bool(did) and did == _norm_did(production_did())
 
 
-def is_production_host(host) -> bool:
-    """Return True when ``host`` resolves to ``production_host()``."""
-    host = _norm_host(_text(host) if not isinstance(host, str) else host)
-    return bool(host) and host == _norm_host(production_host())
+def _prod_host_norm() -> str:
+    return _norm_host(production_host())
+
+
+def matches_production_ip(addr) -> bool:
+    """Return True when IP address literal ``addr`` matches ``production_host()``."""
+    norm = _norm_host(_text(addr) if not isinstance(addr, str) else addr)
+    return bool(norm) and norm == _prod_host_norm()
+
+
+def resolve_host_is_production(
+    host,
+    port: int = 0,
+    *,
+    timeout: float = 2.0,
+) -> bool:
+    """Resolve ``host`` within ``timeout`` seconds and check all IPs against ``production_host()``.
+
+    Returns True if the literal itself or any resolved IP matches the
+    configured production host (including IPv4-mapped IPv6 addresses).
+    Raises ``TimeoutError`` if DNS resolution exceeds ``timeout``.
+    """
+    raw = _text(host) if not isinstance(host, str) else host
+    norm = _norm_host(raw)
+    if not norm:
+        return False
+    target = _prod_host_norm()
+    if norm == target:
+        return True
+    try:
+        ipaddress.ip_address(norm)
+        return False
+    except ValueError:
+        pass
+    import socket
+    import threading
+
+    done = threading.Event()
+    result: dict = {}
+
+    def _lookup() -> None:
+        try:
+            result["infos"] = socket.getaddrinfo(norm, port, 0, socket.SOCK_STREAM)
+        except BaseException as exc:
+            result["err"] = exc
+        finally:
+            done.set()
+
+    t = threading.Thread(target=_lookup, daemon=True)
+    t.start()
+    if not done.wait(max(0.01, float(timeout))):
+        raise TimeoutError(f"DNS lookup timed out while checking {norm!r}")
+    if "err" in result:
+        err = result["err"]
+        if isinstance(err, OSError):
+            raise err
+        raise RuntimeError(f"DNS lookup failed while checking {norm!r}") from err
+    for info in result.get("infos") or ():
+        sockaddr = info[4] if len(info) >= 5 else None
+        if not sockaddr:
+            continue
+        if _norm_host(sockaddr[0]) == target:
+            return True
+    return False
+
+
+def is_production_host(host, *, resolve: bool = False, timeout: float = 2.0) -> bool:
+    """Return True when ``host`` matches ``production_host()``.
+
+    By default compares canonicalized literals/spellings without DNS traffic.
+    Pass ``resolve=True`` to also resolve hostnames (bounded by ``timeout``)
+    and check every returned address against ``production_host()``.
+    """
+    norm = _norm_host(_text(host) if not isinstance(host, str) else host)
+    if not norm:
+        return False
+    if norm == _prod_host_norm():
+        return True
+    if resolve:
+        return resolve_host_is_production(norm, timeout=timeout)
+    return False
 
 
 def _norm_mac(mac: str) -> str:

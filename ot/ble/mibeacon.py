@@ -186,10 +186,11 @@ def parse_mibeacon(raw: bytes, rssi: int = -70, fallback_mac: str = "") -> MiBea
             if pos + 2 > rlen:
                 return None
             pos += 2
-        if version >= 4 and (cap & 0x20):
-            if pos + 2 > rlen:
+        if cap & 0x20:
+            io_len = 2 if version >= 4 else 1
+            if pos + io_len > rlen:
                 return None
-            pos += 2
+            pos += io_len
 
     registered = bool(fctrl & 0x0100)
     end = rlen
@@ -202,7 +203,10 @@ def parse_mibeacon(raw: bytes, rssi: int = -70, fallback_mac: str = "") -> MiBea
         end -= 2
         pb_type = mesh_info & 0x0003
         mesh_ver = (mesh_info >> 4) & 0x000F
-        is_unprov = (not registered) and (mesh_info & 0xFFFC) == 0
+        is_unprov = (not registered) and (
+            (mesh_info & 0xFFFC) == 0
+            or (not is_encrypted and ((mesh_info >> 2) & 0x03) == 0)
+        )
 
     rval = int(rssi)
     if rval >= 0 or rval < -127:

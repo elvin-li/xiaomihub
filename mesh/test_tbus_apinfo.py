@@ -559,5 +559,38 @@ class SocketpairTests(unittest.TestCase):
         self.assertEqual(wait_spy.call_count, 1)
 
 
+    def test_run_loop_keeps_injected_socket_across_iterations(self):
+        client, server = self._pair()
+        server.sendall(encode_hello(TRAFFICD_PEER))
+        stop = threading.Event()
+        frames = []
+
+        def reader():
+            for _ in range(2):
+                frames.append(read_message(server))
+            stop.set()
+
+        rt = threading.Thread(target=reader, daemon=True)
+        rt.start()
+        with patch("mesh.tbus_apinfo.connect_target", side_effect=_no_network) as ct:
+            with patch("socket.create_connection", side_effect=_no_network) as conn:
+                with patch("mesh.tbus_apinfo.apinfo_period", return_value=0.05):
+                    rc = run_loop(
+                        stop,
+                        TEST_IDENT,
+                        once=False,
+                        sock=client,
+                        sn="",
+                        bound=False,
+                        did="",
+                    )
+        rt.join(2.0)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(frames), 2)
+        self.assertTrue(all(m.type == MSG_INVOKE for m in frames))
+        ct.assert_not_called()
+        conn.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

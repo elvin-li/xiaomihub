@@ -9,7 +9,6 @@ is not tidiness: `detect()` answers `offline_mode()` before it looks at
 anything else, so with `XH_OFFLINE=1` in the caller's environment this suite
 stops describing the backend at all.
 """
-import base64
 import hashlib
 import os
 import socket
@@ -37,7 +36,9 @@ from mesh.backends.xiaomi_cab import (
     _needs_lookup,
     _recv_frame,
     address_text,
+    cap_listen_target,
     encode_frame,
+    make_auth_req,
     port_digits,
     safe_host,
     safe_port,
@@ -50,10 +51,9 @@ _FAKE_SEED = "a" * 32
 _FAKE_MAC = "02:00:00:00:00:01"
 _FAKE_AUTH_REQUEST = b"A" * 163
 _FAKE_AUTH_REPLY = b"\x01" + b"\x00" * 31
-_FAKE_CAP_ID = b"0123456789abcd\x00\x00"
-_FAKE_CAP_AUTH = (
-    _FAKE_CAP_ID + base64.b64encode(b"P" * 32) + b"\x00" * 84 + b"\x00" * 19
-)
+_FAKE_CAP_ID_TEXT = "0123456789abcd"
+_FAKE_CAP_ID = _FAKE_CAP_ID_TEXT.encode("ascii") + b"\x00\x00"
+_FAKE_CAP_AUTH = make_auth_req(_FAKE_CAP_ID_TEXT, "02:00:00:00:00:02", _FAKE_SEED, cap=True)
 _FAKE_SYNC_REQUEST = b"C" * 512
 _FAKE_SYNC_REPLY = b"\x01" + b"D" * 28 + b"\x00" * 3
 _FAKE_PROFILE = CabHandshakeProfile(
@@ -639,7 +639,7 @@ class SessionTimeoutTests(unittest.TestCase):
             ]
         )
 
-        def fake_recv_frame(_reader, deadline=None):
+        def fake_recv_frame(_reader, deadline=None, **_kw):
             seen["deadline"] = deadline
             return next(replies)
 
@@ -1198,6 +1198,67 @@ class HandshakeCeilingTests(unittest.TestCase):
         self.assertIs(err.exception.__cause__, original)
         self.assertIn("[fd00::1]:19553", str(err.exception))
         self.assertIn("0.5s", str(err.exception))
+
+
+class AuditHardeningTests(unittest.TestCase):
+    def test_hung_dns_is_aborted_at_deadline_without_dialling(self):
+        unblock = threading.Event()
+        self.addCleanup(unblock.set)
+
+        def hung_lookup(*_a, **_k):
+            unblock.wait(5.0)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.51.100.7", 19553))]
+
+        t0 = time.monotonic()
+        with patch(f"{_MOD}.socket.getaddrinfo", side_effect=hung_lookup):
+            with patch(f"{_MOD}.socket.create_connection", side_effect=_no_network) as conn:
+                with self.assertRaises(TimeoutError):
+                    _dial("slow.invalid", 19553, 0.15, "slow.invalid:19553")
+        elapsed = time.monotonic() - t0
+        conn.assert_not_called()
+        self.assertLess(elapsed, 1.0)
+
+    def test_join_enforces_timeout_on_caller_blocking_socket(self):
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        a.settimeout(None)  # blocking socket
+        backend = XiaomiCabBackend(timeout=0.1)
+        t0 = time.monotonic()
+        with patch(f"{_MOD}.lanplane.open_gate", return_value=True):
+            with self.assertRaises(RuntimeError):
+                backend.join(sock=a)
+        elapsed = time.monotonic() - t0
+        self.assertIsNotNone(a.gettimeout())
+        self.assertLessEqual(a.gettimeout(), 0.1)
+        self.assertLess(elapsed, 1.5)
+
+    def test_serve_enforces_timeout_on_caller_blocking_socket(self):
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        a.settimeout(None)  # blocking socket
+        backend = XiaomiCabBackend(timeout=0.1, mac="02:00:00:00:00:02")
+        t0 = time.monotonic()
+        with patch(f"{_MOD}.lanplane.open_gate", return_value=True):
+            with self.assertRaises(RuntimeError):
+                backend.serve(sock=a)
+        elapsed = time.monotonic() - t0
+        self.assertIsNotNone(a.gettimeout())
+        self.assertLessEqual(a.gettimeout(), 0.1)
+        self.assertLess(elapsed, 1.5)
+
+    def test_cap_listen_target_refuses_hostname_resolving_to_production_ip(self):
+        prod_infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.202", 19553))]
+        safe_infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.51.100.9", 19553))]
+        with patch(f"{_MOD}.lanplane.open_gate", return_value=True):
+            with patch(f"{_MOD}.offline_mode", return_value=False):
+                with patch(f"{_MOD}.socket.getaddrinfo", return_value=prod_infos):
+                    with self.assertRaisesRegex(RuntimeError, "production CAP"):
+                        cap_listen_target("alias.example", 19553)
+                with patch(f"{_MOD}.socket.getaddrinfo", return_value=safe_infos):
+                    host, port = cap_listen_target("safe.example", 19553)
+        self.assertEqual((host, port), ("198.51.100.9", 19553))
 
 
 if __name__ == "__main__":

@@ -220,12 +220,47 @@ class GeekUiTests(unittest.TestCase):
                             self.assertEqual(r304.status, 304)
                             self.assertEqual((r304.getheader("Connection") or "").lower(), "keep-alive")
                             c6.request("GET", "/__xh_geek_passcode")
-                            rpc = c6.getresponse()
-                            self.assertEqual(rpc.status, 200)
-                            self.assertEqual(
-                                json.loads(rpc.read().decode()),
-                                {"code": 0, "passcode": "123456"},
+                            rpc_anon = c6.getresponse()
+                            rpc_anon.read()
+                            self.assertEqual(rpc_anon.status, 403)
+
+                            # Anonymous without Origin/CSRF rejected; with CSRF header but no stok -> 401
+                            c6.request("GET", "/__xh_geek_passcode", headers={"X-Requested-With": "xiaomihub-geek"})
+                            rpc_nostok = c6.getresponse()
+                            rpc_nostok.read()
+                            self.assertEqual(rpc_nostok.status, 401)
+
+                            # Cross-origin rejected with 403 even with stok + CSRF
+                            valid_stok = "a" * 32
+                            c6.request(
+                                "GET",
+                                "/__xh_geek_passcode",
+                                headers={
+                                    "Origin": "https://evil.example",
+                                    "X-Requested-With": "xiaomihub-geek",
+                                    "X-Luci-Stok": valid_stok,
+                                },
                             )
+                            rpc_xorig = c6.getresponse()
+                            rpc_xorig.read()
+                            self.assertEqual(rpc_xorig.status, 403)
+
+                            # Authenticated same-origin request with valid LuCI session succeeds
+                            with mock.patch.object(gu, "_verify_luci_session", return_value=True):
+                                c6.request(
+                                    "GET",
+                                    "/__xh_geek_passcode",
+                                    headers={
+                                        "X-Requested-With": "xiaomihub-geek",
+                                        "X-Luci-Stok": valid_stok,
+                                    },
+                                )
+                                rpc = c6.getresponse()
+                                self.assertEqual(rpc.status, 200)
+                                self.assertEqual(
+                                    json.loads(rpc.read().decode()),
+                                    {"code": 0, "passcode": "123456"},
+                                )
                             c6.close()
 
                     # 9. fetch_upstream does not pool connection after corrupt gzip failure
@@ -423,6 +458,36 @@ class GeekUiTests(unittest.TestCase):
                     self.assertEqual(dec_spy.call_count, 2)
                     c3.close()
         finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
+
+    def test_passcode_endpoint_rate_limited(self):
+        srv = gu.GeekServer(("127.0.0.1", 0), gu.GeekHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        try:
+            with gu._PASSCODE_RATE_LOCK:
+                gu._PASSCODE_RATE.clear()
+            with mock.patch.dict(os.environ, {"XH_GEEK_ROLE": "primary"}, clear=False), \
+                    mock.patch.object(gu.ble_config, "load_config", return_value={"geek_auto_login": True}), \
+                    mock.patch.object(gu, "_verify_luci_session", return_value=True), \
+                    mock.patch.object(gu.geek_passcode, "request_geek_passcode", return_value={"code": 0, "passcode": "654321"}):
+                hdrs = {"X-Requested-With": "xiaomihub-geek", "X-Luci-Stok": "c" * 32}
+                statuses = []
+                for _ in range(gu._PASSCODE_RATE_MAX + 1):
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                    c.request("GET", "/__xh_geek_passcode", headers=hdrs)
+                    r = c.getresponse()
+                    r.read()
+                    statuses.append(r.status)
+                    c.close()
+                self.assertEqual(statuses[: gu._PASSCODE_RATE_MAX], [200] * gu._PASSCODE_RATE_MAX)
+                self.assertEqual(statuses[-1], 429)
+        finally:
+            with gu._PASSCODE_RATE_LOCK:
+                gu._PASSCODE_RATE.clear()
             srv.shutdown()
             srv.server_close()
             t.join(timeout=2)

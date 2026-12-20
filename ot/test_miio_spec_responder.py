@@ -139,6 +139,101 @@ class SpecSessionTests(unittest.TestCase):
         self.assertEqual(st_after.st_size, st_before.st_size)
         self.assertEqual(self.session._local_did(), "200000009")
 
+    def test_on_demand_ota_starts_ephemeral_mosquitto_when_sock_not_alive(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            rootfs = Path(td) / "rootfs"
+            (rootfs / "tmp").mkdir(parents=True)
+            spawned: list[list[str]] = []
+
+            class FakeProc:
+                pid = 999999
+                stdout = None
+
+                def __init__(self, cmd, **_kw):
+                    spawned.append(list(cmd))
+
+                def poll(self):
+                    return 0
+
+                def wait(self, timeout=None):
+                    return 0
+
+                def terminate(self):
+                    pass
+
+                def kill(self):
+                    pass
+
+            with (
+                mock.patch.dict(os.environ, {"XH_MIOT_ROOTFS": str(rootfs)}),
+                mock.patch.object(mod, "_unix_sock_alive", return_value=False),
+                mock.patch.object(mod, "_send_ot_rpc"),
+                mock.patch.object(mod.subprocess, "Popen", side_effect=FakeProc),
+                mock.patch.object(mod.time, "sleep"),
+                mock.patch.object(mod.time, "monotonic", side_effect=[0.0, 10.0, 10.0, 10.0, 10.0]),
+            ):
+                # Force failure of miio_ota.sh by returning rc=1? FakeProc returns 0, so also mock centralctl_peer.
+                import centralctl_peer
+
+                with mock.patch.object(centralctl_peer, "write_request", return_value=Path(td) / "req"):
+                    mod._run_on_demand_ota({"id": 7, "method": "miIO.ota_central"}, "127.0.0.1", 54322)
+
+            self.assertTrue(
+                any(cmd[0] == "/usr/sbin/mosquitto" for cmd in spawned),
+                f"expected ephemeral mosquitto to start, got {spawned}",
+            )
+
+    def test_on_demand_ota_deadline_breaks_partial_line_and_releases_lock(self):
+        import subprocess as _sp
+        import sys as _sys
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            rootfs = Path(td) / "rootfs"
+            (rootfs / "tmp").mkdir(parents=True)
+            real_popen = _sp.Popen
+
+            def fake_popen(cmd, **kw):
+                if cmd and cmd[0] == "chroot":
+                    # Emit partial output with NO newline and sleep forever.
+                    return real_popen(
+                        [
+                            _sys.executable,
+                            "-u",
+                            "-c",
+                            "import sys, time; sys.stdout.write('download progress: 10/'); sys.stdout.flush(); time.sleep(60)",
+                        ],
+                        stdout=kw.get("stdout"),
+                        stderr=kw.get("stderr"),
+                        start_new_session=kw.get("start_new_session", False),
+                    )
+                raise AssertionError(f"unexpected popen: {cmd}")
+
+            with (
+                mock.patch.dict(os.environ, {"XH_MIOT_ROOTFS": str(rootfs)}),
+                mock.patch.object(mod, "_unix_sock_alive", return_value=True),
+                mock.patch.object(mod, "_send_ot_rpc"),
+                mock.patch.object(mod.subprocess, "Popen", side_effect=fake_popen),
+            ):
+                mod._run_on_demand_ota({"id": 8, "method": "miIO.ota_central"}, "127.0.0.1", 54322, deadline_s=0.35)
+
+            # Lock must be released after timeout.
+            self.assertTrue(mod._OTA_LOCK.acquire(blocking=False))
+            mod._OTA_LOCK.release()
+
+    def test_oversized_single_json_and_params_rejected(self):
+        oversized = b'{"id":1,"method":"get_properties","pad":"' + (b"a" * (mod._MAX_LINE + 64)) + b'"}'
+        with self.assertRaises(ValueError):
+            mod._extract_objects(oversized)
+        too_many_params = {
+            "id": 9,
+            "method": "get_properties",
+            "params": [{"did": "200000002", "siid": 2, "piid": 1} for _ in range(mod._MAX_PARAMS + 1)],
+        }
+        self.assertIsNone(self.session.reply_for(too_many_params))
+
 
 if __name__ == "__main__":
     unittest.main()

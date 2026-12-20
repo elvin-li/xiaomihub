@@ -726,6 +726,81 @@ class ModeDetachAndRelayTests(unittest.TestCase):
         self.assertEqual(calls[0]["props"], [{"siid": 2, "piid": 1, "value": True}])
         self.assertEqual(calls[1]["events"], [{"siid": 4, "eiid": 1, "arguments": [{"piid": 1, "value": 9}]}])
 
+    def test_link12_primary_local_outbound_does_not_double_forward_to_unihome_link(self) -> None:
+        hk = _SocketPairBroker(bg.BleGatewayState(local_did="300000010"))
+        try:
+            hk.complete_handshake()
+            br = hk.bridge
+            br._apply_role(1, 10.0, 1700000010)
+            hk.drain_client()
+            with mock.patch.object(mbb, "_forward_mips_to_unihome_link") as mock_fwd:
+                br.forward_outbound_rpcs(
+                    [{"id": 1, "method": "event_occured", "params": {"did": "200001234", "siid": 4, "eiid": 1}}],
+                    11.0,
+                    1700000011,
+                )
+            mock_fwd.assert_not_called()
+            pkts = hk.drain_client()
+            self.assertTrue(any(t == "local/bt/devMsg" for _, t, _ in pkts))
+        finally:
+            hk.close()
+
+    def test_link13_and_14_remote_ble_event_and_true_protocol(self) -> None:
+        beacons: list[dict] = []
+        props_calls: list[dict] = []
+
+        class _FakeSrv:
+            def publish_mibeacon(self, *, did, pdid, rssi, objs):
+                beacons.append({"did": did, "pdid": pdid, "rssi": rssi, "objs": objs})
+
+            def publish_mips_props(self, *, did, props, events=None, protocol=""):
+                props_calls.append({"did": did, "props": props, "events": events, "protocol": protocol})
+
+        hk = _SocketPairBroker(bg.BleGatewayState(local_did="300000011"))
+        try:
+            hk.complete_handshake()
+            br = hk.bridge
+            br._apply_role(1, 10.0, 1700000010)
+            with mock.patch.object(mbb.unihome_link, "server", return_value=_FakeSrv()):
+                # Remote _async.ble_event reaches publish_mibeacon
+                m_ble = mbb.MipsMessage(
+                    version="remote_gw_1",
+                    msg_id=101,
+                    reply_topic="",
+                    payload=json.dumps({
+                        "id": 101,
+                        "method": "_async.ble_event",
+                        "params": {
+                            "dev": {"did": "blt.3.rem1", "pdid": 1371},
+                            "rssi": -55,
+                            "evt": [{"eid": 0x1004, "edata": "d700"}],
+                        },
+                    }).encode("utf-8"),
+                )
+                br._handle_primary_bt_rpc(m_ble, 11.0, 1700000011, [])
+                self.assertEqual(len(beacons), 1)
+                self.assertEqual(beacons[0]["did"], "blt.3.rem1")
+                self.assertEqual(beacons[0]["pdid"], 1371)
+                self.assertEqual(beacons[0]["objs"], [(0x1004, b"\xd7\x00")])
+
+                # Remote mesh event gets protocol="mesh" (not "mips") so clear_mesh_devices() cleans it
+                br._remote_devs["remote_gw_1"] = {"200009999": (16, -60, 11)}
+                m_ev = mbb.MipsMessage(
+                    version="remote_gw_1",
+                    msg_id=102,
+                    reply_topic="",
+                    payload=json.dumps({
+                        "id": 102,
+                        "method": "event_occured",
+                        "params": {"did": "200009999", "siid": 4, "eiid": 1, "arguments": []},
+                    }).encode("utf-8"),
+                )
+                br._handle_primary_bt_rpc(m_ev, 11.0, 1700000011, [])
+                self.assertEqual(len(props_calls), 1)
+                self.assertEqual(props_calls[0]["protocol"], "mesh")
+        finally:
+            hk.close()
+
 
 if __name__ == "__main__":
     unittest.main()

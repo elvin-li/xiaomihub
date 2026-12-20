@@ -195,6 +195,14 @@ def parse_packet(buf: bytes) -> tuple[list[tuple[str, int]], list[tuple[str, int
         return [], []
 
 
+_MIN_MDNS_TTL_S = 15.0
+_MAX_MDNS_TTL_S = 300.0
+
+
+def _clamp_ttl(ttl: int) -> float:
+    return min(_MAX_MDNS_TTL_S, max(_MIN_MDNS_TTL_S, float(ttl)))
+
+
 class NegotiatorState:
     """In-memory mDNS cache for `_miot-central._tcp.local.` peers."""
 
@@ -207,8 +215,20 @@ class NegotiatorState:
         self._ips: dict[str, tuple[str, float]] = {}  # host_lower -> (ip, exp)
         self._inst_a_ip: dict[str, tuple[str, float]] = {}  # inst -> (pkt TYPE_A ip, exp)
         self._inst_ip: dict[str, tuple[str, float]] = {}  # inst -> (sender_ip, exp)
+        self._srv_src: dict[str, tuple[str, float]] = {}  # inst -> (sender_ip, exp)
+        self._txt_src: dict[str, tuple[str, float]] = {}  # inst -> (sender_ip, exp)
         self._seen_inst: dict[str, float] = {}  # inst -> exp
         self._heard: dict[str, float] = {}  # inst -> when a record for it last arrived
+
+    def _same_src_allowed(self, inst: str, valid_src: str, now: float) -> bool:
+        """Return True if ``valid_src`` matches the active peer source (or none is pinned)."""
+        if not valid_src:
+            return True
+        for table in (self._srv_src, self._txt_src, self._inst_ip):
+            cur = table.get(inst)
+            if cur is not None and cur[1] > now and cur[0] != valid_src:
+                return False
+        return True
 
     def ingest_records(
         self,
@@ -222,29 +242,43 @@ class NegotiatorState:
         svc_suffix = "." + CENTRAL_SERVICE
         valid_src = src_ip if (src_ip and mdns_common._valid_lan_ip(src_ip, self.self_ip)) else ""
         pkt_a: dict[str, tuple[str, float]] = {}
+        pkt_srv_insts: set[str] = set()
+        pkt_txt_insts: set[str] = set()
         for name, rtype, ttl, rdata in records:
             if rtype == TYPE_A and len(rdata) == 4:
                 lname = name.lower()
                 if ttl == 0:
-                    self._ips.pop(lname, None)
+                    if not valid_src:
+                        self._ips.pop(lname, None)
+                    else:
+                        cur = self._ips.get(lname)
+                        if cur is not None and cur[0] == valid_src:
+                            self._ips.pop(lname, None)
                 else:
-                    exp = now + max(15.0, float(ttl))
+                    exp = now + _clamp_ttl(ttl)
                     with contextlib.suppress(OSError):
                         ip = socket.inet_ntoa(rdata)
-                        if mdns_common._valid_lan_ip(ip) and (len(self._ips) < _MAX_PEERS or lname in self._ips):
+                        if not mdns_common._valid_lan_ip(ip):
+                            continue
+                        # Always record same-packet TYPE_A for SRV/TXT/A correlation;
+                        # only update the shared hostname cache when sender matches IP.
+                        pkt_a[lname] = (ip, exp)
+                        if (not valid_src or ip == valid_src) and (len(self._ips) < _MAX_PEERS or lname in self._ips):
                             self._ips[lname] = (ip, exp)
-                            pkt_a[lname] = (ip, exp)
         for name, rtype, ttl, rdata in records:
             lname = name.lower()
-            exp = now + max(15.0, float(ttl)) if ttl > 0 else now
+            exp = now + _clamp_ttl(ttl) if ttl > 0 else now
             if rtype == TYPE_PTR and lname == CENTRAL_SERVICE:
                 full = rdata.decode("utf-8", "replace").rstrip(".")
                 if full.lower().endswith(svc_suffix):
                     inst = full[: -len(svc_suffix)].lower()
                     if inst and inst != self.own_inst:
                         if ttl == 0:
-                            self._drop_instance(inst)
+                            if self._same_src_allowed(inst, valid_src, now):
+                                self._drop_instance(inst)
                         else:
+                            if not self._same_src_allowed(inst, valid_src, now):
+                                continue
                             self._note_heard(inst, now)
                             if len(self._seen_inst) < _MAX_PEERS or inst in self._seen_inst:
                                 self._seen_inst[inst] = exp
@@ -258,38 +292,56 @@ class NegotiatorState:
                 inst = lname[: -len(svc_suffix)]
                 if inst and inst != self.own_inst and len(rdata) >= 2:
                     if ttl == 0:
-                        self._drop_instance(inst)
+                        if self._same_src_allowed(inst, valid_src, now):
+                            self._drop_instance(inst)
                     else:
-                        self._note_heard(inst, now)
+                        if not self._same_src_allowed(inst, valid_src, now):
+                            continue
                         port = struct.unpack("!H", rdata[:2])[0]
                         host = rdata[2:].decode("utf-8", "replace").rstrip(".")
                         hkey = host.lower()
                         if port > 0 and host and (len(self._srv) < _MAX_PEERS or inst in self._srv):
+                            self._note_heard(inst, now)
                             self._srv[inst] = (host, port, exp)
                             self._seen_inst[inst] = exp
+                            pkt_srv_insts.add(inst)
+                            if valid_src:
+                                self._srv_src[inst] = (valid_src, exp)
+                                self._inst_ip[inst] = (valid_src, exp)
                             if hkey in pkt_a and (len(self._inst_a_ip) < _MAX_PEERS or inst in self._inst_a_ip):
                                 self._inst_a_ip[inst] = pkt_a[hkey]
-                            if valid_src and (len(self._inst_ip) < _MAX_PEERS or inst in self._inst_ip):
-                                self._inst_ip[inst] = (valid_src, exp)
                             if hkey not in self._ips:
                                 followups.append((host, TYPE_A))
             elif rtype == TYPE_TXT and lname.endswith(svc_suffix):
                 inst = lname[: -len(svc_suffix)]
                 if inst and inst != self.own_inst:
                     if ttl == 0:
-                        self._txt.pop(inst, None)
+                        if self._same_src_allowed(inst, valid_src, now):
+                            self._txt.pop(inst, None)
+                            self._txt_src.pop(inst, None)
                     else:
-                        self._note_heard(inst, now)
+                        if not self._same_src_allowed(inst, valid_src, now):
+                            continue
                         prof = parse_txt_profile(rdata)
                         if prof and (len(self._txt) < _MAX_PEERS or inst in self._txt):
+                            self._note_heard(inst, now)
                             self._txt[inst] = (prof, exp)
-                            if valid_src and (len(self._inst_ip) < _MAX_PEERS or inst in self._inst_ip):
+                            pkt_txt_insts.add(inst)
+                            if valid_src:
+                                self._txt_src[inst] = (valid_src, exp)
                                 self._inst_ip[inst] = (valid_src, exp)
                             srv_entry = self._srv.get(inst)
                             if srv_entry is not None:
                                 hkey = srv_entry[0].lower()
                                 if hkey in pkt_a and (len(self._inst_a_ip) < _MAX_PEERS or inst in self._inst_a_ip):
                                     self._inst_a_ip[inst] = pkt_a[hkey]
+        # Ensure SRV/TXT/A correlation when an instance arrived with A in the same packet
+        for inst in pkt_srv_insts & pkt_txt_insts:
+            srv_entry = self._srv.get(inst)
+            if srv_entry is not None:
+                hkey = srv_entry[0].lower()
+                if hkey in pkt_a and (len(self._inst_a_ip) < _MAX_PEERS or inst in self._inst_a_ip):
+                    self._inst_a_ip[inst] = pkt_a[hkey]
         self.prune(now)
         return followups
 
@@ -311,9 +363,20 @@ class NegotiatorState:
         self._txt.pop(inst, None)
         self._inst_a_ip.pop(inst, None)
         self._inst_ip.pop(inst, None)
+        self._srv_src.pop(inst, None)
+        self._txt_src.pop(inst, None)
 
     def prune(self, now: float) -> None:
-        for table in (self._seen_inst, self._srv, self._txt, self._ips, self._inst_a_ip, self._inst_ip):
+        for table in (
+            self._seen_inst,
+            self._srv,
+            self._txt,
+            self._ips,
+            self._inst_a_ip,
+            self._inst_ip,
+            self._srv_src,
+            self._txt_src,
+        ):
             expired = [k for k, v in table.items() if (v if isinstance(v, float) else v[-1]) <= now]
             for k in expired:
                 table.pop(k, None)
@@ -324,8 +387,16 @@ class NegotiatorState:
         out: dict[str, mdns_common.PeerHub] = {}
         for inst, (host, port, _) in self._srv.items():
             txt_entry = self._txt.get(inst)
-            ip_entry = self._inst_a_ip.get(inst) or self._ips.get(host.lower()) or self._inst_ip.get(inst)
-            if txt_entry is None or ip_entry is None:
+            if txt_entry is None:
+                continue
+            srv_src = self._srv_src.get(inst)
+            txt_src = self._txt_src.get(inst)
+            if srv_src is not None and txt_src is not None and srv_src[0] != txt_src[0]:
+                continue
+            ip_entry = self._inst_a_ip.get(inst) or self._inst_ip.get(inst)
+            if ip_entry is None:
+                continue
+            if srv_src is not None and self._inst_a_ip.get(inst) is None and ip_entry[0] != srv_src[0]:
                 continue
             parsed = mdns_common.parse_profile_blob(txt_entry[0])
             if parsed is None:
@@ -493,8 +564,18 @@ def _detect_lan_ip() -> str:
         return ""
 
 
-def serve_forever(stop: threading.Event | None = None) -> int:
-    """Run the Linux mDNS negotiator + optional MiWiFi responder until `stop` is set."""
+def serve_forever(
+    stop: threading.Event | None = None,
+    *,
+    verify_primary_mtls=None,
+) -> int:
+    """Run the Linux mDNS negotiator + optional MiWiFi responder until `stop` is set.
+
+    mDNS is discovery-only. Pass ``verify_primary_mtls(peer) -> bool`` to verify
+    the candidate primary's mTLS certificate UID/DID against local CA before
+    updating ``live-primary.*``; on failure the previously authenticated primary
+    is retained.
+    """
     evt = stop if stop is not None else _CLOSE_EVT
     offline = mdns_common.offline_env()
     if offline:
@@ -611,20 +692,39 @@ def serve_forever(stop: threading.Event | None = None) -> int:
         force_flush: bool = False,
     ) -> None:
         nonlocal own_mid, last_written, last_peers_sig, last_seen_ts
-        learned = mdns_common.learn_family_mid(cur_peers, own_mid, prod_did)
+        learned = mdns_common.learn_family_mid(cur_peers, own_mid, prod_did, prod_host=prod_host)
         if learned != own_mid:
             own_mid = learned
             state.own_mid = learned
-        primary = mdns_common.select_primary(cur_peers, own_mid, own_inst, bind_ip)
+        primary = mdns_common.select_primary(
+            cur_peers,
+            own_mid,
+            own_inst,
+            bind_ip,
+            prod_did=prod_did,
+            prod_host=prod_host,
+        )
         cur_sig = _peers_sig(cur_peers)
         if primary is not None:
+            key = (primary.ip, primary.port, primary.did, primary.priority_str)
+            if key != last_written and verify_primary_mtls is not None:
+                try:
+                    verified = bool(verify_primary_mtls(primary))
+                except Exception as exc:
+                    log(f"mTLS verification failed for candidate {primary.ip}:{primary.port}: {type(exc).__name__}")
+                    verified = False
+                if not verified:
+                    log(f"rejecting unverified mDNS primary {primary.ip}:{primary.port} did={primary.did}")
+                    return
             grace.note_winner()
             grace.reset()
             if cur_sig != last_peers_sig:
                 last_peers_sig = cur_sig
                 mdns_common.write_live_peers(root, cur_peers)
-            key = (primary.ip, primary.port, primary.did, primary.priority_str)
             if key != last_written:
+                if prod_did and prod_host and primary.did == prod_did and primary.ip != prod_host:
+                    log(f"rejecting spoofed production DID {primary.did} from {primary.ip}")
+                    return
                 _write_negotiated(root, primary, prod_host)
                 last_written = key
                 if prod_host and primary.ip == prod_host:

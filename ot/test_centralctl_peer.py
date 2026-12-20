@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import stat
 import tempfile
 import threading
 import time
@@ -11,6 +12,7 @@ import unittest
 from pathlib import Path
 
 from ot import centralctl_peer as peer
+from ot.ota import apply as ota_apply
 
 LIVE_FRAME = (
     b'{"method":"update","params":{"package":"/data/ota_package.tar.xz"}}\x00'
@@ -67,12 +69,17 @@ class PeerHandleTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.external = Path(self.tmp.name) / "external"
-        self.external.mkdir()
+        self.data = Path(self.tmp.name) / "data"
+        self.external = self.data / "external"
+        self.external.mkdir(parents=True)
+        (self.data / "ota_package.tar.xz").write_bytes(b"signed-pkg-bytes")
+        (self.data / "p.tar.xz").write_bytes(b"p-pkg-bytes")
+        (self.data / "second.tar.xz").write_bytes(b"second-pkg-bytes")
         self._saved = {
-            key: os.environ.get(key) for key in ("EXTERNAL_DIR", "CENTRALCTL_SOCK")
+            key: os.environ.get(key) for key in ("EXTERNAL_DIR", "CENTRALCTL_SOCK", "XH_DATA_DIR")
         }
         os.environ["EXTERNAL_DIR"] = str(self.external)
+        os.environ["XH_DATA_DIR"] = str(self.data)
         os.environ.pop("CENTRALCTL_SOCK", None)
 
     def tearDown(self):
@@ -91,9 +98,23 @@ class PeerHandleTests(unittest.TestCase):
         self.assertEqual(action, "update")
         path = self.external / "ota-apply.request"
         body = json.loads(path.read_text(encoding="utf-8"))
-        self.assertEqual(set(body), {"package", "ts"})
+        self.assertEqual(
+            set(body),
+            {"package", "canonical_path", "size", "sha256", "nonce", "ts", "signer", "hmac"},
+        )
         self.assertEqual(body["package"], "/data/ota_package.tar.xz")
         self.assertIsInstance(body["ts"], int)
+        self.assertEqual(stat.S_IMODE(path.lstat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.external.lstat().st_mode), 0o700)
+        ok, reason = ota_apply.verify_receipt_envelope(body, self.external)
+        self.assertTrue(ok, reason)
+
+    def test_update_refuses_missing_package_without_signing(self):
+        action = peer.handle_message(
+            {"method": "update", "params": {"package": "/data/nonexistent.tar.xz"}}
+        )
+        self.assertEqual(action, "ignore")
+        self.assertFalse((self.external / "ota-apply.request").exists())
 
     def test_update_without_string_package_is_ignored(self):
         for params in (None, {}, {"package": 1}, {"package": ""}, {"package": None}):
@@ -108,7 +129,7 @@ class PeerHandleTests(unittest.TestCase):
         canary = self.external / "keep-me"
         canary.write_text("stay\n", encoding="utf-8")
         data = Path(self.tmp.name) / "data"
-        data.mkdir()
+        data.mkdir(exist_ok=True)
         marker = data / "device.dat"
         marker.write_text("keep\n", encoding="utf-8")
         for method in ("restore", "reconfig"):
@@ -127,13 +148,18 @@ class PeerSocketTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.external = Path(self.tmp.name) / "external"
-        self.external.mkdir()
+        self.data = Path(self.tmp.name) / "data"
+        self.external = self.data / "external"
+        self.external.mkdir(parents=True)
+        (self.data / "ota_package.tar.xz").write_bytes(b"live-pkg")
+        (self.data / "p.tar.xz").write_bytes(b"p-pkg")
+        (self.data / "second.tar.xz").write_bytes(b"second-pkg")
         self.sock = str(Path(self.tmp.name) / "centralCtl.sock")
         self._saved = {
-            key: os.environ.get(key) for key in ("EXTERNAL_DIR", "CENTRALCTL_SOCK")
+            key: os.environ.get(key) for key in ("EXTERNAL_DIR", "CENTRALCTL_SOCK", "XH_DATA_DIR")
         }
         os.environ["EXTERNAL_DIR"] = str(self.external)
+        os.environ["XH_DATA_DIR"] = str(self.data)
         os.environ["CENTRALCTL_SOCK"] = self.sock
         peer._SHUTDOWN.clear()
 

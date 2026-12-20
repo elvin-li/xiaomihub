@@ -22,8 +22,9 @@ import central_secondary as cs  # noqa: E402
 
 
 class _FakeTLSSocket:
-    def __init__(self, sock: socket.socket):
+    def __init__(self, sock: socket.socket, uid: str = "200000002"):
         self._s = sock
+        self._uid = uid
 
     def settimeout(self, t):
         self._s.settimeout(t)
@@ -34,6 +35,9 @@ class _FakeTLSSocket:
     def recv(self, n: int) -> bytes:
         return self._s.recv(n)
 
+    def getpeercert(self):
+        return {"subject": ((("commonName", f"mips.{self._uid}.0123456789abcdef0123456789abcdef01234567.14"),),)}
+
     def version(self) -> str:
         return "TLSv1.3"
 
@@ -42,8 +46,11 @@ class _FakeTLSSocket:
 
 
 class _FakeSSLContext:
+    def __init__(self, peer_uid: str = "200000002"):
+        self._peer_uid = peer_uid
+
     def wrap_socket(self, sock: socket.socket, server_hostname=None):
-        return _FakeTLSSocket(sock)
+        return _FakeTLSSocket(sock, uid=self._peer_uid)
 
 
 class CentralSecondaryTests(unittest.TestCase):
@@ -148,7 +155,7 @@ class CentralSecondaryTests(unittest.TestCase):
             root = Path(td)
             cs.run_session(
                 "127.0.0.1", port, "200000002", _FakeSSLContext(), stop,
-                root=root, ping_interval=0.05,
+                root=root, expected_uid="200000002", ping_interval=0.05,
             )
         t.join(timeout=3.0)
         self.assertGreaterEqual(len(seen), 4)
@@ -214,7 +221,7 @@ class CentralSecondaryTests(unittest.TestCase):
                 mock.patch.object(cs, "resolve_did", return_value="200000002"),
                 mock.patch.object(cs, "resolve_primary_endpoint", return_value=("192.0.2.10", 18883)),
                 mock.patch.object(cs, "make_ssl_context", return_value=object()),
-                mock.patch.object(cs, "_own_cert_uid", return_value=""),
+                mock.patch.object(cs, "_own_cert_uid", return_value="200000002"),
                 mock.patch.object(cs, "run_session", side_effect=_fake_run_session),
             ):
                 cs.serve_forever(stop, root=root)
@@ -277,7 +284,7 @@ class CentralSecondaryTests(unittest.TestCase):
                 mock.patch.object(cs, "resolve_did", return_value="200000002"),
                 mock.patch.object(cs, "resolve_primary_endpoint", return_value=("192.0.2.10", 18883)),
                 mock.patch.object(cs, "make_ssl_context", side_effect=_fake_make_ctx),
-                mock.patch.object(cs, "_own_cert_uid", return_value=""),
+                mock.patch.object(cs, "_own_cert_uid", return_value="200000002"),
                 mock.patch.object(cs, "run_session", side_effect=_fake_run_session),
                 mock.patch.object(Path, "stat", _fake_stat),
             ):
@@ -386,11 +393,17 @@ class CentralSecondaryTests(unittest.TestCase):
                 def version(self) -> str:
                     return "TLSv1.3"
 
+                def getpeercert(self):
+                    return {"subject": ((("commonName", "mips.200000002.0123456789abcdef0123456789abcdef01234567.14"),),)}
+
             class _PlainRealCtx:
                 def wrap_socket(self, sock_obj, server_hostname=None):
                     return _RealTlsShim(sock_obj)
 
-            cs.run_session("127.0.0.1", port, "200000002", _PlainRealCtx(), stop, root=Path(td))
+            cs.run_session(
+                "127.0.0.1", port, "200000002", _PlainRealCtx(), stop,
+                root=Path(td), expected_uid="200000002",
+            )
         t.join(timeout=3.0)
         drv.join(timeout=3.0)
 
@@ -458,6 +471,85 @@ class CentralSecondaryTests(unittest.TestCase):
             (root / "data" / "local" / "live-primary.ip").write_text("")
             with mock.patch.object(cs.hubconf, "get", return_value="192.168.1.202"):
                 self.assertEqual(cs.resolve_primary_endpoint(root), ("", cs._DEFAULT_PORT))
+
+    def test_uid_fail_closed_and_suback_validation(self) -> None:
+        import central_certs
+
+        # 1. _own_cert_uid extracts UID via X.509 parser (not raw regex)
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td)
+            self.assertTrue(central_certs.ensure_offline_certs(data_dir, did="200000009"))
+            dev_crt = data_dir / "local" / "central_service" / "device.crt"
+            self.assertEqual(cs._own_cert_uid(dev_crt), "200000009")
+
+        # 2. run_session rejects missing local UID and mismatched peer UID
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(4)
+        self.addCleanup(srv.close)
+
+        def _accept_loop():
+            for _ in range(3):
+                try:
+                    c, _ = srv.accept()
+                except OSError:
+                    break
+                c.close()
+
+        t = threading.Thread(target=_accept_loop, daemon=True)
+        t.start()
+        stop = threading.Event()
+        with self.assertRaises(ConnectionError):
+            cs.run_session("127.0.0.1", port, "200000002", _FakeSSLContext("200000002"), stop, expected_uid="")
+        with self.assertRaises(ConnectionError):
+            cs.run_session("127.0.0.1", port, "200000002", _FakeSSLContext("999999999"), stop, expected_uid="200000002")
+
+        # 3. _read_until_suback rejects wrong packet ID, truncated body, and 0x80
+        class _OneSock:
+            def __init__(self, data: bytes) -> None:
+                self._d = [data]
+
+            def recv(self, _n: int) -> bytes:
+                return self._d.pop(0) if self._d else b""
+
+            def settimeout(self, _t: float) -> None:
+                pass
+
+        # Wrong packet ID (2 != 1)
+        rc, _ = cs._read_until_suback(_OneSock(b"\x90\x03\x00\x02\x00"), bytearray(), expected_packet_id=1)
+        self.assertEqual(rc, -1)
+        # Truncated SUBACK
+        rc, _ = cs._read_until_suback(_OneSock(b"\x90\x02\x00\x01"), bytearray(), expected_packet_id=1)
+        self.assertEqual(rc, -1)
+        # Failure return code 0x80
+        rc, _ = cs._read_until_suback(_OneSock(b"\x90\x03\x00\x01\x80"), bytearray(), expected_packet_id=1)
+        self.assertEqual(rc, 0x80)
+        # run_session rejects 0x80 SUBACK
+        srv2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv2.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv2.bind(("127.0.0.1", 0))
+        port2 = srv2.getsockname()[1]
+        srv2.listen(1)
+
+        def _refuse_sub():
+            c, _ = srv2.accept()
+            try:
+                c.settimeout(2.0)
+                cs.read_mqtt_packet(c)
+                c.sendall(b"\x20\x02\x00\x00")
+                cs.read_mqtt_packet(c)
+                c.sendall(b"\x90\x03\x00\x01\x80")
+            finally:
+                c.close()
+                srv2.close()
+
+        t2 = threading.Thread(target=_refuse_sub, daemon=True)
+        t2.start()
+        with self.assertRaises(ConnectionError):
+            cs.run_session("127.0.0.1", port2, "200000002", _FakeSSLContext("200000002"), stop, expected_uid="200000002")
+        t2.join(timeout=2.0)
 
 
 if __name__ == "__main__":

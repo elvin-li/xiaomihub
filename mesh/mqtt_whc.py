@@ -16,9 +16,11 @@ owner-only handshake profile keys `mqtt_username` / `mqtt_secret` (same
 file as `hmac_seed`). Missing creds: idle, exit 2, no socket. Never
 hardcode a password. Never log username, password, hmac, tokens, sn.
 
-TLS is the same unauthenticated `CERT_NONE` / `@SECLEVEL=0` context as
-cab_meshd (`mesh.backends.xiaomi_cab.tls_context`): encrypted, peer not
-verified. Port is 8883, not `production.cab_meshd_port` and not 18883
+TLS defaults to `ssl.CERT_REQUIRED` with `check_hostname = True` (system CA
+bundle or optional custom CA via `XH_MQTT_CA_FILE` / `--ca-file`). Self-signed
+/ insecure mode (`CERT_NONE`, `check_hostname = False`, `@SECLEVEL=0`) requires
+explicit opt-in (`XH_MQTT_TLS_INSECURE=1` / `--insecure`) and emits a prominent
+warning. Port is 8883, not `production.cab_meshd_port` and not 18883
 (central-hub MQTT; do not bind a second LAN 18883 while 202 is up).
 
 Xiaomi-patched mosquitto 2.0.13 on :8883 returns CONNACK 6 after a
@@ -36,10 +38,12 @@ import argparse
 import base64
 import functools
 import hashlib
+import ipaddress
 import json
 import math
 import os
 import re
+import secrets
 import selectors
 import socket
 import ssl
@@ -63,16 +67,17 @@ _WAKE_TLS = threading.local()
 from mesh.backends.xiaomi_cab import (
     JOIN_GATE,
     CabHandshakeProfile,
+    _needs_lookup,
     canonicalize_mac,
     handshake_profile_path,
     offline_mode,
     offline_reason,
+    resolve_host_bounded,
     safe_host,
     safe_port,
     safe_timeout,
     shown_host,
     shown_port,
-    tls_context,
 )
 from hubconf import get as _hub_get
 from identity_store import is_production_did
@@ -80,7 +85,6 @@ from loglimit import write_line
 import lanplane
 
 from mesh.tbus_netapi import (
-    FALLBACK_MAC,
     NetapiIdentity,
     _close_quietly,
     _install_signal_handlers as install_signal_handlers,
@@ -127,6 +131,8 @@ CRED_ENV_USER = "XH_MQTT_USER"
 CRED_ENV_SECRET = "XH_MQTT_SECRET"
 CRED_PROFILE_USER = "mqtt_username"
 CRED_PROFILE_SECRET = "mqtt_secret"
+MQTT_CA_FILE_ENV = "XH_MQTT_CA_FILE"
+MQTT_TLS_INSECURE_ENV = "XH_MQTT_TLS_INSECURE"
 CAP_LAN_MAC_ENV = "XH_CAP_LAN_MAC"
 _TOPO_INFO_REQUEST = "topo_info_request"
 _ROUTER_NAME_PLAIN = "rd08_minet_0206"
@@ -196,18 +202,49 @@ def mqtt_reconnect_s(value: object = None) -> float:
     )
 
 
+def format_connect_host(host: object) -> str:
+    """Bare hostname or canonical IPv4/IPv6 literal (no brackets) for connect/SNI."""
+    return safe_host(host)
+
+
+def format_url_host(host: object) -> str:
+    """URL-formatted host: brackets IPv6 literals."""
+    bare = safe_host(host)
+    if not bare:
+        text = str("" if host is None else host).strip()
+        if text.startswith("[") and text.endswith("]"):
+            return text
+        return f"[{text}]" if ":" in text else text
+    return f"[{bare}]" if ":" in bare else bare
+
+
+def format_topic_host(host: object) -> str:
+    """Canonical unbracketed host for MQTT topic segments (`CAP/<host>`, `RE/<host>`)."""
+    text = str("" if host is None else host).strip()
+    if len(text) > 2 and text.startswith("[") and text.endswith("]"):
+        text = text[1:-1].strip()
+    if ":" in text:
+        try:
+            return str(ipaddress.IPv6Address(text))
+        except ValueError:
+            pass
+    return text
+
+
 def client_id_from_mac(mac: str) -> str:
-    """`xq_re_` + lowercase wanmac with colons stripped."""
-    key = canonicalize_mac(mac) or FALLBACK_MAC
+    """`xq_re_` + lowercase wanmac with colons stripped, or unique random ID if absent."""
+    key = canonicalize_mac(mac)
+    if not key:
+        return f"{CLIENT_ID_PREFIX}rnd_{secrets.token_hex(6)}"
     return CLIENT_ID_PREFIX + key.replace(":", "")
 
 
 def _cap_host(cap_host: str = "") -> str:
-    host = (cap_host or "").strip()
+    host = format_topic_host(cap_host)
     if host:
         return host
     raw = _hub_get("production.host", DEFAULT_HOST)
-    host = str(raw or DEFAULT_HOST).strip()
+    host = format_topic_host(raw or DEFAULT_HOST)
     return host or DEFAULT_HOST
 
 
@@ -230,7 +267,7 @@ def publish_topics(*, cap_host: str = "", cap_mac: str = "") -> tuple[str, ...]:
 
 def re_identity_topic(identity: NetapiIdentity) -> str:
     """Per-RE topic `RE/<identity.ip>` (in addition to `RE/ALL`)."""
-    return f"RE/{identity.ip}"
+    return f"RE/{format_topic_host(identity.ip)}"
 
 
 def _dumps_inner(obj: dict) -> str:
@@ -425,6 +462,7 @@ def _b64_ascii(text: str) -> str:
 _SSID_B64 = _b64_ascii(_SSID_PLAIN)
 
 
+_SYSFS_NET_DIR = Path("/sys/class/net")
 _IFACE_RE = re.compile(r"^[A-Za-z0-9._-]{1,15}$")
 _ETH_SPEED_CACHE: tuple[str, float, str] = ("", -999.0, "")
 
@@ -435,7 +473,7 @@ def _read_eth_speed() -> str:
     iface = os.environ.get("XH_ETH_SPEED_IFACE", "eth0")
     if not iface or iface in (".", "..") or not _IFACE_RE.fullmatch(iface):
         return _DEFAULT_ETH_LINK_RATE
-    sysfs = Path(f"/sys/class/net/{iface}/speed")
+    sysfs = _SYSFS_NET_DIR / iface / "speed"
     cache_key = str(sysfs)
     now = time.monotonic()
     if _ETH_SPEED_CACHE[0] == cache_key and (now - _ETH_SPEED_CACHE[1]) < 60.0:
@@ -702,13 +740,111 @@ def load_creds() -> tuple[str, str] | None:
     return None
 
 
-def _mqtt_handshake(raw, host: str, timeout: float):
+def _shutdown_close_quietly(sock) -> None:
+    if sock is None:
+        return
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    _close_quietly(sock)
+
+
+class _SocketSlot:
+    """Thread-safe active socket slot so `stop` aborts blocking I/O immediately."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sock = None
+        self._closed = False
+
+    def set(self, sock) -> bool:
+        close_now = False
+        with self._lock:
+            if self._closed:
+                close_now = True
+            else:
+                self._sock = sock
+        if close_now:
+            _shutdown_close_quietly(sock)
+            return False
+        return True
+
+    def clear(self, sock=None) -> None:
+        with self._lock:
+            if sock is None or self._sock is sock:
+                self._sock = None
+
+    def close_now(self) -> None:
+        with self._lock:
+            self._closed = True
+            sock = self._sock
+            self._sock = None
+        _shutdown_close_quietly(sock)
+
+
+def mqtt_tls_insecure_enabled(explicit: bool | None = None) -> bool:
+    if explicit is not None:
+        return bool(explicit)
+    return safeio.env_flag(MQTT_TLS_INSECURE_ENV)
+
+
+def mqtt_tls_context(
+    *,
+    ca_file: str | Path | None = None,
+    insecure: bool | None = None,
+) -> ssl.SSLContext:
+    """Build MQTT TLS context.
+
+    Defaults to `ssl.CERT_REQUIRED` with `check_hostname = True`. Supply
+    `ca_file` (or `XH_MQTT_CA_FILE`) for a private CA bundle. Only disables
+    verification when `insecure=True` (or `XH_MQTT_TLS_INSECURE=1`), logging
+    a prominent warning.
+    """
+    if mqtt_tls_insecure_enabled(insecure):
+        log(
+            "WARNING: MQTT TLS certificate and hostname verification are DISABLED "
+            f"(explicit insecure mode; unset {MQTT_TLS_INSECURE_ENV} / omit --insecure for production)"
+        )
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
+        return ctx
+    raw_ca = ca_file if ca_file is not None else os.environ.get(MQTT_CA_FILE_ENV, "")
+    ca_text = str(raw_ca or "").strip()
+    if ca_text:
+        ca_path = Path(ca_text).expanduser()
+        if not ca_path.is_file():
+            raise RuntimeError(f"mqtt: CA file not found: {ca_path}")
+        ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=str(ca_path))
+    else:
+        ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    return ctx
+
+
+def _mqtt_handshake(
+    raw,
+    host: str,
+    timeout: float,
+    *,
+    ca_file: str | Path | None = None,
+    insecure: bool | None = None,
+    stop: threading.Event | None = None,
+):
+    if stop is not None and stop.is_set():
+        raise ConnectionAbortedError("mqtt: cancelled before TLS handshake")
+    sni_host = format_connect_host(host) or host
     raw.settimeout(timeout)
     try:
-        return tls_context().wrap_socket(raw, server_hostname=host)
+        return mqtt_tls_context(ca_file=ca_file, insecure=insecure).wrap_socket(
+            raw, server_hostname=sni_host
+        )
     except (socket.timeout, TimeoutError) as exc:
         raise TimeoutError(
-            f"mqtt: TLS handshake with {host} did not finish within {timeout:g}s"
+            f"mqtt: TLS handshake with {format_url_host(sni_host)} did not finish within {timeout:g}s"
         ) from exc
 
 
@@ -720,23 +856,60 @@ def open_connection(
     timeout: object = None,
     tls: bool = True,
     sock=None,
+    ca_file: str | Path | None = None,
+    insecure: bool | None = None,
+    stop: threading.Event | None = None,
+    on_socket=None,
 ):
     """Connected socket, or raise before create_connection when creds/gate fail."""
     if creds is None:
         raise MissingCreds()
+    if stop is not None and stop.is_set():
+        raise ConnectionAbortedError("mqtt: cancelled before connect")
     budget = mqtt_timeout(timeout)
     if sock is not None:
         sock.settimeout(budget)
+        if on_socket is not None:
+            on_socket(sock)
         return sock, False
     target = connect_target(host, port)
+    connect_host = format_connect_host(target[0])
     dial_t = min(budget, 15.0)
-    raw = socket.create_connection(target, dial_t)
+    dial_addr = (connect_host, target[1])
+    if _needs_lookup(connect_host):
+        infos, left = resolve_host_bounded(
+            connect_host,
+            target[1],
+            dial_t,
+            stop=stop,
+            prefix="mqtt",
+            shown=f"{format_url_host(connect_host)}:{target[1]}",
+        )
+        sockaddr = infos[0][4]
+        dial_addr = (sockaddr[0], sockaddr[1])
+        dial_t = left
+    if stop is not None and stop.is_set():
+        raise ConnectionAbortedError("mqtt: cancelled before connect")
+    raw = socket.create_connection(dial_addr, dial_t)
+    if on_socket is not None and not on_socket(raw):
+        _close_quietly(raw)
+        raise ConnectionAbortedError("mqtt: cancelled during connect")
     try:
         tcp_splice.tune_socket(raw, keepalive=True, nodelay=True)
         if not tls:
             raw.settimeout(budget)
             return raw, True
-        ss = _mqtt_handshake(raw, target[0], dial_t)
+        ss = _mqtt_handshake(
+            raw,
+            connect_host,
+            dial_t,
+            ca_file=ca_file,
+            insecure=insecure,
+            stop=stop,
+        )
+        if on_socket is not None and not on_socket(ss):
+            _close_quietly(ss)
+            raise ConnectionAbortedError("mqtt: cancelled during TLS handshake")
         ss.settimeout(budget)
         return ss, True
     except BaseException:
@@ -897,22 +1070,27 @@ def run_session(
     router_name: str | None = None,
 ) -> int:
     """CONNECT / SUBSCRIBE / PUBLISH, then idle until `stop` unless `once`."""
+    if stop.is_set():
+        return 0
     username, password = creds
     client_id = client_id_from_mac(identity.wanmac)
     rbuf = bytearray()
-    sock.sendall(encode_connect(client_id, username, password))
-    connack = read_packet(sock, buf=rbuf)
-    if connack is None:
-        raise RuntimeError("mqtt: no CONNACK")
-    code = parse_connack(connack)
-    # 0 = MQTT 3.1.1 accepted; 6 = Xiaomi WHC :8883 accepted after auth_check. 1-5 stay fatal.
-    if code not in (0, 6):
-        raise ConnackError(code)
+    hs_deadline = time.monotonic() + min(DEFAULT_TIMEOUT, 30.0)
+    hs_unbind = wake_loop.bind_stop_wake(
+        stop, lambda: _shutdown_close_quietly(sock), name="mqtt-handshake-abort"
+    )
+
+    def _hs_timeout() -> float:
+        rem = hs_deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("mqtt: handshake deadline exceeded")
+        return rem
+
     deferred_publishes: list[bytes] = []
 
     def _read_suback(expected_id: int) -> None:
-        while True:
-            pkt = read_packet(sock, buf=rbuf)
+        while not stop.is_set():
+            pkt = read_packet(sock, buf=rbuf, timeout=_hs_timeout())
             if pkt is None:
                 raise RuntimeError("mqtt: no SUBACK")
             if (pkt[0] & 0xF0) == PUBLISH:
@@ -923,10 +1101,33 @@ def run_session(
                 return
 
     re_topic = re_identity_topic(identity)
-    sock.sendall(encode_subscribe(1, SUBSCRIBE_TOPIC))
-    _read_suback(1)
-    sock.sendall(encode_subscribe(SUBSCRIBE_RE_PACKET_ID, re_topic))
-    _read_suback(SUBSCRIBE_RE_PACKET_ID)
+    try:
+        sock.sendall(encode_connect(client_id, username, password))
+        if stop.is_set():
+            return 0
+        connack = read_packet(sock, buf=rbuf, timeout=_hs_timeout())
+        if stop.is_set():
+            return 0
+        if connack is None:
+            raise RuntimeError("mqtt: no CONNACK")
+        code = parse_connack(connack)
+        # 0 = MQTT 3.1.1 accepted; 6 = Xiaomi WHC :8883 accepted after auth_check. 1-5 stay fatal.
+        if code not in (0, 6):
+            raise ConnackError(code)
+        sock.sendall(encode_subscribe(1, SUBSCRIBE_TOPIC))
+        _read_suback(1)
+        if stop.is_set():
+            return 0
+        sock.sendall(encode_subscribe(SUBSCRIBE_RE_PACKET_ID, re_topic))
+        _read_suback(SUBSCRIBE_RE_PACKET_ID)
+    except OSError:
+        if stop.is_set():
+            return 0
+        raise
+    finally:
+        hs_unbind()
+    if stop.is_set():
+        return 0
     topics = publish_topics(cap_host=cap_host, cap_mac=cap_mac)
     if sn is None:
         disk_doc = _dinfo_dict()
@@ -1127,25 +1328,50 @@ def _try_disconnect(sock) -> None:
         pass
 
 
-def serve_in_thread(stop: threading.Event, creds: tuple[str, str]) -> None:
+def serve_in_thread(
+    stop: threading.Event,
+    creds: tuple[str, str],
+    *,
+    host: object = None,
+    port: object = None,
+    ca_file: str | Path | None = None,
+    insecure: bool | None = None,
+) -> None:
     """Background MQTT; redial until `stop`. Never logs the password.
 
     Redials automatically across dropped sessions until `stop` so CAP:8883
     retains this RE in topo_graph. Missing creds exit once. `stop` wakes the
-    backoff wait immediately.
+    backoff wait and aborts any active socket/handshake immediately.
     """
     failures = 0
     wake = wake_loop.WakePipe()
-    unbind_stop = wake_loop.bind_stop_wake(stop, wake.poke, name="mqtt-whc-stop")
+    slot = _SocketSlot()
+
+    def _on_stop() -> None:
+        slot.close_now()
+        wake.poke()
+
+    unbind_stop = wake_loop.bind_stop_wake(stop, _on_stop, name="mqtt-whc-stop")
     _WAKE_TLS.wake = wake
+    cap_host = format_topic_host(host) if host is not None else ""
     try:
         while not stop.is_set():
             sock = None
             owned = False
             started_at = time.monotonic()
+            slot = _SocketSlot()
             try:
-                sock, owned = open_connection(creds=creds)
-                run_session(sock, creds, load_identity(), stop)
+                open_kw: dict = {
+                    "creds": creds,
+                    "host": host,
+                    "port": port,
+                    "ca_file": ca_file,
+                    "insecure": insecure,
+                    "stop": stop,
+                    "on_socket": slot.set,
+                }
+                sock, owned = open_connection(**open_kw)
+                run_session(sock, creds, load_identity(), stop, cap_host=cap_host)
                 if (time.monotonic() - started_at) >= 15.0:
                     failures = 0
                 else:
@@ -1157,12 +1383,15 @@ def serve_in_thread(stop: threading.Event, creds: tuple[str, str]) -> None:
                 failures += 1
                 log(f"CONNACK return code {exc.code}")
             except Exception as exc:
+                if stop.is_set():
+                    return
                 if (time.monotonic() - started_at) >= 15.0:
                     failures = 1
                 else:
                     failures += 1
                 log(f"{type(exc).__name__}: {exc}")
             finally:
+                slot.clear(sock)
                 if owned:
                     _close_quietly(sock)
             if stop.is_set():
@@ -1176,12 +1405,20 @@ def serve_in_thread(stop: threading.Event, creds: tuple[str, str]) -> None:
             if stop.wait(backoff):
                 return
     finally:
+        slot.close_now()
         unbind_stop()
         _WAKE_TLS.wake = None
         wake.close()
 
 
-def start_mqtt_thread(stop: threading.Event) -> threading.Thread | None:
+def start_mqtt_thread(
+    stop: threading.Event,
+    *,
+    host: object = None,
+    port: object = None,
+    ca_file: str | Path | None = None,
+    insecure: bool | None = None,
+) -> threading.Thread | None:
     """Daemon thread if creds exist; otherwise log tbus-only and return None."""
     creds = load_creds()
     if creds is None:
@@ -1195,11 +1432,26 @@ def start_mqtt_thread(stop: threading.Event) -> threading.Thread | None:
     t = threading.Thread(
         target=serve_in_thread,
         args=(stop, creds),
+        kwargs={
+            "host": host,
+            "port": port,
+            "ca_file": ca_file,
+            "insecure": insecure,
+        },
         daemon=True,
         name="mqtt-whc",
     )
     t.start()
     return t
+
+
+def _mqtt_port_arg(value: str) -> int:
+    parsed = safe_port(value)
+    if not parsed:
+        text = str("" if value is None else value).strip()
+        shown = ascii(text[:64]) + ("..." if len(text) > 64 else "")
+        raise argparse.ArgumentTypeError(f"invalid port {shown} (expected 1-65535)")
+    return parsed
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1210,13 +1462,36 @@ def main(argv: list[str] | None = None) -> int:
             "(not 18883). Creds from "
             f"{CRED_ENV_USER}/{CRED_ENV_SECRET} or handshake "
             f"{CRED_PROFILE_USER}/{CRED_PROFILE_SECRET}. "
-            "Gated by lan_plane.cab_meshd_join. TLS is CERT_NONE/@SECLEVEL=0 "
-            "like cab_meshd."
+            "Gated by lan_plane.cab_meshd_join. TLS verifies certificate and "
+            f"hostname by default (override CA with --ca-file/{MQTT_CA_FILE_ENV}; "
+            f"insecure opt-in via --insecure/{MQTT_TLS_INSECURE_ENV}=1)."
         ),
+    )
+    p.add_argument(
+        "--host",
+        default=None,
+        help="CAP MQTT host: bare hostname, IPv4, or IPv6 literal (default: production.host)",
+    )
+    p.add_argument(
+        "--port",
+        type=_mqtt_port_arg,
+        default=None,
+        help=f"CAP MQTT TCP port 1-65535 (default: {WHC_MQTT_PORT})",
+    )
+    p.add_argument(
+        "--ca-file",
+        default=None,
+        help=f"custom CA certificate bundle path (default: env {MQTT_CA_FILE_ENV} or system trust store)",
+    )
+    p.add_argument(
+        "--insecure",
+        action="store_true",
+        default=None,
+        help=f"disable TLS cert and hostname verification (insecure; logs warning; or {MQTT_TLS_INSECURE_ENV}=1)",
     )
     try:
         # None uses sys.argv; callers like meshctl pass [] to avoid re-parsing parent args.
-        p.parse_args(argv)
+        parsed = p.parse_args(argv)
     except SystemExit as exc:
         code = exc.code
         if code is None:
@@ -1230,15 +1505,29 @@ def main(argv: list[str] | None = None) -> int:
 
     stop = wake_loop.WakeableEvent()
     install_signal_handlers(stop)
+    slot = _SocketSlot()
+    unbind_stop = wake_loop.bind_stop_wake(stop, slot.close_now, name="mqtt-main-stop")
     # Share stop with MQTT session; lazy import avoids circular import with tbus_apinfo.
     from mesh.tbus_apinfo import start_apinfo_thread
 
-    apinfo_thread = start_apinfo_thread(stop)
+    apinfo_thread = start_apinfo_thread(stop, host=parsed.host)
     sock = None
     owned = False
+    open_kw: dict = {"creds": creds, "stop": stop, "on_socket": slot.set}
+    if parsed.host is not None:
+        open_kw["host"] = parsed.host
+    if parsed.port is not None:
+        open_kw["port"] = parsed.port
+    if parsed.ca_file is not None:
+        open_kw["ca_file"] = parsed.ca_file
+    if parsed.insecure:
+        open_kw["insecure"] = True
     try:
-        sock, owned = open_connection(creds=creds)
-        return run_session(sock, creds, load_identity(), stop)
+        sock, owned = open_connection(**open_kw)
+        session_kw: dict = {}
+        if parsed.host is not None:
+            session_kw["cap_host"] = format_topic_host(parsed.host)
+        return run_session(sock, creds, load_identity(), stop, **session_kw)
     except MissingCreds:
         log(_CREDS_HELP)
         return 2
@@ -1246,6 +1535,8 @@ def main(argv: list[str] | None = None) -> int:
         log(f"CONNACK return code {exc.code}")
         return 3
     except (RuntimeError, OSError, TimeoutError, ValueError) as exc:
+        if stop.is_set():
+            return 0
         log(f"{type(exc).__name__}: {exc}")
         return 2
     except KeyboardInterrupt:
@@ -1253,6 +1544,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     finally:
         stop.set()
+        slot.close_now()
+        unbind_stop()
         if owned:
             _close_quietly(sock)
         if apinfo_thread is not None and apinfo_thread is not threading.current_thread():

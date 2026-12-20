@@ -2812,5 +2812,51 @@ class StubShutdownTests(StubThreadGuard):
                                  "main() left socket files on the volume")
 
 
+class RemoteAuthAndBoundsTests(unittest.TestCase):
+    def test_unauthenticated_non_loopback_refuses_secrets_and_mutations(self):
+        mod, _ident, store = _fresh_mock_ot(
+            self,
+            dinfo={"did": "200000002", "model": "xiaomi.router.rd08"},
+            secrets={
+                "token": "secret-access-token-123",
+                "bind_key": "secret-bind-key-456",
+                "partner_id": "secret-partner-789",
+                "miot_key": "0123456789abcdef",
+            },
+        )
+        tok_resp = mod.reply_for({"id": 1, "method": "_sync.get_access_token"}, remote_peer=True)
+        self.assertIn("error", tok_resp)
+        self.assertEqual(tok_resp["error"]["code"], -401)
+        self.assertNotIn("secret-access-token-123", json.dumps(tok_resp))
+
+        info_resp = mod.reply_for({"id": 2, "method": "_internal.info"}, remote_peer=True)
+        self.assertNotIn("bind_key", info_resp["params"])
+        self.assertEqual(info_resp["params"]["partner_id"], "")
+
+        upd_resp = mod.reply_for(
+            {"id": 3, "method": "_internal.update_dtoken", "params": {"ntoken": "attacker"}},
+            remote_peer=True,
+        )
+        self.assertIn("error", upd_resp)
+        self.assertEqual(upd_resp["error"]["code"], -401)
+
+        bind_resp = mod.reply_for({"id": 4, "method": "local.bind", "params": {}}, remote_peer=True)
+        self.assertIn("error", bind_resp)
+        self.assertFalse(mod.STORE.dinfo().get("bound"))
+
+        # Loopback still works
+        loop_tok = mod.reply_for({"id": 5, "method": "_sync.get_access_token"}, remote_peer=False)
+        self.assertEqual(loop_tok["result"]["accessToken"], "secret-access-token-123")
+
+    def test_oversized_single_json_and_params_rejected_before_parsing(self):
+        mod, _ident, _store = _fresh_mock_ot(self, dinfo={"did": "200000002"})
+        oversized = b'{"id":1,"method":"local.info","pad":"' + (b"x" * (mod._MAX_LINE + 128)) + b'"}'
+        with self.assertRaises(ValueError):
+            mod._take_request(oversized)
+        too_many_params = {"id": 2, "method": "local.info", "params": list(range(mod._MAX_PARAMS + 1))}
+        resp = mod.reply_for(too_many_params)
+        self.assertIn("error", resp)
+
+
 if __name__ == "__main__":
     unittest.main()

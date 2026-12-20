@@ -22,9 +22,7 @@ import contextlib
 import hashlib
 import os
 import signal
-import socket
 import sys
-import threading
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 

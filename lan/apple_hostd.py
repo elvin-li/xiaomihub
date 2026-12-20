@@ -1570,10 +1570,16 @@ def main(argv: list[str] | None = None) -> int:
     own_inst = mdns_advertise.instance_name()
     own_mid = mdns_advertise.profile_mid()
 
-    want_udp = lanplane.open_gate("miio_udp_54321")
-    want_mqtt_tcp = not lanplane.flag("mosquitto_18883")
-    want_miwifi = lanplane.open_gate("miwifi_discovery")
-    want_sec = lanplane.open_gate("allow_secondary")
+    def _read_gates() -> tuple[bool, bool, bool, bool]:
+        return (
+            lanplane.open_gate("miio_udp_54321"),
+            (not lanplane.flag("mosquitto_18883"))
+            and (lanplane.open_gate("allow_secondary") or lanplane.open_gate("allow_primary")),
+            lanplane.open_gate("miwifi_discovery"),
+            lanplane.open_gate("allow_secondary"),
+        )
+
+    want_udp, want_mqtt_tcp, want_miwifi, want_sec = _read_gates()
     ble_offline = safeio.env_flag("XH_BLE_GATEWAY_OFFLINE")
     want_ota = safeio.env_flag("XH_OTA_APPLY", default=True)
 
@@ -1592,13 +1598,13 @@ def main(argv: list[str] | None = None) -> int:
     mqtt_l: PrimaryBrokerListener | None = None
     mdns_wake: wake_loop.WakePipe | None = None
 
-    def _run_hostd_worker(target, *args) -> None:
+    def _run_hostd_worker(target, *args, expected_stop: threading.Event | None = None) -> None:
         try:
             target(*args)
         except Exception as exc:
             log(f"worker crashed: {type(exc).__name__}: {exc}")
         finally:
-            if not _STOP.is_set():
+            if not _STOP.is_set() and (expected_stop is None or not expected_stop.is_set()):
                 worker_failed.set()
                 _STOP.set()
             wake_main.set()
@@ -1610,6 +1616,119 @@ def main(argv: list[str] | None = None) -> int:
         _STOP.set()
         wake_main.set()
 
+    udp_obj: apple_bridge.UdpBridge | None = None
+    udp_stop: threading.Event | None = None
+    udp_thr: threading.Thread | None = None
+    beacon_obj: BeaconBridge | None = None
+    beacon_stop: threading.Event | None = None
+    beacon_thr: threading.Thread | None = None
+    mdns_stop: threading.Event | None = None
+    mdns_thr: threading.Thread | None = None
+
+    def _start_udp() -> None:
+        nonlocal udp_obj, udp_stop, udp_thr
+        if udp_obj is not None:
+            return
+        try:
+            ub = apple_bridge.UdpBridge(bind_ip, apple_bridge.MIIO_PORT, apple_bridge.MIIO_TARGET_PORT)
+        except OSError as exc:
+            log(
+                f"udp {bind_ip}:{apple_bridge.MIIO_PORT} unavailable ({exc}); "
+                "continuing without miio UDP forward"
+            )
+            return
+        st = threading.Event()
+        udp_obj = ub
+        udp_stop = st
+        log(f"udp {bind_ip}:{ub.port} <-> {apple_bridge.LOOPBACK}:{apple_bridge.MIIO_TARGET_PORT}")
+        udp_thr = threading.Thread(
+            target=_run_hostd_worker,
+            args=(ub.serve, st),
+            kwargs={"expected_stop": st},
+            daemon=True,
+            name="hostd-udp",
+        )
+        udp_thr.start()
+
+    def _stop_udp() -> None:
+        nonlocal udp_obj, udp_stop, udp_thr
+        if udp_stop is not None:
+            udp_stop.set()
+        if udp_obj is not None:
+            with contextlib.suppress(Exception):
+                udp_obj.close()
+        if udp_thr is not None and udp_thr.ident is not None:
+            udp_thr.join(timeout=2.0)
+        udp_obj = None
+        udp_stop = None
+        udp_thr = None
+
+    def _start_beacon() -> None:
+        nonlocal beacon_obj, beacon_stop, beacon_thr
+        if beacon_obj is not None:
+            return
+        bb = BeaconBridge(root, bind_ip)
+        st = threading.Event()
+        beacon_obj = bb
+        beacon_stop = st
+        log(f"udp[ot-beacon] 0.0.0.0:{bb.lan_port} <-> {apple_bridge.LOOPBACK}:{BEACON_VM_PORT}")
+        beacon_thr = threading.Thread(
+            target=_run_hostd_worker,
+            args=(bb.serve, st),
+            kwargs={"expected_stop": st},
+            daemon=True,
+            name="hostd-beacon",
+        )
+        beacon_thr.start()
+
+    def _stop_beacon() -> None:
+        nonlocal beacon_obj, beacon_stop, beacon_thr
+        if beacon_stop is not None:
+            beacon_stop.set()
+        if beacon_obj is not None:
+            with contextlib.suppress(Exception):
+                beacon_obj.close()
+        if beacon_thr is not None and beacon_thr.ident is not None:
+            beacon_thr.join(timeout=2.0)
+        beacon_obj = None
+        beacon_stop = None
+        beacon_thr = None
+
+    def _start_mdns(miwifi_on: bool, sec_on: bool) -> None:
+        nonlocal mdns_wake, mdns_stop, mdns_thr
+        _stop_mdns()
+        st = threading.Event()
+        wk = wake_loop.WakePipe() if sec_on else None
+        mdns_stop = st
+        mdns_wake = wk
+        mdns_thr = threading.Thread(
+            target=_run_hostd_worker,
+            args=(
+                _mdns_negotiator_loop,
+                root, bind_ip, prod_host, own_inst, own_mid, miwifi_host, miwifi_on, sec_on, st, wk,
+            ),
+            kwargs={"expected_stop": st},
+            daemon=True,
+            name="hostd-mdns",
+        )
+        mdns_thr.start()
+
+    def _stop_mdns() -> None:
+        nonlocal mdns_wake, mdns_stop, mdns_thr
+        if mdns_stop is not None:
+            mdns_stop.set()
+        if mdns_wake is not None:
+            with contextlib.suppress(Exception):
+                mdns_wake.poke()
+        if mdns_thr is not None and mdns_thr.ident is not None:
+            mdns_thr.join(timeout=2.0)
+        if mdns_wake is not None:
+            with contextlib.suppress(Exception):
+                mdns_wake.close()
+        mdns_wake = None
+        mdns_stop = None
+        mdns_thr = None
+
     try:
         try:
             signal.signal(signal.SIGTERM, lambda _s, _f: _stop_all())
@@ -1617,17 +1736,7 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError:
             pass
         if want_udp:
-            try:
-                ub = apple_bridge.UdpBridge(bind_ip, apple_bridge.MIIO_PORT, apple_bridge.MIIO_TARGET_PORT)
-            except OSError as exc:
-                log(
-                    f"udp {bind_ip}:{apple_bridge.MIIO_PORT} unavailable ({exc}); "
-                    "continuing without miio UDP forward"
-                )
-            else:
-                closables.append(ub)
-                log(f"udp {bind_ip}:{ub.port} <-> {apple_bridge.LOOPBACK}:{apple_bridge.MIIO_TARGET_PORT}")
-                _add_thread(ub.serve, (_STOP,), "hostd-udp")
+            _start_udp()
 
         tcp_forwards: list[tuple[str, str, int, int]] = [
             ("geek-ui", bind_ip, geek_port, geek_port),
@@ -1641,25 +1750,16 @@ def main(argv: list[str] | None = None) -> int:
             log(f"tcp[{label}] {listen_ip}:{tb.port} <-> {apple_bridge.LOOPBACK}:{target_port}")
             _add_thread(tb.serve, (_STOP,), f"hostd-{label}")
 
-        if want_mqtt_tcp and (want_sec or lanplane.open_gate("allow_primary")):
+        if want_mqtt_tcp:
             # :18883 as a factory hub has it: the broker while the vendor here
             # is primary (local mosquitto via :18884), nothing listening otherwise.
             mqtt_l = PrimaryBrokerListener(root, bind_ip, mqtt_port)
-            closables.append(mqtt_l)
             log(f"tcp[central-tls] {bind_ip}:{mqtt_port} listens only while gw_role is primary")
 
         if want_sec:
-            bb = BeaconBridge(root, bind_ip)
-            closables.append(bb)
-            log(f"udp[ot-beacon] 0.0.0.0:{bb.lan_port} <-> {apple_bridge.LOOPBACK}:{BEACON_VM_PORT}")
-            _add_thread(bb.serve, (_STOP,), "hostd-beacon")
+            _start_beacon()
 
-        mdns_wake = wake_loop.WakePipe() if want_sec else None
-        _add_thread(
-            _mdns_negotiator_loop,
-            (root, bind_ip, prod_host, own_inst, own_mid, miwifi_host, want_miwifi, want_sec, _STOP, mdns_wake),
-            "hostd-mdns",
-        )
+        _start_mdns(want_miwifi, want_sec)
 
         if not ble_offline:
             import ble_scanner
@@ -1684,6 +1784,7 @@ def main(argv: list[str] | None = None) -> int:
             t.start()
 
         mqtt_due = 0.0 if mqtt_l is not None else float("inf")
+        gate_due = time.monotonic() + _ROLE_POLL_S
         ota_due = 0.0 if want_ota else float("inf")
         next_gc = time.monotonic() + 300.0
         while not _STOP.is_set():
@@ -1692,6 +1793,43 @@ def main(argv: list[str] | None = None) -> int:
                 if gc.get_count()[1] >= 4:
                     gc.collect()
                 next_gc = now_m + 300.0
+            if now_m >= gate_due:
+                gate_due = now_m + _ROLE_POLL_S
+                cur_udp, cur_mqtt, cur_miwifi, cur_sec = _read_gates()
+                if cur_udp != want_udp:
+                    want_udp = cur_udp
+                    if want_udp:
+                        log("lan_plane gate opened: starting miio UDP bridge")
+                        _start_udp()
+                    else:
+                        log("lan_plane gate closed: stopping miio UDP bridge")
+                        _stop_udp()
+                if cur_mqtt != want_mqtt_tcp:
+                    want_mqtt_tcp = cur_mqtt
+                    if want_mqtt_tcp:
+                        log("lan_plane gate opened: enabling central-tls listener")
+                        mqtt_l = PrimaryBrokerListener(root, bind_ip, mqtt_port)
+                        mqtt_due = now_m
+                    else:
+                        log("lan_plane gate closed: disabling central-tls listener")
+                        if mqtt_l is not None:
+                            mqtt_l.sync("")
+                            mqtt_l.close()
+                            mqtt_l = None
+                        mqtt_due = float("inf")
+                if cur_sec != want_sec:
+                    want_sec = cur_sec
+                    if want_sec:
+                        log("lan_plane gate opened: starting ot-beacon bridge")
+                        _start_beacon()
+                    else:
+                        log("lan_plane gate closed: stopping ot-beacon bridge")
+                        _stop_beacon()
+                    want_miwifi = cur_miwifi
+                    _start_mdns(want_miwifi, want_sec)
+                elif cur_miwifi != want_miwifi:
+                    want_miwifi = cur_miwifi
+                    _start_mdns(want_miwifi, want_sec)
             if mqtt_l is not None and now_m >= mqtt_due:
                 mqtt_l.sync(_read_local_gw_role(root))
                 mqtt_due = time.monotonic() + _ROLE_POLL_S
@@ -1726,7 +1864,7 @@ def main(argv: list[str] | None = None) -> int:
                                 log_fn=log,
                             )
                 ota_due = time.monotonic() + (_OTA_FAIL_BACKOFF_S if ota_status == "failed" else _OTA_POLL_S)
-            next_due = min(mqtt_due, ota_due)
+            next_due = min(mqtt_due, ota_due, gate_due)
             if next_due == float("inf"):
                 wake_main.wait()
             else:
@@ -1740,13 +1878,12 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         _STOP.set()
         _terminate_active_dnssd()
+        _stop_udp()
+        _stop_beacon()
+        _stop_mdns()
         if mqtt_l is not None:
             mqtt_l.sync("")
-        if mdns_wake is not None:
-            try:
-                mdns_wake.poke()
-            except Exception:
-                pass
+            mqtt_l.close()
         for obj in closables:
             if hasattr(obj, "poke"):
                 try:
@@ -1761,11 +1898,6 @@ def main(argv: list[str] | None = None) -> int:
         for t in threads:
             if t.ident is not None:
                 t.join(timeout=3.0)
-        if mdns_wake is not None:
-            try:
-                mdns_wake.close()
-            except Exception:
-                pass
         apple_bridge.flush_all()
         log("stopped")
     return 1 if worker_failed.is_set() else 0

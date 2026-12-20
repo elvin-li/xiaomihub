@@ -53,6 +53,14 @@ LEGACY_PIDFILES = (
     "miio-pass.pid",
     "prod-splice.pid",
 )
+_LEGACY_MODULES = {
+    "mesh-up.pid": ("mesh_up", "mac_run"),
+    "central-pass.pid": ("central_pass",),
+    "mdns-advertise.pid": ("mdns_advertise",),
+    "mdns-observer.pid": ("mdns_advertise",),
+    "miio-pass.pid": ("miio_pass",),
+    "prod-splice.pid": ("prod_splice",),
+}
 # `observe` leaves prod-splice / meshctl / advertiser untouched (`xh up` runs both).
 OBSERVE_REAP = ("mdns-observer.pid",)
 REFLECT_TO = "192.168.139.2"
@@ -176,25 +184,40 @@ def reap_legacy(
     names: tuple[str, ...] | None = None,
     log_fn=log,
     kill=os.kill,
+    verify_identity=None,
 ) -> list[int]:
-    """SIGTERM live leftover daemons, then drop their pidfiles (and leases).
+    """SIGTERM live leftover daemons only after verifying identity, then drop pidfiles.
 
     Returns the pids that were signalled. A symlink at the path is not a
-    pid we wrote — drop it rather than follow it.
+    pid we wrote — drop it rather than follow it. Legacy bare-PID files or
+    reused PIDs whose start-time/module/repo-root cannot be verified are
+    removed without sending SIGTERM.
     """
     signalled: list[int] = []
     local = root / "data" / "local"
     for name in names if names is not None else LEGACY_PIDFILES:
         path = local / name
-        pid = mdns_advertise._read_pidfile(path)
+        pid, start_tok, gen_tok = mdns_advertise._parse_pidfile(path)
         if pid and mdns_advertise._pid_live(pid):
-            log_fn(f"reaping leftover {name} pid {pid}")
-            try:
-                kill(pid, signal.SIGTERM)
-            except OSError:
-                pass
+            if verify_identity is not None:
+                trusted = bool(verify_identity(pid, start_tok, gen_tok, name, root))
             else:
-                signalled.append(pid)
+                trusted = mdns_advertise._verify_pid_identity(
+                    pid,
+                    expected_start=start_tok,
+                    expected_modules=_LEGACY_MODULES.get(name, ()),
+                    root=root,
+                )
+            if trusted:
+                log_fn(f"reaping leftover {name} pid {pid}")
+                try:
+                    kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+                else:
+                    signalled.append(pid)
+            else:
+                log_fn(f"stale or unverified pidfile {name} pid {pid}; dropping without signalling")
         for target in (path, mdns_advertise._lease_path(path)):
             with contextlib.suppress(OSError):
                 if target.is_symlink() or target.exists():
@@ -371,6 +394,14 @@ def _supervise(
             if proc is not None:
                 code = proc.poll()
                 if code is None:
+                    if not wanted(spec, mode, gate_open=gate_open):
+                        state.limiter("gate closed; stopping child")
+                        _stop_proc(proc, spec.name)
+                        state.proc = None
+                        state.up_since = None
+                        state.backoff = BACKOFF_START_S
+                        state.next_start = now
+                        continue
                     if (
                         state.up_since is not None
                         and now - state.up_since >= BACKOFF_RESET_AFTER_S

@@ -13,7 +13,6 @@ import http.client
 import ipaddress
 import json
 import os
-import re
 import select
 import selectors
 import signal
@@ -40,7 +39,7 @@ import safeio
 from wire.mips import (
     MipsMessage,
     format_mips_error,
-    pack_mips_message,
+    pack_mips_message as pack_mips_message,
     unpack_mips_message,
 )
 from wire import mqtt as mqtt_wire
@@ -67,6 +66,7 @@ _TOKEN_CHECK_S = 30.0
 _DEFAULT_CONNECT_TIMEOUT_S = 20.0
 _DEFAULT_TOTAL_TIMEOUT_S = 60.0
 _MAX_HTTP_JOBS = 32  # queued + running `local/http/*` jobs; more get an immediate error reply
+_DNS_SEM = threading.BoundedSemaphore(8)
 
 _COUNTRY_BASE_URLS = {
     "p1": "https://pv-product.smarthome.iot.mi.com",
@@ -367,12 +367,43 @@ def default_https_requester(
         port = parsed.port or 443
         host = parsed.hostname
 
-        def _resolve_peer_ips() -> list[str]:
+        def _resolve_peer_ips(deadline: float) -> list[str]:
             try:
-                infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-            except OSError as exc:
-                raise ValueError(f"dns resolution failed: {exc}") from exc
-            if not infos or any(not _is_global_ip_addr(info[4][0]) for info in infos):
+                ipaddress.ip_address(host.split("%", 1)[0])
+            except ValueError:
+                pass
+            else:
+                if not _is_global_ip_addr(host):
+                    raise ValueError("non-global target address refused")
+                return [host]
+
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("http total timeout")
+            if not _DNS_SEM.acquire(blocking=False):
+                raise TimeoutError("dns resolver busy")
+
+            done = threading.Event()
+            box: list[object] = [None, None]  # [infos, exc]
+
+            def _lookup() -> None:
+                try:
+                    box[0] = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+                except OSError as exc:
+                    box[1] = exc
+                finally:
+                    _DNS_SEM.release()
+                    done.set()
+
+            threading.Thread(target=_lookup, name="xh-http-dns", daemon=True).start()
+            if not done.wait(timeout=rem):
+                raise TimeoutError("dns resolution timeout")
+            if deadline - time.monotonic() <= 0:
+                raise TimeoutError("http total timeout")
+            if box[1] is not None:
+                raise ValueError(f"dns resolution failed: {box[1]}") from box[1]  # type: ignore[misc]
+            infos = box[0]
+            if not isinstance(infos, list) or not infos or any(not _is_global_ip_addr(info[4][0]) for info in infos):
                 raise ValueError("non-global target address refused")
             return list(dict.fromkeys(info[4][0] for info in infos))
 
@@ -406,7 +437,9 @@ def default_https_requester(
         method = "POST" if is_post else "GET"
 
         def _exec(conn: http.client.HTTPSConnection) -> tuple[int, bytes, bool]:
-            rem = max(0.5, deadline - time.monotonic())
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("http total timeout")
             conn.timeout = rem
             if conn.sock is not None:
                 conn.sock.settimeout(rem)
@@ -419,7 +452,7 @@ def default_https_requester(
                 if rem_read <= 0:
                     raise TimeoutError("http total timeout")
                 if conn.sock is not None:
-                    conn.sock.settimeout(max(0.1, rem_read))
+                    conn.sock.settimeout(rem_read)
                 chunk = resp.read(32768)
                 if not chunk:
                     break
@@ -455,7 +488,9 @@ def default_https_requester(
         def _dial_and_exec(peer_ips: list[str]) -> tuple[http.client.HTTPSConnection, int, bytes, bool]:
             last_exc: OSError | None = None
             for peer_ip in peer_ips:
-                rem = max(0.2, deadline - time.monotonic())
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("http total timeout")
                 cand = _PinnedHTTPSConnection(
                     host,
                     port=port,
@@ -476,8 +511,9 @@ def default_https_requester(
                 except Exception:
                     _close_http_conn(cand)
                     raise
-            assert last_exc is not None
-            raise last_exc
+            if last_exc is not None:
+                raise last_exc
+            raise TimeoutError("http total timeout")
 
         conn = _checkout(host, port)
         if conn is not None:
@@ -493,12 +529,12 @@ def default_https_requester(
                 _close_http_conn(conn)
                 if is_post:
                     raise
-                conn, status, data, reusable = _dial_and_exec(_resolve_peer_ips())
+                conn, status, data, reusable = _dial_and_exec(_resolve_peer_ips(deadline))
             except Exception:
                 _close_http_conn(conn)
                 raise
         else:
-            conn, status, data, reusable = _dial_and_exec(_resolve_peer_ips())
+            conn, status, data, reusable = _dial_and_exec(_resolve_peer_ips(deadline))
         if reusable:
             _checkin(host, port, conn)
         else:

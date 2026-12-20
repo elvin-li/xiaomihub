@@ -203,6 +203,18 @@ class RamLogWiringTests(unittest.TestCase):
         self.assertIn("/dev/shm/xiaomihub/apple-supervisor.log", helper)
         self.assertIn("container exec", helper)
 
+    def test_security_defaults_and_port_separation(self) -> None:
+        text = SCRIPT.read_text(encoding="utf-8")
+        self.assertNotIn("--cap-add ALL", text)
+        self.assertNotIn('-v "$ROOT:/work"\n', text)
+        self.assertIn('-v "$ROOT:/work:ro"', text)
+        self.assertIn('-v "$ROOT/data:/work/data"', text)
+        self.assertIn('-e "LUCI_PORT=18088"', text)
+        self.assertIn('"host":"127.0.0.1"', text)
+        self.assertIn("openssl rand -hex 32", text)
+        self.assertNotIn("http://${LAN_IP}:", text)
+        self.assertIn("http://127.0.0.1:${LUCI_PORT_OUT}/identity", text)
+
     def test_secrets_filter_is_applied_to_every_log_read(self) -> None:
         self.assertIn("token|miot_key|bind_key|hmac_seed|partner_id|password|secret", self.text)
         self.assertEqual(self.text.count('grep -ivE "$LOG_SECRETS_RE"'), 5)

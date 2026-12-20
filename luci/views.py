@@ -186,7 +186,7 @@ footer.hint{text-align:center;margin:20px 0 0;font-size:12px}
 <main class="workspace">
 <section class="auth-bar" id="auth-box" hidden aria-labelledby="auth-heading">
 <h2 id="auth-heading">管理密码解锁</h2>
-<p class="hint">跨网段保存配置需先用管理密码解锁当前标签页（默认见 hub.yaml <code>identity.default_admin_password</code>）。</p>
+<p class="hint">保存配置需先用管理密码解锁当前标签页（首次启动自动生成并写入 <code>identity/current/luci_password</code>，权限 <code>0600</code>；或通过环境变量 <code>LUCI_PASSWORD</code> 指定）。</p>
 <form id="auth-form" method="POST" aria-labelledby="auth-heading">
 <div class="row">
 <div class="field grow"><label for="auth-pwd">管理密码</label><div class="pw-wrap"><input id="auth-pwd" name="admin_password" type="password" autocomplete="current-password" required><button type="button" class="pw-btn" id="pw-auth" data-pw="auth-pwd" aria-label="显示密码" aria-pressed="false">👁</button></div></div>
@@ -256,7 +256,7 @@ footer.hint{text-align:center;margin:20px 0 0;font-size:12px}
 <div class="grid-3">
 <div class="field"><label for="id-miot-key">miot_key（出厂密钥）</label><div class="pw-wrap"><input id="id-miot-key" name="miot_key" type="password" autocomplete="new-password" aria-describedby="id-miot-key-hint"><button type="button" class="pw-btn" id="pw-key" data-pw="id-miot-key" aria-label="显示密码" aria-pressed="false">👁</button></div><span id="id-miot-key-hint" class="field-hint">留空保持原值。</span></div>
 <div class="field"><label for="id-token">token</label><div class="pw-wrap"><input id="id-token" name="token" type="password" autocomplete="new-password" aria-describedby="id-token-hint"><button type="button" class="pw-btn" id="pw-tok" data-pw="id-token" aria-label="显示密码" aria-pressed="false">👁</button></div><span id="id-token-hint" class="field-hint">留空保持原值。</span></div>
-<div class="field"><label for="id-luci-pwd">管理密码</label><div class="pw-wrap"><input id="id-luci-pwd" name="luci_password" type="password" autocomplete="new-password" aria-describedby="id-luci-pwd-hint"><button type="button" class="pw-btn" id="pw-luci" data-pw="id-luci-pwd" aria-label="显示密码" aria-pressed="false">👁</button></div><span id="id-luci-pwd-hint" class="field-hint">留空保持原值；默认见 hub.yaml <code>identity.default_admin_password</code>。</span></div>
+<div class="field"><label for="id-luci-pwd">管理密码</label><div class="pw-wrap"><input id="id-luci-pwd" name="luci_password" type="password" autocomplete="new-password" aria-describedby="id-luci-pwd-hint"><button type="button" class="pw-btn" id="pw-luci" data-pw="id-luci-pwd" aria-label="显示密码" aria-pressed="false">👁</button></div><span id="id-luci-pwd-hint" class="field-hint">留空保持原值；首次启动随机生成至 <code>identity/current/luci_password</code>（<code>0600</code>）。</span></div>
 </div>
 </fieldset>
 </section>
@@ -787,7 +787,10 @@ on('#auth-form','submit',async(ev)=>{
   ev.preventDefault();const btn=$('#auth-btn'),pwd=$('#auth-pwd').value;if(!pwd)return;
   btn.disabled=true;setMsg('#auth-msg','验证中…','');
   try{
-    const nonce='0_'+Math.floor(Date.now()/1000)+'_'+Math.floor(Math.random()*1000000),hash=sha256Hex(nonce+sha256Hex(pwd+XQ_KEY));
+    const cr=await fetch('/cgi-bin/luci/api/xqsystem/login_challenge',{cache:'no-store'});
+    const cj=await cr.json();
+    if(!cr.ok||cj.code!==0||!cj.nonce){setMsg('#auth-msg',cj.msg||'获取登录挑战失败','err');return;}
+    const nonce=cj.nonce,hash=sha256Hex(nonce+sha256Hex(pwd+XQ_KEY));
     const r=await fetch('/cgi-bin/luci/api/xqsystem/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:'admin',nonce,password:hash})});
     const j=await r.json();
     if(r.ok&&j.code===0&&j.token){stok=j.token;try{sessionStorage.setItem('xh_stok',stok);}catch(_){}$('#auth-pwd').value='';setMsg('#auth-msg','已解锁。','ok');$('#auth-box').hidden=true;syncAuth();toast('管理会话已解锁','ok');}

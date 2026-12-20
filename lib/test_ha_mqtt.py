@@ -341,6 +341,26 @@ class HaMqttTests(unittest.TestCase):
         finally:
             ha_mqtt._SHARED_TLS_CTX = saved
 
+    def test_requeue_front_preserves_order_and_flags_resync_on_overflow(self):
+        bridge = ha_mqtt.HaMqttBridge()
+        # Normal requeue prepends failed batch before newly enqueued items
+        bridge._queue.append(("new/1", b"n1", False))
+        bridge._requeue_front([("old/1", b"o1", False), ("old/2", b"o2", True)])
+        self.assertEqual(
+            list(bridge._queue),
+            [("old/1", b"o1", False), ("old/2", b"o2", True), ("new/1", b"n1", False)],
+        )
+        self.assertFalse(bridge._needs_resync)
+        # Overflow sets _needs_resync and clears _discovered while respecting maxlen
+        bridge._queue.clear()
+        bridge._discovered[("xh_1", "switch")] = None
+        for i in range(1020):
+            bridge._queue.append((f"new/{i}", b"x", False))
+        bridge._requeue_front([(f"old/{i}", b"y", False) for i in range(10)])
+        self.assertEqual(len(bridge._queue), 1024)
+        self.assertTrue(bridge._needs_resync)
+        self.assertEqual(len(bridge._discovered), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

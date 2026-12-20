@@ -131,6 +131,23 @@ class ShimServerTestCase(unittest.TestCase):
     def _conn(self, timeout: float = 3.0) -> HTTPConnection:
         return HTTPConnection("127.0.0.1", self.port, timeout=timeout)
 
+    def _stok_path(self, path: str, tok: str | None = None) -> str:
+        token = tok if tok is not None else self.mod.new_stok()
+        if ";stok=" in path:
+            return path
+        if path.startswith("/cgi-bin/luci/"):
+            return "/cgi-bin/luci/;stok=" + token + path[len("/cgi-bin/luci"):]
+        return f"/;stok={token}{path}"
+
+    def _fetch_challenge(self) -> str:
+        conn = self._conn()
+        conn.request("GET", "/cgi-bin/luci/api/xqsystem/login_challenge")
+        resp = conn.getresponse()
+        data = json.loads(resp.read())
+        conn.close()
+        self.assertEqual(data.get("code"), 0, data)
+        return data["nonce"]
+
     def _post_json(
         self,
         path: str,
@@ -301,10 +318,11 @@ class BodyLimitTests(ShimServerTestCase):
         self.assertIn("form fields", err.get("error") or "")
 
     def test_a_form_body_within_the_field_ceiling_still_parses(self):
-        resp, _err = self._post_json("/api/save", {})
+        save = self._stok_path("/api/save")
+        resp, _err = self._post_json(save, {})
         self.assertEqual(resp.status, 200)
         conn = self._conn()
-        conn.request("POST", "/api/save", b"did=1990000777&model=xiaomi.router.rd08",
+        conn.request("POST", save, b"did=1990000777&model=xiaomi.router.rd08",
                      {"Content-Type": "application/x-www-form-urlencoded"})
         resp = conn.getresponse()
         resp.read()
@@ -335,18 +353,19 @@ class BodyLimitTests(ShimServerTestCase):
         # form encoding of the request answered 200 and wrote nothing, while
         # the JSON encoding of the same request cleared the field.
         self.assertEqual(self._state()["mac"], "02:00:00:00:04:23")
-        resp, _raw = self._post_form("/api/save", b"mac=")
+        resp, _raw = self._post_form(self._stok_path("/api/save"), b"mac=")
         self.assertEqual(resp.status, 200)
         self.assertEqual(self._state()["mac"], "")
 
     def test_the_two_encodings_of_one_body_agree(self):
-        self._post_json("/api/save", {"mac": "02:00:00:00:09:99",
-                                      "source_host": "192.168.1.77"})
-        self._post_json("/api/save", {"mac": "", "source_host": ""})
+        save = self._stok_path("/api/save")
+        self._post_json(save, {"mac": "02:00:00:00:09:99",
+                               "source_host": "192.168.1.77"})
+        self._post_json(save, {"mac": "", "source_host": ""})
         as_json = self._state()
-        self._post_json("/api/save", {"mac": "02:00:00:00:09:99",
-                                      "source_host": "192.168.1.77"})
-        self._post_form("/api/save", b"mac=&source_host=")
+        self._post_json(save, {"mac": "02:00:00:00:09:99",
+                               "source_host": "192.168.1.77"})
+        self._post_form(save, b"mac=&source_host=")
         as_form = self._state()
         self.assertEqual(as_form["mac"], "")
         self.assertEqual(as_form["source_host"], "")
@@ -355,27 +374,29 @@ class BodyLimitTests(ShimServerTestCase):
     def test_an_omitted_form_field_still_keeps_the_stored_value(self):
         # Only a field the body carries is a write. This is the half that was
         # never broken, and it is what "blank" now has to stay distinct from.
-        resp, _raw = self._post_form("/api/save", b"model=xiaomi.router.rd08")
+        resp, _raw = self._post_form(self._stok_path("/api/save"), b"model=xiaomi.router.rd08")
         self.assertEqual(resp.status, 200)
         self.assertEqual(self._state()["mac"], "02:00:00:00:04:23")
 
     def test_a_blank_secret_field_still_keeps_the_stored_secret(self):
         # 可留空保持原值: save_public() stores a secret only when it is
         # truthy, so a blank one is no write rather than an erasure.
-        self._post_json("/api/save", {"miot_key": "kkkk", "token": "tttt"})
+        save = self._stok_path("/api/save")
+        self._post_json(save, {"miot_key": "kkkk", "token": "tttt"})
         self.assertTrue(self._state()["has_key"])
         self.assertTrue(self._state()["has_token"])
-        resp, _raw = self._post_form("/api/save", b"miot_key=&token=")
+        resp, _raw = self._post_form(save, b"miot_key=&token=")
         self.assertEqual(resp.status, 200)
         state = self._state()
         self.assertTrue(state["has_key"])
         self.assertTrue(state["has_token"])
 
     def test_a_blank_form_did_is_still_validated_rather_than_dropped(self):
-        resp, raw = self._post_form("/api/save", b"did=")
+        save = self._stok_path("/api/save")
+        resp, raw = self._post_form(save, b"did=")
         self.assertEqual(resp.status, 200)
         self.assertEqual(self._state()["did"], "")
-        resp, raw = self._post_form("/api/save", b"did=%EF%BC%91%EF%BC%92")
+        resp, raw = self._post_form(save, b"did=%EF%BC%91%EF%BC%92")
         self.assertEqual(resp.status, 403)
         self.assertIn("invalid did", json.loads(raw).get("error") or "")
 
@@ -443,7 +464,7 @@ class BodyLimitTests(ShimServerTestCase):
     def test_a_content_length_body_is_still_served(self):
         # The guard refuses the header's presence rather than its value, so
         # the control is that an ordinary framed POST is untouched.
-        resp, _err = self._post_json("/api/save", {"did": "1990000777"})
+        resp, _err = self._post_json(self._stok_path("/api/save"), {"did": "1990000777"})
         self.assertEqual(resp.status, 200)
         self.assertEqual(self._state_did(), "1990000777")
 
@@ -473,7 +494,7 @@ class BodyLimitTests(ShimServerTestCase):
 class CsrfTests(ShimServerTestCase):
     def test_cross_origin_save_rejected(self):
         resp, err = self._post_json(
-            "/api/save", {"did": "1990000777"},
+            self._stok_path("/api/save"), {"did": "1990000777"},
             headers={"Origin": "http://evil.example"},
         )
         self.assertEqual(resp.status, 403)
@@ -482,7 +503,7 @@ class CsrfTests(ShimServerTestCase):
 
     def test_cross_origin_mesh_reset_rejected(self):
         conn = self._conn()
-        conn.request("POST", "/api/mesh-reset", b"",
+        conn.request("POST", self._stok_path("/api/mesh-reset"), b"",
                      {"Origin": "https://attacker.test"})
         resp = conn.getresponse()
         err = json.loads(resp.read())
@@ -492,7 +513,7 @@ class CsrfTests(ShimServerTestCase):
 
     def test_cross_origin_referer_rejected(self):
         resp, err = self._post_json(
-            "/api/save", {"did": "1990000777"},
+            self._stok_path("/api/save"), {"did": "1990000777"},
             headers={"Referer": "http://evil.example/csrf.html"},
         )
         self.assertEqual(resp.status, 403)
@@ -500,14 +521,14 @@ class CsrfTests(ShimServerTestCase):
 
     def test_null_origin_rejected(self):
         resp, _err = self._post_json(
-            "/api/save", {"did": "1990000777"}, headers={"Origin": "null"},
+            self._stok_path("/api/save"), {"did": "1990000777"}, headers={"Origin": "null"},
         )
         self.assertEqual(resp.status, 403)
 
     def test_same_origin_allowed(self):
         origin = f"http://127.0.0.1:{self.port}"
         resp, saved = self._post_json(
-            "/api/save", {"did": "1990000555"},
+            self._stok_path("/api/save"), {"did": "1990000555"},
             headers={"Origin": origin, "Host": f"127.0.0.1:{self.port}"},
         )
         self.assertEqual(resp.status, 200)
@@ -515,14 +536,14 @@ class CsrfTests(ShimServerTestCase):
 
     def test_localhost_origin_allowed(self):
         resp, saved = self._post_json(
-            "/api/save", {"did": "1990000556"},
+            self._stok_path("/api/save"), {"did": "1990000556"},
             headers={"Origin": f"http://localhost:{self.port}"},
         )
         self.assertEqual(resp.status, 200)
         self.assertEqual(saved.get("did"), "1990000556")
 
     def test_no_origin_allowed_for_scripts(self):
-        resp, saved = self._post_json("/api/save", {"did": "1990000557"})
+        resp, saved = self._post_json(self._stok_path("/api/save"), {"did": "1990000557"})
         self.assertEqual(resp.status, 200)
         self.assertEqual(saved.get("did"), "1990000557")
 
@@ -531,6 +552,7 @@ class CsrfTests(ShimServerTestCase):
         # shares 127.0.0.1, so accepting any loopback hostname regardless of
         # port let a page from a local dev server, a container publishing to
         # loopback, or any local app with an XSS write the identity.
+        save = self._stok_path("/api/save")
         for origin in (
             "http://127.0.0.1:9999",
             "http://localhost:3000",
@@ -539,7 +561,7 @@ class CsrfTests(ShimServerTestCase):
         ):
             with self.subTest(origin=origin):
                 resp, err = self._post_json(
-                    "/api/save", {"did": "1990000777"},
+                    save, {"did": "1990000777"},
                     headers={"Origin": origin},
                 )
                 self.assertEqual(resp.status, 403)
@@ -548,7 +570,7 @@ class CsrfTests(ShimServerTestCase):
 
     def test_other_loopback_port_cannot_reset_the_mesh(self):
         conn = self._conn()
-        conn.request("POST", "/api/mesh-reset", b"",
+        conn.request("POST", self._stok_path("/api/mesh-reset"), b"",
                      {"Origin": f"http://127.0.0.1:{self.port + 1}"})
         resp = conn.getresponse()
         err = json.loads(resp.read())
@@ -558,7 +580,7 @@ class CsrfTests(ShimServerTestCase):
 
     def test_a_referer_from_another_loopback_port_is_rejected(self):
         resp, _err = self._post_json(
-            "/api/save", {"did": "1990000777"},
+            self._stok_path("/api/save"), {"did": "1990000777"},
             headers={"Referer": f"http://localhost:{self.port + 1}/panel.html"},
         )
         self.assertEqual(resp.status, 403)
@@ -567,7 +589,7 @@ class CsrfTests(ShimServerTestCase):
     def test_a_malformed_port_in_the_origin_is_rejected(self):
         # urlparse accepts this; .port raises only when it is read.
         resp, _err = self._post_json(
-            "/api/save", {"did": "1990000777"},
+            self._stok_path("/api/save"), {"did": "1990000777"},
             headers={"Origin": "http://127.0.0.1:notaport"},
         )
         self.assertEqual(resp.status, 403)
@@ -580,10 +602,11 @@ class CsrfTests(ShimServerTestCase):
         # fetches http://evil.example:<our port>/ and both headers agree,
         # both naming evil.example. Only 127.0.0.1 gets this far in the
         # first place, so a non-loopback origin is never ours.
+        save = self._stok_path("/api/save")
         for name in ("evil.example", "rebound.test", "xn--e1afmkfd.example"):
             with self.subTest(name=name):
                 resp, err = self._post_json(
-                    "/api/save", {"did": "1990000777"},
+                    save, {"did": "1990000777"},
                     headers={"Host": f"{name}:{self.port}",
                              "Origin": f"http://{name}:{self.port}"},
                 )
@@ -593,7 +616,7 @@ class CsrfTests(ShimServerTestCase):
 
     def test_a_rebound_name_cannot_reset_the_mesh_either(self):
         conn = self._conn()
-        conn.request("POST", "/api/mesh-reset", b"",
+        conn.request("POST", self._stok_path("/api/mesh-reset"), b"",
                      {"Host": f"evil.example:{self.port}",
                       "Origin": f"http://evil.example:{self.port}"})
         resp = conn.getresponse()
@@ -608,7 +631,7 @@ class CsrfTests(ShimServerTestCase):
         # send a Host that matched its own Origin.
         neighbour = f"127.0.0.1:{self.port + 1}"
         resp, err = self._post_json(
-            "/api/save", {"did": "1990000777"},
+            self._stok_path("/api/save"), {"did": "1990000777"},
             headers={"Host": neighbour, "Origin": f"http://{neighbour}"},
         )
         self.assertEqual(resp.status, 403)
@@ -619,7 +642,7 @@ class CsrfTests(ShimServerTestCase):
         # The check reads the server, not the request, so a Host that names
         # nothing must not change the answer for a genuine same-origin POST.
         resp, saved = self._post_json(
-            "/api/save", {"did": "1990000559"},
+            self._stok_path("/api/save"), {"did": "1990000559"},
             headers={"Host": "evil.example", "Origin": f"http://127.0.0.1:{self.port}"},
         )
         self.assertEqual(resp.status, 200)
@@ -628,6 +651,7 @@ class CsrfTests(ShimServerTestCase):
     def test_loopback_aliasing_on_our_own_port_still_allowed(self):
         # Any loopback spelling of this server on the port it is actually
         # listening on is the same origin, whatever the Host header says.
+        save = self._stok_path("/api/save")
         for host, origin in (
             (f"127.0.0.1:{self.port}", f"http://localhost:{self.port}"),
             (f"localhost:{self.port}", f"http://127.0.0.1:{self.port}"),
@@ -636,7 +660,7 @@ class CsrfTests(ShimServerTestCase):
             with self.subTest(origin=origin):
                 did = f"19900007{self.port % 100:02d}"
                 resp, saved = self._post_json(
-                    "/api/save", {"did": did},
+                    save, {"did": did},
                     headers={"Origin": origin, "Host": host},
                 )
                 self.assertEqual(resp.status, 200)
@@ -763,7 +787,7 @@ class ResponseShapeTests(ShimServerTestCase):
         self.assertEqual(resp.getheader("X-Content-Type-Options"), "nosniff")
 
     def test_local_api_errors_carry_error_and_msg(self):
-        resp, err = self._post_json("/api/save", {"did": PROD_DID})
+        resp, err = self._post_json(self._stok_path("/api/save"), {"did": PROD_DID})
         self.assertEqual(resp.status, 403)
         self.assertEqual(err.get("code"), 403)
         self.assertEqual(err.get("error"), err.get("msg"))
@@ -1163,7 +1187,8 @@ class ReplyBudgetTests(ShimServerTestCase):
         self.mod.Handler.timeout = 30
         self.mod.REPLY_WRITE_BUDGET = 0.3
         body = json.dumps({"did": "1990000777"}).encode()
-        head = (b"POST /api/save HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+        save = self._stok_path("/api/save").encode()
+        head = (b"POST " + save + b" HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                 b"Content-Type: application/json\r\nExpect: 100-continue\r\n"
                 b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n")
         got = b""
@@ -1184,7 +1209,7 @@ class ReplyBudgetTests(ShimServerTestCase):
 
     def test_an_ordinary_reply_is_untouched_by_the_budget(self):
         self.assertEqual(self.mod.REPLY_WRITE_BUDGET, 30.0)
-        resp, payload = self._post_json("/api/save", {"did": "1990000888"})
+        resp, payload = self._post_json(self._stok_path("/api/save"), {"did": "1990000888"})
         self.assertEqual(resp.status, 200, payload)
         self.assertEqual(self._state_did(), "1990000888")
 
@@ -1326,7 +1351,7 @@ class RequestBudgetTests(ShimServerTestCase):
         # The whole body in one send, which is every real client: the reader
         # under the deadline has to be the same reader for those.
         self.assertEqual(self.mod.REQUEST_READ_BUDGET, 30.0)
-        resp, payload = self._post_json("/api/save", {"did": "1990000777"})
+        resp, payload = self._post_json(self._stok_path("/api/save"), {"did": "1990000777"})
         self.assertEqual(resp.status, 200, payload)
         self.assertEqual(self._state_did(), "1990000777")
 
@@ -1533,7 +1558,7 @@ class StokLifecycleTests(ShimServerTestCase):
 
     def test_login_and_stok_roundtrip(self):
         pw = self.mod.password()
-        nonce = "0_02:00:00:00:04:23_1_12345"
+        nonce = self._fetch_challenge()
         hashed = self.mod.hash_password(nonce, pw, 1)
         resp, out = self._post_json(
             "/api/xqsystem/login",
@@ -1589,7 +1614,7 @@ class StokLifecycleTests(ShimServerTestCase):
             lambda: os.environ.__setitem__("LUCI_PASSWORD", prior)
             if prior is not None else os.environ.pop("LUCI_PASSWORD", None)
         )
-        nonce = "0_02:00:00:00:04:23_1_12345"
+        nonce = self._fetch_challenge()
         hashed = self.mod.hash_password(nonce, self.mod.password(), 1)
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
@@ -1724,22 +1749,19 @@ class RemotePeerIdentityWriteTests(ShimServerTestCase):
         self.assertEqual(self._state_did(), self.START_DID)
 
     def test_only_the_peer_being_local_separates_these_two_requests(self):
-        """The same bytes, allowed from here and refused from off-box.
-
-        No stok, no Origin, no Referer -- the shape curl and every script send,
-        and the shape _csrf_ok() must accept, which is why it cannot be the
-        check that answers a remote peer. Both requests are byte-identical; the
-        only difference is what _is_loopback() says, so it is the only thing that
-        can account for one 200 and one 401.
-        """
+        """SEC-03: no stok is refused for both loopback and remote peers."""
         path, payload = "/api/save", {"did": "1990000806"}
-        resp, body = self._post_json(path, payload)
+        self._assert_refused(*self._post_json(path, payload))
+        self.assertEqual(self._state_did(), self.START_DID)
+
+        # Valid stok succeeds from loopback.
+        resp, body = self._post_json(self._stok_path(path), payload)
         self.assertEqual(resp.status, 200)
         self.assertEqual(body.get("did"), payload["did"])
 
+        # Missing stok is still refused from a remote peer.
         self._remote()
         self._assert_refused(*self._post_json(path, {"did": "1990000807"}))
-        # The first write stands and the second never landed.
         self.assertEqual(self._state_did(), payload["did"])
 
     def test_a_remote_peer_with_a_valid_stok_is_allowed(self):
@@ -1771,14 +1793,18 @@ class RemotePeerIdentityWriteTests(ShimServerTestCase):
         self.assertEqual(self._state_did(), self.START_DID)
 
     def test_the_same_writes_still_work_from_this_box(self):
-        # The control. Without it every assertion above is satisfied by a shim
-        # that refuses these routes to everyone, which is not the claim.
+        # The control: with a valid stok, the same writes succeed from loopback.
+        tok = self.mod.new_stok()
         for path, payload in self.ATTEMPTS:
             with self.subTest(path=path):
-                resp, _body = self._post_json(path, payload)
+                resp, _body = self._post_json(self._stok_path(path, tok), payload)
                 self.assertEqual(resp.status, 200)
                 self.assertEqual(self._state_did(), payload["did"])
-        resp, _state = self._mesh_reset()
+        conn = self._conn()
+        conn.request("POST", self._stok_path("/api/mesh-reset", tok), b"")
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
         self.assertEqual(resp.status, 200)
 
     def test_the_refusal_carries_no_credential_and_no_store_detail(self):
@@ -1968,7 +1994,7 @@ class LoginThrottleE2ETests(ShimServerTestCase):
 
     def _good_login(self):
         pw = self.mod.password()
-        nonce = "0_02:00:00:00:04:23_1_12345"
+        nonce = self._fetch_challenge()
         hashed = self.mod.hash_password(nonce, pw, 1)
         return self._post_json(
             "/api/xqsystem/login",
@@ -2175,7 +2201,7 @@ class StoreUnavailableTests(ShimServerTestCase):
 
     def test_api_save_answers_503(self):
         with self._unwritable():
-            resp, err = self._post_json("/api/save", {"did": "1990000777"})
+            resp, err = self._post_json(self._stok_path("/api/save"), {"did": "1990000777"})
         self.assertEqual(resp.status, 503)
         self.assertEqual(err.get("code"), 503)
         self.assertIn("not writable", err.get("error") or "")
@@ -2184,7 +2210,7 @@ class StoreUnavailableTests(ShimServerTestCase):
     def test_the_identity_panel_gets_a_page_and_not_a_dead_socket(self):
         conn = self._conn()
         with self._unwritable():
-            conn.request("POST", "/identity", b"did=1990000777",
+            conn.request("POST", self._stok_path("/identity"), b"did=1990000777",
                          {"Content-Type": "application/x-www-form-urlencoded"})
             resp = conn.getresponse()
             page = resp.read().decode("utf-8")
@@ -2196,7 +2222,7 @@ class StoreUnavailableTests(ShimServerTestCase):
         with patch.object(self.mod.mesh_role, "reset",
                           side_effect=OSError("read-only file system")):
             conn = self._conn()
-            conn.request("POST", "/api/mesh-reset")
+            conn.request("POST", self._stok_path("/api/mesh-reset"))
             resp = conn.getresponse()
             err = json.loads(resp.read())
             conn.close()
@@ -2362,7 +2388,7 @@ class MeshRoleReadTests(ShimServerTestCase):
         with patch.object(self.mod.mesh_role, "reset",
                           side_effect=OSError("read-only file system")):
             conn = self._conn()
-            conn.request("POST", "/api/mesh-reset")
+            conn.request("POST", self._stok_path("/api/mesh-reset"))
             self.assertEqual(conn.getresponse().status, 503)
             conn.close()
         with self.mod._mesh_role_lock:
@@ -2387,7 +2413,7 @@ class XssTests(ShimServerTestCase):
         evil_did = "1'</script><script>alert(1)</script>"
         conn = self._conn()
         conn.request(
-            "POST", "/identity",
+            "POST", self._stok_path("/identity"),
             f"did={evil_did}".encode(),
             {"Content-Type": "application/x-www-form-urlencoded"},
         )
@@ -2402,6 +2428,7 @@ class XssTests(ShimServerTestCase):
 
 class IdentityWriteE2ETests(ShimServerTestCase):
     def test_production_did_write_fails_and_disk_untouched(self):
+        save = self._stok_path("/api/save")
         for payload in (
             {"did": PROD_DID},
             {"did": "0" + PROD_DID},
@@ -2415,7 +2442,7 @@ class IdentityWriteE2ETests(ShimServerTestCase):
             {"did": PROD_DID, "allow_production": "true"},
             {"did": PROD_DID, "allow_production": 1},
         ):
-            resp, err = self._post_json("/api/save", payload)
+            resp, err = self._post_json(save, payload)
             self.assertEqual(resp.status, 403, payload)
             self.assertIn("production", (err.get("error") or "").lower(), payload)
         self.assertEqual(self._state_did(), "1990000423")
@@ -2433,15 +2460,16 @@ class IdentityWriteE2ETests(ShimServerTestCase):
         self.assertNotIn("body.allow_production", html)
         self.assertNotIn("allow_production", html)
 
+        tok = self.mod.new_stok()
         resp, err = self._post_json(
-            "/api/save", {"did": PROD_DID, "allow_production": True},
+            self._stok_path("/api/save", tok), {"did": PROD_DID, "allow_production": True},
         )
         self.assertEqual(resp.status, 403)
         self.assertIn("production DID", err.get("error") or err.get("msg") or "")
 
         conn = self._conn()
         conn.request(
-            "POST", "/identity",
+            "POST", self._stok_path("/identity", tok),
             ("did=%s&allow_production=true" % PROD_DID).encode(),
             {"Content-Type": "application/x-www-form-urlencoded"},
         )
@@ -2452,7 +2480,6 @@ class IdentityWriteE2ETests(ShimServerTestCase):
         self.assertIn("production DID", page)
         self.assertNotIn('name="allow_production"', page)
 
-        tok = self.mod.new_stok()
         resp, ot = self._post_json(
             "/cgi-bin/luci/;stok=%s/api/xqsystem/miio_ot" % tok,
             {"did": PROD_DID, "allow_production": True},
@@ -2475,6 +2502,8 @@ class IdentityWriteE2ETests(ShimServerTestCase):
         without either of those: WHC topo_info uplink is production.lan_mac.
         """
         before = json.loads((Path(self.tmp.name) / "dinfo.json").read_text())
+        tok = self.mod.new_stok()
+        save = self._stok_path("/api/save", tok)
         # luci validate_identity requires colon-separated hex; dashed /
         # compact spellings are invalid mac at this layer. identity_store
         # still folds those aliases on the activate/cp path.
@@ -2483,12 +2512,12 @@ class IdentityWriteE2ETests(ShimServerTestCase):
             {"did": "1990000777", "mac": PROD_MAC.lower()},
             {"mac": PROD_MAC, "allow_production": True},
         ):
-            resp, err = self._post_json("/api/save", payload)
+            resp, err = self._post_json(save, payload)
             self.assertEqual(resp.status, 403, payload)
             self.assertIn("production MAC", (err.get("error") or err.get("msg") or ""), payload)
         conn = self._conn()
         conn.request(
-            "POST", "/identity",
+            "POST", self._stok_path("/identity", tok),
             b"did=1990000777&mac=02:00:00:00:02:02",
             {"Content-Type": "application/x-www-form-urlencoded"},
         )
@@ -2518,7 +2547,7 @@ class IdentityWriteE2ETests(ShimServerTestCase):
         """
         tok = self.mod.new_stok()
         for path, payload, http_ok in (
-            ("/api/save", {"did": "1990000999", "bound": "false"}, 200),
+            (self._stok_path("/api/save", tok), {"did": "1990000999", "bound": "false"}, 200),
             (
                 "/cgi-bin/luci/;stok=%s/api/xqsystem/miio_ot" % tok,
                 {"did": "1990000999", "bound": "false"},
@@ -2540,7 +2569,7 @@ class IdentityWriteE2ETests(ShimServerTestCase):
 
         conn = self._conn()
         conn.request(
-            "POST", "/identity",
+            "POST", self._stok_path("/identity", tok),
             b"did=1990000999&bound=false",
             {"Content-Type": "application/x-www-form-urlencoded"},
         )
@@ -2554,7 +2583,7 @@ class IdentityWriteE2ETests(ShimServerTestCase):
 
         # Control: an actual true still marks bound, so the test above is
         # about the spelling rather than a write that never sets the flag.
-        resp, saved = self._post_json("/api/save", {"did": "1990000999", "bound": True})
+        resp, saved = self._post_json(self._stok_path("/api/save", tok), {"did": "1990000999", "bound": True})
         self.assertEqual(resp.status, 200)
         self.assertTrue(saved.get("bound"))
 
@@ -2581,7 +2610,7 @@ class IdentityWriteE2ETests(ShimServerTestCase):
             "join_gate": True,
         }
         for path, http_ok in (
-            ("/api/save", 200),
+            (self._stok_path("/api/save", tok), 200),
             ("/cgi-bin/luci/;stok=%s/api/xqsystem/miio_ot" % tok, 200),
         ):
             with self.subTest(path=path):
@@ -2601,7 +2630,7 @@ class IdentityWriteE2ETests(ShimServerTestCase):
 
         conn = self._conn()
         conn.request(
-            "POST", "/identity",
+            "POST", self._stok_path("/identity", tok),
             b"did=1990000888&role=cap&mesh_role=primary&allow_primary=true",
             {"Content-Type": "application/x-www-form-urlencoded"},
         )
@@ -2625,7 +2654,7 @@ class IdentityWriteE2ETests(ShimServerTestCase):
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
             resp, saved = self._post_json(
-                "/api/save",
+                self._stok_path("/api/save"),
                 {"did": "1990000600", "miot_key": "supersecretkey123",
                  "token": "supersecrettoken456"},
             )
@@ -2645,7 +2674,7 @@ class IdentityWriteE2ETests(ShimServerTestCase):
         # to choose: a did field of nearly MAX_BODY_BYTES used to come back
         # quoted in full, in both `error` and `msg`.
         big = "9" * (self.mod.MAX_BODY_BYTES // 2) + "z"
-        resp, err = self._post_json("/api/save", {"did": big})
+        resp, err = self._post_json(self._stok_path("/api/save"), {"did": big})
         self.assertEqual(resp.status, 403)
         self.assertIn("invalid did", err.get("error") or "")
         self.assertLess(len(json.dumps(err)), 600, len(json.dumps(err)))
@@ -2656,7 +2685,7 @@ class IdentityWriteE2ETests(ShimServerTestCase):
         # where a 64 KiB field became a 64 KiB document.
         big = "9" * 20000 + "z"
         conn = self._conn()
-        conn.request("POST", "/identity", b"did=" + big.encode(),
+        conn.request("POST", self._stok_path("/identity"), b"did=" + big.encode(),
                      {"Content-Type": "application/x-www-form-urlencoded"})
         resp = conn.getresponse()
         page = resp.read().decode("utf-8")
@@ -2668,7 +2697,7 @@ class IdentityWriteE2ETests(ShimServerTestCase):
 
     def test_uci_injection_rejected_via_http(self):
         resp, err = self._post_json(
-            "/api/save", {"token": "tok'\noption ssh '1"},
+            self._stok_path("/api/save"), {"token": "tok'\noption ssh '1"},
         )
         self.assertEqual(resp.status, 403)
         self.assertIn("token", err.get("error") or "")
@@ -2676,11 +2705,12 @@ class IdentityWriteE2ETests(ShimServerTestCase):
 
     def test_concurrent_saves_leave_valid_json(self):
         errors: list[BaseException] = []
+        tok = self.mod.new_stok()
 
         def save(i: int) -> None:
             try:
                 resp, saved = self._post_json(
-                    "/api/save", {"did": f"19900007{i:02d}"}, timeout=15.0,
+                    self._stok_path("/api/save", tok), {"did": f"19900007{i:02d}"}, timeout=15.0,
                 )
                 assert resp.status == 200, resp.status
             except BaseException as exc:  # noqa: BLE001 - surface in main thread
@@ -2826,6 +2856,8 @@ class RequestFuzzTests(ShimServerTestCase):
         write anyway.
         """
         method, path = self.WRITE_ROUTES[index % len(self.WRITE_ROUTES)]
+        if b";stok=" not in path:
+            path = f"/;stok={self.mod.new_stok()}".encode() + path
         body = rnd.choice(self.WRITE_BODIES)
         headers = list(rnd.choice(self.WRITE_NOISE))
         headers.append(rnd.choice([
@@ -3078,7 +3110,7 @@ class SecretExposureTests(ShimServerTestCase):
         self.secrets = set(self.canaries.values()) | {self.PASSWORD}
 
     def _stok(self) -> str:
-        nonce = "0_02:00:00:00:04:23_1_12345"
+        nonce = self._fetch_challenge()
         hashed = self.mod.hash_password(nonce, self.PASSWORD, 1)
         log = io.StringIO()
         with contextlib.redirect_stderr(log):
@@ -3205,7 +3237,7 @@ class BleGatewayConfigRouteTests(ShimServerTestCase):
     def test_post_updates_mesh2_config_and_leaves_hub_yaml_untouched(self):
         hub_before = (ROOT / "hub.yaml").read_bytes()
         resp, body = self._post_json(
-            "/api/ble-gateway",
+            self._stok_path("/api/ble-gateway"),
             {"mesh_enabled": True, "rssi_min": -90, "mesh_proxy_rssi_min": -80},
         )
         self.assertEqual(resp.status, 200)
@@ -3216,8 +3248,9 @@ class BleGatewayConfigRouteTests(ShimServerTestCase):
         self.assertEqual((ROOT / "hub.yaml").read_bytes(), hub_before)
 
     def test_post_rejects_cross_origin_and_invalid_bounds(self):
+        tok = self.mod.new_stok()
         resp, err = self._post_json(
-            "/api/ble-gateway",
+            self._stok_path("/api/ble-gateway", tok),
             {"mesh_enabled": True},
             headers={"Origin": "http://evil.example"},
         )
@@ -3225,7 +3258,7 @@ class BleGatewayConfigRouteTests(ShimServerTestCase):
         self.assertIn("cross-origin", err.get("error") or "")
         self.assertFalse(self._ble_cfg_path.exists())
 
-        resp2, err2 = self._post_json("/api/ble-gateway", {"rssi_min": -10})
+        resp2, err2 = self._post_json(self._stok_path("/api/ble-gateway", tok), {"rssi_min": -10})
         self.assertEqual(resp2.status, 400)
         self.assertIn("rssi_min", err2.get("error") or "")
 
@@ -3241,11 +3274,12 @@ class BleGatewayConfigRouteTests(ShimServerTestCase):
         self.assertEqual(data_p.get("code"), 401)
 
         tok = self.mod.new_stok()
-        resp_ok, saved = self._post_json(
-            f"/;stok={tok}/api/ble-gateway",
-            {"mesh_enabled": True},
-            headers={"Origin": "http://192.0.2.10:18088"},
-        )
+        with patch.object(self.mod.Handler, "_is_loopback", return_value=False):
+            resp_ok, saved = self._post_json(
+                f"/;stok={tok}/api/ble-gateway",
+                {"mesh_enabled": True},
+                headers={"Origin": "http://192.0.2.10:18088"},
+            )
         self.assertEqual(resp_ok.status, 200)
         self.assertIs(saved["mesh_enabled"], True)
 

@@ -32,8 +32,14 @@ from pathlib import Path
 
 _MAX_PLUGIN_BYTES = 1024 * 1024
 _HELP_WORDS = ("-h", "--help", "help")
-USAGE = """usage: patch-mosq-plugin.py <in.so> <out.so>
-Patch vendor libmosq_central_plugin.so (v0.0.8 or v0.10.8) for App MQTT."""
+USAGE = """usage: patch-mosq-plugin.py [--unsafe-cn-only] <in.so> <out.so>
+Restrictive lab patcher for vendor libmosq_central_plugin.so (v0.0.8 / v0.10.8).
+
+By default this tool REFUSES to weaken authentication or ACL enforcement
+because ARM32 4-byte instruction replacements cannot implement X.509 CN-to-
+principal mapping or per-topic ACL tables. Pass --unsafe-cn-only ONLY for an
+isolated lab CA to patch CN strcmp/strncmp mismatch sites while preserving
+auth_device_block and ACL fail-closed (MOSQ_ERR_ACL_DENIED = 12)."""
 
 # --- v0.0.8 (38032-byte, OpenSSL 1.1) ---------------------------------------
 # ARM bl strcmp at mqtt auth CN check (objdump of official v0.0.8)
@@ -131,42 +137,46 @@ def _kind(data: bytearray) -> str | None:
     return None
 
 
-def _patch_v008(data: bytearray) -> int:
-    n = 0
-    for off, old, new, label in (
-        (_OFF, _OLD, _NEW, "CN strcmp"),
-        (_TYPE_OFF, _TYPE_OLD, _TYPE_NEW, "device-type cmp"),
-    ):
-        got = _apply4(data, off, old, new, label)
-        if got < 0:
-            return -1
-        n += got
-    auth = _at(data, _AUTH_OFF, 8)
-    if auth != _AUTH_NEW:
-        if auth != _AUTH_OLD and not auth.startswith((b"\x00\x00\xa0\xe3", b"\x01\x00\xa0\xe3")):
-            print(
-                f"unexpected bytes at 0x{_AUTH_OFF:x}: {auth.hex()}",
-                file=sys.stderr,
-            )
-            return -1
-        data[_AUTH_OFF : _AUTH_OFF + 8] = _AUTH_NEW
-        n += 1
-        print(f"patched auth_device_block @ 0x{_AUTH_OFF:x} (return success)")
+def _patch_v008(data: bytearray, *, cn_only: bool = True) -> int:
+    """Patch v0.0.8 CN strcmp mismatch only; keep device-type and auth_device_block fail-closed."""
+    n = _apply4(data, _OFF, _OLD, _NEW, "CN strcmp")
+    if n < 0:
+        return -1
+    if not cn_only:
+        return n
     return n
 
 
-def _patch_v0108(data: bytearray) -> int:
+def _patch_v0108(data: bytearray, *, cn_only: bool = True) -> int:
+    """Patch v0.10.8 CN strncmp mismatches only; preserve auth_device_block & ACL fail-closed."""
     n = 0
     for off, old, new, label in (
         (_V0108_CN1_OFF, _V0108_CN1_OLD, _V0108_CN1_NEW, "first CN strncmp"),
         (_V0108_CN2_OFF, _V0108_CN2_OLD, _V0108_CN2_NEW, "second-chance CN strncmp"),
-        (_V0108_SKIP_OFF, _V0108_SKIP_OLD, _V0108_SKIP_NEW, "skip type/auth_device_block"),
-        (_V0108_ACL_OFF, _V0108_ACL_OLD, _V0108_ACL_NEW, "ACL no-client allow"),
     ):
         got = _apply4(data, off, old, new, label)
         if got < 0:
             return -1
         n += got
+    # If input had previously been weakened to bypass ACL denial (mov r4, #0), restore
+    # MOSQ_ERR_ACL_DENIED (mov r4, #0xc) so ACL stays fail-closed.
+    acl_cur = _at(data, _V0108_ACL_OFF, 4)
+    if acl_cur == _V0108_ACL_NEW:
+        data[_V0108_ACL_OFF : _V0108_ACL_OFF + 4] = _V0108_ACL_OLD
+        print(f"restored ACL fail-closed (MOSQ_ERR_ACL_DENIED) @ 0x{_V0108_ACL_OFF:x}")
+        n += 1
+    elif acl_cur != _V0108_ACL_OLD:
+        print(f"unexpected bytes at 0x{_V0108_ACL_OFF:x}: {acl_cur.hex()}", file=sys.stderr)
+        return -1
+    # If input had previously been weakened to skip type/auth_device_block, restore original beq.
+    skip_cur = _at(data, _V0108_SKIP_OFF, 4)
+    if skip_cur == _V0108_SKIP_NEW:
+        data[_V0108_SKIP_OFF : _V0108_SKIP_OFF + 4] = _V0108_SKIP_OLD
+        print(f"restored type/auth_device_block guard @ 0x{_V0108_SKIP_OFF:x}")
+        n += 1
+    elif skip_cur != _V0108_SKIP_OLD:
+        print(f"unexpected bytes at 0x{_V0108_SKIP_OFF:x}: {skip_cur.hex()}", file=sys.stderr)
+        return -1
     return n
 
 
@@ -230,11 +240,29 @@ def main(argv: list[str]) -> int:
     if len(args) == 1 and args[0] in _HELP_WORDS:
         print(USAGE)
         return 0
-    if len(args) != 2 or any(a.startswith("-") for a in args):
-        print("usage: patch-mosq-plugin.py <in.so> <out.so>", file=sys.stderr)
+    unsafe_cn_only = False
+    pos: list[str] = []
+    for a in args:
+        if a == "--unsafe-cn-only":
+            unsafe_cn_only = True
+        elif a.startswith("-"):
+            print("usage: patch-mosq-plugin.py [--unsafe-cn-only] <in.so> <out.so>", file=sys.stderr)
+            return 2
+        else:
+            pos.append(a)
+    if len(pos) != 2:
+        print("usage: patch-mosq-plugin.py [--unsafe-cn-only] <in.so> <out.so>", file=sys.stderr)
         return 2
-    src = Path(args[0])
-    dst = Path(args[1])
+    if not unsafe_cn_only:
+        print(
+            "refusing to weaken libmosq_central_plugin.so auth/ACL by default; "
+            "ARM32 4-byte patches cannot enforce identity-bound ACLs. "
+            "Use --unsafe-cn-only only for an isolated lab CA (ACL fail-closed and auth_device_block remain enabled).",
+            file=sys.stderr,
+        )
+        return 2
+    src = Path(pos[0])
+    dst = Path(pos[1])
     try:
         data, src_mode = _read_plugin_bytes(src)
     except FileNotFoundError:
@@ -245,9 +273,9 @@ def main(argv: list[str]) -> int:
         return 1
     kind = _kind(data)
     if kind == "v0108":
-        n = _patch_v0108(data)
+        n = _patch_v0108(data, cn_only=True)
     elif kind == "v008":
-        n = _patch_v008(data)
+        n = _patch_v008(data, cn_only=True)
     else:
         print(
             f"unrecognised libmosq_central_plugin.so ({len(data)} bytes)",

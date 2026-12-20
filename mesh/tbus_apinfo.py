@@ -40,7 +40,9 @@ from mesh.backends.tbus_ubus import (
     read_message,
 )
 from mesh.backends.xiaomi_cab import (
+    _needs_lookup,
     offline_mode,
+    resolve_host_bounded,
     safe_timeout,
 )
 from loglimit import RateLimitedLog, flush_all, write_line
@@ -199,6 +201,7 @@ def open_connection(
     timeout: object = None,
     sock=None,
     resolved_target: tuple[str, int] | None = None,
+    stop: threading.Event | None = None,
 ):
     """Connected socket, or raise before create_connection when the gate fails."""
     budget = apinfo_timeout(timeout)
@@ -206,7 +209,22 @@ def open_connection(
         sock.settimeout(budget)
         return sock, False
     target = resolved_target if resolved_target is not None else connect_target(host, port)
-    raw = socket.create_connection(target, budget)
+    dial_addr = target
+    dial_t = budget
+    if _needs_lookup(target[0]):
+        infos, left = resolve_host_bounded(
+            target[0],
+            target[1],
+            budget,
+            stop=stop,
+            prefix="tbus apinfo",
+        )
+        sockaddr = infos[0][4]
+        dial_addr = (sockaddr[0], sockaddr[1])
+        dial_t = left
+    if stop is not None and stop.is_set():
+        raise TimeoutError("tbus apinfo: cancelled before connect")
+    raw = socket.create_connection(dial_addr, dial_t)
     try:
         tcp_splice.tune_socket(raw, keepalive=False, nodelay=True)
         raw.settimeout(budget)
@@ -278,6 +296,7 @@ def run_loop(
     *,
     once: bool = False,
     sock=None,
+    sock_factory=None,
     host: object = None,
     port: object = None,
     timeout: object = None,
@@ -286,7 +305,11 @@ def run_loop(
     bound: bool | None = None,
     did: object | None = None,
 ) -> int:
-    """Send trafficd apinfo, then repeat until `stop` unless `once`."""
+    """Send trafficd apinfo, then repeat until `stop` unless `once`.
+
+    When `sock` or `sock_factory` is supplied, every iteration stays on that
+    injected transport and never falls back to dialing the real network.
+    """
     if sn is None or bound is None or did is None:
         d_sn, d_bound, d_did = load_optional_dinfo()
         if sn is None:
@@ -298,26 +321,34 @@ def run_loop(
     interval = apinfo_period(period)
     budget = apinfo_timeout(timeout)
     frame = encode_trafficd_invoke(identity, sn=sn, bound=bound, did=did)
-    injected = sock
+    injected_mode = sock is not None or sock_factory is not None
     failures = 0
     cached_target: tuple[str, int] | None = None
     next_target_at = 0.0
-    live_conn = None
+    live_conn = sock
+    live_owned = False
+    live_hello_done = False
     live_target: tuple[str, int] | None = None
 
     def _close_live() -> None:
-        nonlocal live_conn, live_target
-        c, live_conn, live_target = live_conn, None, None
-        _close_quietly(c)
+        nonlocal live_conn, live_owned, live_hello_done, live_target
+        c, owned = live_conn, live_owned
+        live_conn = None
+        live_owned = False
+        live_hello_done = False
+        live_target = None
+        if owned:
+            _close_quietly(c)
 
     try:
         while not stop.is_set():
             wait_s = interval
             try:
-                if once or injected is not None:
+                if once:
+                    cur_sock = sock_factory() if (sock is None and sock_factory is not None) else sock
                     send_once(
                         identity,
-                        sock=injected,
+                        sock=cur_sock,
                         host=host,
                         port=port,
                         timeout=timeout,
@@ -326,6 +357,38 @@ def run_loop(
                         did=did,
                         frame=frame,
                     )
+                elif injected_mode:
+                    if live_conn is not None and live_hello_done:
+                        try:
+                            _drain(live_conn, max_frames=32, timeout=budget)
+                            live_conn.sendall(frame)
+                        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, EOFError, OSError):
+                            _close_live()
+                            if sock_factory is None:
+                                raise
+                    if live_conn is None:
+                        if sock_factory is not None:
+                            conn = sock_factory()
+                            conn, owned = open_connection(
+                                host=host, port=port, timeout=timeout, sock=conn, stop=stop
+                            )
+                            try:
+                                _send_after_hello(conn, frame)
+                            except BaseException:
+                                if owned:
+                                    _close_quietly(conn)
+                                raise
+                            live_conn = conn
+                            live_owned = owned
+                            live_hello_done = True
+                        else:
+                            raise ConnectionError("tbus apinfo: injected socket closed")
+                    elif not live_hello_done:
+                        open_connection(
+                            host=host, port=port, timeout=timeout, sock=live_conn, stop=stop
+                        )
+                        _send_after_hello(live_conn, frame)
+                        live_hello_done = True
                 else:
                     now_m = time.monotonic()
                     if cached_target is None or now_m >= next_target_at:
@@ -341,7 +404,11 @@ def run_loop(
                             _close_live()
                     if live_conn is None:
                         conn, _owned = open_connection(
-                            host=host, port=port, timeout=timeout, resolved_target=cached_target
+                            host=host,
+                            port=port,
+                            timeout=timeout,
+                            resolved_target=cached_target,
+                            stop=stop,
                         )
                         try:
                             _send_after_hello(conn, frame)
@@ -349,6 +416,8 @@ def run_loop(
                             _close_quietly(conn)
                             raise
                         live_conn = conn
+                        live_owned = _owned
+                        live_hello_done = True
                         live_target = cached_target
                 if failures >= 3:
                     log(f"CAP:784 succeeds again after {failures} failure(s)")
@@ -361,8 +430,9 @@ def run_loop(
                     _err_log(f"{type(exc).__name__}: {exc}")
                 if once:
                     raise
+                if injected_mode and sock_factory is None:
+                    return 0
                 wait_s = min(60.0, interval * (2 ** min(max(0, failures - 1), 5)))
-            injected = None
             if once or stop.is_set():
                 return 0
             if stop.wait(wait_s):
@@ -373,19 +443,30 @@ def run_loop(
         flush_all()
 
 
-def serve_in_thread(stop: threading.Event) -> None:
+def serve_in_thread(
+    stop: threading.Event,
+    *,
+    host: object = None,
+    port: object = None,
+) -> None:
     """Background trafficd apinfo; never logs sn or payloads."""
     try:
-        run_loop(stop, load_identity())
+        run_loop(stop, load_identity(), host=host, port=port)
     except Exception as exc:
         log(f"{type(exc).__name__}: {exc}")
 
 
-def start_apinfo_thread(stop: threading.Event) -> threading.Thread:
+def start_apinfo_thread(
+    stop: threading.Event,
+    *,
+    host: object = None,
+    port: object = None,
+) -> threading.Thread:
     """Daemon thread that repeats the CAP:784 trafficd report."""
     t = threading.Thread(
         target=serve_in_thread,
         args=(stop,),
+        kwargs={"host": host, "port": port},
         daemon=True,
         name="tbus-apinfo",
     )

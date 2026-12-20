@@ -17,7 +17,6 @@ import binascii
 import concurrent.futures
 import contextlib
 from dataclasses import dataclass
-import hashlib
 import ipaddress
 import json
 import os
@@ -25,12 +24,10 @@ from pathlib import Path
 import re
 import selectors
 import socket
-import stat
-import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable
+from typing import Any
 
 ROOT = Path((os.environ.get("XIAOMIHUB_ROOT") or "").strip() or Path(__file__).resolve().parents[2])
 for _p in (ROOT / "lib", ROOT / "ot", ROOT):
@@ -40,7 +37,6 @@ for _p in (ROOT / "lib", ROOT / "ot", ROOT):
 from central_certs import (
     CERT_MAX_BYTES as _CERT_MAX_BYTES,
     DEFAULT_CA_PEM as _DEFAULT_CA_PEM,
-    extract_peer_cn as _extract_peer_cn,
     generate_ec_key_and_csr,
     validate_cert_pair,
 )
@@ -56,12 +52,15 @@ from wire.central_profile import (
     ROLE_PRIMARY,
     ROLE_SECONDARY,
     ROLE_UNKNOWN,
+    BeaconReplayGuard,
     CentralProfile,
     compare_profiles,
     compute_cert_cn,
     compute_mid,
+    derive_beacon_key,
     pack_ot_beacon,
-    parse_ot_beacon,
+    parse_ot_beacon as parse_ot_beacon,
+    parse_ot_beacon_ex,
     parse_priority_str,
 )
 
@@ -261,16 +260,21 @@ class CentralAclStore:
             cur_ver = self._doc.get("version", 0)
             if isinstance(cur_ver, (int, float)) and int(new_ver) <= int(cur_ver):
                 return False
+            encoded = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            try:
+                self._data_path.parent.mkdir(parents=True, exist_ok=True)
+                safeio.atomic_write_bytes(
+                    self._data_path,
+                    encoded,
+                    mode=0o644,
+                    sync=True,
+                    fsync_parent=True,
+                    refuse_symlink=True,
+                )
+            except OSError as exc:
+                _log_limited("acl-write", f"failed to persist acl.json v{int(new_ver)}: {exc}")
+                return False
             self._doc = obj
-        with contextlib.suppress(OSError):
-            self._data_path.parent.mkdir(parents=True, exist_ok=True)
-            safeio.atomic_write_bytes(
-                self._data_path,
-                json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8"),
-                mode=0o644,
-                sync=False,
-                refuse_symlink=True,
-            )
         return True
 
     def build_auth_response(self, model: str) -> dict | None:
@@ -344,6 +348,7 @@ class MipsCentralService:
         udp_port: int = DEFAULT_OT_BEACON_PORT,
         bind_udp: bool = True,
         prop_svc: object | None = None,
+        beacon_key: bytes | str | None = None,
     ) -> None:
         self.rootfs = Path(rootfs)
         self.data_dir = Path(data_dir)
@@ -382,8 +387,20 @@ class MipsCentralService:
         self._master_did = ""
         self._master_ip = ""
         self._master_port = self.mqtt_port
+        self._pending_secondary: tuple[str, str, int] | None = None
+        self._pending_primary_challenge = False
+        self._active_sel: selectors.BaseSelector | None = None
         self._certs_ready = False
         self._cert_req_inflight = False
+        if beacon_key is None:
+            raw_bkey = (os.environ.get("XH_CENTRAL_BEACON_KEY") or "").strip() or str(
+                hubconf.get("central.beacon_key", "") or ""
+            ).strip()
+            self._beacon_secret: bytes | str = raw_bkey
+        else:
+            self._beacon_secret = beacon_key
+        self._beacon_counter = max(1, time.time_ns() & 0xFFFFFFFFFFFFFFFF)
+        self._replay_guard = BeaconReplayGuard()
 
         self._election_deadline = 0.0
         self._last_vote_tx = 0.0
@@ -509,6 +526,27 @@ class MipsCentralService:
     def self_mid(self) -> bytes:
         return compute_mid(self._uid, self._homeid)
 
+    def _beacon_auth_key(self) -> bytes | None:
+        secret = self._beacon_secret
+        if not secret:
+            return None
+        key = derive_beacon_key(secret, self.self_mid)
+        return key or None
+
+    def _next_beacon_counter(self) -> int:
+        now_ns = time.time_ns() & 0xFFFFFFFFFFFFFFFF
+        with self._lock:
+            nxt = max(now_ns, self._beacon_counter + 1) & 0xFFFFFFFFFFFFFFFF
+            if nxt == 0:
+                nxt = 1
+            self._beacon_counter = nxt
+            return nxt
+
+    def _pack_beacon(self, role: int) -> bytes:
+        key = self._beacon_auth_key()
+        ctr = self._next_beacon_counter() if key is not None else None
+        return pack_ot_beacon(self.build_self_profile(role), self.mqtt_port, auth_key=key, counter=ctr)
+
     def build_self_profile(self, role_override: int | None = None) -> CentralProfile:
         role = self._role if role_override is None else role_override
         did_int = int(self._did) if self._did.isdigit() else 0
@@ -624,6 +662,25 @@ class MipsCentralService:
         conn.subscribe(("master/#",))
 
     def _on_remote_ready(self, conn: _MqttConn) -> None:
+        pending = self._pending_secondary
+        was_challenge = self._pending_primary_challenge
+        if pending is not None:
+            peer_did, peer_ip, peer_port = pending
+            self._pending_secondary = None
+            self._pending_primary_challenge = False
+            if was_challenge and self._role == ROLE_PRIMARY:
+                log(f"mTLS-verified stronger primary did={peer_did}; demoting for re-election")
+                self._change_role_to(ROLE_UNKNOWN, sel=self._active_sel)
+                return
+            if self._role == ROLE_UNKNOWN:
+                self._change_role_to(
+                    ROLE_SECONDARY,
+                    master_did=peer_did,
+                    master_ip=peer_ip,
+                    master_port=peer_port,
+                    sel=self._active_sel,
+                    keep_remote=True,
+                )
         subs: list[str] = []
         if self._did:
             subs.append(f"{self._did}/#")
@@ -636,6 +693,11 @@ class MipsCentralService:
         log(f"secondary connected to primary {self._master_did or '?'} ({self._master_ip}:{self._master_port})")
 
     def _on_remote_close(self, _conn: _MqttConn, reason: str) -> None:
+        if self._pending_secondary is not None:
+            peer_did, peer_ip, _peer_port = self._pending_secondary
+            self._pending_secondary = None
+            self._pending_primary_challenge = False
+            _log_limited("probe-fail", f"mTLS verification failed for peer did={peer_did}@{peer_ip}: {reason}")
         if self._role == ROLE_SECONDARY and self._secondary_unhealthy_since <= 0.0:
             self._secondary_unhealthy_since = time.monotonic()
         _log_limited("remote-close", f"secondary mTLS link closed: {reason}")
@@ -1159,12 +1221,17 @@ class MipsCentralService:
         master_ip: str = "",
         master_port: int = DEFAULT_MQTT_PORT,
         sel: selectors.BaseSelector | None = None,
+        keep_remote: bool = False,
     ) -> None:
         old_role = self._role
         if old_role == new_role and (
             new_role != ROLE_SECONDARY or (master_did == self._master_did and master_ip == self._master_ip)
         ):
             return
+
+        if not keep_remote:
+            self._pending_secondary = None
+            self._pending_primary_challenge = False
 
         # Tear down prior role
         if old_role == ROLE_PRIMARY:
@@ -1176,10 +1243,13 @@ class MipsCentralService:
                 self._clients.clear()
                 self._auth_roles.clear()
             self._next_cloud_sync_at = 0.0
+            if not keep_remote and new_role == ROLE_UNKNOWN and self._remote_mtls.sock is not None:
+                self._remote_mtls.close(sel, reason="leave primary", silent=True)
         elif old_role == ROLE_SECONDARY:
             if self._local_svc.is_ready:
                 self._local_svc.unsubscribe(_ROLE_TOPICS_SECONDARY)
-            self._remote_mtls.close(sel, reason="leave secondary", silent=True)
+            if not keep_remote:
+                self._remote_mtls.close(sel, reason="leave secondary", silent=True)
             self._local_router.close(sel, reason="leave secondary", silent=True)
             with self._lock:
                 self._master_subs.clear()
@@ -1213,17 +1283,18 @@ class MipsCentralService:
             if self._local_svc.is_ready:
                 self._local_svc.subscribe(_ROLE_TOPICS_SECONDARY)
             self._local_router.open_unix_or_tcp(self.unix_sock, self.tcp_endpoint)
-            cdir = _cert_dir(self.data_dir)
-            exp_cn = compute_cert_cn(self._uid, master_did, 14) if (self._uid and master_did) else ""
-            self._remote_mtls.client_id = self._did or "central"
-            self._remote_mtls.open_mtls(
-                master_ip,
-                master_port,
-                cdir / "ca.crt",
-                cdir / "device.crt",
-                cdir / "device.key",
-                expected_cn=exp_cn,
-            )
+            if not keep_remote:
+                cdir = _cert_dir(self.data_dir)
+                exp_cn = compute_cert_cn(self._uid, master_did, 14) if (self._uid and master_did) else ""
+                self._remote_mtls.client_id = self._did or "central"
+                self._remote_mtls.open_mtls(
+                    master_ip,
+                    master_port,
+                    cdir / "ca.crt",
+                    cdir / "device.crt",
+                    cdir / "device.key",
+                    expected_cn=exp_cn,
+                )
             log(f"Current role: secondary (master={master_did}@{master_ip}:{master_port})")
 
         else:
@@ -1261,6 +1332,36 @@ class MipsCentralService:
             return False
         return True
 
+    def _start_mtls_peer_probe(
+        self,
+        peer_did: str,
+        peer_ip: str,
+        peer_port: int,
+        *,
+        for_primary_challenge: bool = False,
+    ) -> None:
+        if not self._certs_ready:
+            _log_limited("probe-nocert", f"ignoring unsigned peer beacon did={peer_did}: certs not ready for mTLS verification")
+            return
+        target = (peer_did, peer_ip, int(peer_port))
+        if self._pending_secondary == target and self._remote_mtls.sock is not None:
+            return
+        cdir = _cert_dir(self.data_dir)
+        exp_cn = compute_cert_cn(self._uid, peer_did, 14) if (self._uid and peer_did) else ""
+        self._pending_secondary = target
+        self._pending_primary_challenge = for_primary_challenge
+        self._remote_mtls.client_id = self._did or "central"
+        if not self._remote_mtls.open_mtls(
+            peer_ip,
+            int(peer_port),
+            cdir / "ca.crt",
+            cdir / "device.crt",
+            cdir / "device.key",
+            expected_cn=exp_cn,
+        ):
+            self._pending_secondary = None
+            self._pending_primary_challenge = False
+
     def _on_peer_signal(
         self,
         prof: CentralProfile,
@@ -1269,28 +1370,40 @@ class MipsCentralService:
         *,
         reply_addr: tuple[str, int] | None = None,
         sel: selectors.BaseSelector | None = None,
+        authenticated: bool = False,
+        counter: int | None = None,
     ) -> None:
         if not self._valid_peer_for_home(prof, peer_ip):
+            return
+        if authenticated and not self._replay_guard.check_and_record(prof.did, counter):
+            _log_limited("beacon-replay", f"dropped replayed authenticated beacon from did={prof.did}")
             return
         peer_did = str(prof.did)
         self_prof = self.build_self_profile()
 
         if self._role == ROLE_UNKNOWN:
             if prof.role == ROLE_PRIMARY or (prof.role == ROLE_UNKNOWN and compare_profiles(prof, self_prof) > 0):
-                self._change_role_to(
-                    ROLE_SECONDARY,
-                    master_did=peer_did,
-                    master_ip=peer_ip,
-                    master_port=peer_port,
-                    sel=sel,
-                )
+                if authenticated:
+                    self._change_role_to(
+                        ROLE_SECONDARY,
+                        master_did=peer_did,
+                        master_ip=peer_ip,
+                        master_port=peer_port,
+                        sel=sel,
+                    )
+                else:
+                    self._start_mtls_peer_probe(peer_did, peer_ip, peer_port, for_primary_challenge=False)
         elif self._role == ROLE_PRIMARY:
             if prof.role == ROLE_UNKNOWN and reply_addr is not None and self._udp_sock is not None:
                 with contextlib.suppress(OSError):
-                    self._udp_sock.sendto(pack_ot_beacon(self.build_self_profile(ROLE_PRIMARY), self.mqtt_port), reply_addr)
+                    self._udp_sock.sendto(self._pack_beacon(ROLE_PRIMARY), reply_addr)
             elif prof.role == ROLE_PRIMARY and compare_profiles(prof, self_prof) > 0:
-                log(f"detected stronger primary did={peer_did}; demoting for re-election")
-                self._change_role_to(ROLE_UNKNOWN, sel=sel)
+                if authenticated:
+                    log(f"detected authenticated stronger primary did={peer_did}; demoting for re-election")
+                    self._change_role_to(ROLE_UNKNOWN, sel=sel)
+                else:
+                    log(f"ignoring unauthenticated primary demotion from did={peer_did}; verifying via mTLS")
+                    self._start_mtls_peer_probe(peer_did, peer_ip, peer_port, for_primary_challenge=True)
 
     def _poll_live_peers(self, sel: selectors.BaseSelector | None = None) -> None:
         peers_file = self.data_dir / "local" / "live-peers.json"
@@ -1369,7 +1482,7 @@ class MipsCentralService:
     def _send_beacon(self, role: int) -> None:
         if not self._bind_udp:
             return
-        pkt = pack_ot_beacon(self.build_self_profile(role), self.mqtt_port)
+        pkt = self._pack_beacon(role)
         socks = self._udp_tx_socks or ([self._udp_sock] if self._udp_sock is not None else [])
         for s in socks:
             with contextlib.suppress(OSError):
@@ -1386,6 +1499,7 @@ class MipsCentralService:
         self._wake = wake
         unbind_stop = wake_loop.bind_stop_wake(evt, wake.poke, name="xh-central-stop")
         sel = selectors.DefaultSelector()
+        self._active_sel = sel
         sel.register(wake.r, selectors.EVENT_READ, data="wake")
 
         last_local_try = 0.0
@@ -1492,9 +1606,18 @@ class MipsCentralService:
                                 break
                             except OSError:
                                 break
-                            parsed = parse_ot_beacon(pkt)
+                            parsed = parse_ot_beacon_ex(pkt, auth_key=self._beacon_auth_key())
                             if parsed is not None:
-                                self._on_peer_signal(parsed[0], addr[0], parsed[1], reply_addr=addr, sel=sel)
+                                prof, mport, authed, ctr = parsed
+                                self._on_peer_signal(
+                                    prof,
+                                    addr[0],
+                                    mport,
+                                    reply_addr=addr,
+                                    sel=sel,
+                                    authenticated=authed,
+                                    counter=ctr,
+                                )
                     elif isinstance(tag, _MqttConn):
                         tag.handle_events(sel, mask, now)
 
@@ -1506,6 +1629,7 @@ class MipsCentralService:
                 c.close(sel, silent=True)
             self._teardown_udp_beacon(sel)
             self._remove_reg_file()
+            self._active_sel = None
             with contextlib.suppress(Exception):
                 sel.close()
             self._wake = None

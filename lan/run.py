@@ -62,7 +62,13 @@ def _install_signal_handlers(stop: threading.Event) -> None:
         pass
 
 
-def _supervise(workers, stop: threading.Event, *, poll: float = 1.0) -> int:
+def _supervise(
+    workers,
+    stop: threading.Event,
+    *,
+    poll: float = 1.0,
+    on_tick=None,
+) -> int:
     """Run workers until one exits (1) or `stop` is set (0)."""
     if stop.is_set():
         log("stop signal arrived before startup; not starting the workers")
@@ -78,6 +84,8 @@ def _supervise(workers, stop: threading.Event, *, poll: float = 1.0) -> int:
             if not t.is_alive():
                 log(f"{t.name} exited")
                 return 1
+        if on_tick is not None:
+            on_tick()
     log("received shutdown signal; stopping")
     return 0
 
@@ -153,9 +161,32 @@ def main(argv: list[str] | None = None) -> int:
         threading.Thread(target=mdns_advertise.main, name="mdns", daemon=True),
         threading.Thread(target=mesh_icons.main, name="mesh_icons", daemon=True),
     )
+
+    def _gate_rev() -> tuple[bool, bool, bool, bool, bool]:
+        try:
+            import lanplane
+
+            return (
+                lanplane.enabled(),
+                lanplane.open_gate("miio_udp_54321"),
+                lanplane.open_gate("mdns_miot_central"),
+                lanplane.open_gate("miwifi_discovery"),
+                lanplane.open_gate("cab_meshd_join"),
+            )
+        except Exception:
+            return (False, False, False, False, False)
+
+    last_rev = [_gate_rev()]
+
+    def _check_gate_rev() -> None:
+        cur = _gate_rev()
+        if cur != last_rev[0]:
+            log(f"lan_plane gate revision changed: {last_rev[0]} -> {cur}")
+            last_rev[0] = cur
+
     rc = 1
     try:
-        rc = _supervise(workers, stop)
+        rc = _supervise(workers, stop, on_tick=_check_gate_rev)
     except Exception as exc:
         log(f"supervisor failed: {exc.__class__.__name__}: {exc}")
     finally:

@@ -2149,5 +2149,25 @@ class LuciPortsTests(_EnvPinned):
                 self.assertEqual(self._ports(raw), [80, 18088])
 
 
+class ResolveDeadlineTests(unittest.TestCase):
+    def test_blocking_getaddrinfo_times_out_within_budget(self):
+        import threading
+        import time
+
+        release = threading.Event()
+
+        def _hang(*_args, **_kwargs):
+            release.wait(5.0)
+            return [(2, 2, 17, "", ("192.0.2.1", 54321))]
+
+        t0 = time.monotonic()
+        with mock.patch("socket.getaddrinfo", side_effect=_hang):
+            with self.assertRaises(TimeoutError):
+                miio_discover.resolve("slow-host.invalid", 54321, timeout=0.15)
+        elapsed = time.monotonic() - t0
+        release.set()
+        self.assertLess(elapsed, 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -186,6 +186,39 @@ class DockerConfigTests(unittest.TestCase):
             }
             self.assertEqual(docker_config.detect_lan_ip(route_path=route, iface_ips=ips), "192.168.1.88")
 
+    def test_enable_ble_gateway_controls_both_ble_and_ble_mesh(self):
+        with tempfile.TemporaryDirectory() as td:
+            data = Path(td) / "data"
+            data.mkdir()
+            (data / "options.json").write_text(
+                json.dumps({"enable_ble_gateway": False}),
+                encoding="utf-8",
+            )
+            docker_config.ensure_runtime_config(data, env={})
+            parsed = hubconf._parse((data / "hub.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(parsed["lan_plane"]["ble_gateway"], "false")
+            self.assertEqual(parsed["lan_plane"]["ble_mesh"], "false")
+
+            (data / "options.json").write_text(
+                json.dumps({"enable_ble_gateway": True}),
+                encoding="utf-8",
+            )
+            docker_config.ensure_runtime_config(data, env={})
+            parsed_on = hubconf._parse((data / "hub.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(parsed_on["lan_plane"]["ble_gateway"], "true")
+            self.assertEqual(parsed_on["lan_plane"]["ble_mesh"], "true")
+
+    def test_invalid_options_json_fails_fast_instead_of_keeping_stale_hub_yaml(self):
+        for payload in ("{not json", "[]", json.dumps({"enable_ble_gateway": "yes"}), json.dumps({"luci_port": True})):
+            with self.subTest(payload=payload):
+                with tempfile.TemporaryDirectory() as td:
+                    data = Path(td) / "data"
+                    data.mkdir()
+                    (data / "hub.yaml").write_text("local:\n  host: 192.0.2.99\n", encoding="utf-8")
+                    (data / "options.json").write_text(payload, encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        docker_config.ensure_runtime_config(data, env={})
+
     def test_detect_lan_ip_prefers_lower_metric_default_route_nic(self):
         with tempfile.TemporaryDirectory() as td:
             route = Path(td) / "route"

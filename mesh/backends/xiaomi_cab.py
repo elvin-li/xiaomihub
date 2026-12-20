@@ -335,16 +335,58 @@ def make_auth_req(
     return body
 
 
-def verify_auth_hmac(body: bytes, seed: str, *, cap: bool = False) -> bool:
-    """Return True when `body` is a 163-byte AUTH_REQ whose HMAC matches seed/role."""
+_DNS_SEM = threading.BoundedSemaphore(8)
+
+
+def verify_auth_hmac(
+    body: bytes, seed: str, *, cap: bool = False, expected_mac: str = ""
+) -> bool:
+    """Return True when `body` is a valid 163-byte AUTH_REQ matching seed/role/MAC.
+
+    Per Xiaomi's `cab_meshd` wire protocol, the HMAC-SHA256 covers the 14-byte
+    identity string (`q`/`x` + seed[1:]). This validator also strictly enforces
+    zero-padded identity/proof/MAC slots and rejects empty or tampered MACs
+    (and mismatches against `expected_mac` when provided).
+    """
     if len(body) != AUTH_BODY_LEN:
         return False
-    ident = body[:AUTH_ID_SLOT].rstrip(b"\x00")
-    proof = body[AUTH_ID_SLOT : AUTH_ID_SLOT + AUTH_PASS_SLOT].rstrip(b"\x00")
+    ident_slot = body[:AUTH_ID_SLOT]
+    proof_slot = body[AUTH_ID_SLOT : AUTH_ID_SLOT + AUTH_PASS_SLOT]
+    mac_slot = body[AUTH_ID_SLOT + AUTH_PASS_SLOT : AUTH_BODY_LEN]
+
+    ident = ident_slot.rstrip(b"\x00")
+    if ident_slot[len(ident) :].strip(b"\x00"):
+        return False
+    try:
+        ident_text = ident.decode("ascii")
+    except UnicodeDecodeError:
+        return False
+    if not _AUTH_ID_RE.fullmatch(ident_text):
+        return False
+
+    proof = proof_slot.rstrip(b"\x00")
+    if proof_slot[len(proof) :].strip(b"\x00"):
+        return False
     try:
         digest = base64.b64decode(proof, validate=True)
     except (ValueError, binascii.Error):
         return False
+
+    mac_raw = mac_slot.rstrip(b"\x00")
+    if not mac_raw or mac_slot[len(mac_raw) :].strip(b"\x00"):
+        return False
+    try:
+        mac_text = mac_raw.decode("ascii")
+    except UnicodeDecodeError:
+        return False
+    canon_mac = canonicalize_mac(mac_text)
+    if not canon_mac or mac_text != canon_mac:
+        return False
+    if expected_mac:
+        want_mac = canonicalize_mac(expected_mac)
+        if not want_mac or not hmac.compare_digest(canon_mac, want_mac):
+            return False
+
     expected = hmac.digest(hmac_key(seed, cap=cap), ident, "sha256")
     return hmac.compare_digest(digest, expected)
 
@@ -615,6 +657,13 @@ def _log_cap_auth_debug(payload: bytes, expected_id_sha256: str) -> None:
     )
 
 
+def _verify_cap_id_fingerprint(payload: bytes, expected_id_sha256: str) -> bool:
+    if len(payload) != AUTH_BODY_LEN or not expected_id_sha256:
+        return False
+    ident_sha = hashlib.sha256(payload[:AUTH_ID_SLOT]).hexdigest()
+    return hmac.compare_digest(ident_sha, expected_id_sha256)
+
+
 def _validate_cap_auth(payload: bytes) -> bool:
     return len(payload) == AUTH_BODY_LEN
 
@@ -733,6 +782,8 @@ def cap_listen_target(bind: object = None, port: object = None) -> tuple[str, in
                 f"xiaomi_cab cap: {shown_port(port)} is not a TCP port in 1-65535"
             )
 
+    host = resolve_and_check_bind_host(host, parsed, label="xiaomi_cab cap")
+
     if not is_loopback_bind(host):
         if offline_mode():
             why = offline_reason() or "offline mode is pinned"
@@ -778,6 +829,130 @@ def _needs_lookup(host: str) -> bool:
     return False
 
 
+def resolve_host_bounded(
+    host: str,
+    port: int,
+    timeout: float,
+    *,
+    now=time.monotonic,
+    stop: threading.Event | None = None,
+    prefix: str = "xiaomi_cab",
+    shown: str = "",
+) -> tuple[list[tuple], float]:
+    """Resolve `(host, port)` inside `timeout` using a bounded daemon worker.
+
+    Returns `(infos, remaining_timeout)` or raises `TimeoutError`/`OSError`
+    without opening any socket when the deadline expires or `stop` is set.
+    """
+    label = shown or address_text(host, port)
+    budget = safe_timeout(timeout)
+    started = now()
+    deadline = started + budget
+    if stop is not None and stop.is_set():
+        raise TimeoutError(f"{prefix}: cancelled before name lookup for {label}")
+    if not _DNS_SEM.acquire(timeout=min(budget, 0.25)):
+        raise TimeoutError(
+            f"{prefix}: DNS worker pool saturated while looking up {label}"
+        )
+    done = threading.Event()
+    result: dict = {}
+
+    def _lookup() -> None:
+        try:
+            result["infos"] = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+        except BaseException as exc:
+            result["err"] = exc
+        finally:
+            done.set()
+            _DNS_SEM.release()
+
+    t = threading.Thread(target=_lookup, daemon=True, name="xh-dns-lookup")
+    try:
+        t.start()
+    except BaseException:
+        _DNS_SEM.release()
+        raise
+
+    while not done.is_set():
+        if stop is not None and stop.is_set():
+            raise TimeoutError(f"{prefix}: cancelled during name lookup for {label}")
+        left = deadline - now()
+        if left <= 0:
+            raise TimeoutError(
+                f"{prefix}: the name lookup for {label} spent the whole "
+                f"{budget:g}s budget"
+            )
+        done.wait(min(0.05, left))
+
+    if stop is not None and stop.is_set():
+        raise TimeoutError(f"{prefix}: cancelled during name lookup for {label}")
+    if "err" in result:
+        err = result["err"]
+        raise err
+    infos = result.get("infos") or []
+    if not infos:  # pragma: no cover - getaddrinfo raises instead
+        raise OSError(f"no address for {host}")
+    left = budget - (now() - started)
+    if left <= 0:
+        raise TimeoutError(
+            f"{prefix}: the name lookup for {label} spent the whole "
+            f"{budget:g}s budget"
+        )
+    return infos, left
+
+
+def resolve_and_check_bind_host(
+    host: str,
+    port: int,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    label: str = "xiaomi_cab cap",
+) -> str:
+    """Resolve hostname bind targets, refuse production CAP IPs, and pin validated IP."""
+    if is_production_host(host):
+        raise RuntimeError(
+            f"{label}: {shown_host(host)} is the production CAP; refusing bind"
+        )
+    if not _needs_lookup(host):
+        return host
+    infos, _left = resolve_host_bounded(host, port, timeout, prefix=label)
+    for info in infos:
+        sockaddr = info[4] if len(info) >= 5 else None
+        if sockaddr and is_production_host(sockaddr[0]):
+            raise RuntimeError(
+                f"{label}: {shown_host(host)} resolves to the production CAP; refusing bind"
+            )
+    return str(infos[0][4][0])
+
+
+def _enforce_socket_timeout(sock, timeout: float, *, side: str = "join") -> float:
+    """Ensure caller-provided socket has a finite positive timeout <= `timeout`."""
+    budget = safe_timeout(timeout)
+    settimeout = getattr(sock, "settimeout", None)
+    if not callable(settimeout):
+        raise RuntimeError(
+            f"xiaomi_cab {side}: caller socket must support settimeout()"
+        )
+    eff = budget
+    gettimeout = getattr(sock, "gettimeout", None)
+    if callable(gettimeout):
+        try:
+            cur = gettimeout()
+        except OSError as exc:
+            raise RuntimeError(
+                f"xiaomi_cab {side}: caller socket timeout unavailable"
+            ) from exc
+        if isinstance(cur, (int, float)) and math.isfinite(cur) and 0.0 < cur < eff:
+            eff = float(cur)
+    try:
+        settimeout(eff)
+    except (OSError, TypeError, ValueError) as exc:
+        raise RuntimeError(
+            f"xiaomi_cab {side}: could not enforce socket timeout"
+        ) from exc
+    return eff
+
+
 def _dial(
     host: str, port: int, timeout: float, shown: str, *, now=time.monotonic
 ):
@@ -790,16 +965,9 @@ def _dial(
             _close_sockets(s)
             raise
         return s
-    started = now()
-    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
-    if not infos:  # pragma: no cover - getaddrinfo raises instead
-        raise OSError(f"no address for {host}")
-    left = timeout - (now() - started)
-    if left <= 0:
-        raise TimeoutError(
-            f"xiaomi_cab: the name lookup for {shown} spent the whole "
-            f"{timeout:g}s budget"
-        )
+    infos, left = resolve_host_bounded(
+        host, port, timeout, now=now, prefix="xiaomi_cab", shown=shown
+    )
     sockaddr = infos[0][4]
     s = socket.create_connection((sockaddr[0], sockaddr[1]), left)
     try:
@@ -828,11 +996,40 @@ def _handshake(raw, host: str, shown: str, timeout: float):
 
 
 def _recv_frame(
-    reader, deadline: float | None = None, *, side: str = "join"
+    reader,
+    deadline: float | None = None,
+    *,
+    side: str = "join",
+    sock=None,
 ) -> tuple[int, bytes]:
     """Read and decode one cab_meshd frame from `reader` within `deadline`."""
     def _expired() -> bool:
         return deadline is not None and time.monotonic() >= deadline
+
+    def _cap_timeout() -> None:
+        if deadline is None or sock is None:
+            return
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise RuntimeError(
+                f"xiaomi_cab {side}: timed out waiting for frame data"
+            )
+        gettimeout = getattr(sock, "gettimeout", None)
+        settimeout = getattr(sock, "settimeout", None)
+        if not callable(settimeout):
+            return
+        target = rem
+        if callable(gettimeout):
+            try:
+                cur = gettimeout()
+                if isinstance(cur, (int, float)) and math.isfinite(cur) and 0.0 < cur < target:
+                    target = float(cur)
+            except OSError:
+                pass
+        try:
+            settimeout(target)
+        except OSError:
+            pass
 
     buf = bytearray()
     prefix_len = HDR_LEN + COMMON_LEN
@@ -841,6 +1038,7 @@ def _recv_frame(
             raise RuntimeError(
                 f"xiaomi_cab {side}: timed out waiting for the frame header/common prefix"
             )
+        _cap_timeout()
         chunk = reader(prefix_len - len(buf))
         if not chunk:
             where = "header" if len(buf) < HDR_LEN else "common area"
@@ -855,6 +1053,7 @@ def _recv_frame(
             raise RuntimeError(
                 f"xiaomi_cab {side}: timed out {len(buf) - prefix_len}/{length} bytes into the frame body"
             )
+        _cap_timeout()
         chunk = reader(total_need - len(buf))
         if not chunk:
             raise RuntimeError(
@@ -875,12 +1074,17 @@ def _close_sockets(*sockets) -> None:
 
 
 def _read_stage(
-    reader, deadline: float | None, stage: str, *, side: str = "join"
+    reader,
+    deadline: float | None,
+    stage: str,
+    *,
+    side: str = "join",
+    sock=None,
 ) -> tuple[int, bytes]:
     try:
         if side == "join":
-            return _recv_frame(reader, deadline)
-        return _recv_frame(reader, deadline, side=side)
+            return _recv_frame(reader, deadline, sock=sock)
+        return _recv_frame(reader, deadline, side=side, sock=sock)
     except (OSError, ValueError, ssl.SSLError, TimeoutError) as exc:
         raise RuntimeError(
             f"xiaomi_cab {side}: {stage} incomplete ({type(exc).__name__}: {exc})"
@@ -895,8 +1099,9 @@ def _expect_frame(
     label: str,
     *,
     side: str = "join",
+    sock=None,
 ) -> bytes:
-    msg_type, body = _read_stage(reader, deadline, stage, side=side)
+    msg_type, body = _read_stage(reader, deadline, stage, side=side, sock=sock)
     if msg_type != expected_type:
         raise RuntimeError(
             f"xiaomi_cab {side}: unexpected msg_type {msg_type} "
@@ -993,7 +1198,9 @@ class XiaomiCabBackend:
         own_raw = None
         own_ss = None
         ss = sock
+        active_sock = None
         try:
+            deadline = None
             if reader is None or writer is None:
                 if ss is None:
                     host, port = self._dial_target()
@@ -1002,18 +1209,23 @@ class XiaomiCabBackend:
                     own_raw = _dial(host, port, timeout, shown)
                     own_ss = _handshake(own_raw, host, shown, timeout)
                     ss = own_ss
+                    deadline = time.monotonic() + (timeout * _SESSION_TIMEOUT_FACTOR)
+                else:
+                    eff = _enforce_socket_timeout(ss, self._dial_timeout(), side="join")
+                    deadline = time.monotonic() + (eff * _SESSION_TIMEOUT_FACTOR)
+                active_sock = ss
                 writer = ss.sendall
                 reader = ss.recv
-            deadline = None
-            if own_ss is not None or sock is not None:
-                deadline = time.monotonic() + (
-                    self._dial_timeout() * _SESSION_TIMEOUT_FACTOR
-                )
 
             _write_stage(writer, encode_frame(MSG_AUTH_REQ, auth_req))
 
             auth_reply = _expect_frame(
-                reader, deadline, "CAP auth reply", MSG_AUTH_REPLY, "AUTH_REPLY"
+                reader,
+                deadline,
+                "CAP auth reply",
+                MSG_AUTH_REPLY,
+                "AUTH_REPLY",
+                sock=active_sock,
             )
             if len(auth_reply) != AUTH_REPLY_LEN:
                 raise RuntimeError("xiaomi_cab join: AUTH_REPLY body is not 32 bytes")
@@ -1021,18 +1233,39 @@ class XiaomiCabBackend:
                 raise RuntimeError("xiaomi_cab join: CAP rejected auth")
 
             cap_auth = _expect_frame(
-                reader, deadline, "CAP auth request", MSG_AUTH_REQ, "AUTH_REQ"
+                reader,
+                deadline,
+                "CAP auth request",
+                MSG_AUTH_REQ,
+                "AUTH_REQ",
+                sock=active_sock,
             )
             if not _validate_cap_auth(cap_auth):
                 if _debug_enabled():
                     _log_cap_auth_debug(cap_auth, profile.expected_cap_id_sha256)
                 raise RuntimeError("xiaomi_cab join: CAP auth frame is not 163 bytes")
-            if _debug_enabled() and not verify_auth_hmac(cap_auth, profile.hmac_seed, cap=True):
-                _log_cap_auth_debug(cap_auth, profile.expected_cap_id_sha256)
+            if not _verify_cap_id_fingerprint(cap_auth, profile.expected_cap_id_sha256):
+                if _debug_enabled():
+                    _log_cap_auth_debug(cap_auth, profile.expected_cap_id_sha256)
+                raise RuntimeError("xiaomi_cab join: CAP identity fingerprint mismatch")
+            if not verify_auth_hmac(
+                cap_auth,
+                profile.hmac_seed,
+                cap=True,
+                expected_mac=profile.cap_mac,
+            ):
+                if _debug_enabled():
+                    _log_cap_auth_debug(cap_auth, profile.expected_cap_id_sha256)
+                raise RuntimeError("xiaomi_cab join: CAP auth HMAC mismatch")
             _write_stage(writer, _AUTH_REPLY_OK_FRAME)
 
             sync_request = _expect_frame(
-                reader, deadline, "CAP sync request", MSG_SYNC_REQ, "SYNC_REQ"
+                reader,
+                deadline,
+                "CAP sync request",
+                MSG_SYNC_REQ,
+                "SYNC_REQ",
+                sock=active_sock,
             )
             if len(sync_request) < WIRED_SYNC_LEN:
                 raise RuntimeError("xiaomi_cab join: implausibly short sync request")
@@ -1045,7 +1278,13 @@ class XiaomiCabBackend:
         return JoinOutcome(stage="sync_reply_sent", topology_verified=False)
 
     def handle_re(
-        self, reader, writer, *, owned_socket: bool = False
+        self,
+        reader,
+        writer,
+        *,
+        owned_socket: bool = False,
+        deadline: float | None = None,
+        sock=None,
     ) -> CapJoinOutcome:
         """Run one inverted cab_meshd CAP session against a connecting RE."""
         _require_gate(CAP_GATE, "cap")
@@ -1060,26 +1299,44 @@ class XiaomiCabBackend:
             secrets.token_hex(7), mac, profile.hmac_seed, cap=True
         )
         sync_body = wired_sync_request(profile)
-        deadline = (
-            time.monotonic() + (self._dial_timeout() * _SESSION_TIMEOUT_FACTOR)
-            if owned_socket
-            else None
-        )
+        if deadline is None and (owned_socket or sock is not None):
+            deadline = time.monotonic() + (
+                self._dial_timeout() * _SESSION_TIMEOUT_FACTOR
+            )
 
         re_auth = _expect_frame(
-            reader, deadline, "RE auth request", MSG_AUTH_REQ, "AUTH_REQ", side="cap"
+            reader,
+            deadline,
+            "RE auth request",
+            MSG_AUTH_REQ,
+            "AUTH_REQ",
+            side="cap",
+            sock=sock,
         )
         if len(re_auth) != AUTH_BODY_LEN:
             raise RuntimeError("xiaomi_cab cap: RE AUTH_REQ is not 163 bytes")
-        if not verify_auth_hmac(re_auth, profile.hmac_seed, cap=False):
-            raise RuntimeError("xiaomi_cab cap: RE AUTH_REQ HMAC mismatch")
+        if not verify_auth_hmac(
+            re_auth,
+            profile.hmac_seed,
+            cap=False,
+            expected_mac=profile.re_mac,
+        ):
+            raise RuntimeError("xiaomi_cab cap: RE AUTH_REQ HMAC or MAC mismatch")
         re_mac = auth_mac_from_body(re_auth)
+        if not re_mac:
+            raise RuntimeError("xiaomi_cab cap: RE AUTH_REQ missing or invalid MAC")
 
         _write_stage(writer, _AUTH_REPLY_OK_FRAME, side="cap")
         _write_stage(writer, encode_frame(MSG_AUTH_REQ, auth_req), side="cap")
 
         re_reply = _expect_frame(
-            reader, deadline, "RE auth reply", MSG_AUTH_REPLY, "AUTH_REPLY", side="cap"
+            reader,
+            deadline,
+            "RE auth reply",
+            MSG_AUTH_REPLY,
+            "AUTH_REPLY",
+            side="cap",
+            sock=sock,
         )
         if len(re_reply) != AUTH_REPLY_LEN:
             raise RuntimeError("xiaomi_cab cap: AUTH_REPLY body is not 32 bytes")
@@ -1089,7 +1346,13 @@ class XiaomiCabBackend:
         _write_stage(writer, encode_frame(MSG_SYNC_REQ, sync_body), side="cap")
 
         sync_reply = _expect_frame(
-            reader, deadline, "RE sync reply", MSG_SYNC_REPLY, "SYNC_REPLY", side="cap"
+            reader,
+            deadline,
+            "RE sync reply",
+            MSG_SYNC_REPLY,
+            "SYNC_REPLY",
+            side="cap",
+            sock=sock,
         )
         if len(sync_reply) != SYNC_REPLY_LEN:
             raise RuntimeError("xiaomi_cab cap: SYNC_REPLY body is not 32 bytes")
@@ -1122,14 +1385,29 @@ class XiaomiCabBackend:
             return self.handle_re(reader, writer, owned_socket=False)
 
         if sock is not None:
-            return self.handle_re(sock.recv, sock.sendall, owned_socket=False)
+            eff = _enforce_socket_timeout(sock, self._dial_timeout(), side="cap")
+            deadline = time.monotonic() + (eff * _SESSION_TIMEOUT_FACTOR)
+            return self.handle_re(
+                sock.recv,
+                sock.sendall,
+                owned_socket=False,
+                deadline=deadline,
+                sock=sock,
+            )
 
         if listen is not None:
             conn, _addr = listen.accept()
             try:
-                conn.settimeout(self._dial_timeout())
+                eff = _enforce_socket_timeout(conn, self._dial_timeout(), side="cap")
+                deadline = time.monotonic() + (eff * _SESSION_TIMEOUT_FACTOR)
                 tcp_splice.tune_socket(conn, keepalive=False, nodelay=True)
-                return self.handle_re(conn.recv, conn.sendall, owned_socket=True)
+                return self.handle_re(
+                    conn.recv,
+                    conn.sendall,
+                    owned_socket=True,
+                    deadline=deadline,
+                    sock=conn,
+                )
             finally:
                 _close_sockets(conn)
 
@@ -1149,6 +1427,13 @@ class XiaomiCabBackend:
             conn.settimeout(timeout)
             tcp_splice.tune_socket(conn, keepalive=False, nodelay=True)
             ss = ctx.wrap_socket(conn, server_side=True)
-            return self.handle_re(ss.recv, ss.sendall, owned_socket=True)
+            deadline = time.monotonic() + (timeout * _SESSION_TIMEOUT_FACTOR)
+            return self.handle_re(
+                ss.recv,
+                ss.sendall,
+                owned_socket=True,
+                deadline=deadline,
+                sock=ss,
+            )
         finally:
             _close_sockets(ss, conn, raw)

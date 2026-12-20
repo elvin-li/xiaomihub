@@ -22,7 +22,10 @@ import hubconf
 import identity_store
 from net.tcp_splice import close_sock
 import safeio
-from wire.central_profile import parse_profile_blob, parse_txt_profile
+from wire.central_profile import (
+    parse_profile_blob as parse_profile_blob,
+    parse_txt_profile as parse_txt_profile,
+)
 
 _DEFAULT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -150,8 +153,16 @@ def select_primary(
     own_mid: bytes,
     own_inst: str,
     self_ip: str,
+    *,
+    prod_did: int = 0,
+    prod_host: str = "",
 ) -> PeerHub | None:
-    """Return the highest-priority 0x14 primary hub matching our family mid."""
+    """Return the highest-priority 0x14 primary hub matching our family mid.
+
+    When ``prod_did`` and ``prod_host`` are configured, a peer claiming
+    ``prod_did`` must originate from ``prod_host`` to prevent unauthenticated
+    mDNS impersonation of the production primary.
+    """
     own_inst_l = own_inst.lower()
     candidates = [
         peer
@@ -160,16 +171,34 @@ def select_primary(
         and _valid_lan_ip(peer.ip, self_ip)
         and peer.role_byte == 0x14
         and (not own_mid or peer.mid == own_mid)
+        and not (prod_did and prod_host and peer.did == prod_did and peer.ip != prod_host)
     ]
     return max(candidates, key=lambda p: (p.priority, p.did)) if candidates else None
 
 
-def learn_family_mid(peers: dict[str, PeerHub], family_mid: bytes, prod_did: int) -> bytes:
-    """Learn the production hub's 8-byte family mid once visible in ``peers``."""
+def learn_family_mid(
+    peers: dict[str, PeerHub],
+    family_mid: bytes,
+    prod_did: int,
+    *,
+    prod_host: str = "",
+) -> bytes:
+    """Learn the production hub's 8-byte family mid once when unconfigured.
+
+    Never overwrites a known non-placeholder ``family_mid`` from unverified mDNS
+    data, and pins to ``prod_host`` when configured.
+    """
     if not prod_did:
         return family_mid
+    if family_mid and family_mid != _PLACEHOLDER_PROFILE_MID:
+        return family_mid
     for peer in peers.values():
-        if peer.did == prod_did and len(peer.mid) == 8 and peer.mid != family_mid:
+        if (
+            peer.did == prod_did
+            and len(peer.mid) == 8
+            and peer.mid != family_mid
+            and (not prod_host or peer.ip == prod_host)
+        ):
             return peer.mid
     return family_mid
 

@@ -33,7 +33,6 @@ for _p in (ROOT / "lib", ROOT / "ot", ROOT):
 
 from loglimit import RateLimitedLog, flush_all, write_line
 import runtime
-import safeio
 from wire import mips as mips_wire
 
 from ot.mips.bus import MipsBusClient
@@ -48,6 +47,8 @@ _ELF_MAX_BYTES = 2 * 1024 * 1024
 _CACHE_MAX_BYTES = 8 * 1024
 _CACHE_NAME = ".xh_hdsync_compat.json"
 _ERR_INVALID_PARAMS = -10002
+_ERR_DB_ERROR = -10003
+_MAX_PENDING_WAITERS = 512
 _RETRY_SLEEP_S = 0.5
 _MAX_CONSECUTIVE_DB_FAILS = 20
 
@@ -332,6 +333,9 @@ class HotDataSyncSecondaryHandler:
         self._pending_has_data = False
         self._pending_clear = False
         self._pending_tables: dict[str, _TablePatch] = {}
+        self._pending_waiters: list[tuple[int, mips_wire.MipsMessage]] = []
+        self._writer_gen = 0
+        self._active_gen = 0
         self._writer_thread: threading.Thread | None = None
         self._conn: sqlite3.Connection | None = None
         self._known_tables: set[str] = set()
@@ -396,7 +400,29 @@ class HotDataSyncSecondaryHandler:
             with contextlib.suppress(sqlite3.Error):
                 conn.close()
 
-    def _apply_batch(self, conn: sqlite3.Connection, clear_all: bool, tables: dict[str, _TablePatch]) -> None:
+    def _reply_waiters_ok(self, waiters: list[tuple[int, mips_wire.MipsMessage]], gen: int) -> None:
+        for wgen, wmsg in waiters:
+            if wgen == gen:
+                self.bus.reply(wmsg, '{"result":true}')
+            else:
+                self.bus.reply_error(wmsg, _ERR_DB_ERROR, "Writer generation superseded")
+
+    def _reply_waiters_error(
+        self,
+        waiters: list[tuple[int, mips_wire.MipsMessage]],
+        code: int,
+        message: str,
+    ) -> None:
+        for _wgen, wmsg in waiters:
+            self.bus.reply_error(wmsg, code, message)
+
+    def _apply_batch(
+        self,
+        conn: sqlite3.Connection,
+        clear_all: bool,
+        tables: dict[str, _TablePatch],
+    ) -> bool:
+        """Apply batch atomically inside a transaction; return True if VACUUM is needed."""
         need_vacuum = False
         conn.execute("BEGIN;")
         try:
@@ -434,33 +460,49 @@ class HotDataSyncSecondaryHandler:
             with contextlib.suppress(sqlite3.Error):
                 conn.execute("ROLLBACK;")
             raise
+        return need_vacuum
 
-        if need_vacuum:
-            conn.execute("VACUUM;")
-
-    def _writer_loop(self) -> None:
+    def _writer_loop(self, my_gen: int) -> None:
         fails = 0
         try:
             while True:
                 with self._cond:
-                    while not self._pending_has_data and not self._stopping:
+                    while (
+                        not self._pending_has_data
+                        and not self._stopping
+                        and self._writer_gen == my_gen
+                    ):
                         self._cond.wait()
+                    if self._writer_gen != my_gen:
+                        return
                     if not self._pending_has_data and self._stopping:
                         return
                     clear_all = self._pending_clear
                     tables = self._pending_tables
+                    waiters = self._pending_waiters
                     self._pending_has_data = False
                     self._pending_clear = False
                     self._pending_tables = {}
+                    self._pending_waiters = []
+                    conn = self._conn
 
-                conn = self._conn
                 if conn is None:
+                    if self._stopping:
+                        self._reply_waiters_error(waiters, _ERR_DB_ERROR, "Database unavailable")
+                        return
                     try:
                         conn = self._open_db()
-                        self._conn = conn
+                        with self._cond:
+                            if self._writer_gen != my_gen:
+                                with contextlib.suppress(sqlite3.Error):
+                                    conn.close()
+                                self._reply_waiters_error(waiters, _ERR_DB_ERROR, "Database unavailable")
+                                return
+                            self._conn = conn
                     except Exception as exc:
                         fails += 1
                         _log_limited(f"hdsync open failed: {exc!r}")
+                        self._reply_waiters_error(waiters, _ERR_DB_ERROR, "Database unavailable")
                         with self._cond:
                             self._requeue_failed_locked(clear_all, tables)
                             if self._stopping and fails >= _MAX_CONSECUTIVE_DB_FAILS:
@@ -469,11 +511,12 @@ class HotDataSyncSecondaryHandler:
                         continue
 
                 try:
-                    self._apply_batch(conn, clear_all, tables)
+                    need_vacuum = self._apply_batch(conn, clear_all, tables)
                     fails = 0
                 except sqlite3.Error as exc:
                     fails += 1
                     _log_limited(f"Failed to write base patch to db, retry ({exc})")
+                    self._reply_waiters_error(waiters, _ERR_DB_ERROR, f"Database commit failed: {exc}")
                     with self._cond:
                         self._requeue_failed_locked(clear_all, tables)
                         if self._stopping and fails >= _MAX_CONSECUTIVE_DB_FAILS:
@@ -481,8 +524,32 @@ class HotDataSyncSecondaryHandler:
                     if fails >= 3:
                         self._close_db()
                     time.sleep(_RETRY_SLEEP_S)
+                    continue
+
+                # Acknowledge durability ONLY after SQLite COMMIT succeeded.
+                self._reply_waiters_ok(waiters, my_gen)
+                if need_vacuum and not self._stopping:
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.execute("VACUUM;")
         finally:
-            self._close_db()
+            remaining: list[tuple[int, mips_wire.MipsMessage]] = []
+            with self._cond:
+                if self._pending_waiters:
+                    keep: list[tuple[int, mips_wire.MipsMessage]] = []
+                    for item in self._pending_waiters:
+                        if item[0] == my_gen:
+                            remaining.append(item)
+                        else:
+                            keep.append(item)
+                    self._pending_waiters = keep
+                is_owner = self._writer_gen == my_gen
+                if is_owner:
+                    self._active_gen = 0
+                    self._writer_thread = None
+            if remaining:
+                self._reply_waiters_error(remaining, _ERR_DB_ERROR, "Service stopping")
+            if is_owner:
+                self._close_db()
             flush_all()
 
     def _requeue_failed_locked(self, old_clear: bool, old_tables: dict[str, _TablePatch]) -> None:
@@ -504,18 +571,24 @@ class HotDataSyncSecondaryHandler:
             with self._cond:
                 if self._enabled and self._writer_thread is not None and self._writer_thread.is_alive():
                     return
+                if (self._writer_thread is not None and self._writer_thread.is_alive()) or self._active_gen != 0:
+                    _log_limited("previous hdsync writer thread still alive; refusing concurrent start")
+                    return
                 self._stopping = False
                 self._enabled = True
                 if self._conn is None:
                     self._conn = self._open_db()
-                if self._writer_thread is None or not self._writer_thread.is_alive():
-                    t = threading.Thread(
-                        target=self._writer_loop,
-                        name="xh-hdsync-writer",
-                        daemon=True,
-                    )
-                    self._writer_thread = t
-                    t.start()
+                self._writer_gen += 1
+                my_gen = self._writer_gen
+                self._active_gen = my_gen
+                t = threading.Thread(
+                    target=self._writer_loop,
+                    args=(my_gen,),
+                    name="xh-hdsync-writer",
+                    daemon=True,
+                )
+                self._writer_thread = t
+                t.start()
             if self.bus.subscribe_dynamic(_HOTDATASYNC_TOPICS) and self.bus.is_connected():
                 self._publish_ready()
             return
@@ -524,14 +597,28 @@ class HotDataSyncSecondaryHandler:
             was_enabled = self._enabled
             self._enabled = False
             self._stopping = True
-            self._cond.notify_all()
             writer = self._writer_thread
-            self._writer_thread = None
+            conn = self._conn
+            dropped_waiters = self._pending_waiters
+            self._pending_waiters = []
+            self._cond.notify_all()
 
+        if dropped_waiters:
+            self._reply_waiters_error(dropped_waiters, _ERR_DB_ERROR, "Service stopping")
+        if conn is not None:
+            with contextlib.suppress(sqlite3.Error):
+                conn.interrupt()
         if self.bus.unsubscribe_dynamic(_HOTDATASYNC_TOPICS) and was_enabled and self.bus.is_connected():
             log("hotDataSync secondary unsubscribed for role transition")
         if writer is not None:
             writer.join(timeout=3.0)
+            if writer.is_alive():
+                _log_limited("hdsync writer thread did not exit within timeout; retaining DB ownership")
+                return
+        with self._cond:
+            if self._writer_thread is writer:
+                self._writer_thread = None
+                self._active_gen = 0
         self._close_db()
 
     def close(self) -> None:
@@ -562,8 +649,18 @@ class HotDataSyncSecondaryHandler:
         clear_val, tables = parsed
         with self._cond:
             if not self._enabled or self._stopping:
+                self.bus.reply_error(msg, _ERR_DB_ERROR, "Service stopping")
                 return
-            if clear_val or tables:
+            if self._conn is None or self._writer_thread is None or not self._writer_thread.is_alive():
+                self.bus.reply_error(msg, _ERR_DB_ERROR, "Database unavailable")
+                return
+            if not clear_val and not tables:
+                no_op = True
+            else:
+                if len(self._pending_waiters) >= _MAX_PENDING_WAITERS:
+                    self.bus.reply_error(msg, _ERR_DB_ERROR, "Sync queue full")
+                    return
+                no_op = False
                 self._pending_clear, self._pending_tables = _merge_batch(
                     self._pending_clear,
                     self._pending_tables,
@@ -571,5 +668,7 @@ class HotDataSyncSecondaryHandler:
                     tables,
                 )
                 self._pending_has_data = True
+                self._pending_waiters.append((self._writer_gen, msg))
                 self._cond.notify()
-        self.bus.reply(msg, '{"result":true}')
+        if no_op:
+            self.bus.reply(msg, '{"result":true}')

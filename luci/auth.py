@@ -1,8 +1,9 @@
-"""Stateless Xiaoqiang LuCI authentication helpers and rate-limiting throttle."""
+"""Xiaoqiang LuCI authentication helpers, challenge store, and login throttle."""
 from __future__ import annotations
 
 from collections import deque
 import hashlib
+import secrets
 import threading
 import time
 
@@ -15,9 +16,73 @@ def _utf8(text: str) -> bytes:
 
 
 def hash_password(nonce: str, pwd: str, mode: int = 1) -> str:
-    algo = hashlib.sha256 if mode == 1 else hashlib.sha1
-    inner = algo(_utf8(pwd + XQ_KEY)).hexdigest()
-    return algo(_utf8(nonce + inner)).hexdigest()
+    """Hash ``pwd`` with ``nonce`` using SHA-256 only (SHA-1 fallback removed)."""
+    if mode != 1:
+        raise ValueError("unsupported password hash mode; only SHA-256 (mode=1) is allowed")
+    inner = hashlib.sha256(_utf8(pwd + XQ_KEY)).hexdigest()
+    return hashlib.sha256(_utf8(nonce + inner)).hexdigest()
+
+
+class ChallengeStore:
+    """Bounded, short-lived, single-use server-issued login challenges.
+
+    Each issued nonce is bound to the requesting client address and expires
+    after ``TTL`` seconds. Consuming a nonce removes it atomically under a lock
+    so replayed ``(nonce, password_hash)`` proofs are always rejected.
+    """
+
+    __slots__ = ("_entries", "_lock", "_time", "_ttl", "_max_entries")
+
+    TTL = 60.0
+    MAX_ENTRIES = 256
+
+    def __init__(
+        self,
+        *,
+        ttl: float = TTL,
+        max_entries: int = MAX_ENTRIES,
+        time_fn=time.monotonic,
+    ):
+        self._ttl = max(1.0, float(ttl))
+        self._max_entries = max(1, int(max_entries))
+        self._time = time_fn
+        self._lock = threading.Lock()
+        # nonce -> (client, expires_at)
+        self._entries: dict[str, tuple[str, float]] = {}
+
+    def _prune(self, now: float) -> None:
+        expired = [k for k, (_, exp) in self._entries.items() if now >= exp]
+        for k in expired:
+            self._entries.pop(k, None)
+
+    def issue(self, client: str = "", ttl: float | None = None) -> tuple[str, float]:
+        """Issue a fresh single-use nonce bound to ``client`` and return ``(nonce, expires_in)``."""
+        life = self._ttl if ttl is None else max(1.0, min(self._ttl, float(ttl)))
+        now = self._time()
+        nonce = f"0_{int(now)}_{secrets.token_hex(16)}"
+        with self._lock:
+            self._prune(now)
+            while len(self._entries) >= self._max_entries:
+                self._entries.pop(next(iter(self._entries)), None)
+            self._entries[nonce] = (client, now + life)
+        return nonce, life
+
+    def consume(self, nonce: str, client: str = "") -> bool:
+        """Atomically validate and consume ``nonce`` for ``client``; False on reuse/expiry/mismatch."""
+        if not isinstance(nonce, str) or not nonce:
+            return False
+        now = self._time()
+        with self._lock:
+            self._prune(now)
+            entry = self._entries.pop(nonce, None)
+        if entry is None:
+            return False
+        owner, exp = entry
+        if now >= exp:
+            return False
+        if owner != client:
+            return False
+        return True
 
 
 class LoginThrottle:

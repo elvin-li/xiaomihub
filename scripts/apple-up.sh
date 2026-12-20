@@ -69,7 +69,9 @@ prepare_state() {
     "$ROOT/scripts/ensure-central-certs.sh"
 
   if [ ! -e data/local/unihome-link.json ] && [ ! -h data/local/unihome-link.json ]; then
-    (umask 077 && printf '{"enabled":true,"host":"0.0.0.0","key":"","require_auth_on_unix":false,"server_name":"xiaomihub","socket_path":"/tmp/xiaomihub/link.sock","tcp_port":18089}\n' > data/local/unihome-link.json)
+    _link_key="$(openssl rand -hex 32)"
+    (umask 077 && printf '{"enabled":true,"host":"127.0.0.1","key":"%s","require_auth_on_unix":false,"server_name":"xiaomihub","socket_path":"/tmp/xiaomihub/link.sock","tcp_port":18089}\n' "$_link_key" > data/local/unihome-link.json)
+    unset _link_key
   fi
 }
 
@@ -161,17 +163,17 @@ import sys; sys.path.insert(0, sys.argv[1])
 import hubconf
 print(hubconf.get("local.luci_port", "18088") or "18088")
 print(hubconf.get("local.geek_ui_port", "18086") or "18086")
-print(hubconf.get("local.host", "192.168.1.206") or "192.168.1.206")
-print(hubconf.get("production.host", "192.168.1.202") or "192.168.1.202")
-' "$ROOT/lib" 2>/dev/null || printf '18088\n18086\n192.168.1.206\n192.168.1.202\n')"
+print(hubconf.get("local.host", "127.0.0.1") or "127.0.0.1")
+print(hubconf.get("production.host", "192.168.1.1") or "192.168.1.1")
+' "$ROOT/lib" 2>/dev/null || printf '18088\n18086\n127.0.0.1\n192.168.1.1\n')"
   _old_ifs="$IFS"; IFS='
 '
   set -- $_cfg_vals
   IFS="$_old_ifs"
   LUCI_PORT_OUT="$(xh_port "${1:-18088}" 18088 || echo 18088)"
   GEEK_PORT_OUT="$(xh_port "${2:-18086}" 18086 || echo 18086)"
-  LAN_IP="${3:-192.168.1.206}"
-  PROD_HOST="${4:-192.168.1.202}"
+  LAN_IP="${3:-127.0.0.1}"
+  PROD_HOST="${4:-192.168.1.1}"
 
   VENDOR_OT="${XH_VENDOR_OT:-}"
   if [ -z "$VENDOR_OT" ]; then
@@ -199,7 +201,15 @@ print(hubconf.get("production.host", "192.168.1.202") or "192.168.1.202")
   set -- \
     -d \
     --name "$NAME" \
-    --cap-add ALL \
+    --cap-add SYS_ADMIN \
+    --cap-add NET_ADMIN \
+    --cap-add SYS_CHROOT \
+    --cap-add CHOWN \
+    --cap-add DAC_OVERRIDE \
+    --cap-add FOWNER \
+    --cap-add KILL \
+    --cap-add SETUID \
+    --cap-add SETGID \
     --cpus 2 \
     --memory 200M \
     -p "127.0.0.1:${LUCI_PORT_OUT}:18088" \
@@ -208,12 +218,17 @@ print(hubconf.get("production.host", "192.168.1.202") or "192.168.1.202")
     -p "127.0.0.1:28873:18873" \
     -p "127.0.0.1:18884:18883"
 
+  _miio_udp_enabled=0
   if xh_gate_open miio_udp_54321; then
+    _miio_udp_enabled=1
     set -- "$@" -p "127.0.0.1:15432:15432/udp"
   fi
   set -- "$@" -p "127.0.0.1:15433:15433/udp" -p "127.0.0.1:15434:15434" -p "127.0.0.1:15353:53535/udp"
 
   container run "$@" \
+    -e "LUCI_PORT=18088" \
+    -e "LUCI_BIND=127.0.0.1" \
+    -e "XH_GEEK_NGINX_PORT=18086" \
     -e "XH_VENDOR_OT=${VENDOR_OT}" \
     -e "XH_MIIO_BINDLOCAL=0" \
     -e "XH_MIIO_SPEC_RESPONDER=1" \
@@ -221,18 +236,26 @@ print(hubconf.get("production.host", "192.168.1.202") or "192.168.1.202")
     -e "XH_CENTRAL_HOST=${LIVE_CENTRAL}" \
     -e "SIDECAR_LAN_IP=${LAN_IP}" \
     -e "SIDECAR_LAN_GW=${PROD_HOST}" \
-    -v "$ROOT:/work" \
+    -v "$ROOT:/work:ro" \
+    -v "$ROOT/data:/work/data" \
+    -v "$ROOT/external:/work/external" \
+    -v "$ROOT/identity/current:/work/identity/current" \
+    -v "$ROOT/identity/incoming:/work/identity/incoming" \
     -v "$ROOT/.tools/miio:/.tools/miio:ro" \
     --entrypoint /work/scripts/apple-container-init.sh \
     "$IMAGE"
 
   echo "xiaomihub started on Apple container ($NAME, 2 CPU / 200 MiB)"
-  echo "  geek UI:      http://${LAN_IP}:${GEEK_PORT_OUT} (local http://127.0.0.1:${GEEK_PORT_OUT})"
-  echo "  luci shim:    http://${LAN_IP}:${LUCI_PORT_OUT}/cgi-bin/luci/api/xqsystem/init_info"
-  echo "  identity:     http://${LAN_IP}:${LUCI_PORT_OUT}/identity"
-  echo "  unihome link: tcp://127.0.0.1:18089 (loopback fast-link)"
-  echo "  central TLS:  ${LAN_IP}:18883 -> ${LIVE_CENTRAL}:18883 (auto-negotiated)"
-  echo "  miio UDP:     ${LAN_IP}:54321/udp (real miio_client)"
+  echo "  geek UI:      http://127.0.0.1:${GEEK_PORT_OUT}"
+  echo "  luci shim:    http://127.0.0.1:${LUCI_PORT_OUT}/cgi-bin/luci/api/xqsystem/init_info"
+  echo "  identity:     http://127.0.0.1:${LUCI_PORT_OUT}/identity"
+  echo "  unihome link: tcp://127.0.0.1:18089 (loopback fast-link; key in data/local/unihome-link.json)"
+  echo "  central TLS:  127.0.0.1:18884 -> ${LIVE_CENTRAL}:18883 (auto-negotiated)"
+  if [ "$_miio_udp_enabled" = "1" ]; then
+    echo "  miio UDP:     127.0.0.1:15432/udp -> ${LAN_IP}:54321/udp"
+  else
+    echo "  miio UDP:     disabled (miio_udp_54321 gate closed)"
+  fi
   echo "  backup hub:   auto-negotiated mTLS -> ${LIVE_CENTRAL}:18883 (secondary)"
   echo "  vendor OT:    XH_VENDOR_OT=${VENDOR_OT}"
 }

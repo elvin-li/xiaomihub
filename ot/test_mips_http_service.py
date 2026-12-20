@@ -100,7 +100,13 @@ class _MiniMqttBroker:
                             conn.sendall(b"\x20\x02\x00\x00")
                     elif first == 0x80:  # SUBSCRIBE -> SUBACK
                         pkt_id = struct.unpack_from("!H", body, 0)[0]
-                        conn.sendall(b"\x90\x03" + struct.pack("!H", pkt_id) + b"\x00")
+                        pos = 2
+                        cnt = 0
+                        while pos < len(body):
+                            tlen = struct.unpack_from("!H", body, pos)[0]
+                            pos += 2 + tlen + 1
+                            cnt += 1
+                        conn.sendall(bytes((0x90, 2 + cnt)) + struct.pack("!H", pkt_id) + (b"\x00" * cnt))
                     elif first == 0xC0:  # PINGREQ -> PINGRESP
                         conn.sendall(b"\xd0\x00")
                     elif first == 0x30:  # PUBLISH -> fan out to all connected clients
@@ -592,6 +598,54 @@ class MipsHttpServiceTests(unittest.TestCase):
                 svc.close()
                 t.join(timeout=3.0)
                 broker.close()
+
+    def test_default_https_requester_bounds_dns_and_multi_address_dial(self) -> None:
+        release_dns = threading.Event()
+        self.addCleanup(release_dns.set)
+        ctx = ssl.create_default_context()
+        req = mhs.default_https_requester(ctx)
+
+        def slow_dns(*_a, **_kw):
+            release_dns.wait(5.0)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+
+        with mock.patch.object(mhs.socket, "getaddrinfo", side_effect=slow_dns):
+            t0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                req("https://slow.example.invalid/ping", False, [], None, 0.2, 0.15)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.0)
+        release_dns.set()
+
+        # After deadline expires during multi-address dial, remaining addresses must NOT be dialed
+        dialed: list[str] = []
+
+        class _SlowFailConn:
+            def __init__(self, host, *, peer_ip, timeout, **_kw):
+                self.peer_ip = peer_ip
+                self.timeout = timeout
+                self.sock = None
+
+            def connect(self):
+                dialed.append(self.peer_ip)
+                time.sleep(0.25)
+                raise OSError("connect failed")
+
+            def close(self):
+                pass
+
+        with mock.patch.object(
+            mhs.socket,
+            "getaddrinfo",
+            return_value=[
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.35", 443)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.36", 443)),
+            ],
+        ), mock.patch.object(mhs, "_PinnedHTTPSConnection", _SlowFailConn):
+            with self.assertRaises(TimeoutError):
+                req("https://multi.example.invalid/ping", False, [], None, 0.2, 0.15)
+        self.assertEqual(dialed, ["93.184.216.34"])
 
 
 if __name__ == "__main__":

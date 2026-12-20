@@ -288,10 +288,60 @@ class TestUnihomeLinkConfig(unittest.TestCase):
         ul.save_config({"enabled": False, "key": "keep-me-123"})
         st1 = ul.save_config({"clear_key": "false"})
         self.assertTrue(st1["has_key"])
-        st2 = ul.save_config({"key": "\r\n\t"})
-        self.assertTrue(st2["has_key"])
+        # X-05: control characters in keys are rejected instead of silently stripped
+        with self.assertRaisesRegex(ValueError, "control"):
+            ul.save_config({"key": "\r\n\t"})
+        with self.assertRaisesRegex(ValueError, "control"):
+            ul.save_config({"key": "abc\x00def"})
         raw = json.loads(self.cfg_file.read_text(encoding="utf-8"))
         self.assertEqual(raw["key"], "keep-me-123")
+
+    def test_link06_require_auth_on_unix_without_key_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "require_auth_on_unix"):
+            ul.save_config({"enabled": True, "require_auth_on_unix": True, "key": ""})
+        srv = ul.UniHomeLinkServer({
+            "enabled": True,
+            "host": "127.0.0.1",
+            "tcp_port": 0,
+            "_allow_ephemeral_port": True,
+            "socket_path": "",
+            "key": "",
+            "require_auth_on_unix": True,
+            "server_name": "xh-noauth",
+        })
+        with mock.patch.dict(os.environ, {"XH_OFFLINE": "", "XH_UNIHOME_LINK_OFFLINE": ""}):
+            self.assertFalse(srv.start())
+        self.assertIn("require_auth_on_unix", srv.public_state()["status"]["error"])
+
+    def test_link07_surrogate_rejected_and_save_config_thread_safe(self) -> None:
+        with self.assertRaisesRegex(ValueError, "surrogate"):
+            ul._clean_text("bad\ud800text")
+        for bad in (
+            {"server_name": "xh\ud800"},
+            {"host": "bad\ud800"},
+            {"socket_path": "/tmp/bad\ud800.sock"},
+            {"key": "sec\ud800ret"},
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "surrogate"):
+                ul.save_config(bad)
+
+        # LINK-11: concurrent save_config() produces valid JSON without losing updates
+        errors: list[BaseException] = []
+
+        def _writer(idx: int) -> None:
+            try:
+                ul.save_config({"enabled": False, "server_name": f"hub-{idx}"})
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_writer, args=(i,)) for i in range(16)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+        self.assertEqual(errors, [])
+        raw = json.loads(self.cfg_file.read_text(encoding="utf-8"))
+        self.assertTrue(raw["server_name"].startswith("hub-"))
 
     def test_non_loopback_tcp_requires_non_empty_key(self) -> None:
         for bad_host in ("0.0.0.0", "[::]", "192.168.1.10", "hub.local"):
@@ -1474,6 +1524,241 @@ class TestUnihomeLinkServer(unittest.TestCase):
             us.connect(sock_path)
             _dec, authed = _handshake(us, key=b"")
             self.assertFalse(authed)
+
+    def test_link01_structured_set_and_action_results_propagate(self) -> None:
+        srv = ul.UniHomeLinkServer({
+            "enabled": True,
+            "host": "127.0.0.1",
+            "tcp_port": 0,
+            "_allow_ephemeral_port": True,
+            "socket_path": "",
+            "key": "",
+            "require_auth_on_unix": False,
+            "server_name": "xh-link01",
+        })
+        srv.register_mesh_device(did="200010001", pdid=3169, rssi=-50)
+        self.addCleanup(srv.stop)
+
+        def _handler(rpc: dict):
+            if rpc["method"] == "set_properties":
+                return {
+                    "result": [
+                        {"did": "200010001", "siid": 2, "piid": 1, "code": 0},
+                        {"did": "200010001", "siid": 2, "piid": 2, "code": -4004},
+                    ]
+                }
+            return {"result": {"code": -4002, "out": []}}
+
+        srv.set_mesh_command_handler(_handler)
+        self.assertTrue(srv.start())
+        with socket.create_connection(("127.0.0.1", srv.bound_tcp_port), timeout=2.0) as s:
+            dec, _ = _handshake(s)
+            s.sendall(ul.encode_frame(ul.SET, 10, [["200010001", 2, 1, True], ["200010001", 2, 2, 50]]))
+            self.assertEqual(_recv_frame(s, dec), (ul.RESULT, 10, [0, -4004]))
+            # Failed property (code=-4004) must NOT be persisted in dev.props
+            self.assertEqual(srv._devices["200010001"].props.get((2, 1)), True)
+            self.assertNotIn((2, 2), srv._devices["200010001"].props)
+
+            s.sendall(ul.encode_frame(ul.ACTION, 11, ["200010001", 2, 1, []]))
+            self.assertEqual(_recv_frame(s, dec), (ul.RESULT, 11, {"code": -4002, "out": []}))
+
+    def test_link02_and_08_byte_budgets_and_sub_snapshot_strict_512k(self) -> None:
+        # LINK-08: single 600 KiB prop must NOT emit an oversized >512 KiB tail frame
+        oversized = [[1, 2, 1, "a" * (600 * 1024)], [1, 2, 2, "ok"]]
+        head_b, tail_b = ul._encode_sub_snapshot(True, [[1, "d", "m", "n", "mesh", True, {}]], oversized)
+        head_frame = ul._encode_frame_preencoded(ul.RESULT, 1, head_b)
+        self.assertLessEqual(len(head_frame), ul._SUB_FRAME_MAX_BYTES)
+        self.assertLessEqual(len(tail_b), ul._SUB_FRAME_MAX_BYTES)
+        dec = ul.FrameDecoder()
+        frames = dec.feed(head_frame + tail_b)
+        all_props = []
+        for ft, _sq, body in frames:
+            if ft == ul.RESULT:
+                all_props.extend(body["props"])
+            elif ft == ul.PROPS:
+                all_props.extend(body)
+        self.assertEqual(all_props, [[1, 2, 2, "ok"]])
+
+        # LINK-02: per-value 64 KiB budget rejects oversized property in _set_prop_locked
+        srv = ul.UniHomeLinkServer({
+            "enabled": True,
+            "host": "127.0.0.1",
+            "tcp_port": 0,
+            "_allow_ephemeral_port": True,
+            "socket_path": "",
+            "key": "",
+            "require_auth_on_unix": False,
+            "server_name": "xh-budget",
+        })
+        srv.register_mesh_device(did="d_budget", pdid=3169, rssi=-50)
+        with srv._lock:
+            dev = srv._devices["d_budget"]
+            self.assertFalse(srv._set_prop_locked(dev, (2, 1), "x" * (ul._MAX_VALUE_BYTES + 100)))
+            self.assertNotIn((2, 1), dev.props)
+            self.assertTrue(srv._set_prop_locked(dev, (2, 2), "ok"))
+            self.assertGreater(srv._total_state_bytes, 0)
+
+    def test_link03_negotiated_frame_auth_and_replay_rejection(self) -> None:
+        import hmac
+
+        key = b"session-hmac-secret-key"
+        srv = ul.UniHomeLinkServer({
+            "enabled": True,
+            "host": "127.0.0.1",
+            "tcp_port": 0,
+            "_allow_ephemeral_port": True,
+            "socket_path": "",
+            "key": key.decode("utf-8"),
+            "require_auth_on_unix": False,
+            "server_name": "xh-fauth",
+        })
+        self.addCleanup(srv.stop)
+        self.assertTrue(srv.start())
+        port = srv.bound_tcp_port
+
+        def _auth_handshake(sock: socket.socket):
+            dec = ul.FrameDecoder()
+            cnonce = secrets.token_bytes(ul.NONCE_LEN)
+            sock.sendall(ul.encode_frame(ul.HELLO, 0, [ul.VERSION, "test-auth", cnonce, ul.FEATURE_FRAME_AUTH]))
+            ft, _sq, body = _recv_frame(sock, dec)
+            self.assertEqual(ft, ul.WELCOME)
+            self.assertGreaterEqual(len(body), 6)
+            self.assertTrue(body[5] & ul.FEATURE_FRAME_AUTH)
+            snonce = body[2]
+            self.assertTrue(hmac.compare_digest(body[4], ul.server_proof(key, cnonce, snonce)))
+            sock.sendall(ul.encode_frame(ul.AUTH, 0, [ul.client_proof(key, cnonce, snonce)]))
+            ft2, _sq2, rbody = _recv_frame(sock, dec)
+            self.assertEqual(ft2, ul.READY)
+            self.assertTrue(rbody[0] & ul.FEATURE_FRAME_AUTH)
+            return ul.derive_session_mac_keys(key, cnonce, snonce)
+
+        def _recv_auth(sock: socket.socket, rdec: ul._RawFrameDecoder, s2c_key: bytes, last_seq: int):
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise EOFError("closed")
+                payloads = rdec.feed(chunk)
+                if payloads:
+                    new_seq, inner = ul.unwrap_auth_frame(s2c_key, ul.MAC_DIR_S2C, last_seq, payloads[0])
+                    return new_seq, ul.decode_frame_inner(inner)
+
+        # Valid authenticated PING/PONG and SUB
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+            c2s_key, s2c_key = _auth_handshake(s)
+            rdec = ul._RawFrameDecoder()
+            ping1 = ul.wrap_auth_frame(c2s_key, ul.MAC_DIR_C2S, 1, ul._strip_frame_len(ul.encode_frame(ul.PING, 7)))
+            s.sendall(ping1)
+            s_seq, frame = _recv_auth(s, rdec, s2c_key, 0)
+            self.assertEqual(s_seq, 1)
+            self.assertEqual(frame, (ul.PONG, 7, None))
+
+            # Replay exact ping1 (seq=1) -> server closes session immediately
+            s.sendall(ping1)
+            self.assertEqual(s.recv(1024), b"")
+
+        # Tampered HMAC tag closes session immediately
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+            c2s_key, _s2c_key = _auth_handshake(s)
+            good = bytearray(
+                ul.wrap_auth_frame(c2s_key, ul.MAC_DIR_C2S, 1, ul._strip_frame_len(ul.encode_frame(ul.PING, 1)))
+            )
+            good[-1] ^= 0xFF
+            s.sendall(bytes(good))
+            self.assertEqual(s.recv(1024), b"")
+
+    def test_link04_05_09_10_offline_action_overflow_and_meta_rev(self) -> None:
+        srv = ul.UniHomeLinkServer({
+            "enabled": True,
+            "host": "127.0.0.1",
+            "tcp_port": 0,
+            "_allow_ephemeral_port": True,
+            "socket_path": "",
+            "key": "",
+            "require_auth_on_unix": False,
+            "server_name": "xh-misc",
+        })
+        self.addCleanup(srv.stop)
+        self.assertTrue(srv.start())
+        srv.register_ble_device(did="blt.3.act1", pdid=2443, rssi=-60)
+
+        # LINK-10: pdid / rssi update bumps meta_changed and _state_rev
+        with srv._lock:
+            rev0 = srv._state_rev
+            _dev, chg_rssi = srv._ensure_device_locked(
+                did="blt.3.act1", model="miot.ble.2443", name="BLE 2443", protocol="ble", writable=False, pdid=2443, rssi=-45
+            )
+            self.assertTrue(chg_rssi)
+            self.assertGreater(srv._state_rev, rev0)
+
+        # LINK-05: stateless action (90, 10) pushes live every time, never enters SUB snapshot
+        with socket.create_connection(("127.0.0.1", srv.bound_tcp_port), timeout=2.0) as s:
+            dec, _ = _handshake(s)
+            s.sendall(ul.encode_frame(ul.SUB, 1, None))
+            _ft, _sq, snap = _recv_frame(s, dec)
+            ref = {rec[1]: rec[0] for rec in snap["devices"]}["blt.3.act1"]
+
+            srv.publish_mips_props(
+                did="blt.3.act1",
+                props=[{"siid": 90, "piid": 10, "value": "single"}],
+                protocol="ble",
+            )
+            self.assertEqual(_recv_frame(s, dec), (ul.PROPS, 0, [[ref, 90, 10, "single"]]))
+            srv.publish_mips_props(
+                did="blt.3.act1",
+                props=[{"siid": 90, "piid": 10, "value": "single"}],
+                protocol="ble",
+            )
+            self.assertEqual(_recv_frame(s, dec), (ul.PROPS, 0, [[ref, 90, 10, "single"]]))
+            self.assertNotIn((90, 10), srv._devices["blt.3.act1"].props)
+
+            # LINK-04: offline and removal emit versioned AVAIL / DEVICES
+            rev_before_off = srv._state_rev
+            self.assertTrue(srv.set_device_online("blt.3.act1", False))
+            self.assertGreater(srv._state_rev, rev_before_off)
+            self.assertEqual(_recv_frame(s, dec), (ul.AVAIL, 0, [[ref, False]]))
+            self.assertTrue(srv.remove_device("blt.3.act1"))
+            ft_del, _sq_del, devs_del = _recv_frame(s, dec)
+            self.assertEqual(ft_del, ul.DEVICES)
+            self.assertEqual(devs_del, [])
+
+            # LINK-09: outbox overflow triggers resync disconnect instead of silent drop
+            with srv._lock:
+                srv._outbox_bytes = ul._MAX_OUTBOX_BYTES
+                srv._broadcast_locked(ul.BRIDGE, [False])
+            srv._wake()
+            self.assertGreaterEqual(srv.public_state()["status"]["outbox_overflows"], 1)
+            ft_ov, _sq_ov, body_ov = _recv_frame(s, dec)
+            self.assertEqual(ft_ov, ul.ERROR)
+            self.assertEqual(body_ov[0], ul.E_BUSY)
+
+        # Reconnect SUB snapshot must NOT contain stateless action (90, 10)
+        srv.register_ble_device(did="blt.3.act2", pdid=2443, rssi=-50)
+        srv.publish_mips_props(
+            did="blt.3.act2",
+            props=[{"siid": 90, "piid": 10, "value": "double"}],
+            protocol="ble",
+        )
+        with socket.create_connection(("127.0.0.1", srv.bound_tcp_port), timeout=2.0) as s2:
+            dec2, _ = _handshake(s2)
+            s2.sendall(ul.encode_frame(ul.SUB, 2, None))
+            _ft2, _sq2, snap2 = _recv_frame(s2, dec2)
+            self.assertEqual([p for p in snap2["props"] if (p[1], p[2]) == (90, 10)], [])
+
+    def test_link07_start_returns_false_on_bind_failure(self) -> None:
+        bad_dir = str(Path(self._tmp.name) / "missing_file_as_dir")
+        Path(bad_dir).write_text("not a dir", encoding="utf-8")
+        srv = ul.UniHomeLinkServer({
+            "enabled": True,
+            "host": "",
+            "tcp_port": 0,
+            "socket_path": f"{bad_dir}/link.sock",
+            "key": "",
+            "require_auth_on_unix": False,
+            "server_name": "xh-failbind",
+        })
+        self.addCleanup(srv.stop)
+        self.assertFalse(srv.start())
+        self.assertTrue(srv.public_state()["status"]["error"])
 
 
 if __name__ == "__main__":

@@ -288,5 +288,45 @@ class MqttWireTests(unittest.TestCase):
         self.assertEqual(mqtt_wire.read_packet_buffered(sock, rbuf), p2)
 
 
+class ConfinedWriteAndMipsBoundsTests(unittest.TestCase):
+    def test_confined_write_blocks_parent_and_leaf_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "rootfs"
+            outside = Path(td) / "outside"
+            root.mkdir()
+            outside.mkdir()
+            # Parent symlink: rootfs/tmp -> outside
+            (root / "tmp").symlink_to(outside)
+            with self.assertRaises(OSError):
+                safeio.confined_write_bytes(root, ("tmp", "stunnel", "serverpsk.txt"), b"secret", mode=0o600)
+            self.assertFalse((outside / "stunnel").exists())
+            with self.assertRaises(OSError):
+                safeio.confined_mkdir(root, "tmp", "file_sync")
+            self.assertFalse((outside / "file_sync").exists())
+            # Valid confined write succeeds
+            out = safeio.confined_write_bytes(root, ("etc", "sub", "ok.conf"), b"hello", mode=0o600)
+            self.assertEqual(out.read_bytes(), b"hello")
+            # Leaf symlink rejected
+            (root / "etc" / "sub" / "link.conf").symlink_to(outside / "pwn")
+            with self.assertRaises(OSError):
+                safeio.confined_write_bytes(root, ("etc", "sub", "link.conf"), b"evil", mode=0o600)
+            self.assertFalse((outside / "pwn").exists())
+
+    def test_mips_extract_json_objects_enforces_buf_objects_and_params_caps(self) -> None:
+        from wire import mips as mips_wire
+
+        big = b'{"id":1,"pad":"' + (b"a" * (mips_wire.MAX_BUFFER_BYTES + 100)) + b'"}'
+        with self.assertRaises(ValueError):
+            mips_wire.extract_json_objects(big)
+        many_params = (
+            b'{"id":1,"params":[' + b",".join(b"1" for _ in range(mips_wire.MAX_PARAMS_ITEMS + 1)) + b"]}"
+        )
+        with self.assertRaises(ValueError):
+            mips_wire.extract_json_objects(many_params)
+        many_objs = b"".join(b'{"id":1}' for _ in range(mips_wire.MAX_OBJECTS_PER_BATCH + 1))
+        with self.assertRaises(ValueError):
+            mips_wire.extract_json_objects(many_objs)
+
+
 if __name__ == "__main__":
     unittest.main()

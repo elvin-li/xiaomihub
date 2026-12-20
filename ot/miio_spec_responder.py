@@ -20,6 +20,7 @@ import math
 import os
 import re
 import selectors
+import signal
 import socket
 import stat
 import subprocess
@@ -34,6 +35,8 @@ DEFAULT_PORT = 54322
 _STOP_CHECK = 1.0
 _RECONNECT_SLEEP = 2.0
 _MAX_LINE = 64 * 1024
+_MAX_PARAMS = 64
+_MAX_OTA_LINE = 4096
 _MAX_OS_RELEASE = 4096
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _PROGRESS_RE = re.compile(r"download progress:\s*(\d+)/")
@@ -205,7 +208,7 @@ class SpecSession:
         return {"did": did, "siid": siid, "piid": piid, "code": -4001}
 
     def _handle_properties(self, req_id, params: object, local_did: str, *, is_set: bool) -> dict | None:
-        if not isinstance(params, list) or not params:
+        if not isinstance(params, list) or not params or len(params) > _MAX_PARAMS:
             return None
         out = []
         tags = []
@@ -351,7 +354,46 @@ def _unix_sock_alive(path: Path) -> bool:
         return False
 
 
-def _run_on_demand_ota(req: dict, host: str, port: int) -> None:
+def _ota_request_path(data_root: Path | None = None) -> Path:
+    override = _env_dir("EXTERNAL_DIR")
+    if override:
+        return Path(override) / "ota-apply.request"
+    if data_root is not None:
+        return Path(data_root) / "external" / "ota-apply.request"
+    env_data = _env_dir("XH_DATA_DIR")
+    if env_data:
+        return Path(env_data) / "external" / "ota-apply.request"
+    return Path("/work/external/ota-apply.request")
+
+
+def _kill_process_group(proc: subprocess.Popen, *, grace_s: float = 2.0) -> None:
+    """Terminate and reap the entire child process group (falls back to single proc)."""
+    if proc.poll() is not None:
+        return
+    try:
+        pgid = os.getpgid(proc.pid)
+    except (OSError, ProcessLookupError):
+        pgid = None
+    try:
+        if pgid is not None and pgid > 0:
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            proc.terminate()
+        proc.wait(timeout=grace_s)
+        return
+    except Exception:
+        pass
+    try:
+        if pgid is not None and pgid > 0:
+            os.killpg(pgid, signal.SIGKILL)
+        else:
+            proc.kill()
+        proc.wait(timeout=1.0)
+    except Exception:
+        pass
+
+
+def _run_on_demand_ota(req: dict, host: str, port: int, *, deadline_s: float = 300.0) -> None:
     """Run official miio_ota reusing live MIPS mosquitto or an ephemeral one."""
     if not _OTA_LOCK.acquire(blocking=False):
         log("ota already in progress; ignoring duplicate request")
@@ -369,7 +411,7 @@ def _run_on_demand_ota(req: dict, host: str, port: int) -> None:
 
         sock_file.parent.mkdir(parents=True, exist_ok=True)
         reused_mosq = _unix_sock_alive(sock_file)
-        if mosq_proc is not None and not reused_mosq:
+        if not reused_mosq:
             try:
                 sock_file.unlink()
             except OSError:
@@ -392,6 +434,7 @@ def _run_on_demand_ota(req: dict, host: str, port: int) -> None:
                 ["/usr/sbin/mosquitto", "-c", str(mosq_conf)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                start_new_session=True,
             )
             deadline = time.monotonic() + 5.0
             while not sock_file.exists() and time.monotonic() < deadline:
@@ -413,45 +456,77 @@ def _run_on_demand_ota(req: dict, host: str, port: int) -> None:
             env=ota_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
+            start_new_session=True,
         )
         last_pct = -1
         rpc_seq = 92002
-        ota_deadline = time.monotonic() + 300.0
+        ota_deadline = time.monotonic() + float(deadline_s)
+
+        def _handle_progress_line(line_bytes: bytes) -> None:
+            nonlocal last_pct, rpc_seq
+            line = line_bytes.decode("utf-8", "replace")
+            m = _PROGRESS_RE.search(line)
+            if m:
+                pct = min(98, int(m.group(1)))
+                if pct >= last_pct + 10 or pct == 98:
+                    last_pct = pct
+                    _send_ot_rpc(
+                        host,
+                        port,
+                        {"id": rpc_seq, "method": "props", "params": {"ota_state": "downloading", "ota_progress": pct}},
+                    )
+                    rpc_seq += 1
+
         if proc.stdout is not None:
+            out_fd = proc.stdout.fileno()
+            os.set_blocking(out_fd, False)
+            line_buf = b""
             sel = selectors.DefaultSelector()
             try:
-                sel.register(proc.stdout, selectors.EVENT_READ)
+                sel.register(out_fd, selectors.EVENT_READ)
                 while True:
                     rem = ota_deadline - time.monotonic()
                     if rem <= 0:
                         raise TimeoutError("miio_ota.sh timeout")
-                    if not sel.select(timeout=min(5.0, rem)):
+                    if not sel.select(timeout=min(1.0, rem)):
                         if proc.poll() is not None:
                             break
                         continue
-                    line_b = proc.stdout.readline(1024)
-                    if not line_b:
+                    rem = ota_deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError("miio_ota.sh timeout")
+                    try:
+                        chunk = os.read(out_fd, 4096)
+                    except BlockingIOError:
+                        continue
+                    except OSError as exc:
+                        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                            continue
                         break
-                    line = line_b.decode("utf-8", "replace")
-                    m = _PROGRESS_RE.search(line)
-                    if m:
-                        pct = min(98, int(m.group(1)))
-                        if pct >= last_pct + 10 or pct == 98:
-                            last_pct = pct
-                            _send_ot_rpc(
-                                host,
-                                port,
-                                {"id": rpc_seq, "method": "props", "params": {"ota_state": "downloading", "ota_progress": pct}},
-                            )
-                            rpc_seq += 1
+                    if not chunk:
+                        if line_buf:
+                            _handle_progress_line(line_buf)
+                        break
+                    line_buf += chunk
+                    while b"\n" in line_buf:
+                        one, line_buf = line_buf.split(b"\n", 1)
+                        _handle_progress_line(one[:_MAX_OTA_LINE])
+                    if len(line_buf) > _MAX_OTA_LINE:
+                        _handle_progress_line(line_buf[:_MAX_OTA_LINE])
+                        line_buf = b""
             finally:
                 sel.close()
-        rc = proc.wait(timeout=max(1.0, ota_deadline - time.monotonic()))
+        rc = proc.wait(timeout=max(0.1, ota_deadline - time.monotonic()))
         if rc == 0:
             _send_ot_rpc(host, port, {"id": rpc_seq, "method": "props", "params": {"ota_state": "installing"}})
             import centralctl_peer
 
-            dest = centralctl_peer.write_request("/data/ota_package.tar.xz")
+            data_dir = Path(_env_dir("XH_DATA_DIR") or "/data")
+            dest = centralctl_peer.write_request(
+                "/data/ota_package.tar.xz",
+                dest=_ota_request_path(data_dir),
+                data_root=data_dir,
+            )
             log(f"on-demand OTA verified; wrote {dest.name}")
         else:
             log(f"on-demand OTA failed rc={rc}")
@@ -461,31 +536,14 @@ def _run_on_demand_ota(req: dict, host: str, port: int) -> None:
         _send_ot_rpc(host, port, {"id": 92099, "method": "props", "params": {"ota_state": "failed"}})
     finally:
         if proc is not None:
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=2.0)
-                except Exception:
-                    try:
-                        proc.kill()
-                        proc.wait(timeout=1.0)
-                    except Exception:
-                        pass
+            _kill_process_group(proc)
             if proc.stdout is not None:
                 try:
                     proc.stdout.close()
                 except OSError:
                     pass
-        if mosq_proc is not None and mosq_proc.poll() is None:
-            try:
-                mosq_proc.terminate()
-                mosq_proc.wait(timeout=2.0)
-            except Exception:
-                try:
-                    mosq_proc.kill()
-                    mosq_proc.wait(timeout=1.0)
-                except Exception:
-                    pass
+        if mosq_proc is not None:
+            _kill_process_group(mosq_proc)
         if mosq_proc is not None and not reused_mosq:
             try:
                 sock_file.unlink()
@@ -600,9 +658,17 @@ def serve_forever(
                     if not chunk:
                         break
                     buf = chunk if not buf else buf + chunk
-                    msgs, buf = _extract_objects(buf)
+                    # Enforce 64 KiB unread buffer cap BEFORE parsing JSON.
                     if len(buf) > _MAX_LINE:
-                        buf = b""
+                        log(f"buffer over {_MAX_LINE} bytes; closing connection")
+                        break
+                    try:
+                        msgs, buf = _extract_objects(buf)
+                    except ValueError as exc:
+                        log(f"rejected inbound frame: {exc}")
+                        break
+                    if len(buf) > _MAX_LINE:
+                        break
                     for req in msgs:
                         if not _valid_req_id(req.get("id")):
                             continue

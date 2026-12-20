@@ -112,7 +112,7 @@ _AUTO_LOGIN_SNIPPET = (
     b'if(now-last<1500){if(!tm)tm=setTimeout(function(){tm=0;fill();},1500-(now-last));return;}'
     b'var re=document.querySelector("input.pin-code-input"),kb=document.querySelector(".pin-code-with-keyboard");'
     b'if(!re&&!kb)return;busy=1;last=now;bump();'
-    b'fetch("/__xh_geek_passcode",{cache:"no-store"}).then(function(r){return r.json();}).then(function(d){'
+    b'fetch("/__xh_geek_passcode",{cache:"no-store",credentials:"same-origin",headers:{"X-Requested-With":"xiaomihub-geek"}}).then(function(r){if(!r.ok)return null;return r.json();}).then(function(d){'
     b'if(!d||!d.passcode||!/^\\d{6}$/.test(d.passcode))return;'
     b'var inp=document.querySelector("input.pin-code-input");'
     b'if(inp){var st=Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,"value").set;'
@@ -128,6 +128,13 @@ _BAD_URI_RE = re.compile(r"(?i)(?:<|>|%3c|%3e|<script|</script|\.\.)")
 _SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._~!$&'()*+,;=:@/%-]*$")
 _SAFE_QUERY_RE = re.compile(r"^[A-Za-z0-9._~!$&'()*+,;=:@/?%-]{1,512}$")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+_STOK_RE = re.compile(r"^[A-Fa-f0-9]{16,128}$")
+_PASSCODE_RATE_MAX = 5
+_PASSCODE_RATE_WINDOW_S = 60.0
+_PASSCODE_RATE_MAX_PEERS = 256
+_PASSCODE_RATE_LOCK = threading.Lock()
+_PASSCODE_RATE: dict[str, list[float]] = {}
 
 _SERVER_LOCK = threading.Lock()
 _ACTIVE_SERVER: "GeekServer | None" = None
@@ -353,6 +360,100 @@ def sanitize_upstream_path(raw_target: str, prefix: str = UPSTREAM_PREFIX) -> tu
             return None
         mapped = f"{mapped}?{parts.query}"
     return cache_key, mapped
+
+
+def _check_passcode_csrf(headers) -> bool:
+    """Enforce same-origin + custom header CSRF protection for ``/__xh_geek_passcode``."""
+    sec_fetch = (headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if sec_fetch and sec_fetch not in ("same-origin", "none"):
+        return False
+    host = (headers.get("Host") or "").strip().lower()
+    origin = (headers.get("Origin") or "").strip()
+    if origin:
+        parsed = urlsplit(origin)
+        if parsed.scheme not in ("http", "https") or not host or parsed.netloc.lower() != host:
+            return False
+    else:
+        referer = (headers.get("Referer") or "").strip()
+        if referer:
+            parsed = urlsplit(referer)
+            if parsed.scheme not in ("http", "https") or not host or parsed.netloc.lower() != host:
+                return False
+    if not ((headers.get("X-Requested-With") or "").strip() or (headers.get("X-XH-CSRF") or "").strip()):
+        return False
+    return True
+
+
+def _extract_luci_stok(headers) -> str:
+    """Extract a syntactically valid LuCI ``stok`` from request headers or cookies."""
+    tok = (headers.get("X-Luci-Stok") or "").strip()
+    if not tok:
+        auth = (headers.get("Authorization") or "").strip()
+        if auth.lower().startswith("bearer "):
+            tok = auth[7:].strip()
+    if not tok:
+        cookie_hdr = headers.get("Cookie") or ""
+        for part in cookie_hdr.split(";"):
+            k, sep, v = part.strip().partition("=")
+            if sep and k.strip() == "xh_stok":
+                tok = v.strip()
+                break
+    return tok if _STOK_RE.fullmatch(tok) else ""
+
+
+def _luci_port() -> int:
+    raw = (os.environ.get("LUCI_PORT") or "").strip() or str(hubconf.get("local.luci_port", "18088") or "").strip()
+    try:
+        port = int(raw)
+    except ValueError:
+        return 18088
+    return port if 1 <= port <= 65535 else 18088
+
+
+def _verify_luci_session(stok: str) -> bool:
+    """Validate ``stok`` against loopback ``luci_shim``; fail-closed on any error."""
+    if not _STOK_RE.fullmatch(stok):
+        return False
+    conn = None
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", _luci_port(), timeout=1.5)
+        conn.request(
+            "GET",
+            f"/cgi-bin/luci/;stok={stok}/api/xqsystem/get_miot_did",
+            headers={"Connection": "close"},
+        )
+        resp = conn.getresponse()
+        body = resp.read(4096)
+        if resp.status != 200 or not body:
+            return False
+        doc = json.loads(body.decode("utf-8", "replace"))
+        return isinstance(doc, dict) and doc.get("code") == 0
+    except (OSError, http.client.HTTPException, ValueError):
+        return False
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+
+def _allow_passcode_rate(peer: str) -> bool:
+    """Per-peer sliding-window rate limiter for ``/__xh_geek_passcode``."""
+    now = time.monotonic()
+    cutoff = now - _PASSCODE_RATE_WINDOW_S
+    with _PASSCODE_RATE_LOCK:
+        hits = [ts for ts in _PASSCODE_RATE.get(peer, ()) if ts > cutoff]
+        if len(hits) >= _PASSCODE_RATE_MAX:
+            _PASSCODE_RATE[peer] = hits
+            return False
+        if peer not in _PASSCODE_RATE and len(_PASSCODE_RATE) >= _PASSCODE_RATE_MAX_PEERS:
+            stale_peers = [k for k, vals in _PASSCODE_RATE.items() if not any(ts > cutoff for ts in vals)]
+            for k in stale_peers:
+                _PASSCODE_RATE.pop(k, None)
+            if len(_PASSCODE_RATE) >= _PASSCODE_RATE_MAX_PEERS:
+                _PASSCODE_RATE.pop(next(iter(_PASSCODE_RATE)), None)
+        hits.append(now)
+        _PASSCODE_RATE[peer] = hits
+        return True
 
 
 def _cache_clear() -> bool:
@@ -964,6 +1065,36 @@ class GeekHandler(BaseHTTPRequestHandler):
                     403,
                     "application/json",
                     b'{"code":403,"error":"geek_auto_login disabled"}\n',
+                    head_only=head_only,
+                    no_cache=True,
+                )
+                return
+            if not _check_passcode_csrf(self.headers):
+                self._send_bytes(
+                    403,
+                    "application/json",
+                    b'{"code":403,"error":"forbidden"}\n',
+                    head_only=head_only,
+                    no_cache=True,
+                )
+                return
+            peer = self.client_address[0] if self.client_address else ""
+            if not _allow_passcode_rate(peer):
+                self._send_bytes(
+                    429,
+                    "application/json",
+                    b'{"code":429,"error":"rate limited"}\n',
+                    head_only=head_only,
+                    no_cache=True,
+                    extra=(("Retry-After", str(int(_PASSCODE_RATE_WINDOW_S))),),
+                )
+                return
+            stok = _extract_luci_stok(self.headers)
+            if not stok or not _verify_luci_session(stok):
+                self._send_bytes(
+                    401,
+                    "application/json",
+                    b'{"code":401,"error":"unauthorized"}\n',
                     head_only=head_only,
                     no_cache=True,
                 )

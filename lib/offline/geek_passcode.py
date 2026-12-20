@@ -84,7 +84,8 @@ def request_geek_passcode(
     timeout: float = 2.5,
 ) -> dict:
     """Query local ``autoWebConfig_service`` via MIPS for the 6-digit Geek UI passcode."""
-    reply_topic = f"local/xh_passcode_{os.getpid()}/rpcReply"
+    reply_nonce = secrets.token_hex(16)
+    reply_topic = f"local/xh_passcode_{reply_nonce}/rpcReply"
     cid = f"xh_geek_{os.getpid()}_{secrets.token_hex(3)}"
     req1 = int(time.monotonic() * 1000) & 0x7FFFFFFF or 1001
     req2 = (req1 + 1) & 0x7FFFFFFF or 1002
@@ -108,6 +109,8 @@ def request_geek_passcode(
             sock.settimeout(rem)
             pkt = mqtt_wire.read_packet_buffered(sock, buf, timeout=rem)
             if pkt and ((pkt[0] >> 4) & 0x0F) == 9:
+                if len(pkt) != 5 or pkt[1] != 3 or int.from_bytes(pkt[2:4], "big") != 1 or pkt[4] not in (0x00, 0x01):
+                    return {"code": 503, "error": _NOT_READY_MSG}
                 break
         else:
             return {"code": 503, "error": _NOT_READY_MSG}
@@ -141,8 +144,9 @@ def request_geek_passcode(
             if topic != reply_topic:
                 continue
             msg = unpack_mips_message(payload)
-            raw_json = msg.payload if msg is not None else payload
-            parsed = _extract_passcode_payload(raw_json)
+            if msg is None or msg.msg_id not in (req1, req2):
+                continue
+            parsed = _extract_passcode_payload(msg.payload)
             if parsed is not None:
                 passcode, url = parsed
                 return {"code": 0, "passcode": passcode, "url": url}

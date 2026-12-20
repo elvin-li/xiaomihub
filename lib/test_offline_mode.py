@@ -502,6 +502,8 @@ class XiaomiCloudAndPasscodeTests(unittest.TestCase):
         srv.listen(2)
         port = srv.getsockname()[1]
 
+        seen_topics: list[str] = []
+
         def _broker():
             conn = None
             try:
@@ -519,11 +521,27 @@ class XiaomiCloudAndPasscodeTests(unittest.TestCase):
                         pid = struct.unpack("!H", pkt[2:4])[0]
                         conn.sendall(struct.pack("!BBHB", 0x90, 3, pid, 0))
                     elif ptype == 3:  # PUBLISH
-                        topic, _payload = mqtt_wire.parse_publish(pkt)
+                        topic, payload = mqtt_wire.parse_publish(pkt)
                         if topic == "local/autoWebConfig/getCentralLinkInfo":
-                            reply_topic = f"local/xh_passcode_{os.getpid()}/rpcReply"
+                            from wire.mips import unpack_mips_message
+
+                            req_msg = unpack_mips_message(payload)
+                            assert req_msg is not None
+                            seen_topics.append(req_msg.reply_topic)
+                            # 1) Unrelated msg_id must be ignored
+                            bad_id = json.dumps({"result": {"passcode": "000000", "url": "http://bad"}})
+                            conn.sendall(mqtt_wire.build_publish(req_msg.reply_topic, pack_mips_message(99, bad_id)))
+                            # 2) Raw unframed JSON must be ignored
+                            raw_bad = json.dumps({"result": {"passcode": "111111", "url": "http://raw"}}).encode("utf-8")
+                            conn.sendall(mqtt_wire.build_publish(req_msg.reply_topic, raw_bad))
+                            # 3) Matching req msg_id + nonce reply_topic accepted
                             body = json.dumps({"result": {"passcode": "654321", "url": "http://127.0.0.1:18086"}})
-                            conn.sendall(mqtt_wire.build_publish(reply_topic, pack_mips_message(99, body)))
+                            conn.sendall(mqtt_wire.build_publish(req_msg.reply_topic, pack_mips_message(req_msg.msg_id, body)))
+                            # Wait for client's second publish / DISCONNECT so close() does not RST buffered replies
+                            for _ in range(4):
+                                extra = mqtt_wire.read_packet_buffered(conn, buf, timeout=0.5)
+                                if not extra or ((extra[0] >> 4) & 0x0F) == 14:
+                                    break
                             break
             finally:
                 if conn is not None:
@@ -536,8 +554,39 @@ class XiaomiCloudAndPasscodeTests(unittest.TestCase):
             res = offline.request_geek_passcode(rootfs=Path("/nonexistent"), tcp_endpoint=("127.0.0.1", port), timeout=2.0)
             self.assertEqual(res["code"], 0)
             self.assertEqual(res["passcode"], "654321")
+            self.assertEqual(len(seen_topics), 1)
+            self.assertNotEqual(seen_topics[0], f"local/xh_passcode_{os.getpid()}/rpcReply")
+            self.assertTrue(seen_topics[0].startswith("local/xh_passcode_"))
         finally:
             t.join(timeout=2)
+
+    def test_merge_by_key_bundle_priority_on_saturation(self):
+        db_items = [{"mac": f"AA:00:00:00:00:{i:02X}", "source": "db"} for i in range(3)]
+        bnd_items = [
+            {"mac": "BB:00:00:00:00:01", "source": "bundle"},
+            {"mac": "AA:00:00:00:00:02", "source": "bundle-override"},
+        ]
+        merged = offline_store._merge_by_key(db_items, bnd_items, "mac", limit=3)
+        self.assertEqual(len(merged), 3)
+        by_mac = {item["mac"]: item["source"] for item in merged}
+        self.assertEqual(by_mac["BB:00:00:00:00:01"], "bundle")
+        self.assertEqual(by_mac["AA:00:00:00:00:02"], "bundle-override")
+        self.assertIn("AA:00:00:00:00:00", by_mac)
+
+    def test_find_staged_ota_checks_share_dir_when_data_dir_given(self):
+        from offline import ota_helper
+
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td) / "data"
+            data_dir.mkdir()
+            share_dir = Path(td) / "share"
+            pkg_dir = share_dir / "xiaomihub"
+            pkg_dir.mkdir(parents=True)
+            pkg = pkg_dir / "ota_package.tar.xz"
+            pkg.write_bytes(b"\xfd7zXZ\x00" + b"\x00" * 128)
+            with mock.patch.dict(os.environ, {"XH_SHARE_DIR": str(share_dir)}, clear=False):
+                found = ota_helper.find_staged_ota(data_dir)
+                self.assertEqual(found, pkg)
 
 
 class GeekUiAutoLoginAndLuciApiTests(unittest.TestCase):
@@ -590,15 +639,27 @@ class GeekUiAutoLoginAndLuciApiTests(unittest.TestCase):
             self.assertIn(b"/__xh_geek_passcode", html_body)
             c2.close()
 
-            # 2) Enabled -> /__xh_geek_passcode returns 200 with passcode from helper
+            # 2) Enabled -> anonymous denied, valid authenticated LuCI session returns 200
             with mock.patch.object(gu.geek_passcode, "request_geek_passcode", return_value={"code": 0, "passcode": "112233", "url": ""}):
-                c3 = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
-                c3.request("GET", "/__xh_geek_passcode")
-                r3 = c3.getresponse()
-                doc = json.loads(r3.read().decode("utf-8"))
-                self.assertEqual(r3.status, 200)
-                self.assertEqual(doc["passcode"], "112233")
-                c3.close()
+                c_anon = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                c_anon.request("GET", "/__xh_geek_passcode", headers={"X-Requested-With": "xiaomihub-geek"})
+                r_anon = c_anon.getresponse()
+                r_anon.read()
+                self.assertEqual(r_anon.status, 401)
+                c_anon.close()
+
+                with mock.patch.object(gu, "_verify_luci_session", return_value=True):
+                    c3 = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                    c3.request(
+                        "GET",
+                        "/__xh_geek_passcode",
+                        headers={"X-Requested-With": "xiaomihub-geek", "X-Luci-Stok": "b" * 32},
+                    )
+                    r3 = c3.getresponse()
+                    doc = json.loads(r3.read().decode("utf-8"))
+                    self.assertEqual(r3.status, 200)
+                    self.assertEqual(doc["passcode"], "112233")
+                    c3.close()
         finally:
             srv.shutdown()
             srv.server_close()
@@ -633,7 +694,7 @@ class GeekUiAutoLoginAndLuciApiTests(unittest.TestCase):
             t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
             t.start()
             try:
-                # 1) Cross-origin POST without stok rejected (403); non-loopback rejected (401)
+                # 1) Unauthenticated POST rejected (code=401); cross-origin POST with stok rejected (403)
                 c = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
                 c.request(
                     "POST",
@@ -641,10 +702,23 @@ class GeekUiAutoLoginAndLuciApiTests(unittest.TestCase):
                     body=b'{"offline_mode":true}',
                     headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
                 )
-                self.assertEqual(c.getresponse().status, 403)
+                r1 = c.getresponse()
+                d1 = json.loads(r1.read().decode("utf-8"))
+                self.assertEqual(d1.get("code"), 401)
                 c.close()
 
-                # 2) Valid loopback POST saves flags + net/app key and redacts secrets in GET/POST reply
+                stok = mod.new_stok()
+                c1b = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                c1b.request(
+                    "POST",
+                    f"/;stok={stok}/api/offline-keys",
+                    body=b'{"offline_mode":true}',
+                    headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+                )
+                self.assertEqual(c1b.getresponse().status, 403)
+                c1b.close()
+
+                # 2) Authenticated loopback POST saves flags + net/app key and redacts secrets in GET/POST reply
                 net_hex = "ab" * 16
                 app_hex = "cd" * 16
                 body = json.dumps(
@@ -657,7 +731,12 @@ class GeekUiAutoLoginAndLuciApiTests(unittest.TestCase):
                     }
                 ).encode("utf-8")
                 c2 = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
-                c2.request("POST", "/api/offline-keys", body=body, headers={"Content-Type": "application/json"})
+                c2.request(
+                    "POST",
+                    f"/;stok={stok}/api/offline-keys",
+                    body=body,
+                    headers={"Content-Type": "application/json"},
+                )
                 r2 = c2.getresponse()
                 raw2 = r2.read().decode("utf-8")
                 self.assertEqual(r2.status, 200)
@@ -681,7 +760,7 @@ class GeekUiAutoLoginAndLuciApiTests(unittest.TestCase):
                 # 4) POST /api/geek-passcode relays offline.request_geek_passcode
                 with mock.patch.object(mod.offline, "request_geek_passcode", return_value={"code": 0, "passcode": "987654", "url": ""}):
                     c4 = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
-                    c4.request("POST", "/api/geek-passcode", body=b"{}", headers={"Content-Type": "application/json"})
+                    c4.request("POST", f"/;stok={stok}/api/geek-passcode", body=b"{}", headers={"Content-Type": "application/json"})
                     r4 = c4.getresponse()
                     self.assertEqual(r4.status, 200)
                     self.assertEqual(json.loads(r4.read())["passcode"], "987654")
@@ -689,7 +768,7 @@ class GeekUiAutoLoginAndLuciApiTests(unittest.TestCase):
 
                 # 5) POST /api/offline-ota returns 400 when absent, 200 + ota-apply.request when staged
                 c5 = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
-                c5.request("POST", "/api/offline-ota", body=b"{}", headers={"Content-Type": "application/json"})
+                c5.request("POST", f"/;stok={stok}/api/offline-ota", body=b"{}", headers={"Content-Type": "application/json"})
                 r5 = c5.getresponse()
                 r5.read()
                 self.assertEqual(r5.status, 400)
@@ -698,7 +777,7 @@ class GeekUiAutoLoginAndLuciApiTests(unittest.TestCase):
                 pkg = root_dir / "data" / "ota_package.tar.xz"
                 pkg.write_bytes(b"\xfd7zXZ\x00" + b"\x00" * 128)
                 c6 = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
-                c6.request("POST", "/api/offline-ota", body=b"{}", headers={"Content-Type": "application/json"})
+                c6.request("POST", f"/;stok={stok}/api/offline-ota", body=b"{}", headers={"Content-Type": "application/json"})
                 r6 = c6.getresponse()
                 doc6 = json.loads(r6.read().decode("utf-8"))
                 self.assertEqual(r6.status, 200)

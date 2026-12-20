@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass, field
-import errno
+import ipaddress
 import os
 from pathlib import Path
 import selectors
@@ -18,6 +18,7 @@ import struct
 import sys
 import threading
 import time
+from typing import Callable
 
 ROOT = Path((os.environ.get("XIAOMIHUB_ROOT") or "").strip() or Path(__file__).resolve().parents[2])
 for _p in (ROOT / "lib", ROOT / "ot", ROOT):
@@ -37,7 +38,67 @@ _DEFAULT_MAX_CLIENTS = 64
 _DEFAULT_MAX_PACKET = 2 * 1024 * 1024
 _DEFAULT_MAX_OUT_BUF = 1024 * 1024
 _DEFAULT_MAX_SUBS = 512
+_DEFAULT_MAX_FILTERS_PER_SUBSCRIBE = 64
+_DEFAULT_MAX_TOPIC_FILTER_LEN = 256
+_DEFAULT_MAX_CLIENT_ID_LEN = 128
 _DEFAULT_MAX_RETAINED = 256
+_DEFAULT_UNIX_MODE = 0o600
+_SO_PEERCRED_STRUCT = struct.Struct("3i")
+
+
+def _get_peer_uid(sock: socket.socket) -> tuple[bool, int | None]:
+    """Return ``(supported, uid)`` for an ``AF_UNIX`` peer socket via ``SO_PEERCRED``.
+
+    When ``SO_PEERCRED`` is unavailable on the host OS (e.g. macOS), returns ``(False, None)``.
+    When supported on Linux, returns ``(True, uid)`` or ``(True, None)`` if lookup fails.
+    """
+    so_peercred = getattr(socket, "SO_PEERCRED", None)
+    if so_peercred is None or sock.family != socket.AF_UNIX:
+        return False, None
+    try:
+        raw = sock.getsockopt(socket.SOL_SOCKET, so_peercred, _SO_PEERCRED_STRUCT.size)
+        _pid, uid, _gid = _SO_PEERCRED_STRUCT.unpack(raw)
+        return True, int(uid)
+    except (OSError, struct.error):
+        return True, None
+
+
+def _is_loopback_host(host: str) -> bool:
+    h = (host or "").strip().lower()
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h.split("%", 1)[0]).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_valid_topic_filter(flt: str, max_len: int = _DEFAULT_MAX_TOPIC_FILTER_LEN) -> bool:
+    if not flt or "\x00" in flt:
+        return False
+    try:
+        raw = flt.encode("utf-8", "strict")
+    except UnicodeEncodeError:
+        return False
+    if len(raw) > max_len:
+        return False
+    levels = flt.split("/")
+    for idx, level in enumerate(levels):
+        if "#" in level and (level != "#" or idx != len(levels) - 1):
+            return False
+        if "+" in level and level != "+":
+            return False
+    return True
+
+
+def _is_valid_publish_topic(topic: str, max_len: int = _DEFAULT_MAX_TOPIC_FILTER_LEN) -> bool:
+    if not topic or "\x00" in topic or "+" in topic or "#" in topic:
+        return False
+    try:
+        raw = topic.encode("utf-8", "strict")
+    except UnicodeEncodeError:
+        return False
+    return len(raw) <= max_len
 
 
 def log(msg: str) -> None:
@@ -52,6 +113,19 @@ def _read_u16_str(buf: bytes, pos: int) -> tuple[str, int] | None:
     if pos + n > len(buf):
         return None
     return buf[pos : pos + n].decode("utf-8", "replace"), pos + n
+
+
+def _read_u16_str_strict(buf: bytes, pos: int) -> tuple[str, int] | None:
+    if pos + 2 > len(buf):
+        return None
+    n = _U16.unpack_from(buf, pos)[0]
+    pos += 2
+    if pos + n > len(buf):
+        return None
+    try:
+        return buf[pos : pos + n].decode("utf-8", "strict"), pos + n
+    except UnicodeDecodeError:
+        return None
 
 
 def _read_u16_bytes(buf: bytes, pos: int) -> tuple[bytes, int] | None:
@@ -86,6 +160,8 @@ class _BrokerClient:
     out: bytearray = field(default_factory=bytearray)
     subs: dict[str, int] = field(default_factory=dict)
     sel_mask: int = 0
+    peer_uid: int | None = None
+    transport: str = "unix"
 
     def alloc_pkt_id(self) -> int:
         pid = self.next_pkt_id
@@ -101,21 +177,38 @@ class LocalMipsBroker:
         *,
         unix_sock: Path | None = None,
         tcp_host: str = "127.0.0.1",
-        tcp_port: int | None = DEFAULT_MIPS_PORT,
+        tcp_port: int | None = None,
+        unix_mode: int = _DEFAULT_UNIX_MODE,
+        allowed_uids: frozenset[int] | set[int] | None = None,
+        connect_acl: Callable[[str, int | None, str], bool] | None = None,
+        publish_acl: Callable[[str, str, int | None, str], bool] | None = None,
+        subscribe_acl: Callable[[str, str, int | None, str], bool] | None = None,
         max_clients: int = _DEFAULT_MAX_CLIENTS,
         max_packet_bytes: int = _DEFAULT_MAX_PACKET,
         max_out_buf: int = _DEFAULT_MAX_OUT_BUF,
         max_subs_per_client: int = _DEFAULT_MAX_SUBS,
+        max_filters_per_subscribe: int = _DEFAULT_MAX_FILTERS_PER_SUBSCRIBE,
+        max_topic_filter_len: int = _DEFAULT_MAX_TOPIC_FILTER_LEN,
         max_retained: int = _DEFAULT_MAX_RETAINED,
     ) -> None:
         self.unix_sock = unix_sock
         self.tcp_host = tcp_host
         self.tcp_port = tcp_port
+        self.unix_mode = int(unix_mode) & 0o660
+        if allowed_uids is None:
+            self.allowed_uids: frozenset[int] = frozenset({os.geteuid(), 0})
+        else:
+            self.allowed_uids = frozenset(int(u) for u in allowed_uids)
+        self.connect_acl = connect_acl
+        self.publish_acl = publish_acl
+        self.subscribe_acl = subscribe_acl
         self.bound_tcp_port: int | None = None
         self.max_clients = max_clients
         self.max_packet_bytes = max_packet_bytes
         self.max_out_buf = max_out_buf
         self.max_subs_per_client = max_subs_per_client
+        self.max_filters_per_subscribe = max(1, int(max_filters_per_subscribe))
+        self.max_topic_filter_len = max(1, int(max_topic_filter_len))
         self.max_retained = max_retained
 
         self._lock = threading.Lock()
@@ -149,12 +242,13 @@ class LocalMipsBroker:
                     unix_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                     unix_srv.setblocking(False)
                     unix_srv.bind(str(self.unix_sock))
-                    with contextlib.suppress(OSError):
-                        os.chmod(self.unix_sock, 0o777)
+                    os.chmod(self.unix_sock, self.unix_mode)
                     unix_srv.listen(64)
                     sel.register(unix_srv, selectors.EVENT_READ, data=("accept", "unix"))
 
                 if self.tcp_port is not None:
+                    if not _is_loopback_host(self.tcp_host):
+                        raise ValueError(f"non-loopback MIPS broker tcp_host refused: {self.tcp_host!r}")
                     tcp_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                     tcp_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                     tcp_srv.setblocking(False)
@@ -295,6 +389,18 @@ class LocalMipsBroker:
                     mqtt_wire.build_publish_qos1(topic, c.alloc_pkt_id(), payload),
                 )
 
+    def _flush_and_drop(
+        self,
+        sel: selectors.BaseSelector,
+        cli: _BrokerClient,
+        pkt: bytes,
+        *,
+        reason: str = "",
+    ) -> None:
+        with contextlib.suppress(OSError):
+            cli.sock.send(pkt)
+        self._drop_client(sel, cli, reason=reason, publish_will=False)
+
     def _handle_connect(self, sel: selectors.BaseSelector, cli: _BrokerClient, body: bytes) -> bool:
         if cli.connected:
             self._drop_client(sel, cli, reason="duplicate CONNECT")
@@ -305,21 +411,27 @@ class LocalMipsBroker:
             return False
         proto, pos = parsed
         if proto not in ("MQTT", "MQIsdp") or pos + 4 > len(body):
-            self._queue_send(sel, cli, mqtt_wire.build_connack(1))
-            self._drop_client(sel, cli, reason="unsupported protocol", publish_will=False)
+            self._flush_and_drop(sel, cli, mqtt_wire.build_connack(1), reason="unsupported protocol")
             return False
         pos += 1  # protocol level
         flags = body[pos]
         keepalive = _U16.unpack_from(body, pos + 1)[0]
         pos += 3
 
-        cid_res = _read_u16_str(body, pos)
+        cid_res = _read_u16_str_strict(body, pos)
         if cid_res is None:
             self._drop_client(sel, cli, reason="missing client_id", publish_will=False)
             return False
         client_id, pos = cid_res
+        if len(client_id.encode("utf-8")) > _DEFAULT_MAX_CLIENT_ID_LEN or "\x00" in client_id:
+            self._flush_and_drop(sel, cli, mqtt_wire.build_connack(2), reason="invalid client_id")
+            return False
         if not client_id:
             client_id = f"xh-anon-{cli.fd}"
+
+        if self.connect_acl is not None and not self.connect_acl(client_id, cli.peer_uid, cli.transport):
+            self._flush_and_drop(sel, cli, mqtt_wire.build_connack(5), reason="connect denied by ACL")
+            return False
 
         will_topic = ""
         will_payload = b""
@@ -361,20 +473,46 @@ class LocalMipsBroker:
         pos = 2
         grants: list[int] = []
         new_filters: list[tuple[str, int]] = []
+        seen_in_pkt: set[str] = set()
+        accepted_new_filters: set[str] = set()
+        filter_count = 0
         while pos < len(body):
-            res = _read_u16_str(body, pos)
+            if filter_count >= self.max_filters_per_subscribe:
+                self._drop_client(sel, cli, reason="too many filters in SUBSCRIBE")
+                return False
+            res = _read_u16_str_strict(body, pos)
             if res is None or res[1] >= len(body):
                 self._drop_client(sel, cli, reason="malformed SUBSCRIBE")
                 return False
             flt, pos = res
-            req_qos = body[pos] & 0x03
+            raw_qos = body[pos]
             pos += 1
-            if not flt or (flt not in cli.subs and len(cli.subs) >= self.max_subs_per_client):
+            filter_count += 1
+            if raw_qos > 2:
+                self._drop_client(sel, cli, reason="invalid SUBSCRIBE QoS")
+                return False
+            if not _is_valid_topic_filter(flt, self.max_topic_filter_len):
                 grants.append(0x80)
                 continue
-            grant = min(req_qos, 1)
+            if flt in seen_in_pkt:
+                grants.append(0x80)
+                continue
+            seen_in_pkt.add(flt)
+            if self.subscribe_acl is not None and not self.subscribe_acl(cli.client_id, flt, cli.peer_uid, cli.transport):
+                grants.append(0x80)
+                continue
+            if flt not in cli.subs and (len(cli.subs) + len(accepted_new_filters)) >= self.max_subs_per_client:
+                grants.append(0x80)
+                continue
+            if flt not in cli.subs:
+                accepted_new_filters.add(flt)
+            grant = min(raw_qos, 1)
             grants.append(grant)
             new_filters.append((flt, grant))
+
+        if not grants:
+            self._drop_client(sel, cli, reason="empty SUBSCRIBE")
+            return False
 
         if not self._queue_send(sel, cli, mqtt_wire.build_suback(pkt_id, grants)):
             return False
@@ -441,6 +579,14 @@ class LocalMipsBroker:
             if len(self._clients) >= self.max_clients:
                 tcp_splice.close_sock(conn)
                 continue
+            peer_uid: int | None = None
+            if kind == "unix":
+                supported, uid = _get_peer_uid(conn)
+                if supported and (uid is None or uid not in self.allowed_uids):
+                    log(f"rejected unauthorized unix peer uid={uid!r}")
+                    tcp_splice.close_sock(conn)
+                    continue
+                peer_uid = uid
             try:
                 conn.setblocking(False)
                 if kind == "tcp":
@@ -449,7 +595,7 @@ class LocalMipsBroker:
             except OSError:
                 tcp_splice.close_sock(conn)
                 continue
-            cli = _BrokerClient(sock=conn, fd=fd, last_rx=now)
+            cli = _BrokerClient(sock=conn, fd=fd, last_rx=now, peer_uid=peer_uid, transport=kind)
             self._clients[fd] = cli
             self._sync_client(sel, cli)
 
@@ -506,6 +652,12 @@ class LocalMipsBroker:
                             self._drop_client(sel, cli, reason="malformed PUBLISH")
                             return
                         topic, pkt_id, payload = parsed
+                        if not _is_valid_publish_topic(topic, self.max_topic_filter_len):
+                            self._drop_client(sel, cli, reason="invalid PUBLISH topic")
+                            return
+                        if self.publish_acl is not None and not self.publish_acl(cli.client_id, topic, cli.peer_uid, cli.transport):
+                            log(f"publish denied by ACL client={cli.client_id!r} topic={topic!r}")
+                            continue
                         if qos == 1 and pkt_id is not None:
                             if not self._queue_send(sel, cli, mqtt_wire.build_puback(pkt_id)):
                                 return
@@ -602,10 +754,34 @@ class LocalMipsBrokerHandle:
         return 0
 
 
-def start_inprocess_mips_broker(rootfs: Path, tcp_port: int = DEFAULT_MIPS_PORT) -> LocalMipsBrokerHandle:
-    """Bind `/tmp/mosquitto.sock` + `127.0.0.1:tcp_port` synchronously and start the broker thread."""
+def start_inprocess_mips_broker(
+    rootfs: Path,
+    tcp_port: int | None = None,
+    *,
+    enable_tcp: bool | None = None,
+    unix_mode: int = _DEFAULT_UNIX_MODE,
+    allowed_uids: frozenset[int] | set[int] | None = None,
+    connect_acl: Callable[[str, int | None, str], bool] | None = None,
+    publish_acl: Callable[[str, str, int | None, str], bool] | None = None,
+    subscribe_acl: Callable[[str, str, int | None, str], bool] | None = None,
+) -> LocalMipsBrokerHandle:
+    """Bind `/tmp/mosquitto.sock` (`0600`) and optionally loopback TCP when explicitly opted in."""
     sock_path = rootfs / "tmp" / "mosquitto.sock"
-    broker = LocalMipsBroker(unix_sock=sock_path, tcp_host="127.0.0.1", tcp_port=tcp_port)
+    if enable_tcp is None:
+        tcp_opt_in = os.environ.get("XH_MIPS_BROKER_TCP", "").strip().lower() in ("1", "true", "yes", "on")
+    else:
+        tcp_opt_in = bool(enable_tcp)
+    eff_tcp_port = tcp_port if (tcp_opt_in and tcp_port is not None) else None
+    broker = LocalMipsBroker(
+        unix_sock=sock_path,
+        tcp_host="127.0.0.1",
+        tcp_port=eff_tcp_port,
+        unix_mode=unix_mode,
+        allowed_uids=allowed_uids,
+        connect_acl=connect_acl,
+        publish_acl=publish_acl,
+        subscribe_acl=subscribe_acl,
+    )
     broker.start()
     stop_evt = threading.Event()
     thread = threading.Thread(

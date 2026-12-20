@@ -607,6 +607,7 @@ class HaMqttBridge:
         self._wake_pipe: wake_loop.WakePipe | None = None
         self._sock: socket.socket | None = None
         self._connected = False
+        self._needs_resync = False
         self._tx_count = 0
         self._rx_cmds = 0
         self._last_error = ""
@@ -1059,6 +1060,18 @@ class HaMqttBridge:
             sock.setblocking(False)
         return pubacks
 
+    def _requeue_front(self, batch: list[tuple[str, bytes, bool]]) -> None:
+        if not batch:
+            return
+        with self._lock:
+            max_len = self._queue.maxlen or 1024
+            keep = max(0, max_len - len(self._queue))
+            if keep < len(batch):
+                self._needs_resync = True
+                self._discovered.clear()
+            for item in reversed(batch[-keep:] if keep > 0 else ()):
+                self._queue.appendleft(item)
+
     def _worker_loop(
         self,
         stop: threading.Event,
@@ -1151,6 +1164,7 @@ class HaMqttBridge:
                         if self._worker_gen != gen:
                             return
                         self._connected = True
+                        self._needs_resync = False
                         self._last_error = ""
                         self._discovered.clear()
                     log(f"connected Home Assistant MQTT broker {cfg['host']}:{cfg['port']} (tls={int(cfg['tls'])})")
@@ -1161,18 +1175,22 @@ class HaMqttBridge:
                     last_ping = time.monotonic()
                     last_rx = last_ping
                     while _active():
-                        # Drain all queued outbound publishes in one syscall batch
+                        # Drain all queued outbound publishes in one syscall batch, keeping in-flight until sendall() completes.
                         with self._lock:
-                            batch_items = list(self._queue)
+                            in_flight = list(self._queue)
                             self._queue.clear()
-                        if batch_items:
-                            wire = b"".join(build_mqtt_publish(t_str, p_bytes, retain=ret) for t_str, p_bytes, ret in batch_items)
+                        if in_flight:
+                            wire = b"".join(build_mqtt_publish(t_str, p_bytes, retain=ret) for t_str, p_bytes, ret in in_flight)
                             sock.setblocking(True)
                             sock.settimeout(5.0)
-                            sock.sendall(wire)
+                            try:
+                                sock.sendall(wire)
+                            except BaseException:
+                                self._requeue_front(in_flight)
+                                raise
                             sock.setblocking(False)
                             with self._lock:
-                                self._tx_count += len(batch_items)
+                                self._tx_count += len(in_flight)
 
                         wait_s = max(1.0, _PING_INTERVAL_S - (time.monotonic() - last_ping))
                         events = sel.select(timeout=wait_s)

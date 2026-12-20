@@ -56,6 +56,8 @@ REFUSED_BIND = frozenset({"0.0.0.0", "192.168.1.204", "192.168.1.206", "192.168.
 # side, where 202 must remain allowed.
 REFUSED_LISTEN = REFUSED_BIND | frozenset({DEFAULT_DIAL_HOST})
 MAX_WORKERS = 16
+MAX_PER_PEER = 4
+IDLE_TIMEOUT_S = 180.0
 DIAL_TIMEOUT_S = 8.0
 ACCEPT_POLL_S = 0.5
 COPY_BUF = 65536
@@ -157,7 +159,11 @@ def listen_ports(override: object = None) -> tuple[int, ...]:
 
 
 def splice(
-    left: socket.socket, right: socket.socket, stop: threading.Event | None = None
+    left: socket.socket,
+    right: socket.socket,
+    stop: threading.Event | None = None,
+    *,
+    idle_timeout: float | None = IDLE_TIMEOUT_S,
 ) -> None:
     """Bidirectional byte copy. Closes both sockets. Never logs payloads."""
     tcp_splice.splice(
@@ -170,6 +176,7 @@ def splice(
         abort_on_eof=True,
         join_timeout=2.0,
         buf_size=max(COPY_BUF, 65536),
+        idle_timeout=idle_timeout,
     )
 
 
@@ -184,6 +191,8 @@ class ProdSplice:
         dial_ports: object = None,
         *,
         dial_timeout: float = DIAL_TIMEOUT_S,
+        idle_timeout: float | None = IDLE_TIMEOUT_S,
+        max_per_peer: int = MAX_PER_PEER,
     ) -> None:
         host = listen_host(bind)
         if host in REFUSED_LISTEN or host in ("", "::"):
@@ -205,8 +214,11 @@ class ProdSplice:
         self.bind_host = host
         self.dial_host = dest
         self.dial_timeout = dial_timeout
+        self.idle_timeout = idle_timeout
+        self.max_per_peer = max(1, int(max_per_peer))
         self._stop = wake_loop.WakeableEvent()
         self._active = 0
+        self._by_peer: dict[str, int] = {}
         self._lock = threading.Lock()
         listeners: list[socket.socket] = []
         bound: list[int] = []
@@ -249,7 +261,7 @@ class ProdSplice:
         if not self._serving:
             self._wake.close()
 
-    def _handle(self, client: socket.socket, dial_port: int) -> None:
+    def _handle(self, client: socket.socket, dial_port: int, peer_ip: str = "") -> None:
         upstream = None
         try:
             try:
@@ -260,7 +272,7 @@ class ProdSplice:
             except OSError:
                 tcp_splice.close_sock(client)
                 return
-            splice(client, upstream, self._stop)
+            splice(client, upstream, self._stop, idle_timeout=self.idle_timeout)
             client = None
             upstream = None
         finally:
@@ -268,6 +280,12 @@ class ProdSplice:
             tcp_splice.close_sock(upstream)
             with self._lock:
                 self._active = max(0, self._active - 1)
+                if peer_ip:
+                    left = self._by_peer.get(peer_ip, 1) - 1
+                    if left <= 0:
+                        self._by_peer.pop(peer_ip, None)
+                    else:
+                        self._by_peer[peer_ip] = left
 
     def serve_forever(self, stop: threading.Event | None = None) -> None:
         if stop is None:
@@ -298,7 +316,7 @@ class ProdSplice:
                         return
                     listener = key.data
                     try:
-                        conn, _addr = listener.accept()
+                        conn, addr = listener.accept()
                     except BlockingIOError:
                         continue
                     except OSError:
@@ -308,23 +326,33 @@ class ProdSplice:
                     if dial_port is None:
                         tcp_splice.close_sock(conn)
                         continue
+                    peer_ip = str(addr[0]) if addr else ""
                     with self._lock:
-                        busy = self._active >= MAX_WORKERS
+                        peer_n = self._by_peer.get(peer_ip, 0) if peer_ip else 0
+                        busy = self._active >= MAX_WORKERS or (bool(peer_ip) and peer_n >= self.max_per_peer)
                         if not busy:
                             self._active += 1
+                            if peer_ip:
+                                self._by_peer[peer_ip] = peer_n + 1
                     if busy:
                         tcp_splice.close_sock(conn)
                         continue
                     try:
                         threading.Thread(
                             target=self._handle,
-                            args=(conn, dial_port),
+                            args=(conn, dial_port, peer_ip),
                             name="prod-splice-conn",
                             daemon=True,
                         ).start()
                     except BaseException:
                         with self._lock:
                             self._active = max(0, self._active - 1)
+                            if peer_ip:
+                                left = self._by_peer.get(peer_ip, 1) - 1
+                                if left <= 0:
+                                    self._by_peer.pop(peer_ip, None)
+                                else:
+                                    self._by_peer[peer_ip] = left
                         tcp_splice.close_sock(conn)
                         raise
         finally:

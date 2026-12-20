@@ -580,11 +580,14 @@ def _send(sock: socket.socket, data: bytes, peer) -> None:
 _REAL_SOCKET_TYPE = socket.socket
 
 
-def serve(sock: socket.socket) -> None:
+def serve(sock: socket.socket, *, expected_bind: str | None = None, check_interval: float = 1.0) -> str:
     errors = 0
     rx_buf = bytearray(4096)
     rx_view = memoryview(rx_buf)
     use_recv_into = isinstance(sock, _REAL_SOCKET_TYPE)
+    if expected_bind is not None and check_interval > 0:
+        with contextlib.suppress(OSError):
+            sock.settimeout(check_interval)
     while not _CLOSED.is_set():
         try:
             if use_recv_into:
@@ -598,17 +601,23 @@ def serve(sock: socket.socket) -> None:
                 errors = 0
                 if len(data) < HEADER or not data.startswith(MAGIC):
                     continue
+        except TimeoutError:
+            if expected_bind is not None:
+                cur_bind, _why = bind_target()
+                if cur_bind != expected_bind:
+                    return "rebind"
+            continue
         except OSError as exc:
             if sock.fileno() < 0 or _CLOSED.is_set():
                 log("socket closed; exiting")
-                return
+                return "closed"
             errors += 1
             log(f"recv failed: {exc}")
             if errors >= 5:
                 log("too many consecutive recv errors; exiting")
                 raise SystemExit(1) from exc
             if _CLOSED.wait(0.2):
-                return
+                return "closed"
             continue
         if len(data) == HEADER:
             if not is_hello(data):
@@ -685,20 +694,24 @@ def main(argv: list[str] | None = None) -> int:
     status = argless(argv, "miio_lan.py", USAGE)
     if status is not None:
         return status
-    bind, why = bind_target()
-    if why:
-        log(f"loopback only: {why}")
-    else:
-        log(f"LAN mode on {bind}:{PORT} — {lanplane.risk(GATE)}")
     if _CLOSED.is_set():
         log("stop requested before bind; no socket opened")
         return 0
     try:
         retry_s = BIND_RETRY_S
+        last_target: tuple[str, str] | None = None
         while not _CLOSED.is_set():
+            bind, why = bind_target()
+            if (bind, why) != last_target:
+                last_target = (bind, why)
+                if why:
+                    log(f"loopback only: {why}")
+                else:
+                    log(f"LAN mode on {bind}:{PORT} — {lanplane.risk(GATE)}")
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             _register(sock)
             bound = False
+            reason = "closed"
             try:
                 if _CLOSED.is_set():
                     log("stop requested during bind; releasing the socket")
@@ -713,11 +726,16 @@ def main(argv: list[str] | None = None) -> int:
                     _bind_fail_log(f"bind {bind}:{PORT} failed: {exc}; retrying")
                 else:
                     bound = True
+                    retry_s = BIND_RETRY_S
                     _set_bind_state(
                         BIND_STATE_LOOPBACK if bind == LOOPBACK else BIND_STATE_BOUND
                     )
                     log(f"udp {bind}:{PORT} ready (aes={'yes' if HAVE_AES else 'no'})")
-                    serve(sock)
+                    reason = serve(sock, expected_bind=bind)
+                    if reason == "rebind":
+                        log("lan_plane gate changed; rebinding miio_lan socket")
+                        _set_bind_state(BIND_STATE_UNBOUND)
+                        continue
                     return 0
             finally:
                 _register(None)

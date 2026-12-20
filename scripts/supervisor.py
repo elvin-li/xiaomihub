@@ -6,7 +6,7 @@ pure-native / ~95 MB PSS with full de-shelled central_software_pack, zero nginx)
 
 1. OT plane (native `miio_client` + `helper_client` + `miio_spec_responder`, or `mock_ot`).
 2. Native Geek UI + `/centrallinkws/` server (`lan.geek_ui` on `:18086`, zero nginx).
-3. LuCI shim & Web configuration panel (`0.0.0.0:18088`).
+3. LuCI shim & Web configuration panel (`127.0.0.1:18088` by default).
 4. WHC Mesh RE plane (`tbus_netapi :784` + `mqtt_whc` + `tbus_apinfo`, gated).
 5. Central hub plane (`lan.central_secondary` mTLS backup client + bounded `:18883` splice).
 6. Event-driven zero-fork UDP relay (`0.0.0.0:15432/udp <-> <SIDECAR_LAN_IP>:54321/udp`).
@@ -502,6 +502,132 @@ def install_ram_log(environ, fd: int = 1, paths=_RAM_LOG_PATHS):
     return cap, uninstall
 
 
+class WorkerRegistry:
+    """Track supervisor workers with state, ready signal, and bounded restart backoff."""
+
+    _BASE_BACKOFF_S = 1.0
+    _MAX_BACKOFF_S = 30.0
+
+    def __init__(self, stop: threading.Event, failed: threading.Event) -> None:
+        self._stop = stop
+        self._failed = failed
+        self._lock = threading.Lock()
+        self._entries: dict[str, dict[str, object]] = {}
+        self.threads: list[threading.Thread] = []
+
+    def mark_degraded(self, name: str, reason: str) -> None:
+        with self._lock:
+            entry = self._entries.setdefault(
+                name,
+                {"state": "degraded", "fatal": False, "optional": True, "restarts": 0, "last_error": "", "ready": threading.Event()},
+            )
+            entry["state"] = "degraded"
+            entry["last_error"] = reason[:200]
+        log(f"worker {name} degraded: {reason[:200]}")
+
+    def status_snapshot(self) -> dict[str, dict[str, object]]:
+        with self._lock:
+            return {
+                name: {
+                    "state": e["state"],
+                    "fatal": e["fatal"],
+                    "optional": e["optional"],
+                    "restarts": e["restarts"],
+                    "ready": bool(e["ready"].is_set()),  # type: ignore[union-attr]
+                    "last_error": e["last_error"],
+                }
+                for name, e in self._entries.items()
+            }
+
+    def register(
+        self,
+        name: str,
+        fn,
+        *,
+        fatal: bool = False,
+        optional: bool = False,
+        restart_max: int = 0,
+        ready: threading.Event | None = None,
+    ) -> threading.Thread:
+        ready_ev = ready if ready is not None else threading.Event()
+        with self._lock:
+            self._entries[name] = {
+                "state": "pending",
+                "fatal": fatal,
+                "optional": optional,
+                "restarts": 0,
+                "last_error": "",
+                "ready": ready_ev,
+            }
+
+        def _runner() -> None:
+            attempt = 0
+            while not self._stop.is_set():
+                with self._lock:
+                    self._entries[name]["state"] = "running"
+                err = ""
+                try:
+                    result = fn()
+                    if isinstance(result, int) and result != 0:
+                        err = f"returned exit code {result}"
+                except SystemExit as exc:
+                    if exc.code in (0, None):
+                        with self._lock:
+                            self._entries[name]["state"] = "stopped"
+                        if not self._stop.is_set() and fatal:
+                            self._mark_fatal(name, "exited unexpectedly with code 0")
+                        elif not self._stop.is_set() and optional:
+                            self.mark_degraded(name, "exited unexpectedly with code 0")
+                        return
+                    err = f"SystemExit({exc.code})"
+                except Exception as exc:
+                    err = f"{type(exc).__name__}: {exc}"
+                if self._stop.is_set():
+                    with self._lock:
+                        self._entries[name]["state"] = "stopped"
+                    return
+                if not err:
+                    with self._lock:
+                        self._entries[name]["state"] = "stopped"
+                    if fatal:
+                        self._mark_fatal(name, "worker returned unexpectedly")
+                    elif optional:
+                        self.mark_degraded(name, "worker returned unexpectedly")
+                    return
+                log(f"{name} stopped unexpectedly ({err})")
+                if not fatal and attempt < restart_max:
+                    backoff = min(self._MAX_BACKOFF_S, self._BASE_BACKOFF_S * (2.0 ** attempt))
+                    attempt += 1
+                    with self._lock:
+                        self._entries[name]["restarts"] = attempt
+                        self._entries[name]["last_error"] = err[:200]
+                        self._entries[name]["state"] = "restarting"
+                    log(f"{name} restarting in {backoff:.1f}s (attempt {attempt}/{restart_max})")
+                    if self._stop.wait(backoff):
+                        with self._lock:
+                            self._entries[name]["state"] = "stopped"
+                        return
+                    continue
+                if fatal:
+                    self._mark_fatal(name, err)
+                else:
+                    self.mark_degraded(name, err)
+                return
+
+        t = threading.Thread(target=_runner, name=name, daemon=True)
+        self.threads.append(t)
+        return t
+
+    def _mark_fatal(self, name: str, reason: str) -> None:
+        with self._lock:
+            entry = self._entries[name]
+            entry["state"] = "failed"
+            entry["last_error"] = reason[:200]
+        log(f"FATAL worker {name}: {reason[:200]}; terminating supervisor")
+        self._failed.set()
+        self._stop.set()
+
+
 def _run_worker(
     fn,
     name: str,
@@ -550,7 +676,7 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
         # lands only in the RAM file, which dies with the container.
         atexit.register(uninstall_log)
 
-    os.environ.setdefault("LUCI_BIND", "0.0.0.0")
+    os.environ.setdefault("LUCI_BIND", "127.0.0.1")
     os.environ.setdefault("XH_TBUS_BIND", "0.0.0.0")
     os.environ.setdefault("XH_TBUS_PORT", "784")
 
@@ -582,7 +708,8 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
         lambda: _close_if_loaded("ha_mqtt"),
         lambda: _close_if_loaded("unihome_link"),
     ]
-    threads: list[threading.Thread] = []
+    registry = WorkerRegistry(stop, failed)
+    threads = registry.threads
     miio_proc_box: list = [None]
     mesh_server = None
 
@@ -615,49 +742,24 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
             else:
                 miio_proc_box[0] = None
                 log("offline_mode enabled; keeping miio_client stopped")
-            threads.append(
-                threading.Thread(
-                    target=ot_run.supervise_miio_client,
-                    args=(miio_proc_box, stop),
-                    name="miio_client",
-                    daemon=True,
-                )
+            registry.register(
+                "miio_client",
+                lambda: ot_run.supervise_miio_client(miio_proc_box, stop),
+                optional=True,
+                restart_max=3,
             )
-            threads.append(
-                threading.Thread(
-                    target=_run_worker,
-                    args=(helper_client.main, "helper_client", stop),
-                    kwargs={"fatal": True, "failed": failed},
-                    name="helper_client",
-                    daemon=True,
-                )
-            )
+            registry.register("helper_client", helper_client.main, fatal=True)
             if ot_run._spec_responder_wanted():
                 import miio_spec_responder
 
                 closers.append(miio_spec_responder.close)
-                threads.append(
-                    threading.Thread(
-                        target=_run_worker,
-                        args=(miio_spec_responder.main, "miio_spec_responder", stop),
-                        name="miio_spec_responder",
-                        daemon=True,
-                    )
-                )
+                registry.register("miio_spec_responder", miio_spec_responder.main, optional=True, restart_max=3)
             log("ot plane started (vendor miio_client + helper + spec_responder)")
         else:
             import mock_ot
 
             closers.append(mock_ot.close)
-            threads.append(
-                threading.Thread(
-                    target=_run_worker,
-                    args=(mock_ot.main, "mock_ot", stop),
-                    kwargs={"fatal": True, "failed": failed},
-                    name="mock_ot",
-                    daemon=True,
-                )
-            )
+            registry.register("mock_ot", mock_ot.main, fatal=True)
             log("ot plane started (mock_ot)")
 
         # Only start standalone :18765 central_link when native Geek UI (:18086) is disabled.
@@ -665,24 +767,9 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
             import central_link
 
             closers.append(central_link.close)
-            threads.append(
-                threading.Thread(
-                    target=_run_worker,
-                    args=(central_link.main, "central_link", stop),
-                    name="central_link",
-                    daemon=True,
-                )
-            )
-        # 2. LuCI shim (0.0.0.0:18088)
-        threads.append(
-            threading.Thread(
-                target=_run_worker,
-                args=(lambda: luci_shim.main([]), "luci_shim", stop),
-                kwargs={"fatal": True, "failed": failed},
-                name="luci_shim",
-                daemon=True,
-            )
-        )
+            registry.register("central_link", central_link.main, optional=True, restart_max=3)
+        # 2. LuCI shim (127.0.0.1:18088 by default)
+        registry.register("luci_shim", lambda: luci_shim.main([]), fatal=True)
 
         # 3. WHC Mesh RE plane (tbus :784 + MQTT WHC :8883 + tbus_apinfo)
         if lanplane.open_gate("cab_meshd_join"):
@@ -692,54 +779,45 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
             try:
                 mesh_ident = load_identity()
                 mesh_server = NetapiServer(identity=mesh_ident)
-                threads.append(
-                    threading.Thread(
-                        target=mesh_server.serve_forever,
-                        args=(stop,),
-                        name="tbus-netapi",
-                        daemon=True,
-                    )
+                registry.register(
+                    "tbus-netapi",
+                    lambda: mesh_server.serve_forever(stop),
+                    optional=True,
+                    restart_max=3,
                 )
                 mqtt_creds = mqtt_whc.load_creds()
                 if mqtt_creds is None:
-                    log(
-                        f"WHC MQTT idle: missing creds "
-                        f"({mqtt_whc.CRED_ENV_USER}/{mqtt_whc.CRED_ENV_SECRET} "
-                        f"or {mqtt_whc.CRED_PROFILE_USER}/{mqtt_whc.CRED_PROFILE_SECRET})"
+                    registry.mark_degraded(
+                        "mqtt-whc",
+                        f"missing creds ({mqtt_whc.CRED_ENV_USER}/{mqtt_whc.CRED_ENV_SECRET})",
                     )
                 else:
-                    threads.append(
-                        threading.Thread(
-                            target=mqtt_whc.serve_in_thread,
-                            args=(stop, mqtt_creds),
-                            name="mqtt-whc",
-                            daemon=True,
-                        )
+                    registry.register(
+                        "mqtt-whc",
+                        lambda: mqtt_whc.serve_in_thread(stop, mqtt_creds),
+                        optional=True,
+                        restart_max=3,
                     )
-                threads.append(
-                    threading.Thread(
-                        target=_run_worker,
-                        args=(lambda: tbus_apinfo.run_loop(stop, mesh_ident), "tbus-apinfo", stop),
-                        name="tbus-apinfo",
-                        daemon=True,
-                    )
+                registry.register(
+                    "tbus-apinfo",
+                    lambda: tbus_apinfo.run_loop(stop, mesh_ident),
+                    optional=True,
+                    restart_max=3,
                 )
                 log(f"mesh RE plane started (tbus {mesh_server.bind_host}:{mesh_server.port} + mqtt_whc)")
             except Exception as exc:
-                log(f"mesh RE plane skipped: {type(exc).__name__}: {exc}")
+                registry.mark_degraded("mesh-re", f"{type(exc).__name__}: {exc}")
 
         # 4. Central hub plane: full official central_software_pack (Secondary sync + Primary failover)
         #    when vendor rootfs is available, else lightweight passive mTLS backup client.
         if linux_host_mode and lanplane.enabled():
             import linux_mdns
 
-            threads.append(
-                threading.Thread(
-                    target=_run_worker,
-                    args=(lambda: linux_mdns.serve_forever(stop), "linux_mdns", stop),
-                    name="linux_mdns",
-                    daemon=True,
-                )
+            registry.register(
+                "linux_mdns",
+                lambda: linux_mdns.serve_forever(stop),
+                optional=True,
+                restart_max=3,
             )
             log("linux_mdns started (in-process mDNS auto-negotiator)")
 
@@ -756,46 +834,33 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
             import centralctl_peer
 
             closers.append(centralctl_peer.close)
-            threads.append(
-                threading.Thread(
-                    target=_run_worker,
-                    args=(centralctl_peer.main, "centralctl_peer", stop),
-                    name="centralctl_peer",
-                    daemon=True,
-                )
-            )
+            registry.register("centralctl_peer", centralctl_peer.main, optional=True, restart_max=3)
         if pack_active:
             if not central_pack_runtime.native_central_available():
                 import dnssd_bridge  # only chroot central_service needs it
 
                 closers.append(dnssd_bridge.close)
-                threads.append(
-                    threading.Thread(
-                        target=_run_worker,
-                        args=(lambda: dnssd_bridge.serve_forever(stop), "dnssd_bridge", stop),
-                        name="dnssd_bridge",
-                        daemon=True,
-                    )
+                registry.register(
+                    "dnssd_bridge",
+                    lambda: dnssd_bridge.serve_forever(stop),
+                    optional=True,
+                    restart_max=3,
                 )
-            threads.append(
-                threading.Thread(
-                    target=_run_worker,
-                    args=(lambda: central_pack_runtime.serve_forever(stop), "central_pack_runtime", stop),
-                    name="central_pack_runtime",
-                    daemon=True,
-                )
+            registry.register(
+                "central_pack_runtime",
+                lambda: central_pack_runtime.serve_forever(stop),
+                optional=True,
+                restart_max=3,
             )
             log("central_pack_runtime started (official fileSync + hotDataSync + Primary failover)")
         elif lanplane.open_gate("allow_secondary") and not lanplane.open_gate("allow_primary") and not lanplane.flag("mosquitto_18883"):
             import central_secondary
 
-            threads.append(
-                threading.Thread(
-                    target=_run_worker,
-                    args=(lambda: central_secondary.serve_forever(stop), "central_secondary", stop),
-                    name="central_secondary",
-                    daemon=True,
-                )
+            registry.register(
+                "central_secondary",
+                lambda: central_secondary.serve_forever(stop),
+                optional=True,
+                restart_max=3,
             )
             log("central_secondary started (mTLS backup client)")
 
@@ -807,13 +872,12 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
 
             splice = CentralTcpSplice(central_secondary.resolve_primary_endpoint, listen_port=mqtt_port)
             closers.append(splice.close)
-            threads.append(
-                threading.Thread(
-                    target=splice.serve,
-                    args=(stop,),
-                    name="central-splice",
-                    daemon=True,
-                )
+            registry.register(
+                "central-splice",
+                lambda: splice.serve(stop),
+                optional=True,
+                restart_max=3,
+                ready=splice.listening,
             )
 
         # 5. LAN miIO UDP (:54321)
@@ -828,25 +892,16 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
                     import miio_lan
 
                     closers.append(miio_lan.close)
-                    threads.append(
-                        threading.Thread(
-                            target=_run_worker,
-                            args=(miio_lan.main, "miio_lan", stop),
-                            name="miio_lan",
-                            daemon=True,
-                        )
-                    )
+                    registry.register("miio_lan", miio_lan.main, optional=True, restart_max=3)
                     log("miio_lan started (host-network UDP :54321 fallback)")
             else:
                 relay = UdpLanRelay(sidecar_ip, _UDP_LISTEN_PORT, _UDP_TARGET_PORT)
                 closers.append(relay.close)
-                threads.append(
-                    threading.Thread(
-                        target=relay.serve,
-                        args=(stop,),
-                        name="udp-relay",
-                        daemon=True,
-                    )
+                registry.register(
+                    "udp-relay",
+                    lambda: relay.serve(stop),
+                    optional=True,
+                    restart_max=3,
                 )
 
         # 6. In-container OTA rootfs swap target (polled on MainThread, lazy-imports tarfile/ota on request)
@@ -864,13 +919,11 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
             import geek_ui
 
             closers.append(geek_ui.close)
-            threads.append(
-                threading.Thread(
-                    target=_run_worker,
-                    args=(lambda: geek_ui.serve_forever(port=geek_port, stop=stop), "geek_ui", stop),
-                    name="geek_ui",
-                    daemon=True,
-                )
+            registry.register(
+                "geek_ui",
+                lambda: geek_ui.serve_forever(port=geek_port, stop=stop),
+                optional=True,
+                restart_max=3,
             )
 
         # 8. MiBeacon BLE broadcast gateway + experimental Mesh 2.0 GATT Proxy
@@ -879,15 +932,13 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
             import ble_gateway
 
             closers.append(ble_gateway.close)
-            threads.append(
-                threading.Thread(
-                    target=_run_worker,
-                    args=(lambda: ble_gateway.serve_forever(shutdown=stop), "ble_gateway", stop),
-                    name="ble_gateway",
-                    daemon=True,
-                )
+            registry.register(
+                "ble_gateway",
+                lambda: ble_gateway.serve_forever(shutdown=stop),
+                optional=True,
+                restart_max=3,
             )
-            log("ble_gateway watcher started (standard BLE default ON; Mesh 2.0 default OFF, configurable on :18088)")
+            log("ble_gateway watcher started (enabled/mesh_enabled governed by ble-gateway.json or hub.yaml)")
             if linux_host_mode:
                 def _serve_ble_scanner_lazy() -> int:
                     while not stop.is_set():
@@ -899,13 +950,11 @@ def main(argv: list[str] | None = None, *, prog: str = "supervisor.py", usage_te
                         stop.wait(5.0)
                     return 0
 
-                threads.append(
-                    threading.Thread(
-                        target=_run_worker,
-                        args=(_serve_ble_scanner_lazy, "ble_scanner", stop),
-                        name="ble_scanner",
-                        daemon=True,
-                    )
+                registry.register(
+                    "ble_scanner",
+                    _serve_ble_scanner_lazy,
+                    optional=True,
+                    restart_max=3,
                 )
 
         with contextlib.suppress(ValueError, AttributeError):

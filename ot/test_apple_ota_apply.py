@@ -16,6 +16,7 @@ for p in (ROOT / "ot", ROOT / "lib", ROOT):
         sys.path.insert(0, str(p))
 
 import apple_ota_apply as aoa  # noqa: E402
+import ota_apply  # noqa: E402
 
 
 def _make_oci_tar_xz(dest: Path, tag: str = "central_software_pack:v0.10.9", arch: str = "arm") -> None:
@@ -63,8 +64,9 @@ class AppleOtaApplyTests(unittest.TestCase):
 
             pkg = root / "data" / "ota_package.tar.xz"
             _make_oci_tar_xz(pkg, tag="central_software_pack:v0.10.9", arch="arm")
+            receipt = ota_apply.sign_receipt("/data/ota_package.tar.xz", root / "data", root / "external")
             (root / "external" / "ota-apply.request").write_text(
-                json.dumps({"package": "/data/ota_package.tar.xz", "ts": 1}),
+                json.dumps(receipt),
                 encoding="utf-8",
             )
 
@@ -97,6 +99,93 @@ class AppleOtaApplyTests(unittest.TestCase):
             status = aoa.process_once(root, run=lambda *a, **kw: called.append(a))
             self.assertEqual(status, "failed")
             self.assertEqual(called, [])
+
+    def test_rejects_unsigned_and_tampered_receipts(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "data").mkdir()
+            (root / "external").mkdir()
+            (root / "image").mkdir()
+            pkg = root / "data" / "ota_package.tar.xz"
+            _make_oci_tar_xz(pkg)
+            called = []
+            # Unsigned
+            (root / "external" / "ota-apply.request").write_text(
+                json.dumps({"package": "/data/ota_package.tar.xz", "ts": 1}),
+                encoding="utf-8",
+            )
+            self.assertEqual(aoa.process_once(root, run=lambda *a, **kw: called.append(a)), "failed")
+            # Tampered HMAC
+            rec = ota_apply.sign_receipt("/data/ota_package.tar.xz", root / "data", root / "external")
+            rec["hmac"] = "a" * 64
+            (root / "external" / "ota-apply.request").write_text(json.dumps(rec), encoding="utf-8")
+            self.assertEqual(aoa.process_once(root, run=lambda *a, **kw: called.append(a)), "failed")
+            self.assertEqual(called, [])
+
+    def test_failed_rebuild_rolls_back_and_retry_preserves_known_good_prev(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "data").mkdir()
+            (root / "external").mkdir()
+            (root / "image").mkdir()
+            active = root / "image" / "armv7_image.tar"
+            active.write_bytes(b"known-good-image")
+            pkg = root / "data" / "ota_package.tar.xz"
+            _make_oci_tar_xz(pkg)
+            rec = ota_apply.sign_receipt("/data/ota_package.tar.xz", root / "data", root / "external")
+            (root / "external" / "ota-apply.request").write_text(json.dumps(rec), encoding="utf-8")
+
+            def fail_run(cmd, **_kw):
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="rebuild boom")
+
+            # First failure restores known-good active image and preserves .prev
+            self.assertEqual(aoa.process_once(root, run=fail_run), "failed")
+            self.assertEqual(active.read_bytes(), b"known-good-image")
+            self.assertEqual((root / "image" / "armv7_image.tar.prev").read_bytes(), b"known-good-image")
+
+            # Simulate corrupted active image after failed rebuild; retry must keep .prev intact
+            active.write_bytes(b"broken-active")
+            aoa._write_apple_state(root / "image", "rebuild_failed")
+            self.assertEqual(aoa.process_once(root, run=fail_run), "failed")
+            self.assertEqual((root / "image" / "armv7_image.tar.prev").read_bytes(), b"known-good-image")
+
+    def test_backup_failure_aborts_before_replacing_active_image(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "data").mkdir()
+            (root / "external").mkdir()
+            (root / "image").mkdir()
+            active = root / "image" / "armv7_image.tar"
+            active.write_bytes(b"known-good-image")
+            # Symlink backup target forces backup failure
+            (root / "image" / "armv7_image.tar.prev").symlink_to(root / "outside")
+            pkg = root / "data" / "ota_package.tar.xz"
+            _make_oci_tar_xz(pkg)
+            rec = ota_apply.sign_receipt("/data/ota_package.tar.xz", root / "data", root / "external")
+            (root / "external" / "ota-apply.request").write_text(json.dumps(rec), encoding="utf-8")
+
+            called = []
+            self.assertEqual(aoa.process_once(root, run=lambda *a, **kw: called.append(a)), "failed")
+            self.assertEqual(called, [])
+            self.assertEqual(active.read_bytes(), b"known-good-image")
+
+    def test_health_check_failure_rolls_back(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "data").mkdir()
+            (root / "external").mkdir()
+            (root / "image").mkdir()
+            active = root / "image" / "armv7_image.tar"
+            active.write_bytes(b"known-good-image")
+            pkg = root / "data" / "ota_package.tar.xz"
+            _make_oci_tar_xz(pkg)
+            rec = ota_apply.sign_receipt("/data/ota_package.tar.xz", root / "data", root / "external")
+            (root / "external" / "ota-apply.request").write_text(json.dumps(rec), encoding="utf-8")
+
+            ok_run = lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+            self.assertEqual(aoa.process_once(root, run=ok_run, health_check=lambda _r: False), "failed")
+            self.assertEqual(active.read_bytes(), b"known-good-image")
+            self.assertEqual((root / "image" / "armv7_image.tar.prev").read_bytes(), b"known-good-image")
 
     def test_merge_layers_oci_whiteout_and_opaque_dir(self):
         def _layer_bytes(items: list[tuple[str, bytes]]) -> bytes:

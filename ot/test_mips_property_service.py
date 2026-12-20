@@ -2,14 +2,12 @@
 from __future__ import annotations
 
 import json
-import os
 import socket
 import struct
 import sys
 import tempfile
 import threading
 import time
-import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -432,6 +430,79 @@ class ServicePersistenceAndFallbackTests(unittest.TestCase):
                         self.assertEqual(http._access_token, "native-tok")
                     finally:
                         http.close()
+            finally:
+                svc.close()
+
+    def test_sock_mode_peercred_and_persist_write_failure_revisioning(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rfs = Path(td) / "rootfs"
+            data = Path(td) / "data"
+            (rfs / "etc").mkdir(parents=True)
+            (rfs / "etc" / "platform.conf").write_text("ro.sys.model=xiaomi.router.rd08\n", encoding="utf-8")
+            svc = mps.MipsPropertyService(rootfs=rfs, data_dir=data, allowed_uids=frozenset({99999}))
+            svc.start()
+            stop = threading.Event()
+            th = threading.Thread(target=svc.serve_forever, args=(stop,), daemon=True)
+            th.start()
+            try:
+                self.assertEqual(svc.sock_file.stat().st_mode & 0o777, 0o600)
+                with mock.patch.object(mps, "_get_peer_uid", return_value=(True, 12345)):
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:
+                        cli.settimeout(1.0)
+                        cli.connect(str(svc.sock_file))
+                        pkt = bytearray(svc.abi.msg_size)
+                        struct.pack_into("<I", pkt, 0, svc.abi.cmd_setprop)
+                        pkt[svc.abi.msg_name_offset : svc.abi.msg_name_offset + 12] = b"persist.evil"
+                        pkt[svc.abi.msg_value_offset : svc.abi.msg_value_offset + 3] = b"yes"
+                        cli.sendall(pkt)
+                        self.assertEqual(cli.recv(16), b"")
+                time.sleep(0.05)
+                self.assertIsNone(svc.get_prop("persist.evil"))
+            finally:
+                stop.set()
+                svc.close()
+                th.join(timeout=2.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            rfs = Path(td) / "rootfs"
+            data = Path(td) / "data"
+            (rfs / "etc").mkdir(parents=True)
+            (rfs / "etc" / "platform.conf").write_text("ro.sys.model=xiaomi.router.rd08\n", encoding="utf-8")
+            svc = mps.MipsPropertyService(rootfs=rfs, data_dir=data)
+            svc.start()
+            try:
+                self.assertTrue(svc.set_prop("persist.a", "1"))
+                self.assertFalse(svc.persist_dirty)
+                rev1 = svc.persist_flushed_rev
+
+                # Disk failure must return False, keep dirty flag, and not advance flushed rev
+                with mock.patch.object(mps.safeio, "atomic_write_json", side_effect=OSError("disk full")):
+                    self.assertFalse(svc.set_prop("persist.a", "2"))
+                self.assertTrue(svc.persist_dirty)
+                self.assertEqual(svc.persist_flushed_rev, rev1)
+                self.assertGreater(svc.persist_rev, rev1)
+
+                # Retry flush persists latest snapshot cleanly
+                self.assertTrue(svc.flush_persist())
+                self.assertFalse(svc.persist_dirty)
+                self.assertEqual(svc.persist_flushed_rev, svc.persist_rev)
+                saved = json.loads(svc.persist_json_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved, {"persist.a": "2"})
+
+                # Concurrent writes are serialized so last-written file matches latest revision
+                def writer(start: int) -> None:
+                    for i in range(start, start + 15):
+                        svc.set_prop("persist.seq", str(i))
+
+                t1 = threading.Thread(target=writer, args=(0,))
+                t2 = threading.Thread(target=writer, args=(100,))
+                t1.start()
+                t2.start()
+                t1.join(5.0)
+                t2.join(5.0)
+                self.assertFalse(svc.persist_dirty)
+                disk = json.loads(svc.persist_json_path.read_text(encoding="utf-8"))
+                self.assertEqual(disk["persist.seq"], svc.get_prop("persist.seq"))
             finally:
                 svc.close()
 

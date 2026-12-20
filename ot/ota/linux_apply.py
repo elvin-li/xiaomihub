@@ -15,13 +15,16 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import shutil
 import stat
+import struct
 import sys
 import tarfile
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -48,7 +51,48 @@ _MAX_SHEBANG_HEAD = 64
 _MAX_TAR_MEMBERS = ota_common.MAX_TAR_MEMBERS
 _MAX_TAR_BYTES = ota_common.MAX_TAR_BYTES
 
-_confined_path = ota_common.confined_path
+_confined_path = safeio.confined_path
+
+ROLE_REQUIRED_FILES: dict[str, tuple[tuple[str, ...], ...]] = {
+    "secondary": (
+        ("usr", "bin", "central_service"),
+        ("usr", "bin", "property_service"),
+    ),
+    "primary": (
+        ("usr", "bin", "central_service"),
+        ("usr", "bin", "property_service"),
+        ("usr", "bin", "bridge_service"),
+        ("usr", "bin", "proxy_service"),
+        ("usr", "sbin", "mosquitto"),
+    ),
+}
+_ELF_EM_ARM = 40
+_ELF_EM_AARCH64 = 183
+_ARCH_TO_ELF_MACHINE: dict[str, int] = {
+    "arm": _ELF_EM_ARM,
+    "armv7": _ELF_EM_ARM,
+    "armhf": _ELF_EM_ARM,
+    "arm64": _ELF_EM_AARCH64,
+    "aarch64": _ELF_EM_AARCH64,
+}
+
+
+def default_external_dir(data_root: Path | None = None) -> Path:
+    """Resolve shared OTA request directory consistently across writer and applier."""
+    override = (os.environ.get("EXTERNAL_DIR") or "").strip()
+    if override:
+        return Path(override)
+    if data_root is not None:
+        return Path(data_root) / "external"
+    data_env = (os.environ.get("XH_DATA_DIR") or "").strip()
+    if data_env:
+        return Path(data_env) / "external"
+    return Path("/work/external")
+
+
+def request_path(data_root: Path | None = None, external_dir: Path | None = None) -> Path:
+    ext = external_dir if external_dir is not None else default_external_dir(data_root)
+    return ext / "ota-apply.request"
 
 
 def _read_file_capped(path: Path, max_bytes: int = 8 * 1024 * 1024) -> bytes:
@@ -357,10 +401,28 @@ def _safe_extract_tar(tar_path: Path, dest_dir: Path) -> None:
                 continue
             if member.issym():
                 link_target = member.linkname or ""
-                if "\x00" in link_target:
-                    raise ValueError("NUL in symlink target")
+                if not link_target or "\x00" in link_target:
+                    raise ValueError("invalid symlink target")
+                if link_target.startswith("/"):
+                    raise ValueError(f"absolute symlink escapes rootfs: {member.name!r} -> {link_target!r}")
+                link_parent = posixpath.dirname(name)
+                resolved_rel = posixpath.normpath(posixpath.join(link_parent, link_target))
+                if resolved_rel == ".." or resolved_rel.startswith("../") or resolved_rel.startswith("/"):
+                    raise ValueError(f"symlink escapes rootfs: {member.name!r} -> {link_target!r}")
+                link_real = (root_real / resolved_rel).resolve()
+                if link_real != root_real and root_real not in link_real.parents:
+                    raise ValueError(f"symlink escapes rootfs: {member.name!r} -> {link_target!r}")
             elif member.islnk():
-                link_name = ota_common.safe_member_path(member.linkname or "")
+                raw_link = member.linkname or ""
+                if raw_link.startswith("/"):
+                    raise ValueError(f"absolute hard link escapes rootfs: {raw_link!r}")
+                link_name = ota_common.safe_member_path(raw_link)
+                lparts = Path(link_name).parts
+                lcur = dest_dir
+                for part in lparts:
+                    lcur = lcur / part
+                    if lcur.is_symlink():
+                        raise ValueError(f"hard link traverses symlink: {member.linkname!r}")
                 link_real = (root_real / link_name).resolve()
                 if link_real != root_real and root_real not in link_real.parents:
                     raise ValueError(f"hard link escapes rootfs: {member.linkname!r}")
@@ -371,8 +433,11 @@ def _safe_extract_tar(tar_path: Path, dest_dir: Path) -> None:
             else:
                 tf.extract(member, path=dest_dir, set_attrs=False)
             if member.isfile() or member.isdir():
+                target_out = safeio.confined_path(dest_dir, *parts)
+                if target_out is None:
+                    raise ValueError(f"extracted path escapes rootfs: {member.name!r}")
                 try:
-                    os.chmod(dest_dir / name, member.mode & 0o777)
+                    os.chmod(target_out, member.mode & 0o777)
                 except OSError:
                     pass
 
@@ -399,11 +464,11 @@ def _patch_text_file(
     new_text = transform(old_text)
     if new_text is None or new_text == old_text:
         return False
-    safeio.atomic_write_bytes(
-        target,
+    safeio.confined_write_bytes(
+        rootfs,
+        rel_parts,
         new_text.encode("utf-8"),
         mode=st_mode or default_mode,
-        refuse_symlink=True,
         sync=False,
     )
     return True
@@ -648,11 +713,12 @@ def patch_rootfs_shebangs(rootfs: Path) -> int:
                 rest = os.read(fd, 256 * 1024)
             finally:
                 os.close(fd)
-            safeio.atomic_write_bytes(
-                script,
+            safeio.confined_write_bytes(
+                rootfs,
+                ("usr", "bin", script.name),
                 b"#!/bin/sh\n" + head + rest,
                 mode=st.st_mode & 0o777,
-                refuse_symlink=True,
+                sync=False,
             )
             patched += 1
         except OSError:
@@ -698,8 +764,160 @@ def _rmtree_confined(path: Path) -> None:
     shutil.rmtree(real)
 
 
-def apply_package_to_rootfs(pkg_path: Path, rootfs_dir: Path) -> Path:
-    """Unpack OCI `.tar.xz` package and atomically swap into `rootfs_dir`."""
+def _phase_file(rootfs_dir: Path) -> Path:
+    base = rootfs_dir.resolve()
+    return base.parent / f".{base.name}.ota-phase.json"
+
+
+def read_ota_phase(rootfs_dir: Path) -> dict | None:
+    obj = safeio.read_json_capped(_phase_file(rootfs_dir), 4096, follow_symlinks=False, nonblock=True)
+    return obj if isinstance(obj, dict) else None
+
+
+def _write_ota_phase(rootfs_dir: Path, phase: str, **extra: object) -> None:
+    base = rootfs_dir.resolve()
+    base.parent.mkdir(parents=True, exist_ok=True)
+    doc: dict[str, object] = {"phase": phase, "ts": int(time.time())}
+    doc.update(extra)
+    safeio.atomic_write_json(
+        _phase_file(base),
+        doc,
+        mode=0o600,
+        sync=True,
+        fsync_parent=True,
+        refuse_symlink=True,
+        skip_if_unchanged=False,
+    )
+
+
+def _check_elf_machine(path: Path, expected_arch: str | None) -> tuple[bool, str]:
+    raw = safeio.read_bytes_capped(path, 64, follow_symlinks=False, nonblock=True, truncate=True)
+    if not raw or not raw.startswith(b"\x7fELF"):
+        return True, "non-elf"
+    if len(raw) < 20:
+        return False, "truncated ELF header"
+    ei_data = raw[5]
+    if ei_data == 1:
+        endian = "<"
+    elif ei_data == 2:
+        endian = ">"
+    else:
+        return False, "invalid ELF endianness"
+    e_machine = struct.unpack_from(f"{endian}H", raw, 18)[0]
+    if expected_arch:
+        want = _ARCH_TO_ELF_MACHINE.get(expected_arch.strip().lower())
+        if want is not None and e_machine != want:
+            return False, f"ELF machine {e_machine} != expected {expected_arch} ({want})"
+        return True, f"elf({e_machine})"
+    if e_machine not in (_ELF_EM_ARM, _ELF_EM_AARCH64):
+        return False, f"unsupported ELF architecture e_machine={e_machine}"
+    return True, f"elf({e_machine})"
+
+
+def _resolve_target_role(data_root: Path | None, role: str | None) -> str:
+    if role:
+        return role.strip().lower()
+    env_role = (os.environ.get("XH_OTA_ROLE") or "").strip().lower()
+    if env_role:
+        return env_role
+    if data_root is not None:
+        raw = safeio.read_bytes_capped(data_root / "local" / "gw_role", 64, follow_symlinks=False, nonblock=True, truncate=True)
+        if raw:
+            txt = raw.decode("utf-8", "ignore").strip().lower()
+            if txt in ROLE_REQUIRED_FILES:
+                return txt
+    return "secondary"
+
+
+def validate_rootfs_package(
+    rootfs: Path,
+    data_root: Path | None = None,
+    *,
+    role: str | None = None,
+    expected_arch: str | None = None,
+    require_compat: bool = False,
+) -> tuple[bool, list[str]]:
+    """Verify staged rootfs completeness, regular file types, exec bits, ELF arch, and optional compat."""
+    errors: list[str] = []
+    if not rootfs.is_dir() or rootfs.is_symlink():
+        return False, ["rootfs directory missing or symlink"]
+    has_os_release = False
+    for rel in (("usr", "lib", "os-release"), ("etc", "os-release")):
+        cand = _confined_path(rootfs, *rel)
+        if cand is not None:
+            try:
+                st = cand.lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                has_os_release = True
+                break
+    if not has_os_release:
+        errors.append("missing non-empty regular os-release")
+
+    eff_role = _resolve_target_role(data_root, role)
+    required = ROLE_REQUIRED_FILES.get(eff_role, ROLE_REQUIRED_FILES["secondary"])
+    for rel in required:
+        label = "/".join(rel)
+        cand = _confined_path(rootfs, *rel)
+        if cand is None:
+            errors.append(f"confined path violation: {label}")
+            continue
+        try:
+            st = cand.lstat()
+        except OSError:
+            errors.append(f"missing required file ({eff_role}): {label}")
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            errors.append(f"required file is not regular: {label}")
+            continue
+        if not (st.st_mode & 0o111):
+            errors.append(f"required binary is not executable: {label}")
+            continue
+        arch_ok, arch_reason = _check_elf_machine(cand, expected_arch)
+        if not arch_ok:
+            errors.append(f"architecture check failed for {label}: {arch_reason}")
+
+    if data_root is not None and not errors:
+        compat = audit_native_pack_compat(rootfs, data_root)
+        if require_compat:
+            failed = [f"{k}:{reason}" for k, (ok, reason) in compat.items() if not ok]
+            if failed:
+                errors.append("native compat check failed: " + ", ".join(failed))
+        else:
+            # Reject explicit ABI/probe crashes even when fallback mode is allowed.
+            for key, (ok, reason) in compat.items():
+                if not ok and "abi mismatch" in str(reason).lower():
+                    errors.append(f"fatal ABI mismatch in {key}: {reason}")
+    return (len(errors) == 0), errors
+
+
+def confirm_rootfs_healthy(
+    rootfs_dir: Path,
+    data_root: Path | None = None,
+    *,
+    role: str | None = None,
+) -> bool:
+    """Validate live rootfs and mark update phase ``committed`` so `.prev` may be reclaimed later."""
+    ok, errs = validate_rootfs_package(rootfs_dir, data_root, role=role)
+    if not ok:
+        log("rootfs health verification failed: " + "; ".join(errs))
+        return False
+    _write_ota_phase(rootfs_dir, "committed")
+    return True
+
+
+def apply_package_to_rootfs(
+    pkg_path: Path,
+    rootfs_dir: Path,
+    *,
+    data_root: Path | None = None,
+    role: str | None = None,
+    expected_arch: str | None = None,
+    require_compat: bool = False,
+    package_fp=None,
+) -> Path:
+    """Unpack OCI `.tar.xz` package, validate BEFORE swap, and atomically swap into ``rootfs_dir``."""
     rootfs_dir = rootfs_dir.resolve()
     parent = rootfs_dir.parent
     parent.mkdir(parents=True, exist_ok=True)
@@ -710,10 +928,25 @@ def apply_package_to_rootfs(pkg_path: Path, rootfs_dir: Path) -> Path:
 
     import apple_ota_apply as _aoa
 
+    _write_ota_phase(rootfs_dir, "staging")
     try:
         with tempfile.TemporaryDirectory(prefix=".xh-ota-stage-", dir=str(parent)) as stage:
+            src_pkg = pkg_path
+            if package_fp is not None:
+                # Materialize from the already-verified open fd so TOCTOU replacement is impossible.
+                staged_pkg = Path(stage) / "verified_package.tar.xz"
+                os.lseek(package_fp.fileno(), 0, os.SEEK_SET)
+                with open(staged_pkg, "wb") as out_fp:
+                    while True:
+                        chunk = package_fp.read(64 * 1024)
+                        if not chunk:
+                            break
+                        out_fp.write(chunk)
+                    out_fp.flush()
+                    os.fsync(out_fp.fileno())
+                src_pkg = staged_pkg
             flat_tar = Path(stage) / "rootfs.tar"
-            _aoa.extract_rootfs_tar(pkg_path, flat_tar)
+            _tag, pkg_arch = _aoa.extract_rootfs_tar(src_pkg, flat_tar, backup=False)
             _safe_extract_tar(flat_tar, next_dir)
             try:
                 flat_tar.unlink(missing_ok=True)
@@ -724,21 +957,41 @@ def apply_package_to_rootfs(pkg_path: Path, rootfs_dir: Path) -> Path:
         patch_rootfs_shebangs(next_dir)
         patch_miot_rootfs_bugs(next_dir)
 
+        want_arch = expected_arch if expected_arch is not None else pkg_arch
+        valid, errs = validate_rootfs_package(
+            next_dir,
+            data_root,
+            role=role,
+            expected_arch=want_arch if want_arch in _ARCH_TO_ELF_MACHINE else None,
+            require_compat=require_compat,
+        )
+        if not valid:
+            raise ValueError("staged rootfs failed pre-swap validation: " + "; ".join(errs))
+
+        _write_ota_phase(rootfs_dir, "prepared")
+
         if prev_dir.exists():
             _rmtree_confined(prev_dir)
         moved = rootfs_dir.exists()
         if moved:
+            _write_ota_phase(rootfs_dir, "swapping_old")
             os.replace(rootfs_dir, prev_dir)
+            safeio.fsync_dir(parent)
         try:
+            _write_ota_phase(rootfs_dir, "swapping_new")
             os.replace(next_dir, rootfs_dir)
+            safeio.fsync_dir(parent)
         except OSError:
             if moved:
                 # put the live tree back: it holds the entrypoint's mounts
                 try:
                     os.replace(prev_dir, rootfs_dir)
+                    safeio.fsync_dir(parent)
+                    _write_ota_phase(rootfs_dir, "rolled_back")
                 except OSError:
                     pass
             raise
+        _write_ota_phase(rootfs_dir, "pending_health")
     except BaseException:
         if next_dir.exists():
             try:
@@ -750,7 +1003,7 @@ def apply_package_to_rootfs(pkg_path: Path, rootfs_dir: Path) -> Path:
 
 
 def _cleanup_stale_ota_trees(rootfs_dir: Path) -> None:
-    """Reclaim `.prev` / `.next` / `.xh-ota-stage-*` directories left from earlier OTA swaps."""
+    """Recover interrupted swaps safely; never delete rollback `.prev` before health confirmation."""
     try:
         base = rootfs_dir.resolve()
     except OSError:
@@ -758,17 +1011,68 @@ def _cleanup_stale_ota_trees(rootfs_dir: Path) -> None:
     parent = base.parent
     if not parent.is_dir():
         return
-    for name in (f"{base.name}.prev", f"{base.name}.next"):
-        cand = parent / name
-        try:
-            st = cand.lstat()
-        except OSError:
-            continue
-        if stat.S_ISDIR(st.st_mode):
+    prev_dir = parent / f"{base.name}.prev"
+    next_dir = parent / f"{base.name}.next"
+    phase_doc = read_ota_phase(base)
+    phase = str(phase_doc.get("phase") or "") if isinstance(phase_doc, dict) else ""
+
+    live_exists = False
+    try:
+        lst = base.lstat()
+        live_exists = stat.S_ISDIR(lst.st_mode)
+    except OSError:
+        live_exists = False
+
+    # Crash recovery: NEVER delete .prev or .next when live rootfs is missing.
+    if not live_exists:
+        has_prev = prev_dir.is_dir() and not prev_dir.is_symlink()
+        has_next = next_dir.is_dir() and not next_dir.is_symlink()
+        if phase in ("swapping_new", "pending_health") and has_next:
             try:
-                _rmtree_confined(cand)
-            except OSError:
-                pass
+                os.replace(next_dir, base)
+                safeio.fsync_dir(parent)
+                _write_ota_phase(base, "pending_health", recovered_from=phase)
+                log(f"recovered missing live rootfs from .next (phase={phase})")
+                live_exists = True
+            except OSError as exc:
+                log(f"failed to recover from .next: {exc}")
+        if not live_exists and has_prev:
+            try:
+                os.replace(prev_dir, base)
+                safeio.fsync_dir(parent)
+                _write_ota_phase(base, "rolled_back", recovered_from=phase or "unknown")
+                log(f"restored missing live rootfs from .prev (phase={phase or 'unknown'})")
+                live_exists = True
+            except OSError as exc:
+                log(f"failed to restore from .prev: {exc}")
+        elif not live_exists and has_next:
+            try:
+                os.replace(next_dir, base)
+                safeio.fsync_dir(parent)
+                _write_ota_phase(base, "pending_health", recovered_from=phase or "unknown")
+                log(f"restored missing live rootfs from .next (phase={phase or 'unknown'})")
+                live_exists = True
+            except OSError as exc:
+                log(f"failed to restore from .next: {exc}")
+        if not live_exists:
+            return
+
+    # Always safe to clean abandoned .xh-ota-stage-* temp directories and .next when live exists.
+    if next_dir.exists():
+        try:
+            st = next_dir.lstat()
+            if stat.S_ISDIR(st.st_mode):
+                _rmtree_confined(next_dir)
+        except OSError:
+            pass
+    # Only reclaim .prev once the new rootfs has explicitly passed health confirmation.
+    if phase == "committed" and prev_dir.exists():
+        try:
+            st = prev_dir.lstat()
+            if stat.S_ISDIR(st.st_mode):
+                _rmtree_confined(prev_dir)
+        except OSError:
+            pass
     try:
         with os.scandir(parent) as it:
             for ent in it:
@@ -839,14 +1143,19 @@ def process_once(
     rootfs_dir: Path,
     external_dir: Path | None = None,
     say=None,
+    *,
+    hmac_key: bytes | None = None,
+    role: str | None = None,
+    expected_arch: str | None = None,
+    require_compat: bool = False,
 ) -> str:
-    """Process one pending `ota-apply.request` if present.
+    """Verify HMAC receipt and process one pending `ota-apply.request` if present.
 
     Returns `'none'`, `'applied'`, or `'failed'`. `say` takes the log lines
     (default: log); watch_forever hands in a filter that drops repeats.
     """
     say = log if say is None else say
-    ext = external_dir if external_dir is not None else (data_root / "external")
+    ext = external_dir if external_dir is not None else default_external_dir(data_root)
     req_path = ext / "ota-apply.request"
     if not req_path.exists() and not req_path.is_symlink():
         return "none"
@@ -865,19 +1174,27 @@ def process_once(
         say("ota-apply.request missing package string")
         return "failed"
 
-    pkg_host = _resolve_data_package(pkg_field, data_root)
-    if pkg_host is None:
-        say(f"refused or missing OTA package: {pkg_field!r}")
-        return "failed"
-
     try:
-        say(f"applying {pkg_host.name} into {rootfs_dir}")
-        apply_package_to_rootfs(pkg_host, rootfs_dir)
+        with ota_apply.open_verified_package(req_obj, data_root, ext, key=hmac_key) as (fd, pkg_host):
+            say(f"applying verified {pkg_host.name} into {rootfs_dir}")
+            dup_fd = os.dup(fd)
+            with os.fdopen(dup_fd, "rb") as verified_fp:
+                apply_package_to_rootfs(
+                    pkg_host,
+                    rootfs_dir,
+                    data_root=data_root,
+                    role=role,
+                    expected_arch=expected_arch,
+                    require_compat=require_compat,
+                    package_fp=verified_fp,
+                )
         invalidate_native_compat_caches(data_root)
-        audit_native_pack_compat(rootfs_dir, data_root)
         ota_apply.consume_request(req_path, req_obj)
-        log("OTA rootfs updated successfully")
+        log("OTA rootfs updated successfully (pending health confirmation before pruning .prev)")
         return "applied"
+    except ValueError as exc:
+        say(f"refused or missing OTA package: {exc}")
+        return "failed"
     except Exception as exc:
         say(f"OTA apply failed: {type(exc).__name__}: {exc}")
         return "failed"
@@ -890,7 +1207,7 @@ def watch_forever(
     external_dir: Path | None = None,
     on_applied=None,
 ) -> None:
-    ext = external_dir if external_dir is not None else (data_root / "external")
+    ext = external_dir if external_dir is not None else default_external_dir(data_root)
     req = ext / "ota-apply.request"
     _cleanup_stale_ota_trees(rootfs_dir)
     log(f"watching {req} -> {rootfs_dir}")
@@ -950,8 +1267,7 @@ def main(argv: list[str] | None = None) -> int:
         return rc
     data_root = Path((os.environ.get("XH_DATA_DIR") or "/data").strip() or "/data")
     rootfs_dir = Path((os.environ.get("XH_MIOT_ROOTFS") or str(data_root / "miot_rootfs")).strip())
-    ext_raw = (os.environ.get("EXTERNAL_DIR") or "").strip()
-    ext_dir = Path(ext_raw) if ext_raw else (data_root / "external")
+    ext_dir = default_external_dir(data_root)
     stop = threading.Event()
     watch_forever(stop, data_root, rootfs_dir, ext_dir)
     return 0

@@ -14,11 +14,18 @@ Security invariants:
 """
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
+import json
+import os
 import re
 import secrets
 import struct
 import sys
+import tempfile
 from dataclasses import dataclass, field
+from pathlib import Path
 
 _DC_SLOTS = {"slots": True} if sys.version_info >= (3, 10) else {}
 
@@ -32,8 +39,10 @@ CTRL_START_BIND = 0x00000043
 RDT_CMD = 0x00
 RDT_ACK = 0x01
 
-RDT_ACK_READY = 0x00
-RDT_ACK_SUCCESS = 0x01
+RDT_ACK_SUCCESS = 0x00
+RDT_ACK_READY = 0x01
+RDT_ACK_BUSY = 0x02
+RDT_ACK_TIMEOUT = 0x03
 RDT_ACK_CANCEL = 0x04
 RDT_ACK_LOST = 0x05
 
@@ -64,10 +73,9 @@ _ST_U32 = struct.Struct("<I")
 _ST_RDT_CMD = struct.Struct("<HBBH")
 _ST_RDT_ACK = struct.Struct("<HBB")
 _ST_BB = struct.Struct("<BB")
-_ST_BBH = struct.Struct("<BBH")
-_ST_BBI = struct.Struct("<BBI")
 _ST_HBIH = struct.Struct("<HBIH")
 _ST_BBHH = struct.Struct("<BBHH")
+_ST_HHHH = struct.Struct("<HHHH")
 
 
 _AESCCM_CLS = None
@@ -109,10 +117,63 @@ def rdt_encode_seg(sn: int, chunk: bytes) -> bytes:
     return _ST_U16.pack(sn & 0xFFFF) + chunk
 
 
-def pack_model_bind_list(elements: object) -> bytes:
-    """Serialize `_sync.ble_mesh_device_bind` `elements` list for TLV `0x04`."""
+def b64url_encode(raw: bytes) -> str:
+    """Encode bytes using URL-safe Base64 (``-``/``_``) retaining ``=`` padding."""
+    return base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def b64url_decode(text: str) -> bytes:
+    """Decode URL-safe or standard Base64, restoring omitted ``=`` padding."""
+    cleaned = "".join(str(text or "").split())
+    if not cleaned:
+        raise ValueError("empty base64 string")
+    norm = cleaned.replace("-", "+").replace("_", "/")
+    pad = (-len(norm)) % 4
+    if pad == 3:
+        raise ValueError("invalid base64 length")
+    norm += "=" * pad
+    try:
+        return base64.b64decode(norm, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"invalid base64 payload: {exc}") from exc
+
+
+def split_dev_mesh_pub(raw_pub_blob: bytes) -> tuple[str, str, str]:
+    """Split device RDT ``0x03`` blob into ``(dev_info, manu_cert_id, dev_mesh_pub)``."""
+    if len(raw_pub_blob) <= 20:
+        raise ValueError(f"dev_mesh_pub blob too short ({len(raw_pub_blob)}B <= 20B)")
+    dev_info = raw_pub_blob[0:12].hex()
+    manu_cert_id = raw_pub_blob[12:20][::-1].hex()
+    dev_mesh_pub = b64url_encode(raw_pub_blob[20:])
+    return dev_info, manu_cert_id, dev_mesh_pub
+
+
+def compute_provision_auth(static_oob: bytes) -> str:
+    """Compute ``_sync.ble_mesh_provision_done`` ``auth`` hex string from 16-byte ``static_oob``."""
+    if not isinstance(static_oob, (bytes, bytearray)) or len(static_oob) != 16:
+        raise ValueError("static_oob must be 16 bytes")
+    return hashlib.sha256(bytes(static_oob)).digest()[:16].hex()
+
+
+def derive_device_key(static_oob: bytes, *, seed: bytes | None = None) -> bytes:
+    """Derive 16-byte Mesh ``device_key`` using ``miio_bt`` XOR-folded ``SHA-256(seed || static_oob)``."""
+    if not isinstance(static_oob, (bytes, bytearray)) or len(static_oob) != 16:
+        raise ValueError("static_oob must be 16 bytes")
+    if seed is None:
+        r = secrets.token_bytes(16)
+    elif isinstance(seed, (bytes, bytearray)) and len(seed) == 16:
+        r = bytes(seed)
+    else:
+        raise ValueError("seed must be 16 bytes")
+    digest = hashlib.sha256(r + bytes(static_oob)).digest()
+    return bytes(digest[i] ^ digest[31 - i] for i in range(16))
+
+
+def pack_model_bind_list(elements: object, *, app_key_index: int = 0) -> bytes:
+    """Serialize `_sync.ble_mesh_device_bind` `elements` list for TLV `0x04` (8-byte `<HHHH>` entries)."""
     if not isinstance(elements, list):
         return b""
+    ak_idx = int(app_key_index) & 0x0FFF
     out = bytearray()
     for idx, elem in enumerate(elements[:16]):
         if not isinstance(elem, dict):
@@ -121,7 +182,7 @@ def pack_model_bind_list(elements: object) -> bytes:
         if not isinstance(models, list):
             continue
         seq = elem.get("num", idx)
-        ele_off = int(seq) & 0xFF if isinstance(seq, int) and not isinstance(seq, bool) else (idx & 0xFF)
+        ele_num = int(seq) & 0xFFFF if isinstance(seq, int) and not isinstance(seq, bool) else (idx & 0xFFFF)
         for mid in models[:32]:
             if isinstance(mid, str):
                 try:
@@ -132,7 +193,7 @@ def pack_model_bind_list(elements: object) -> bytes:
                 mval = mid
             else:
                 continue
-            entry = _ST_BBH.pack(ele_off, 0, mval) if 0 <= mval <= 0xFFFF else _ST_BBI.pack(ele_off, 1, mval & 0xFFFFFFFF)
+            entry = _ST_HHHH.pack(ele_num, (mval >> 16) & 0xFFFF, mval & 0xFFFF, ak_idx)
             if len(out) + len(entry) > 250:
                 return bytes(out)
             out.extend(entry)
@@ -167,7 +228,7 @@ def compose_provision_tlv(
         buf.extend(_ST_BBHH.pack(TLV_APP_KEY, 20, net_key_index & 0x0FFF, app_key_index & 0x0FFF))
         buf.extend(app_key)
         if model_bind_bytes:
-            trimmed = model_bind_bytes[:250]
+            trimmed = model_bind_bytes[: (250 // 8) * 8] if len(model_bind_bytes) > 250 else model_bind_bytes
             buf.extend(_ST_BB.pack(TLV_MODEL_BIND, len(trimmed)))
             buf.extend(trimmed)
     return bytes(buf)
@@ -385,13 +446,144 @@ def _prov_write_ops(pkts: list[bytes]) -> list[dict]:
 class MeshProvisionManager:
     """State machine for Xiaomi `prov_mesh_secure` (`pb_type=2`, GATT `0xFE95`)."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, pending_done_path: str | Path | None = None) -> None:
         self._queue: list[ProvTarget] = []
         self._active: _ActiveProvSession | None = None
         self.provisioned_count: int = 0
         self.failed_count: int = 0
         self.last_error: str = ""
         self.completed_devices: list[dict] = []
+        self._pending_done_path: Path | None = Path(pending_done_path) if pending_done_path is not None else None
+        self._inflight_done: dict[int, dict] = {}
+        self.pending_cloud_done: dict[str, dict] = {}
+        if self._pending_done_path is not None:
+            self._load_pending_done()
+
+    def _load_pending_done(self) -> None:
+        path = self._pending_done_path
+        if path is None or not path.is_file():
+            return
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(raw, dict):
+            return
+        for did, rec in list(raw.items())[:64]:
+            if isinstance(did, str) and did and isinstance(rec, dict) and rec.get("did") and rec.get("mac"):
+                self.pending_cloud_done[did] = dict(rec)
+
+    def _persist_pending_done(self) -> None:
+        path = self._pending_done_path
+        if path is None:
+            return
+        try:
+            if not self.pending_cloud_done:
+                if path.exists():
+                    path.unlink()
+                return
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=".prov_done_", suffix=".tmp", dir=str(path.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(self.pending_cloud_done, fh)
+                os.chmod(tmp_name, 0o600)
+                os.replace(tmp_name, path)
+            except Exception:
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+                raise
+        except Exception as exc:
+            self.last_error = f"persist pending_cloud_done failed: {exc}"[:160]
+
+    def _record_pending_done(self, rec: dict) -> None:
+        did = str(rec.get("did") or "").strip()
+        if not did:
+            return
+        if did not in self.pending_cloud_done and len(self.pending_cloud_done) >= 64:
+            self.pending_cloud_done.pop(next(iter(self.pending_cloud_done)), None)
+        self.pending_cloud_done[did] = dict(rec)
+        self._persist_pending_done()
+
+    def confirm_cloud_done(self, did: str = "", *, req_id: int | None = None) -> bool:
+        """Mark a device-confirmed `provision_done` RPC as acknowledged by Xiaomi Cloud."""
+        target_did = did.strip()
+        if req_id is not None:
+            rec = self._inflight_done.pop(req_id, None)
+            if rec is not None and not target_did:
+                target_did = str(rec.get("did") or "").strip()
+        if not target_did:
+            return False
+        removed = self.pending_cloud_done.pop(target_did, None)
+        if removed is not None:
+            self._persist_pending_done()
+            return True
+        return False
+
+    def mark_cloud_done_failed(
+        self,
+        did: str = "",
+        *,
+        req_id: int | None = None,
+        error: str = "",
+        now: float = 0.0,
+    ) -> dict | None:
+        """Persist a retryable completion record when cloud `provision_done` fails after device confirm."""
+        rec: dict | None = None
+        if req_id is not None:
+            rec = self._inflight_done.pop(req_id, None)
+        target_did = did.strip() or (str(rec.get("did") or "").strip() if rec is not None else "")
+        if not target_did:
+            return None
+        existing = self.pending_cloud_done.get(target_did) or rec
+        if existing is None:
+            return None
+        updated = dict(existing)
+        updated["did"] = target_did
+        updated["attempts"] = int(updated.get("attempts", 0)) + 1
+        updated["last_attempt_at"] = float(now)
+        updated["last_error"] = str(error or "cloud provision_done failed")[:160]
+        self._record_pending_done(updated)
+        self.last_error = f"provision_done_pending: {updated['last_error']}"[:160]
+        return updated
+
+    def pending_cloud_done_rpcs(
+        self,
+        *,
+        now: float,
+        next_id_fn,
+        min_retry_interval_s: float = 15.0,
+        max_attempts: int = 10,
+        register_inflight_fn=None,
+    ) -> list[dict]:
+        """Build retry `_sync.ble_mesh_provision_done` RPCs for device-confirmed pending records."""
+        rpcs: list[dict] = []
+        for did, rec in list(self.pending_cloud_done.items()):
+            attempts = int(rec.get("attempts", 0))
+            if attempts >= max_attempts:
+                continue
+            last_at = float(rec.get("last_attempt_at", 0.0))
+            if last_at > 0.0 and (now - last_at) < min_retry_interval_s:
+                continue
+            rid = next_id_fn()
+            rec["last_attempt_at"] = float(now)
+            self._inflight_done[rid] = dict(rec)
+            if register_inflight_fn is not None:
+                register_inflight_fn(rid, "prov_done", str(rec.get("mac") or ""))
+            rpcs.append(
+                {
+                    "id": rid,
+                    "method": "_sync.ble_mesh_provision_done",
+                    "params": {
+                        "did": did,
+                        "result": 0,
+                        "device_key": str(rec.get("device_key") or ""),
+                        "from": 1,
+                        "auth": str(rec.get("auth") or ""),
+                    },
+                }
+            )
+        return rpcs
 
     @property
     def busy(self) -> bool:
@@ -408,6 +600,8 @@ class MeshProvisionManager:
             self._active = None
         self._queue.clear()
         self.completed_devices.clear()
+        self._inflight_done.clear()
+        self.pending_cloud_done.clear()
         self.last_error = ""
 
     def enqueue(self, mac: str, pdid: int, *, did_hint: str = "", pb_type: int = 2) -> tuple[bool, str]:
@@ -419,6 +613,8 @@ class MeshProvisionManager:
             return False, "invalid mac or pdid"
         if pb_type == 1:
             return False, "pb_type=1 (PSK ADV) unsupported on macOS CoreBluetooth"
+        if any(str(rec.get("mac") or "").upper() == norm for rec in self.pending_cloud_done.values()):
+            return False, "device already confirmed; cloud provision_done pending"
         if self._active is not None and self._active.target.mac == norm:
             return True, "already active"
         if any(t.mac == norm for t in self._queue):
@@ -434,6 +630,7 @@ class MeshProvisionManager:
         ok: bool,
         reason: str,
         next_id_fn,
+        register_inflight_fn=None,
     ) -> tuple[list[dict], list[dict]]:
         sess = self._active
         self._active = None
@@ -445,16 +642,37 @@ class MeshProvisionManager:
             self.provisioned_count += 1
             self.last_error = ""
             if sess.did:
+                dev_key_hex = sess.device_key.hex()
+                auth_oob = sess.static_oob if len(sess.static_oob) == 16 else bytes(16)
+                auth_hex = compute_provision_auth(auth_oob)
+                done_rid = next_id_fn()
+                done_rec = {
+                    "did": sess.did,
+                    "mac": sess.target.mac,
+                    "pdid": sess.target.pdid,
+                    "device_key": dev_key_hex,
+                    "auth": auth_hex,
+                    "fw_ver": sess.fw_ver,
+                    "pri_address": sess.pri_address,
+                    "ele_num": sess.ele_num,
+                    "mesh_type": sess.mesh_type,
+                    "attempts": 0,
+                    "last_attempt_at": 0.0,
+                    "last_error": "",
+                }
+                self._inflight_done[done_rid] = done_rec
+                if register_inflight_fn is not None:
+                    register_inflight_fn(done_rid, "prov_done", sess.target.mac)
                 cloud_rpcs.append(
                     {
-                        "id": next_id_fn(),
+                        "id": done_rid,
                         "method": "_sync.ble_mesh_provision_done",
                         "params": {
                             "did": sess.did,
                             "result": 0,
-                            "device_key": sess.device_key.hex(),
+                            "device_key": dev_key_hex,
                             "from": 1,
-                            "auth": 2,
+                            "auth": auth_hex,
                         },
                     }
                 )
@@ -482,11 +700,19 @@ class MeshProvisionManager:
             self.failed_count += 1
             self.last_error = reason[:160]
             if sess.did:
+                fail_dev_key = sess.device_key if len(sess.device_key) == 16 else bytes(16)
+                fail_oob = sess.static_oob if len(sess.static_oob) == 16 else bytes(16)
                 cloud_rpcs.append(
                     {
                         "id": next_id_fn(),
                         "method": "_sync.ble_mesh_provision_done",
-                        "params": {"did": sess.did, "result": -1, "from": 1, "auth": 2},
+                        "params": {
+                            "did": sess.did,
+                            "result": 1,
+                            "device_key": fail_dev_key.hex(),
+                            "from": 1,
+                            "auth": compute_provision_auth(fail_oob),
+                        },
                     }
                 )
         sess.wipe_secrets()
@@ -572,7 +798,12 @@ class MeshProvisionManager:
                 code = _ST_U32.unpack_from(raw, 0)[0]
                 if code == CTRL_PROV_SUCCESS and sess.stage in ("send_prov_data", "wait_prov_result"):
                     sess.stage = "done"
-                    return self._finish_active(ok=True, reason="", next_id_fn=next_id_fn)
+                    return self._finish_active(
+                        ok=True,
+                        reason="",
+                        next_id_fn=next_id_fn,
+                        register_inflight_fn=register_inflight_fn,
+                    )
                 if code == CTRL_PROV_FAILED:
                     return self._finish_active(ok=False, reason="device reported provision failed", next_id_fn=next_id_fn)
             return [], []
@@ -595,6 +826,11 @@ class MeshProvisionManager:
                 sess.stage = "wait_dev_pub"
             elif rtype == RDT_TYPE_PUBKEY and sess.stage == "wait_dev_pub":
                 sess.dev_pub = payload
+                try:
+                    dev_info, manu_cert_id, dev_mesh_pub = split_dev_mesh_pub(payload)
+                except ValueError as exc:
+                    s_ops, c_rpcs = self._finish_active(ok=False, reason=str(exc), next_id_fn=next_id_fn)
+                    return scanner_ops + s_ops, c_rpcs
                 sess.stage = "wait_cloud_auth"
                 rid = next_id_fn()
                 sess.inflight_rid = rid
@@ -605,8 +841,12 @@ class MeshProvisionManager:
                         "method": "_sync.ble_mesh_device_auth",
                         "params": {
                             "pdid": sess.target.pdid,
-                            "dev_mesh_pub": sess.dev_pub.hex(),
-                            "dev_cert": sess.dev_cert.hex(),
+                            "dev_mesh_pub": dev_mesh_pub,
+                            "dev_cert": b64url_encode(sess.dev_cert),
+                            "manu_cert_id": manu_cert_id,
+                            "dev_info": dev_info,
+                            "oob": 0,
+                            "code": "",
                         },
                     }
                 )
@@ -624,8 +864,9 @@ class MeshProvisionManager:
                             "did": sess.did,
                             "mac": sess.target.mac,
                             "pdid": sess.target.pdid,
-                            "sign": sess.dev_sign.hex(),
-                            "auth_only": 0,
+                            "sign": b64url_encode(sess.dev_sign),
+                            "auth_only": False,
+                            "token": "",
                         },
                     }
                 )
@@ -673,15 +914,15 @@ class MeshProvisionManager:
         if not isinstance(result, dict):
             return self._finish_active(ok=False, reason="cloud device_auth rejected", next_id_fn=next_id_fn)
         did = str(result.get("did") or "").strip()
-        cert_hex = str(result.get("server_cert") or "").strip()
-        pub_hex = str(result.get("pub") or "").strip()
-        sign_hex = str(result.get("sign") or "").strip()
+        cert_b64 = str(result.get("server_cert") or "").strip()
+        pub_b64 = str(result.get("pub") or "").strip()
+        sign_b64 = str(result.get("sign") or "").strip()
         try:
-            scert = bytes.fromhex(cert_hex)
-            cpub = bytes.fromhex(pub_hex)
-            csign = bytes.fromhex(sign_hex)
+            scert = b64url_decode(cert_b64)
+            cpub = b64url_decode(pub_b64)
+            csign = b64url_decode(sign_b64)
         except ValueError:
-            return self._finish_active(ok=False, reason="malformed cloud auth hex", next_id_fn=next_id_fn)
+            return self._finish_active(ok=False, reason="malformed cloud auth base64", next_id_fn=next_id_fn)
         if not (did and scert and cpub and csign):
             return self._finish_active(ok=False, reason="incomplete cloud device_auth", next_id_fn=next_id_fn)
 
@@ -755,7 +996,7 @@ class MeshProvisionManager:
 
         elements = result.get("elements")
         ele_num = len(elements) if isinstance(elements, list) and 1 <= len(elements) <= 16 else 1
-        model_bytes = pack_model_bind_list(elements)
+        model_bytes = pack_model_bind_list(elements, app_key_index=ak_idx)
         dev_key = b""
         dk_hex = str(result.get("device_key") or "").strip()
         if len(dk_hex) == 32:
@@ -764,7 +1005,7 @@ class MeshProvisionManager:
             except ValueError:
                 dev_key = b""
         if len(dev_key) != 16:
-            dev_key = secrets.token_bytes(16)
+            dev_key = derive_device_key(oob)
 
         try:
             tlv = compose_provision_tlv(

@@ -19,6 +19,7 @@ LOGDIR="$DATA_DIR/log"
 mkdir -p "$DATA_DIR/identity/current" "$DATA_DIR/identity/incoming" \
   "$DATA_DIR/local/miio_prop" "$DATA_DIR/local/central_service" \
   "$DATA_DIR/external" "$LOGDIR" "$DATA_DIR/tools/miio" "$DATA_DIR/image"
+chmod 0700 "$DATA_DIR/external" 2>/dev/null || true
 
 log() {
   printf '[xiaomihub] %s\n' "$*"
@@ -84,10 +85,31 @@ if [ -z "${XH_VENDOR_OT:-}" ]; then
 fi
 
 # 3. Optionally unpack user-supplied armv7_image.tar into persistent /data/miot_rootfs.
+is_mounted() {
+  _mp_target="$1"
+  [ -r /proc/mounts ] || return 1
+  awk -v mp="$_mp_target" '$2 == mp { found = 1 } END { exit !found }' /proc/mounts
+}
+
+require_mount() {
+  _rm_target="$1"
+  shift
+  if is_mounted "$_rm_target"; then
+    return 0
+  fi
+  if ! mount "$@"; then
+    log "ERROR: required vendor mount failed for $_rm_target (requires SYS_ADMIN / privileged mount capability)"
+    exit 1
+  fi
+}
+
 if [ -f "$DATA_DIR/image/armv7_image.tar" ] && [ ! -f "$ROOTFS_DIR/usr/lib/os-release" ]; then
   log "extracting user-supplied armv7_image.tar into $ROOTFS_DIR"
   mkdir -p "$ROOTFS_DIR"
-  tar -xf "$DATA_DIR/image/armv7_image.tar" -C "$ROOTFS_DIR" || true
+  if ! tar -xf "$DATA_DIR/image/armv7_image.tar" -C "$ROOTFS_DIR"; then
+    log "ERROR: failed to extract $DATA_DIR/image/armv7_image.tar into $ROOTFS_DIR"
+    exit 1
+  fi
   python3 -OO -c 'import sys; from pathlib import Path; import linux_ota_apply as m; p = Path(sys.argv[1]); m.prune_miot_rootfs(p); m.patch_rootfs_shebangs(p); m.patch_miot_rootfs_bugs(p)' "$ROOTFS_DIR" 2>/dev/null || true
 fi
 
@@ -109,14 +131,17 @@ if [ -d "$ROOTFS_DIR/usr/bin" ]; then
     mkdir -p "$ROOTFS_DIR/etc" "$ROOTFS_DIR/proc" "$ROOTFS_DIR/sys" "$ROOTFS_DIR/tmp" "$ROOTFS_DIR/data" "$ROOTFS_DIR/dev"
     [ -h "$ROOTFS_DIR/etc/resolv.conf" ] && rm -f "$ROOTFS_DIR/etc/resolv.conf"
     cp /etc/resolv.conf "$ROOTFS_DIR/etc/resolv.conf" 2>/dev/null || true
-    mount -t proc proc "$ROOTFS_DIR/proc" 2>/dev/null || true
-    mount -t sysfs sysfs "$ROOTFS_DIR/sys" 2>/dev/null || true
-    mount -t tmpfs -o mode=1777 tmpfs "$ROOTFS_DIR/tmp" 2>/dev/null || true
+    require_mount "$ROOTFS_DIR/proc" -t proc proc "$ROOTFS_DIR/proc"
+    require_mount "$ROOTFS_DIR/sys" -t sysfs sysfs "$ROOTFS_DIR/sys"
+    require_mount "$ROOTFS_DIR/tmp" -t tmpfs -o mode=1777 tmpfs "$ROOTFS_DIR/tmp"
     mkdir -p "$ROOTFS_DIR/tmp/miot_central" "$ROOTFS_DIR/tmp/external"
-    mount --bind "$DATA_DIR/external" "$ROOTFS_DIR/tmp/miot_central" 2>/dev/null || true
-    mount --rbind /dev "$ROOTFS_DIR/dev" 2>/dev/null || true
-    mount --make-rslave "$ROOTFS_DIR/dev" 2>/dev/null || true
-    mount --bind "$DATA_DIR" "$ROOTFS_DIR/data" 2>/dev/null || true
+    require_mount "$ROOTFS_DIR/tmp/miot_central" --bind "$DATA_DIR/external" "$ROOTFS_DIR/tmp/miot_central"
+    require_mount "$ROOTFS_DIR/dev" --rbind /dev "$ROOTFS_DIR/dev"
+    if ! mount --make-rslave "$ROOTFS_DIR/dev"; then
+      log "ERROR: required mount --make-rslave failed for $ROOTFS_DIR/dev"
+      exit 1
+    fi
+    require_mount "$ROOTFS_DIR/data" --bind "$DATA_DIR" "$ROOTFS_DIR/data"
   fi
 fi
 

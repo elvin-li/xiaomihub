@@ -518,7 +518,6 @@ class LuciShimTests(unittest.TestCase):
             self.assertIn('name="luci_password"', page)
             self.assertIn("管理密码", page)
             self.assertNotIn(PROD_DID, page)
-            self.assertNotIn(self.mod.FACTORY_ADMIN_PASSWORD, page)
             self.assertNotIn('value="XiaomiHub"', page)
 
             conn.request("GET", "/cgi-bin/luci/identity")
@@ -537,9 +536,12 @@ class LuciShimTests(unittest.TestCase):
             self.assertIs(state.get("has_luci_password"), False)
             self.assertNotIn("luci_password", state)
             dumped = json.dumps(state)
-            self.assertNotIn(self.mod.FACTORY_ADMIN_PASSWORD, dumped)
             self.assertNotIn('"password"', dumped)
+            generated_pw = self.mod.password()
+            self.assertNotIn(generated_pw, page)
+            self.assertNotIn(generated_pw, dumped)
 
+            tok = self.mod.new_stok()
             payload = json.dumps({
                 "did": "1990000999",
                 "model": "xiaomi.router.rd08",
@@ -547,7 +549,7 @@ class LuciShimTests(unittest.TestCase):
             }).encode()
             conn.request(
                 "POST",
-                "/identity",
+                f"/;stok={tok}/identity",
                 payload,
                 {"Content-Type": "application/json"},
             )
@@ -561,7 +563,7 @@ class LuciShimTests(unittest.TestCase):
             refuse = json.dumps({"did": PROD_DID}).encode()
             conn.request(
                 "POST",
-                "/identity",
+                f"/;stok={tok}/identity",
                 refuse,
                 {"Content-Type": "application/json"},
             )
@@ -573,7 +575,7 @@ class LuciShimTests(unittest.TestCase):
 
             conn.request(
                 "POST",
-                "/api/save",
+                f"/;stok={tok}/api/save",
                 json.dumps({"did": PROD_DID}).encode(),
                 {"Content-Type": "application/json"},
             )
@@ -592,9 +594,10 @@ class LuciShimTests(unittest.TestCase):
         secret = "panel-admin-pw-not-for-logs"
         try:
             conn = HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=2)
+            tok = self.mod.new_stok()
             conn.request(
                 "POST",
-                "/api/save",
+                f"/;stok={tok}/api/save",
                 json.dumps({"did": "1990000999", "luci_password": secret}).encode(),
                 {"Content-Type": "application/json"},
             )
@@ -630,7 +633,7 @@ class LuciShimTests(unittest.TestCase):
 
             conn.request(
                 "POST",
-                "/api/save",
+                f"/;stok={tok}/api/save",
                 json.dumps({"did": "1990000888", "luci_password": ""}).encode(),
                 {"Content-Type": "application/json"},
             )
@@ -645,7 +648,7 @@ class LuciShimTests(unittest.TestCase):
 
             conn.request(
                 "POST",
-                "/identity",
+                f"/;stok={tok}/identity",
                 json.dumps({"did": "1990000777"}).encode(),
                 {"Content-Type": "application/json"},
             )
@@ -659,7 +662,7 @@ class LuciShimTests(unittest.TestCase):
 
             conn.request(
                 "POST",
-                "/api/save",
+                f"/;stok={tok}/api/save",
                 json.dumps({"did": PROD_DID, "luci_password": "should-not-land"}).encode(),
                 {"Content-Type": "application/json"},
             )
@@ -673,7 +676,7 @@ class LuciShimTests(unittest.TestCase):
 
             conn.request(
                 "POST",
-                "/api/save",
+                f"/;stok={tok}/api/save",
                 json.dumps({"luci_password": "bad\nline"}).encode(),
                 {"Content-Type": "application/json"},
             )
@@ -696,6 +699,7 @@ class LuciShimTests(unittest.TestCase):
         thread.start()
         try:
             conn = HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=2)
+            tok = self.mod.new_stok()
             for bad in (
                 {"did": "not-a-did"},
                 {"did": "123; rm -rf /"},
@@ -704,7 +708,7 @@ class LuciShimTests(unittest.TestCase):
             ):
                 conn.request(
                     "POST",
-                    "/api/save",
+                    f"/;stok={tok}/api/save",
                     json.dumps(bad).encode(),
                     {"Content-Type": "application/json"},
                 )
@@ -720,7 +724,7 @@ class LuciShimTests(unittest.TestCase):
             # empty fields are still allowed (keep current values)
             conn.request(
                 "POST",
-                "/api/save",
+                f"/;stok={tok}/api/save",
                 json.dumps({"did": "", "mac": "", "model": "xiaomi.router.rd08"}).encode(),
                 {"Content-Type": "application/json"},
             )
@@ -957,6 +961,7 @@ class LuciShimTests(unittest.TestCase):
         env["IDENTITY_DIR"] = self.tmp.name
         env["XIAOMIHUB_ROOT"] = str(ROOT)
         env["LUCI_PORT"] = "0"
+        env["LUCI_PASSWORD"] = "sigterm-test-password"
         env.pop("LUCI_BIND", None)
         proc = subprocess.Popen(
             [sys.executable, str(ROOT / "luci" / "luci_shim.py")],
@@ -981,12 +986,27 @@ class LuciShimTests(unittest.TestCase):
         try:
             if not started.wait(10):
                 self.fail("shim did not start: " + "".join(lines))
+            conn = HTTPConnection("127.0.0.1", port[0], timeout=5)
+            conn.request("GET", "/cgi-bin/luci/api/xqsystem/login_challenge")
+            nonce = json.loads(conn.getresponse().read())["nonce"]
+            conn.request(
+                "POST",
+                "/cgi-bin/luci/api/xqsystem/login",
+                json.dumps({
+                    "username": "admin",
+                    "nonce": nonce,
+                    "password": self.mod.hash_password(nonce, env["LUCI_PASSWORD"], 1),
+                }),
+                {"Content-Type": "application/json"},
+            )
+            tok = json.loads(conn.getresponse().read())["token"]
+            conn.close()
             body = b'{"did": "1990000777"}'
             with socket.create_connection(("127.0.0.1", port[0]),
                                           timeout=10) as sock:
                 sock.sendall(
-                    b"POST /api/save HTTP/1.1\r\nHost: 127.0.0.1\r\n"
-                    b"Content-Type: application/json\r\n"
+                    f"POST /;stok={tok}/api/save HTTP/1.1\r\nHost: 127.0.0.1\r\n".encode()
+                    + b"Content-Type: application/json\r\n"
                     + f"Content-Length: {len(body)}\r\n\r\n".encode()
                     + body[:8]
                 )
@@ -1785,9 +1805,10 @@ class ShimOfflineServerTests(unittest.TestCase):
 
     def test_refuse_production_still_holds_offline(self):
         conn = HTTPConnection("127.0.0.1", self.port, timeout=5)
+        tok = self.mod.new_stok()
         conn.request(
             "POST",
-            "/api/save",
+            f"/;stok={tok}/api/save",
             json.dumps({"did": PROD_DID}).encode(),
             {"Content-Type": "application/json"},
         )
@@ -2225,7 +2246,8 @@ class LuciIdentityMeshTests(unittest.TestCase):
             self.assertIn("重置 Mesh", page)
             self.assertNotIn(PROD_DID, page)
 
-            conn.request("POST", "/api/mesh-reset")
+            tok = self.mod.new_stok()
+            conn.request("POST", f"/;stok={tok}/api/mesh-reset")
             resp = conn.getresponse()
             reset_body = json.loads(resp.read())
             self.assertEqual(resp.status, 200)
@@ -2235,7 +2257,7 @@ class LuciIdentityMeshTests(unittest.TestCase):
 
             conn.request(
                 "POST",
-                "/api/save",
+                f"/;stok={tok}/api/save",
                 json.dumps({
                     "did": "1990000888",
                     "model": "xiaomi.router.rd08",
@@ -2753,25 +2775,27 @@ class PasswordCacheTests(unittest.TestCase):
         with self._capture(lines):
             pw = self.mod.password()
         self.assertTrue(pw)
-        self.assertTrue(any("wrote default admin password" in line for line in lines))
-        self.assertFalse(any("generated admin password" in line for line in lines))
+        self.assertTrue(any("wrote admin password" in line for line in lines), lines)
+        self.assertNotIn(pw, "\n".join(lines))
         for line in lines:
             self.assertNotIn(pw, line)
 
     def test_missing_file_uses_hub_yaml_default_and_writes_it(self):
         self.assertFalse(self.mod.PASSWORD_PATH.exists())
-        self.assertEqual(self.mod.FACTORY_ADMIN_PASSWORD, "XiaomiHub")
-        self.assertEqual(hubconf.get("identity.default_admin_password"), "XiaomiHub")
+        self.assertFalse(hasattr(self.mod, "FACTORY_ADMIN_PASSWORD"))
+        self.assertFalse(hubconf.get("identity.default_admin_password", ""))
         pw = self.mod.password()
-        self.assertEqual(pw, "XiaomiHub")
+        self.assertGreaterEqual(len(pw), 20)
+        self.assertNotEqual(pw, "XiaomiHub")
         self.assertEqual(
-            self.mod.PASSWORD_PATH.read_text(encoding="utf-8").strip(), "XiaomiHub"
+            self.mod.PASSWORD_PATH.read_text(encoding="utf-8").strip(), pw
         )
+        self.assertEqual(stat.S_IMODE(self.mod.PASSWORD_PATH.stat().st_mode), 0o600)
         self.assertTrue(self.mod._has_luci_password())
         state = self.mod.public_state()
         self.assertIs(state["has_luci_password"], True)
         self.assertNotIn("luci_password", state)
-        self.assertNotIn("XiaomiHub", json.dumps(state))
+        self.assertNotIn(pw, json.dumps(state))
 
     def test_missing_file_uses_hub_yaml_over_factory_constant(self):
         self.assertFalse(self.mod.PASSWORD_PATH.exists())
@@ -2794,16 +2818,27 @@ class PasswordCacheTests(unittest.TestCase):
     def test_missing_file_falls_back_to_factory_when_hub_yaml_is_blank(self):
         self.assertFalse(self.mod.PASSWORD_PATH.exists())
         with patch.object(self.mod, "get", return_value=""), \
-                patch.object(self.mod.secrets, "token_urlsafe") as mint:
+                patch.object(
+                    self.mod.secrets, "token_urlsafe", return_value="generated-strong-pw-123456"
+                ) as mint:
             pw = self.mod.password()
-        mint.assert_not_called()
-        self.assertEqual(pw, self.mod.FACTORY_ADMIN_PASSWORD)
+        mint.assert_called_once()
+        self.assertEqual(pw, "generated-strong-pw-123456")
+        self.assertEqual(
+            self.mod.PASSWORD_PATH.read_text(encoding="utf-8").strip(),
+            "generated-strong-pw-123456",
+        )
 
     def test_password_does_not_mint_token_urlsafe(self):
-        with patch.object(self.mod.secrets, "token_urlsafe") as mint:
+        # When no env / file / hub.yaml default is set, password() generates a
+        # strong random password via token_urlsafe and persists it with mode 0600.
+        with patch.object(
+            self.mod.secrets, "token_urlsafe", return_value="generated-random-pw-987654"
+        ) as mint:
             pw = self.mod.password()
-        mint.assert_not_called()
-        self.assertEqual(pw, self.mod.FACTORY_ADMIN_PASSWORD)
+        mint.assert_called_once()
+        self.assertEqual(pw, "generated-random-pw-987654")
+        self.assertEqual(stat.S_IMODE(self.mod.PASSWORD_PATH.stat().st_mode), 0o600)
 
     def test_save_identity_writes_luci_password_and_empty_keeps_it(self):
         secret = "from-save-identity"
@@ -4312,9 +4347,10 @@ class UnihomeLinkRouteTests(unittest.TestCase):
         self.assertIsInstance(body["status"], dict)
         self.assertFalse(body["status"]["running"])
 
+        tok = self.mod.new_stok()
         status, updated = self._request(
             "POST",
-            "/api/unihome-link",
+            f"/;stok={tok}/api/unihome-link",
             {
                 "enabled": True,
                 "host": "0.0.0.0",
@@ -4344,8 +4380,9 @@ class UnihomeLinkRouteTests(unittest.TestCase):
         self.assertTrue(fetched["require_auth_on_unix"])
 
     def test_key_redaction_empty_preserves_and_clear_key_removes(self):
+        tok = self.mod.new_stok()
         secret = "unihome-link-secret-not-for-api"
-        status, body = self._request("POST", "/api/unihome-link", {"key": secret})
+        status, body = self._request("POST", f"/;stok={tok}/api/unihome-link", {"key": secret})
         self.assertEqual(status, 200)
         self.assertTrue(body["has_key"])
         self.assertNotIn("key", body)
@@ -4359,17 +4396,18 @@ class UnihomeLinkRouteTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(self.cfg_path.stat().st_mode), 0o600)
         self.assertEqual(json.loads(self.cfg_path.read_text(encoding="utf-8"))["key"], secret)
 
-        status, kept = self._request("POST", "/api/unihome-link", {"key": ""})
+        status, kept = self._request("POST", f"/;stok={tok}/api/unihome-link", {"key": ""})
         self.assertEqual(status, 200)
         self.assertTrue(kept["has_key"])
 
-        status, cleared = self._request("POST", "/api/unihome-link", {"clear_key": True})
+        status, cleared = self._request("POST", f"/;stok={tok}/api/unihome-link", {"clear_key": True})
         self.assertEqual(status, 200)
         self.assertFalse(cleared["has_key"])
         self.assertNotIn("key", cleared)
         self.assertEqual(json.loads(self.cfg_path.read_text(encoding="utf-8"))["key"], "")
 
     def test_invalid_payload_returns_400_without_writing_config(self):
+        tok = self.mod.new_stok()
         invalid_cases = (
             {"tcp_port": 70000},
             {"tcp_port": True},
@@ -4383,7 +4421,7 @@ class UnihomeLinkRouteTests(unittest.TestCase):
         )
         for bad in invalid_cases:
             with self.subTest(bad=bad):
-                status, body = self._request("POST", "/api/unihome-link", bad)
+                status, body = self._request("POST", f"/;stok={tok}/api/unihome-link", bad)
                 self.assertEqual(status, 400)
                 self.assertEqual(body["code"], 400)
                 self.assertTrue(body["error"])
@@ -4391,9 +4429,15 @@ class UnihomeLinkRouteTests(unittest.TestCase):
                 self.assertFalse(self.cfg_path.exists())
 
     def test_auth_guard_csrf_non_loopback_luci_prefix_and_stok(self):
+        # Missing stok rejected even on loopback (SEC-03).
+        _status, unauth = self._request("POST", "/api/unihome-link", {"enabled": True})
+        self.assertEqual(unauth["code"], 401)
+        self.assertFalse(self.cfg_path.exists())
+
+        tok = self.mod.new_stok()
         status, body = self._request(
             "POST",
-            "/api/unihome-link",
+            f"/;stok={tok}/api/unihome-link",
             {"enabled": True},
             headers={"Origin": "http://evil.example"},
         )
@@ -4412,7 +4456,6 @@ class UnihomeLinkRouteTests(unittest.TestCase):
         _status, post_luci = self._request("POST", "/cgi-bin/luci/api/unihome-link", {"enabled": True})
         self.assertEqual(post_luci["code"], 401)
 
-        tok = self.mod.new_stok()
         with patch.object(self.mod.Handler, "_is_loopback", return_value=False):
             status, body = self._request(
                 "POST",
@@ -4424,9 +4467,11 @@ class UnihomeLinkRouteTests(unittest.TestCase):
             self.assertTrue(body["enabled"])
 
     def test_identity_page_includes_sec_link_panel(self):
+        tok = self.mod.new_stok()
         secret = "unihome-link-html-secret"
-        status, _ = self._request("POST", "/api/unihome-link", {"key": secret})
+        status, saved = self._request("POST", f"/;stok={tok}/api/unihome-link", {"key": secret})
         self.assertEqual(status, 200)
+        self.assertIs(saved.get("has_key"), True)
 
         conn = HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=3)
         try:

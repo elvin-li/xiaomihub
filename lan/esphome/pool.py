@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import random
 import sys
 import time
@@ -44,6 +45,8 @@ _ADV_TX_GRACE_S = 0.15
 _CLUSTER_HYSTERESIS = 12.0
 _CLUSTER_MIN_HOLD_S = 60.0
 _PREFERRED_HEALTH_MIN = 60.0
+_STABLE_CONN_WINDOW_S = 30.0
+_MAX_BACKOFF_EXPONENT = 64
 _DISCONNECTED = object()
 
 
@@ -93,10 +96,23 @@ class ConnectionBackoff:
 
     def schedule_failure(self, now: float | None = None) -> float:
         cur = time.monotonic() if now is None else now
-        base = min(self.maximum, self.initial * (self.multiplier ** self._attempts))
-        self._attempts += 1
-        delay = base * (1.0 + random.uniform(-self.jitter, self.jitter))
-        self._next_ts = cur + max(0.2, delay)
+        exp = min(self._attempts, _MAX_BACKOFF_EXPONENT)
+        try:
+            raw = self.initial * (self.multiplier ** exp)
+        except OverflowError:
+            raw = self.maximum
+        if not math.isfinite(raw):
+            raw = self.maximum
+        base = min(self.maximum, max(0.0, raw))
+        if self._attempts < _MAX_BACKOFF_EXPONENT:
+            self._attempts += 1
+        jit = max(0.0, self.jitter)
+        delay = base * (1.0 + random.uniform(-jit, jit))
+        max_delay = max(0.2, self.maximum * (1.0 + jit))
+        if not math.isfinite(delay):
+            delay = max_delay
+        delay = min(max_delay, max(0.2, delay))
+        self._next_ts = cur + delay
         return delay
 
 
@@ -109,7 +125,16 @@ class BreakerState(str, Enum):
 class ProxyCircuitBreaker:
     """Per-proxy circuit breaker preventing flapping proxy thrashing."""
 
-    __slots__ = ("failure_threshold", "recovery_s", "state", "consecutive_failures", "_opened_at", "_half_open_in_flight")
+    __slots__ = (
+        "failure_threshold",
+        "recovery_s",
+        "state",
+        "consecutive_failures",
+        "_opened_at",
+        "_half_open_in_flight",
+        "_half_open_gen",
+        "_half_open_owner",
+    )
 
     def __init__(self, failure_threshold: int = 3, recovery_s: float = 60.0) -> None:
         self.failure_threshold = max(1, int(failure_threshold))
@@ -118,31 +143,70 @@ class ProxyCircuitBreaker:
         self.consecutive_failures = 0
         self._opened_at = 0.0
         self._half_open_in_flight = False
+        self._half_open_gen = 0
+        self._half_open_owner: int | None = None
 
-    def allow(self, now: float | None = None) -> bool:
+    def acquire(self, now: float | None = None) -> tuple[bool, int | None]:
+        """Try to acquire permission to connect; returns `(allowed, half_open_owner)`."""
         cur = time.monotonic() if now is None else now
         if self.state is BreakerState.CLOSED:
-            return True
+            return True, None
         if self.state is BreakerState.OPEN:
             if (cur - self._opened_at) >= self.recovery_s:
                 self.state = BreakerState.HALF_OPEN
+                self._half_open_gen += 1
+                self._half_open_owner = self._half_open_gen
                 self._half_open_in_flight = True
-                return True
-            return False
+                return True, self._half_open_owner
+            return False, None
         if not self._half_open_in_flight:
+            self._half_open_gen += 1
+            self._half_open_owner = self._half_open_gen
             self._half_open_in_flight = True
-            return True
-        return False
+            return True, self._half_open_owner
+        return False, None
 
-    def record_success(self) -> None:
+    def allow(self, now: float | None = None) -> bool:
+        return self.acquire(now)[0]
+
+    def release_half_open(self, owner: int | None) -> bool:
+        """Release a half-open probe slot only if still owned by `owner`."""
+        if (
+            owner is None
+            or self.state is not BreakerState.HALF_OPEN
+            or not self._half_open_in_flight
+            or self._half_open_owner != owner
+        ):
+            return False
+        self._half_open_in_flight = False
+        self._half_open_owner = None
+        return True
+
+    def record_success(self, owner: int | None = None) -> None:
+        if (
+            self.state is BreakerState.HALF_OPEN
+            and owner is not None
+            and self._half_open_owner is not None
+            and owner != self._half_open_owner
+        ):
+            return
         self.consecutive_failures = 0
         self.state = BreakerState.CLOSED
         self._half_open_in_flight = False
+        self._half_open_owner = None
 
-    def record_failure(self, now: float | None = None) -> bool:
+    def record_failure(self, now: float | None = None, owner: int | None = None) -> bool:
+        if (
+            self.state is BreakerState.HALF_OPEN
+            and owner is not None
+            and self._half_open_owner is not None
+            and owner != self._half_open_owner
+        ):
+            return False
         cur = time.monotonic() if now is None else now
         self.consecutive_failures += 1
         self._half_open_in_flight = False
+        self._half_open_owner = None
         if self.state is BreakerState.HALF_OPEN or self.consecutive_failures >= self.failure_threshold:
             tripped = self.state is not BreakerState.OPEN
             self.state = BreakerState.OPEN
@@ -273,6 +337,7 @@ class EspHomeScannerPool:
         "_cluster_primary",
         "_cluster_secondary",
         "_cluster_changed_at",
+        "_stable_conn_s",
         "mismatched_network_ids",
     )
 
@@ -292,6 +357,7 @@ class EspHomeScannerPool:
         self._cluster_primary = ""
         self._cluster_secondary = ""
         self._cluster_changed_at: float | None = None
+        self._stable_conn_s = _STABLE_CONN_WINDOW_S
         self.mismatched_network_ids: dict[str, str] = {}
 
     @property
@@ -446,6 +512,20 @@ class EspHomeScannerPool:
         with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
             await asyncio.wait_for(stop_ev.wait(), timeout=timeout_s)
 
+    def _supervise_slot_task(self, key: str, slot: _ProxySlot, task: asyncio.Task, stop_flag: Callable[[], bool]) -> None:
+        def _on_done(t: asyncio.Task) -> None:
+            if t.cancelled():
+                return
+            exc = t.exception()
+            if exc is not None:
+                slot.last_error = type(exc).__name__
+                slot.backoff.schedule_failure()
+                _log(f"slot task failed for proxy {slot.entry.key}: {type(exc).__name__}: {exc}")
+                if self._slots.get(key) is slot and not stop_flag() and not self._stop:
+                    self._wake()
+
+        task.add_done_callback(_on_done)
+
     async def run(self, stop_flag: Callable[[], bool]) -> None:
         """Keep all configured proxy clients connected until `stop_flag()` becomes True."""
         self._stop = False
@@ -455,10 +535,12 @@ class EspHomeScannerPool:
             while not stop_flag() and not self._stop:
                 for k, slot in list(self._slots.items()):
                     if slot.task is None or slot.task.done():
-                        slot.task = asyncio.create_task(
+                        t = asyncio.create_task(
                             self._run_slot(k, slot, stop_flag),
                             name=f"esphome-slot-{k}",
                         )
+                        slot.task = t
+                        self._supervise_slot_task(k, slot, t, stop_flag)
                 self._wake_ev.clear()
                 await self._wake_ev.wait()
         finally:
@@ -467,10 +549,13 @@ class EspHomeScannerPool:
     async def _run_slot(self, key: str, slot: _ProxySlot, stop_flag: Callable[[], bool]) -> None:
         while key in self._slots and self._slots[key] is slot and not stop_flag() and not self._stop:
             now = time.monotonic()
-            if not slot.breaker.allow(now):
+            allowed, ho_owner = slot.breaker.acquire(now)
+            if not allowed:
                 await self._wait_stop(max(0.5, min(slot.breaker.remaining(now), 60.0)))
                 continue
             if not slot.backoff.ready(now):
+                if ho_owner is not None:
+                    slot.breaker.release_half_open(ho_owner)
                 await self._wait_stop(max(0.2, min(slot.backoff.remaining(now), 45.0)))
                 continue
             disc_ev = asyncio.Event()
@@ -490,29 +575,61 @@ class EspHomeScannerPool:
                 self._wake_proxy_sessions(pk)
 
             cli._on_disconnect = _on_proxy_disc
+            outcome_recorded = False
             try:
                 await slot.client.connect(timeout=10.0)
                 slot.health.update_rtt(slot.client.rtt_ms)
                 if not slot.client.supports_ble_proxy:
                     slot.last_error = "no bluetooth_proxy"
                     slot.backoff.schedule_failure()
+                    outcome_recorded = True
+                    if slot.breaker.record_failure(owner=ho_owner):
+                        _log(f"circuit breaker open for proxy {slot.entry.key} ({slot.last_error})")
                     continue
                 await slot.client.subscribe_ble_advertisements(raw=True)
-                slot.backoff.reset()
-                slot.breaker.record_success()
                 slot.health.record_connect(True, slot.client.rtt_ms)
                 slot.last_error = ""
                 if key in self._slots and self._slots[key] is slot and not stop_flag() and not disc_ev.is_set() and slot.client.connected:
-                    await disc_ev.wait()
+                    stable_s = max(0.0, float(self._stable_conn_s))
+                    if stable_s > 0.0:
+                        try:
+                            await asyncio.wait_for(disc_ev.wait(), timeout=stable_s)
+                        except (TimeoutError, asyncio.TimeoutError):
+                            if key in self._slots and self._slots[key] is slot and not stop_flag() and not disc_ev.is_set() and slot.client.connected:
+                                slot.backoff.reset()
+                                slot.breaker.record_success(owner=ho_owner)
+                                outcome_recorded = True
+                                await disc_ev.wait()
+                        else:
+                            if key in self._slots and self._slots[key] is slot and not stop_flag() and not self._stop:
+                                slot.last_error = slot.client.last_error or "early disconnect"
+                                slot.backoff.schedule_failure()
+                                outcome_recorded = True
+                                if slot.breaker.record_failure(owner=ho_owner):
+                                    _log(f"circuit breaker open for proxy {slot.entry.key} ({slot.last_error})")
+                    else:
+                        slot.backoff.reset()
+                        slot.breaker.record_success(owner=ho_owner)
+                        outcome_recorded = True
+                        await disc_ev.wait()
+                elif key in self._slots and self._slots[key] is slot and not stop_flag() and not self._stop:
+                    slot.last_error = slot.client.last_error or "early disconnect"
+                    slot.backoff.schedule_failure()
+                    outcome_recorded = True
+                    if slot.breaker.record_failure(owner=ho_owner):
+                        _log(f"circuit breaker open for proxy {slot.entry.key} ({slot.last_error})")
             except asyncio.CancelledError:
                 break
             except Exception as exc:
                 slot.last_error = type(exc).__name__
                 slot.health.record_connect(False)
                 slot.backoff.schedule_failure()
-                if slot.breaker.record_failure():
+                outcome_recorded = True
+                if slot.breaker.record_failure(owner=ho_owner):
                     _log(f"circuit breaker open for proxy {slot.entry.key} ({slot.last_error})")
             finally:
+                if not outcome_recorded and ho_owner is not None:
+                    slot.breaker.release_half_open(ho_owner)
                 self._wake_proxy_sessions(key)
                 await finish_cleanup(slot.client.close())
             if not stop_flag() and not self._stop and key in self._slots:
@@ -525,14 +642,15 @@ class EspHomeScannerPool:
             h_score = slot.health.score(slot.client.rtt_ms, slot.client.connections_free, slot.client.connections_reported)
             if has_free and h_score >= _PREFERRED_HEALTH_MIN:
                 return preferred_key, slot.client
-        best: tuple[tuple[bool, float, float], str, EspHomeProxyClient] | None = None
+        best: tuple[tuple[float, float], str, EspHomeProxyClient] | None = None
         for k, s in self._slots.items():
             if not s.client.connected or not s.client.supports_active_ble:
                 continue
-            has_free = not (s.client.connections_reported and s.client.connections_free <= 0)
+            if s.client.connections_reported and s.client.connections_free <= 0:
+                continue
             h_score = s.health.score(s.client.rtt_ms, s.client.connections_free, s.client.connections_reported)
             rtt = s.client.rtt_ms if s.client.rtt_ms is not None else 50.0
-            rank = (has_free, h_score, -rtt)
+            rank = (h_score, -rtt)
             if best is None or rank > best[0]:
                 best = (rank, k, s.client)
         return (best[1], best[2]) if best is not None else None

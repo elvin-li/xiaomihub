@@ -17,6 +17,7 @@ import re
 import struct
 import sys
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from functools import lru_cache
 
@@ -86,6 +87,14 @@ OP_LIGHT_HSL_STATUS = b"\x82\x78"
 _MAX_SAR_BYTES = 1024
 _MAX_SEG_SESSIONS = 32
 _SEG_TTL_S = 10.0
+_SEG_PARTIAL_ACK_AFTER_S = 1.2
+_TX_SEG_TTL_S = 10.0
+_TX_SEG_CACHE_MAX = 32
+_TX_SEG_MAX_RETRIES = 2
+_COMPLETED_RX_ACK_TTL_S = 10.0
+_COMPLETED_RX_ACK_CACHE_MAX = 32
+_PENDING_TX_MAX = 64
+_RPL_MAX = 512
 _RAW_DEDUP_MAX = 512
 _NET_DEDUP_MAX = 512
 _IND_ACK_DEDUP_S = 0.8
@@ -134,9 +143,11 @@ def s1(m: bytes) -> bytes:
 
 
 @lru_cache(maxsize=64)
-def _verify_secure_beacon_cached(beacon22: bytes, network_id: bytes, bkey: bytes) -> int | None:
+def _verify_secure_beacon_cached(beacon22: bytes, network_id: bytes, bkey: bytes) -> tuple[int, bool] | None:
     res = _pc.verify_secure_network_beacon(beacon22, network_id, bkey)
-    return None if res is None else int(res["iv_index"])
+    if res is None:
+        return None
+    return int(res["iv_index"]), bool(res.get("iv_update"))
 
 
 def k1(n: bytes, salt: bytes, p: bytes) -> bytes:
@@ -173,7 +184,9 @@ def sar_encode(msg_type: int, payload: bytes, mtu: int = 23) -> list[bytes]:
 
 
 _ST_BEACON_IV = struct.Struct(">I")
+_ST_U32_BE = struct.Struct(">I")
 _ST_SEG_HDR = struct.Struct(">I")
+_ST_SEG_ACK = struct.Struct(">xHI")
 _ST_U16_BE = struct.Struct(">H")
 _ST_ACC_NONCE = struct.Struct(">BBBHHHI")
 _ST_U8_LE = struct.Struct("<B")
@@ -327,10 +340,15 @@ def decrypt_network_pdu(
     is_proxy_config: bool = False,
     skip_ctl: bool = False,
     aesccm_obj=None,
+    aesccm_obj_ctl=None,
     ecb_cipher=None,
     ecb_encryptor=None,
 ) -> DecryptedNetworkPdu | None:
-    """De-obfuscate & decrypt a SIG Mesh Network or Proxy Configuration PDU."""
+    """De-obfuscate & decrypt a SIG Mesh Network or Proxy Configuration PDU.
+
+    When ``skip_ctl=True``, non-zero CTL opcodes are dropped after decryption,
+    while CTL opcode ``0x00`` (Lower Transport Segment ACK / BlockAck) is kept.
+    """
     if len(pdu) < 14:
         return None
     ivi = (pdu[0] >> 7) & 0x01
@@ -362,8 +380,6 @@ def decrypt_network_pdu(
     ))
     ctl_ttl = hdr6[0]
     ctl = bool(ctl_ttl & 0x80)
-    if skip_ctl and ctl and not is_proxy_config:
-        return None
     ttl = ctl_ttl & 0x7F
     seq_b = hdr6[1:4]
     src_b = hdr6[4:6]
@@ -379,8 +395,15 @@ def decrypt_network_pdu(
     if len(enc_payload) < 2 + tag_len:
         return None
     try:
-        ccm = aesccm_obj
-        if ccm is None or getattr(ccm, "_tag_length", tag_len) != tag_len:
+        if tag_len == 8:
+            ccm = aesccm_obj_ctl
+            if ccm is None and aesccm_obj is not None and getattr(aesccm_obj, "_tag_length", None) == 8:
+                ccm = aesccm_obj
+        else:
+            ccm = aesccm_obj
+            if ccm is not None and getattr(ccm, "_tag_length", tag_len) != tag_len:
+                ccm = None
+        if ccm is None:
             mod = _crypto()
             if mod is None:
                 return None
@@ -388,6 +411,10 @@ def decrypt_network_pdu(
         plain = ccm.decrypt(nonce, enc_payload, b"")
     except Exception:
         return None
+    transport_pdu = plain[2:]
+    if skip_ctl and ctl and not is_proxy_config:
+        if len(transport_pdu) < 7 or (transport_pdu[0] & 0x7F) != 0x00:
+            return None
     dst = _ST_U16_BE.unpack_from(plain, 0)[0]
     return DecryptedNetworkPdu(
         iv_index=eff_iv,
@@ -397,7 +424,58 @@ def decrypt_network_pdu(
         seq=seq,
         src=src,
         dst=dst,
-        transport_pdu=plain[2:],
+        transport_pdu=transport_pdu,
+    )
+
+
+def parse_segment_ack(transport_pdu: bytes) -> tuple[bool, int, int] | None:
+    """Parse CTL opcode ``0x00`` Lower Transport Segment ACK -> ``(obo, seq_zero, block_ack)`` or ``None``."""
+    if len(transport_pdu) < 7 or (transport_pdu[0] & 0x7F) != 0x00:
+        return None
+    hdr = _ST_U16_BE.unpack_from(transport_pdu, 1)[0]
+    obo = bool(hdr & 0x8000)
+    seq_zero = (hdr >> 2) & 0x1FFF
+    block_ack = _ST_U32_BE.unpack_from(transport_pdu, 3)[0]
+    return obo, seq_zero, block_ack
+
+
+def build_segment_ack_pdu(
+    *,
+    nid: int,
+    enc_key: bytes,
+    priv_key: bytes,
+    iv_index: int,
+    seq: int,
+    src: int,
+    dst: int,
+    seq_zero: int,
+    block_ack: int,
+    obo: bool = False,
+    ttl: int = 7,
+    aesccm_obj=None,
+    ecb_cipher=None,
+    ecb_encryptor=None,
+) -> bytes:
+    """Build an encrypted SIG Mesh Lower Transport Segment ACK Network PDU (``CTL=1``, opcode ``0x00``)."""
+    if not (1 <= src <= 0x7FFF) or not (1 <= dst <= 0x7FFF):
+        return b""
+    obo_seq_zero = ((1 if obo else 0) << 15) | ((seq_zero & 0x1FFF) << 2)
+    lt_pdu = _ST_SEG_ACK.pack(obo_seq_zero, block_ack & 0xFFFFFFFF)
+    return encrypt_network_pdu(
+        nid=nid,
+        enc_key=enc_key,
+        priv_key=priv_key,
+        iv_index=iv_index,
+        ctl=True,
+        ttl=ttl,
+        seq=seq,
+        src=src,
+        dst=dst,
+        transport_pdu=lt_pdu,
+        is_proxy_config=False,
+        aesccm_obj=aesccm_obj,
+        ecb_cipher=ecb_cipher,
+        ecb_encryptor=ecb_encryptor,
     )
 
 
@@ -643,8 +721,8 @@ def encode_miot_set_property(
 
 
 def encode_miot_action(siid: int, aiid: int, tid: int, in_bytes: bytes = b"") -> bytes:
-    """Encode Xiaomi `0x038F` Vendor Model `action` (`[siid, aiid, tid, ...]`)."""
-    return _pc.encode_miot_action(siid, aiid, tid, in_bytes, tid_after=False)
+    """Encode Xiaomi `0x038F` Vendor Model `action` (`[siid, aiid, inputs..., tid]`)."""
+    return _pc.encode_miot_action(siid, aiid, tid, in_bytes, tid_after=True)
 
 
 def encode_property_get(rule: MeshSpecRule | None, siid: int, piid: int) -> bytes:
@@ -868,7 +946,16 @@ class _SegBuffer:
     szmic: int
     seg_n: int
     parts: dict[int, bytes] = field(default_factory=dict)
+    raw_pdus: list[bytes] = field(default_factory=list)
     created_at: float = 0.0
+    partial_ack_sent: bool = False
+
+
+@dataclass(**_DC_SLOTS)
+class _TxSegSession:
+    segments: tuple[bytes, ...]
+    created_at: float
+    retries: int = 0
 
 
 class BleMeshProxyState:
@@ -891,6 +978,7 @@ class BleMeshProxyState:
         self.network_id: bytes = b""
         self.aid: int = 0
         self.iv_index: int = 0
+        self.iv_update_in_progress: bool = False
         self.uni_address: int = 0
         self.ctl_group_address: int = 0
         self.seq: int = 1
@@ -905,8 +993,13 @@ class BleMeshProxyState:
         self.last_error: str = ""
         self._sar = ProxySarAssembler()
         self._segs: dict[tuple[int, int], _SegBuffer] = {}
+        self._tx_segs: dict[tuple[int, int], _TxSegSession] = {}
+        self._pending_seg_acks: deque[bytes] = deque(maxlen=_PENDING_TX_MAX)
+        self._completed_rx_acks: dict[tuple[int, int, int, int], tuple[bytes, float]] = {}
+        self._raw_pdu_ack_key: dict[bytes, tuple[int, int, int, int]] = {}
+        self._replay: dict[int, tuple[int, int, int]] = {}
         self._raw_pdu_dedup: dict[bytes, tuple[int, int] | None] = {}
-        self._net_dedup: dict[tuple[int, int, int], None] = {}
+        self._net_dedup: dict[tuple[int, int, int, bytes], None] = {}
         self._recent_ind_acks: dict[tuple[int, bytes], float] = {}
         # Device table: did <-> pri_address (elements indexed)
         self.devices_by_did: dict[str, MeshDevice] = {}
@@ -923,6 +1016,208 @@ class BleMeshProxyState:
         self._enc_ccm8 = None
         self._app_ccm4 = None
         self._app_ccm8 = None
+
+    @property
+    def tx_iv_index(self) -> int:
+        """SIG Mesh transmit IV index (uses ``iv_index - 1`` while IV Update is in progress)."""
+        if self.iv_update_in_progress and self.iv_index > 0:
+            return self.iv_index - 1
+        return self.iv_index
+
+    def _is_fresh_candidate(self, src: int, iv: int, seq: int) -> bool:
+        prev = self._replay.get(src)
+        if prev is None:
+            return True
+        prev_iv, max_seq, mask = prev
+        if iv != prev_iv:
+            return iv > prev_iv
+        if seq > max_seq:
+            return True
+        delta = max_seq - seq
+        return delta < 64 and not (mask & (1 << delta))
+
+    def _record_replay(self, src: int, iv: int, seq: int) -> bool:
+        """Update per-source 64-bit sliding-window RPL after Upper Transport MIC verification."""
+        prev = self._replay.get(src)
+        if prev is None:
+            if len(self._replay) >= _RPL_MAX:
+                self._replay.pop(next(iter(self._replay)), None)
+            self._replay[src] = (iv, seq, 1)
+            return True
+        prev_iv, max_seq, mask = prev
+        if iv < prev_iv:
+            return False
+        if iv > prev_iv:
+            del self._replay[src]
+            self._replay[src] = (iv, seq, 1)
+            return True
+        if seq > max_seq:
+            shift = seq - max_seq
+            new_mask = ((mask << shift) | 1) & 0xFFFFFFFFFFFFFFFF if shift < 64 else 1
+            del self._replay[src]
+            self._replay[src] = (iv, seq, new_mask)
+            return True
+        delta = max_seq - seq
+        if delta >= 64:
+            return False
+        bit = 1 << delta
+        if mask & bit:
+            return False
+        del self._replay[src]
+        self._replay[src] = (iv, max_seq, mask | bit)
+        return True
+
+    def _record_net_dedup(self, key: tuple[int, int, int, bytes]) -> None:
+        self._net_dedup.pop(key, None)
+        if len(self._net_dedup) >= _NET_DEDUP_MAX:
+            self._net_dedup.pop(next(iter(self._net_dedup)), None)
+        self._net_dedup[key] = None
+
+    def _enqueue_seg_ack(self, pdu: bytes) -> None:
+        if pdu and pdu not in self._pending_seg_acks:
+            self._pending_seg_acks.append(pdu)
+
+    def _get_completed_rx_ack(self, ack_key: tuple[int, int, int, int], now: float) -> bytes | None:
+        entry = self._completed_rx_acks.get(ack_key)
+        if entry is None:
+            return None
+        ack_pdu, ts = entry
+        if (now - ts) >= _COMPLETED_RX_ACK_TTL_S:
+            self._completed_rx_acks.pop(ack_key, None)
+            return None
+        return ack_pdu
+
+    def _store_completed_rx_ack(
+        self,
+        ack_key: tuple[int, int, int, int],
+        ack_pdu: bytes,
+        raw_pdus: list[bytes],
+        now: float,
+    ) -> None:
+        cutoff = now - _COMPLETED_RX_ACK_TTL_S
+        for k in [k for k, (_, ts) in self._completed_rx_acks.items() if ts <= cutoff]:
+            self._completed_rx_acks.pop(k, None)
+        while len(self._completed_rx_acks) >= _COMPLETED_RX_ACK_CACHE_MAX:
+            self._completed_rx_acks.pop(next(iter(self._completed_rx_acks)), None)
+        self._completed_rx_acks[ack_key] = (ack_pdu, now)
+        for rp in raw_pdus:
+            self._raw_pdu_ack_key.pop(rp, None)
+            while len(self._raw_pdu_ack_key) >= _RAW_DEDUP_MAX:
+                self._raw_pdu_ack_key.pop(next(iter(self._raw_pdu_ack_key)), None)
+            self._raw_pdu_ack_key[rp] = ack_key
+
+    def _build_and_enqueue_seg_ack(
+        self,
+        *,
+        dst: int,
+        seq_zero: int,
+        block_ack: int,
+    ) -> bytes:
+        if not self.keys_ready or not (1 <= self.uni_address <= 0x7FFF) or not (1 <= dst <= 0x7FFF):
+            return b""
+        ack_seq = self._next_seq()
+        if ack_seq < 0:
+            return b""
+        ack_pdu = build_segment_ack_pdu(
+            nid=self.nid,
+            enc_key=self.enc_key,
+            priv_key=self.priv_key,
+            iv_index=self.tx_iv_index,
+            seq=ack_seq,
+            src=self.uni_address,
+            dst=dst,
+            seq_zero=seq_zero,
+            block_ack=block_ack,
+            aesccm_obj=self._enc_ccm8,
+            ecb_cipher=self._ecb_cipher,
+            ecb_encryptor=self._ecb_enc,
+        )
+        if ack_pdu:
+            self._enqueue_seg_ack(ack_pdu)
+        return ack_pdu
+
+    def _prune_stale_segments(self, now: float) -> None:
+        if not self._segs:
+            return
+        expired: list[tuple[int, int]] = []
+        for k, seg in self._segs.items():
+            age = now - seg.created_at
+            if age > _SEG_TTL_S:
+                expired.append(k)
+            elif (
+                _SEG_PARTIAL_ACK_AFTER_S <= age < _SEG_TTL_S
+                and self.uni_address
+                and seg.dst == self.uni_address
+                and not _pc.is_group_address(seg.dst)
+                and 1 <= seg.src <= 0x7FFF
+                and not seg.partial_ack_sent
+            ):
+                seg.partial_ack_sent = True
+                mask = sum(1 << i for i in seg.parts)
+                self._build_and_enqueue_seg_ack(
+                    dst=seg.src,
+                    seq_zero=seg.seq_auth & 0x1FFF,
+                    block_ack=mask,
+                )
+        for k in expired:
+            self._segs.pop(k, None)
+
+    def _prune_expired_tx_segs(self, now: float) -> None:
+        if not self._tx_segs:
+            return
+        for tk in [k for k, sess in self._tx_segs.items() if (now - sess.created_at) > _TX_SEG_TTL_S]:
+            self._tx_segs.pop(tk, None)
+
+    def _handle_inbound_segment_ack(
+        self,
+        src: int,
+        seq_zero: int,
+        block_ack: int,
+        *,
+        now: float | None = None,
+    ) -> None:
+        if not self._tx_segs:
+            return
+        eff_now = time.monotonic() if now is None else now
+        self._prune_expired_tx_segs(eff_now)
+        tx_key = (src, seq_zero)
+        tx_sess = self._tx_segs.get(tx_key)
+        if tx_sess is None:
+            return
+        full_mask = (1 << len(tx_sess.segments)) - 1
+        if (block_ack & full_mask) == full_mask:
+            self._tx_segs.pop(tx_key, None)
+            return
+        if 0 <= block_ack < full_mask and tx_sess.retries < _TX_SEG_MAX_RETRIES:
+            tx_sess.retries += 1
+            for i, seg_pdu in enumerate(tx_sess.segments):
+                if not (block_ack & (1 << i)):
+                    self._enqueue_seg_ack(seg_pdu)
+
+    def pop_pending_segment_acks(self, *, now: float | None = None) -> list[bytes]:
+        """Drain queued raw encrypted Network PDUs (Segment ACKs & selective TX retransmits)."""
+        if self._segs or self._tx_segs:
+            eff_now = time.monotonic() if now is None else now
+            if self._segs:
+                self._prune_stale_segments(eff_now)
+            if self._tx_segs:
+                self._prune_expired_tx_segs(eff_now)
+        if not self._pending_seg_acks:
+            return []
+        out = list(self._pending_seg_acks)
+        self._pending_seg_acks.clear()
+        return out
+
+    def drain_pending_tx_frames(self, *, mtu: int = 23, now: float | None = None) -> list[bytes]:
+        """Advance segment timers and drain queued BlockAcks / TX retransmits as GATT Proxy SAR chunks."""
+        pdus = self.pop_pending_segment_acks(now=now)
+        if not pdus:
+            return []
+        chunks: list[bytes] = []
+        for pdu in pdus:
+            self.tx_pdus += 1
+            chunks.extend(sar_encode(PROXY_MSG_NETWORK, pdu, mtu=mtu))
+        return chunks
 
     @staticmethod
     def record_last_value(dev: MeshDevice, siid: int, piid: int, val: object) -> None:
@@ -1559,7 +1854,7 @@ class BleMeshProxyState:
             nid=self.nid,
             enc_key=self.enc_key,
             priv_key=self.priv_key,
-            iv_index=self.iv_index,
+            iv_index=self.tx_iv_index,
             ctl=True,
             ttl=0,
             seq=seq,
@@ -1598,9 +1893,10 @@ class BleMeshProxyState:
         seq0 = self._next_seq()
         if seq0 < 0:
             return []
+        tx_iv = self.tx_iv_index
         enc_access = encrypt_access_payload(
             app_key=self.app_key,
-            iv_index=self.iv_index,
+            iv_index=tx_iv,
             seq=seq0,
             src=self.uni_address,
             dst=dst,
@@ -1615,7 +1911,7 @@ class BleMeshProxyState:
                 nid=self.nid,
                 enc_key=self.enc_key,
                 priv_key=self.priv_key,
-                iv_index=self.iv_index,
+                iv_index=tx_iv,
                 ctl=False,
                 ttl=ttl,
                 seq=seq0,
@@ -1635,6 +1931,7 @@ class BleMeshProxyState:
             return []
         seg_n = len(segs) - 1
         seq_zero = seq0 & 0x1FFF
+        raw_net_pdus: list[bytes] = []
         for seg_o, seg_body in enumerate(segs):
             seg_seq = seq0 if seg_o == 0 else self._next_seq()
             if seg_seq < 0:
@@ -1645,7 +1942,7 @@ class BleMeshProxyState:
                 nid=self.nid,
                 enc_key=self.enc_key,
                 priv_key=self.priv_key,
-                iv_index=self.iv_index,
+                iv_index=tx_iv,
                 ctl=False,
                 ttl=ttl,
                 seq=seg_seq,
@@ -1656,8 +1953,18 @@ class BleMeshProxyState:
                 ecb_cipher=self._ecb_cipher,
                 ecb_encryptor=self._ecb_enc,
             )
+            raw_net_pdus.append(net_pdu)
             self.tx_pdus += 1
             chunks.extend(sar_encode(PROXY_MSG_NETWORK, net_pdu, mtu=mtu))
+        if len(raw_net_pdus) > 1 and 1 <= dst <= 0x7FFF:
+            now_m = time.monotonic()
+            if self._tx_segs:
+                self._prune_expired_tx_segs(now_m)
+            tx_key = (dst, seq_zero)
+            self._tx_segs.pop(tx_key, None)
+            while len(self._tx_segs) >= _TX_SEG_CACHE_MAX:
+                self._tx_segs.pop(next(iter(self._tx_segs)), None)
+            self._tx_segs[tx_key] = _TxSegSession(segments=tuple(raw_net_pdus), created_at=now_m)
         return chunks
 
     def ingest_proxy_chunk(self, chunk: bytes) -> list[dict]:
@@ -1677,17 +1984,31 @@ class BleMeshProxyState:
                 and payload[2:10] == self.network_id
                 and len(self.beacon_key) == 16
             ):
-                beacon_iv = _verify_secure_beacon_cached(bytes(payload[:22]), self.network_id, self.beacon_key)
-                if beacon_iv is None:
+                beacon_info = _verify_secure_beacon_cached(bytes(payload[:22]), self.network_id, self.beacon_key)
+                if beacon_info is None:
                     return []
+                beacon_iv, beacon_iv_update = beacon_info
                 if self.iv_index <= beacon_iv <= self.iv_index + 42:
                     if beacon_iv > self.iv_index:
-                        self.seq = 1
                         self._raw_pdu_dedup.clear()
+                        self._raw_pdu_ack_key.clear()
                         self._net_dedup.clear()
                         self._segs.clear()
+                        self._tx_segs.clear()
+                        self._completed_rx_acks.clear()
+                        if not beacon_iv_update:
+                            self.seq = 1
                         self.iv_index = beacon_iv
-                    return [{"kind": "mesh_beacon", "iv_index": self.iv_index}]
+                    elif beacon_iv == self.iv_index and self.iv_update_in_progress and not beacon_iv_update:
+                        self.seq = 1
+                    self.iv_update_in_progress = bool(beacon_iv_update)
+                    return [
+                        {
+                            "kind": "mesh_beacon",
+                            "iv_index": self.iv_index,
+                            "iv_update": self.iv_update_in_progress,
+                        }
+                    ]
             return []
 
         if mtype == PROXY_MSG_CONFIG:
@@ -1699,6 +2020,7 @@ class BleMeshProxyState:
                 iv_index=self.iv_index,
                 is_proxy_config=True,
                 aesccm_obj=self._enc_ccm8,
+                aesccm_obj_ctl=self._enc_ccm8,
                 ecb_cipher=self._ecb_cipher,
                 ecb_encryptor=self._ecb_enc,
             )
@@ -1716,6 +2038,13 @@ class BleMeshProxyState:
         if raw_key in self._raw_pdu_dedup:
             cached = self._raw_pdu_dedup.pop(raw_key, None)
             self._raw_pdu_dedup[raw_key] = cached
+            ack_key = self._raw_pdu_ack_key.get(raw_key)
+            if ack_key is not None:
+                cached_ack = self._get_completed_rx_ack(ack_key, time.monotonic())
+                if cached_ack is not None:
+                    self._enqueue_seg_ack(cached_ack)
+                else:
+                    self._raw_pdu_ack_key.pop(raw_key, None)
             return []
         dec = decrypt_network_pdu(
             raw_key,
@@ -1725,24 +2054,36 @@ class BleMeshProxyState:
             iv_index=self.iv_index,
             skip_ctl=True,
             aesccm_obj=self._enc_ccm4,
+            aesccm_obj_ctl=self._enc_ccm8,
             ecb_cipher=self._ecb_cipher,
             ecb_encryptor=self._ecb_enc,
         )
         if dec is None:
             return []
+        if len(self._raw_pdu_dedup) >= _RAW_DEDUP_MAX:
+            evicted = next(iter(self._raw_pdu_dedup))
+            self._raw_pdu_dedup.pop(evicted, None)
+            self._raw_pdu_ack_key.pop(evicted, None)
         self._raw_pdu_dedup[raw_key] = (dec.src, dec.ttl)
-        if len(self._raw_pdu_dedup) > _RAW_DEDUP_MAX:
-            self._raw_pdu_dedup.pop(next(iter(self._raw_pdu_dedup)), None)
-        if dec.ctl or not dec.transport_pdu:
+        if not dec.transport_pdu or (self.uni_address and dec.src == self.uni_address):
             return []
-        net_dedup_key = (dec.iv_index, dec.seq, dec.src)
+        net_dedup_key = (dec.iv_index, dec.seq, dec.src, dec.transport_pdu)
+        if dec.ctl:
+            parsed_ack = parse_segment_ack(dec.transport_pdu)
+            if (
+                parsed_ack is not None
+                and self.uni_address
+                and dec.dst == self.uni_address
+                and net_dedup_key not in self._net_dedup
+            ):
+                self._record_net_dedup(net_dedup_key)
+                _obo, seq_zero, block_ack = parsed_ack
+                self._handle_inbound_segment_ack(dec.src, seq_zero, block_ack)
+            return []
         if net_dedup_key in self._net_dedup:
             self._net_dedup.pop(net_dedup_key, None)
             self._net_dedup[net_dedup_key] = None
             return []
-        self._net_dedup[net_dedup_key] = None
-        if len(self._net_dedup) > _NET_DEDUP_MAX:
-            self._net_dedup.pop(next(iter(self._net_dedup)), None)
 
         lt0 = dec.transport_pdu[0]
         seg = bool(lt0 & 0x80)
@@ -1752,6 +2093,8 @@ class BleMeshProxyState:
             return []
 
         if not seg:
+            if not self._is_fresh_candidate(dec.src, dec.iv_index, dec.seq):
+                return []
             access = decrypt_access_payload(
                 app_key=self.app_key,
                 iv_index=dec.iv_index,
@@ -1764,6 +2107,9 @@ class BleMeshProxyState:
             )
             if access is None:
                 return []
+            if not self._record_replay(dec.src, dec.iv_index, dec.seq):
+                return []
+            self._record_net_dedup(net_dedup_key)
             decoded = decode_access_message(dec.src, dec.dst, access)
             return [decoded] if decoded is not None else []
 
@@ -1779,17 +2125,27 @@ class BleMeshProxyState:
         key = (dec.src, seq_zero)
         now_m = time.monotonic()
         if self._segs:
-            expired = [k for k, s in self._segs.items() if now_m - s.created_at > _SEG_TTL_S]
-            for k in expired:
-                self._segs.pop(k, None)
+            self._prune_stale_segments(now_m)
         buf = self._segs.get(key)
         if buf is None:
+            ack_key = (dec.iv_index, dec.src, dec.dst, seq_zero)
+            cached_ack = self._get_completed_rx_ack(ack_key, now_m)
+            if cached_ack is not None:
+                self._enqueue_seg_ack(cached_ack)
+                while len(self._raw_pdu_ack_key) >= _RAW_DEDUP_MAX:
+                    self._raw_pdu_ack_key.pop(next(iter(self._raw_pdu_ack_key)), None)
+                self._raw_pdu_ack_key[raw_key] = ack_key
+                return []
+            seq_auth = (dec.seq & ~0x1FFF) | seq_zero
+            if seq_auth > dec.seq:
+                seq_auth -= 0x2000
+            if seq_auth < 0:
+                return []
+            if not self._is_fresh_candidate(dec.src, dec.iv_index, seq_auth):
+                return []
             if len(self._segs) >= _MAX_SEG_SESSIONS:
                 oldest_k = min(self._segs, key=lambda k: self._segs[k].created_at)
                 self._segs.pop(oldest_k, None)
-            seq_auth = (dec.seq & ~0x1FFF) | seq_zero
-            if seq_auth > dec.seq:
-                seq_auth = max(0, seq_auth - 0x2000)
             buf = _SegBuffer(
                 src=dec.src,
                 dst=dec.dst,
@@ -1801,9 +2157,16 @@ class BleMeshProxyState:
                 created_at=now_m,
             )
             self._segs[key] = buf
-        elif seg_n != buf.seg_n or seg_o > buf.seg_n or szmic != buf.szmic or dec.dst != buf.dst:
+        elif (
+            seg_n != buf.seg_n
+            or seg_o > buf.seg_n
+            or szmic != buf.szmic
+            or dec.dst != buf.dst
+            or dec.iv_index != buf.iv_index
+        ):
             return []
         buf.parts[seg_o] = dec.transport_pdu[4:]
+        buf.raw_pdus.append(raw_key)
         if len(buf.parts) < buf.seg_n + 1:
             return []
         self._segs.pop(key, None)
@@ -1820,5 +2183,23 @@ class BleMeshProxyState:
         )
         if access is None:
             return []
+        if not self._record_replay(buf.src, buf.iv_index, buf.seq_auth):
+            return []
+        self._record_net_dedup(net_dedup_key)
+        if (
+            self.uni_address
+            and buf.dst == self.uni_address
+            and not _pc.is_group_address(buf.dst)
+            and 1 <= buf.src <= 0x7FFF
+        ):
+            full_mask = (1 << (buf.seg_n + 1)) - 1
+            ack_pdu = self._build_and_enqueue_seg_ack(
+                dst=buf.src,
+                seq_zero=buf.seq_auth & 0x1FFF,
+                block_ack=full_mask,
+            )
+            if ack_pdu:
+                ack_key = (buf.iv_index, buf.src, buf.dst, buf.seq_auth & 0x1FFF)
+                self._store_completed_rx_ack(ack_key, ack_pdu, buf.raw_pdus, now_m)
         decoded = decode_access_message(buf.src, buf.dst, access)
         return [decoded] if decoded is not None else []

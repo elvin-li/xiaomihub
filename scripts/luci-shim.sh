@@ -48,7 +48,7 @@ case "$sub" in
     fi
     echo "luci shim  $BASE/api/xqsystem/init_info"
     echo "identity   http://127.0.0.1:$PORT/identity"
-    echo "password   identity/current/luci_password (user admin; default hub.yaml identity.default_admin_password)"
+    echo "password   identity/current/luci_password (user admin; auto-generated 0600 on first boot or LUCI_PASSWORD)"
     ;;
   stop)
     argless stop "$@"

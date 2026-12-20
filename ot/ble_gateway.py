@@ -35,9 +35,7 @@ import struct
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
 for _p in (ROOT / "lib", ROOT / "ot", ROOT):
@@ -144,6 +142,28 @@ _evt_log = RateLimitedLog(log, burst=5, window=60.0)
 _ka_err_log = RateLimitedLog(lambda m: log(m), burst=2, window=300.0)
 # Messages dropped because a handler could not digest them (see _guarded()).
 _drop_log = RateLimitedLog(log, burst=3, window=60.0)
+_link_err_log = RateLimitedLog(log, burst=5, window=60.0)
+_LINK_ERROR_LOCK = threading.Lock()
+_LINK_ERROR_COUNT = 0
+
+
+def link_error_count() -> int:
+    """Return total optional UniHome Link adapter errors observed in this process."""
+    with _LINK_ERROR_LOCK:
+        return _LINK_ERROR_COUNT
+
+
+def _call_unihome_link(op: str, fn, *, default=None):
+    """Uniform isolation wrapper for optional UniHome Link calls with structured error logging."""
+    global _LINK_ERROR_COUNT
+    try:
+        return fn()
+    except Exception as exc:
+        with _LINK_ERROR_LOCK:
+            _LINK_ERROR_COUNT += 1
+            count = _LINK_ERROR_COUNT
+        _link_err_log(f"unihome_link op={op} err={type(exc).__name__} msg={str(exc)[:120]} errors={count}")
+        return default
 # "connected miio_client" once a minute however fast miio_client flaps; the
 # window's count of suppressed lines is logged when it closes. A link that then
 # holds for _LINK_STABLE_S gets one line of its own (see serve_forever()).
@@ -427,6 +447,7 @@ class BleGatewayState:
         self._pending_get_props: list[dict] = []
         self.pending_cloud_rpcs: list[dict] = []
         self.pending_mips_replies: list[tuple[str, int, dict]] = []
+        self._synced_mesh_link_dids: set[str] = set()
         self.frames_rx: int = 0
         self.events_sent: int = 0
         self.keepalives_sent: int = 0
@@ -602,16 +623,25 @@ class BleGatewayState:
         return self.enabled != prev_ble, (self.mesh_enabled != prev_mesh or self.mesh_prov_enabled != prev_prov)
 
     def _sync_mesh_unihome_link(self) -> None:
-        """Pre-register / sync all unicast-mapped Mesh devices into UniHome link."""
+        """Sync unicast-mapped Mesh devices into UniHome link, including removals and empty sets."""
         m = self.mesh
-        if not self.mesh_enabled or not m.devices_by_did:
+        if not self.mesh_enabled:
+            if self._synced_mesh_link_dids:
+                _call_unihome_link("clear_mesh_devices", lambda: unihome_link.server().clear_mesh_devices())
+                self._synced_mesh_link_dids.clear()
             return
-        try:
-            unihome_link.server().register_mesh_devices(
-                [(did, int(getattr(dev, "pdid", 0) or 0)) for did, dev in m.devices_by_did.items()]
+        cur_entries = [(did, int(getattr(dev, "pdid", 0) or 0)) for did, dev in m.devices_by_did.items()]
+        cur_dids = {did for did, _pdid in cur_entries}
+        removed = self._synced_mesh_link_dids - cur_dids
+        if removed:
+            for did in removed:
+                _call_unihome_link("remove_device", lambda d=did: unihome_link.server().remove_device(d))
+        if cur_entries:
+            _call_unihome_link(
+                "register_mesh_devices",
+                lambda: unihome_link.server().register_mesh_devices(cur_entries),
             )
-        except Exception:
-            pass
+        self._synced_mesh_link_dids = cur_dids
 
     def _combined_offline_sig(self, db_path: Path | None = None, bundle_path: Path | None = None) -> tuple:
         eff_db = offline_store.bt_rpc_db_path(db_path)
@@ -666,12 +696,12 @@ class BleGatewayState:
                 ha_mqtt.bridge().register_node_dids([dev.did for dev in new_devs])
             except Exception:
                 pass
-            try:
+            def _publish_new_mesh() -> None:
                 srv = unihome_link.server()
                 for dev in new_devs:
                     srv.publish_mesh_props(did=dev.did, pdid=dev.pdid, rssi=dev.last_rssi, props=[])
-            except Exception:
-                pass
+
+            _call_unihome_link("publish_mesh_props", _publish_new_mesh)
         return mesh_added
 
     def preload_offline_state(
@@ -745,10 +775,10 @@ class BleGatewayState:
                         last_keepalive=now,
                     )
                     ble_added += 1
-                    try:
-                        unihome_link.server().register_ble_device(did=did, pdid=pdid, rssi=-75)
-                    except Exception:
-                        pass
+                    _call_unihome_link(
+                        "register_ble_device",
+                        lambda d=did, p=pdid: unihome_link.server().register_ble_device(did=d, pdid=p, rssi=-75),
+                    )
 
         if self.mesh_enabled:
             ctl = merged["mesh_ctl"]
@@ -1007,13 +1037,12 @@ class BleGatewayState:
             local_only = bool(entry.get("local_only"))
             req_id = entry["msg"].get("id")
             if any(self._mesh_denied.get(f"did:{d}", 0.0) > now for d in dids):
+                err_payload = {"id": req_id, "error": {"code": -4004, "message": "device not found"}}
                 if mips_reply is not None and not local_only and req_id is not None:
-                    self._emit_rpc_reply(
-                        out,
-                        {"id": req_id, "error": {"code": -4004, "message": "device not found"}},
-                        mips_reply,
-                        deferred=True,
-                    )
+                    self._emit_rpc_reply(out, err_payload, mips_reply, deferred=True)
+                on_done = entry.get("on_done")
+                if callable(on_done):
+                    on_done(err_payload)
                 continue
             ready = True
             for d in dids:
@@ -1021,37 +1050,47 @@ class BleGatewayState:
                 if dev is None or dev.pdid in self._mesh_rules_inflight:
                     ready = False
                     break
+            on_done = entry.get("on_done")
             if ready:
+                sub_out: list[dict] = []
                 self._execute_mesh_rpc(
                     entry["msg"],
                     now,
                     wall_ts,
-                    out,
+                    sub_out,
                     allow_park=False,
                     local_only=local_only,
                     mips_reply=mips_reply,
                     deferred=True,
                 )
+                out.extend(sub_out)
+                if callable(on_done):
+                    rep = next((r for r in sub_out if isinstance(r, dict) and r.get("id") == req_id), None)
+                    on_done(rep if rep is not None else {"id": req_id, "error": {"code": -4004, "message": "mesh execution failed"}})
             elif now >= entry["deadline"]:
                 # Timed out waiting for format_rules; execute with fallback if device resolved
                 if all(d in self.mesh.devices_by_did for d in dids):
+                    sub_out = []
                     self._execute_mesh_rpc(
                         entry["msg"],
                         now,
                         wall_ts,
-                        out,
+                        sub_out,
                         allow_park=False,
                         local_only=local_only,
                         mips_reply=mips_reply,
                         deferred=True,
                     )
-                elif mips_reply is not None and not local_only and req_id is not None:
-                    self._emit_rpc_reply(
-                        out,
-                        {"id": req_id, "error": {"code": -4004, "message": "mesh query timeout"}},
-                        mips_reply,
-                        deferred=True,
-                    )
+                    out.extend(sub_out)
+                    if callable(on_done):
+                        rep = next((r for r in sub_out if isinstance(r, dict) and r.get("id") == req_id), None)
+                        on_done(rep if rep is not None else {"id": req_id, "error": {"code": -4002, "message": "mesh query timeout"}})
+                else:
+                    err_payload = {"id": req_id, "error": {"code": -4004, "message": "mesh query timeout"}}
+                    if mips_reply is not None and not local_only and req_id is not None:
+                        self._emit_rpc_reply(out, err_payload, mips_reply, deferred=True)
+                    if callable(on_done):
+                        on_done(err_payload)
             else:
                 still_waiting.append(entry)
         self._pending_mesh_rpcs = still_waiting
@@ -1070,13 +1109,14 @@ class BleGatewayState:
     ) -> bool:
         """Execute or park cloud/App `set_properties`, `get_properties`, or `action` for Mesh DIDs."""
         local_only = local_only or bool(msg.get("_local_only"))
+        return_local_err = bool(msg.get("_return_local_err"))
         req_id = msg.get("id")
         method = msg.get("method")
         if req_id is None or method not in ("set_properties", "get_properties", "action"):
             return False
         if not self.mesh_enabled or not self.mesh.keys_ready:
-            if mips_reply is not None and not local_only:
-                err_msg = "mesh gateway disabled" if not self.mesh_enabled else "mesh keys not ready"
+            err_msg = "mesh gateway disabled" if not self.mesh_enabled else "mesh keys not ready"
+            if (mips_reply is not None or return_local_err) and not local_only:
                 self._emit_rpc_reply(
                     out,
                     {"id": req_id, "error": {"code": -4004, "message": err_msg}},
@@ -1086,7 +1126,7 @@ class BleGatewayState:
             return False
 
         def _mips_err(code: int, message: str) -> bool:
-            if mips_reply is not None and not local_only:
+            if (mips_reply is not None or return_local_err) and not local_only:
                 self._emit_rpc_reply(
                     out,
                     {"id": req_id, "error": {"code": code, "message": message}},
@@ -1140,6 +1180,7 @@ class BleGatewayState:
                             "wall_ts": wall_ts,
                             "local_only": local_only,
                             "mips_reply": mips_reply,
+                            "on_done": msg.get("_on_done"),
                         }
                     )
                     return True
@@ -1224,6 +1265,7 @@ class BleGatewayState:
                         "wall_ts": wall_ts,
                         "local_only": local_only,
                         "mips_reply": mips_reply,
+                        "on_done": msg.get("_on_done"),
                     }
                 )
                 return True
@@ -1407,14 +1449,14 @@ class BleGatewayState:
                         f"mapped Mesh child pdid={dev.pdid} ele={dev.ele_num} "
                         f"type={dev.mesh_type} total_mesh={len(self.mesh.devices_by_did)}"
                     )
-                    try:
-                        unihome_link.server().register_mesh_device(
-                            did=dev.did,
-                            pdid=dev.pdid,
-                            rssi=dev.last_rssi,
-                        )
-                    except Exception:
-                        pass
+                    _call_unihome_link(
+                        "register_mesh_device",
+                        lambda d=dev.did, p=dev.pdid, r=dev.last_rssi: unihome_link.server().register_mesh_device(
+                            did=d,
+                            pdid=p,
+                            rssi=r,
+                        ),
+                    )
                     if self.seq_watermark_path is not None and isinstance(result, dict):
                         if len(self._learned_mesh_devs) < 512:
                             self._learned_mesh_devs.append(result)
@@ -1573,7 +1615,12 @@ class BleGatewayState:
                 flag = params.get("flag")
                 if flag in (2, "delete", "unbind"):
                     if did:
-                        self.mesh.remove_device(did)
+                        if self.mesh.remove_device(did):
+                            self._synced_mesh_link_dids.discard(did)
+                            _call_unihome_link(
+                                "remove_device",
+                                lambda d=did: unihome_link.server().remove_device(d),
+                            )
                         log("removed Mesh child via ble_mesh_dev_changed")
                 else:
                     if did:
@@ -1598,6 +1645,11 @@ class BleGatewayState:
                     self._registered_seen.pop(old.mac, None)
                 if did and self.mesh.remove_device(did):
                     removed += 1
+                    self._synced_mesh_link_dids.discard(did)
+                    _call_unihome_link(
+                        "remove_device",
+                        lambda d=did: unihome_link.server().remove_device(d),
+                    )
             elif isinstance(params, list):
                 for item in params[:32]:
                     did = str(item.get("did") if isinstance(item, dict) else item or "").strip()
@@ -1606,6 +1658,11 @@ class BleGatewayState:
                         self._registered_seen.pop(old.mac, None)
                     if did and self.mesh.remove_device(did):
                         removed += 1
+                        self._synced_mesh_link_dids.discard(did)
+                        _call_unihome_link(
+                            "remove_device",
+                            lambda d=did: unihome_link.server().remove_device(d),
+                        )
             if removed:
                 log(f"deleted Mesh child count={removed}")
             out.append({"id": req_id, "result": ["ok"]})
@@ -1831,7 +1888,12 @@ class BleGatewayState:
                         offline_s=dev_off,
                     )
                     log(f"authorized BLE child pdid={pdid} spec={int(spec_sup)} rssi={seen_rssi} total_authed={len(self.authed)}")
-                    unihome_link.server().register_ble_device(did=did, pdid=pdid, rssi=seen_rssi)
+                    _call_unihome_link(
+                        "register_ble_device",
+                        lambda d=did, p=pdid, r=seen_rssi: unihome_link.server().register_ble_device(
+                            did=d, pdid=p, rssi=r
+                        ),
+                    )
                     if wall_ts > 0:
                         first_ka_items.append({"did": did, "rssi": seen_rssi, "ts": wall_ts})
                 self.denied.pop(mac, None)
@@ -2066,11 +2128,14 @@ class BleGatewayState:
             rssi=dev.last_rssi,
             objs=objs,
         )
-        unihome_link.server().publish_mibeacon(
-            did=dev.did,
-            pdid=dev.pdid,
-            rssi=dev.last_rssi,
-            objs=objs,
+        _call_unihome_link(
+            "publish_mibeacon",
+            lambda: unihome_link.server().publish_mibeacon(
+                did=dev.did,
+                pdid=dev.pdid,
+                rssi=dev.last_rssi,
+                objs=objs,
+            ),
         )
 
         # Official miio_bt (0x42111c): while demoted by multi-gateway filter, suppress
@@ -2264,12 +2329,15 @@ class BleGatewayState:
                                 props=props,
                                 events=mesh_evts,
                             )
-                            unihome_link.server().publish_mesh_props(
-                                did=dev.did,
-                                pdid=dev.pdid,
-                                rssi=dev.last_rssi,
-                                props=props,
-                                events=mesh_evts,
+                            _call_unihome_link(
+                                "publish_mesh_props",
+                                lambda d=dev.did, p=dev.pdid, r=dev.last_rssi, pr=props, ev=mesh_evts: unihome_link.server().publish_mesh_props(
+                                    did=d,
+                                    pdid=p,
+                                    rssi=r,
+                                    props=pr,
+                                    events=ev,
+                                ),
                             )
         return replies
 
@@ -2342,6 +2410,11 @@ class BleGatewayState:
                     out.extend(c_rpcs)
                     self._drain_provisioned_devices(now, wall_ts, out)
 
+                # Drain BLE Mesh BlockAcks and bounded selective TX segment retransmits (BLE-05)
+                tx_frames = self.mesh.drain_pending_tx_frames(mtu=self.proxy_mtu, now=now)
+                if tx_frames:
+                    self.pending_proxy_tx.extend(tx_frames)
+
                 if self._pending_mesh_queries and (now - self._last_mesh_query_flush) >= _MESH_QUERY_INTERVAL_S:
                     for qkey, qpayload in list(self._pending_mesh_queries.items())[:4]:
                         self._send_mesh_query_now(qkey, qpayload, out)
@@ -2383,6 +2456,15 @@ class BleGatewayState:
                         m_ka.append({"did": mdev.did, "rssi": mdev.last_rssi, "hops": 0, "ts": wall_ts})
                 for did in drop_dids:
                     self.mesh.remove_device(did)
+                    self._synced_mesh_link_dids.discard(did)
+                    _call_unihome_link(
+                        "set_device_online",
+                        lambda d=did: unihome_link.server().set_device_online(d, False),
+                    )
+                    _call_unihome_link(
+                        "remove_device",
+                        lambda d=did: unihome_link.server().remove_device(d),
+                    )
                 if m_ka:
                     for idx in range(0, len(m_ka), 10):
                         chunk = m_ka[idx : idx + 10]
@@ -2443,7 +2525,12 @@ class BleGatewayState:
                 ka_items.append({"did": dev.did, "rssi": dev.last_rssi, "ts": wall_ts})
 
         for mac in drop_macs:
-            self.authed.pop(mac, None)
+            evicted = self.authed.pop(mac, None)
+            if evicted is not None and evicted.did:
+                _call_unihome_link(
+                    "set_device_online",
+                    lambda d=evicted.did: unihome_link.server().set_device_online(d, False),
+                )
 
         if ka_items:
             # Batch at most 10 per RPC like miio_bt (0x4207e0 cmp w21, #0x9)
@@ -2684,7 +2771,8 @@ def serve_forever(
     tcp_blocked_since: float | None = None
     last_mesh_cfg_sent: dict | None = None
     ha_cmd_lock = threading.Lock()
-    ha_cmd_q: collections.deque[dict] = collections.deque()
+    ha_cmd_q: collections.deque[tuple[dict, tuple[threading.Event, dict] | None]] = collections.deque()
+    pending_tx_waiters: list[tuple[dict, threading.Event]] = []
     ha_wake_r, ha_wake_w = socket.socketpair()
     ha_wake_r.setblocking(False)
     ha_wake_w.setblocking(False)
@@ -2725,13 +2813,36 @@ def serve_forever(
             if len(ha_cmd_q) >= _HA_CMD_QUEUE_MAX:
                 return False
             was_empty = not ha_cmd_q
-            ha_cmd_q.append(rpc)
+            ha_cmd_q.append((rpc, None))
         if was_empty:
             try:
                 ha_wake_w.send(b"\x01")
             except OSError:
                 pass
         return True
+
+    def _exec_ha_mesh_cmd_sync(rpc: dict, *, timeout_s: float = 2.5) -> dict:
+        if not _can_mesh_tx():
+            return {"ok": False, "code": -4004, "error": {"code": -4004, "message": "mesh tx unavailable"}}
+        done_ev = threading.Event()
+        result_box: dict = {}
+        with ha_cmd_lock:
+            if len(ha_cmd_q) >= _HA_CMD_QUEUE_MAX:
+                return {"ok": False, "code": -4002, "error": {"code": -4002, "message": "mesh cmd queue full"}}
+            was_empty = not ha_cmd_q
+            ha_cmd_q.append((rpc, (done_ev, result_box)))
+        if was_empty:
+            try:
+                ha_wake_w.send(b"\x01")
+            except OSError:
+                return {"ok": False, "code": -4004, "error": {"code": -4004, "message": "mesh wakeup failed"}}
+        if not done_ev.wait(timeout=timeout_s):
+            return {"ok": False, "code": -4002, "error": {"code": -4002, "message": "mesh command timeout"}}
+        return dict(result_box) if result_box else {
+            "ok": False,
+            "code": -4004,
+            "error": {"code": -4004, "message": "mesh command failed"},
+        }
 
     last_mesh_link_state: tuple[bool, bool, int] | None = None
     last_mesh_sync_key: tuple[int, int] | None = None
@@ -2751,7 +2862,9 @@ def serve_forever(
 
     def _sync_mesh_writable(*, force: bool = False) -> None:
         nonlocal last_mesh_link_state
-        srv = unihome_link.server()
+        srv = _call_unihome_link("server", unihome_link.server)
+        if srv is None:
+            return
         gen = srv.start_generation
         can_tx = _can_mesh_tx()
         cur_state = (bool(state.mesh_enabled), can_tx, gen)
@@ -2759,19 +2872,25 @@ def serve_forever(
             return
         last_mesh_link_state = cur_state
         if not state.mesh_enabled:
-            srv.clear_mesh_devices()
-            srv.set_mesh_writable(False)
+            _call_unihome_link("clear_mesh_devices", srv.clear_mesh_devices)
+            _call_unihome_link("set_mesh_writable", lambda: srv.set_mesh_writable(False))
+            state._synced_mesh_link_dids.clear()
             return
-        srv.set_mesh_writable(can_tx)
+        _call_unihome_link("set_mesh_writable", lambda: srv.set_mesh_writable(can_tx))
 
     def _maybe_sync_mesh_unihome_link(*, force: bool = False) -> None:
         nonlocal last_mesh_sync_key, last_mesh_sync_dids
         dids = state.mesh.devices_by_did
-        if not (state.mesh_enabled and dids):
-            last_mesh_sync_key = None
-            last_mesh_sync_dids.clear()
+        srv = _call_unihome_link("server", unihome_link.server)
+        if srv is None:
             return
-        gen = unihome_link.server().start_generation
+        gen = srv.start_generation
+        if not state.mesh_enabled:
+            if last_mesh_sync_dids or state._synced_mesh_link_dids or force:
+                last_mesh_sync_key = None
+                last_mesh_sync_dids.clear()
+                state._sync_mesh_unihome_link()
+            return
         key = (len(dids), gen)
         if not force and key == last_mesh_sync_key and dids.keys() == last_mesh_sync_dids:
             return
@@ -2781,8 +2900,11 @@ def serve_forever(
 
     ha_mqtt.bridge().set_mesh_command_handler(_enqueue_ha_mesh_cmd)
     ha_mqtt.bridge().reload_config()
-    unihome_link.server().set_mesh_command_handler(_enqueue_ha_mesh_cmd)
-    unihome_link.server().reload_config()
+    _call_unihome_link(
+        "set_mesh_command_handler",
+        lambda: unihome_link.server().set_mesh_command_handler(_exec_ha_mesh_cmd_sync),
+    )
+    _call_unihome_link("reload_config", lambda: unihome_link.server().reload_config())
     _sync_mesh_writable(force=True)
     if state.offline_mode and (state.enabled or state.mesh_enabled):
         state.preload_offline_state(started_mono)
@@ -3150,19 +3272,68 @@ def serve_forever(
                     pass
                 while True:
                     with ha_cmd_lock:
-                        cmd_rpc = ha_cmd_q.popleft() if ha_cmd_q else None
-                    if cmd_rpc is None:
+                        item = ha_cmd_q.popleft() if ha_cmd_q else None
+                    if item is None:
                         break
+                    cmd_rpc, waiter = item
                     if not _can_mesh_tx():
+                        if waiter is not None:
+                            done_ev, box = waiter
+                            box.update(
+                                {"ok": False, "code": -4004, "error": {"code": -4004, "message": "mesh tx unavailable"}}
+                            )
+                            done_ev.set()
                         continue
-                    reps = _guarded(
-                        "HA mesh command",
-                        state.handle_downlink,
-                        {**cmd_rpc, "_local_only": True},
-                        now,
-                        wall_ts=wall_ts,
-                    ) or ()
-                    out_msgs.extend(rep for rep in reps if isinstance(rep, dict) and "method" in rep)
+                    if waiter is None:
+                        reps = _guarded(
+                            "HA mesh command",
+                            state.handle_downlink,
+                            {**cmd_rpc, "_local_only": True},
+                            now,
+                            wall_ts=wall_ts,
+                        ) or ()
+                        out_msgs.extend(rep for rep in reps if isinstance(rep, dict) and "method" in rep)
+                    else:
+                        done_ev, box = waiter
+                        req_id = cmd_rpc.get("id")
+
+                        def _finish_waiter(payload: dict, _box=box, _ev=done_ev) -> None:
+                            if not _ev.is_set():
+                                _box.update(payload)
+                                _ev.set()
+
+                        tx_before = len(state.pending_proxy_tx)
+                        reps = _guarded(
+                            "HA mesh command",
+                            state.handle_downlink,
+                            {
+                                **cmd_rpc,
+                                "_local_only": False,
+                                "_return_local_err": True,
+                                "_on_done": _finish_waiter,
+                            },
+                            now,
+                            wall_ts=wall_ts,
+                        ) or ()
+                        out_msgs.extend(rep for rep in reps if isinstance(rep, dict) and "method" in rep)
+                        direct_rep = next(
+                            (r for r in reps if isinstance(r, dict) and r.get("id") == req_id and "method" not in r),
+                            None,
+                        )
+                        if direct_rep is not None:
+                            if len(state.pending_proxy_tx) > tx_before and "error" not in direct_rep:
+                                # Defer signaling until pending_proxy_tx is actually handed to the proxy socket.
+                                box.update(direct_rep)
+                                pending_tx_waiters.append((box, done_ev))
+                            else:
+                                _finish_waiter(direct_rep)
+                        elif not any(
+                            isinstance(e.get("msg"), dict) and e["msg"].get("id") == req_id
+                            for e in state._pending_mesh_rpcs
+                        ):
+                            _finish_waiter(
+                                {"ok": False, "code": -4004, "error": {"code": -4004, "message": "mesh command rejected"}}
+                            )
             if (now - last_cfg_check) >= _CONFIG_POLL_S or _RELOAD_EVT.is_set():
                 reloaded = _RELOAD_EVT.is_set()
                 _RELOAD_EVT.clear()
@@ -3338,11 +3509,32 @@ def serve_forever(
                     if state.pending_proxy_tx:
                         to_send = state.pending_proxy_tx[:]
                         state.pending_proxy_tx.clear()
+                        tx_ok = True
                         for off in range(0, len(to_send), 32):
                             if not _send_mesh_cli(
                                 {"op": "proxy_tx", "chunks": [c.hex() for c in to_send[off : off + 32]]}
                             ):
+                                tx_ok = False
                                 break
+                        if pending_tx_waiters:
+                            waiters = pending_tx_waiters[:]
+                            pending_tx_waiters.clear()
+                            for box, done_ev in waiters:
+                                if not tx_ok:
+                                    box.clear()
+                                    box.update(
+                                        {
+                                            "ok": False,
+                                            "code": -4004,
+                                            "error": {"code": -4004, "message": "mesh proxy send failed"},
+                                        }
+                                    )
+                                done_ev.set()
+                    elif pending_tx_waiters:
+                        waiters = pending_tx_waiters[:]
+                        pending_tx_waiters.clear()
+                        for _box, done_ev in waiters:
+                            done_ev.set()
                     if state.pending_scanner_ops:
                         ops = state.pending_scanner_ops[:]
                         state.pending_scanner_ops.clear()
@@ -3352,6 +3544,19 @@ def serve_forever(
                 else:
                     state.pending_proxy_tx.clear()
                     state.pending_scanner_ops.clear()
+                    if pending_tx_waiters:
+                        waiters = pending_tx_waiters[:]
+                        pending_tx_waiters.clear()
+                        for box, done_ev in waiters:
+                            box.clear()
+                            box.update(
+                                {
+                                    "ok": False,
+                                    "code": -4004,
+                                    "error": {"code": -4004, "message": "mesh proxy disconnected"},
+                                }
+                            )
+                            done_ev.set()
 
             if out_msgs:
                 _guarded("MIPS forward", mips_bridge.forward_outbound_rpcs, out_msgs, now, wall_ts)
@@ -3382,11 +3587,29 @@ def serve_forever(
     finally:
         state.flush_learned(time.monotonic(), force=True)
         state._save_seq_watermark(force=True)
+        if pending_tx_waiters:
+            for box, done_ev in pending_tx_waiters:
+                if not done_ev.is_set():
+                    box.clear()
+                    box.update({"ok": False, "code": -4004, "error": {"code": -4004, "message": "gateway shutting down"}})
+                    done_ev.set()
+            pending_tx_waiters.clear()
+        with ha_cmd_lock:
+            while ha_cmd_q:
+                _rpc, w = ha_cmd_q.popleft()
+                if w is not None:
+                    done_ev, box = w
+                    if not done_ev.is_set():
+                        box.update({"ok": False, "code": -4004, "error": {"code": -4004, "message": "gateway shutting down"}})
+                        done_ev.set()
         _close_sel_sock(tcp_sock)
         mips_bridge.shutdown()
         ha_mqtt.bridge().set_mesh_command_handler(None)
-        unihome_link.server().set_mesh_command_handler(None)
-        unihome_link.close()
+        _call_unihome_link(
+            "set_mesh_command_handler",
+            lambda: unihome_link.server().set_mesh_command_handler(None),
+        )
+        _call_unihome_link("close", unihome_link.close)
         with _WAKE_LOCK:
             if _ACTIVE_WAKE_W is ha_wake_w:
                 _ACTIVE_WAKE_W = None

@@ -1,8 +1,9 @@
 name: "XiaomiHub (小米中枢备网关)"
 version: "0.6.5"
 slug: "xiaomihub"
-description: "小米中枢备网关（纯原生侧车约 27MB / 完整去壳中枢约 41MB，备中枢零 qemu-arm）：主备实时同步、故障接管、BLE/Mesh 2.0 与 HA MQTT 发现"
+description: "Standby Xiaomi Central Hub, failover & local BLE/Mesh 2.0 gateway (~27 MB sidecar / ~41 MB zero-qemu-arm secondary, ESP32 proxies, MQTT & UniHome Link) · 小米中枢备网关与纯本地蓝牙/Mesh 2.0 网关"
 url: "https://github.com/elvin-li/xiaomihub"
+homeassistant: "2026.9.0"
 arch:
   - aarch64
   - armv7
@@ -16,7 +17,7 @@ host_network: true
 webui: "http://[HOST]:[PORT:18088]/identity"
 panel_icon: "mdi:router-wireless"
 map:
-  - share:rw
+  - share:ro
 options:
   lan_ip: ""
   production_host: "192.168.1.1"

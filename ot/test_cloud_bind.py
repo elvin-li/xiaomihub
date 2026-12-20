@@ -685,6 +685,53 @@ class TryBindTests(unittest.TestCase):
         self.assertEqual(self.srv.received[0]["method"], "_sync.device_bind")
         self.assertNotIn("already bound", logs.getvalue())
 
+    def test_force_bind_without_reply_never_persists_bound(self):
+        store, self.tmp = _store()
+        # Server that accepts bytes without sending any RPC confirmation.
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+
+        def _accept_and_close():
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    conn.recv(4096)
+            except OSError:
+                pass
+            finally:
+                srv.close()
+
+        thr = threading.Thread(target=_accept_and_close, daemon=True)
+        thr.start()
+        self.addCleanup(lambda: thr.join(timeout=2))
+        ok = cloud_bind.try_bind(
+            store,
+            uid=UID,
+            bind_key=BIND_KEY,
+            host="127.0.0.1",
+            port=port,
+            timeout=0.5,
+            force=True,
+        )
+        self.assertFalse(ok)
+        self.assertFalse(store.dinfo().get("bound"))
+
+    def test_send_bind_rpc_wait_reply_false_returns_pending_not_ok(self):
+        srv = _BindServer(reply=None)
+        self.addCleanup(srv.close)
+        reply = cloud_bind.send_bind_rpc(
+            {"id": 9, "method": "_sync.device_bind", "params": {}},
+            "127.0.0.1",
+            srv.port,
+            1.0,
+            wait_reply=False,
+        )
+        self.assertFalse(cloud_bind.rpc_ok(reply))
+        self.assertTrue(reply.get("pending"))
+
 
 if __name__ == "__main__":
     unittest.main()

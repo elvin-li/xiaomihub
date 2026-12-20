@@ -301,7 +301,8 @@ class BleMeshProxyCryptoTests(unittest.TestCase):
             "ctl_appkey": {"id": "0", "key": ak.hex(), "bind_id": "0"},
         }
         self.assertTrue(tx.load_ctl_info(ctl_info, seq_seed=100))
-        self.assertTrue(rx.load_ctl_info(ctl_info, seq_seed=200))
+        rx_info = dict(ctl_info, uni_address=0x0022)
+        self.assertTrue(rx.load_ctl_info(rx_info, seq_seed=200))
 
         # 1. Unsegmented Xiaomi 0x038F MIOT status round-trip via GATT Proxy SAR (MTU=23)
         access_short = bmp.OP_MIOT_STATUS + bytes([2, 1, 1])
@@ -830,12 +831,23 @@ class BleMeshControlPlaneTests(unittest.TestCase):
         # Phase A: connect -> START_REG -> dev_cert + dev_pub -> _sync.ble_mesh_device_auth
         cloud_1 = drive_scanner_ops(init_ops, 32.1)
         auth_req = [m for m in cloud_1 if m["method"] == "_sync.ble_mesh_device_auth"][0]
-        self.assertEqual(auth_req["params"]["dev_cert"], dev_cert.hex())
-        self.assertEqual(auth_req["params"]["dev_mesh_pub"], dev_pub.hex())
+        self.assertEqual(auth_req["params"]["dev_cert"], bmprov.b64url_encode(dev_cert))
+        expected_dev_info, expected_manu_id, expected_pub_tail = bmprov.split_dev_mesh_pub(dev_pub)
+        self.assertEqual(auth_req["params"]["dev_mesh_pub"], expected_pub_tail)
+        self.assertEqual(auth_req["params"]["dev_info"], expected_dev_info)
+        self.assertEqual(auth_req["params"]["manu_cert_id"], expected_manu_id)
 
         # Phase B: cloud auth reply -> server_cert (with RDT_ACK_LOST retry!) + cloud_pub + cloud_sign -> dev_sign -> _sync.ble_mesh_device_bind
         gw.handle_downlink(
-            {"id": auth_req["id"], "result": {"did": "100005555", "server_cert": server_cert.hex(), "pub": cloud_pub.hex(), "sign": cloud_sign.hex()}},
+            {
+                "id": auth_req["id"],
+                "result": {
+                    "did": "100005555",
+                    "server_cert": bmprov.b64url_encode(server_cert),
+                    "pub": bmprov.b64url_encode(cloud_pub),
+                    "sign": bmprov.b64url_encode(cloud_sign),
+                },
+            },
             now=32.5,
             wall_ts=1700000032,
         )
@@ -845,7 +857,7 @@ class BleMeshControlPlaneTests(unittest.TestCase):
         self.assertTrue(dev_stage["sent_lost_once"])
         bind_req = [m for m in cloud_2 if m["method"] == "_sync.ble_mesh_device_bind"][0]
         self.assertEqual(bind_req["params"]["did"], "100005555")
-        self.assertEqual(bind_req["params"]["sign"], dev_sign.hex())
+        self.assertEqual(bind_req["params"]["sign"], bmprov.b64url_encode(dev_sign))
 
         # Phase C: cloud bind reply -> START_BIND + encrypted 4-TLV -> device decrypts & returns CTRL_PROV_SUCCESS -> provision_done + auto-register!
         gw.handle_downlink(
@@ -1257,10 +1269,11 @@ class PreloadMeshCacheTest(unittest.TestCase):
 
             st = bg.BleGatewayState(local_did="100000001")
             st.mesh_enabled = True
+            missing_bundle = Path(td) / "offline-keys.json"
             with unittest.mock.patch.object(bg.unihome_link, "server") as mock_srv_fn:
                 srv = unittest.mock.MagicMock()
                 mock_srv_fn.return_value = srv
-                added = st.preload_mesh_cache(123.0, db_path=db)
+                added = st.preload_mesh_cache(123.0, db_path=db, bundle_path=missing_bundle)
                 self.assertEqual(added, 1)
                 self.assertIn("1049567818", st.mesh.devices_by_did)
                 self.assertIn(3169, st._mesh_rules_fetched)
@@ -1268,7 +1281,7 @@ class PreloadMeshCacheTest(unittest.TestCase):
                     did="1049567818", pdid=3169, rssi=-75, props=[],
                 )
                 # Idempotent on second call
-                self.assertEqual(st.preload_mesh_cache(124.0, db_path=db), 0)
+                self.assertEqual(st.preload_mesh_cache(124.0, db_path=db, bundle_path=missing_bundle), 0)
 
 
 class MeshProxySecurityTests(unittest.TestCase):
@@ -1304,7 +1317,10 @@ class MeshProxySecurityTests(unittest.TestCase):
         self.assertEqual(st.iv_index, 0x10)
 
         # Valid beacon within +42 advances iv_index.
-        self.assertEqual(st.ingest_proxy_chunk(make_beacon(0x15)), [{"kind": "mesh_beacon", "iv_index": 0x15}])
+        self.assertEqual(
+            st.ingest_proxy_chunk(make_beacon(0x15)),
+            [{"kind": "mesh_beacon", "iv_index": 0x15, "iv_update": False}],
+        )
         self.assertEqual(st.iv_index, 0x15)
 
     @unittest.skipUnless(_HAS_CRYPTO, "cryptography not installed")
@@ -1931,7 +1947,7 @@ class Mesh2EnhancementsAndGatewayHardeningTests(unittest.TestCase):
         auth = bmp.aes_cmac(gw.beacon_key, beacon_body)[:8]
         beacon_pdu = bytes([0x01]) + beacon_body + auth
         beacon_evts = gw.ingest_proxy_chunk(bytes([bmp.PROXY_MSG_BEACON]) + beacon_pdu)
-        self.assertEqual(beacon_evts, [{"kind": "mesh_beacon", "iv_index": next_iv}])
+        self.assertEqual(beacon_evts, [{"kind": "mesh_beacon", "iv_index": next_iv, "iv_update": False}])
         self.assertEqual(gw.iv_index, next_iv)
         self.assertEqual(gw.seq, 1)
         self.assertEqual(gw._raw_pdu_dedup, {})
@@ -2351,6 +2367,48 @@ class Mesh2EnhancementsAndGatewayHardeningTests(unittest.TestCase):
         )
         self.assertEqual((s_ops, c_rpcs), ([], []))
         self.assertEqual(mgr._active.stage, "wait_cloud_auth")
+
+
+class UniHomeLinkIntegrationFixesTest(unittest.TestCase):
+    def test_link04_sync_clears_removed_and_empty_mesh_devices(self):
+        st = bg.BleGatewayState(local_did="100000001")
+        st.mesh_enabled = True
+        st.mesh.register_device(
+            {"did": "200001", "mac": "AA:BB:CC:DD:EE:11", "pdid": 3169, "pri_address": 10, "ele_num": 1},
+            now=1.0,
+        )
+        srv = unittest.mock.MagicMock()
+        with unittest.mock.patch.object(bg.unihome_link, "server", return_value=srv):
+            st._sync_mesh_unihome_link()
+            srv.register_mesh_devices.assert_called_once_with([("200001", 3169)])
+            # Removing the only device leaves an empty dict; sync MUST remove it instead of returning early
+            st.mesh.remove_device("200001")
+            st._sync_mesh_unihome_link()
+            srv.remove_device.assert_called_once_with("200001")
+
+            # Direct delete RPC also removes from link
+            st.mesh.register_device(
+                {"did": "200002", "mac": "AA:BB:CC:DD:EE:12", "pdid": 3169, "pri_address": 11, "ele_num": 1},
+                now=2.0,
+            )
+            st.handle_downlink({"id": 7, "method": "miIO.ble_mesh_delete_dev", "params": {"did": "200002"}}, now=3.0)
+            srv.remove_device.assert_any_call("200002")
+
+            # Disabling mesh clears remaining synced devices
+            st._synced_mesh_link_dids.add("200003")
+            st.mesh_enabled = False
+            st._sync_mesh_unihome_link()
+            srv.clear_mesh_devices.assert_called_once()
+
+    def test_link15_adapter_isolates_exceptions_and_counts_errors(self):
+        before = bg.link_error_count()
+        with unittest.mock.patch.object(bg, "_link_err_log") as mock_log:
+            res = bg._call_unihome_link("boom_op", lambda: (_ for _ in ()).throw(RuntimeError("boom")), default="fallback")
+        self.assertEqual(res, "fallback")
+        self.assertEqual(bg.link_error_count(), before + 1)
+        mock_log.assert_called_once()
+        self.assertIn("op=boom_op", mock_log.call_args[0][0])
+        self.assertIn("err=RuntimeError", mock_log.call_args[0][0])
 
 
 if __name__ == "__main__":

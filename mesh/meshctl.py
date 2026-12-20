@@ -87,12 +87,17 @@ Spelling them after the subcommand is a usage error (exit 2) and probes nothing.
 _DIALS = ("detect", "join", "up")
 
 
+def _shown_port_value(value: object) -> str:
+    text = "" if value is None else str(value).strip()
+    return ascii(text[:64]) + ("..." if len(text) > 64 else "")
+
+
 def _port_arg(value: str) -> int:
     """Parse `--port` CLI argument as a TCP port in 1..65535."""
     port = _numeric_port(value)
     if port is None:
         raise argparse.ArgumentTypeError(
-            f"invalid port {value!r} (expected decimal digits, at most five)"
+            f"invalid port {_shown_port_value(value)} (expected decimal digits, at most five)"
         )
     if not 1 <= port <= 65535:
         raise argparse.ArgumentTypeError(f"port {port} out of range 1-65535")
@@ -234,7 +239,7 @@ def cmd_join(args: argparse.Namespace) -> int:
             "Ctrl-C stops the listener."
         )
         mqtt_stop = wake_loop.WakeableEvent()
-        mqtt_thread = start_mqtt_thread(mqtt_stop)
+        mqtt_thread = start_mqtt_thread(mqtt_stop, host=args.host)
         try:
             return cmd_serve(args)
         finally:
@@ -251,11 +256,18 @@ def cmd_serve(_: argparse.Namespace) -> int:
     return serve_main([])
 
 
-def cmd_mqtt(_: argparse.Namespace) -> int:
-    """Run WHC MQTT 3.1.1 TLS client."""
+def cmd_mqtt(args: argparse.Namespace) -> int:
+    """Run WHC MQTT 3.1.1 TLS client with resolved `--host` / `--port`."""
     from mesh.mqtt_whc import main as mqtt_main
 
-    return mqtt_main([])
+    mqtt_argv: list[str] = []
+    host = getattr(args, "host", "")
+    port = getattr(args, "port", 0)
+    if host:
+        mqtt_argv.extend(["--host", str(host)])
+    if port:
+        mqtt_argv.extend(["--port", str(port)])
+    return mqtt_main(mqtt_argv)
 
 
 def cmd_cap(_: argparse.Namespace) -> int:
@@ -338,8 +350,8 @@ def cmd_up(args: argparse.Namespace) -> int:
     )
     tbus_thread.start()
     _stderr_print(f"up: tbus netapi on {server.bind_host}:{server.port}")
-    mqtt_thread = start_mqtt_thread(stop)
-    apinfo_thread = start_apinfo_thread(stop)
+    mqtt_thread = start_mqtt_thread(stop, host=args.host)
+    apinfo_thread = start_apinfo_thread(stop, host=args.host)
     threads = (tbus_thread, mqtt_thread, apinfo_thread)
 
     if not getattr(args, "join", False):
@@ -578,7 +590,8 @@ def main(argv: list[str] | None = None) -> int:
         help="WHC MQTT 3.1.1 TLS client (production.host:8883)",
         description=(
             "WHC MQTT 3.1.1 TLS client. Port 8883, not cab_meshd and not "
-            "central-hub 18883. TLS is CERT_NONE/@SECLEVEL=0 like cab_meshd."
+            "central-hub 18883. TLS verifies cert and hostname by default "
+            "(custom CA via XH_MQTT_CA_FILE; insecure opt-in via XH_MQTT_TLS_INSECURE=1)."
         ),
         epilog=(
             "Creds: XH_MQTT_USER / XH_MQTT_SECRET or handshake profile "
@@ -592,9 +605,16 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     args = p.parse_args(argv)
-    dials = args.cmd in _DIALS
-    args.host = _resolve_host(p, args.host, dials)
-    args.port = _resolve_port(p, args.port, dials)
+    if args.cmd == "mqtt":
+        args.host = _resolve_host(p, args.host, True)
+        if args.port is None:
+            from mesh.mqtt_whc import WHC_MQTT_PORT
+
+            args.port = WHC_MQTT_PORT
+    else:
+        dials = args.cmd in _DIALS
+        args.host = _resolve_host(p, args.host, dials)
+        args.port = _resolve_port(p, args.port, dials)
     handlers = {
         "backends": cmd_backends,
         "detect": cmd_detect,

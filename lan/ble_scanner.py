@@ -460,21 +460,103 @@ class _StatusGate:
         return self._frames
 
 
-async def _get_or_wake(queue: "asyncio.Queue", wake: asyncio.Event):
+class _AsyncWakeGate:
+    """Monotonic lock-guarded wake gate preventing clear/check lost wakeups."""
+
+    __slots__ = ("_lock", "_seq", "event")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._seq = 0
+        self.event = asyncio.Event()
+
+    def snapshot(self) -> int:
+        with self._lock:
+            return self._seq
+
+    def set(self) -> None:
+        with self._lock:
+            self._seq += 1
+        self.event.set()
+
+    def prepare_wait(self, seen_seq: int) -> bool:
+        """Clear event if no wakeup occurred since `seen_seq`; return True if ready to wait."""
+        with self._lock:
+            if self._seq != seen_seq:
+                return False
+            self.event.clear()
+            return True
+
+
+class _ThreadWakeGate:
+    """Thread-safe monotonic wake gate for `serve_forever` idling."""
+
+    __slots__ = ("_lock", "_seq", "event")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._seq = 0
+        self.event = threading.Event()
+
+    def snapshot(self) -> int:
+        with self._lock:
+            return self._seq
+
+    def set(self) -> None:
+        with self._lock:
+            self._seq += 1
+            self.event.set()
+
+    def wait_if_unchanged(self, seen_seq: int, timeout_s: float) -> bool:
+        with self._lock:
+            if self._seq != seen_seq:
+                return True
+            self.event.clear()
+        return self.event.wait(timeout_s)
+
+
+async def _get_or_wake(
+    queue: "asyncio.Queue",
+    wake: asyncio.Event,
+    *,
+    wake_lock: threading.Lock | threading.RLock | None = None,
+    get_seq=None,
+    should_wake=None,
+):
     """Return the next item of `queue`, or None when `wake` is set first (no timeout, no polling).
 
-    `wake` is cleared on entry: the caller has just evaluated its loop condition
-    with no await in between, so a change that set it earlier is already seen.
+    When `wake_lock`/`get_seq`/`should_wake` are provided, a monotonic sequence
+    check prevents lost wakeups between event clearing and queue inspection, and
+    returns None immediately if the session has already been disabled.
     """
-    wake.clear()
+    if should_wake is not None and should_wake():
+        return None
+    if wake_lock is not None and get_seq is not None:
+        with wake_lock:
+            seq: int | None = get_seq()
+            wake.clear()
+    else:
+        seq = None
+        wake.clear()
     try:
-        return queue.get_nowait()
+        item = queue.get_nowait()
+        if should_wake is not None and should_wake():
+            return None
+        return item
     except asyncio.QueueEmpty:
         pass
+    if should_wake is not None and should_wake():
+        return None
+    if wake_lock is not None and get_seq is not None and seq is not None:
+        with wake_lock:
+            if get_seq() != seq or wake.is_set():
+                return None
     getter = asyncio.ensure_future(queue.get())
     waker = asyncio.ensure_future(wake.wait())
     try:
         await asyncio.wait({getter, waker}, return_when=asyncio.FIRST_COMPLETED)
+        if should_wake is not None and should_wake() and not getter.done():
+            return None
         return getter.result() if getter.done() else None
     finally:
         for task in (getter, waker):
@@ -596,9 +678,15 @@ async def _scan_once_with_sock(
     # One Event per open GATT session (Proxy tx loop, provisioning relay), signaled whenever gateway
     # link, provisioning, or config state changes so sessions can wait cleanly on their queue.
     mesh_wake: set[asyncio.Event] = set()
-    proxy_ready_ev = asyncio.Event()
-    bridge_wake_ev = asyncio.Event()
-    cfg_wake_ev = asyncio.Event()
+    active_sessions: set[str] = set()
+    wake_lock = threading.RLock()
+    wake_seq = [0]
+    proxy_ready_gate = _AsyncWakeGate()
+    bridge_wake_gate = _AsyncWakeGate()
+    cfg_wake_gate = _AsyncWakeGate()
+    proxy_ready_ev = proxy_ready_gate.event
+    bridge_wake_ev = bridge_wake_gate.event
+    cfg_wake_ev = cfg_wake_gate.event
     loop = asyncio.get_running_loop()
 
     def _rx_put(msg: dict[str, object]) -> bool:
@@ -608,15 +696,25 @@ async def _scan_once_with_sock(
         except asyncio.QueueFull:
             return False
 
+    def _bump_wake_seq() -> int:
+        with wake_lock:
+            wake_seq[0] += 1
+            return wake_seq[0]
+
+    def _read_wake_seq() -> int:
+        with wake_lock:
+            return wake_seq[0]
+
     def _wake_sessions() -> None:
-        proxy_ready_ev.set()
-        bridge_wake_ev.set()
+        _bump_wake_seq()
+        proxy_ready_gate.set()
+        bridge_wake_gate.set()
         for ev in list(mesh_wake):
             ev.set()
 
     def _wake_loop_all() -> None:
         _wake_sessions()
-        cfg_wake_ev.set()
+        cfg_wake_gate.set()
 
     def _wake_from_thread() -> None:
         with contextlib.suppress(RuntimeError):
@@ -721,7 +819,7 @@ async def _scan_once_with_sock(
                 else:
                     proxies[pkey] = (dev_ref, dev_name, rval, now)
                 if is_new:
-                    proxy_ready_ev.set()
+                    proxy_ready_gate.set()
             else:
                 nid_hex = psvc[1:9].hex()
                 mismatches = mesh_state["mismatched_network_ids"]
@@ -823,12 +921,12 @@ async def _scan_once_with_sock(
         """Maintain loopback TCP :15434 session with `ot/ble_gateway.py` ONLY when Mesh 2.0 is ON."""
         while not stop.is_set() and (cfg["enabled"] or cfg["mesh_enabled"]):
             if not cfg["mesh_enabled"]:
+                b_seq = bridge_wake_gate.snapshot()
                 mesh_state["gw_enabled"] = False
                 mesh_state["net_id"] = b""
                 proxies.clear()
                 _wake_sessions()
-                bridge_wake_ev.clear()
-                if not stop.is_set() and not cfg["mesh_enabled"]:
+                if not stop.is_set() and not cfg["mesh_enabled"] and bridge_wake_gate.prepare_wait(b_seq):
                     with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
                         await asyncio.wait_for(bridge_wake_ev.wait(), timeout=30.0)
                 continue
@@ -949,8 +1047,8 @@ async def _scan_once_with_sock(
                     except asyncio.CancelledError:
                         pass
             except Exception:
-                bridge_wake_ev.clear()
-                if not stop.is_set():
+                b_seq = bridge_wake_gate.snapshot()
+                if not stop.is_set() and bridge_wake_gate.prepare_wait(b_seq):
                     with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
                         await asyncio.wait_for(bridge_wake_ev.wait(), timeout=2.0)
             finally:
@@ -997,11 +1095,15 @@ async def _scan_once_with_sock(
     async def _gatt_proxy_task() -> None:
         """Connect to one verified `0x1828` GATT Proxy node ONLY while `mesh_enabled=True`."""
         while not stop.is_set() and (cfg["enabled"] or cfg["mesh_enabled"]):
+            p_seq = proxy_ready_gate.snapshot()
             if not (cfg["mesh_enabled"] and mesh_state["gw_enabled"] and mesh_state["net_id"]):
                 mesh_state["connected"] = False
                 mesh_state["proxy_rssi"] = 0
-                proxy_ready_ev.clear()
-                if not stop.is_set() and not (cfg["mesh_enabled"] and mesh_state["gw_enabled"] and mesh_state["net_id"]):
+                if (
+                    not stop.is_set()
+                    and not (cfg["mesh_enabled"] and mesh_state["gw_enabled"] and mesh_state["net_id"])
+                    and proxy_ready_gate.prepare_wait(p_seq)
+                ):
                     with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
                         await asyncio.wait_for(proxy_ready_ev.wait(), timeout=30.0)
                 continue
@@ -1016,10 +1118,9 @@ async def _scan_once_with_sock(
             )
             if picked is None:
                 _emit_proxy_state(False, len(proxies), 0, None, "")
-                proxy_ready_ev.clear()
                 next_cd = [exp - now for exp in proxy_cooldown.values() if exp > now]
                 idle_wait = max(0.5, min(30.0, min(next_cd))) if next_cd else 30.0
-                if not stop.is_set():
+                if not stop.is_set() and proxy_ready_gate.prepare_wait(p_seq):
                     with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
                         await asyncio.wait_for(proxy_ready_ev.wait(), timeout=idle_wait)
                 continue
@@ -1028,13 +1129,23 @@ async def _scan_once_with_sock(
             disconnected = asyncio.Event()
             tx_wake = asyncio.Event()
             mesh_wake.add(tx_wake)
+            active_sessions.add("proxy")
 
             def _on_disc(_client, ev: asyncio.Event = disconnected, wk: asyncio.Event = tx_wake) -> None:
+                _bump_wake_seq()
                 ev.set()
                 wk.set()
 
             def _on_notify(_sender, data: bytes | bytearray) -> None:
                 _rx_put({"op": "proxy_rx", "chunk": data.hex()})
+
+            def _proxy_should_stop(ev: asyncio.Event = disconnected) -> bool:
+                return bool(
+                    stop.is_set()
+                    or ev.is_set()
+                    or not cfg["mesh_enabled"]
+                    or not mesh_state["gw_enabled"]
+                )
 
             try:
                 _proxy_try_log(f"Mesh 2.0 connecting verified 0x1828 GATT Proxy (rssi={prssi}, candidates={len(proxies)})")
@@ -1051,13 +1162,14 @@ async def _scan_once_with_sock(
                         dev,
                         on_connected=_esp_on_conn,
                         on_notify=lambda raw, cb=_on_notify: cb(None, raw),
-                        get_tx_chunks=lambda wk=tx_wake: _get_or_wake(tx_queue, wk),
-                        should_stop=lambda: bool(
-                            stop.is_set()
-                            or not cfg["mesh_enabled"]
-                            or not mesh_state["gw_enabled"]
-                            or not _want_esphome(cfg)
+                        get_tx_chunks=lambda wk=tx_wake, sw=_proxy_should_stop: _get_or_wake(
+                            tx_queue,
+                            wk,
+                            wake_lock=wake_lock,
+                            get_seq=_read_wake_seq,
+                            should_wake=lambda: sw() or not _want_esphome(cfg),
                         ),
+                        should_stop=lambda: bool(_proxy_should_stop() or not _want_esphome(cfg)),
                     )
                     if end_reason not in ("closed", "cancelled"):
                         raise RuntimeError(end_reason)
@@ -1081,13 +1193,14 @@ async def _scan_once_with_sock(
                         _note_recovered("proxy", "Mesh 2.0 GATT Proxy")
                         mesh_state["error"] = ""
                         _emit_proxy_state(True, len(proxies), prssi, mtu, "")
-                        while (
-                            not stop.is_set()
-                            and not disconnected.is_set()
-                            and cfg["mesh_enabled"]
-                            and mesh_state["gw_enabled"]
-                        ):
-                            chunks = await _get_or_wake(tx_queue, tx_wake)
+                        while not _proxy_should_stop():
+                            chunks = await _get_or_wake(
+                                tx_queue,
+                                tx_wake,
+                                wake_lock=wake_lock,
+                                get_seq=_read_wake_seq,
+                                should_wake=_proxy_should_stop,
+                            )
                             if chunks is None:
                                 continue
                             for c in chunks:
@@ -1107,16 +1220,17 @@ async def _scan_once_with_sock(
                         proxy_cooldown.pop(next(iter(proxy_cooldown)), None)
                 proxy_cooldown[_pkey] = now_cd + max(15.0, float(mesh_state["reconnect_s"]))  # type: ignore[arg-type]
             finally:
+                active_sessions.discard("proxy")
                 mesh_wake.discard(tx_wake)
                 mesh_state["connected"] = False
                 _emit_proxy_state(False, len(proxies), 0, None, str(mesh_state["error"] or ""))
 
             if cfg["mesh_enabled"] and not stop.is_set():
+                w_seq = proxy_ready_gate.snapshot()
                 now_w = time.monotonic()
                 has_other = any(proxy_cooldown.get(k, 0.0) <= now_w for k in proxies)
                 wait_s = 1 if has_other else max(5, int(mesh_state["reconnect_s"]))  # type: ignore[arg-type]
-                proxy_ready_ev.clear()
-                if not stop.is_set() and cfg["mesh_enabled"]:
+                if not stop.is_set() and cfg["mesh_enabled"] and proxy_ready_gate.prepare_wait(w_seq):
                     with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
                         await asyncio.wait_for(proxy_ready_ev.wait(), timeout=float(wait_s))
 
@@ -1143,10 +1257,21 @@ async def _scan_once_with_sock(
             disc_evt = asyncio.Event()
             prov_wake = asyncio.Event()
             mesh_wake.add(prov_wake)
+            active_sessions.add("prov")
 
             def _on_prov_disc(_client, ev: asyncio.Event = disc_evt, wk: asyncio.Event = prov_wake) -> None:
+                _bump_wake_seq()
                 ev.set()
                 wk.set()
+
+            def _prov_should_stop(ev: asyncio.Event = disc_evt) -> bool:
+                return bool(
+                    stop.is_set()
+                    or ev.is_set()
+                    or not cfg["mesh_enabled"]
+                    or not cfg.get("mesh_prov_enabled")
+                    or not mesh_state["prov_enabled"]
+                )
 
             def _make_notify_cb(cname: str):
                 def _cb(_sender, data: bytearray) -> None:
@@ -1166,13 +1291,14 @@ async def _scan_once_with_sock(
                         dev,
                         on_connected=_esp_prov_conn,
                         on_notify=lambda cname, raw, mk=_make_notify_cb: mk(cname)(None, bytearray(raw)),
-                        next_cmd=lambda wk=prov_wake: _get_or_wake(prov_cmd_queue, wk),
-                        should_stop=lambda: bool(
-                            stop.is_set()
-                            or not cfg["mesh_enabled"]
-                            or not cfg.get("mesh_prov_enabled")
-                            or not mesh_state["prov_enabled"]
+                        next_cmd=lambda wk=prov_wake, sw=_prov_should_stop: _get_or_wake(
+                            prov_cmd_queue,
+                            wk,
+                            wake_lock=wake_lock,
+                            get_seq=_read_wake_seq,
+                            should_wake=sw,
                         ),
+                        should_stop=_prov_should_stop,
                     )
                     if end_reason not in ("closed", "cancelled"):
                         raise RuntimeError(end_reason)
@@ -1187,14 +1313,14 @@ async def _scan_once_with_sock(
                         await client.start_notify(PROV_CHAR_SECURE_AUTH_UUID, _make_notify_cb("secure_auth"))
                         _note_recovered("prov", "Mesh provision GATT target")
                         _rx_put({"op": "prov_connected", "ok": True, "mtu": mtu, "version": ver_str, "error": ""})
-                        while (
-                            not stop.is_set()
-                            and not disc_evt.is_set()
-                            and cfg["mesh_enabled"]
-                            and cfg.get("mesh_prov_enabled")
-                            and mesh_state["prov_enabled"]
-                        ):
-                            op_msg = await _get_or_wake(prov_cmd_queue, prov_wake)
+                        while not _prov_should_stop():
+                            op_msg = await _get_or_wake(
+                                prov_cmd_queue,
+                                prov_wake,
+                                wake_lock=wake_lock,
+                                get_seq=_read_wake_seq,
+                                should_wake=_prov_should_stop,
+                            )
                             if op_msg is None:
                                 continue
                             sub_op = str(op_msg.get("op") or "")
@@ -1223,6 +1349,7 @@ async def _scan_once_with_sock(
             else:
                 _rx_put({"op": "prov_disconnected", "reason": "closed"})
             finally:
+                active_sessions.discard("prov")
                 mesh_wake.discard(prov_wake)
 
     mesh_tasks: list[asyncio.Task] = []
@@ -1237,9 +1364,11 @@ async def _scan_once_with_sock(
                 ]
             )
         elif not want and mesh_tasks:
-            for mt in mesh_tasks:
+            _wake_sessions()
+            old_tasks = list(mesh_tasks)
+            for mt in old_tasks:
                 mt.cancel()
-            results = await asyncio.gather(*mesh_tasks, return_exceptions=True)
+            results = await asyncio.gather(*old_tasks, return_exceptions=True)
             for res in results:
                 if isinstance(res, BaseException) and not isinstance(res, asyncio.CancelledError):
                     raise res
@@ -1250,6 +1379,17 @@ async def _scan_once_with_sock(
             mesh_state["net_id"] = b""
             mesh_state["proxy_rssi"] = 0
             proxies.clear()
+            fe95_devices.clear()
+            for ev in list(mesh_wake):
+                ev.set()
+            mesh_wake.clear()
+            for q in (tx_queue, rx_queue, prov_cmd_queue):
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    while not q.empty():
+                        q.get_nowait()
+            if active_sessions or any(not t.done() for t in old_tasks):
+                log(f"warning: clearing lingering BLE mesh session state ({sorted(active_sessions)})")
+                active_sessions.clear()
 
     scanner_ref = None
     try:
@@ -1273,8 +1413,8 @@ async def _scan_once_with_sock(
             next_gc = time.monotonic() + 300.0
             while not stop.is_set():
                 cfg_poll_s = _CONFIG_POLL_S
-                cfg_wake_ev.clear()
-                if not stop.is_set():
+                c_seq = cfg_wake_gate.snapshot()
+                if not stop.is_set() and cfg_wake_gate.prepare_wait(c_seq):
                     await _wait_event_or_sleep(cfg_wake_ev, cfg_poll_s)
                 if stop.is_set():
                     break
@@ -1377,28 +1517,28 @@ def serve_forever(stop: threading.Event | None = None) -> int:
     idle_logged = False
     missing_logged = False
     bleak_ok = _has_bleak()
-    wake_ev = threading.Event()
-    unbind_stop = wake_loop.bind_stop_wake(evt, wake_ev.set, name="ble-serve-stop")
+    idle_gate = _ThreadWakeGate()
+    unbind_stop = wake_loop.bind_stop_wake(evt, idle_gate.set, name="ble-serve-stop")
     add_cfg_listener = getattr(ble_config, "add_change_listener", None)
-    unsub_cfg = add_cfg_listener(wake_ev.set) if callable(add_cfg_listener) else None
+    unsub_cfg = add_cfg_listener(idle_gate.set) if callable(add_cfg_listener) else None
 
-    def _wait_idle(timeout_s: float) -> None:
-        wake_ev.clear()
+    def _wait_idle(seen_seq: int, timeout_s: float) -> None:
         if not evt.is_set():
             if callable(unsub_cfg):
-                wake_ev.wait(timeout_s)
+                idle_gate.wait_if_unchanged(seen_seq, timeout_s)
             else:
                 evt.wait(timeout_s)
 
     try:
         while not evt.is_set():
+            idle_seq = idle_gate.snapshot()
             cfg = ble_config.load_config()
             if not (cfg["enabled"] or cfg["mesh_enabled"]):
                 if not idle_logged:
                     _write_stopped(bleak_ok)
                     log("disabled via :18088 config; scanner idling")
                     idle_logged = True
-                _wait_idle(_CONFIG_POLL_S)
+                _wait_idle(idle_seq, _CONFIG_POLL_S)
                 continue
 
             want_local = bool(cfg.get("local_ble_enabled", True))
@@ -1408,7 +1548,7 @@ def serve_forever(stop: threading.Event | None = None) -> int:
                     _write_stopped(bleak_ok)
                     log("local BLE and ESPHome proxies disabled via :18088; scanner idling")
                     idle_logged = True
-                _wait_idle(_CONFIG_POLL_S)
+                _wait_idle(idle_seq, _CONFIG_POLL_S)
                 continue
 
             idle_logged = False
@@ -1417,7 +1557,7 @@ def serve_forever(stop: threading.Event | None = None) -> int:
                     _write_stopped(False, "bleak not installed on host (pip3 install bleak)")
                     log("bleak not installed; BLE scanner idling (install bleak to enable)")
                     missing_logged = True
-                _wait_idle(_RETRY_SLEEP_S)
+                _wait_idle(idle_seq, _RETRY_SLEEP_S)
                 continue
 
             missing_logged = False
@@ -1427,7 +1567,7 @@ def serve_forever(stop: threading.Event | None = None) -> int:
                 err_msg = f"{type(exc).__name__}: {exc}"[:160]
                 _write_stopped(bleak_ok, err_msg)
                 log(f"scanner error: {err_msg}; retrying in {_RETRY_SLEEP_S:.0f}s")
-                _wait_idle(_RETRY_SLEEP_S)
+                _wait_idle(idle_seq, _RETRY_SLEEP_S)
     finally:
         unbind_stop()
         if callable(unsub_cfg):

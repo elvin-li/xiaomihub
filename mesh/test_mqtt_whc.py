@@ -11,6 +11,7 @@ import json
 import os
 import selectors
 import socket
+import ssl
 import struct
 import threading
 import time
@@ -910,45 +911,75 @@ class SocketpairSessionTests(unittest.TestCase):
 
 
 class ReadEthSpeedTests(unittest.TestCase):
+    def _reset_cache(self):
+        import mesh.mqtt_whc as mw
+
+        mw._ETH_SPEED_CACHE = ("", -999.0, "")
+
     def test_fallback_when_sysfs_missing(self):
-        with patch.dict(os.environ, {"XH_ETH_SPEED_IFACE": "nonexistent0"}, clear=False):
-            self.assertEqual(_read_eth_speed(), _DEFAULT_ETH_LINK_RATE)
+        self._reset_cache()
+        with TemporaryDirectory() as td:
+            with patch("mesh.mqtt_whc._SYSFS_NET_DIR", Path(td)):
+                with patch.dict(os.environ, {"XH_ETH_SPEED_IFACE": "nonexistent0"}, clear=False):
+                    self.assertEqual(_read_eth_speed(), _DEFAULT_ETH_LINK_RATE)
 
     def test_reads_real_speed_from_sysfs(self):
+        self._reset_cache()
         with TemporaryDirectory() as td:
-            speed_file = Path(td) / "speed"
-            speed_file.write_text("2500\n", encoding="utf-8")
-            with patch("mesh.mqtt_whc.Path") as mock_path:
-                mock_path.return_value = speed_file
+            iface_dir = Path(td) / "eth0"
+            iface_dir.mkdir()
+            (iface_dir / "speed").write_text("2500\n", encoding="utf-8")
+            with patch("mesh.mqtt_whc._SYSFS_NET_DIR", Path(td)):
                 with patch.dict(os.environ, {"XH_ETH_SPEED_IFACE": "eth0"}, clear=False):
                     self.assertEqual(_read_eth_speed(), "2500")
 
     def test_reads_1g_speed(self):
+        self._reset_cache()
         with TemporaryDirectory() as td:
-            speed_file = Path(td) / "speed"
-            speed_file.write_text("1000\n", encoding="utf-8")
-            with patch("mesh.mqtt_whc.Path") as mock_path:
-                mock_path.return_value = speed_file
+            iface_dir = Path(td) / "eth0"
+            iface_dir.mkdir()
+            (iface_dir / "speed").write_text("1000\n", encoding="utf-8")
+            with patch("mesh.mqtt_whc._SYSFS_NET_DIR", Path(td)):
                 with patch.dict(os.environ, {"XH_ETH_SPEED_IFACE": "eth0"}, clear=False):
                     self.assertEqual(_read_eth_speed(), "1000")
 
     def test_invalid_content_falls_back(self):
+        self._reset_cache()
         with TemporaryDirectory() as td:
-            speed_file = Path(td) / "speed"
-            speed_file.write_text("garbage\n", encoding="utf-8")
-            with patch("mesh.mqtt_whc.Path") as mock_path:
-                mock_path.return_value = speed_file
+            iface_dir = Path(td) / "eth0"
+            iface_dir.mkdir()
+            (iface_dir / "speed").write_text("garbage\n", encoding="utf-8")
+            with patch("mesh.mqtt_whc._SYSFS_NET_DIR", Path(td)):
                 with patch.dict(os.environ, {"XH_ETH_SPEED_IFACE": "eth0"}, clear=False):
                     self.assertEqual(_read_eth_speed(), _DEFAULT_ETH_LINK_RATE)
 
     def test_negative_speed_falls_back(self):
+        self._reset_cache()
         with TemporaryDirectory() as td:
-            speed_file = Path(td) / "speed"
-            speed_file.write_text("-1\n", encoding="utf-8")
-            with patch("mesh.mqtt_whc.Path") as mock_path:
-                mock_path.return_value = speed_file
+            iface_dir = Path(td) / "eth0"
+            iface_dir.mkdir()
+            (iface_dir / "speed").write_text("-1\n", encoding="utf-8")
+            with patch("mesh.mqtt_whc._SYSFS_NET_DIR", Path(td)):
                 with patch.dict(os.environ, {"XH_ETH_SPEED_IFACE": "eth0"}, clear=False):
                     self.assertEqual(_read_eth_speed(), _DEFAULT_ETH_LINK_RATE)
+
+    def test_sysfs_cache_hit_and_expiry(self):
+        self._reset_cache()
+        clock = [1000.0]
+        with TemporaryDirectory() as td:
+            iface_dir = Path(td) / "eth0"
+            iface_dir.mkdir()
+            speed_file = iface_dir / "speed"
+            speed_file.write_text("1000\n", encoding="utf-8")
+            with patch("mesh.mqtt_whc._SYSFS_NET_DIR", Path(td)):
+                with patch("mesh.mqtt_whc.time.monotonic", side_effect=lambda: clock[0]):
+                    with patch.dict(os.environ, {"XH_ETH_SPEED_IFACE": "eth0"}, clear=False):
+                        self.assertEqual(_read_eth_speed(), "1000")
+                        speed_file.write_text("2500\n", encoding="utf-8")
+                        clock[0] += 30.0
+                        self.assertEqual(_read_eth_speed(), "1000")  # cache hit
+                        clock[0] += 31.0
+                        self.assertEqual(_read_eth_speed(), "2500")  # expired & re-read
 
 
 class HelpTests(unittest.TestCase):
@@ -972,7 +1003,7 @@ class ApinfoFromMainTests(unittest.TestCase):
             captured["session_stop"] = stop
             return 0
 
-        def fake_apinfo(stop):
+        def fake_apinfo(stop, **_kw):
             captured["apinfo_stop"] = stop
             return MagicMock()
 
@@ -1272,6 +1303,107 @@ class Lane4HardeningTests(unittest.TestCase):
         self.assertNotIn("err", result)
         self.assertEqual(result.get("rc"), 0)
         self.assertLess(elapsed, 0.5)
+
+
+class MqttAuditHardeningTests(unittest.TestCase):
+    def test_tls_defaults_to_cert_required_and_check_hostname(self):
+        from mesh.mqtt_whc import mqtt_tls_context
+
+        with patch.dict(os.environ, {"XH_MQTT_TLS_INSECURE": "", "XH_MQTT_CA_FILE": ""}, clear=False):
+            ctx = mqtt_tls_context()
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(ctx.check_hostname)
+
+    def test_tls_insecure_requires_opt_in_and_warns(self):
+        from mesh.mqtt_whc import mqtt_tls_context
+
+        err = io.StringIO()
+        with redirect_stderr(err):
+            ctx = mqtt_tls_context(insecure=True)
+        self.assertEqual(ctx.verify_mode, ssl.CERT_NONE)
+        self.assertFalse(ctx.check_hostname)
+        self.assertIn("WARNING", err.getvalue())
+        self.assertIn("DISABLED", err.getvalue())
+
+    def test_tls_missing_ca_file_raises(self):
+        from mesh.mqtt_whc import mqtt_tls_context
+
+        with self.assertRaisesRegex(RuntimeError, "CA file not found"):
+            mqtt_tls_context(ca_file="/nonexistent/ca-bundle.pem")
+
+    def test_ipv6_connect_url_and_topic_host_formatting(self):
+        from mesh.mqtt_whc import format_connect_host, format_topic_host, format_url_host
+
+        for raw in ("[fd00::1]", "fd00::1", "fd00:0000::1"):
+            with self.subTest(raw=raw):
+                self.assertEqual(format_connect_host(raw), "fd00::1")
+                self.assertEqual(format_url_host(raw), "[fd00::1]")
+                self.assertEqual(format_topic_host(raw), "fd00::1")
+                self.assertEqual(publish_topics(cap_host=raw)[0], "CAP/fd00::1")
+
+        ident_v6 = NetapiIdentity(
+            wanmac=FALLBACK_MAC, ip="[fd00:0::2]", devid=TEST_DEVID, locale="test"
+        )
+        self.assertEqual(re_identity_topic(ident_v6), "RE/fd00::2")
+
+    def test_absent_mac_generates_unique_client_ids(self):
+        ids = {client_id_from_mac("") for _ in range(5)}
+        self.assertEqual(len(ids), 5)
+        for cid in ids:
+            self.assertTrue(cid.startswith("xq_re_rnd_"))
+            self.assertNotEqual(cid, "xq_re_02000000000a")
+
+    def test_stop_aborts_blocking_handshake_read(self):
+        from net import wake_loop
+
+        client, broker = socket.socketpair()
+        self.addCleanup(client.close)
+        self.addCleanup(broker.close)
+        stop = wake_loop.WakeableEvent()
+        result: dict = {}
+
+        def run():
+            try:
+                result["rc"] = run_session(
+                    client, (FAKE_USER, FAKE_SECRET), TEST_IDENT, stop, cap_host="192.0.2.1", sn=""
+                )
+            except BaseException as exc:
+                result["err"] = exc
+
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        # Wait until CONNECT arrives, then never reply CONNACK and trigger stop.
+        read_packet(broker)
+        t0 = time.monotonic()
+        stop.set()
+        t.join(1.5)
+        elapsed = time.monotonic() - t0
+        self.assertFalse(t.is_alive())
+        self.assertLess(elapsed, 0.5)
+        self.assertEqual(result.get("rc"), 0)
+
+    def test_open_connection_bounds_hung_dns_without_dialling(self):
+        unblock = threading.Event()
+        self.addCleanup(unblock.set)
+
+        def hung_lookup(*_a, **_k):
+            unblock.wait(5.0)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.51.100.7", 8883))]
+
+        t0 = time.monotonic()
+        with patch("mesh.mqtt_whc.lanplane.open_gate", return_value=True):
+            with patch("mesh.mqtt_whc.offline_mode", return_value=False):
+                with patch("mesh.backends.xiaomi_cab.socket.getaddrinfo", side_effect=hung_lookup):
+                    with patch("mesh.mqtt_whc.socket.create_connection", side_effect=_no_network) as conn:
+                        with self.assertRaises(TimeoutError):
+                            open_connection(
+                                creds=(FAKE_USER, FAKE_SECRET),
+                                host="slow.invalid",
+                                port=8883,
+                                timeout=0.15,
+                            )
+        self.assertLess(time.monotonic() - t0, 1.0)
+        conn.assert_not_called()
 
 
 if __name__ == "__main__":

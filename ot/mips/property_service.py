@@ -17,9 +17,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 from dataclasses import dataclass
-import errno
 import hashlib
-import json
 import mmap
 import os
 from pathlib import Path
@@ -27,7 +25,6 @@ import platform
 import re
 import selectors
 import socket
-import stat
 import struct
 import subprocess
 import sys
@@ -981,6 +978,23 @@ def migrate_legacy_persist_db(
     return False
 
 
+_DEFAULT_SOCK_MODE = 0o600
+_SO_PEERCRED_STRUCT = struct.Struct("3i")
+
+
+def _get_peer_uid(sock: socket.socket) -> tuple[bool, int | None]:
+    """Return ``(supported, uid)`` for an ``AF_UNIX`` peer socket via ``SO_PEERCRED``."""
+    so_peercred = getattr(socket, "SO_PEERCRED", None)
+    if so_peercred is None or sock.family != socket.AF_UNIX:
+        return False, None
+    try:
+        raw = sock.getsockopt(socket.SOL_SOCKET, so_peercred, _SO_PEERCRED_STRUCT.size)
+        _pid, uid, _gid = _SO_PEERCRED_STRUCT.unpack(raw)
+        return True, int(uid)
+    except (OSError, struct.error):
+        return True, None
+
+
 class MipsPropertyService:
     """Native property server driven by a non-blocking `selectors` + `WakePipe` loop."""
 
@@ -990,9 +1004,15 @@ class MipsPropertyService:
         "abi",
         "area",
         "sock_file",
+        "_sock_mode",
+        "_allowed_uids",
         "_lock",
+        "_persist_write_lock",
         "_persist_map",
         "_persist_loaded",
+        "_persist_rev",
+        "_persist_flushed_rev",
+        "_persist_dirty",
         "_wake",
         "_srv",
         "_stop_evt",
@@ -1004,6 +1024,8 @@ class MipsPropertyService:
         rootfs: Path | str,
         data_dir: Path | str,
         abi: PropertyAbiSpec | None = None,
+        sock_mode: int = _DEFAULT_SOCK_MODE,
+        allowed_uids: frozenset[int] | set[int] | None = None,
     ) -> None:
         self.rootfs = Path(rootfs)
         self.data_dir = Path(data_dir)
@@ -1013,12 +1035,36 @@ class MipsPropertyService:
         if sock_file is None:
             raise ValueError(f"unsafe sock_path: {self.abi.sock_path!r}")
         self.sock_file = sock_file
+        self._sock_mode = int(sock_mode) & 0o660
+        if allowed_uids is None:
+            self._allowed_uids: frozenset[int] = frozenset({os.geteuid(), 0})
+        else:
+            self._allowed_uids = frozenset(int(u) for u in allowed_uids)
         self._lock = threading.Lock()
+        self._persist_write_lock = threading.Lock()
         self._persist_map: dict[str, str] = {}
         self._persist_loaded = False
+        self._persist_rev = 0
+        self._persist_flushed_rev = 0
+        self._persist_dirty = False
         self._wake: wake_loop.WakePipe | None = None
         self._srv: socket.socket | None = None
         self._stop_evt: threading.Event | None = None
+
+    @property
+    def persist_dirty(self) -> bool:
+        with self._lock:
+            return self._persist_dirty
+
+    @property
+    def persist_rev(self) -> int:
+        with self._lock:
+            return self._persist_rev
+
+    @property
+    def persist_flushed_rev(self) -> int:
+        with self._lock:
+            return self._persist_flushed_rev
 
     @property
     def persist_json_path(self) -> Path:
@@ -1053,6 +1099,9 @@ class MipsPropertyService:
         with self._lock:
             self._persist_map = loaded
             self._persist_loaded = True
+            self._persist_rev = 0
+            self._persist_flushed_rev = 0
+            self._persist_dirty = False
 
     def start(self) -> None:
         """Create/open `/tmp/__properties__`, load initial properties, and bind Unix listener."""
@@ -1066,7 +1115,7 @@ class MipsPropertyService:
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             srv.bind(str(self.sock_file))
-            os.chmod(self.sock_file, 0o666)
+            os.chmod(self.sock_file, self._sock_mode)
             srv.listen(64)
             srv.setblocking(False)
         except Exception:
@@ -1098,28 +1147,66 @@ class MipsPropertyService:
     def list_props(self) -> dict[str, str]:
         return self.area.snapshot()
 
-    def set_prop(self, name: str, value: str) -> bool:
-        """Apply `name=value` to shm and persist `persist.*` entries atomically when changed."""
-        ok = self.area.set(name, value, allow_ro=False)
-        if not ok:
-            return False
-        if name.startswith("persist."):
-            snapshot_to_write: dict[str, str] | None = None
+    def _flush_persist_snapshot_locked(self, rev: int, snapshot: dict[str, str]) -> bool:
+        """Write ``snapshot`` at monotonic ``rev`` while holding ``_persist_write_lock``."""
+        with self._lock:
+            if rev <= self._persist_flushed_rev:
+                return True
+        try:
+            safeio.atomic_write_json(self.persist_json_path, snapshot, mode=0o600, sync=True)
+        except OSError as exc:
             with self._lock:
-                if self._persist_loaded:
-                    changed = False
-                    if value == "":
-                        if name in self._persist_map:
-                            self._persist_map.pop(name, None)
-                            changed = True
-                    elif self._persist_map.get(name) != value:
-                        self._persist_map[name] = value
+                self._persist_dirty = True
+            log(f"persist.json write failed (rev={rev}): {exc}")
+            return False
+        with self._lock:
+            if rev > self._persist_flushed_rev:
+                self._persist_flushed_rev = rev
+            if self._persist_flushed_rev >= self._persist_rev:
+                self._persist_dirty = False
+        return True
+
+    def flush_persist(self) -> bool:
+        """Retry persisting any dirty ``persist.*`` snapshot."""
+        with self._persist_write_lock:
+            with self._lock:
+                if not self._persist_loaded or not self._persist_dirty:
+                    return True
+                rev = self._persist_rev
+                snapshot = dict(self._persist_map)
+            return self._flush_persist_snapshot_locked(rev, snapshot)
+
+    def set_prop(self, name: str, value: str) -> bool:
+        """Apply `name=value` to shm and persist `persist.*` entries atomically with revision ordering."""
+        if not name.startswith("persist."):
+            return self.area.set(name, value, allow_ro=False)
+        with self._persist_write_lock:
+            ok = self.area.set(name, value, allow_ro=False)
+            if not ok:
+                return False
+            snapshot_to_write: dict[str, str] | None = None
+            rev = 0
+            with self._lock:
+                if not self._persist_loaded:
+                    return True
+                changed = False
+                if value == "":
+                    if name in self._persist_map:
+                        self._persist_map.pop(name, None)
                         changed = True
-                    if changed:
-                        snapshot_to_write = dict(self._persist_map)
+                elif self._persist_map.get(name) != value:
+                    self._persist_map[name] = value
+                    changed = True
+                if changed:
+                    self._persist_rev += 1
+                    self._persist_dirty = True
+                    rev = self._persist_rev
+                    snapshot_to_write = dict(self._persist_map)
+                elif self._persist_dirty:
+                    rev = self._persist_rev
+                    snapshot_to_write = dict(self._persist_map)
             if snapshot_to_write is not None:
-                with contextlib.suppress(OSError):
-                    safeio.atomic_write_json(self.persist_json_path, snapshot_to_write, mode=0o600, sync=True)
+                return self._flush_persist_snapshot_locked(rev, snapshot_to_write)
         return True
 
     def _handle_packet(self, pkt: bytes) -> None:
@@ -1208,6 +1295,11 @@ class MipsPropertyService:
                             except OSError:
                                 break
                             if len(clients) >= _MAX_ACTIVE_CLIENTS:
+                                tcp_splice.close_sock(csock)
+                                continue
+                            supported, uid = _get_peer_uid(csock)
+                            if supported and (uid is None or uid not in self._allowed_uids):
+                                log(f"rejected unauthorized property_service peer uid={uid!r}")
                                 tcp_splice.close_sock(csock)
                                 continue
                             try:

@@ -46,7 +46,7 @@ import stat
 import sys
 import threading
 from http.client import HTTPConnection
-from http.server import BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -603,47 +603,62 @@ def main(argv: list[str] | None = None) -> int:
     status = argless(argv, "mesh_icons.py", USAGE)
     if status is not None:
         return status
-    if not should_listen():
-        idle_closed()
-        return 0
-    addr = listen_addr()
-    if addr is None:
-        _park()
-        return 0
-    host, port = addr
-    if _CLOSED.is_set():
-        log("stop requested before bind; no socket opened")
-        return 0
-    try:
-        httpd = IconServer((host, port), Handler)
-    except (OSError, OverflowError) as exc:
-        # Park on bind failure so sibling LAN workers stay alive.
-        log(f"bind {host}:{port} failed: {exc}; not serving icons")
-        _park()
-        return 0
-    _register(httpd)
-    try:
+    idle_logged = False
+    while not _CLOSED.is_set():
+        if not should_listen():
+            if not idle_logged:
+                log(f"not serving mesh icons: {_idle_why()}")
+                idle_logged = True
+            _CLOSED.wait(1.0)
+            continue
+        addr = listen_addr()
+        if addr is None:
+            _CLOSED.wait(1.0)
+            continue
+        idle_logged = False
+        host, port = addr
         if _CLOSED.is_set():
-            log("stop requested during bind; releasing the socket")
+            log("stop requested before bind; no socket opened")
             return 0
-        bound_host, bound_port = httpd.server_address[:2]
-        names = ", ".join(sorted(ALLOWED))
-        luci_port = luci_loopback_port()
-        luci_bit = (
-            f"luci proxy {LUCI_PROXY_HOST}:{luci_port}"
-            if luci_port is not None else "luci proxy off"
-        )
-        log(f"tcp {bound_host}:{bound_port} serving {PREFIX}{{{names}}}; {luci_bit}")
-        while not _CLOSED.is_set() and _serve_one(httpd):
-            pass
-    except KeyboardInterrupt:
-        log("interrupted; shutting down")
-    finally:
-        _register(None)
-        with contextlib.suppress(OSError):
-            httpd.server_close()
-        # Flush after socket teardown so suppressed request counts are reported.
-        flush_all()
+        try:
+            httpd = IconServer((host, port), Handler)
+            httpd.timeout = 1.0
+        except (OSError, OverflowError) as exc:
+            # Wait/retry on bind failure so sibling LAN workers stay alive.
+            log(f"bind {host}:{port} failed: {exc}; not serving icons")
+            _CLOSED.wait(5.0)
+            continue
+        _register(httpd)
+        try:
+            if _CLOSED.is_set():
+                log("stop requested during bind; releasing the socket")
+                return 0
+            bound_host, bound_port = httpd.server_address[:2]
+            names = ", ".join(sorted(ALLOWED))
+            luci_port = luci_loopback_port()
+            luci_bit = (
+                f"luci proxy {LUCI_PROXY_HOST}:{luci_port}"
+                if luci_port is not None else "luci proxy off"
+            )
+            log(f"tcp {bound_host}:{bound_port} serving {PREFIX}{{{names}}}; {luci_bit}")
+            while not _CLOSED.is_set():
+                if not should_listen():
+                    log("lan_plane gate closed; closing mesh_icons listener")
+                    break
+                if listen_addr() != addr:
+                    log("mesh_icons listen address changed; rebinding")
+                    break
+                if not _serve_one(httpd):
+                    break
+        except KeyboardInterrupt:
+            log("interrupted; shutting down")
+            return 0
+        finally:
+            _register(None)
+            with contextlib.suppress(OSError):
+                httpd.server_close()
+    # Flush after socket teardown so suppressed request counts are reported.
+    flush_all()
     return 0
 
 

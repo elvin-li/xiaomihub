@@ -15,6 +15,8 @@ mesh/test_cab_socket.py setUpModule for why. The tripwire is what keeps this
 suite off the wire — the switch is a separate and earlier answer, and it made
 `xh detect` report "offline" to cases asserting what it says about a CAP.
 """
+from __future__ import annotations
+
 import contextlib
 import inspect
 import io
@@ -27,6 +29,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Optional
 from unittest.mock import MagicMock, patch
 
 from mesh.backends.base import MeshNode
@@ -557,7 +560,7 @@ class BackendsRegistryTests(OfflineCase):
             name = "third_stub"
             description = "Third stub. Dials nothing."
 
-            def detect(self, *, offline: bool | None = None):
+            def detect(self, *, offline: Optional[bool] = None):
                 return []
 
             def join(self) -> None:
@@ -1549,6 +1552,51 @@ class ThreadJoinAndStderrTests(OfflineCase):
             _stderr_print("ignored")
         with patch("mesh.meshctl.sys.stderr", None):
             _stderr_print("ignored")
+
+
+class MeshAuditRegressionTests(OfflineCase):
+    def test_mqtt_subcommand_forwards_resolved_host_and_port(self):
+        with patch("mesh.mqtt_whc.main", return_value=0) as mqtt_main:
+            rc, _out, _err = self.run_cli(["--host", "192.0.2.9", "--port", "9883", "mqtt"])
+        self.assertEqual(rc, 0)
+        mqtt_main.assert_called_once_with(["--host", "192.0.2.9", "--port", "9883"])
+
+    def test_mqtt_subcommand_defaults_port_to_8883_not_19553(self):
+        with patch("mesh.mqtt_whc.main", return_value=0) as mqtt_main:
+            rc, _out, _err = self.run_cli(["--host", "192.0.2.9", "mqtt"])
+        self.assertEqual(rc, 0)
+        mqtt_main.assert_called_once_with(["--host", "192.0.2.9", "--port", "8883"])
+
+    def test_up_join_passes_matching_host_to_mqtt_and_apinfo(self):
+        fake = MagicMock()
+        fake.join.return_value = None
+        fake_server = MagicMock()
+        fake_server.bind_host = "127.0.0.1"
+        fake_server.port = 0
+        with patch("mesh.meshctl.lanplane.open_gate", return_value=True):
+            with patch("mesh.meshctl._backend", return_value=fake) as get_backend:
+                with patch("mesh.tbus_netapi.NetapiServer", return_value=fake_server):
+                    with patch("mesh.mqtt_whc.install_signal_handlers"):
+                        with patch("mesh.mqtt_whc.start_mqtt_thread", return_value=None) as start_mqtt:
+                            with patch("mesh.tbus_apinfo.start_apinfo_thread", return_value=None) as start_apinfo:
+                                with patch("mesh.meshctl._serve_after_up", return_value=0):
+                                    rc, _out, _err = self.run_cli(
+                                        ["--host", "192.0.2.42", "--port", "19553", "up", "--join"]
+                                    )
+        self.assertEqual(rc, 0)
+        get_backend.assert_called_once_with("xiaomi_cab", "192.0.2.42", 19553)
+        self.assertEqual(start_mqtt.call_args.kwargs["host"], "192.0.2.42")
+        self.assertEqual(start_apinfo.call_args.kwargs["host"], "192.0.2.42")
+
+    def test_port_arg_truncates_and_escapes_control_chars(self):
+        bad = "bad\x1b[31m" + ("x" * 200)
+        with self.assertRaises(Exception) as ctx:
+            _port_arg(bad)
+        msg = str(ctx.exception)
+        self.assertNotIn("\x1b", msg)
+        self.assertIn("\\x1b", msg)
+        self.assertIn("...", msg)
+        self.assertLess(len(msg), 160)
 
 
 if __name__ == "__main__":

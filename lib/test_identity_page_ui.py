@@ -201,6 +201,7 @@ FETCH_CALLS = (
     "fetch('/api/offline-keys')",
     "fetch('/api/bootstrap')",
     "fetch(apiUrl(path),o)",
+    "fetch('/cgi-bin/luci/api/xqsystem/login_challenge'",
     "fetch('/cgi-bin/luci/api/xqsystem/login',{",
     "fetch(apiUrl('/api/offline-qr'),{",
 )
@@ -246,7 +247,7 @@ PAYLOAD_KEYS = (
 # Status-code handling, in source order: 0 logs in, 401 asks for the admin
 # password, 403 and 503 are refusals the Mesh reset reports as failures.
 STATUS_TESTS = (
-    "j.code===401", "r.ok", "j.code!==403", "j.code!==503", "r.ok", "j.code===0", "r.ok",
+    "j.code===401", "r.ok", "j.code!==403", "j.code!==503", "r.ok", "j.code!==0", "r.ok", "j.code===0", "r.ok",
 )
 # The login hash and the stok URL helper are security code: byte-frozen.
 FROZEN_FUNCTIONS = {

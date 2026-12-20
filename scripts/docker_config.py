@@ -45,8 +45,60 @@ def log(msg: str) -> None:
     write_line(sys.stderr, f"[xh-config] {msg}\n")
 
 
-def _read_json_capped(path: Path, max_bytes: int = _MAX_OPTIONS_BYTES) -> dict | None:
-    return safeio.read_json_capped(path, max_bytes=max_bytes)
+def _read_options_status(path: Path, max_bytes: int = _MAX_OPTIONS_BYTES) -> tuple[str, dict | None]:
+    status, obj = safeio.read_json_status_capped(path, max_bytes=max_bytes, expect_dict=True)
+    if status == "ok" and isinstance(obj, dict):
+        return ("ok", obj)
+    return (status, None)
+
+
+_OPT_BOOL_KEYS = frozenset({
+    "enable_secondary",
+    "enable_mdns_auto_negotiate",
+    "enable_miwifi_mdns",
+    "enable_miio_udp",
+    "enable_mqtt_splice",
+    "enable_mesh_re",
+    "enable_cloud_ot",
+    "enable_ble_gateway",
+})
+_OPT_PORT_KEYS = {
+    "geek_ui_port": True,
+    "luci_port": False,
+    "mqtt_lan_port": True,
+}
+_OPT_STR_KEYS = frozenset({"lan_ip", "production_host", "production_did", "miwifi_hostname"})
+
+
+def validate_options_schema(opts: dict) -> None:
+    """Strictly validate HAOS options.json types and bounds before generating hub.yaml."""
+    if not isinstance(opts, dict):
+        raise ValueError("HAOS options.json must be a JSON object")
+    for key in _OPT_BOOL_KEYS:
+        if key in opts and opts[key] is not None and not isinstance(opts[key], bool):
+            raise ValueError(f"invalid option {key}: expected boolean")
+    for key, allow_zero in _OPT_PORT_KEYS.items():
+        if key not in opts or opts[key] is None:
+            continue
+        val = opts[key]
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise ValueError(f"invalid option {key}: expected integer")
+        lo = 0 if allow_zero else 1
+        if not (lo <= val <= 65535):
+            raise ValueError(f"invalid option {key}: expected {lo}..65535")
+    for key in _OPT_STR_KEYS:
+        if key in opts and opts[key] is not None and not isinstance(opts[key], str):
+            raise ValueError(f"invalid option {key}: expected string")
+    for ip_key in ("lan_ip", "production_host"):
+        raw = str(opts.get(ip_key) or "").strip()
+        if raw and not _valid_ip(raw):
+            raise ValueError(f"invalid option {ip_key}: expected usable IPv4 address")
+    raw_did = str(opts.get("production_did") or "").strip()
+    if raw_did and not _DID_RE.fullmatch(raw_did):
+        raise ValueError("invalid option production_did: expected 4-16 digits")
+    raw_host = str(opts.get("miwifi_hostname") or "").strip()
+    if raw_host and (raw_host.lower().startswith("xiaoqiang") or not _HOST_LABEL_RE.fullmatch(raw_host)):
+        raise ValueError("invalid option miwifi_hostname: must be a non-XiaoQiang DNS label")
 
 
 _VIRTUAL_IFACE_PREFIXES = ("tun", "tap", "wg", "tailscale", "zt", "docker", "br-", "veth", "virbr")
@@ -294,6 +346,7 @@ def render_hub_yaml(cfg: dict[str, object]) -> str:
         "  allow_production_identity: false\n"
         "  mosquitto_18883: false\n"
         f"  cab_meshd_join: {_bool_yaml(cfg['enable_mesh_re'])}\n"
+        f"  ble_gateway: {_bool_yaml(cfg.get('enable_ble_gateway', False))}\n"
         f"  ble_mesh: {_bool_yaml(cfg.get('enable_ble_gateway', False))}\n"
         f"  cloud_ot: {_bool_yaml(cfg['enable_cloud_ot'])}\n"
         "  cab_meshd_cap: false\n"
@@ -376,15 +429,20 @@ def ensure_runtime_config(
 
     opts_path = data_dir / "options.json"
     hub_path = data_dir / "hub.yaml"
-    opts = _read_json_capped(opts_path)
+    opts_status, opts = _read_options_status(opts_path)
+    if opts_status == "invalid":
+        raise ValueError(f"invalid or unreadable HAOS options file: {opts_path}")
+    if opts_status == "ok":
+        assert opts is not None
+        validate_options_schema(opts)
     regen = safeio.parse_bool(e.get("XH_REGEN_CONFIG")) is True
     cfg = build_config_dict(options=opts, env=e)
 
     # HAOS options.json always owns /data/hub.yaml; generic Docker preserves a
-    # hand-crafted /data/hub.yaml unless missing or XH_REGEN_CONFIG=1.
-    if opts is not None or not hub_path.exists() or regen:
+    # hand-crafted /data/hub.yaml only when options.json is genuinely missing.
+    if opts_status == "ok" or not hub_path.exists() or regen:
         _atomic_write(hub_path, render_hub_yaml(cfg))
-        source = "HAOS options.json" if opts is not None else "environment/defaults"
+        source = "HAOS options.json" if opts_status == "ok" else "environment/defaults"
         log(f"wrote {hub_path} from {source} (lan_ip={cfg['lan_ip']})")
     else:
         log(f"keeping existing {hub_path}")
@@ -403,7 +461,11 @@ def main(argv: list[str] | None = None) -> int:
 
     data_dir = Path((os.environ.get("XH_DATA_DIR") or "/data").strip() or "/data")
     share_dir = Path((os.environ.get("XH_SHARE_DIR") or "/share/xiaomihub").strip() or "/share/xiaomihub")
-    cfg = ensure_runtime_config(data_dir, share_dir)
+    try:
+        cfg = ensure_runtime_config(data_dir, share_dir)
+    except (ValueError, OSError) as exc:
+        log(f"ERROR: {exc}")
+        return 1
     import hubconf
 
     os.environ["XIAOMIHUB_CONFIG"] = str(data_dir / "hub.yaml")

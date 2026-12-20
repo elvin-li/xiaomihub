@@ -270,6 +270,7 @@ def splice(
     close_sockets: bool = True,
     half_close_timeout: float | None = None,
     send_timeout: float | None = 60.0,
+    idle_timeout: float | None = None,
 ) -> None:
     """Single-thread symmetric bidirectional byte relay using ``selectors``."""
     del thread_name, join_timeout
@@ -306,6 +307,7 @@ def splice(
     ssl_extra_ev = [0, 0]
     reg_ev = [0, 0]
     half_close_deadline: float | None = None
+    last_activity = time.monotonic()
 
     sel = selectors.DefaultSelector()
     wake = None
@@ -396,6 +398,11 @@ def splice(
                 if now >= half_close_deadline:
                     break
                 deadlines.append(half_close_deadline)
+            if idle_timeout is not None:
+                idle_dl = last_activity + max(0.0, float(idle_timeout))
+                if now >= idle_dl:
+                    break
+                deadlines.append(idle_dl)
 
             if shut_wr[0] and shut_wr[1]:
                 break
@@ -429,6 +436,7 @@ def splice(
                     if need_wr:
                         ssl_extra_ev[idx] |= selectors.EVENT_WRITE
                     if read_any and not shut_wr[idx]:
+                        last_activity = now
                         sent_n, wr_err, need_rd = _try_drain_write(
                             socks[1 - idx], bufs[idx], want_write_exc, want_read_exc
                         )
@@ -449,6 +457,8 @@ def splice(
                         sent_n, wr_err, need_rd = _try_drain_write(
                             socks[idx], bufs[d_idx], want_write_exc, want_read_exc
                         )
+                        if sent_n > 0:
+                            last_activity = now
                         if wr_err:
                             bufs[d_idx].clear()
                             eof_in[d_idx] = True

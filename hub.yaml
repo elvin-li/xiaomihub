@@ -84,7 +84,9 @@ identity:
   incoming: identity/incoming
   current: identity/current
   refuse_production: true
-  default_admin_password: XiaomiHub
+  # default_admin_password intentionally unset: luci_shim generates a random
+  # strong password to identity/current/luci_password (mode 0600) on first boot,
+  # or set LUCI_PASSWORD in the environment.
 
 mesh:
   ctl: python3 -m mesh.meshctl

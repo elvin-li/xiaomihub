@@ -6,6 +6,7 @@ import base64
 import os
 import struct
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -29,16 +30,22 @@ from esphome import (  # noqa: E402
 )
 from esphome.api import (  # noqa: E402
     BLE_PROXY_FEATURE_ACTIVE_CONNECTIONS,
+    BLE_PROXY_FEATURE_RAW_ADVERTISEMENTS,
+    BLE_REQ_CONNECT_V3_WITH_CACHE,
+    BLE_REQ_CONNECT_V3_WITHOUT_CACHE,
     BLE_REQ_DISCONNECT,
     MSG_BLE_DEVICE_CONN_RESP,
     MSG_BLE_DEVICE_REQ,
+    MSG_BLE_GATT_ERROR_RESP,
     MSG_BLE_GATT_NOTIFY_DATA_RESP,
     MSG_BLE_GATT_NOTIFY_REQ,
     MSG_BLE_GATT_NOTIFY_RESP,
     MSG_BLE_GATT_SERVICES_DONE,
     MSG_BLE_GATT_SERVICES_REQ,
     MSG_BLE_GATT_SERVICES_RESP,
+    MSG_BLE_GATT_WRITE_DESC_REQ,
     MSG_BLE_GATT_WRITE_REQ,
+    MSG_BLE_GATT_WRITE_RESP,
     MSG_BLE_RAW_ADV_RESP,
     MSG_BLE_SCANNER_STATE_RESP,
     MSG_BLE_SUB_ADV_REQ,
@@ -46,17 +53,23 @@ from esphome.api import (  # noqa: E402
     MSG_DEVICE_INFO_RESP,
     MSG_DISCONNECT_REQ,
     MSG_DISCONNECT_RESP,
+    MSG_EXECUTE_SERVICE_REQ,
     MSG_HELLO_REQ,
     MSG_HELLO_RESP,
     MSG_LIST_ENTITIES_DONE,
     MSG_LIST_ENTITIES_REQ,
+    MSG_LIST_ENTITIES_SERVICE_RESP,
     MSG_PING_REQ,
     MSG_PING_RESP,
+    SERVICE_ARG_TYPE_INT,
+    SERVICE_ARG_TYPE_STRING,
     NoiseCipherState,
     NoiseHandshake,
+    _pb_iter_views,
     pb_decode_varint,
     pb_encode_varint,
     pb_field_bytes,
+    pb_field_fixed32,
     pb_field_str,
     pb_field_varint,
 )
@@ -78,17 +91,43 @@ def _pb_field_sint32(fnum: int, val: int) -> bytes:
 class FakeEspHomeServer:
     """In-process loopback ESPHome server supporting plaintext & Noise NNpsk0."""
 
-    def __init__(self, *, noise_psk: bytes | None = None, name: str = "esp-test", flags: int = BLE_PROXY_FEATURE_ACTIVE_CONNECTIONS | FEATURE_STATE_AND_MODE) -> None:
+    def __init__(
+        self,
+        *,
+        noise_psk: bytes | None = None,
+        name: str = "esp-test",
+        flags: int = BLE_PROXY_FEATURE_ACTIVE_CONNECTIONS | BLE_PROXY_FEATURE_RAW_ADVERTISEMENTS | FEATURE_STATE_AND_MODE,
+        api_major: int = 1,
+        api_minor: int = 10,
+        service_key: int = 0x12345678,
+        service_args: tuple[tuple[str, int], ...] = (("pdu_hex", SERVICE_ARG_TYPE_STRING),),
+        expose_service: bool = True,
+    ) -> None:
         self.noise_psk = noise_psk
         self.name = name
         self.flags = flags
+        self.api_major = api_major
+        self.api_minor = api_minor
+        self.service_key = service_key
+        self.service_args = service_args
+        self.expose_service = expose_service
         self._srv: asyncio.AbstractServer | None = None
         self.port = 0
         self.writers: list[tuple[asyncio.StreamWriter, NoiseCipherState | None]] = []
         self.sub_count = 0
+        self.sub_flags: list[int] = []
         self.fail_first_hci_0x3e = False
+        self.fail_connect_no_error = False
+        self.fail_desc_write_error: int | None = None
+        self.gatt_error_on_services: int | None = None
+        self.fragment_size = 0
         self.written_chunks: list[bytes] = []
+        self.written_descriptors: list[tuple[int, int, bytes]] = []
+        self.notify_reqs: list[tuple[int, int, int]] = []
         self.ble_reqs: list[tuple[int, int]] = []
+        self.ble_connect_details: list[dict[str, int | bool]] = []
+        self.rejected_connects: list[dict[str, int | bool]] = []
+        self.executed_services: list[tuple[int, list[bytes]]] = []
         self.disconnect_on_services = False
         self.got_disconnect_resp = asyncio.Event()
 
@@ -100,6 +139,11 @@ class FakeEspHomeServer:
     async def close(self) -> None:
         for w, _ in list(self.writers):
             w.close()
+        for w, _ in list(self.writers):
+            try:
+                await asyncio.wait_for(w.wait_closed(), timeout=0.5)
+            except (TimeoutError, asyncio.TimeoutError, Exception):
+                pass
         if self._srv is not None:
             self._srv.close()
             try:
@@ -114,10 +158,32 @@ class FakeEspHomeServer:
             return bytes((0x01, (len(ct) >> 8) & 0xFF, len(ct) & 0xFF)) + ct
         return b"\x00" + pb_encode_varint(len(payload)) + pb_encode_varint(msg_type) + payload
 
+    async def _write_raw(self, writer: asyncio.StreamWriter, data: bytes) -> None:
+        step = self.fragment_size
+        if step > 0 and len(data) > step:
+            for i in range(0, len(data), step):
+                writer.write(data[i : i + step])
+                await writer.drain()
+                await asyncio.sleep(0)
+        else:
+            writer.write(data)
+            await writer.drain()
+
     async def send_all(self, msg_type: int, payload: bytes) -> None:
         for w, enc_cs in list(self.writers):
-            w.write(self._encode(msg_type, payload, enc_cs))
-            await w.drain()
+            await self._write_raw(w, self._encode(msg_type, payload, enc_cs))
+
+    async def send_sticky(self, frames: list[tuple[int, bytes]]) -> None:
+        for w, enc_cs in list(self.writers):
+            blob = b"".join(self._encode(t, p, enc_cs) for t, p in frames)
+            await self._write_raw(w, blob)
+
+    def _build_service_def_pb(self) -> bytes:
+        pb = pb_field_str(1, "send_mesh_pdu") + pb_field_fixed32(2, self.service_key, force=True)
+        for arg_name, arg_type in self.service_args:
+            arg_pb = pb_field_str(1, arg_name) + pb_field_varint(2, arg_type, force=True)
+            pb += pb_field_bytes(3, arg_pb)
+        return pb
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         enc_cs: NoiseCipherState | None = None
@@ -171,69 +237,146 @@ class FakeEspHomeServer:
                         shift += 7
                     payload = await reader.readexactly(mlen) if mlen else b""
 
+                out_frames: list[tuple[int, bytes]] = []
                 if msg_type == MSG_HELLO_REQ:
-                    resp = pb_field_varint(1, 1) + pb_field_varint(2, 10) + pb_field_str(4, self.name) + pb_field_varint(5, 30)
-                    writer.write(self._encode(MSG_HELLO_RESP, resp, enc_cs))
+                    resp = (
+                        pb_field_varint(1, self.api_major)
+                        + pb_field_varint(2, self.api_minor)
+                        + pb_field_str(4, self.name)
+                        + pb_field_varint(5, 30)
+                    )
+                    out_frames.append((MSG_HELLO_RESP, resp))
                 elif msg_type == MSG_PING_REQ:
-                    writer.write(self._encode(MSG_PING_RESP, b"", enc_cs))
+                    out_frames.append((MSG_PING_RESP, b""))
                 elif msg_type == MSG_DEVICE_INFO_REQ:
                     resp = pb_field_str(2, self.name) + pb_field_varint(15, self.flags)
-                    writer.write(self._encode(MSG_DEVICE_INFO_RESP, resp, enc_cs))
+                    out_frames.append((MSG_DEVICE_INFO_RESP, resp))
                 elif msg_type == MSG_LIST_ENTITIES_REQ:
-                    writer.write(self._encode(MSG_LIST_ENTITIES_DONE, b"", enc_cs))
+                    if self.expose_service:
+                        out_frames.append((MSG_LIST_ENTITIES_SERVICE_RESP, self._build_service_def_pb()))
+                    out_frames.append((MSG_LIST_ENTITIES_DONE, b""))
+                elif msg_type == MSG_EXECUTE_SERVICE_REQ:
+                    skey = 0
+                    sargs: list[bytes] = []
+                    for fn, wt, val in _pb_iter_views(payload):
+                        if fn == 1 and wt == 5:
+                            skey = struct.unpack_from("<I", val, 0)[0]  # type: ignore[arg-type]
+                        elif fn == 2 and wt == 2:
+                            sargs.append(bytes(val))  # type: ignore[arg-type]
+                    self.executed_services.append((skey, sargs))
                 elif msg_type == MSG_BLE_SUB_ADV_REQ:
                     self.sub_count += 1
+                    sub_flag = 0
+                    for fn, wt, val in _pb_iter_views(payload):
+                        if fn == 1 and wt == 0:
+                            sub_flag = int(val)  # type: ignore[arg-type]
+                    self.sub_flags.append(sub_flag)
                 elif msg_type == MSG_BLE_DEVICE_REQ:
-                    # field 1=address, field 2=request_type
-                    addr, pos = pb_decode_varint(payload, 1) if payload else (0, 0)
-                    req_type = 0
-                    if pos < len(payload):
-                        t2, pos = pb_decode_varint(payload, pos)
-                        if (t2 >> 3) == 2:
-                            req_type, _ = pb_decode_varint(payload, pos)
+                    addr = req_type = 0
+                    has_addr_type = False
+                    addr_type_val = 0
+                    addr_type_present = False
+                    for fn, wt, val in _pb_iter_views(payload):
+                        if fn == 1 and wt == 0:
+                            addr = int(val)  # type: ignore[arg-type]
+                        elif fn == 2 and wt == 0:
+                            req_type = int(val)  # type: ignore[arg-type]
+                        elif fn == 3 and wt == 0:
+                            has_addr_type = bool(val)
+                        elif fn == 4 and wt == 0:
+                            addr_type_val = int(val)  # type: ignore[arg-type]
+                            addr_type_present = True
                     self.ble_reqs.append((addr, req_type))
+                    detail = {
+                        "address": addr,
+                        "request_type": req_type,
+                        "has_address_type": has_addr_type,
+                        "address_type_present": addr_type_present,
+                        "address_type": addr_type_val,
+                    }
+                    self.ble_connect_details.append(detail)
                     if req_type == BLE_REQ_DISCONNECT:
                         resp = pb_field_varint(1, addr) + pb_field_varint(2, 0)
-                        writer.write(self._encode(MSG_BLE_DEVICE_CONN_RESP, resp, enc_cs))
+                        out_frames.append((MSG_BLE_DEVICE_CONN_RESP, resp))
+                    elif req_type in (BLE_REQ_CONNECT_V3_WITH_CACHE, BLE_REQ_CONNECT_V3_WITHOUT_CACHE) and (
+                        not has_addr_type or not addr_type_present
+                    ):
+                        # Mirror ESPHome 2026.11 BluetoothProxy rejecting V3 connect without has_address_type
+                        self.rejected_connects.append(detail)
+                        resp = pb_field_varint(1, addr) + pb_field_varint(2, 0, force=True) + pb_field_varint(4, 0x01)
+                        out_frames.append((MSG_BLE_DEVICE_CONN_RESP, resp))
+                    elif self.fail_connect_no_error:
+                        resp = pb_field_varint(1, addr) + pb_field_varint(2, 0, force=True) + pb_field_varint(4, 0, force=True)
+                        out_frames.append((MSG_BLE_DEVICE_CONN_RESP, resp))
                     elif self.fail_first_hci_0x3e:
                         self.fail_first_hci_0x3e = False
                         resp = pb_field_varint(1, addr) + pb_field_varint(4, BLE_HCI_ERR_CONN_FAIL_TO_ESTABLISH)
-                        writer.write(self._encode(MSG_BLE_DEVICE_CONN_RESP, resp, enc_cs))
+                        out_frames.append((MSG_BLE_DEVICE_CONN_RESP, resp))
                     else:
                         resp = pb_field_varint(1, addr) + pb_field_varint(2, 1) + pb_field_varint(3, 69)
-                        writer.write(self._encode(MSG_BLE_DEVICE_CONN_RESP, resp, enc_cs))
+                        out_frames.append((MSG_BLE_DEVICE_CONN_RESP, resp))
                 elif msg_type == MSG_DISCONNECT_RESP:
                     self.got_disconnect_resp.set()
                 elif msg_type == MSG_BLE_GATT_SERVICES_REQ:
                     addr, _ = pb_decode_varint(payload, 1)
-                    if self.disconnect_on_services:
+                    if self.gatt_error_on_services is not None:
+                        err_code = self.gatt_error_on_services
+                        resp = (
+                            pb_field_varint(1, addr)
+                            + pb_field_varint(2, 0, force=True)
+                            + pb_field_varint(3, err_code, force=True)
+                        )
+                        out_frames.append((MSG_BLE_GATT_ERROR_RESP, resp))
+                    elif self.disconnect_on_services:
                         resp = pb_field_varint(1, addr) + pb_field_varint(2, 0) + pb_field_varint(4, 0x08)
-                        writer.write(self._encode(MSG_BLE_DEVICE_CONN_RESP, resp, enc_cs))
+                        out_frames.append((MSG_BLE_DEVICE_CONN_RESP, resp))
                     else:
+                        cccd = pb_field_varint(2, 0x0013) + pb_field_varint(3, 0x2902)
                         ch_in = pb_field_varint(2, 0x0011) + pb_field_varint(5, PROXY_IN_UUID)
-                        ch_out = pb_field_varint(2, 0x0012) + pb_field_varint(5, PROXY_OUT_UUID)
+                        ch_out = pb_field_varint(2, 0x0012) + pb_field_bytes(4, cccd) + pb_field_varint(5, PROXY_OUT_UUID)
                         svc = pb_field_varint(2, 0x0010) + pb_field_bytes(3, ch_in) + pb_field_bytes(3, ch_out) + pb_field_varint(4, 0x1828)
-                        writer.write(self._encode(MSG_BLE_GATT_SERVICES_RESP, pb_field_varint(1, addr) + pb_field_bytes(2, svc), enc_cs))
-                        writer.write(self._encode(MSG_BLE_GATT_SERVICES_DONE, pb_field_varint(1, addr), enc_cs))
+                        out_frames.append((MSG_BLE_GATT_SERVICES_RESP, pb_field_varint(1, addr) + pb_field_bytes(2, svc)))
+                        out_frames.append((MSG_BLE_GATT_SERVICES_DONE, pb_field_varint(1, addr)))
                 elif msg_type == MSG_BLE_GATT_NOTIFY_REQ:
-                    addr, pos = pb_decode_varint(payload, 1)
-                    handle, _ = pb_decode_varint(payload, pos + 1)
-                    writer.write(self._encode(MSG_BLE_GATT_NOTIFY_RESP, pb_field_varint(1, addr) + pb_field_varint(2, handle), enc_cs))
-                elif msg_type == MSG_BLE_GATT_WRITE_REQ:
-                    pos = 0
+                    addr = handle = enable = 0
+                    for fn, wt, val in _pb_iter_views(payload):
+                        if fn == 1 and wt == 0:
+                            addr = int(val)  # type: ignore[arg-type]
+                        elif fn == 2 and wt == 0:
+                            handle = int(val)  # type: ignore[arg-type]
+                        elif fn == 3 and wt == 0:
+                            enable = int(val)  # type: ignore[arg-type]
+                    self.notify_reqs.append((addr, handle, enable))
+                    out_frames.append((MSG_BLE_GATT_NOTIFY_RESP, pb_field_varint(1, addr) + pb_field_varint(2, handle)))
+                elif msg_type == MSG_BLE_GATT_WRITE_DESC_REQ:
+                    addr = handle = 0
                     data = b""
-                    while pos < len(payload):
-                        t, pos = pb_decode_varint(payload, pos)
-                        fn, wt = t >> 3, t & 7
-                        if wt == 0:
-                            _, pos = pb_decode_varint(payload, pos)
-                        elif wt == 2:
-                            ln, pos = pb_decode_varint(payload, pos)
-                            if fn == 4:
-                                data = bytes(payload[pos : pos + ln])
-                            pos += ln
+                    for fn, wt, val in _pb_iter_views(payload):
+                        if fn == 1 and wt == 0:
+                            addr = int(val)  # type: ignore[arg-type]
+                        elif fn == 2 and wt == 0:
+                            handle = int(val)  # type: ignore[arg-type]
+                        elif fn == 3 and wt == 2:
+                            data = bytes(val)  # type: ignore[arg-type]
+                    self.written_descriptors.append((addr, handle, data))
+                    if self.fail_desc_write_error is not None:
+                        err_pb = (
+                            pb_field_varint(1, addr)
+                            + pb_field_varint(2, handle)
+                            + pb_field_varint(3, self.fail_desc_write_error, force=True)
+                        )
+                        out_frames.append((MSG_BLE_GATT_ERROR_RESP, err_pb))
+                    else:
+                        out_frames.append((MSG_BLE_GATT_WRITE_RESP, pb_field_varint(1, addr) + pb_field_varint(2, handle)))
+                elif msg_type == MSG_BLE_GATT_WRITE_REQ:
+                    data = b""
+                    for fn, wt, val in _pb_iter_views(payload):
+                        if fn == 4 and wt == 2:
+                            data = bytes(val)  # type: ignore[arg-type]
                     self.written_chunks.append(data)
-                await writer.drain()
+                if out_frames:
+                    blob = b"".join(self._encode(t, p, enc_cs) for t, p in out_frames)
+                    await self._write_raw(writer, blob)
         except Exception:
             pass
         finally:
@@ -317,6 +460,10 @@ class EspHomePoolTests(unittest.IsolatedAsyncioTestCase):
                     break
                 await asyncio.sleep(0.05)
             self.assertEqual(notified, [b"\xaa\xbb"])
+            # ESP-01 & ESP-05 assertions on real fake-server exchange
+            self.assertEqual(srv.rejected_connects, [])
+            self.assertTrue(any(d["has_address_type"] and d["address_type_present"] for d in srv.ble_connect_details if d["request_type"] == BLE_REQ_CONNECT_V3_WITHOUT_CACHE))
+            self.assertIn((0xAABBCCDDEE02, 0x0013, b"\x01\x00"), srv.written_descriptors)
             await tx_q.put(None)
             await g_task
             stop_flag = True
@@ -579,7 +726,7 @@ class EspHomePoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pool._ble_disc_events, {})
 
     async def test_non_ble_node_skipped_without_subscribing(self) -> None:
-        srv = FakeEspHomeServer(noise_psk=None, name="esp-8266", flags=0)
+        srv = FakeEspHomeServer(noise_psk=None, name="esp-8266", flags=0, expose_service=False)
         port = await srv.start()
         pool = EspHomeScannerPool(on_adv=lambda *_: None)
         try:
@@ -890,6 +1037,321 @@ class EspHomePoolTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises((TimeoutError, asyncio.TimeoutError)):
             await t1
         self.assertIs(cli._pending_read.get((0x112233445566, 0x10)), fut2)
+
+    async def test_esp01_02_03_service_fixed32_schema_and_v3_address_type(self) -> None:
+        # ESP-01: has_cache=False still encodes has_address_type=1 and address_type=0
+        # ESP-02: fixed32 service key 0x12345678 and args schema parsed properly
+        # ESP-03: send_mesh_adv_pdus sends ONLY declared args with canonical wire types
+        srv = FakeEspHomeServer(
+            name="esp-svc",
+            service_key=0x12345678,
+            service_args=(("pdu_hex", SERVICE_ARG_TYPE_STRING),),
+        )
+        port = await srv.start()
+        try:
+            cli = EspHomeProxyClient("127.0.0.1", port)
+            await cli.connect(timeout=2.0)
+            self.assertIn("send_mesh_pdu", cli.services)
+            svc = cli.services["send_mesh_pdu"]
+            self.assertEqual(svc.key, 0x12345678)
+            self.assertEqual([(a.name, a.arg_type) for a in svc.args], [("pdu_hex", SERVICE_ARG_TYPE_STRING)])
+
+            mtu = await cli.gatt_connect(0xAABBCCDDEE20, 0, has_cache=False, timeout=2.0)
+            self.assertEqual(mtu, 69)
+            self.assertEqual(srv.rejected_connects, [])
+            detail = srv.ble_connect_details[-1]
+            self.assertEqual(detail["request_type"], BLE_REQ_CONNECT_V3_WITHOUT_CACHE)
+            self.assertTrue(detail["has_address_type"])
+            self.assertTrue(detail["address_type_present"])
+            self.assertEqual(detail["address_type"], 0)
+
+            sent = await cli.send_mesh_adv_pdus([b"\xde\xad\xbe\xef"], repeat=5, duration_ms=250)
+            self.assertEqual(sent, 1)
+            for _ in range(20):
+                if srv.executed_services:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertEqual(len(srv.executed_services), 1)
+            exec_key, exec_args = srv.executed_services[0]
+            self.assertEqual(exec_key, 0x12345678)
+            self.assertEqual(len(exec_args), 1)
+            fields = [(fn, wt, bytes(v).decode("utf-8") if wt == 2 else v) for fn, wt, v in _pb_iter_views(exec_args[0])]
+            self.assertEqual(fields, [(4, 2, "deadbeef")])
+            await cli.close()
+        finally:
+            await srv.close()
+
+        # When repeat and duration_ms ARE declared, send them in declared order with sint32 (field 5) for API >= 1.3
+        srv2 = FakeEspHomeServer(
+            name="esp-svc-3",
+            service_key=0x90ABCDEF,
+            service_args=(
+                ("pdu_hex", SERVICE_ARG_TYPE_STRING),
+                ("repeat", SERVICE_ARG_TYPE_INT),
+                ("duration_ms", SERVICE_ARG_TYPE_INT),
+            ),
+        )
+        port2 = await srv2.start()
+        try:
+            cli2 = EspHomeProxyClient("127.0.0.1", port2)
+            await cli2.connect(timeout=2.0)
+            self.assertEqual(await cli2.send_mesh_adv_pdus([b"\x01\x02"], repeat=4, duration_ms=150), 1)
+            for _ in range(20):
+                if srv2.executed_services:
+                    break
+                await asyncio.sleep(0.02)
+            k2, a2 = srv2.executed_services[0]
+            self.assertEqual(k2, 0x90ABCDEF)
+            self.assertEqual(len(a2), 3)
+            self.assertEqual([(fn, wt, bytes(v).decode()) for fn, wt, v in _pb_iter_views(a2[0])], [(4, 2, "0102")])
+            # zigzag(4) == 8, zigzag(150) == 300 in field 5 (sint32)
+            self.assertEqual(list(_pb_iter_views(a2[1])), [(5, 0, 8)])
+            self.assertEqual(list(_pb_iter_views(a2[2])), [(5, 0, 300)])
+            await cli2.close()
+        finally:
+            await srv2.close()
+
+        # Empty/missing schema refuses to encode undeclared args
+        cli3 = EspHomeProxyClient("127.0.0.1", 6053)
+        cli3._connected = True
+        from esphome.api import EspHomeServiceDef
+
+        cli3.services["send_mesh_pdu"] = EspHomeServiceDef(name="send_mesh_pdu", key=0x12345678, args=())
+        self.assertEqual(await cli3.send_mesh_adv_pdus([b"\xaa"]), 0)
+
+    async def test_esp04_05_06_13_connect_false_cccd_rollback_and_gatt_errors(self) -> None:
+        srv = FakeEspHomeServer(name="esp-errs")
+        port = await srv.start()
+        try:
+            cli = EspHomeProxyClient("127.0.0.1", port)
+            await cli.connect(timeout=2.0)
+
+            # ESP-04: connected=False, error=0 fails immediately (well under 15s timeout)
+            srv.fail_connect_no_error = True
+            t0 = asyncio.get_running_loop().time()
+            with self.assertRaises(EspHomeApiError) as ctx:
+                await cli.gatt_connect(0xAABBCCDDEE30, 0, timeout=5.0)
+            self.assertLess(asyncio.get_running_loop().time() - t0, 1.0)
+            self.assertEqual(ctx.exception.error_code, 0)
+            srv.fail_connect_no_error = False
+
+            # ESP-06 & ESP-13: negative signed int32 GATT error wakes _pending_services immediately
+            srv.gatt_error_on_services = -128
+            await cli.gatt_connect(0xAABBCCDDEE31, 0, timeout=2.0)
+            t1 = asyncio.get_running_loop().time()
+            with self.assertRaises(EspHomeApiError) as gctx:
+                await cli.gatt_get_services(0xAABBCCDDEE31, timeout=5.0)
+            self.assertLess(asyncio.get_running_loop().time() - t1, 1.0)
+            self.assertEqual(gctx.exception.error_code, -128)
+            srv.gatt_error_on_services = None
+
+            # ESP-05: descriptor write failure rolls back notify (enable=0) even while BLE stays connected
+            srv.fail_desc_write_error = -1
+            srv.notify_reqs.clear()
+            with self.assertRaises(EspHomeApiError) as nctx:
+                await cli.gatt_start_notify(0xAABBCCDDEE31, 0x0012, cccd_handle=0x0013, timeout=2.0)
+            self.assertEqual(nctx.exception.error_code, -1)
+            for _ in range(20):
+                if len(srv.notify_reqs) >= 2:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertEqual(srv.notify_reqs, [(0xAABBCCDDEE31, 0x0012, 1), (0xAABBCCDDEE31, 0x0012, 0)])
+            await cli.close()
+        finally:
+            await srv.close()
+
+    async def test_esp07_08_11_14_pool_capacity_stable_window_breaker_owner_and_supervision(self) -> None:
+        from esphome.pool import _ProxySlot
+
+        # ESP-07: returns None when all proxies are full (connections_free == 0)
+        pool = EspHomeScannerPool(on_adv=lambda *_: None)
+        full_a = mock.Mock(connected=True, supports_active_ble=True, connections_reported=True, connections_free=0, rtt_ms=5.0)
+        full_b = mock.Mock(connected=True, supports_active_ble=True, connections_reported=True, connections_free=0, rtt_ms=10.0)
+        pool._slots = {
+            "a": _ProxySlot(entry=EspHomeProxyEntry("10.0.0.1", 6053, name="a"), client=full_a),
+            "b": _ProxySlot(entry=EspHomeProxyEntry("10.0.0.2", 6053, name="b"), client=full_b),
+        }
+        self.assertIsNone(pool._pick_client("a"))
+
+        # ESP-11: half-open owner token prevents stale release from clobbering new owner
+        cb = ProxyCircuitBreaker(failure_threshold=1, recovery_s=5.0)
+        cb.record_failure(now=1.0)
+        allowed1, owner1 = cb.acquire(now=10.0)
+        self.assertTrue(allowed1)
+        self.assertIsNotNone(owner1)
+        self.assertFalse(cb.acquire(now=10.1)[0])
+        self.assertTrue(cb.release_half_open(owner1))
+        allowed2, owner2 = cb.acquire(now=10.2)
+        self.assertTrue(allowed2)
+        self.assertNotEqual(owner1, owner2)
+        self.assertFalse(cb.release_half_open(owner1))  # stale owner cannot release owner2
+        self.assertFalse(cb.acquire(now=10.3)[0])
+        cb.record_success(owner=owner1)  # stale owner cannot close breaker
+        self.assertFalse(cb.acquire(now=10.4)[0])
+        cb.record_success(owner=owner2)
+        self.assertTrue(cb.acquire(now=10.5)[0])
+
+        # ESP-14: huge backoff exponent/multiplier does not overflow
+        bo = ConnectionBackoff(initial=2.0, multiplier=1e50, maximum=45.0, jitter=0.1)
+        for _ in range(100):
+            d = bo.schedule_failure(now=10.0)
+            self.assertLessEqual(d, 49.6)
+            self.assertGreaterEqual(d, 0.2)
+
+        # ESP-08: early disconnect does NOT reset backoff; stable connection DOES reset
+        srv = FakeEspHomeServer(name="esp-flap")
+        port = await srv.start()
+        pool2 = EspHomeScannerPool(on_adv=lambda *_: None)
+        pool2._stable_conn_s = 0.2
+        stop_flag = False
+        task = None
+        try:
+            key = f"127.0.0.1:{port}"
+            pool2.set_proxies([EspHomeProxyEntry("127.0.0.1", port, name="esp-flap")])
+            slot = pool2._slots[key]
+            slot.backoff.schedule_failure(now=time.monotonic() - 10.0)
+            self.assertEqual(slot.backoff._attempts, 1)
+            task = asyncio.create_task(pool2.run(lambda: stop_flag))
+            for _ in range(40):
+                if pool2.stats()[1] == 1:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertEqual(pool2.stats()[1], 1)
+            # Immediately after handshake, backoff is NOT yet reset
+            self.assertEqual(slot.backoff._attempts, 1)
+            # After stable window elapses, backoff IS reset
+            await asyncio.sleep(0.32)
+            self.assertEqual(slot.backoff._attempts, 0)
+            stop_flag = True
+            await pool2.close()
+            await task
+        finally:
+            await srv.close()
+
+        # ESP-14: crashed slot task is logged and restarted cleanly
+        pool3 = EspHomeScannerPool(on_adv=lambda *_: None)
+        pool3.set_proxies([EspHomeProxyEntry("127.0.0.1", 65500, name="crash-p")])
+        calls = {"n": 0}
+        stop3 = False
+
+        async def _flaky_slot(_k: str, _s: _ProxySlot, _sf) -> None:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("boom")
+            await asyncio.sleep(0.2)
+
+        logs: list[str] = []
+        with mock.patch.object(EspHomeScannerPool, "_run_slot", side_effect=_flaky_slot), mock.patch(
+            "esphome.pool._log", side_effect=logs.append
+        ):
+            t3 = asyncio.create_task(pool3.run(lambda: stop3))
+            for _ in range(40):
+                if calls["n"] >= 2:
+                    break
+                await asyncio.sleep(0.02)
+            stop3 = True
+            await pool3.close()
+            await t3
+        self.assertGreaterEqual(calls["n"], 2)
+        self.assertTrue(any("RuntimeError" in m for m in logs))
+
+    async def test_esp10_connect_cancellation_cleans_up(self) -> None:
+        cli = EspHomeProxyClient("127.0.0.1", 6053, name="cancel-p")
+        closed_called = {"n": 0}
+
+        async def _hang_open(_host: str, _port: int):
+            await asyncio.sleep(10.0)
+
+        orig_close = cli.close
+
+        async def _spy_close() -> None:
+            closed_called["n"] += 1
+            await orig_close()
+
+        with mock.patch("asyncio.open_connection", side_effect=_hang_open), mock.patch.object(
+            cli, "close", side_effect=_spy_close
+        ):
+            t = asyncio.create_task(cli.connect(timeout=5.0))
+            await asyncio.sleep(0.03)
+            t.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await t
+        self.assertGreaterEqual(closed_called["n"], 1)
+        self.assertFalse(cli.connected)
+        self.assertIsNone(cli._rx_task)
+
+    async def test_esp12_15_malformed_addr_and_raw_adv_capability_bit(self) -> None:
+        # ESP-12: out-of-range BLE address (> 48 bits) drops frame, increments counter, keeps RX loop alive
+        srv = FakeEspHomeServer(name="esp-bad-addr")
+        port = await srv.start()
+        advs = []
+        try:
+            cli = EspHomeProxyClient(
+                "127.0.0.1",
+                port,
+                on_raw_adv=lambda _n, a: advs.append(a),
+                on_gatt_notify=lambda *_a: None,
+            )
+            await cli.connect(timeout=2.0)
+            bad_adv = pb_field_varint(1, 1 << 50) + pb_field_bytes(4, bytes([6, 0x16, 0x95, 0xFE, 0x10, 0x00, 0x01]))
+            good_adv = pb_field_varint(1, 0xAABBCCDDEE42) + pb_field_bytes(4, bytes([6, 0x16, 0x95, 0xFE, 0x10, 0x00, 0x01]))
+            await srv.send_all(MSG_BLE_RAW_ADV_RESP, pb_field_bytes(1, bad_adv) + pb_field_bytes(1, good_adv))
+            await srv.send_all(MSG_BLE_GATT_NOTIFY_DATA_RESP, pb_field_varint(1, 1 << 52) + pb_field_varint(2, 1))
+            for _ in range(20):
+                if advs and cli.malformed_frames >= 2:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertTrue(cli.connected)
+            self.assertGreaterEqual(cli.malformed_frames, 2)
+            self.assertEqual(len(advs), 1)
+            self.assertEqual(advs[0].mac, "AA:BB:CC:DD:EE:42")
+            await cli.close()
+        finally:
+            await srv.close()
+
+        # ESP-15: node without BLE_PROXY_FEATURE_RAW_ADVERTISEMENTS receives flags=0
+        srv_noraw = FakeEspHomeServer(name="esp-noraw", flags=BLE_PROXY_FEATURE_ACTIVE_CONNECTIONS)
+        port_nr = await srv_noraw.start()
+        try:
+            cli_nr = EspHomeProxyClient("127.0.0.1", port_nr)
+            await cli_nr.connect(timeout=2.0)
+            self.assertFalse(cli_nr.supports_raw_advertisements)
+            await cli_nr.subscribe_ble_advertisements(raw=True)
+            for _ in range(20):
+                if srv_noraw.sub_flags:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertEqual(srv_noraw.sub_flags, [0])
+            await cli_nr.close()
+        finally:
+            await srv_noraw.close()
+
+    async def test_esp16_tcp_fragmentation_and_sticky_frames(self) -> None:
+        # Both plaintext and Noise modes handle 1-byte TCP fragments and sticky batched frames
+        for psk in (None, os.urandom(32)):
+            srv = FakeEspHomeServer(noise_psk=psk, name="esp-frag")
+            srv.fragment_size = 1
+            port = await srv.start()
+            advs = []
+            try:
+                psk_b64 = base64.b64encode(psk).decode("ascii") if psk is not None else ""
+                cli = EspHomeProxyClient("127.0.0.1", port, noise_psk=psk_b64, on_raw_adv=lambda _n, a: advs.append(a))
+                await cli.connect(timeout=3.0)
+                self.assertIn("send_mesh_pdu", cli.services)
+                self.assertEqual(cli.services["send_mesh_pdu"].key, 0x12345678)
+                ad_fe95 = bytes([6, 0x16, 0x95, 0xFE, 0x10, 0x00, 0x01])
+                f1 = pb_field_bytes(1, pb_field_varint(1, 0xAABBCCDDEE51) + pb_field_bytes(4, ad_fe95))
+                f2 = pb_field_bytes(1, pb_field_varint(1, 0xAABBCCDDEE52) + pb_field_bytes(4, ad_fe95))
+                srv.fragment_size = 0
+                await srv.send_sticky([(MSG_BLE_RAW_ADV_RESP, f1), (MSG_BLE_RAW_ADV_RESP, f2)])
+                for _ in range(30):
+                    if len(advs) >= 2:
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertEqual([a.mac for a in advs[:2]], ["AA:BB:CC:DD:EE:51", "AA:BB:CC:DD:EE:52"])
+                await cli.close()
+            finally:
+                await srv.close()
 
 
 if __name__ == "__main__":

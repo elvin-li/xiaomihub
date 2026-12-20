@@ -48,6 +48,10 @@ _MAX_HOOK_THREADS = 4
 _HOOK_TIMEOUT_S = 30.0
 _OTA_HOOK_TIMEOUT_S = 300.0
 _ERR_INVALID = -1
+_ERR_UNAUTHORIZED = -10005
+_ERR_BUSY = -32000
+_ERR_UNAVAILABLE = -32001
+_ERR_TIMEOUT = -32002
 _OT_MAX_BUF = 262144
 _OT_MAX_PENDING = 512
 _OT_REQ_TTL_S = 30.0
@@ -106,9 +110,16 @@ _FALLBACK_OTA_LOCK = threading.Lock()
 class CentralCtlHandler:
     """Native `centralCtl` (`v0.0.5`) handling `update` -> `ota-apply.request`."""
 
-    def __init__(self, bus: MipsBusClient, data_dir: Path) -> None:
+    def __init__(
+        self,
+        bus: MipsBusClient,
+        data_dir: Path,
+        *,
+        auth_check: Callable[[str, mips_wire.MipsMessage], bool] | None = None,
+    ) -> None:
         self.bus = bus
         self.data_dir = data_dir
+        self._auth_check = auth_check
 
     def attach(self) -> None:
         for topic in (
@@ -137,6 +148,10 @@ class CentralCtlHandler:
             self.bus.reply(msg, '{"result":{}}')
             return
         if topic != "local/centralCtl/update":
+            return
+        if self._auth_check is not None and not self._auth_check(topic, msg):
+            _log_limited("centralCtl update denied by ACL")
+            self.bus.reply_error(msg, _ERR_UNAUTHORIZED, "Unauthorized")
             return
 
         try:
@@ -168,11 +183,14 @@ class OtHookHandler:
         rootfs: Path,
         chroot_env: dict[str, str],
         hook_runner: Callable[[str, list[str], float], int] | None = None,
+        *,
+        auth_check: Callable[[str, mips_wire.MipsMessage], bool] | None = None,
     ) -> None:
         self.bus = bus
         self.rootfs = rootfs
         self._hook_env = chroot_env
         self._hook_runner = hook_runner
+        self._auth_check = auth_check
         self._lock = threading.Lock()
         self._config_sig: tuple[int, int] | None = None
         self._message_hooks: dict[str, str] = {}
@@ -340,6 +358,9 @@ class OtHookHandler:
             return
         if not topic.startswith("local/ot/rpcDown/"):
             return
+        if self._auth_check is not None and not self._auth_check(topic, msg):
+            _log_limited(f"othook denied by ACL topic={topic!r}")
+            return
 
         method = topic[len("local/ot/rpcDown/"):]
         msg_hooks, online_hooks = self._reload_config_if_needed()
@@ -383,9 +404,16 @@ class OtHookHandler:
 class FileSyncSecondaryHandler:
     """Native `fileSync` secondary (`v0.0.10`) with clean handoff on `primary` failover."""
 
-    def __init__(self, bus: MipsBusClient, rootfs: Path) -> None:
+    def __init__(
+        self,
+        bus: MipsBusClient,
+        rootfs: Path,
+        *,
+        auth_check: Callable[[str, mips_wire.MipsMessage], bool] | None = None,
+    ) -> None:
         self.bus = bus
         self.rootfs = rootfs
+        self._auth_check = auth_check
         self._lock = threading.Lock()
         self._enabled = False
         self._did = ""
@@ -461,6 +489,10 @@ class FileSyncSecondaryHandler:
             self.bus.reply(msg, f'{{"version":"{FILESYNC_VERSION}","resourceSynced":true}}')
             return
         if topic == "local/fileSync/getDevicePSK":
+            if self._auth_check is not None and not self._auth_check(topic, msg):
+                _log_limited("fileSync getDevicePSK denied by ACL")
+                self.bus.reply_error(msg, _ERR_UNAUTHORIZED, "Unauthorized")
+                return
             psk_info = self._read_psk()
             if psk_info is None:
                 self.bus.reply_error(msg, _ERR_INVALID, "Can not get psk")
@@ -496,13 +528,33 @@ class OtBridgeHandler:
             self.bus.register_extra_fd(self._extra_fd)
             self.bus.register_periodic(self._periodic_wait_s, self._periodic_tick)
 
+    def _reply_error(
+        self,
+        orig_id: object,
+        has_orig_id: bool,
+        orig_mid: int,
+        reply_topic: str,
+        code: int,
+        message: str,
+    ) -> None:
+        if not reply_topic:
+            return
+        err_obj: dict[str, object] = {"error": {"code": code, "message": message}}
+        if has_orig_id:
+            err_obj["id"] = orig_id
+        body = json.dumps(err_obj, separators=(",", ":"), ensure_ascii=False)
+        self.bus.publish_mips(reply_topic, body, msg_id=orig_mid, version="local")
+
     def close(self) -> None:
         with self._lock:
             sock = self._ot_sock
             self._ot_sock = None
             self._rx_buf = b""
+            pending = list(self._pending.values())
             self._pending.clear()
         tcp_splice.close_sock(sock)
+        for orig_id, has_orig_id, orig_mid, reply_topic, _exp in pending:
+            self._reply_error(orig_id, has_orig_id, orig_mid, reply_topic, _ERR_UNAVAILABLE, "OT bridge shutting down")
 
     def _on_connect(self, _conn_stop: threading.Event) -> None:
         self.bus.publish_mips("local/ot/serviceReady", "{}")
@@ -517,6 +569,9 @@ class OtBridgeHandler:
         with self._lock:
             if self._ot_sock is None:
                 return 1.0
+            if self._pending:
+                earliest = min(v[4] for v in self._pending.values())
+                return max(0.2, min(1.0, earliest - time.monotonic()))
         return 10.0
 
     def _periodic_tick(self, now: float) -> None:
@@ -524,10 +579,15 @@ class OtBridgeHandler:
         self._ensure_connected(now)
 
     def _sweep_expired(self, now: float) -> None:
+        expired: list[tuple[object, bool, int, str, float]] = []
         with self._lock:
-            expired = [k for k, v in self._pending.items() if now >= v[4]]
-            for k in expired:
-                self._pending.pop(k, None)
+            exp_keys = [k for k, v in self._pending.items() if now >= v[4]]
+            for k in exp_keys:
+                item = self._pending.pop(k, None)
+                if item is not None:
+                    expired.append(item)
+        for orig_id, has_orig_id, orig_mid, reply_topic, _exp in expired:
+            self._reply_error(orig_id, has_orig_id, orig_mid, reply_topic, _ERR_TIMEOUT, "OT request timed out")
 
     def _ensure_connected(self, now: float) -> socket.socket | None:
         if self.ot_endpoint is None:
@@ -602,25 +662,47 @@ class OtBridgeHandler:
         try:
             obj = json.loads(msg.payload.decode("utf-8", "replace"))
         except Exception:
+            self._reply_error(None, False, msg.msg_id, msg.reply_topic or "", _ERR_INVALID, "Invalid request")
             return
         if not isinstance(obj, dict):
+            self._reply_error(None, False, msg.msg_id, msg.reply_topic or "", _ERR_INVALID, "Invalid request")
             return
 
         now = time.monotonic()
         has_orig_id = "id" in obj
         orig_id = obj.get("id")
+        reply_topic = msg.reply_topic or ""
         with self._lock:
             if len(self._pending) >= _OT_MAX_PENDING:
-                oldest = next(iter(self._pending), None)
-                if oldest is not None:
-                    self._pending.pop(oldest, None)
-            ot_id = self._alloc_ot_id_locked()
-            self._pending[ot_id] = (orig_id, has_orig_id, msg.msg_id, msg.reply_topic or "", now + _OT_REQ_TTL_S)
+                rejected = True
+                ot_id = 0
+            else:
+                rejected = False
+                ot_id = self._alloc_ot_id_locked()
+                self._pending[ot_id] = (orig_id, has_orig_id, msg.msg_id, reply_topic, now + _OT_REQ_TTL_S)
+        if rejected:
+            self._reply_error(
+                orig_id,
+                has_orig_id,
+                msg.msg_id,
+                reply_topic,
+                _ERR_BUSY,
+                "OT bridge pending limit reached",
+            )
+            return
         obj["id"] = ot_id
         encoded = (json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
         if not self._send_ot_json(encoded):
             with self._lock:
                 self._pending.pop(ot_id, None)
+            self._reply_error(
+                orig_id,
+                has_orig_id,
+                msg.msg_id,
+                reply_topic,
+                _ERR_UNAVAILABLE,
+                "OT client unavailable",
+            )
 
     def _on_ot_readable(self) -> None:
         with self._lock:
@@ -1234,12 +1316,13 @@ class MipsGlueService:
         rootfs: Path | str = "/opt/miot_rootfs",
         data_dir: Path | str = "/data",
         unix_sock: Path | str | None = None,
-        tcp_endpoint: tuple[str, int] | None = ("127.0.0.1", _DEFAULT_PORT),
+        tcp_endpoint: tuple[str, int] | None = None,
         ot_endpoint: tuple[str, int] | None = ("127.0.0.1", _DEFAULT_OT_PORT),
         did: str = "",
         lan_ip: str = "",
         chroot_env: dict[str, str] | None = None,
         hook_runner: Callable[[str, list[str], float], int] | None = None,
+        auth_check: Callable[[str, mips_wire.MipsMessage], bool] | None = None,
         on_role_change: Callable[[str], None] | None = None,
         prop_reader: Callable[[], dict[str, str]] | None = None,
         prop_writer: Callable[[dict[str, str]], None] | None = None,
@@ -1264,9 +1347,15 @@ class MipsGlueService:
             ping_interval_fn=lambda: 30.0,
             log_fn=log,
         )
-        self._centralctl = CentralCtlHandler(self.bus, self.data_dir)
-        self._othook = OtHookHandler(self.bus, self.rootfs, self._hook_env, hook_runner=hook_runner)
-        self._filesync = FileSyncSecondaryHandler(self.bus, self.rootfs)
+        self._centralctl = CentralCtlHandler(self.bus, self.data_dir, auth_check=auth_check)
+        self._othook = OtHookHandler(
+            self.bus,
+            self.rootfs,
+            self._hook_env,
+            hook_runner=hook_runner,
+            auth_check=auth_check,
+        )
+        self._filesync = FileSyncSecondaryHandler(self.bus, self.rootfs, auth_check=auth_check)
         self._ot = OtBridgeHandler(self.bus, ot_endpoint)
         self._basegw = BaseGwHandler(
             self.bus,

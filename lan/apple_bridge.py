@@ -45,6 +45,8 @@ MQTT_PORT = 18883
 MQTT_TARGET_PORT = 18884
 COPY_BUF = 65536
 MAX_TCP_WORKERS = 16
+MAX_TCP_PER_PEER = 4
+TCP_IDLE_TIMEOUT_S = 180.0
 MAX_UDP_UPSTREAMS = 128
 UDP_IDLE_S = 120.0
 ACCEPT_POLL_S = 0.5
@@ -84,11 +86,23 @@ _close_sock = tcp_splice.close_sock
 class TcpBridge:
     """Splice bind_ip:listen_port -> 127.0.0.1:target_port (or dynamic target_resolver)."""
 
-    def __init__(self, bind_ip: str, listen_port: int, target_port: int = 0, target_resolver=None) -> None:
+    def __init__(
+        self,
+        bind_ip: str,
+        listen_port: int,
+        target_port: int = 0,
+        target_resolver=None,
+        *,
+        idle_timeout: float | None = TCP_IDLE_TIMEOUT_S,
+        max_per_peer: int = MAX_TCP_PER_PEER,
+    ) -> None:
         self.bind_ip = bind_ip
         self.target_port = target_port
         self._target_resolver = target_resolver
+        self.idle_timeout = idle_timeout
+        self.max_per_peer = max(1, int(max_per_peer))
         self._active = 0
+        self._by_peer: dict[str, int] = {}
         self._lock = threading.Lock()
         self._state = threading.Lock()
         self._serving = False
@@ -145,7 +159,7 @@ class TcpBridge:
             return None
         return (host_str, port)
 
-    def _handle(self, client: socket.socket, stop: threading.Event) -> None:
+    def _handle(self, client: socket.socket, stop: threading.Event, peer_ip: str = "") -> None:
         upstream = None
         try:
             with self._state:
@@ -188,6 +202,7 @@ class TcpBridge:
                 half_close_timeout=15.0,
                 buf_size=COPY_BUF if dst_port == 28873 else 16384,
                 close_sockets=False,
+                idle_timeout=self.idle_timeout,
             )
         finally:
             with self._lock:
@@ -198,6 +213,12 @@ class TcpBridge:
             _close_sock(upstream)
             with self._lock:
                 self._active = max(0, self._active - 1)
+                if peer_ip:
+                    left = self._by_peer.get(peer_ip, 1) - 1
+                    if left <= 0:
+                        self._by_peer.pop(peer_ip, None)
+                    else:
+                        self._by_peer[peer_ip] = left
 
     def serve(self, stop: threading.Event) -> None:
         with self._state:
@@ -223,7 +244,7 @@ class TcpBridge:
                         self._wake.drain()
                         return
                     try:
-                        conn, _ = self._sock.accept()
+                        conn, addr = self._sock.accept()
                     except BlockingIOError:
                         continue
                     except OSError as exc:
@@ -234,23 +255,33 @@ class TcpBridge:
                             continue
                         return
                     conn.setblocking(True)
+                    peer_ip = str(addr[0]) if addr else ""
                     with self._state:
                         closing = self._closing
                     with self._lock:
-                        if closing or self._active >= MAX_TCP_WORKERS:
+                        peer_n = self._by_peer.get(peer_ip, 0) if peer_ip else 0
+                        if closing or self._active >= MAX_TCP_WORKERS or (bool(peer_ip) and peer_n >= self.max_per_peer):
                             _close_sock(conn)
                             continue
                         self._active += 1
+                        if peer_ip:
+                            self._by_peer[peer_ip] = peer_n + 1
                     try:
                         threading.Thread(
                             target=self._handle,
-                            args=(conn, stop),
+                            args=(conn, stop, peer_ip),
                             daemon=True,
                             name="apple-bridge-tcp",
                         ).start()
                     except BaseException:
                         with self._lock:
                             self._active = max(0, self._active - 1)
+                            if peer_ip:
+                                left = self._by_peer.get(peer_ip, 1) - 1
+                                if left <= 0:
+                                    self._by_peer.pop(peer_ip, None)
+                                else:
+                                    self._by_peer[peer_ip] = left
                         _close_sock(conn)
                         raise
         finally:
