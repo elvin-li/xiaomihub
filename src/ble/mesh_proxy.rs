@@ -1206,9 +1206,22 @@ mod tests {
             .await
             .unwrap();
 
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        let saved_seq: Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join("local/mesh_seq.json")).unwrap()).unwrap();
+        let seq_path = dir.join("local/mesh_seq.json");
+        let saved_seq: Value = {
+            let mut found = None;
+            for _ in 0..100 {
+                if let Ok(raw) = std::fs::read_to_string(&seq_path) {
+                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                        if val["iv_index"] == 12 {
+                            found = Some(val);
+                            break;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            found.expect("local/mesh_seq.json should advance iv_index to 12")
+        };
         assert_eq!(saved_seq["iv_index"], 12);
 
         // 2. Feed AD 0x2A encrypted Mesh Network PDU from node 0x0022 (siid=2, piid=1, val=true)
