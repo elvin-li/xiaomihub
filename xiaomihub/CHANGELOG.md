@@ -4,6 +4,12 @@ Starting with **`0.9.14`**, the canonical `xiaomihub` HAOS App and Docker image 
 
 自 **`0.9.14`** 起，主线 `xiaomihub` HAOS 应用与 Docker 镜像已统一切换为 **`native` 默认主分支的单文件 Rust 原生版**；下方 `0.6.4`–`0.2.0` 为历史 Python 容器版记录（归档于 `main` 分支）。
 
+## 0.9.18 - 2026-12-21
+
+### Changed / 变更
+
+- Aligned shared `smarthome-core` crates (`mesh-core`, `protocols-core`) to `052c122` (Round 5 security & stability hardening: `tls-psk` key zeroization, strict bounds/fallback checks). / 对齐共享内核 `smarthome-core@052c122`（Round 5 安全与稳定性加固）。
+
 ## 0.9.17 - 2026-12-21
 
 ### Fixed / 修复
