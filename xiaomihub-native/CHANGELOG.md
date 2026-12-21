@@ -4,6 +4,22 @@ Release history for **XiaomiHub Native (`native` default branch, single-binary R
 
 **XiaomiHub Native（`native` 默认主分支，单文件 Rust 原生版）**更新日志。
 
+## 0.9.20 - 2026-12-21
+
+### Changed, Optimized & Fixed / 架构去重、性能优化与修复
+
+- **Shared `smarthome-core@21e2a1d` Kernel Unification** / **统一收敛至 `smarthome-core@21e2a1d` 共享内核**：
+  - Deduplicated `src/ble/mesh_health.rs` (`PowerSource`, `WIFI_OVERRIDE_MODELS`, `is_wifi_override_model`, `classify_power_source`, `PowerSupplyBinding`, `SupplyBindingMode`, and `LifeguardObserver`) onto zero-allocation `mesh_core::classify` and `mesh_core::health`.
+  - Deduplicated `src/ble/mibeacon.rs` (`0x5C01`/`0x5C02`/`0x484F`/`0x4850` EID decoding, `is_mibeacon_event_eid`, `is_zero_payload_event_eid`) onto `mesh_core::mibeacon`.
+  - Deduplicated `src/integrations/unihome_link.rs` `LINK-01` authenticated framing (`FEATURE_FRAME_AUTH`, directional session MAC keys, `wrap_auth_frame`/`unwrap_auth_frame`, `try_decode_raw_frame`) onto `protocols_core::unihome_link`.
+- **Zero Production `.unwrap()` / `.expect()` Guarantee** / **生产代码零 `.unwrap()` / `.expect()` 稳定性加固**：
+  - Eliminated all remaining production `.unwrap()` calls across `src/ble/mesh_health.rs`, `src/ble/mibeacon.rs`, and `src/integrations/unihome_link.rs`.
+- **Flash/SSD Disk-Wear & HA Recorder Reduction** / **闪存/SSD 磨损抑制与 HA 遥测去抖**：
+  - Delegated `src/config.rs` atomic persistence to `mesh_core::persist::atomic_write_if_changed` (nofollow byte-equality + permissions check before temp-file allocation or `fsync`).
+  - Integrated stateful 60s `mesh_core::telemetry::TelemetryGate` into `src/integrations/ha_mqtt.rs` so sub-deadband BLE temperature/humidity/illuminance/RSSI ADC noise updates in-memory state without flooding MQTT or Home Assistant Recorder SQLite/PostgreSQL, while discrete states and control replies publish immediately.
+- **Management Console Visual Polish (`src/integrations/console.html`)** / **管理控制台排版与视觉打磨**：
+  - Added frosted translucent sticky topbar, softened card borders, and enforced `tabular-nums` across live counters, tiles, badges, and status lines to eliminate numeric jitter.
+
 ## 0.9.19 - 2026-12-21
 
 ### Changed & Fixed / 变更与修复

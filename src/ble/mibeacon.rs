@@ -1,96 +1,25 @@
 //! Thin adapter re-exporting `mesh_core::mibeacon` and mapping EID updates to `LinkVal`.
 
+use crate::integrations::unihome_link::LinkVal;
+#[cfg(test)]
 use crate::integrations::unihome_link::{
-    LinkVal, PIID_HUMIDITY, PIID_NO_MOTION_SECONDS, PIID_OCCUPANCY, PIID_TEMPERATURE, SENSOR_SIID,
+    PIID_HUMIDITY, PIID_NO_MOTION_SECONDS, PIID_OCCUPANCY, PIID_TEMPERATURE, SENSOR_SIID,
 };
 pub use mesh_core::mibeacon::{
     decrypt_mibeacon_frame, decrypt_mibeacon_ref_with_cipher, expand_legacy_beaconkey,
-    extract_fe95_dedup_fields, extract_mibeacon_full_counter_ref, is_placeholder_beaconkey,
-    mac_le_to_u64, parse_beaconkey_hex, parse_mac_le, parse_mac_u64, parse_mibeacon,
-    parse_mibeacon_objects, parse_mibeacon_objects_ref, parse_mibeacon_ref, MiBeaconFrame,
-    MiBeaconReplayWindow,
+    extract_fe95_dedup_fields, extract_mibeacon_full_counter_ref, is_mibeacon_event_eid,
+    is_placeholder_beaconkey, is_zero_payload_event_eid, mac_le_to_u64, parse_beaconkey_hex,
+    parse_mac_le, parse_mac_u64, parse_mibeacon, parse_mibeacon_objects, parse_mibeacon_objects_ref,
+    parse_mibeacon_ref, MiBeaconFrame, MiBeaconReplayWindow,
 };
 
-fn decode_uint_le_strict(edata: &[u8]) -> Option<u32> {
-    match edata.len() {
-        1 => Some(edata[0] as u32),
-        2 => Some(u16::from_le_bytes([edata[0], edata[1]]) as u32),
-        4 => Some(u32::from_le_bytes([edata[0], edata[1], edata[2], edata[3]])),
-        _ => None,
-    }
-}
-
-/// Returns `true` for legacy MiBeacon or MIoT Spec v2 BLE event EIDs (must push live, never cache).
-pub fn is_mibeacon_event_eid(eid: u32) -> bool {
-    matches!(
-        eid,
-        0x0003 | 0x0006 | 0x0007 | 0x000B | 0x000F | 0x0010 | 0x1001 | 0x3003
-    ) || ((0x4800..=0x7FFF).contains(&eid) && (eid & 0x0200) != 0)
-}
-
-fn is_zero_payload_event_eid(eid: u16) -> bool {
-    matches!(
-        eid,
-        0x4A0C..=0x4A0E
-            | 0x4E0C..=0x4E0E
-            | 0x560C..=0x560E
-            | 0x4E01
-            | 0x4E02
-            | 0x4A1C
-            | 0x561C
-            | 0x5606
-            | 0x5A06
-            | 0x5E06
-    )
-}
-
-/// Map decoded MiBeacon EID TLV objects into `(SENSOR_SIID=90, piid, LinkVal)` tuples.
+/// Map decoded MiBeacon EID TLV objects into `(SENSOR_SIID=90, piid, LinkVal)` tuples
+/// via the unified zero-panic `mesh_core::mibeacon` decoder.
 pub fn decode_mibeacon_eid_to_props(eid: u16, edata: &[u8]) -> Vec<(u32, u32, LinkVal)> {
-    let mut out: Vec<(u32, u32, LinkVal)> = mesh_core::mibeacon::decode_mibeacon_eid_to_props(eid, edata)
+    mesh_core::mibeacon::decode_mibeacon_eid_to_props(eid, edata)
         .into_iter()
         .map(|(s, p, v)| (s, p, LinkVal::from(v)))
-        .collect();
-    if !out.is_empty() {
-        return out;
-    }
-    let n = edata.len();
-    match eid {
-        0x5C01 if n >= 4 => {
-            let v = f32::from_le_bytes(edata[..4].try_into().unwrap()) as f64;
-            if v.is_finite() && (-60.0..=125.0).contains(&v) {
-                out.push((SENSOR_SIID, PIID_TEMPERATURE, LinkVal::Float((v * 10.0).round() / 10.0)));
-            }
-        }
-        0x5C02 if n == 1 || n >= 4 => {
-            let v = if n == 1 {
-                edata[0] as f64
-            } else {
-                f32::from_le_bytes(edata[..4].try_into().unwrap()) as f64
-            };
-            if v.is_finite() && (0.0..=100.0).contains(&v) {
-                out.push((SENSOR_SIID, PIID_HUMIDITY, LinkVal::Float((v * 10.0).round() / 10.0)));
-            }
-        }
-        0x484F => {
-            if let Some(mins) = decode_uint_le_strict(edata) {
-                if mins <= 100_000 {
-                    out.push((SENSOR_SIID, PIID_NO_MOTION_SECONDS, LinkVal::Int((mins * 60) as i64)));
-                    if mins > 0 {
-                        out.push((SENSOR_SIID, PIID_OCCUPANCY, LinkVal::Bool(false)));
-                    }
-                }
-            }
-        }
-        0x4850 => {
-            if let Some(mins) = decode_uint_le_strict(edata) {
-                if mins > 0 && mins <= 100_000 {
-                    out.push((SENSOR_SIID, PIID_OCCUPANCY, LinkVal::Bool(true)));
-                }
-            }
-        }
-        _ => {}
-    }
-    out
+        .collect()
 }
 
 /// Map a MiBeacon EID TLV object for UniHome Link:

@@ -3,7 +3,6 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
@@ -582,52 +581,7 @@ pub fn atomic_write_bytes_nosync(path: &Path, bytes: &[u8], mode: u32) -> Result
 }
 
 fn atomic_write_bytes_inner(path: &Path, bytes: &[u8], mode: u32, sync: bool) -> Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.is_file() && meta.len() == bytes.len() as u64 {
-            #[cfg(unix)]
-            let mode_ok = {
-                use std::os::unix::fs::PermissionsExt;
-                (meta.permissions().mode() & 0o777) == (mode & 0o777)
-            };
-            #[cfg(not(unix))]
-            let mode_ok = true;
-            if mode_ok && fs::read(path).ok().as_deref() == Some(bytes) {
-                return Ok(());
-            }
-        }
-    }
-
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    let write_res: Result<()> = (|| {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(mode);
-        }
-        #[cfg(not(unix))]
-        let _ = mode;
-        let mut f = opts.open(&tmp)?;
-        f.write_all(bytes)?;
-        if sync {
-            f.sync_all()?;
-        }
-        drop(f);
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
+    mesh_core::persist::atomic_write_if_changed(path, bytes, Some(mode), sync)?;
     Ok(())
 }
 

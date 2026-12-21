@@ -6,168 +6,13 @@
 use crate::ble::mesh_proxy::{MeshCommandBus, MeshOp};
 use crate::bus::MipsBus;
 use crate::config::NativeConfig;
-use crate::crypto::{hmac_sha256_parts, random_bytes};
+use crate::crypto::random_bytes;
 use crate::secondary::{HubRoleState, ROLE_PRIMARY};
 use crate::store::HubStore;
 use crate::util::write_all_timed;
 use anyhow::{bail, Result};
 use bytes::Bytes;
 pub use protocols_core::unihome_link::*;
-
-// ---------------------------------------------------------------------------
-// LINK-01: Frame Auth & Feature-Bound Proof (byte-exact with UniHome v0.6.18)
-// ---------------------------------------------------------------------------
-
-pub const FEATURE_FRAME_AUTH: u64 = 0x01;
-pub const MAC_DIR_C2S: u8 = 0x01;
-pub const MAC_DIR_S2C: u8 = 0x02;
-pub const CTX_MAC_C2S: &[u8] = b"xhl1-mac-c2s";
-pub const CTX_MAC_S2C: &[u8] = b"xhl1-mac-s2c";
-pub const MAC_TAG_LEN: usize = 32;
-pub const MAC_HDR_LEN: usize = 9; // direction (1B) + uint64 BE seq (8B)
-pub const MAC_OVERHEAD: usize = MAC_HDR_LEN + MAC_TAG_LEN; // 41
-
-pub fn link_server_proof_features(key: &[u8], cnonce: &[u8], snonce: &[u8], features: u64) -> [u8; 32] {
-    if (features & 0xFFFF_FFFF) == 0 {
-        hmac_sha256_parts(key, &[b"xhl1-server", cnonce, snonce])
-    } else {
-        let fbytes = (features as u32).to_be_bytes();
-        hmac_sha256_parts(key, &[b"xhl1-server", cnonce, snonce, &fbytes])
-    }
-}
-
-pub fn link_client_proof_features(key: &[u8], cnonce: &[u8], snonce: &[u8], features: u64) -> [u8; 32] {
-    if (features & 0xFFFF_FFFF) == 0 {
-        hmac_sha256_parts(key, &[b"xhl1-client", snonce, cnonce])
-    } else {
-        let fbytes = (features as u32).to_be_bytes();
-        hmac_sha256_parts(key, &[b"xhl1-client", snonce, cnonce, &fbytes])
-    }
-}
-
-pub fn derive_session_mac_keys(key: &[u8], cnonce: &[u8], snonce: &[u8]) -> ([u8; 32], [u8; 32]) {
-    let c2s_key = hmac_sha256_parts(key, &[CTX_MAC_C2S, cnonce, snonce]);
-    let s2c_key = hmac_sha256_parts(key, &[CTX_MAC_S2C, snonce, cnonce]);
-    (c2s_key, s2c_key)
-}
-
-pub fn strip_frame_length(frame: &[u8]) -> Result<&[u8]> {
-    let (_, pos) = dec_uvarint(frame, 0, frame.len())?;
-    Ok(&frame[pos..])
-}
-
-pub fn wrap_auth_frame(key: &[u8; 32], direction: u8, seq: u64, inner: &[u8]) -> Result<Vec<u8>> {
-    if direction != MAC_DIR_C2S && direction != MAC_DIR_S2C {
-        bail!("bad auth direction");
-    }
-    if seq == 0 {
-        bail!("bad auth seq");
-    }
-    let payload_len = MAC_HDR_LEN
-        .checked_add(inner.len())
-        .and_then(|v| v.checked_add(MAC_TAG_LEN))
-        .ok_or_else(|| anyhow::anyhow!("auth frame length overflow"))?;
-    if payload_len > MAX_FRAME + MAC_OVERHEAD {
-        bail!("frame too large");
-    }
-    let mut hdr = [0u8; MAC_HDR_LEN];
-    hdr[0] = direction;
-    hdr[1..9].copy_from_slice(&seq.to_be_bytes());
-    let tag = hmac_sha256_parts(key, &[&hdr, inner]);
-
-    let mut out = Vec::with_capacity(5 + payload_len);
-    enc_uvarint_into(payload_len as u64, &mut out);
-    out.extend_from_slice(&hdr);
-    out.extend_from_slice(inner);
-    out.extend_from_slice(&tag);
-    Ok(out)
-}
-
-pub fn unwrap_auth_frame<'a>(
-    key: &[u8; 32],
-    expected_direction: u8,
-    last_seq: u64,
-    payload: &'a [u8],
-) -> Result<(u64, &'a [u8])> {
-    if payload.len() < MAC_OVERHEAD + 1 {
-        bail!("truncated auth frame");
-    }
-    if payload[0] != expected_direction {
-        bail!("auth direction mismatch");
-    }
-    let seq = u64::from_be_bytes(payload[1..9].try_into().unwrap());
-    if seq <= last_seq {
-        bail!("auth replay or out-of-order frame");
-    }
-    let body_end = payload.len() - MAC_TAG_LEN;
-    let inner = &payload[MAC_HDR_LEN..body_end];
-    let tag = &payload[body_end..];
-    let expected_tag = hmac_sha256_parts(key, &[&payload[..body_end]]);
-    if !mesh_core::crypto::ct_eq(tag, &expected_tag) {
-        bail!("auth tag mismatch");
-    }
-    Ok((seq, inner))
-}
-
-fn decode_uvarint_streaming(buf: &[u8]) -> Result<Option<(u64, usize)>> {
-    let mut val = 0u64;
-    let mut shift = 0u32;
-    for (i, &b) in buf.iter().enumerate() {
-        if i == 9 {
-            if b > 0x01 {
-                bail!("varint overflow");
-            }
-            return Ok(Some((val | ((b as u64) << 63), 10)));
-        }
-        val |= ((b & 0x7F) as u64) << shift;
-        if (b & 0x80) == 0 {
-            return Ok(Some((val, i + 1)));
-        }
-        shift += 7;
-    }
-    if buf.len() >= 10 {
-        bail!("varint too long");
-    }
-    Ok(None)
-}
-
-pub fn try_decode_raw_frame(buf: &[u8], max_frame: usize) -> Result<Option<(&[u8], usize)>> {
-    if buf.is_empty() {
-        return Ok(None);
-    }
-    let Some((len_u, hdr_end)) = decode_uvarint_streaming(buf)? else {
-        return Ok(None);
-    };
-    let len = usize::try_from(len_u).map_err(|_| anyhow::anyhow!("bad frame length"))?;
-    if len == 0 || len > max_frame {
-        bail!("bad frame length {len}");
-    }
-    let Some(limit) = hdr_end.checked_add(len) else {
-        bail!("frame length overflow");
-    };
-    if buf.len() < limit {
-        return Ok(None);
-    }
-    Ok(Some((&buf[hdr_end..limit], limit)))
-}
-
-pub fn decode_frame_inner(inner: &[u8]) -> Result<(u8, u64, Option<LinkVal>)> {
-    if inner.is_empty() {
-        bail!("truncated inner frame");
-    }
-    let ftype = inner[0];
-    let (seq, pos) = dec_uvarint(inner, 1, inner.len())?;
-    let body = if pos == inner.len() {
-        None
-    } else {
-        let (v, end_pos) = decode_value(inner, pos, 0, inner.len())?;
-        if end_pos != inner.len() {
-            bail!("trailing bytes after frame value");
-        }
-        Some(v)
-    };
-    Ok((ftype, seq, body))
-}
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -1134,10 +979,9 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
         } else {
             PRE_AUTH_MAX_FRAME
         };
-        while let Some((ftype, seq, body)) = if stage == ClientStage::Ready && frame_auth.is_some() {
+        while let Some((ftype, seq, body)) = if let (ClientStage::Ready, Some(ref mut fa)) = (&stage, &mut frame_auth) {
             match try_decode_raw_frame(&rx_buf, max_len)? {
                 Some((payload, used)) => {
-                    let fa = frame_auth.as_mut().unwrap();
                     let (new_seq, inner) = unwrap_auth_frame(&fa.c2s_key, MAC_DIR_C2S, fa.rx_seq, payload)?;
                     fa.rx_seq = new_seq;
                     let dec = decode_frame_inner(inner)?;

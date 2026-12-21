@@ -12,36 +12,19 @@
 
 #![allow(dead_code)]
 
-use mesh_core::health::{compute_probe_timeout, compute_silence_timeout, RingBool, RingF64};
+pub use mesh_core::classify::{
+    classify_mesh_power_source, is_wifi_override_model, ClassifiedPower as PowerSource,
+    WIFI_OVERRIDE_MODELS,
+};
+use mesh_core::health::{
+    compute_probe_timeout, compute_silence_timeout, LifeguardObserver as CoreLifeguardObserver,
+    RingBool, RingF64,
+};
+pub use mesh_core::health::{PowerSupplyBinding, SupplyBindingMode};
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 const MAX_PROBE_COMMANDS: usize = 8;
 const MAX_DIAG_REASONS: usize = 64;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PowerSource {
-    Mains,
-    Battery,
-    Sleepy,
-    EventOnly,
-    Unknown,
-}
-
-impl PowerSource {
-    pub fn is_passive_only(self) -> bool {
-        matches!(self, Self::Battery | Self::Sleepy | Self::EventOnly)
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Mains => "mains",
-            Self::Battery => "battery",
-            Self::Sleepy => "sleepy",
-            Self::EventOnly => "event_only",
-            Self::Unknown => "unknown",
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HealthState {
@@ -95,12 +78,6 @@ impl ProbeOutcome {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SupplyBindingMode {
-    ExplicitHardwired,
-    FlexSwitch,
-    Inferred,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HealthDimensions {
@@ -141,13 +118,6 @@ impl ProbeCommand {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct PowerSupplyBinding {
-    pub switch_did: String,
-    pub switch_siid: u32,
-    pub light_dids: Vec<String>,
-    pub mode: SupplyBindingMode,
-}
 
 #[derive(Debug, Clone)]
 pub struct HealthMonitorConfig {
@@ -210,17 +180,7 @@ impl Default for HealthMonitorConfig {
     }
 }
 
-pub const WIFI_OVERRIDE_MODELS: &[&str] = &[
-    "jdjz.light.grf2",
-    "xiaomi.light.bar2",
-    "xiaomi.light.lamp34",
-];
-
-pub fn is_wifi_override_model(model: &str) -> bool {
-    let m = model.trim().to_ascii_lowercase();
-    WIFI_OVERRIDE_MODELS.contains(&m.as_str())
-}
-
+#[inline]
 pub fn classify_power_source(
     model: &str,
     category: &str,
@@ -228,141 +188,68 @@ pub fn classify_power_source(
     has_ac_service: bool,
     is_event_only: bool,
 ) -> PowerSource {
-    let m = model.trim().to_ascii_lowercase();
-    let cat = category.trim().to_ascii_lowercase();
-    const MAINS_OCCUPANCY_MODELS: &[&str] = &[
-        "090615.sensor_occupy.mw",
-        "090615.sensor_occupy.xw",
-        "ainice.sensor_occupy.rd",
-        "izq.sensor_occupy.24",
-        "izq.sensor_occupy.24n",
-        "linp.sensor_occupy.es4b",
-        "linp.sensor_occupy.hb01",
-        "lumi.motion.ac01",
-        "lumi.sensor_occupy.acn01",
-        "lumi.sensor_occupy.agl1",
-        "rhj.sensor_occupy.l730a",
-        "yeelink.sensor_occupy.a",
-    ];
-    const MAINS_OCCUPANCY_PREFIXES: &[&str] = &[
-        "linp.sensor_occupy.",
-        "isa.sensor_occupy.",
-        "rhj.sensor_occupy.",
-    ];
-    const EVENT_CATS: &[&str] = &["remote", "button", "knob", "wireless_switch", "doorbell"];
-    const EVENT_TOKS: &[&str] = &["wireless_switch", "remote", "button", "knob", "doorbell", ".switch.b"];
-    const MAINS_CATS: &[&str] = &[
-        "light", "curtain", "cover", "relay", "plug", "outlet", "climate", "gateway", "fan", "heater",
-    ];
-    const MAINS_TOKS: &[&str] = &[
-        "light",
-        "bulb",
-        "lamp",
-        "ceiling",
-        "curtain",
-        "plug",
-        "outlet",
-        "relay",
-        "aircondition",
-        "thermostat",
-        "mesh_gateway",
-    ];
-    const BAT_CATS: &[&str] = &["sensor", "binary_sensor", "lock"];
-    const BAT_TOKS: &[&str] = &[".sensor_", ".magnet.", ".motion.", ".lock.", "door_lock", "cateye"];
-
-    if is_event_only || EVENT_CATS.contains(&cat.as_str()) {
-        return PowerSource::EventOnly;
-    }
-    if EVENT_TOKS.iter().any(|t| m.contains(t)) && !MAINS_CATS.contains(&cat.as_str()) {
-        return PowerSource::EventOnly;
-    }
-    if MAINS_OCCUPANCY_MODELS.contains(&m.as_str())
-        || MAINS_OCCUPANCY_PREFIXES.iter().any(|p| m.starts_with(p))
-    {
-        return PowerSource::Mains;
-    }
-    if BAT_CATS.contains(&cat.as_str())
-        || m.starts_with("lock.")
-        || (BAT_TOKS.iter().any(|t| m.contains(t)) && !MAINS_TOKS.iter().any(|t| m.contains(t)))
-    {
-        return PowerSource::Battery;
-    }
-    if MAINS_CATS.contains(&cat.as_str()) || MAINS_TOKS.iter().any(|t| m.contains(t)) {
-        return PowerSource::Mains;
-    }
-    if cat == "switch" && !EVENT_TOKS.iter().any(|t| m.contains(t)) {
-        return PowerSource::Mains;
-    }
-    if has_battery_service && !has_ac_service {
-        return PowerSource::Battery;
-    }
-    if has_ac_service {
-        return PowerSource::Mains;
-    }
-    PowerSource::Unknown
+    classify_mesh_power_source(
+        model,
+        category,
+        "",
+        has_battery_service,
+        has_ac_service,
+        is_event_only,
+    )
 }
 
-
-
-#[derive(Debug, Default)]
+/// Monotonic `Instant`-anchored adapter around `mesh_core::health::LifeguardObserver`.
+#[derive(Debug)]
 pub struct LifeguardObserver {
+    epoch: Instant,
     pub proxy_connected: bool,
     pub subscription_conflict: bool,
-    pub last_any_rx: Option<Instant>,
-    pub tx_fail_streak: u32,
-    pub consec_congestion: u32,
-    pub breaker_open_until: Option<Instant>,
-    pub breaker_reason: &'static str,
-    pub canary_checks: u64,
-    pub canary_failures: u64,
-    pub breaker_trips: u64,
-    pub last_canary_ok: Option<Instant>,
+    inner: CoreLifeguardObserver,
+}
+
+impl Default for LifeguardObserver {
+    fn default() -> Self {
+        Self {
+            epoch: Instant::now(),
+            proxy_connected: false,
+            subscription_conflict: false,
+            inner: CoreLifeguardObserver::default(),
+        }
+    }
 }
 
 impl LifeguardObserver {
+    #[inline]
+    fn to_secs(&self, now: Instant) -> f64 {
+        now.saturating_duration_since(self.epoch).as_secs_f64()
+    }
+
     pub fn record_rx(&mut self, now: Instant) {
-        self.last_any_rx = Some(match self.last_any_rx {
-            Some(prev) if prev > now => prev,
-            _ => now,
-        });
+        let s = self.to_secs(now);
+        self.inner.record_rx(s);
     }
 
     pub fn record_tx_result(&mut self, ok: bool, now: Instant, threshold: u32, cooldown_s: f64) {
-        if ok {
-            self.tx_fail_streak = 0;
-            return;
-        }
-        self.tx_fail_streak += 1;
-        if self.tx_fail_streak >= threshold.max(1) {
-            self.trip_breaker(now, "tx_fail_streak", cooldown_s);
-        }
+        self.inner.proxy_connected = self.proxy_connected;
+        self.inner.subscription_conflict = self.subscription_conflict;
+        let s = self.to_secs(now);
+        self.inner.record_tx_result(ok, s, threshold, cooldown_s);
     }
 
     pub fn is_rx_healthy(&self, now: Instant, stale_timeout_s: f64, has_active: bool) -> bool {
-        if !self.proxy_connected || self.subscription_conflict {
-            return false;
-        }
-        if !has_active {
-            return true;
-        }
-        match self.last_any_rx {
-            None => true,
-            Some(ts) => now.saturating_duration_since(ts).as_secs_f64() < stale_timeout_s.max(5.0),
-        }
+        let mut tmp = self.inner.clone();
+        tmp.proxy_connected = self.proxy_connected;
+        tmp.subscription_conflict = self.subscription_conflict;
+        tmp.is_rx_healthy(self.to_secs(now), stale_timeout_s, has_active)
     }
 
     pub fn is_breaker_open(&self, now: Instant) -> bool {
-        matches!(self.breaker_open_until, Some(until) if now < until)
+        self.inner.is_breaker_open(self.to_secs(now))
     }
 
     pub fn trip_breaker(&mut self, now: Instant, reason: &'static str, cooldown_s: f64) {
-        let until = now + Duration::from_secs_f64(cooldown_s.max(1.0));
-        if matches!(self.breaker_open_until, Some(prev) if prev >= until) {
-            return;
-        }
-        self.breaker_open_until = Some(until);
-        self.breaker_reason = reason;
-        self.breaker_trips += 1;
+        let s = self.to_secs(now);
+        self.inner.trip_breaker(s, reason, cooldown_s);
     }
 
     pub fn select_canary(&self, tracker: &MeshHealthTracker, exclude_did: &str) -> Option<String> {
@@ -769,7 +656,9 @@ impl MeshHealthTracker {
                 }
                 continue;
             }
-            let rec = self.records.get_mut(&did).unwrap();
+            let Some(rec) = self.records.get_mut(&did) else {
+                continue;
+            };
             if rec.probe_inflight {
                 continue;
             }

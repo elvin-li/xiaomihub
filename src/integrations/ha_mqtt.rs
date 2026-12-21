@@ -534,6 +534,8 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
     let mesh_cmd_prefix = format!("{}/mesh/", settings.topic_prefix);
     let mut iot_rx = bus.subscribe("local/appMsg/notify/iot/#");
     let mut state_cache: HashMap<String, Map<String, Value>> = HashMap::new();
+    let mut telemetry_gate = mesh_core::telemetry::TelemetryGate::new(1024, 60.0);
+    let gate_epoch = std::time::Instant::now();
     let mut ping_tick = tokio::time::interval(Duration::from_secs(30));
     ping_tick.tick().await;
     let mut discovery_tick = tokio::time::interval(Duration::from_secs(60));
@@ -648,6 +650,23 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
                 if let Ok(ev) = serde_json::from_slice::<IotNotifyMsg<'_>>(&msg.payload) {
                     let did_str = ev.did.as_ref();
                     if !did_str.is_empty() && ev.siid > 0 && ev.piid > 0 {
+                        let should_emit = should_publish_ha_telemetry(
+                            &mut telemetry_gate,
+                            did_str,
+                            ev.siid,
+                            ev.piid,
+                            &ev.value,
+                            gate_epoch.elapsed().as_secs_f64(),
+                        );
+                        let prop_key = format!("p_{}_{}", ev.siid, ev.piid);
+                        if !should_emit {
+                            if let Some(entry) = state_cache.get_mut(did_str) {
+                                if entry.contains_key(&prop_key) || entry.len() < 128 {
+                                    entry.insert(prop_key, ev.value);
+                                }
+                                continue;
+                            }
+                        }
                         let st_topic_buf;
                         let st_topic = if let Some(meta) = by_did.get(did_str) {
                             meta.state_topic.as_str()
@@ -675,8 +694,8 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
                             st_topic_buf.as_str()
                         };
                         if let Some(entry) = state_cache.get_mut(did_str) {
-                            if entry.len() < 128 {
-                                entry.insert(format!("p_{}_{}", ev.siid, ev.piid), ev.value);
+                            if entry.contains_key(&prop_key) || entry.len() < 128 {
+                                entry.insert(prop_key, ev.value);
                             }
                             if let Ok(st_bytes) = serde_json::to_vec(entry) {
                                 mqtt_write_timed(&mut stream, &encode_mqtt_publish_ex(st_topic, &st_bytes, 0, None, true)?).await?;
@@ -684,14 +703,14 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
                             }
                         } else if state_cache.len() < MAX_HA_CACHED_DEVICES {
                             let entry = state_cache.entry(did_str.to_string()).or_default();
-                            entry.insert(format!("p_{}_{}", ev.siid, ev.piid), ev.value);
+                            entry.insert(prop_key, ev.value);
                             if let Ok(st_bytes) = serde_json::to_vec(entry) {
                                 mqtt_write_timed(&mut stream, &encode_mqtt_publish_ex(st_topic, &st_bytes, 0, None, true)?).await?;
                                 ha_stats.published.fetch_add(1, Ordering::Relaxed);
                             }
                         } else {
                             let mut one = Map::new();
-                            one.insert(format!("p_{}_{}", ev.siid, ev.piid), ev.value);
+                            one.insert(prop_key, ev.value);
                             if let Ok(st_bytes) = serde_json::to_vec(&one) {
                                 mqtt_write_timed(&mut stream, &encode_mqtt_publish_ex(st_topic, &st_bytes, 0, None, true)?).await?;
                                 ha_stats.published.fetch_add(1, Ordering::Relaxed);
@@ -713,6 +732,37 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     }
+}
+
+/// Suppress sub-deadband BLE numeric jitter (`SENSOR_SIID == 90`) within a 60s window
+/// while passing first-sight readings, significant shifts, and all discrete/control states immediately.
+pub(crate) fn should_publish_ha_telemetry(
+    gate: &mut mesh_core::telemetry::TelemetryGate,
+    did: &str,
+    siid: u64,
+    piid: u64,
+    val: &Value,
+    now_s: f64,
+) -> bool {
+    if siid != 90 {
+        return true;
+    }
+    let dev_cls = match piid {
+        1 => "temperature",
+        2 => "humidity",
+        3 => "battery",
+        4 => "illuminance",
+        11 => "signal_strength",
+        _ => return true,
+    };
+    let Some(num) = val.as_f64() else {
+        return true;
+    };
+    if !num.is_finite() {
+        return true;
+    }
+    let key = format!("{did}:{siid}:{piid}");
+    gate.should_emit(&key, dev_cls, num, now_s)
 }
 
 fn parse_ha_set_payload(did: &str, payload: &[u8]) -> Option<MeshOp> {
@@ -913,6 +963,25 @@ mod tests {
         let _ = h.await;
         let _ = srv.await;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ha_mqtt_telemetry_gate_suppresses_ble_jitter_and_passes_discrete_states() {
+        let mut gate = mesh_core::telemetry::TelemetryGate::new(64, 60.0);
+        // First reading always emits
+        assert!(should_publish_ha_telemetry(&mut gate, "blt.3.ht", 90, 1, &json!(23.4), 0.0));
+        // 0.1 C jitter within 60s suppressed
+        assert!(!should_publish_ha_telemetry(&mut gate, "blt.3.ht", 90, 1, &json!(23.5), 12.0));
+        // >= 0.15 C change emits immediately
+        assert!(should_publish_ha_telemetry(&mut gate, "blt.3.ht", 90, 1, &json!(23.6), 20.0));
+        // RSSI 2 dBm jitter suppressed; 4 dBm shift emits
+        assert!(should_publish_ha_telemetry(&mut gate, "blt.3.ht", 90, 11, &json!(-65), 1.0));
+        assert!(!should_publish_ha_telemetry(&mut gate, "blt.3.ht", 90, 11, &json!(-67), 8.0));
+        assert!(should_publish_ha_telemetry(&mut gate, "blt.3.ht", 90, 11, &json!(-70), 15.0));
+        // Discrete binary / Mesh switch states never suppressed
+        assert!(should_publish_ha_telemetry(&mut gate, "blt.3.door", 90, 5, &json!(true), 2.0));
+        assert!(should_publish_ha_telemetry(&mut gate, "blt.3.door", 90, 5, &json!(true), 3.0));
+        assert!(should_publish_ha_telemetry(&mut gate, "mesh.lamp", 2, 1, &json!(true), 4.0));
     }
 
     #[test]
