@@ -12,10 +12,9 @@
 
 #![allow(dead_code)]
 
+use mesh_core::health::{compute_probe_timeout, compute_silence_timeout, RingBool, RingF64};
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
-
-const RING_MAXLEN: usize = 16;
 const MAX_PROBE_COMMANDS: usize = 8;
 const MAX_DIAG_REASONS: usize = 64;
 
@@ -168,6 +167,7 @@ pub struct HealthMonitorConfig {
     pub probe_max_retries: u32,
     pub retry_backoff_base_s: f64,
     pub offline_backoff_s: f64,
+    pub unverified_offline_timeout_s: f64,
     pub battery_timeout_s: f64,
     pub probe_min_interval_s: f64,
     pub startup_grace_min_s: f64,
@@ -197,6 +197,7 @@ impl Default for HealthMonitorConfig {
             probe_max_retries: 2,
             retry_backoff_base_s: 0.6,
             offline_backoff_s: 180.0,
+            unverified_offline_timeout_s: 900.0,
             battery_timeout_s: 24.0 * 3600.0,
             probe_min_interval_s: 0.5,
             startup_grace_min_s: 30.0,
@@ -301,21 +302,7 @@ pub fn classify_power_source(
     PowerSource::Unknown
 }
 
-fn percentile(samples: &VecDeque<f64>, pct: f64) -> Option<f64> {
-    if samples.is_empty() {
-        return None;
-    }
-    let mut ordered: Vec<f64> = samples.iter().copied().collect();
-    ordered.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    if ordered.len() == 1 {
-        return Some(ordered[0]);
-    }
-    let pos = pct.clamp(0.0, 1.0) * (ordered.len() - 1) as f64;
-    let lo = pos.floor() as usize;
-    let hi = (lo + 1).min(ordered.len() - 1);
-    let frac = pos - lo as f64;
-    Some(ordered[lo] * (1.0 - frac) + ordered[hi] * frac)
-}
+
 
 #[derive(Debug, Default)]
 pub struct LifeguardObserver {
@@ -410,9 +397,9 @@ pub struct DeviceHealthRecord {
     pub jitter_s: f64,
     pub has_periodic_traffic: bool,
     pub dimensions: HealthDimensions,
-    pub passive_intervals: VecDeque<f64>,
-    pub rtt_samples_ms: VecDeque<f64>,
-    pub probe_outcomes: VecDeque<bool>,
+    pub passive_intervals: RingF64,
+    pub rtt_samples_ms: RingF64,
+    pub probe_outcomes: RingBool,
     pub probe_commands: Vec<ProbeCommand>,
     pub best_proxy: String,
     pub probe_inflight: bool,
@@ -422,11 +409,7 @@ pub struct DeviceHealthRecord {
 
 impl DeviceHealthRecord {
     pub fn packet_loss_rate(&self) -> f64 {
-        if self.probe_outcomes.is_empty() {
-            return 0.0;
-        }
-        let fails = self.probe_outcomes.iter().filter(|ok| !**ok).count();
-        fails as f64 / self.probe_outcomes.len() as f64
+        self.probe_outcomes.loss_rate()
     }
 }
 
@@ -477,9 +460,9 @@ impl MeshHealthTracker {
                 jitter_s: 0.0,
                 has_periodic_traffic: false,
                 dimensions: HealthDimensions::all(initial_online),
-                passive_intervals: VecDeque::with_capacity(RING_MAXLEN),
-                rtt_samples_ms: VecDeque::with_capacity(RING_MAXLEN),
-                probe_outcomes: VecDeque::with_capacity(RING_MAXLEN),
+                passive_intervals: RingF64::default(),
+                rtt_samples_ms: RingF64::default(),
+                probe_outcomes: RingBool::default(),
                 probe_commands: Vec::new(),
                 best_proxy: String::new(),
                 probe_inflight: false,
@@ -530,6 +513,7 @@ impl MeshHealthTracker {
                     .cmp(&b.verified)
                     .then_with(|| a.success_rate().partial_cmp(&b.success_rate()).unwrap_or(std::cmp::Ordering::Equal))
                     .then_with(|| a.success_count.cmp(&b.success_count))
+                    .then_with(|| b.fail_count.cmp(&a.fail_count))
             })
             .cloned()
     }
@@ -610,10 +594,7 @@ impl MeshHealthTracker {
         };
         if let Some(ms) = rtt_ms {
             if ms.is_finite() && ms >= 0.0 {
-                if rec.rtt_samples_ms.len() >= RING_MAXLEN {
-                    rec.rtt_samples_ms.pop_front();
-                }
-                rec.rtt_samples_ms.push_back(ms);
+                rec.rtt_samples_ms.push(ms);
             }
         }
         if let Some(p) = proxy {
@@ -626,10 +607,7 @@ impl MeshHealthTracker {
                 let dt = now.saturating_duration_since(prev).as_secs_f64();
                 if dt >= 1.0 {
                     let clamped = dt.clamp(cfg.ema_min_interval_s, cfg.ema_max_interval_s);
-                    if rec.passive_intervals.len() >= RING_MAXLEN {
-                        rec.passive_intervals.pop_front();
-                    }
-                    rec.passive_intervals.push_back(clamped);
+                    rec.passive_intervals.push(clamped);
                     rec.ema_interval_s = Some(match rec.ema_interval_s {
                         None => clamped,
                         Some(ema) => (cfg.ema_alpha * clamped + (1.0 - cfg.ema_alpha) * ema)
@@ -727,31 +705,32 @@ impl MeshHealthTracker {
 
     pub fn silence_timeout_s(&self, rec: &DeviceHealthRecord) -> f64 {
         let cfg = &self.config;
-        let loss = rec.packet_loss_rate();
-        if rec.has_periodic_traffic {
-            if let Some(ema) = rec.ema_interval_s {
-                let base = match percentile(&rec.passive_intervals, 0.75) {
-                    Some(p75) => 0.5 * ema + 0.5 * p75,
-                    None => ema,
-                };
-                return (base * cfg.silence_multiplier * (1.0 + loss * 2.0))
-                    .clamp(cfg.min_silence_timeout_s, cfg.max_silence_timeout_s)
-                    + rec.jitter_s;
-            }
-        }
-        if rec.power_source == PowerSource::Unknown {
-            return cfg.unknown_silence_timeout_s * (1.0 + loss) + rec.jitter_s;
-        }
-        cfg.fallback_silence_timeout_s * (1.0 + loss) + rec.jitter_s
+        compute_silence_timeout(
+            rec.has_periodic_traffic,
+            rec.ema_interval_s,
+            rec.passive_intervals.percentile(0.75),
+            rec.power_source == PowerSource::Unknown,
+            rec.packet_loss_rate(),
+            rec.jitter_s,
+            cfg.min_silence_timeout_s,
+            cfg.max_silence_timeout_s,
+            cfg.fallback_silence_timeout_s,
+            cfg.unknown_silence_timeout_s,
+            cfg.silence_multiplier,
+            cfg.direct_jitter_max_s,
+            cfg.fallback_jitter_max_s,
+        )
     }
 
     pub fn probe_timeout_s(&self, rec: &DeviceHealthRecord) -> f64 {
         let cfg = &self.config;
-        let Some(p90_ms) = percentile(&rec.rtt_samples_ms, 0.90) else {
-            return cfg.probe_timeout_s;
-        };
-        ((cfg.probe_timeout_s * 0.6).max((p90_ms / 1000.0) * 2.5) * (1.0 + rec.packet_loss_rate() * 0.5))
-            .clamp(cfg.min_probe_timeout_s, cfg.max_probe_timeout_s)
+        compute_probe_timeout(
+            rec.rtt_samples_ms.percentile(0.90),
+            rec.packet_loss_rate(),
+            cfg.probe_timeout_s,
+            cfg.min_probe_timeout_s,
+            cfg.max_probe_timeout_s,
+        )
     }
 
     pub fn evaluate_due(&mut self, now: Instant) -> (Vec<String>, Vec<String>) {
@@ -807,7 +786,29 @@ impl MeshHealthTracker {
                     }
                 }
                 HealthState::Suspect => {
-                    if matches!(rec.next_probe_at, Some(at) if now >= at) {
+                    let has_verified = rec.probe_commands.iter().any(|c| c.verified);
+                    let max_retries = cfg.probe_max_retries.max(1);
+                    let all_exhausted = rec.probe_commands.is_empty()
+                        || rec.probe_commands.iter().all(|c| c.fail_count >= max_retries);
+                    let unv_timeout = cfg.unverified_offline_timeout_s.max(silent_t * 3.0);
+                    if !has_verified
+                        && all_exhausted
+                        && cfg.unverified_offline_timeout_s > 0.0
+                        && now.saturating_duration_since(rec.last_seen).as_secs_f64() > unv_timeout
+                    {
+                        rec.shadow_state = HealthState::Offline;
+                        let backoff = Duration::from_secs_f64(cfg.offline_backoff_s.max(0.0));
+                        rec.next_probe_at = Some(now + backoff);
+                        if cfg.shadow_mode {
+                            self.shadow_deltas += 1;
+                        } else {
+                            rec.state = HealthState::Offline;
+                            rec.offline_reason = "unverified_silence_timeout";
+                            rec.dimensions = HealthDimensions::all(false);
+                            self.push_offline_reason(&did, "unverified_silence_timeout");
+                            newly_offline.push(did);
+                        }
+                    } else if matches!(rec.next_probe_at, Some(at) if now >= at) {
                         suspect_due.push(did);
                     }
                 }
@@ -850,10 +851,7 @@ impl MeshHealthTracker {
         *self.outcome_counts.entry(outcome).or_insert(0) += 1;
         if outcome == ProbeOutcome::Responded {
             if let Some(rec) = self.records.get_mut(did) {
-                if rec.probe_outcomes.len() >= RING_MAXLEN {
-                    rec.probe_outcomes.pop_front();
-                }
-                rec.probe_outcomes.push_back(true);
+                rec.probe_outcomes.push(true);
                 if let Some((si, pi)) = cmd_key {
                     if let Some(c) = rec.probe_commands.iter_mut().find(|c| c.siid == si && c.piid == pi) {
                         c.verified = true;
@@ -882,10 +880,27 @@ impl MeshHealthTracker {
         if !cmd_verified {
             *self.outcome_counts.entry(ProbeOutcome::UnverifiedCommand).or_insert(0) += 1;
             if let Some(rec) = self.records.get_mut(did) {
+                if let Some((si, pi)) = cmd_key {
+                    if let Some(c) = rec.probe_commands.iter_mut().find(|c| c.siid == si && c.piid == pi) {
+                        c.fail_count += 1;
+                    }
+                }
                 match rec.state {
                     HealthState::Suspect => {
-                        let delay = cfg.retry_backoff_base_s * 1.5_f64.powi(rec.retry_count.min(4) as i32);
-                        rec.next_probe_at = Some(now + Duration::from_secs_f64(delay));
+                        let has_untried = rec.probe_commands.iter().any(|c| c.fail_count == 0);
+                        let delay = if has_untried {
+                            cfg.retry_backoff_base_s
+                        } else {
+                            let min_fails = rec.probe_commands.iter().map(|c| c.fail_count).min().unwrap_or(1);
+                            let exp = (min_fails.saturating_sub(1)).min(12) as i32;
+                            let raw_delay = cfg.retry_backoff_base_s * 1.5_f64.powi(exp);
+                            if cfg.offline_backoff_s > 0.0 {
+                                raw_delay.min(cfg.offline_backoff_s.max(cfg.retry_backoff_base_s))
+                            } else {
+                                raw_delay
+                            }
+                        };
+                        rec.next_probe_at = Some(now + Duration::from_secs_f64(delay.max(0.0)));
                     }
                     HealthState::Offline => {
                         rec.next_probe_at = Some(now + Duration::from_secs_f64(cfg.offline_backoff_s.max(0.0)));
@@ -898,10 +913,7 @@ impl MeshHealthTracker {
         let mut mark_offline = false;
         let mut reason = "probe_timeout";
         if let Some(rec) = self.records.get_mut(did) {
-            if rec.probe_outcomes.len() >= RING_MAXLEN {
-                rec.probe_outcomes.pop_front();
-            }
-            rec.probe_outcomes.push_back(false);
+            rec.probe_outcomes.push(false);
             if let Some((si, pi)) = cmd_key {
                 if let Some(c) = rec.probe_commands.iter_mut().find(|c| c.siid == si && c.piid == pi) {
                     c.fail_count += 1;
@@ -1162,5 +1174,57 @@ mod tests {
             tracker.records["spot_off"].next_probe_at,
             Some(t0 + Duration::from_secs(180))
         );
+    }
+
+    #[test]
+    fn unverified_probe_rotation_backoff_and_silence_offline_convergence() {
+        let mut cfg = HealthMonitorConfig::default();
+        cfg.startup_grace_min_s = 0.0;
+        cfg.fallback_silence_timeout_s = 20.0;
+        cfg.fallback_jitter_max_s = 0.0;
+        cfg.retry_backoff_base_s = 1.0;
+        cfg.probe_max_retries = 2;
+        cfg.offline_backoff_s = 60.0;
+        cfg.unverified_offline_timeout_s = 120.0;
+
+        let t0 = Instant::now();
+        let mut tracker = MeshHealthTracker::new(cfg);
+        tracker.register("lamp_unv", PowerSource::Mains, t0, true);
+        tracker.register_probe_candidate("lamp_unv", 2, 1, false);
+        tracker.register_probe_candidate("lamp_unv", 2, 2, false);
+
+        let t1 = t0 + Duration::from_secs(25);
+        let (due, newly_off) = tracker.evaluate_due(t1);
+        assert_eq!(due, vec!["lamp_unv".to_string()]);
+        assert!(newly_off.is_empty());
+
+        let c1 = tracker.select_probe_command("lamp_unv").unwrap();
+        let first_pair = (c1.siid, c1.piid);
+        tracker.record_probe_result("lamp_unv", ProbeOutcome::NoResponse, None, None, None, None, Some(first_pair), false, t1);
+
+        let c2 = tracker.select_probe_command("lamp_unv").unwrap();
+        let second_pair = (c2.siid, c2.piid);
+        assert_ne!(first_pair, second_pair, "must rotate to untried candidate");
+        tracker.record_probe_result("lamp_unv", ProbeOutcome::NoResponse, None, None, None, None, Some(second_pair), false, t1 + Duration::from_secs(1));
+
+        for step in 0..2 {
+            let cx = tracker.select_probe_command("lamp_unv").unwrap();
+            tracker.record_probe_result(
+                "lamp_unv",
+                ProbeOutcome::NoResponse,
+                None,
+                None,
+                None,
+                None,
+                Some((cx.siid, cx.piid)),
+                false,
+                t1 + Duration::from_secs(5 + step * 5),
+            );
+        }
+
+        let (_due2, newly_off2) = tracker.evaluate_due(t0 + Duration::from_secs(130));
+        assert_eq!(newly_off2, vec!["lamp_unv".to_string()]);
+        assert_eq!(tracker.records["lamp_unv"].state, HealthState::Offline);
+        assert_eq!(tracker.records["lamp_unv"].offline_reason, "unverified_silence_timeout");
     }
 }

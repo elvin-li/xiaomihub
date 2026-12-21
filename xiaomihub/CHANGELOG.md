@@ -4,6 +4,13 @@ Starting with **`0.9.14`**, the canonical `xiaomihub` HAOS App and Docker image 
 
 自 **`0.9.14`** 起，主线 `xiaomihub` HAOS 应用与 Docker 镜像已统一切换为 **`native` 默认主分支的单文件 Rust 原生版**；下方 `0.6.4`–`0.2.0` 为历史 Python 容器版记录（归档于 `main` 分支）。
 
+## 0.9.19 - 2026-12-21
+
+### Changed & Fixed / 变更与修复
+
+- Aligned shared `smarthome-core` crates (`mesh-core` with `health` & `bthome` features, `protocols-core`) to `aa205d8`, migrating BLE Mesh health ring buffers and adaptive EMA/quantile timeout math to zero-allocation `mesh_core::health`. / 升级共享内核至 `smarthome-core@aa205d8`（启用 `health` 与 `bthome` 特性），将 BLE Mesh 健康监测环形缓冲与分位数超时计算迁移至零堆分配 `mesh_core::health`。
+- Added unverified BLE Mesh probe candidate rotation, exponential retry backoff, and long-silence offline convergence (`unverified_silence_timeout`). / 新增未验证 BLE Mesh 探测候选轮换、指数退避与长静默离线收敛（`unverified_silence_timeout`）。
+
 ## 0.9.18 - 2026-12-21
 
 ### Changed / 变更

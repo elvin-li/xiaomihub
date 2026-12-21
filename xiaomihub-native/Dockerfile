@@ -1,5 +1,5 @@
 # Thin wrapper for local HAOS builds when pulling prebuilt GHCR images.
-ARG BUILD_FROM=ghcr.io/elvin-li/xiaomihub:0.9.18
+ARG BUILD_FROM=ghcr.io/elvin-li/xiaomihub:0.9.19
 FROM ${BUILD_FROM}
 
 LABEL org.opencontainers.image.licenses="LicenseRef-XiaomiHub-NonCommercial-NoModification"
