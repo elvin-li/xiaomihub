@@ -190,6 +190,7 @@ pub fn encode_xiaomi_action(siid: u8, aiid: u8, tid: u8, in_params: &[Value]) ->
 pub struct MeshDeviceEntry {
     pub did: String,
     pub unicast: u16,
+    pub ele_num: u16,
     pub mac: String,
     pub use_sig: bool,
     pub model: String,
@@ -199,7 +200,72 @@ pub struct MeshDeviceEntry {
 #[derive(Default)]
 pub struct MeshDeviceIndex {
     pub by_did: HashMap<String, MeshDeviceEntry>,
-    pub by_unicast: HashMap<u16, String>,
+    /// Maps primary and secondary element unicast addresses to `(did, elem_idx)`.
+    pub by_unicast: HashMap<u16, (String, u16)>,
+}
+
+pub fn encode_mesh_set_for_entry(
+    entry: Option<&MeshDeviceEntry>,
+    siid: u8,
+    piid: u8,
+    value: &Value,
+    tid: u8,
+    ack: bool,
+    ct_elem_idx: u16,
+) -> Result<(u16, Vec<u8>)> {
+    let dst_base = entry.map(|d| d.unicast).unwrap_or(0);
+    if dst_base == 0 {
+        let label = entry.map(|d| d.did.as_str()).unwrap_or("unknown");
+        bail!("unknown mesh unicast address for {label}");
+    }
+    let ele_num = entry.map(|d| d.ele_num.max(1)).unwrap_or(1);
+    let use_sig = entry.is_some_and(|d| d.use_sig);
+    if use_sig {
+        if piid == 1 && siid >= 2 && u16::from(siid - 2) < ele_num {
+            let on = match value {
+                Value::Bool(b) => *b,
+                Value::Number(n) if n.as_i64() == Some(0) => false,
+                Value::Number(n) if n.as_i64() == Some(1) => true,
+                other => bail!("unsupported SIG OnOff value: {other}"),
+            };
+            let elem_offset = if dst_base >= 0xC000 { 0 } else { u16::from(siid - 2) };
+            return Ok((dst_base.saturating_add(elem_offset), encode_sig_onoff(on, tid, ack)));
+        }
+        if siid == 2 && piid == 2 {
+            let raw_num = value
+                .as_i64()
+                .or_else(|| value.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i64))
+                .ok_or_else(|| anyhow::anyhow!("unsupported SIG Lightness value: {value}"))?;
+            let pct = raw_num.clamp(0, 100) as u8;
+            let pct_scale = entry.is_some_and(|d| mesh_core::is_pct_sig_lightness_model(&d.model));
+            let raw_l = pct_to_sig_lightness(pct, pct_scale);
+            return Ok((dst_base, encode_sig_lightness(raw_l, tid, ack)));
+        }
+        if siid == 2 && piid == 3 {
+            let raw_k = value
+                .as_i64()
+                .or_else(|| value.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i64))
+                .ok_or_else(|| anyhow::anyhow!("unsupported SIG CTL temperature value: {value}"))?;
+            let temp_k = raw_k.clamp(800, 20_000) as u16;
+            let elem_offset = if dst_base >= 0xC000 || ct_elem_idx >= ele_num {
+                0
+            } else {
+                ct_elem_idx
+            };
+            return Ok((
+                dst_base.saturating_add(elem_offset),
+                encode_sig_ctl_temp(temp_k, 0, tid, ack),
+            ));
+        }
+        if siid == 2 && piid == 4 {
+            let rgb = value
+                .as_u64()
+                .ok_or_else(|| anyhow::anyhow!("unsupported SIG RGB24 value: {value}"))?;
+            let (hue16, sat16, light16) = mesh_core::rgb24_to_hsl16((rgb & 0xFF_FFFF) as u32);
+            return Ok((dst_base, encode_sig_hsl(light16, hue16, sat16, tid, ack)));
+        }
+    }
+    Ok((dst_base, encode_xiaomi_set(siid, piid, value, tid, ack)?))
 }
 
 impl MeshDeviceIndex {
@@ -228,6 +294,14 @@ impl MeshDeviceIndex {
                             .or_else(|| v.as_str().and_then(parse_hex_or_dec_u16))
                     })
                     .unwrap_or(0) as u16;
+                let ele_num = item
+                    .get("ele_num")
+                    .and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                    })
+                    .unwrap_or(1)
+                    .clamp(1, 16) as u16;
                 let use_sig = item.get("sig").and_then(|v| v.as_bool()).unwrap_or(false);
                 let model = item
                     .get("model")
@@ -247,12 +321,19 @@ impl MeshDeviceIndex {
                     && !did.starts_with("proxy.")
                     && !is_wifi_override_model(&model)
                 {
-                    idx.by_unicast.insert(uni, did.clone());
+                    let span = if uni >= 0xC000 { 1 } else { ele_num };
+                    for eidx in 0..span {
+                        let addr = uni.saturating_add(eidx);
+                        if eidx == 0 || !idx.by_unicast.contains_key(&addr) {
+                            idx.by_unicast.insert(addr, (did.clone(), eidx));
+                        }
+                    }
                     idx.by_did.insert(
                         did.clone(),
                         MeshDeviceEntry {
                             did,
                             unicast: uni,
+                            ele_num,
                             mac,
                             use_sig,
                             model,
@@ -317,6 +398,7 @@ async fn publish_decoded_mesh_event(
     seq_store: &mut MeshSeqStore,
     active_conn: &mut Option<(EsphomeGattConn, u32, mpsc::Receiver<Vec<u8>>)>,
     dev_index: &MeshDeviceIndex,
+    ct_elem_map: &mut HashMap<String, u16>,
     ble_stats: &BleStats,
     link_hub: &UniHomeLinkHub,
     bus: &MipsBus,
@@ -354,14 +436,24 @@ async fn publish_decoded_mesh_event(
             }
         }
     }
-    if let Some(did) = dev_index.by_unicast.get(&ev.src).cloned() {
+    if let Some((did, elem_idx)) = dev_index.by_unicast.get(&ev.src).cloned() {
         let now = Instant::now();
         lifeguard.record_rx(now);
         ble_stats.mesh_events_sent.fetch_add(1, Ordering::Relaxed);
         let link_props: Vec<(u32, u32, LinkVal)> = ev
             .props
             .into_iter()
-            .map(|(s, p, v)| (s, p, LinkVal::from(v)))
+            .map(|(s, p, v)| {
+                if elem_idx > 0 && s == 2 && p == 3 {
+                    ct_elem_map.insert(did.clone(), elem_idx);
+                }
+                let eff_s = if elem_idx > 0 && s == 2 && p == 1 && matches!(v, MeshValue::Bool(_)) {
+                    2 + u32::from(elem_idx)
+                } else {
+                    s
+                };
+                (eff_s, p, LinkVal::from(v))
+            })
             .collect();
         let cmd_key = link_props.first().map(|(s, p, _)| (*s, *p));
         let is_probe_reply = active_probe.as_ref().is_some_and(|(pd, ..)| pd == &did);
@@ -461,6 +553,8 @@ pub async fn run_mesh_proxy_manager(
     mesh_cmd_bus.attach(Some(cmd_tx));
 
     let mut decoder = MeshDecoderState::new(keys.clone());
+    let mut pct_addrs: Vec<u16> = Vec::new();
+    let mut ct_elem_map: HashMap<String, u16> = HashMap::new();
     let mut proxy_cands: HashMap<String, (i32, Instant)> = HashMap::new();
     let mut unprov_cands: HashMap<String, (Instant, u16)> = HashMap::new();
     let mut active_conn: Option<(EsphomeGattConn, u32, mpsc::Receiver<Vec<u8>>)> = None;
@@ -482,12 +576,19 @@ pub async fn run_mesh_proxy_manager(
         if !entry.mac.is_empty() {
             mac_to_did.insert(entry.mac.clone(), entry.did.clone());
         }
+        if mesh_core::is_pct_sig_lightness_model(&entry.model) {
+            let span = if entry.unicast >= 0xC000 { 1 } else { entry.ele_num.max(1) };
+            for eidx in 0..span {
+                pct_addrs.push(entry.unicast.saturating_add(eidx));
+            }
+        }
         let ps = classify_power_source(&entry.model, &entry.category, false, false, false);
         health_tracker.register(&entry.did, ps, init_now, true);
         if !ps.is_passive_only() && (entry.use_sig || matches!(ps, PowerSource::Mains)) {
             health_tracker.register_probe_candidate(&entry.did, 2, 1, false);
         }
     }
+    decoder.set_pct_lightness_nodes(pct_addrs);
     let mut health_tick = tokio::time::interval(Duration::from_secs(1));
     health_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_cand_prune = Instant::now();
@@ -554,6 +655,7 @@ pub async fn run_mesh_proxy_manager(
                                 &mut seq_store,
                                 &mut active_conn,
                                 &dev_index,
+                                &mut ct_elem_map,
                                 &ble_stats,
                                 &link_hub,
                                 &bus,
@@ -630,34 +732,35 @@ pub async fn run_mesh_proxy_manager(
                     Err(anyhow::anyhow!("ERR_READONLY: secondary node cannot write Mesh"))
                 } else {
                     tid_counter = tid_counter.wrapping_add(1);
-                    let access_res: Result<Vec<u8>> = match &env.op {
-                        MeshOp::Set { did, siid, piid, value, ack } => {
-                            let use_sig = dev_index.by_did.get(did).map(|d| d.use_sig).unwrap_or(false);
-                            if use_sig && *siid == 2 && *piid == 1 {
-                                let on = match value {
-                                    Value::Bool(b) => Ok(*b),
-                                    Value::Number(n) if n.as_i64() == Some(0) => Ok(false),
-                                    Value::Number(n) if n.as_i64() == Some(1) => Ok(true),
-                                    other => Err(anyhow::anyhow!("unsupported SIG OnOff value: {other}")),
-                                };
-                                on.map(|b| encode_sig_onoff(b, tid_counter, *ack))
-                            } else {
-                                encode_xiaomi_set(*siid, *piid, value, tid_counter, *ack)
-                            }
-                        }
-                        MeshOp::Get { siid, piid, .. } => Ok(encode_xiaomi_get(*siid, *piid)),
-                        MeshOp::Action { siid, aiid, in_params, .. } => Ok(encode_xiaomi_action(*siid, *aiid, tid_counter, in_params)),
-                    };
                     let target_did = match &env.op {
                         MeshOp::Set { did, .. } | MeshOp::Get { did, .. } | MeshOp::Action { did, .. } => did,
                     };
-                    let dst = dev_index.by_did.get(target_did).map(|d| d.unicast).unwrap_or(0);
-                    if dst == 0 {
-                        Err(anyhow::anyhow!("unknown mesh unicast address for {target_did}"))
-                    } else {
-                        match access_res {
-                            Err(e) => Err(e),
-                            Ok(access) => {
+                    let entry_opt = dev_index.by_did.get(target_did);
+                    let dst_access_res: Result<(u16, Vec<u8>)> = match &env.op {
+                        MeshOp::Set { siid, piid, value, ack, .. } => {
+                            let ct_idx = ct_elem_map.get(target_did).copied().unwrap_or(0);
+                            encode_mesh_set_for_entry(entry_opt, *siid, *piid, value, tid_counter, *ack, ct_idx)
+                        }
+                        MeshOp::Get { siid, piid, .. } => {
+                            let dst = entry_opt.map(|d| d.unicast).unwrap_or(0);
+                            if dst == 0 {
+                                Err(anyhow::anyhow!("unknown mesh unicast address for {target_did}"))
+                            } else {
+                                Ok((dst, encode_xiaomi_get(*siid, *piid)))
+                            }
+                        }
+                        MeshOp::Action { siid, aiid, in_params, .. } => {
+                            let dst = entry_opt.map(|d| d.unicast).unwrap_or(0);
+                            if dst == 0 {
+                                Err(anyhow::anyhow!("unknown mesh unicast address for {target_did}"))
+                            } else {
+                                Ok((dst, encode_xiaomi_action(*siid, *aiid, tid_counter, in_params)))
+                            }
+                        }
+                    };
+                    match dst_access_res {
+                        Err(e) => Err(e),
+                        Ok((dst, access)) => {
                                 let rem = env.remaining();
                                 if rem.is_zero() || env.is_expired() {
                                     Err(anyhow::anyhow!("BLE Mesh command expired before transmit"))
@@ -739,7 +842,6 @@ pub async fn run_mesh_proxy_manager(
                                         Err(e) => Err(e),
                                     }
                                 }
-                            }
                         }
                     }
                 };
@@ -901,6 +1003,7 @@ pub async fn run_mesh_proxy_manager(
                             &mut seq_store,
                             &mut active_conn,
                             &dev_index,
+                            &mut ct_elem_map,
                             &ble_stats,
                             &link_hub,
                             &bus,
@@ -1326,5 +1429,54 @@ mod tests {
         assert!(!idx.by_did.contains_key("wifi_1"));
         assert!(!idx.by_did.contains_key("wifi_2"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sig_tx_lightness_ctl_rgb_and_multi_element_routing() {
+        let sw3 = MeshDeviceEntry {
+            did: "sw3".into(),
+            unicast: 0x0030,
+            ele_num: 3,
+            mac: "AA:BB:CC:00:00:10".into(),
+            use_sig: true,
+            model: "isa.switch.kg03hl".into(),
+            category: "switch".into(),
+        };
+        // Key 1 -> 0x0030, Key 2 -> 0x0031, Key 3 -> 0x0032
+        let (dst1, pdu1) = encode_mesh_set_for_entry(Some(&sw3), 2, 1, &json!(true), 5, true, 0).unwrap();
+        assert_eq!((dst1, pdu1), (0x0030, vec![0x82, 0x02, 1, 5]));
+        let (dst2, pdu2) = encode_mesh_set_for_entry(Some(&sw3), 3, 1, &json!(false), 6, true, 0).unwrap();
+        assert_eq!((dst2, pdu2), (0x0031, vec![0x82, 0x02, 0, 6]));
+        let (dst3, pdu3) = encode_mesh_set_for_entry(Some(&sw3), 4, 1, &json!(1), 7, false, 0).unwrap();
+        assert_eq!((dst3, pdu3), (0x0032, vec![0x82, 0x03, 1, 7]));
+
+        // Standard 16-bit SIG light vs wy0* 0..100 percentage SIG light
+        let std_light = MeshDeviceEntry {
+            did: "lamp_std".into(),
+            unicast: 0x0040,
+            ele_num: 2,
+            mac: "AA:BB:CC:00:00:20".into(),
+            use_sig: true,
+            model: "yeelink.light.mbulb3".into(),
+            category: "cct_light".into(),
+        };
+        let (dst_l, pdu_l) = encode_mesh_set_for_entry(Some(&std_light), 2, 2, &json!(100), 8, true, 0).unwrap();
+        assert_eq!((dst_l, pdu_l), (0x0040, vec![0x82, 0x4C, 0xFF, 0xFF, 8]));
+
+        // Learned secondary element (+1) for CTL Temp 0x8264
+        let (dst_ct, pdu_ct) = encode_mesh_set_for_entry(Some(&std_light), 2, 3, &json!(4000), 9, true, 1).unwrap();
+        assert_eq!((dst_ct, pdu_ct), (0x0041, vec![0x82, 0x64, 0xA0, 0x0F, 0, 0, 9]));
+
+        let wy_light = MeshDeviceEntry {
+            did: "lamp_wy".into(),
+            unicast: 0x0050,
+            ele_num: 1,
+            mac: "AA:BB:CC:00:00:30".into(),
+            use_sig: true,
+            model: "lemesh.light.wy0c15".into(),
+            category: "light".into(),
+        };
+        let (dst_wy, pdu_wy) = encode_mesh_set_for_entry(Some(&wy_light), 2, 2, &json!(42), 10, true, 0).unwrap();
+        assert_eq!((dst_wy, pdu_wy), (0x0050, vec![0x82, 0x4C, 42, 0, 10]));
     }
 }

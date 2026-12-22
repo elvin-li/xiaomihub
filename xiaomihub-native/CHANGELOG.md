@@ -4,6 +4,11 @@ Release history for **XiaomiHub Native (`native` default branch, single-binary R
 
 **XiaomiHub Native（`native` 默认主分支，单文件 Rust 原生版）**更新日志。
 
+## 0.9.21 - 2026-12-22
+
+- Sync `smarthome-core` (`b9fbe36`): honor SIG Mesh transition target fields (`0x8204`, `0x8208`, `0x824E`, `0x8260`, `0x8266`), clamp low `0x8260` CTL lightness to `1..=100%`, support `wy0*` `0..=100` percentage SIG lightness scale, and suppress spurious `1..=100` `0x824E` broadcasts on confirmed 16-bit lights.
+- Multi-element SIG Mesh RX/TX routing (`ele_num` element indexing for multi-rocker switches & secondary CTL Temperature elements) and native SIG `2.2` Lightness / `2.3` CTL Temp / `2.4` HSL TX encoding in `ble::mesh_proxy`.
+
 ## 0.9.20 - 2026-12-21
 
 ### Changed, Optimized & Fixed / 架构去重、性能优化与修复

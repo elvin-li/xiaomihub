@@ -1,6 +1,6 @@
 [package]
 name = "xiaomihub"
-version = "0.9.20-native"
+version = "0.9.21-native"
 edition = "2021"
 license = "LicenseRef-XiaomiHub-NonCommercial-NoModification"
 description = "Ultra-lean single-binary native Xiaomi Central Hub standby, primary failover, Cloud OT & local BLE/Mesh 2.0 gateway"
@@ -14,8 +14,8 @@ hex = "0.4"
 http-body-util = "0.1"
 hyper = { version = "1.9", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-mesh-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "1a35e8248bf3efce0a9264bd7451be82744fa572", default-features = false, features = ["crypto", "mibeacon", "mesh-pdu", "esphome", "health", "bthome"] }
-protocols-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "1a35e8248bf3efce0a9264bd7451be82744fa572", default-features = false, features = ["cloud-ot", "tls-psk", "wire-mips", "wire-mqtt", "wire-link", "json", "http-tls", "esphome-proxy", "xiaomi-qr"] }
+mesh-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "b9fbe36e21df86b996c4ad5e27bb5cd16a418ee1", default-features = false, features = ["crypto", "mibeacon", "mesh-pdu", "esphome", "health", "bthome"] }
+protocols-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "b9fbe36e21df86b996c4ad5e27bb5cd16a418ee1", default-features = false, features = ["cloud-ot", "tls-psk", "wire-mips", "wire-mqtt", "wire-link", "json", "http-tls", "esphome-proxy", "xiaomi-qr"] }
 rcgen = "0.13"
 ring = "0.17"
 rusqlite = { version = "0.32", features = ["bundled"] }
