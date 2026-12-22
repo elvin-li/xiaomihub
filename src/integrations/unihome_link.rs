@@ -726,14 +726,14 @@ pub async fn run_unihome_link_server(
     link_hub: Arc<UniHomeLinkHub>,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let (data_dir, bind_host_cfg, tcp_port, sock_path, auth_key, req_unix_auth, allow_unframed_tcp_auth, server_name) = {
+    let (data_dir, bind_host_cfg, tcp_port, sock_path, cfg_key, req_unix_auth, allow_unframed_tcp_auth, server_name) = {
         let g = cfg.read().unwrap_or_else(|e| e.into_inner());
         (
             g.core.data_dir.clone(),
             g.unihome_link.host.clone(),
             g.ports.unihome_link_tcp,
             g.ports.unihome_link_sock.clone(),
-            g.unihome_link.key.as_bytes().to_vec(),
+            g.unihome_link.key.trim().to_string(),
             g.unihome_link.require_auth_on_unix,
             g.unihome_link.allow_unframed_tcp_auth,
             g.unihome_link.server_name.clone(),
@@ -741,19 +741,37 @@ pub async fn run_unihome_link_server(
     };
     let dd_c = data_dir.clone();
     let trimmed = bind_host_cfg.trim().to_string();
-    let bind_host = if !trimmed.is_empty() && trimmed != "0.0.0.0" {
-        trimmed
+    let (raw_host, auth_key) = tokio::task::spawn_blocking(move || {
+        let file_val = std::fs::read_to_string(dd_c.join("local/unihome-link.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+        let json_host = file_val
+            .as_ref()
+            .and_then(|v| v.get("host").and_then(|x| x.as_str()).map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty());
+        let json_key = file_val
+            .as_ref()
+            .and_then(|v| v.get("key").and_then(|x| x.as_str()).map(|s| s.trim().to_string()))
+            .unwrap_or_default();
+        let eff_key = if !cfg_key.is_empty() { cfg_key } else { json_key };
+        let eff_host = if !trimmed.is_empty() && !matches!(trimmed.as_str(), "0.0.0.0" | "127.0.0.1") {
+            trimmed
+        } else {
+            json_host.unwrap_or_else(|| if trimmed.is_empty() { "127.0.0.1".to_string() } else { trimmed })
+        };
+        (eff_host, eff_key.into_bytes())
+    })
+    .await
+    .unwrap_or_else(|_| ("127.0.0.1".to_string(), Vec::new()));
+
+    let bind_host = if auth_key.is_empty() && !raw_host.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false) {
+        tracing::warn!(
+            requested_host = %raw_host,
+            "UniHome Link key is empty; clamping TCP listener to 127.0.0.1 to prevent unauthenticated LAN exposure"
+        );
+        "127.0.0.1".to_string()
     } else {
-        tokio::task::spawn_blocking(move || {
-            let json_host = std::fs::read_to_string(dd_c.join("local/unihome-link.json"))
-                .ok()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                .and_then(|v| v.get("host").and_then(|x| x.as_str()).map(|s| s.trim().to_string()))
-                .filter(|s| !s.is_empty());
-            json_host.unwrap_or_else(|| if trimmed.is_empty() { "0.0.0.0".to_string() } else { trimmed })
-        })
-        .await
-        .unwrap_or_else(|_| "0.0.0.0".to_string())
+        raw_host
     };
 
     {
@@ -867,19 +885,38 @@ pub async fn run_unihome_link_server(
 fn prepare_std_unix_listener(path: &Path) -> Option<std::os::unix::net::UnixListener> {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if parent != Path::new("/tmp") && parent != Path::new("/var/tmp") {
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
     }
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return None;
         }
-        let _ = std::fs::remove_file(path);
     }
-    let listener = std::os::unix::net::UnixListener::bind(path).ok()?;
-    listener.set_nonblocking(true).ok()?;
+    let file_name = path.file_name()?.to_string_lossy();
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_path);
+    let listener = std::os::unix::net::UnixListener::bind(&tmp_path).ok()?;
+    if listener.set_nonblocking(true).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return None;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660));
+        if std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600)).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return None;
+        }
+    }
+    if std::fs::rename(&tmp_path, path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return None;
     }
     Some(listener)
 }

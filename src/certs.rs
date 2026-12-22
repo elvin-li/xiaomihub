@@ -38,6 +38,25 @@ pub fn compute_mid(uid: &str, homeid: &str) -> [u8; 8] {
     mid
 }
 
+/// Extract leaf X.509 certificate Subject Common Name (`CN`) from DER bytes.
+pub fn extract_leaf_cn_der(der: &[u8]) -> Option<String> {
+    parse_x509_der(der).ok().map(|p| p.subject_cn)
+}
+
+/// Verify that a peer client certificate CN (`mips.<uid>.<sha1(did)>.<type>`) belongs to `expected_uid` when present.
+pub fn verify_peer_cert_uid(cert_cn: &str, expected_uid: &str) -> bool {
+    let exp = expected_uid.trim();
+    if exp.is_empty() || cert_cn.trim().is_empty() {
+        return true;
+    }
+    if let Some(rest) = cert_cn.trim().strip_prefix("mips.") {
+        if let Some((cert_uid, _)) = rest.split_once('.') {
+            return cert_uid == exp;
+        }
+    }
+    true
+}
+
 /// Format Xiaomi central mTLS certificate Common Name (`mips.<uid>.<sha1(did)>.<device_type>`).
 pub fn compute_cert_cn(uid: &str, did: &str, device_type: u32) -> String {
     let mut hasher = Sha1::new();

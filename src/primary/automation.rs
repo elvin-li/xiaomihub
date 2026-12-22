@@ -122,17 +122,18 @@ const MAX_BOOL_GRAPHS: usize = 1024;
 const MAX_BOOL_PORTS_PER_GRAPH: usize = 256;
 const MAX_ACTIONS_PER_EVAL: usize = 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct PendingTimer {
+    timer_key: String,
     fire_at: i64,
     graph_id: String,
     node_id: String,
-    kind: &'static str,
+    kind: String,
     out_edges: Vec<CompiledEdge>,
     val: Value,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct CompiledEdge {
     target_idx: Option<usize>,
     target_port: String,
@@ -296,14 +297,80 @@ pub struct AutomationEngine {
     snapshot: RwLock<Arc<AutomationSnapshot>>,
     pub bool_states: RwLock<HashMap<String, HashMap<String, bool>>>,
     pending_timers: RwLock<Vec<PendingTimer>>,
+    store: Option<Arc<HubStore>>,
+    timer_seq: std::sync::atomic::AtomicU64,
 }
 
 impl AutomationEngine {
     pub fn new(graphs: Vec<AutomationGraph>) -> Self {
+        Self::new_inner(graphs, None)
+    }
+
+    pub fn with_store(graphs: Vec<AutomationGraph>, store: Arc<HubStore>) -> Self {
+        let eng = Self::new_inner(graphs, Some(store));
+        eng.restore_persisted_timers();
+        eng
+    }
+
+    fn new_inner(graphs: Vec<AutomationGraph>, store: Option<Arc<HubStore>>) -> Self {
         Self {
             snapshot: RwLock::new(Arc::new(AutomationSnapshot::from_graphs(graphs))),
             bool_states: RwLock::new(HashMap::new()),
             pending_timers: RwLock::new(Vec::new()),
+            store,
+            timer_seq: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    fn rebind_timer_edges(snap: &AutomationSnapshot, t: &mut PendingTimer) -> bool {
+        let Some(ig) = snap.graphs_by_id.get(&t.graph_id) else {
+            return false;
+        };
+        let Some(cn) = ig.nodes.iter().find(|n| n.raw.id == t.node_id && n.raw.kind == t.kind) else {
+            return false;
+        };
+        if cn.next_edges.is_empty() {
+            return false;
+        }
+        t.out_edges = cn.next_edges.clone();
+        true
+    }
+
+    fn restore_persisted_timers(&self) {
+        let Some(ref st) = self.store else {
+            return;
+        };
+        let Ok(rows) = st.load_automation_timers() else {
+            return;
+        };
+        if rows.is_empty() {
+            return;
+        }
+        let snap = Arc::clone(&self.snapshot.read().unwrap_or_else(|e| e.into_inner()));
+        let mut stale_keys = Vec::new();
+        let mut restored = Vec::new();
+        for (tkey, _fire_at, raw) in rows {
+            if restored.len() >= MAX_PENDING_TIMERS {
+                stale_keys.push(tkey);
+                continue;
+            }
+            match serde_json::from_str::<PendingTimer>(&raw) {
+                Ok(mut t) => {
+                    if Self::rebind_timer_edges(&snap, &mut t) {
+                        restored.push(t);
+                    } else {
+                        stale_keys.push(tkey);
+                    }
+                }
+                Err(_) => stale_keys.push(tkey),
+            }
+        }
+        if !stale_keys.is_empty() {
+            let _ = st.delete_automation_timers(&stale_keys);
+        }
+        if !restored.is_empty() {
+            tracing::info!(count = restored.len(), "restored persisted automation timers from SQLite");
+            *self.pending_timers.write().unwrap_or_else(|e| e.into_inner()) = restored;
         }
     }
 
@@ -328,12 +395,16 @@ impl AutomationEngine {
             .min()
     }
 
-    /// Cancel every pending `delay` / `duration` timer (called on role abdication, reload, or exit).
+    /// Cancel every pending `delay` / `duration` timer (called on role abdication or exit).
     pub fn cancel_all_timers(&self) {
         self.pending_timers.write().unwrap_or_else(|e| e.into_inner()).clear();
+        if let Some(ref st) = self.store {
+            let _ = st.clear_automation_timers();
+        }
     }
 
     /// Reload rules atomically from `dirs`; if ANY rule file is invalid, abort and keep previous rules intact.
+    /// In-flight timers whose `(graph_id, node_id)` still exist in the reloaded rules are seamlessly rebound and preserved.
     pub fn reload_from_dirs(&self, dirs: &[&Path]) -> Result<usize> {
         let mut next = Vec::new();
         let mut err_cnt = 0usize;
@@ -347,9 +418,25 @@ impl AutomationEngine {
         }
         let n = next.len();
         let new_snap = Arc::new(AutomationSnapshot::from_graphs(next));
+        let mut removed_keys = Vec::new();
+        {
+            let mut timers = self.pending_timers.write().unwrap_or_else(|e| e.into_inner());
+            timers.retain_mut(|t| {
+                if Self::rebind_timer_edges(&new_snap, t) {
+                    true
+                } else {
+                    removed_keys.push(t.timer_key.clone());
+                    false
+                }
+            });
+        }
+        if let Some(ref st) = self.store {
+            if !removed_keys.is_empty() {
+                let _ = st.delete_automation_timers(&removed_keys);
+            }
+        }
         *self.snapshot.write().unwrap_or_else(|e| e.into_inner()) = new_snap;
         self.bool_states.write().unwrap_or_else(|e| e.into_inner()).clear();
-        self.cancel_all_timers();
         Ok(n)
     }
 
@@ -374,6 +461,10 @@ impl AutomationEngine {
         };
         if due.is_empty() {
             return Vec::new();
+        }
+        if let Some(ref st) = self.store {
+            let fired_keys: Vec<String> = due.iter().map(|t| t.timer_key.clone()).collect();
+            let _ = st.delete_automation_timers(&fired_keys);
         }
         let snap = Arc::clone(&self.snapshot.read().unwrap_or_else(|e| e.into_inner()));
         let mut actions = Vec::new();
@@ -484,7 +575,19 @@ impl AutomationEngine {
                 let active = val.as_bool().unwrap_or_else(|| val.as_i64().unwrap_or(0) != 0);
                 if !active {
                     let mut timers = self.pending_timers.write().unwrap_or_else(|e| e.into_inner());
-                    timers.retain(|t| !(t.graph_id == graph_id && t.node_id == node.id && t.kind == "duration"));
+                    let mut removed = Vec::new();
+                    timers.retain(|t| {
+                        let drop_it = t.graph_id == graph_id && t.node_id == node.id && t.kind == "duration";
+                        if drop_it {
+                            removed.push(t.timer_key.clone());
+                        }
+                        !drop_it
+                    });
+                    if let Some(ref st) = self.store {
+                        if !removed.is_empty() {
+                            let _ = st.delete_automation_timers(&removed);
+                        }
+                    }
                     return;
                 }
                 let wait_s = cn.wait_secs;
@@ -501,14 +604,22 @@ impl AutomationEngine {
                         if timers.len() >= MAX_PENDING_TIMERS {
                             tracing::warn!(limit = MAX_PENDING_TIMERS, "pending_timers cap reached; dropping duration timer");
                         } else {
-                            timers.push(PendingTimer {
+                            let tkey = format!("dur:{}:{}:{}", graph_id, node.id, now_unix_secs);
+                            let entry = PendingTimer {
+                                timer_key: tkey.clone(),
                                 fire_at: now_unix_secs.saturating_add(wait_s),
                                 graph_id: graph_id.to_string(),
                                 node_id: node.id.clone(),
-                                kind: "duration",
+                                kind: "duration".to_string(),
                                 out_edges: cn.next_edges.clone(),
                                 val,
-                            });
+                            };
+                            if let Some(ref st) = self.store {
+                                if let Ok(raw) = serde_json::to_string(&entry) {
+                                    let _ = st.upsert_automation_timer(&tkey, entry.fire_at, &raw);
+                                }
+                            }
+                            timers.push(entry);
                         }
                     }
                 }
@@ -524,14 +635,23 @@ impl AutomationEngine {
                     if timers.len() >= MAX_PENDING_TIMERS {
                         tracing::warn!(limit = MAX_PENDING_TIMERS, "pending_timers cap reached; dropping delay timer");
                     } else {
-                        timers.push(PendingTimer {
+                        let seq = self.timer_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let tkey = format!("dly:{}:{}:{}:{}", graph_id, node.id, now_unix_secs, seq);
+                        let entry = PendingTimer {
+                            timer_key: tkey.clone(),
                             fire_at: now_unix_secs.saturating_add(wait_s),
                             graph_id: graph_id.to_string(),
                             node_id: node.id.clone(),
-                            kind: "delay",
+                            kind: "delay".to_string(),
                             out_edges: cn.next_edges.clone(),
                             val,
-                        });
+                        };
+                        if let Some(ref st) = self.store {
+                            if let Ok(raw) = serde_json::to_string(&entry) {
+                                let _ = st.upsert_automation_timer(&tkey, entry.fire_at, &raw);
+                            }
+                        }
+                        timers.push(entry);
                     }
                 }
             }
@@ -701,8 +821,15 @@ pub async fn run_automation_daemon(
     })
     .await
     .unwrap_or_default();
-    let engine = Arc::new(AutomationEngine::new(graphs));
-    tracing::info!(graph_count = engine.graph_count(), "native DAG automation engine armed");
+    let st_timers = Arc::clone(&store);
+    let engine = tokio::task::spawn_blocking(move || Arc::new(AutomationEngine::with_store(graphs, st_timers)))
+        .await
+        .unwrap_or_else(|_| Arc::new(AutomationEngine::new(Vec::new())));
+    tracing::info!(
+        graph_count = engine.graph_count(),
+        restored_timers = engine.pending_timer_count(),
+        "native DAG automation engine armed"
+    );
 
     let mut iot_rx = bus.subscribe("local/appMsg/notify/iot/#");
     let mut role_rx = bus.subscribe("local/central/selfRoleChange");
@@ -713,7 +840,7 @@ pub async fn run_automation_daemon(
         let next_deadline = engine.next_deadline_unix_secs().map(|fire_at| {
             let now_dur = Duration::from_secs(unix_now_secs());
             let target_dur = Duration::from_secs(u64::try_from(fire_at).unwrap_or(0));
-            let wait = target_dur.saturating_sub(now_dur);
+            let wait = target_dur.saturating_sub(now_dur).max(Duration::from_millis(5));
             tokio::time::Instant::now() + wait
         });
 
@@ -1000,5 +1127,44 @@ mod tests {
         });
         let _ = eval_in_time_range(&extreme, i64::MAX);
         let _ = eval_in_time_range(&extreme, i64::MIN);
+    }
+
+    #[test]
+    fn sqlite_persisted_timers_survive_engine_restart_and_hot_reload() {
+        let root = std::env::temp_dir().join(format!("xh_auto_persist_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Arc::new(HubStore::open(&root).unwrap());
+        let graph_val = json!({
+            "id": "g_persist",
+            "nodes": [
+                {"id": "p", "type": "property", "props": {"did": "d1", "siid": 2, "piid": 1}, "outputs": {"output": ["dly.in"]}},
+                {"id": "dly", "type": "delay", "props": {"delay": 90}, "outputs": {"next": ["rpc.in"]}},
+                {"id": "rpc", "type": "legacyRPC", "props": {"method": "persisted_fire"}}
+            ]
+        });
+        let g1: AutomationGraph = serde_json::from_value(graph_val.clone()).unwrap();
+        let eng1 = AutomationEngine::with_store(vec![g1], Arc::clone(&store));
+        assert!(eng1.on_property_change("d1", 2, 1, &Value::Bool(true), 10_000).is_empty());
+        assert_eq!(eng1.pending_timer_count(), 1);
+        drop(eng1);
+
+        // Simulate process restart: new AutomationEngine restores in-flight timer from SQLite
+        let g2: AutomationGraph = serde_json::from_value(graph_val.clone()).unwrap();
+        let eng2 = AutomationEngine::with_store(vec![g2], Arc::clone(&store));
+        assert_eq!(eng2.pending_timer_count(), 1);
+        assert_eq!(eng2.next_deadline_unix_secs(), Some(10_090));
+
+        // Hot-reload with same graph preserves active timer instead of wiping it
+        let g_dir = root.join("graphs");
+        std::fs::create_dir_all(&g_dir).unwrap();
+        std::fs::write(g_dir.join("g_persist.json"), serde_json::to_vec(&graph_val).unwrap()).unwrap();
+        assert_eq!(eng2.reload_from_dirs(&[g_dir.as_path()]).unwrap(), 1);
+        assert_eq!(eng2.pending_timer_count(), 1);
+
+        let due = eng2.poll_due(10_090);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].1["method"], "persisted_fire");
+        assert!(store.load_automation_timers().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

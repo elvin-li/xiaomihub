@@ -218,9 +218,35 @@ fn collect_ha_devices(store: &HubStore) -> Vec<HaDeviceMeta> {
     by_did.into_values().collect()
 }
 
+/// Infer baseline BLE sensor capabilities from `model` so door/motion/leak sensors do not pollute
+/// Home Assistant with permanently `unknown` temperature/smoke entities, while any additional
+/// property observed live at runtime dynamically unlocks its corresponding Discovery entity.
+fn inferred_ble_props(model: &str) -> &'static [&'static str] {
+    let m = model.to_ascii_lowercase();
+    if m.contains("magnet")
+        || m.contains("door")
+        || m.contains("window")
+        || m.contains("lock")
+        || m.contains("dw2")
+    {
+        &["p_90_5", "p_90_3", "p_90_11"]
+    } else if m.contains("motion") || m.contains("pir") || m.contains("rtc") || m.contains("occup") {
+        &["p_90_6", "p_90_4", "p_90_3", "p_90_11"]
+    } else if m.contains("flood") || m.contains("water") || m.contains("leak") || m.contains("sjws") {
+        &["p_90_8", "p_90_3", "p_90_11"]
+    } else if m.contains("smoke") || m.contains("gas") || m.contains("honeywell") {
+        &["p_90_9", "p_90_3", "p_90_11"]
+    } else if m.contains("light") || m.contains("illum") || m.contains("gzcgq") {
+        &["p_90_4", "p_90_3", "p_90_11"]
+    } else {
+        &["p_90_1", "p_90_2", "p_90_3", "p_90_11"]
+    }
+}
+
 fn build_discovery_messages(
     settings: &HaBridgeSettings,
     dev: &HaDeviceMeta,
+    observed: Option<&[String]>,
 ) -> Vec<(String, Vec<u8>)> {
     let avail_topic = format!("{}/bridge/availability", settings.topic_prefix);
     let state_topic = format!("{}/{}/{}/state", settings.topic_prefix, dev.proto, dev.node_id);
@@ -231,9 +257,12 @@ fn build_discovery_messages(
         "manufacturer": "Xiaomi",
         "via_device": "xiaomihub_native",
     });
+    let has_obs = |prop_k: &str| observed.is_some_and(|keys| keys.iter().any(|k| k == prop_k));
 
     let mut msgs = Vec::new();
     if dev.proto == "ble" {
+        let baseline = inferred_ble_props(&dev.model);
+        let wants = |prop_k: &str| baseline.contains(&prop_k) || has_obs(prop_k);
         let sensors: &[(&str, &str, &str, &str, &str)] = &[
             ("temperature", "Temperature", "°C", "temperature", "p_90_1"),
             ("humidity", "Humidity", "%", "humidity", "p_90_2"),
@@ -242,6 +271,9 @@ fn build_discovery_messages(
             ("rssi", "RSSI", "dBm", "signal_strength", "p_90_11"),
         ];
         for (key, label, unit, dev_cls, prop_k) in sensors {
+            if !wants(prop_k) {
+                continue;
+            }
             let topic = format!(
                 "{}/sensor/{}/{}/config",
                 settings.discovery_prefix, dev.node_id, key
@@ -266,6 +298,9 @@ fn build_discovery_messages(
             ("smoke", "Smoke", "smoke", "p_90_9"),
         ];
         for (key, label, dev_cls, prop_k) in bins {
+            if !wants(prop_k) {
+                continue;
+            }
             let topic = format!(
                 "{}/binary_sensor/{}/{}/config",
                 settings.discovery_prefix, dev.node_id, key
@@ -303,6 +338,73 @@ fn build_discovery_messages(
             "device": dev_block,
         });
         msgs.push((topic, serde_json::to_vec(&payload).unwrap_or_default()));
+
+        if has_obs("p_2_2") {
+            let b_topic = format!(
+                "{}/number/{}/brightness/config",
+                settings.discovery_prefix, dev.node_id
+            );
+            let b_payload = json!({
+                "name": "Brightness",
+                "unique_id": format!("{}_brightness", dev.node_id),
+                "state_topic": state_topic,
+                "command_topic": cmd_topic,
+                "availability_topic": avail_topic,
+                "min": 1,
+                "max": 100,
+                "unit_of_measurement": "%",
+                "value_template": "{{ value_json.get('p_2_2') }}",
+                "command_template": "{\"siid\":2,\"piid\":2,\"value\":{{ value | int }}}",
+                "device": dev_block,
+            });
+            msgs.push((b_topic, serde_json::to_vec(&b_payload).unwrap_or_default()));
+        }
+        if has_obs("p_2_3") {
+            let ct_topic = format!(
+                "{}/number/{}/color_temp/config",
+                settings.discovery_prefix, dev.node_id
+            );
+            let ct_payload = json!({
+                "name": "Color Temperature",
+                "unique_id": format!("{}_color_temp", dev.node_id),
+                "state_topic": state_topic,
+                "command_topic": cmd_topic,
+                "availability_topic": avail_topic,
+                "min": 2700,
+                "max": 6500,
+                "unit_of_measurement": "K",
+                "value_template": "{{ value_json.get('p_2_3') }}",
+                "command_template": "{\"siid\":2,\"piid\":3,\"value\":{{ value | int }}}",
+                "device": dev_block,
+            });
+            msgs.push((ct_topic, serde_json::to_vec(&ct_payload).unwrap_or_default()));
+        }
+        let mesh_sensors: &[(&str, &str, &str, &str, &str)] = &[
+            ("temperature", "Temperature", "°C", "temperature", "p_90_1"),
+            ("humidity", "Humidity", "%", "humidity", "p_90_2"),
+            ("battery", "Battery", "%", "battery", "p_90_3"),
+        ];
+        for (key, label, unit, dev_cls, prop_k) in mesh_sensors {
+            if !has_obs(prop_k) {
+                continue;
+            }
+            let s_topic = format!(
+                "{}/sensor/{}/{}/config",
+                settings.discovery_prefix, dev.node_id, key
+            );
+            let s_payload = json!({
+                "name": label,
+                "unique_id": format!("{}_{}", dev.node_id, key),
+                "state_topic": state_topic,
+                "availability_topic": avail_topic,
+                "device_class": dev_cls,
+                "unit_of_measurement": unit,
+                "state_class": "measurement",
+                "value_template": format!("{{{{ value_json.get('{prop_k}') }}}}"),
+                "device": dev_block,
+            });
+            msgs.push((s_topic, serde_json::to_vec(&s_payload).unwrap_or_default()));
+        }
     }
     msgs
 }
@@ -310,6 +412,7 @@ fn build_discovery_messages(
 fn collect_discovery_updates(
     settings: &HaBridgeSettings,
     store: &HubStore,
+    observed_by_did: &HashMap<String, Vec<String>>,
     discovery_hashes: &mut HashMap<String, [u8; 32]>,
     by_did: &mut HashMap<String, HaDeviceMeta>,
     by_node: &mut HashMap<String, String>,
@@ -318,7 +421,8 @@ fn collect_discovery_updates(
     let mut pending = Vec::new();
     for mut dev in devices.drain(..) {
         dev.state_topic = format!("{}/{}/{}/state", settings.topic_prefix, dev.proto, dev.node_id);
-        for (dtopic, dpayload) in build_discovery_messages(settings, &dev) {
+        let obs = observed_by_did.get(&dev.did).map(|v| v.as_slice());
+        for (dtopic, dpayload) in build_discovery_messages(settings, &dev, obs) {
             let digest = sha256_bytes(&dpayload);
             if discovery_hashes.get(&dtopic) != Some(&digest) {
                 discovery_hashes.insert(dtopic.clone(), digest);
@@ -333,6 +437,13 @@ fn collect_discovery_updates(
         }
     }
     pending
+}
+
+fn snapshot_observed_keys(state_cache: &HashMap<String, Map<String, Value>>) -> HashMap<String, Vec<String>> {
+    state_cache
+        .iter()
+        .map(|(did, props)| (did.clone(), props.keys().cloned().collect()))
+        .collect()
 }
 
 async fn emit_discovery_updates<S: AsyncWrite + Unpin>(
@@ -516,8 +627,9 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
         let mut h = std::mem::take(&mut discovery_hashes);
         let mut bd = std::mem::take(&mut by_did);
         let mut bn = std::mem::take(&mut by_node);
+        let empty_obs = HashMap::new();
         tokio::task::spawn_blocking(move || {
-            let upd = collect_discovery_updates(&settings_c, &st_c, &mut h, &mut bd, &mut bn);
+            let upd = collect_discovery_updates(&settings_c, &st_c, &empty_obs, &mut h, &mut bd, &mut bn);
             (upd, h, bd, bn)
         })
         .await
@@ -627,11 +739,12 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
             _ = discovery_tick.tick() => {
                 let st_c = Arc::clone(store);
                 let settings_c = settings.clone();
+                let obs_snap = snapshot_observed_keys(&state_cache);
                 let mut h = std::mem::take(&mut discovery_hashes);
                 let mut bd = std::mem::take(&mut by_did);
                 let mut bn = std::mem::take(&mut by_node);
                 let (updates, next_h, next_bd, next_bn) = tokio::task::spawn_blocking(move || {
-                    let upd = collect_discovery_updates(&settings_c, &st_c, &mut h, &mut bd, &mut bn);
+                    let upd = collect_discovery_updates(&settings_c, &st_c, &obs_snap, &mut h, &mut bd, &mut bn);
                     (upd, h, bd, bn)
                 })
                 .await
@@ -659,7 +772,10 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
                             gate_epoch.elapsed().as_secs_f64(),
                         );
                         let prop_key = format!("p_{}_{}", ev.siid, ev.piid);
-                        if !should_emit {
+                        let is_new_prop = state_cache
+                            .get(did_str)
+                            .is_none_or(|m| !m.contains_key(&prop_key));
+                        if !should_emit && !is_new_prop {
                             if let Some(entry) = state_cache.get_mut(did_str) {
                                 if entry.contains_key(&prop_key) || entry.len() < 128 {
                                     entry.insert(prop_key, ev.value);
@@ -693,28 +809,50 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
                             }
                             st_topic_buf.as_str()
                         };
-                        if let Some(entry) = state_cache.get_mut(did_str) {
+                        let st_topic_owned = st_topic.to_string();
+
+                        let cached_bytes = if let Some(entry) = state_cache.get_mut(did_str) {
                             if entry.contains_key(&prop_key) || entry.len() < 128 {
                                 entry.insert(prop_key, ev.value);
                             }
-                            if let Ok(st_bytes) = serde_json::to_vec(entry) {
-                                mqtt_write_timed(&mut stream, &encode_mqtt_publish_ex(st_topic, &st_bytes, 0, None, true)?).await?;
-                                ha_stats.published.fetch_add(1, Ordering::Relaxed);
-                            }
+                            serde_json::to_vec(entry).ok()
                         } else if state_cache.len() < MAX_HA_CACHED_DEVICES {
                             let entry = state_cache.entry(did_str.to_string()).or_default();
                             entry.insert(prop_key, ev.value);
-                            if let Ok(st_bytes) = serde_json::to_vec(entry) {
-                                mqtt_write_timed(&mut stream, &encode_mqtt_publish_ex(st_topic, &st_bytes, 0, None, true)?).await?;
-                                ha_stats.published.fetch_add(1, Ordering::Relaxed);
-                            }
+                            serde_json::to_vec(entry).ok()
                         } else {
                             let mut one = Map::new();
                             one.insert(prop_key, ev.value);
-                            if let Ok(st_bytes) = serde_json::to_vec(&one) {
-                                mqtt_write_timed(&mut stream, &encode_mqtt_publish_ex(st_topic, &st_bytes, 0, None, true)?).await?;
-                                ha_stats.published.fetch_add(1, Ordering::Relaxed);
+                            serde_json::to_vec(&one).ok()
+                        };
+
+                        if is_new_prop {
+                            if let (Some(meta), Some(props)) = (by_did.get(did_str), state_cache.get(did_str)) {
+                                let obs_keys: Vec<String> = props.keys().cloned().collect();
+                                let mut dyn_updates = Vec::new();
+                                for (dtopic, dpayload) in build_discovery_messages(settings, meta, Some(&obs_keys)) {
+                                    let digest = sha256_bytes(&dpayload);
+                                    if discovery_hashes.get(&dtopic) != Some(&digest) {
+                                        discovery_hashes.insert(dtopic.clone(), digest);
+                                        dyn_updates.push((dtopic, dpayload));
+                                    }
+                                }
+                                if !dyn_updates.is_empty() {
+                                    emit_discovery_updates(&mut stream, dyn_updates, ha_stats).await?;
+                                    ha_stats
+                                        .entities_discovered
+                                        .store(discovery_hashes.len(), Ordering::Relaxed);
+                                }
                             }
+                        }
+
+                        if let Some(st_bytes) = cached_bytes {
+                            mqtt_write_timed(
+                                &mut stream,
+                                &encode_mqtt_publish_ex(&st_topic_owned, &st_bytes, 0, None, true)?,
+                            )
+                            .await?;
+                            ha_stats.published.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 }
@@ -1001,6 +1139,7 @@ mod tests {
         let mut hashes = HashMap::new();
         let mut by_did = HashMap::new();
         let mut by_node = HashMap::new();
+        let empty_obs = HashMap::new();
 
         store
             .upsert_device(&DeviceRecord {
@@ -1014,14 +1153,14 @@ mod tests {
             })
             .unwrap();
 
-        let first = collect_discovery_updates(&settings, &store, &mut hashes, &mut by_did, &mut by_node);
+        let first = collect_discovery_updates(&settings, &store, &empty_obs, &mut hashes, &mut by_did, &mut by_node);
         assert_eq!(first.len(), 1);
         let p1 = String::from_utf8_lossy(&first[0].1);
         assert!(p1.contains("Old Name"));
         assert!(p1.contains("yeelink.light.old"));
 
         // Unchanged metadata must not re-publish
-        let second = collect_discovery_updates(&settings, &store, &mut hashes, &mut by_did, &mut by_node);
+        let second = collect_discovery_updates(&settings, &store, &empty_obs, &mut hashes, &mut by_did, &mut by_node);
         assert!(second.is_empty());
 
         // Updated name/model must re-publish retained discovery with new metadata
@@ -1036,12 +1175,53 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let third = collect_discovery_updates(&settings, &store, &mut hashes, &mut by_did, &mut by_node);
+        let third = collect_discovery_updates(&settings, &store, &empty_obs, &mut hashes, &mut by_did, &mut by_node);
         assert_eq!(third.len(), 1);
         let p3 = String::from_utf8_lossy(&third[0].1);
         assert!(p3.contains("New Name"));
         assert!(p3.contains("yeelink.light.new"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ha_mqtt_capability_driven_ble_and_mesh_discovery() {
+        let settings = HaBridgeSettings {
+            host: "127.0.0.1".into(),
+            port: 1883,
+            username: String::new(),
+            password: String::new(),
+            tls: false,
+            discovery_prefix: "homeassistant".into(),
+            topic_prefix: "xiaomihub".into(),
+        };
+        // Door magnet BLE sensor emits ONLY opening + battery + rssi (3 entities, NOT 9)
+        let door_dev = HaDeviceMeta {
+            did: "blt.3.door1".into(),
+            node_id: anonymize_node_id("blt.3.door1"),
+            name: "Front Door".into(),
+            model: "isa.magnet.dw2hl".into(),
+            proto: "ble",
+            state_topic: "xiaomihub/ble/xh_1/state".into(),
+        };
+        let door_msgs = build_discovery_messages(&settings, &door_dev, None);
+        assert_eq!(door_msgs.len(), 3);
+        assert!(door_msgs.iter().any(|(t, _)| t.ends_with("/opening/config")));
+        assert!(!door_msgs.iter().any(|(t, _)| t.ends_with("/temperature/config")));
+
+        // Mesh dimmer dynamically emits brightness & color_temp once observed
+        let mesh_dev = HaDeviceMeta {
+            did: "mesh.light.1".into(),
+            node_id: anonymize_node_id("mesh.light.1"),
+            name: "Ceiling Lamp".into(),
+            model: "yeelink.light.ml2".into(),
+            proto: "mesh",
+            state_topic: "xiaomihub/mesh/xh_2/state".into(),
+        };
+        let obs = vec!["p_2_1".to_string(), "p_2_2".to_string(), "p_2_3".to_string()];
+        let mesh_msgs = build_discovery_messages(&settings, &mesh_dev, Some(&obs));
+        assert_eq!(mesh_msgs.len(), 3);
+        assert!(mesh_msgs.iter().any(|(t, _)| t.ends_with("/brightness/config")));
+        assert!(mesh_msgs.iter().any(|(t, _)| t.ends_with("/color_temp/config")));
     }
 }

@@ -4,6 +4,11 @@ Release history for **XiaomiHub Native (`native` default branch, single-binary R
 
 **XiaomiHub Native（`native` 默认主分支，单文件 Rust 原生版）**更新日志。
 
+## 0.9.22 - 2026-12-22
+
+- **Security, Cluster Stability & Durable Timers (`smarthome-core@5dc5c0c`)**: Dynamic `Host`-aware CSRF validation, IPv4-mapped IPv6 (`::ffff:`) normalization, and LAN-only `/cgi-bin/luci/;stok=` guard (`luci_auth.rs`); `_`-prefixed internal SQLite table isolation (`_automation_timers` survives `sync2` hot replication); durable SQLite automation `delay`/`for`/`cooldown` timers across restarts; hysteresis cluster primary election; and dynamic HA MQTT BLE capability discovery.
+- **Zero-Config UniHome `LINK-01` Handshake & UI Refresh**: Auto-generate `<data_dir>/local/unihome-link.json` (`0600` atomic fsync) with HMAC-SHA256 PSK and TLS cert SHA-256 fingerprint for zero-config local UniHome discovery, filter Apple `0x004C` Continuity BLE noise on macOS CoreBluetooth, and upgrade `:18088` / `:18086` console UI.
+
 ## 0.9.21 - 2026-12-22
 
 - Sync `smarthome-core` (`b9fbe36`): honor SIG Mesh transition target fields (`0x8204`, `0x8208`, `0x824E`, `0x8260`, `0x8266`), clamp low `0x8260` CTL lightness to `1..=100%`, support `wy0*` `0..=100` percentage SIG lightness scale, and suppress spurious `1..=100` `0x824E` broadcasts on confirmed 16-bit lights.

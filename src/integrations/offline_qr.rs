@@ -3,6 +3,7 @@
 //! Security & privacy invariants:
 //! - Strictly allowlists Xiaomi auth/cloud hosts over HTTPS `:443`.
 //! - Never persists `ssecurity`, `serviceToken`, or user account credentials to disk.
+//! - Uses a persistent bounded 2-worker pool instead of spawning OS threads every 2.2s poll.
 
 use crate::ble::BleStats;
 use crate::integrations::unihome_link::UniHomeLinkHub;
@@ -13,13 +14,42 @@ pub use protocols_core::xiaomi_qr::*;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 const MAX_QR_WORKERS: usize = 4;
+const PERSISTENT_POOL_THREADS: usize = 2;
+const POOL_QUEUE_BOUND: usize = 16;
+
+type QrJob = Box<dyn FnOnce() + Send + 'static>;
 
 fn qr_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
     static SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
     SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_QR_WORKERS)))
+}
+
+fn qr_worker_pool() -> &'static mpsc::SyncSender<QrJob> {
+    static POOL: OnceLock<mpsc::SyncSender<QrJob>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<QrJob>(POOL_QUEUE_BOUND);
+        let shared_rx = Arc::new(Mutex::new(rx));
+        for idx in 0..PERSISTENT_POOL_THREADS {
+            let rx_c = Arc::clone(&shared_rx);
+            let _ = std::thread::Builder::new()
+                .name(format!("xh-qr-pool-{idx}"))
+                .stack_size(512 * 1024)
+                .spawn(move || loop {
+                    let job = {
+                        let guard = rx_c.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.recv()
+                    };
+                    match job {
+                        Ok(task) => task(),
+                        Err(_) => break,
+                    }
+                });
+        }
+        tx
+    })
 }
 
 #[derive(Default)]
@@ -40,15 +70,16 @@ where
     .map_err(|_| anyhow::anyhow!("QR HTTP worker queue busy"))??;
     let handle = tokio::runtime::Handle::current();
     let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("xh-qr-http".into())
-        .spawn(move || {
-            let _permit = permit;
-            let res = handle.block_on(make_fut());
-            let _ = tx.send(res);
-        })?;
+    let job: QrJob = Box::new(move || {
+        let _permit = permit;
+        let res = handle.block_on(make_fut());
+        let _ = tx.send(res);
+    });
+    qr_worker_pool()
+        .try_send(job)
+        .map_err(|_| anyhow::anyhow!("QR HTTP worker pool queue full"))?;
     rx.await
-        .map_err(|_| anyhow::anyhow!("QR HTTP worker thread terminated unexpectedly"))?
+        .map_err(|_| anyhow::anyhow!("QR HTTP worker job cancelled"))?
 }
 
 impl OfflineQrStore {
@@ -204,7 +235,7 @@ mod tests {
     async fn offline_barrier_blocks_qr_actions() {
         let qr = OfflineQrStore::new();
         let tmp = std::env::temp_dir().join("xiaomihub_qr_barrier_test.sqlite");
-        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_dir_all(&tmp);
         let store = Arc::new(HubStore::open(&tmp).unwrap());
         let link = crate::integrations::unihome_link::UniHomeLinkHub::new();
         let role = Arc::new(HubRoleState::new(0));
@@ -213,6 +244,6 @@ mod tests {
             .handle_api("start", "cn", "", &store, &link, &role, &stats, true)
             .await;
         assert_eq!(out["code"], 403);
-        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -38,6 +38,7 @@ pub use crate::mdns::{ROLE_PRIMARY, ROLE_SECONDARY, ROLE_UNKNOWN};
 
 pub struct HubRoleState {
     pub role: AtomicU8,
+    pub role_epoch: AtomicU64,
     pub master_did: RwLock<String>,
     pub master_ip: RwLock<String>,
     pub master_port: AtomicU16,
@@ -51,6 +52,7 @@ impl HubRoleState {
     pub fn new(initial: u8) -> Self {
         Self {
             role: AtomicU8::new(initial),
+            role_epoch: AtomicU64::new(1),
             master_did: RwLock::new(String::new()),
             master_ip: RwLock::new(String::new()),
             master_port: AtomicU16::new(18883),
@@ -65,8 +67,16 @@ impl HubRoleState {
         self.role.load(Ordering::Relaxed)
     }
 
+    pub fn epoch(&self) -> u64 {
+        self.role_epoch.load(Ordering::Relaxed)
+    }
+
     pub fn set(&self, next: u8) -> u8 {
-        self.role.swap(next, Ordering::SeqCst)
+        let prev = self.role.swap(next, Ordering::SeqCst);
+        if prev != next {
+            self.role_epoch.fetch_add(1, Ordering::SeqCst);
+        }
+        prev
     }
 
     pub fn role_name(&self) -> &'static str {
@@ -1293,6 +1303,13 @@ pub async fn run_secondary_hub(
     };
     let mut tracker = FailoverTracker::new(threshold);
     let mut unhealthy_since: Option<Instant> = None;
+    let mut promoted_at: Option<Instant> = None;
+    let abdicate_cooldown = if failover_secs <= 5 {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(180)
+    };
+    let abdicate_needed: u32 = if failover_secs <= 5 { 2 } else { 6 };
     let mut abdicate_streak: u32 = 0;
     let mut tls_cfg_cache: HashMap<String, Arc<rustls::ClientConfig>> = HashMap::new();
 
@@ -1330,19 +1347,24 @@ pub async fn run_secondary_hub(
                 ),
                 None => {
                     let fb_did = prod_did.trim().parse::<u64>().unwrap_or(0);
+                    let (fb_prio_arr, fb_prio_str) = if fb_did > 0 {
+                        ([192, 0, 0], "192.0.0".to_string())
+                    } else {
+                        ([128, 0, 0], "128.0.0".to_string())
+                    };
                     let fb_prof = CentralProfile {
                         ver: 1,
                         online: 1,
                         bit0: 0,
                         did: fb_did,
                         mid,
-                        priority: [192, 0, 0],
+                        priority: fb_prio_arr,
                         role: ROLE_PRIMARY,
                         link_type: 0,
                         signed_b21: 0,
                         flags_b22: 2,
                     };
-                    (prod_host.clone(), fallback_port, prod_did.clone(), "192.0.0".to_string(), fb_prof)
+                    (prod_host.clone(), fallback_port, prod_did.clone(), fb_prio_str, fb_prof)
                 }
             };
 
@@ -1372,9 +1394,11 @@ pub async fn run_secondary_hub(
             let is_self_target = (!did.trim().is_empty() && target_did == did.trim())
                 || ((target_ip == "127.0.0.1" || target_ip == lan_ip.to_string()) && target_port == port);
 
-            // If we promoted to Primary during outage, only yield after strict outrank + 2 consecutive mTLS/MQTT CONNACK(0) probes
+            // Asymmetric promotion/abdication hysteresis: require minimum promotion cooldown + consecutive healthy mTLS+MQTT probes
             if role_state.get() == ROLE_PRIMARY {
-                let can_yield = !is_self_target
+                let cooldown_done = promoted_at.is_none_or(|t| t.elapsed() >= abdicate_cooldown);
+                let can_yield = cooldown_done
+                    && !is_self_target
                     && peer_outranks_self(&peer_prof, &self_prof)
                     && verify_primary_mtls_mqtt(&target_ip, target_port, &client_id, &connector)
                         .await
@@ -1384,12 +1408,17 @@ pub async fn run_secondary_hub(
                 } else {
                     abdicate_streak = 0;
                 }
-                if abdicate_streak >= 2 {
-                    tracing::info!(host = %target_ip, port = target_port, "higher-priority Primary verified healthy via mTLS+MQTT; yielding back to Secondary");
+                if abdicate_streak >= abdicate_needed {
                     abdicate_streak = 0;
+                    promoted_at = None;
                     role_state.set(ROLE_SECONDARY);
+                    let ep = role_state.epoch();
+                    tracing::info!(host = %target_ip, port = target_port, epoch = ep, "higher-priority Primary verified healthy via mTLS+MQTT; yielding back to Secondary");
                     persist_role_change_async(&data_dir, &props, "secondary").await;
-                    bus.publish("local/central/selfRoleChange", br#"{"role":2,"source":"abdicate"}"#.to_vec());
+                    bus.publish(
+                        "local/central/selfRoleChange",
+                        format!(r#"{{"role":2,"source":"abdicate","epoch":{ep}}}"#).into_bytes(),
+                    );
                     unhealthy_since = None;
                     tracker.record(ProbeState::Healthy);
                 } else {
@@ -1437,9 +1466,14 @@ pub async fn run_secondary_hub(
                     if offline_now && can_failover {
                         let prev = role_state.set(ROLE_PRIMARY);
                         if prev != ROLE_PRIMARY {
-                            tracing::warn!(host = %target_ip, elapsed_s = elapsed, "primary central unreachable; promoting to PRIMARY takeover");
+                            promoted_at = Some(Instant::now());
+                            let ep = role_state.epoch();
+                            tracing::warn!(host = %target_ip, elapsed_s = elapsed, epoch = ep, "primary central unreachable; promoting to PRIMARY takeover");
                             persist_role_change_async(&data_dir, &props, "primary").await;
-                            bus.publish("local/central/selfRoleChange", br#"{"role":1,"source":"failover"}"#.to_vec());
+                            bus.publish(
+                                "local/central/selfRoleChange",
+                                format!(r#"{{"role":1,"source":"failover","epoch":{ep}}}"#).into_bytes(),
+                            );
                         }
                     }
                 }

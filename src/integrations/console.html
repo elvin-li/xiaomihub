@@ -8,36 +8,45 @@
 <style>
 :root { color-scheme: light dark; --bg:#f3f5f9; --card:#fff; --sb:#f8fafd; --text:#18202c; --muted:#556070; --line:#c9d1dc; --edge:#7a8595; --accent:#1457c8; --accent-soft:#ebf2ff; --ink:#fff; --ok:#16692f; --ok-bg:#e7f6ec; --err:#b3261e; --err-bg:#fdecea; --warn:#6f3a00; --warn-bg:#fff3dc; --soft:#eef1f6; --track:#6f7a8b; --focus:#b54708; --sh-card:0 1px 3px rgba(15,23,42,.05); --sh-bar:0 2px 8px rgba(15,23,42,.05); }
 @media (prefers-color-scheme: dark) {
-  :root { --bg:#0e1319; --card:#161c25; --sb:#121821; --text:#e8edf4; --muted:#9ba8ba; --line:#364152; --edge:#66758a; --accent:#7db0ff; --accent-soft:#1a2c47; --ink:#0a1626; --ok:#6fd696; --ok-bg:#12281b; --err:#ff9a8f; --err-bg:#321816; --warn:#f5cd84; --warn-bg:#2a2110; --soft:#1d2530; --track:#7d8a9d; --focus:#ffb454; --sh-card:0 1px 3px rgba(0,0,0,.28); --sh-bar:0 2px 8px rgba(0,0,0,.3); }
+  :root { --bg:#0b0f14; --card:#131922; --sb:#0f141c; --text:#e8edf4; --muted:#9ba8ba; --line:#2d3748; --edge:#66758a; --accent:#7db0ff; --accent-soft:#182942; --ink:#081220; --ok:#6fd696; --ok-bg:#11261a; --err:#ff9a8f; --err-bg:#321816; --warn:#f5cd84; --warn-bg:#2a2110; --soft:#1a222d; --track:#7d8a9d; --focus:#ffb454; --sh-card:0 1px 4px rgba(0,0,0,.35); --sh-bar:0 2px 10px rgba(0,0,0,.38); }
 }
 *{box-sizing:border-box}
 html{scrollbar-gutter:stable;accent-color:var(--accent)}
 body{font:15px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;margin:0;background:var(--bg);color:var(--text);-webkit-text-size-adjust:100%}
 .shell{display:grid;grid-template-columns:260px minmax(0,1fr);min-block-size:100dvh}
-.sidebar{position:sticky;top:0;block-size:100dvh;overflow-y:auto;overscroll-behavior:contain;display:flex;flex-direction:column;gap:18px;padding:18px 14px;background:var(--sb);border-inline-end:1px solid var(--line)}
+.sidebar{position:sticky;top:0;block-size:100dvh;overflow-y:auto;overscroll-behavior:contain;display:flex;flex-direction:column;gap:16px;padding:18px 14px;background:var(--sb);border-inline-end:1px solid var(--line)}
 .brand{display:flex;align-items:center;gap:10px;font-size:1.05rem;font-weight:700;margin:0;padding:2px 4px}
 .brand small{display:block;font-size:12px;font-weight:400;color:var(--muted)}
-svg{width:20px;height:20px;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+svg{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .brand svg{width:34px;height:34px;padding:7px;border-radius:10px;background:var(--accent);color:var(--ink)}
 .side-nav{display:flex;flex-direction:column;gap:4px;flex:1 1 auto}
-.nav-item{position:relative;display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:8px;font-size:14px;font-weight:500;color:var(--muted);text-decoration:none;white-space:nowrap}
-.nav-item::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor;opacity:.45;flex:none}
+.nav-item{position:relative;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;border-radius:8px;font-size:14px;font-weight:500;color:var(--muted);text-decoration:none;white-space:nowrap}
+.nav-lbl{display:flex;align-items:center;gap:9px}
+.nav-lbl::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor;opacity:.45;flex:none}
+.nav-cnt{font-size:11.5px;font-variant-numeric:tabular-nums;padding:1px 7px;border-radius:999px;background:var(--soft);border:1px solid var(--line);color:var(--muted)}
 .nav-item:hover{background:var(--soft);color:var(--text)}
 .nav-item[aria-current="page"]{background:var(--accent-soft);color:var(--accent);font-weight:650}
-.nav-item[aria-current="page"]::before{opacity:1}
+.nav-item[aria-current="page"] .nav-lbl::before{opacity:1}
+.nav-item[aria-current="page"] .nav-cnt{border-color:var(--accent);color:var(--accent);background:var(--card)}
 .nav-item[aria-current="page"]::after{content:"";position:absolute;inset-inline-start:0;inset-block:7px;border-inline-start:3px solid var(--accent);border-radius:3px}
 .side-foot{display:grid;gap:8px;padding:12px;border-radius:10px;border:1px solid var(--line);background:var(--soft)}
 .side-foot b{font-size:12px;color:var(--text)}
 .side-meta{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;font-variant-numeric:tabular-nums;color:var(--muted);line-height:1.45;margin:0;white-space:pre-line;overflow-wrap:anywhere}
 .main-col{min-width:0;display:flex;flex-direction:column}
 .topbar{position:sticky;top:0;z-index:20;background:color-mix(in srgb,var(--card) 88%,transparent);-webkit-backdrop-filter:saturate(1.4) blur(12px);backdrop-filter:saturate(1.4) blur(12px);border-bottom:1px solid var(--line);box-shadow:var(--sh-bar)}
-.topbar-in{display:flex;align-items:safe center;justify-content:space-between;gap:12px;flex-wrap:wrap;max-inline-size:1280px;inline-size:100%;margin-inline:auto;padding:12px 24px}
+.topbar-in{display:flex;align-items:safe center;justify-content:space-between;gap:12px;flex-wrap:wrap;max-inline-size:1280px;inline-size:100%;margin-inline:auto;padding:12px 24px 8px}
 .topbar-head{min-width:0;display:grid;gap:2px}
 .topbar-title{font-size:1.05rem;font-weight:700;margin:0}
 .topbar-sub{font-size:12.5px;color:var(--muted);margin:0}
 .top-acts{display:flex;align-items:safe center;gap:8px;flex-wrap:wrap;margin-inline-start:auto}
-.top-acts .badge,.top-acts button.sm{display:inline-flex;align-items:center;justify-content:center;block-size:30px;min-block-size:30px;min-height:30px;margin:0;padding:0 12px;font-size:12px;font-weight:600;line-height:1;white-space:nowrap;box-sizing:border-box;text-box:trim-both cap alphabetic}
-.workspace{flex:1 1 auto;padding:20px 24px 36px;max-width:1280px;width:100%;margin:0 auto;display:block}
+.top-acts .badge,.top-acts button.sm{display:inline-flex;align-items:center;justify-content:center;gap:5px;block-size:30px;min-block-size:30px;min-height:30px;margin:0;padding:0 12px;font-size:12px;font-weight:600;line-height:1;white-space:nowrap;box-sizing:border-box}
+.kpi-strip{display:flex;align-items:center;gap:8px;flex-wrap:wrap;max-inline-size:1280px;inline-size:100%;margin-inline:auto;padding:0 24px 10px}
+.kpi-pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:12px;font-variant-numeric:tabular-nums;background:var(--soft);border:1px solid color-mix(in srgb,var(--line) 85%,transparent);color:var(--muted);white-space:nowrap}
+.kpi-pill b{color:var(--text);font-weight:650}
+.kpi-dot{width:7px;height:7px;border-radius:50%;background:var(--track);flex:none}
+.kpi-dot.ok{background:var(--ok)}
+.kpi-dot.warn{background:var(--warn)}
+.workspace{flex:1 1 auto;padding:18px 24px 36px;max-width:1280px;width:100%;margin:0 auto;display:block}
 [data-pane]{margin:0;padding:0;border:0;background:transparent}
 .pane-body{display:grid;gap:16px}
 .pane-cols{display:grid;gap:16px;align-items:start}
@@ -49,7 +58,7 @@ svg{width:20px;height:20px;flex:none;fill:none;stroke:currentColor;stroke-width:
 .card{padding:18px;border-radius:14px;border:1px solid color-mix(in srgb,var(--line) 82%,transparent);background:var(--card);box-shadow:var(--sh-card);min-width:0;contain:layout style;transition:border-color .16s ease,box-shadow .16s ease}
 section.card{display:grid;gap:12px;align-content:start}
 section.card>.hint,section.card>.warn,section.card>.card-head{margin:0}
-.card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:6px}
+.card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:4px}
 .card-head h2,.card-head h1{margin:0}
 .auth-bar{padding:14px 16px;border-radius:12px;border:2px solid var(--accent);background:var(--card);box-shadow:var(--sh-card);margin-bottom:16px}
 [hidden]{display:none!important}
@@ -59,11 +68,11 @@ h1,h2{font-size:1rem;font-weight:650;margin:0 0 4px;display:flex;align-items:cen
 h1 svg,h2 svg{color:var(--accent)}
 p,label,legend{color:var(--text)}
 code{font-size:.9em;padding:1px 5px;border-radius:4px;background:var(--soft);overflow-wrap:anywhere}
-.hint{color:var(--muted);font-size:13px;margin:0 0 10px}
+.hint{color:var(--muted);font-size:13px;margin:0 0 8px}
 p.warn{font-size:13px;margin:0 0 10px;padding:9px 12px;border-radius:8px;color:var(--warn);border:1px solid var(--warn);border-inline-start:3px solid var(--warn);background:var(--warn-bg)}
 .danger-box{display:grid;gap:10px;padding:12px;border-radius:8px;border:1px solid var(--err);background:var(--err-bg)}
 .danger-box p{margin:0;font-size:12.5px;color:var(--err)}
-.badge{display:inline-flex;align-items:center;margin:0;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;font-variant-numeric:tabular-nums;border:1px solid var(--line);background:var(--soft);color:var(--text);white-space:nowrap}
+.badge{display:inline-flex;align-items:center;gap:5px;margin:0;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;font-variant-numeric:tabular-nums;border:1px solid var(--line);background:var(--soft);color:var(--text);white-space:nowrap}
 .badge.ok{color:var(--ok);background:var(--ok-bg);border-color:var(--ok)}
 .badge.warn{color:var(--warn);background:var(--warn-bg);border-color:var(--warn)}
 .badge.err{color:var(--err);background:var(--err-bg);border-color:var(--err)}
@@ -92,12 +101,13 @@ legend{font-size:13px;font-weight:650;padding:0 6px}
 .field{display:grid;gap:4px;align-content:start;min-width:0;font-size:13px}
 .field-hint{color:var(--muted);font-size:12px}
 label{font-size:13px;font-weight:500}
-input[type=text],input[type=password],input[type=number],select,textarea{font:inherit;font-size:max(1rem,1em);width:100%;min-height:40px;padding:7px 10px;border:1px solid var(--edge);border-radius:8px;background:var(--card);color:var(--text)}
+input[type=text],input[type=password],input[type=number],input[type=search],select,textarea{font:inherit;font-size:max(1rem,1em);width:100%;min-height:40px;padding:7px 10px;border:1px solid var(--edge);border-radius:8px;background:var(--card);color:var(--text)}
 .pw-wrap{position:relative;display:flex;align-items:center}
 .pw-wrap input{padding-right:42px}
-.pw-btn{position:absolute;right:4px;min-height:32px;min-width:34px;padding:2px 6px;border:0;background:transparent;color:var(--muted);font-size:14px}
+.pw-btn{position:absolute;right:4px;min-height:32px;min-width:34px;padding:4px 6px;border:0;background:transparent;color:var(--muted);display:inline-flex;align-items:center;justify-content:center}
+.pw-btn svg{width:17px;height:17px}
 textarea,.mono-input{resize:vertical;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}
-.mono-input{min-height:72px}
+.mono-input{min-height:44px}
 input::placeholder,textarea::placeholder{color:var(--muted);opacity:1}
 input:hover,select:hover,textarea:hover{border-color:var(--text)}
 :is(input,select,textarea,button,a,summary,[role="button"]):focus-visible{outline:3px solid var(--focus);outline-offset:2px}
@@ -117,7 +127,7 @@ input[switch]:checked::before{transform:translateX(18px);background:var(--ink)}
 .end{align-self:end}
 .act-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 16px;border-radius:12px;border:1px solid var(--line);background:var(--card);box-shadow:var(--sh-card)}
 .act-btns{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-left:auto}
-button{font:inherit;font-size:max(1rem,1em);font-weight:500;padding:7px 14px;min-height:38px;border-radius:8px;border:1px solid var(--edge);background:var(--card);color:var(--text);cursor:pointer}
+button{font:inherit;font-size:max(1rem,1em);font-weight:500;padding:7px 14px;min-height:38px;border-radius:8px;border:1px solid var(--edge);background:var(--card);color:var(--text);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px}
 button.sm{font-size:12px;min-height:30px;padding:4px 11px;border-radius:999px}
 button:hover{border-color:var(--text)}
 button.primary{background:var(--accent);color:var(--ink);border-color:var(--accent)}
@@ -132,27 +142,56 @@ p.err{color:var(--err);background:var(--err-bg)}
 p.ok::before{content:"\2713\00a0"}
 p.err::before{content:"\26A0\00a0"}
 .qr-wrap{display:flex;align-items:center;justify-content:center;padding:10px;border-radius:10px;border:1px dashed var(--edge);background:var(--soft)}
+.dropzone{padding:12px 14px;border-radius:10px;border:1.5px dashed var(--edge);background:var(--card);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;cursor:pointer;transition:border-color .15s,background .15s}
+.dropzone:hover,.dropzone.drag{border-color:var(--accent);background:var(--accent-soft)}
+.dropzone span{font-size:12.5px;color:var(--muted)}
+.dev-toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.dev-search{flex:1 1 15rem;max-width:24rem}
+.filter-pills{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.fpill{font-size:12.5px;min-height:32px;padding:4px 12px;border-radius:999px;border:1px solid var(--line);background:var(--soft);color:var(--muted)}
+.fpill.active{background:var(--accent-soft);border-color:var(--accent);color:var(--accent);font-weight:650}
+.dev-table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:11px;background:var(--card)}
+.dev-table{width:100%;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums}
+.dev-table th,.dev-table td{padding:10px 12px;text-align:left;border-bottom:1px solid color-mix(in srgb,var(--line) 65%,transparent);vertical-align:middle}
+.dev-table th{font-size:12px;font-weight:650;color:var(--muted);background:var(--soft);white-space:nowrap}
+.dev-table tr:last-child td{border-bottom:0}
+.dev-table tr:hover td{background:color-mix(in srgb,var(--soft) 60%,transparent)}
+.dev-name{font-weight:650;color:var(--text)}
+.dev-sub{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;color:var(--muted)}
+.sig-wrap{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.sig-bars{display:inline-flex;align-items:flex-end;gap:2px;height:14px}
+.sig-bars i{width:3px;border-radius:1.5px;background:color-mix(in srgb,var(--muted) 35%,transparent);display:block}
+.sig-bars i.on{background:var(--ok)}
+.sig-bars.weak i.on{background:var(--warn)}
+.prop-chips{display:flex;flex-wrap:wrap;gap:5px}
+.pchip{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;padding:2px 7px;border-radius:6px;background:var(--soft);border:1px solid color-mix(in srgb,var(--line) 80%,transparent);color:var(--text)}
+.empty-box{padding:28px 16px;text-align:center;color:var(--muted);font-size:13.5px}
 .toast{position:fixed;right:16px;bottom:16px;z-index:40;max-width:24rem;padding:10px 14px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--text);font-size:13px;box-shadow:0 6px 20px rgba(0,0,0,.18)}
 .toast.ok{border-color:var(--ok);color:var(--ok);background:var(--ok-bg)}
 .toast.err{border-color:var(--err);color:var(--err);background:var(--err-bg)}
 footer.hint{text-align:center;margin:20px 0 0;font-size:12px}
 @media (max-width:1100px){.tiles{grid-template-columns:repeat(2,minmax(0,1fr))}.cols-id,.cols-ble,.cols-off,.cols-2-even,.quick-grid{grid-template-columns:1fr}}
-@media (max-width:960px){.shell{grid-template-columns:minmax(0,1fr)}.sidebar{position:static;block-size:auto;min-width:0;max-width:100%;overflow:visible;border-inline-end:0;border-bottom:1px solid var(--line);padding:12px 14px;gap:10px}.side-nav{flex-direction:row;max-width:100%;overflow-x:auto;overscroll-behavior-x:contain;scroll-snap-type:inline proximity;padding-bottom:2px}.nav-item{flex:none;scroll-snap-align:start;border-radius:999px;padding:6px 12px}.nav-item[aria-current="page"]::after{inset-inline:12px;inset-block:auto 0;border-inline-start:0;border-block-end:3px solid var(--accent)}.side-foot{grid-template-columns:1fr auto;align-items:center}.topbar-in{padding:10px 14px}.workspace{padding:14px 14px 28px}}
+@media (max-width:960px){.shell{grid-template-columns:minmax(0,1fr)}.sidebar{position:static;block-size:auto;min-width:0;max-width:100%;overflow:visible;border-inline-end:0;border-bottom:1px solid var(--line);padding:12px 14px;gap:10px}.side-nav{flex-direction:row;max-width:100%;overflow-x:auto;overscroll-behavior-x:contain;scroll-snap-type:inline proximity;padding-bottom:2px}.nav-item{flex:none;scroll-snap-align:start;border-radius:999px;padding:6px 12px}.nav-item[aria-current="page"]::after{inset-inline:12px;inset-block:auto 0;border-inline-start:0;border-block-end:3px solid var(--accent)}.side-foot{grid-template-columns:1fr auto;align-items:center}.topbar-in,.kpi-strip{padding-inline:14px}.workspace{padding:14px 14px 28px}}
 @media (max-width:560px){.tiles,.grid-2,.grid-3{grid-template-columns:1fr}.side-foot{grid-template-columns:1fr}.top-acts{margin-inline-start:0}.act-btns>button,.row>button{flex:1 1 auto}}
-@media (pointer:coarse){button,input[type=text],input[type=password],input[type=number]{min-height:44px}button.sm,.top-acts .badge,.top-acts button.sm{block-size:34px;min-block-size:34px;min-height:34px}.pw-btn{min-height:38px}}
+@media (pointer:coarse){button,input[type=text],input[type=password],input[type=number],input[type=search]{min-height:44px}button.sm,.top-acts .badge,.top-acts button.sm{block-size:34px;min-block-size:34px;min-height:34px}.pw-btn{min-height:38px}}
 @media (prefers-reduced-motion:reduce){input[switch],input[switch]::before{transition:none}}
 </style>
 </head>
 <body>
+<svg hidden aria-hidden="true">
+  <symbol id="ico-eye" viewBox="0 0 24 24"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="ico-eye-off" viewBox="0 0 24 24"><path d="M3 3l18 18M10.6 10.6a2 2 0 0 0 2.8 2.8M9.9 5.1A10.6 10.6 0 0 1 12 5c6.4 0 10 7 10 7a17.6 17.6 0 0 1-3.2 4.3M6.2 6.3C3.7 8.1 2 12 2 12s3.6 7 10 7a10.4 10.4 0 0 0 5.4-1.5"/></symbol>
+</svg>
 <div class="shell">
 <aside class="sidebar">
-<p class="brand"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="2.5"/><path d="M12 3v6.5M12 14.5V21M3.5 8l6.3 3.6M14.2 12.4l6.3 3.6M20.5 8l-6.3 3.6M9.8 12.4L3.5 16"/></svg><span>Xiaomi Hub 管理<small>身份 · Mesh · 蓝牙网关 · HA</small></span></p>
+<p class="brand"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="2.5"/><path d="M12 3v6.5M12 14.5V21M3.5 8l6.3 3.6M14.2 12.4l6.3 3.6M20.5 8l-6.3 3.6M9.8 12.4L3.5 16"/></svg><span>Xiaomi Hub 管理<small>身份 · 设备总表 · Mesh · HA</small></span></p>
 <nav class="side-nav" aria-label="页面分区">
-<a class="nav-item" href="#health-strip" data-tab="overview" aria-current="page">总览与向导</a>
-<a class="nav-item" href="#sec-identity" data-tab="identity">身份与容灾</a>
-<a class="nav-item" href="#sec-ble" data-tab="ble">蓝牙与 Mesh 网关</a>
-<a class="nav-item" href="#sec-link" data-tab="bridge">本地联动桥接</a>
-<a class="nav-item" href="#sec-offline" data-tab="offline">离线模式与密钥</a>
+<a class="nav-item" href="#health-strip" data-tab="overview" aria-current="page"><span class="nav-lbl">总览与向导</span></a>
+<a class="nav-item" href="#sec-devices" data-tab="devices"><span class="nav-lbl">实时设备总表</span><span class="nav-cnt" id="nav-dev-cnt">0</span></a>
+<a class="nav-item" href="#sec-identity" data-tab="identity"><span class="nav-lbl">身份与容灾</span></a>
+<a class="nav-item" href="#sec-ble" data-tab="ble"><span class="nav-lbl">蓝牙与 Mesh 网关</span></a>
+<a class="nav-item" href="#sec-link" data-tab="bridge"><span class="nav-lbl">本地联动桥接</span></a>
+<a class="nav-item" href="#sec-offline" data-tab="offline"><span class="nav-lbl">离线模式与密钥</span></a>
 </nav>
 <div class="side-foot">
 <b>当前运行节点</b>
@@ -175,15 +214,22 @@ footer.hint{text-align:center;margin:20px 0 0;font-size:12px}
 <button type="button" id="diag-copy" class="sm">复制诊断摘要</button>
 </div>
 </div>
+<div class="kpi-strip" id="kpi-bar" aria-label="实时运行指标">
+<span class="kpi-pill"><i class="kpi-dot" id="kd-role"></i>角色纪元 <b id="kp-epoch">E1</b></span>
+<span class="kpi-pill"><i class="kpi-dot" id="kd-sync"></i>主备/云通道 <b id="kp-sync">检测中</b></span>
+<span class="kpi-pill"><i class="kpi-dot" id="kd-link"></i>LINK-01 <b id="kp-link">0 客户端</b></span>
+<span class="kpi-pill"><i class="kpi-dot" id="kd-ble"></i>解密帧 <b id="kp-ble">0</b></span>
+<span class="kpi-pill">内存 RSS <b id="kp-rss">-- MiB</b></span>
+</div>
 </header>
 
 <main class="workspace">
 <section class="auth-bar" id="auth-box" hidden aria-labelledby="auth-heading">
 <h2 id="auth-heading">管理密码解锁</h2>
-<p class="hint">跨网段保存配置需先用管理密码解锁当前标签页（首次启动自动生成于 <code>identity/current/luci_password</code>，或通过 HAOS <code>luci_password</code> 选项设置）。</p>
+<p class="hint">跨网段访问与保存配置需先用管理密码解锁会话（首次启动自动生成于 <code>identity/current/luci_password</code>，或通过 HAOS <code>luci_password</code> 选项设置）。</p>
 <form id="auth-form" method="POST" aria-labelledby="auth-heading">
 <div class="row">
-<div class="field grow"><label for="auth-pwd">管理密码</label><div class="pw-wrap"><input id="auth-pwd" name="admin_password" type="password" autocomplete="current-password" required><button type="button" class="pw-btn" id="pw-auth" data-pw="auth-pwd" aria-label="显示密码" aria-pressed="false">👁</button></div></div>
+<div class="field grow"><label for="auth-pwd">管理密码</label><div class="pw-wrap"><input id="auth-pwd" name="admin_password" type="password" autocomplete="current-password" required><button type="button" class="pw-btn" id="pw-auth" data-pw="auth-pwd" aria-label="显示密码" aria-pressed="false"><svg><use href="#ico-eye"/></svg></button></div></div>
 <button class="primary end" type="submit" id="auth-btn">解锁</button>
 </div>
 <p id="auth-msg" class="msg" role="status" aria-live="polite"></p>
@@ -207,22 +253,50 @@ footer.hint{text-align:center;margin:20px 0 0;font-size:12px}
 <div class="grid-2 guide-grid">
 <div class="path-card">
 <h3>Path A：扫码 / 纯离线主中枢</h3>
-<ol><li>无硬件主中枢时在 <a href="#sec-offline" data-tab="offline">离线模式</a> 开启纯离线与独立升主。</li><li>扫码一次性拉取密钥（用后即焚）或导入 JSON/BindKey。</li><li>在 <a href="#sec-ha" data-tab="bridge">HA MQTT</a> 或 <a href="#sec-link" data-tab="bridge">UniHome Link</a> 本地直连。</li></ol>
+<ol><li>无硬件主中枢时在 <a href="#sec-offline" data-tab="offline">离线模式</a> 开启纯离线与独立升主。</li><li>扫码一次性拉取密钥（用后即焚）或拖拽导入 JSON/BindKey。</li><li>在 <a href="#sec-ha" data-tab="bridge">HA MQTT</a> 或 <a href="#sec-link" data-tab="bridge">UniHome Link</a> 本地直连。</li></ol>
 <a class="btn-link" href="#sec-offline" data-tab="offline">前往离线与密钥 →</a>
 </div>
 <div class="path-card">
 <h3>Path B：闲置小米路由器主备容灾</h3>
-<ol><li>家有现网主中枢时在 <a href="#sec-identity" data-tab="identity">填写身份</a> 导入备用路由 DID/密钥。</li><li>蓝牙网关保持 <code>auto</code> 模式，主中枢在线时作从扫描源。</li><li>主中枢离线时自动升主接管，回归后自动交还。</li></ol>
+<ol><li>家有现网主中枢时在 <a href="#sec-identity" data-tab="identity">填写身份</a> 导入备用路由 DID/密钥。</li><li>蓝牙网关保持 <code>auto</code> 模式，主中枢在线时作从扫描源。</li><li>主中枢离线时自动升主接管，180s 迟滞稳定回归后平滑交还。</li></ol>
 <a class="btn-link" href="#sec-identity" data-tab="identity">前往身份与容灾 →</a>
 </div>
 </div>
 </details>
 
 <div class="quick-grid">
-<section class="card quick-card"><div><h3>蓝牙网关与 BLE Mesh 2.0</h3><p>配置本机蓝牙、ESP32 代理池与 0x1828 Mesh GATT 代理通道。</p></div><a class="btn-link" href="#sec-ble" data-tab="ble">蓝牙设置 →</a></section>
-<section class="card quick-card"><div><h3>UniHome Link &amp; HA MQTT</h3><p>同时管理 Link (:18089 / Unix Socket) 与 Home Assistant 自动发现。</p></div><a class="btn-link" href="#sec-link" data-tab="bridge">桥接设置 →</a></section>
-<section class="card quick-card"><div><h3>离线密钥库 &amp; 本地固件</h3><p>米家扫码一次性取密、JSON/BindKey 批量导入与极客版免码。</p></div><a class="btn-link" href="#sec-offline" data-tab="offline">密钥与固件 →</a></section>
+<section class="card quick-card"><div><h3>实时设备与射频总表</h3><p>集中检视全部 BLE 广播传感器与 BLE Mesh 2.0 节点、RSSI 信号强度与实时属性。</p></div><a class="btn-link" href="#sec-devices" data-tab="devices">查看设备总表 →</a></section>
+<section class="card quick-card"><div><h3>UniHome Link &amp; HA MQTT</h3><p>同时管理 Link (:18089 / Unix Socket 0600) 与 Home Assistant 按需自动发现。</p></div><a class="btn-link" href="#sec-link" data-tab="bridge">桥接设置 →</a></section>
+<section class="card quick-card"><div><h3>离线密钥库 &amp; 本地固件</h3><p>米家扫码一次性取密、拖拽 JSON/BindKey 批量预检导入与极客版免码。</p></div><a class="btn-link" href="#sec-offline" data-tab="offline">密钥与固件 →</a></section>
 </div>
+</div>
+</div>
+
+<div data-pane="devices" hidden="until-found">
+<div class="pane-body">
+<section class="card" id="sec-devices" aria-labelledby="devs-heading">
+<div class="card-head">
+<h2 id="devs-heading">实时设备与射频状态总表</h2>
+<div class="row">
+<span class="hint" id="devs-summary" style="margin:0">共 0 台设备</span>
+<button type="button" id="devs-reload" class="sm">立即刷新</button>
+</div>
+</div>
+<div class="dev-toolbar">
+<input id="devs-search" class="dev-search" type="search" placeholder="搜索设备名称、DID、MAC、型号或房间…" autocomplete="off">
+<div class="filter-pills" role="group" aria-label="协议筛选">
+<button type="button" class="fpill active" data-proto-filter="all">全部</button>
+<button type="button" class="fpill" data-proto-filter="ble">BLE 广播</button>
+<button type="button" class="fpill" data-proto-filter="mesh">BLE Mesh</button>
+</div>
+</div>
+<div class="dev-table-wrap">
+<table class="dev-table">
+<thead><tr><th>设备名称 / DID</th><th>型号与房间</th><th>协议与权限</th><th>信号 RSSI</th><th>最近活跃</th><th>实时属性快照</th></tr></thead>
+<tbody id="devs-tbody"><tr><td colspan="6" class="empty-box">正在加载设备列表…</td></tr></tbody>
+</table>
+</div>
+</section>
 </div>
 </div>
 
@@ -248,9 +322,9 @@ footer.hint{text-align:center;margin:20px 0 0;font-size:12px}
 <section class="card">
 <fieldset><legend>密钥与口令</legend>
 <div class="grid-3">
-<div class="field"><label for="id-miot-key">miot_key（出厂密钥）</label><div class="pw-wrap"><input id="id-miot-key" name="miot_key" type="password" autocomplete="new-password" aria-describedby="id-miot-key-hint"><button type="button" class="pw-btn" id="pw-key" data-pw="id-miot-key" aria-label="显示密码" aria-pressed="false">👁</button></div><span id="id-miot-key-hint" class="field-hint">留空保持原值。</span></div>
-<div class="field"><label for="id-token">token</label><div class="pw-wrap"><input id="id-token" name="token" type="password" autocomplete="new-password" aria-describedby="id-token-hint"><button type="button" class="pw-btn" id="pw-tok" data-pw="id-token" aria-label="显示密码" aria-pressed="false">👁</button></div><span id="id-token-hint" class="field-hint">留空保持原值。</span></div>
-<div class="field"><label for="id-luci-pwd">管理密码</label><div class="pw-wrap"><input id="id-luci-pwd" name="luci_password" type="password" autocomplete="new-password" aria-describedby="id-luci-pwd-hint"><button type="button" class="pw-btn" id="pw-luci" data-pw="id-luci-pwd" aria-label="显示密码" aria-pressed="false">👁</button></div><span id="id-luci-pwd-hint" class="field-hint">留空保持原值；首次启动随机生成于 <code>identity/current/luci_password</code>，或通过 HAOS <code>luci_password</code> 选项设置。</span></div>
+<div class="field"><label for="id-miot-key">miot_key（出厂密钥）</label><div class="pw-wrap"><input id="id-miot-key" name="miot_key" type="password" autocomplete="new-password" aria-describedby="id-miot-key-hint"><button type="button" class="pw-btn" id="pw-key" data-pw="id-miot-key" aria-label="显示密码" aria-pressed="false"><svg><use href="#ico-eye"/></svg></button></div><span id="id-miot-key-hint" class="field-hint">留空保持原值。</span></div>
+<div class="field"><label for="id-token">token</label><div class="pw-wrap"><input id="id-token" name="token" type="password" autocomplete="new-password" aria-describedby="id-token-hint"><button type="button" class="pw-btn" id="pw-tok" data-pw="id-token" aria-label="显示密码" aria-pressed="false"><svg><use href="#ico-eye"/></svg></button></div><span id="id-token-hint" class="field-hint">留空保持原值。</span></div>
+<div class="field"><label for="id-luci-pwd">管理密码</label><div class="pw-wrap"><input id="id-luci-pwd" name="luci_password" type="password" autocomplete="new-password" aria-describedby="id-luci-pwd-hint"><button type="button" class="pw-btn" id="pw-luci" data-pw="id-luci-pwd" aria-label="显示密码" aria-pressed="false"><svg><use href="#ico-eye"/></svg></button></div><span id="id-luci-pwd-hint" class="field-hint">留空保持原值；首次启动随机生成于 <code>identity/current/luci_password</code>。</span></div>
 </div>
 </fieldset>
 </section>
@@ -275,7 +349,7 @@ footer.hint{text-align:center;margin:20px 0 0;font-size:12px}
 </div>
 
 <div class="act-bar">
-<span class="hint" style="margin:0">也可点击右上角「未解锁」徽章随时切换管理会话</span>
+<span class="hint" style="margin:0">也可点击右上角会话徽章随时切换管理会话</span>
 <div class="act-btns">
 <button type="button" id="show-auth">管理解锁</button>
 <button type="button" id="reload">重新载入</button>
@@ -294,7 +368,7 @@ footer.hint{text-align:center;margin:20px 0 0;font-size:12px}
 <section class="card" id="sec-ble" aria-labelledby="ble-heading">
 <div class="card-head">
 <h2 id="ble-heading">蓝牙网关与 BLE Mesh 1.0 / 2.0</h2>
-<div class="switch-row"><input id="ble-enabled" name="enabled" type="checkbox" switch checked><label for="ble-enabled">启用普通蓝牙广播网关（MiBeacon 传感器补盲，默认开启）</label></div>
+<div class="switch-row"><input id="ble-enabled" name="enabled" type="checkbox" switch checked><label for="ble-enabled">启用普通蓝牙广播网关（MiBeacon / BTHome 补盲）</label></div>
 </div>
 <p class="hint">保存后热生效（<code>data/local/ble-gateway.json</code>）。普通蓝牙默认开启，Mesh 代理默认关闭。</p>
 <fieldset><legend>运行角色与分布式蓝牙源（本机蓝牙 + ESP32 代理池）</legend>
@@ -356,17 +430,17 @@ footer.hint{text-align:center;margin:20px 0 0;font-size:12px}
 <h2 id="link-heading">UniHome Link 本地直连（link-tcp / Unix Socket）</h2>
 <input id="link-enabled" name="enabled" type="checkbox" switch>
 </div>
-<p class="hint">原生二进制长连接（v1），供 UniHome / HA 免 Broker 亚毫秒级同步 BLE / Mesh 2.0 设备。</p>
+<p class="hint">原生二进制长连接（v1），供 UniHome / HA 免 Broker 亚毫秒级同步 BLE / Mesh 2.0 设备（无密钥时自动锁定 <code>127.0.0.1</code>）。</p>
 <div class="switch-row"><label for="link-enabled">启用 UniHome Link 服务（TCP 18089 / Unix Socket）</label></div>
 <fieldset><legend>监听与传输参数</legend>
 <div class="grid-2">
-<div class="field"><label for="link-host">TCP 监听地址</label><input id="link-host" name="host" type="text" maxlength="253" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="link-host-hint" placeholder="0.0.0.0 或 127.0.0.1"><span id="link-host-hint" class="field-hint">容器推荐 <code>0.0.0.0</code>；宿主机可用 <code>127.0.0.1</code>。</span></div>
+<div class="field"><label for="link-host">TCP 监听地址</label><input id="link-host" name="host" type="text" maxlength="253" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="link-host-hint" placeholder="127.0.0.1 或 0.0.0.0"><span id="link-host-hint" class="field-hint">配置共享密钥后可开放 <code>0.0.0.0</code>；无密钥强制回环保护。</span></div>
 <div class="field"><label for="link-port">TCP 端口</label><input id="link-port" name="tcp_port" type="number" inputmode="numeric" min="0" max="65535" step="1" value="18089" aria-describedby="link-port-hint" required><span id="link-port-hint" class="field-hint">默认 18089，填 0 关闭 TCP。</span></div>
-<div class="field"><label for="link-sock">Unix Socket 路径（可选）</label><input id="link-sock" name="socket_path" type="text" maxlength="103" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="link-sock-hint" placeholder="/tmp/xiaomihub/link.sock"><span id="link-sock-hint" class="field-hint">留空关闭 Unix Socket。</span></div>
-<div class="field"><label for="link-key">共享密钥（留空保持原值）</label><div class="pw-wrap"><input id="link-key" name="key" type="password" maxlength="256" autocomplete="new-password" aria-describedby="link-key-hint"><button type="button" class="pw-btn" id="pw-link" data-pw="link-key" aria-label="显示密码" aria-pressed="false">👁</button></div><span id="link-key-hint" class="field-hint">HMAC-SHA256 认证密钥，0600 保存。</span></div>
+<div class="field"><label for="link-sock">Unix Socket 路径（可选）</label><input id="link-sock" name="socket_path" type="text" maxlength="103" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="link-sock-hint" placeholder="/tmp/xiaomihub/link.sock"><span id="link-sock-hint" class="field-hint">父目录 0700 + 套接字 0600 原子绑定。</span></div>
+<div class="field"><label for="link-key">共享密钥（留空保持原值）</label><div class="pw-wrap"><input id="link-key" name="key" type="password" maxlength="256" autocomplete="new-password" aria-describedby="link-key-hint"><button type="button" class="pw-btn" id="pw-link" data-pw="link-key" aria-label="显示密码" aria-pressed="false"><svg><use href="#ico-eye"/></svg></button></div><div class="row" style="gap:6px;margin-top:4px"><button type="button" class="sm" id="link-gen-key">生成 32B 随机密钥</button><button type="button" class="sm" id="link-copy-key">复制输入框密钥</button></div><span id="link-key-hint" class="field-hint">HMAC-SHA256 认证密钥，首次启动自动生成于 <code>local/unihome-link.json</code>。</span></div>
 </div>
 <div class="switch-row"><input id="link-unix-auth" name="require_auth_on_unix" type="checkbox" switch><label for="link-unix-auth">Unix Socket 同样要求共享密钥认证</label></div>
-<div class="switch-row"><input id="link-clear-key" name="clear_key" type="checkbox"><label for="link-clear-key">保存时清除共享密钥（恢复无密钥模式）</label></div>
+<div class="switch-row"><input id="link-clear-key" name="clear_key" type="checkbox"><label for="link-clear-key">保存时清除共享密钥（自动回退至仅 127.0.0.1 回环访问）</label></div>
 </fieldset>
 <p class="status" id="link-status" role="status" aria-live="polite"></p>
 <div class="row" style="justify-content:flex-end"><button type="button" id="link-reload">刷新 Link 状态</button><button class="primary" type="submit" id="link-save">保存 Link 配置</button></div>
@@ -380,14 +454,14 @@ footer.hint{text-align:center;margin:20px 0 0;font-size:12px}
 <h2 id="ha-heading">Home Assistant 本地直连（MQTT 自动发现）</h2>
 <input id="ha-enabled" name="enabled" type="checkbox" switch>
 </div>
-<p class="hint">将本机蓝牙/开关事件推送到 HA（Auto-Discovery 与 Mesh 2.0 控制），默认关闭。</p>
+<p class="hint">按设备真实观测能力与型号精准发布 HA Discovery 实体（杜绝空白冗余传感器），默认关闭。</p>
 <div class="switch-row"><label for="ha-enabled">启用 Home Assistant MQTT 自动发现与本地直控桥接</label></div>
 <fieldset><legend>MQTT Broker 连接参数</legend>
 <div class="grid-2">
 <div class="field"><label for="ha-host">Broker 地址</label><input id="ha-host" name="host" type="text" maxlength="253" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="ha-host-hint" placeholder="192.168.1.10 或 core-mosquitto"><span id="ha-host-hint" class="field-hint">Mosquitto IP 或主机名。</span></div>
 <div class="field"><label for="ha-port">端口</label><input id="ha-port" name="port" type="number" inputmode="numeric" min="1" max="65535" step="1" value="1883" aria-describedby="ha-port-hint" required><span id="ha-port-hint" class="field-hint">默认 1883（TLS 8883）。</span></div>
 <div class="field"><label for="ha-user">用户名（可选）</label><input id="ha-user" name="username" type="text" maxlength="128" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false"></div>
-<div class="field"><label for="ha-pass">密码（留空保持原值）</label><div class="pw-wrap"><input id="ha-pass" name="password" type="password" maxlength="256" autocomplete="new-password" aria-describedby="ha-pass-hint"><button type="button" class="pw-btn" id="pw-ha" data-pw="ha-pass" aria-label="显示密码" aria-pressed="false">👁</button></div><span id="ha-pass-hint" class="field-hint">0600 本地保存，绝不回显。</span></div>
+<div class="field"><label for="ha-pass">密码（留空保持原值）</label><div class="pw-wrap"><input id="ha-pass" name="password" type="password" maxlength="256" autocomplete="new-password" aria-describedby="ha-pass-hint"><button type="button" class="pw-btn" id="pw-ha" data-pw="ha-pass" aria-label="显示密码" aria-pressed="false"><svg><use href="#ico-eye"/></svg></button></div><span id="ha-pass-hint" class="field-hint">0600 本地保存，绝不回显。</span></div>
 </div>
 <div class="switch-row"><input id="ha-tls" name="tls" type="checkbox" switch><label for="ha-tls">启用 TLS 加密连接</label></div>
 </fieldset>
@@ -413,7 +487,7 @@ footer.hint{text-align:center;margin:20px 0 0;font-size:12px}
 <div class="stack">
 <section class="card" aria-labelledby="off-heading">
 <h2 id="off-heading">离线模式与本地密钥</h2>
-<p class="hint">支持扫码一次性拉取密钥（用后即焚）、离线导入 JSON / ESPHome YAML 与极客版免码登录。</p>
+<p class="hint">支持扫码一次性拉取密钥（用后即焚）、拖拽文件离线导入 JSON / ESPHome YAML 与极客版免码登录。</p>
 <div class="stack" style="gap:10px">
 <div class="switch-row switch-card"><label for="off-mode">纯本地离线模式（停止云端连接与上报）</label><input id="off-mode" name="offline_mode" type="checkbox" switch></div>
 <div class="switch-row switch-card"><label for="off-promote">离线独立升主（本地自签证书并拉起自动化与极客版）</label><input id="off-promote" name="offline_standalone_primary" type="checkbox" switch></div>
@@ -442,13 +516,19 @@ footer.hint{text-align:center;margin:20px 0 0;font-size:12px}
 
 <div class="stack">
 <section class="card">
-<fieldset><legend>手动 / 离线导入密钥包</legend>
+<fieldset><legend>手动 / 拖拽离线导入密钥包</legend>
+<div class="dropzone" id="off-dropzone" role="button" tabindex="0">
+<span>拖拽 <code>offline-keys.json</code> / ESPHome <code>.yaml</code> 到此处，或点击选择本地文件预检</span>
+<button type="button" class="sm" id="off-pick-btn">选择文件</button>
+<input id="off-file-input" type="file" accept=".json,.yaml,.yml,.txt" hidden>
+</div>
+<p class="field-hint" id="off-preview-hint" style="margin:0"></p>
 <div class="grid-2">
-<div class="field"><label for="off-netkey">Mesh NetKey（32 位 hex）</label><div class="pw-wrap"><input id="off-netkey" name="net_key" type="password" maxlength="32" autocomplete="new-password"><button type="button" class="pw-btn" id="pw-net" data-pw="off-netkey" aria-label="显示密码" aria-pressed="false">👁</button></div></div>
-<div class="field"><label for="off-appkey">Mesh AppKey（32 位 hex）</label><div class="pw-wrap"><input id="off-appkey" name="app_key" type="password" maxlength="32" autocomplete="new-password"><button type="button" class="pw-btn" id="pw-app" data-pw="off-appkey" aria-label="显示密码" aria-pressed="false">👁</button></div></div>
+<div class="field"><label for="off-netkey">Mesh NetKey（32 位 hex）</label><div class="pw-wrap"><input id="off-netkey" name="net_key" type="password" maxlength="32" autocomplete="new-password"><button type="button" class="pw-btn" id="pw-net" data-pw="off-netkey" aria-label="显示密码" aria-pressed="false"><svg><use href="#ico-eye"/></svg></button></div></div>
+<div class="field"><label for="off-appkey">Mesh AppKey（32 位 hex）</label><div class="pw-wrap"><input id="off-appkey" name="app_key" type="password" maxlength="32" autocomplete="new-password"><button type="button" class="pw-btn" id="pw-app" data-pw="off-appkey" aria-label="显示密码" aria-pressed="false"><svg><use href="#ico-eye"/></svg></button></div></div>
 <div class="field"><label for="off-iv">IV Index（默认 00000000）</label><input id="off-iv" name="iv_index" type="text" maxlength="10" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"></div>
 <div class="field"><label for="off-uni">本地控制单播地址（1–32767）</label><input id="off-uni" name="uni_address" type="number" inputmode="numeric" min="1" max="32767" step="1" value="1"></div>
-<div class="field full"><label for="off-json">批量导入 JSON / ESPHome bindkey（0600 保存，绝不回显）</label><input id="off-json" class="mono-input" name="import_json" type="text" maxlength="524288" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"></div>
+<div class="field full"><label for="off-json">批量导入 JSON / ESPHome bindkey（0600 保存，绝不回显）</label><textarea id="off-json" class="mono-input" name="import_json" rows="3" maxlength="524288" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder='支持 {"ble_devices":[...],"mesh_netkey":"..."} 或 mac=bindkey 文本'></textarea></div>
 </div>
 <label class="check" for="off-clear"><input id="off-clear" name="clear_keys" type="checkbox"> 保存时清空已导入的本地离线密钥包</label>
 </fieldset>
@@ -478,27 +558,33 @@ footer.hint{text-align:center;margin:20px 0 0;font-size:12px}
 <script>
 const _dom=Object.create(null);
 const $=(n)=>_dom[n]||(_dom[n]=document.querySelector(n));
-const on=(s,e,f)=>$(s).addEventListener(e,f);
+const on=(s,e,f)=>{const el=$(s);if(el)el.addEventListener(e,f);};
 const XQ_KEY='a2ffa5c9be07488bbb04a3a47d3c5f6a';
 const _rt={};
-const _snap={st:null,ble:null,ha:null,link:null,off:null,lan:null};
+const _snap={st:null,ble:null,ha:null,link:null,off:null,lan:null,live:null,devs:[]};
+let _devProtoFilter='all';
 const INGRESS_BASE=(typeof window.__XH_INGRESS_BASE__==='string'?window.__XH_INGRESS_BASE__.replace(/\/+$/,''):'');
 let stok='';
 try{stok=sessionStorage.getItem('xh_stok')||'';}catch(_){}
 
-function baseUrl(path) {
-  return INGRESS_BASE + path;
-}
-function apiUrl(path) {
-  return INGRESS_BASE + (stok ? '/;stok=' + encodeURIComponent(stok) + path : path);
-}
-
+function baseUrl(path){return INGRESS_BASE+path;}
+function apiUrl(path){return INGRESS_BASE+(stok?'/;stok='+encodeURIComponent(stok)+path:path);}
 function sched(k,fn,ms){clearTimeout(_rt[k]);_rt[k]=setTimeout(()=>fn().catch(()=>{}),ms);}
 
+async function getJson(path){
+  const r=await fetch(apiUrl(path),{headers:stok?{'X-XiaomiHub-Stok':stok}:{}});
+  const j=await r.json();
+  if(r.status===401||j.code===401){
+    promptAuth('跨网段访问受保护，请先输入管理密码解锁。');
+    throw new Error('auth required');
+  }
+  return j;
+}
+
 // Pure-JS SHA-256 (FIPS 180-4) so login works on plain HTTP LAN origins where crypto.subtle is absent.
-function sha256Hex(str) {
-  const bytes = new TextEncoder().encode(str);
-  const K = [
+function sha256Hex(str){
+  const bytes=new TextEncoder().encode(str);
+  const K=[
     0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
     0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
     0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
@@ -508,46 +594,65 @@ function sha256Hex(str) {
     0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
     0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
   ];
-  const H = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
-  const bitLen = bytes.length * 8;
-  const padLen = ((bytes.length + 9 + 63) >> 6) << 6;
-  const buf = new Uint8Array(padLen);
-  buf.set(bytes);
-  buf[bytes.length] = 0x80;
-  const dv = new DataView(buf.buffer);
-  dv.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000), false);
-  dv.setUint32(padLen - 4, bitLen >>> 0, false);
-  const W = new Uint32Array(64);
-  for (let off = 0; off < padLen; off += 64) {
-    for (let i = 0; i < 16; i++) W[i] = dv.getUint32(off + i * 4, false);
-    for (let i = 16; i < 64; i++) {
-      const s0 = ((W[i-15]>>>7)|(W[i-15]<<25)) ^ ((W[i-15]>>>18)|(W[i-15]<<14)) ^ (W[i-15]>>>3);
-      const s1 = ((W[i-2]>>>17)|(W[i-2]<<15)) ^ ((W[i-2]>>>19)|(W[i-2]<<13)) ^ (W[i-2]>>>10);
-      W[i] = (W[i-16] + s0 + W[i-7] + s1) >>> 0;
+  const H=[0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+  const bitLen=bytes.length*8,padLen=((bytes.length+9+63)>>6)<<6,buf=new Uint8Array(padLen);
+  buf.set(bytes);buf[bytes.length]=0x80;
+  const dv=new DataView(buf.buffer);
+  dv.setUint32(padLen-8,Math.floor(bitLen/0x100000000),false);dv.setUint32(padLen-4,bitLen>>>0,false);
+  const W=new Uint32Array(64);
+  for(let off=0;off<padLen;off+=64){
+    for(let i=0;i<16;i++)W[i]=dv.getUint32(off+i*4,false);
+    for(let i=16;i<64;i++){
+      const s0=((W[i-15]>>>7)|(W[i-15]<<25))^((W[i-15]>>>18)|(W[i-15]<<14))^(W[i-15]>>>3);
+      const s1=((W[i-2]>>>17)|(W[i-2]<<15))^((W[i-2]>>>19)|(W[i-2]<<13))^(W[i-2]>>>10);
+      W[i]=(W[i-16]+s0+W[i-7]+s1)>>>0;
     }
-    let [a,b,c,d,e,f,g,h] = H;
-    for (let i = 0; i < 64; i++) {
-      const S1 = ((e>>>6)|(e<<26)) ^ ((e>>>11)|(e<<21)) ^ ((e>>>25)|(e<<7));
-      const ch = (e & f) ^ (~e & g);
-      const t1 = (h + S1 + ch + K[i] + W[i]) >>> 0;
-      const S0 = ((a>>>2)|(a<<30)) ^ ((a>>>13)|(a<<19)) ^ ((a>>>22)|(a<<10));
-      const maj = (a & b) ^ (a & c) ^ (b & c);
-      const t2 = (S0 + maj) >>> 0;
-      h = g; g = f; f = e; e = (d + t1) >>> 0;
-      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    let [a,b,c,d,e,f,g,h]=H;
+    for(let i=0;i<64;i++){
+      const S1=((e>>>6)|(e<<26))^((e>>>11)|(e<<21))^((e>>>25)|(e<<7));
+      const ch=(e&f)^(~e&g),t1=(h+S1+ch+K[i]+W[i])>>>0;
+      const S0=((a>>>2)|(a<<30))^((a>>>13)|(a<<19))^((a>>>22)|(a<<10));
+      const maj=(a&b)^(a&c)^(b&c),t2=(S0+maj)>>>0;
+      h=g;g=f;f=e;e=(d+t1)>>>0;d=c;c=b;b=a;a=(t1+t2)>>>0;
     }
-    H[0]=(H[0]+a)>>>0; H[1]=(H[1]+b)>>>0; H[2]=(H[2]+c)>>>0; H[3]=(H[3]+d)>>>0;
-    H[4]=(H[4]+e)>>>0; H[5]=(H[5]+f)>>>0; H[6]=(H[6]+g)>>>0; H[7]=(H[7]+h)>>>0;
+    H[0]=(H[0]+a)>>>0;H[1]=(H[1]+b)>>>0;H[2]=(H[2]+c)>>>0;H[3]=(H[3]+d)>>>0;
+    H[4]=(H[4]+e)>>>0;H[5]=(H[5]+f)>>>0;H[6]=(H[6]+g)>>>0;H[7]=(H[7]+h)>>>0;
   }
-  return H.map((v) => v.toString(16).padStart(8, '0')).join('');
+  return H.map((v)=>v.toString(16).padStart(8,'0')).join('');
 }
 
 let _tt=0;
 function toast(t,c){const el=$('#toast');el.className='toast'+(c?' '+c:'');el.textContent=t;el.hidden=false;clearTimeout(_tt);_tt=setTimeout(()=>{el.hidden=true;},2600);}
-function setMsg(s,t,c){const el=$(s);el.className=c||'';el.textContent=t;}
-function setBadge(el,t,k){el.className='badge'+(k?' '+k:'');el.textContent=t;}
+function setMsg(s,t,c){const el=$(s);if(el){el.className=c||'';el.textContent=t;}}
+function setBadge(el,t,k){if(el){el.className='badge'+(k?' '+k:'');el.textContent=t;}}
 function syncAuth(){const p=$('#hdr-auth'),outBtn=$('#logout-btn');setBadge(p,(stok?'会话已解锁':'只读/需解锁')+' · 点此'+(stok?'收起':'解锁'),'auth-pill '+(stok?'ok':'warn'));outBtn.hidden=!stok;}
 function promptAuth(r){stok='';try{sessionStorage.removeItem('xh_stok');}catch(_){}syncAuth();$('#auth-box').hidden=false;setMsg('#auth-msg',r||'请先输入管理密码解锁。','err');$('#auth-pwd').focus();}
+
+function renderKpiBar(){
+  const n=_snap.lan||{},lv=_snap.live||{},l=_snap.link||{},ls=l.status||{},b=_snap.ble||{},bs=b.status||{},o=_snap.off||{};
+  const pri=(lv.role_name?lv.role_name==='primary':n.gw_role==='primary');
+  const ep=lv.role_epoch||n.role_epoch||1;
+  $('#kd-role').className='kpi-dot '+(pri?'ok':'warn');
+  $('#kp-epoch').textContent=(pri?'Primary':'Secondary')+' · E'+ep;
+
+  const cloudOk=!!(lv.cloud_connected??n.cloud_connected),secOk=!!(lv.secondary_connected??n.secondary_connected),offMode=!!o.offline_mode;
+  $('#kd-sync').className='kpi-dot '+((offMode||cloudOk||secOk||pri)?'ok':'warn');
+  $('#kp-sync').textContent=offMode?'纯离线自治':(pri?(cloudOk?'主·云在线':'主·本地接管'):(secOk?'备·mTLS已同步':'备·探测主中枢'));
+
+  const clients=(lv.unihome_link?lv.unihome_link.clients:ls.clients)??0;
+  const hasKey=!!l.has_key;
+  $('#kd-link').className='kpi-dot '+(l.enabled?'ok':'warn');
+  $('#kp-link').textContent=(l.enabled?(clients+' 客户端 · '+(hasKey?'HMAC鉴权':'仅回环')):'已关闭');
+
+  const dec=(lv.ble?lv.ble.frames_decrypted:bs.events_sent)??0;
+  const devCnt=(lv.unihome_link?lv.unihome_link.devices:ls.devices)??(_snap.devs.length||0);
+  $('#kd-ble').className='kpi-dot '+(b.enabled?'ok':'');
+  $('#kp-ble').textContent=dec+' 帧 · '+devCnt+' 设备';
+  $('#nav-dev-cnt').textContent=String(devCnt);
+
+  const rssKib=lv.rss_kib||n.rss_kib||0;
+  $('#kp-rss').textContent=rssKib>0?(rssKib/1024).toFixed(1)+' MiB':'-- MiB';
+}
 
 function renderOverview(){
   const s=_snap.st,b=_snap.ble,h=_snap.ha,l=_snap.link,o=_snap.off,n=_snap.lan;
@@ -556,10 +661,10 @@ function renderOverview(){
     const rt=pri?'主中枢 (Primary)':'备中枢 (Secondary)';
     setBadge($('#hdr-role'),rt,pri?'ok':'warn');
     setBadge($('#tile-role'),rt,pri?'ok':'warn');
-    $('#tile-role-sub').textContent='Mesh:'+((s&&s.mesh_role)||'alone')+' · 主:'+((n&&(n.live_primary_ip||n.production_host))||'-')+(n&&n.lan_ip?' · 本机:'+n.lan_ip:'');
+    $('#tile-role-sub').textContent='Epoch:'+((n&&n.role_epoch)||1)+' · 主:'+((n&&(n.live_primary_ip||n.production_host))||'-')+(n&&n.lan_ip?' · 本机:'+n.lan_ip:'');
     if(n&&n.geek_ui_port>0)$('#geek-btn').textContent='打开极客版 (:'+n.geek_ui_port+')';
     const metaEl=document.querySelector('.side-meta');
-    if(metaEl)metaEl.textContent='角色: '+(pri?'主中枢':'备中枢')+' · 主: '+((n&&(n.live_primary_ip||n.production_host))||'-')+'\n本机: '+((n&&n.lan_ip)||'-')+' · 固件: '+((o&&o.pack_version)||'-');
+    if(metaEl)metaEl.textContent='角色: '+(pri?'主中枢':'备中枢')+' (E'+((n&&n.role_epoch)||1)+') · 主: '+((n&&(n.live_primary_ip||n.production_host))||'-')+'\n本机: '+((n&&n.lan_ip)||'-')+' · 固件: '+((o&&o.pack_version)||'-');
   }
   if(s||o){
     const om=!!(o&&o.offline_mode),hd=!!(s&&s.did);
@@ -574,8 +679,72 @@ function renderOverview(){
   if(h||l){
     const hs=(h&&h.status)||{},ls=(l&&l.status)||{},ho=!!(h&&h.enabled),lo=!!(l&&l.enabled),ok=(ho&&hs.connected)||(lo&&ls.running);
     setBadge($('#tile-ha'),ok?'HA / Link 就绪':((ho||lo)?'连接中/待机':'未启用'),ok?'ok':((ho||lo)?'warn':''));
-    $('#tile-ha-sub').textContent='MQTT:'+(ho?(hs.connected?'已连':'重连'):'关')+' · Link:'+(lo?(ls.running?'运行':'待机'):'关');
+    $('#tile-ha-sub').textContent='MQTT:'+(ho?(hs.connected?'已连':'重连'):'关')+' · Link:'+(lo?(ls.running?'运行':'待机'):'关')+(l&&l.has_key?'(已鉴权)':'');
   }
+  renderKpiBar();
+}
+
+function escHtml(v){return String(v??'').replace(/[&<>"']/g,(c)=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+
+function rssiBarsHtml(rssi){
+  if(typeof rssi!=='number'||rssi>=0||rssi<-126)return '<span class="dev-sub">--</span>';
+  const lvl=rssi>=-62?4:(rssi>=-74?3:(rssi>=-85?2:1));
+  const weak=lvl<=2?' weak':'';
+  let bars='';
+  for(let i=1;i<=4;i++){bars+='<i style="height:'+(4+i*2.5)+'px" class="'+(i<=lvl?'on':'')+'"></i>';}
+  return '<span class="sig-wrap"><span class="sig-bars'+weak+'" aria-hidden="true">'+bars+'</span><span>'+rssi+' dBm</span></span>';
+}
+
+function fmtAgo(ts){
+  if(!ts||ts<=0)return '未上报';
+  const d=Math.max(0,Math.floor(Date.now()/1000-Number(ts)));
+  if(d<5)return '刚刚';
+  if(d<60)return d+' 秒前';
+  if(d<3600)return Math.floor(d/60)+' 分钟前';
+  if(d<86400)return Math.floor(d/3600)+' 小时前';
+  return Math.floor(d/86400)+' 天前';
+}
+
+const _propLabels={'90:1':'温度','90:2':'湿度','90:3':'电量','90:4':'照度','90:5':'门磁','90:6':'有人','90:8':'水浸','90:9':'烟雾','90:11':'RSSI','2:1':'开关','2:2':'亮度','2:3':'色温'};
+function renderDevicesTable(){
+  const tbody=$('#devs-tbody');if(!tbody)return;
+  const q=(($('#devs-search')&&$('#devs-search').value)||'').trim().toLowerCase();
+  const all=_snap.devs||[];
+  const filtered=all.filter((d)=>{
+    const proto=String(d.proto||'ble').toLowerCase();
+    if(_devProtoFilter==='ble'&&proto==='mesh')return false;
+    if(_devProtoFilter==='mesh'&&proto!=='mesh')return false;
+    if(!q)return true;
+    const hay=[d.name,d.did,d.mac,d.model,d.room].map((x)=>String(x||'').toLowerCase()).join(' ');
+    return hay.includes(q);
+  });
+  $('#devs-summary').textContent='显示 '+filtered.length+' / 共 '+all.length+' 台设备';
+  $('#nav-dev-cnt').textContent=String(all.length);
+  if(!filtered.length){
+    tbody.innerHTML='<tr><td colspan="6" class="empty-box">'+(all.length?'没有匹配筛选条件的设备':'暂无已同步设备（可在「离线模式与密钥」扫码或拖拽导入密钥包）')+'</td></tr>';
+    return;
+  }
+  const rows=filtered.slice(0,250).map((d)=>{
+    const isMesh=String(d.proto||'').toLowerCase()==='mesh';
+    const propsObj=d.props&&typeof d.props==='object'?d.props:{};
+    const pkeys=Object.keys(propsObj);
+    let rssi=typeof d.rssi==='number'?d.rssi:(typeof propsObj['90:11']==='number'?propsObj['90:11']:null);
+    const chips=pkeys.filter((k)=>k!=='90:11').slice(0,6).map((k)=>{
+      const lbl=_propLabels[k]||('S'+k);
+      let v=propsObj[k];
+      if(typeof v==='number'&&!Number.isInteger(v))v=v.toFixed(1);
+      return '<span class="pchip">'+escHtml(lbl)+': '+escHtml(v)+'</span>';
+    }).join('');
+    return '<tr>'+
+      '<td><div class="dev-name">'+escHtml(d.name||d.did||'-')+'</div><div class="dev-sub">'+escHtml(d.did||'')+(d.mac?' · '+escHtml(d.mac):'')+'</div></td>'+
+      '<td><div>'+escHtml(d.model||'未知型号')+'</div><div class="dev-sub">'+escHtml(d.room||'未分配房间')+'</div></td>'+
+      '<td><span class="badge '+(isMesh?'ok':'')+'">'+(isMesh?'BLE Mesh':'BLE 广播')+'</span> '+(d.writable?'<span class="badge ok">可写</span>':'<span class="badge">只读</span>')+'</td>'+
+      '<td>'+rssiBarsHtml(rssi)+'</td>'+
+      '<td class="dev-sub">'+escHtml(fmtAgo(d.last_seen||d.ts))+'</td>'+
+      '<td><div class="prop-chips">'+(chips||'<span class="dev-sub">等待帧上报</span>')+'</div></td>'+
+      '</tr>';
+  });
+  tbody.innerHTML=rows.join('');
 }
 
 function applyState(s){
@@ -630,7 +799,7 @@ function applyHa(h){
 
 function renderLinkStatus(l){
   _snap.link=l;const st=l.status||{};
-  let line='状态:'+(l.enabled?(st.running?'运行中':'待启动'):'已关闭')+' · 客户端:'+(st.clients??0)+' · 设备:'+(st.devices??0)+' · 控制:'+(st.commands_rx??0)+' · 帧:'+(st.frames_tx??0)+' · 密:'+(l.has_key?'有':'无');
+  let line='状态:'+(l.enabled?(st.running?'运行中':'待启动'):'已关闭')+' · 监听:'+(l.host||'127.0.0.1')+':'+(l.tcp_port??18089)+' · 客户端:'+(st.clients??0)+' · 设备:'+(st.devices??0)+' · 控制:'+(st.commands_rx??0)+' · 帧:'+(st.frames_tx??0)+' · 密:'+(l.has_key?'有(HMAC)':'无(仅回环)');
   if(st.error)line+=' · '+st.error;
   $('#link-status').textContent=line;renderOverview();
 }
@@ -649,32 +818,38 @@ function renderOff(j){
   renderOverview();
 }
 
-async function load(){applyState(await(await fetch(baseUrl('/api/state'))).json());}
-async function loadBle(){applyBle(await(await fetch(baseUrl('/api/ble-gateway'))).json());}
-async function loadHa(){applyHa(await(await fetch(baseUrl('/api/ha-bridge'))).json());}
-async function loadLink(){applyLink(await(await fetch(baseUrl('/api/unihome-link'))).json());}
-async function loadOff(){renderOff(await(await fetch(baseUrl('/api/offline-keys'))).json());}
+async function load(){applyState(await getJson('/api/state'));}
+async function loadBle(){applyBle(await getJson('/api/ble-gateway'));}
+async function loadHa(){applyHa(await getJson('/api/ha-bridge'));}
+async function loadLink(){applyLink(await getJson('/api/unihome-link'));}
+async function loadOff(){renderOff(await getJson('/api/offline-keys'));}
+async function loadLiveStatus(){_snap.live=await getJson('/api/status');renderKpiBar();}
+async function loadDevices(){const j=await getJson('/api/devices');_snap.devs=Array.isArray(j.devices)?j.devices:[];renderDevicesTable();}
 async function loadBootstrap(){
-  const j=await(await fetch(baseUrl('/api/bootstrap'))).json();
+  const j=await getJson('/api/bootstrap');
   if(j.hub_lan)_snap.lan=j.hub_lan;
   if(j.identity)applyState(j.identity);
   if(j.ble)applyBle(j.ble);
   if(j.ha)applyHa(j.ha);
   if(j.link)applyLink(j.link);
   if(j.offline)renderOff(j.offline);
+  loadLiveStatus().catch(()=>{});
+  loadDevices().catch(()=>{});
 }
 
 async function postJson(path,body,msgSel,btnSel,waitTxt,authTxt,okTxt,onOk){
-  const btn=$(btnSel);btn.disabled=true;setMsg(msgSel,waitTxt,'');
+  const btn=$(btnSel);if(btn)btn.disabled=true;setMsg(msgSel,waitTxt,'');
   try{
-    const o=body===null?{method:'POST'}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)};
+    const hdrs=stok?{'X-XiaomiHub-Stok':stok}:{};
+    if(body!==null)hdrs['Content-Type']='application/json';
+    const o=body===null?{method:'POST',headers:hdrs}:{method:'POST',headers:hdrs,body:JSON.stringify(body)};
     const r=await fetch(apiUrl(path),o);const j=await r.json();
-    if(j.code===401){setMsg(msgSel,'需要管理密码解锁。','err');promptAuth(authTxt);return;}
+    if(r.status===401||j.code===401){setMsg(msgSel,'需要管理密码解锁。','err');promptAuth(authTxt);return;}
     const ok=r.ok&&!j.error&&j.code!==403&&j.code!==503;
     const m=ok?(typeof okTxt==='function'?okTxt(j):okTxt):(j.error||j.msg||'失败');
     setMsg(msgSel,m,ok?'ok':'err');toast(m,ok?'ok':'err');
     if(ok&&onOk)onOk(j);
-  }catch(e){setMsg(msgSel,String(e),'err');toast(String(e),'err');}finally{btn.disabled=false;}
+  }catch(e){setMsg(msgSel,String(e),'err');toast(String(e),'err');}finally{if(btn)btn.disabled=false;}
 }
 
 const _sp=!('switch' in HTMLInputElement.prototype);
@@ -683,20 +858,24 @@ if(_sp){document.querySelectorAll('input[type="checkbox"][switch]').forEach((e)=
 
 const _tabsMeta={
   overview:['总览与向导','全局中枢角色、通道状态与双路径快速接入指南'],
+  devices:['实时设备总表','集中检视全部本地同步 BLE 传感器与 BLE Mesh 2.0 节点、RSSI 信号及实时属性'],
   identity:['身份与容灾','写入 identity/current 供 request_dinfo 读取，密钥绝不在网页回显'],
   ble:['蓝牙与 Mesh 网关','保存后热生效（data/local/ble-gateway.json），支持普通蓝牙补盲与 0x1828 Mesh 代理'],
   bridge:['本地联动桥接','UniHome Link 二进制直连协议 (v1) 与 Home Assistant MQTT 自动发现并行管理'],
-  offline:['离线模式与密钥','支持米家扫码用后即焚拉取密钥、离线导入 JSON / ESPHome BindKey 及独立固件升级']
+  offline:['离线模式与密钥','支持米家扫码用后即焚拉取密钥、拖拽导入 JSON / ESPHome BindKey 及独立固件升级']
 };
 const _hashTab={
   'health-strip':'overview','guide-box':'overview',
+  'sec-devices':'devices',
   'sec-identity':'identity','sec-mesh':'identity',
   'sec-ble':'ble','sec-mesh2':'ble',
   'sec-link':'bridge','sec-ha':'bridge',
   'sec-offline':'offline'
 };
+let _activeTab='overview';
 function activateTab(tabKey,pushHash){
   const key=_tabsMeta[tabKey]?tabKey:'overview';
+  _activeTab=key;
   document.querySelectorAll('[data-pane]').forEach((paneEl)=>{
     if(paneEl.getAttribute('data-pane')===key){paneEl.hidden=false;}
     else{paneEl.setAttribute('hidden','until-found');}
@@ -711,16 +890,23 @@ function activateTab(tabKey,pushHash){
   const subEl=document.querySelector('.topbar-sub');
   if(titleEl)titleEl.textContent=meta[0];
   if(subEl)subEl.textContent=meta[1];
+  if(key==='devices')loadDevices().catch(()=>{});
   try{sessionStorage.setItem('xh_tab',key);}catch(_){}
   if(pushHash&&history.replaceState){history.replaceState(null,'',pushHash);}
 }
+
 document.addEventListener('click',(ev)=>{
   const navLink=ev.target.closest&&ev.target.closest('a[data-tab]');
   if(navLink){
     ev.preventDefault();
-    const tabKey=navLink.getAttribute('data-tab');
-    const hrefVal=navLink.getAttribute('href')||'';
-    activateTab(tabKey,hrefVal||null);
+    activateTab(navLink.getAttribute('data-tab'),navLink.getAttribute('href')||null);
+    return;
+  }
+  const fpill=ev.target.closest&&ev.target.closest('[data-proto-filter]');
+  if(fpill){
+    _devProtoFilter=fpill.getAttribute('data-proto-filter')||'all';
+    document.querySelectorAll('[data-proto-filter]').forEach((b)=>b.classList.toggle('active',b===fpill));
+    renderDevicesTable();
     return;
   }
   const authPill=ev.target.closest&&ev.target.closest('.auth-pill');
@@ -728,13 +914,13 @@ document.addEventListener('click',(ev)=>{
     const box=$('#auth-box');box.hidden=!box.hidden;if(!box.hidden)$('#auth-pwd').focus();
     return;
   }
-  const btnEl=ev.target.closest('.pw-btn');
+  const btnEl=ev.target.closest&&ev.target.closest('.pw-btn');
   if(!btnEl)return;
   const inp=document.getElementById(btnEl.getAttribute('data-pw'));
   if(!inp)return;
   const show=inp.type==='password';
   inp.type=show?'text':'password';
-  btnEl.textContent=show?'🙈':'👁';
+  btnEl.innerHTML='<svg><use href="#'+(show?'ico-eye-off':'ico-eye')+'"/></svg>';
   btnEl.setAttribute('aria-pressed',show?'true':'false');
 });
 document.addEventListener('keydown',(ev)=>{
@@ -763,15 +949,73 @@ async function copyText(t){
   const ok=document.execCommand('copy');document.body.removeChild(a);if(!ok)throw new Error('剪贴板写入被拒绝');
 }
 
+function genHexBytes(len){
+  const arr=new Uint8Array(len);
+  if(window.crypto&&window.crypto.getRandomValues){window.crypto.getRandomValues(arr);}
+  else{for(let i=0;i<len;i++)arr[i]=Math.floor(Math.random()*256);}
+  return Array.from(arr,(b)=>b.toString(16).padStart(2,'0')).join('');
+}
+
+on('#link-gen-key','click',()=>{
+  const k=genHexBytes(32);
+  const inp=$('#link-key');inp.value=k;inp.type='text';
+  $('#pw-link').innerHTML='<svg><use href="#ico-eye-off"/></svg>';
+  $('#link-clear-key').checked=false;
+  toast('已生成 32 字节安全随机密钥，请点击保存生效','ok');
+});
+on('#link-copy-key','click',()=>{
+  const v=$('#link-key').value.trim();
+  if(!v){toast('输入框为空（已保存的密钥出于安全不回显）','err');return;}
+  copyText(v).then(()=>toast('已复制共享密钥到剪贴板','ok'),(e)=>toast('复制失败: '+e,'err'));
+});
+
+function previewImportPayload(raw){
+  const hint=$('#off-preview-hint');if(!hint)return;
+  const txt=(raw||'').trim();
+  if(!txt){hint.textContent='';return;}
+  try{
+    if(txt.startsWith('{')||txt.startsWith('[')){
+      const obj=JSON.parse(txt);
+      const ble=Array.isArray(obj)?obj.length:((obj.ble_devices&&obj.ble_devices.length)||0);
+      const mesh=(obj.mesh_devices&&obj.mesh_devices.length)||0;
+      const nk=!!(obj.mesh_netkey||obj.net_key),ak=!!(obj.mesh_appkey||obj.app_key);
+      hint.textContent='预检通过：JSON 包含 BLE 密钥 '+ble+' 条 · Mesh 设备 '+mesh+' 台'+(nk&&ak?' · Mesh NetKey/AppKey 齐全':'');
+      return;
+    }
+  }catch(e){
+    hint.textContent='JSON 语法提示：'+e.message+'（将尝试按行 bindkey / YAML 解析）';
+    return;
+  }
+  const hexHits=(txt.match(/[0-9a-fA-F]{24,32}/g)||[]).length;
+  hint.textContent='文本预检：识别到约 '+hexHits+' 段十六进制 BindKey / 密钥字段';
+}
+on('#off-json','input',(ev)=>previewImportPayload(ev.target.value));
+function loadImportFile(file){
+  if(!file)return;
+  if(file.size>524288){toast('文件超过 512 KiB 上限','err');return;}
+  const reader=new FileReader();
+  reader.onload=()=>{const s=String(reader.result||'');$('#off-json').value=s;previewImportPayload(s);toast('已载入文件 '+file.name,'ok');};
+  reader.readAsText(file);
+}
+on('#off-pick-btn','click',(ev)=>{ev.stopPropagation();$('#off-file-input').click();});
+on('#off-dropzone','click',()=>$('#off-file-input').click());
+on('#off-file-input','change',(ev)=>{if(ev.target.files&&ev.target.files[0])loadImportFile(ev.target.files[0]);});
+on('#off-dropzone','dragover',(ev)=>{ev.preventDefault();$('#off-dropzone').classList.add('drag');});
+on('#off-dropzone','dragleave',()=>$('#off-dropzone').classList.remove('drag'));
+on('#off-dropzone','drop',(ev)=>{ev.preventDefault();$('#off-dropzone').classList.remove('drag');if(ev.dataTransfer&&ev.dataTransfer.files&&ev.dataTransfer.files[0])loadImportFile(ev.dataTransfer.files[0]);});
+
+on('#devs-search','input',()=>renderDevicesTable());
+on('#devs-reload','click',()=>loadDevices().then(()=>toast('设备列表已刷新','ok')).catch(()=>{}));
+
 on('#diag-copy','click',()=>{
   const s=_snap.st||{},b=_snap.ble||{},bs=b.status||{},h=_snap.ha||{},hs=h.status||{},l=_snap.link||{},ls=l.status||{},o=_snap.off||{},n=_snap.lan||{};
   const txt=[
     'Xiaomi Hub Diagnostic Summary (sanitized)',
-    'gw='+(n.gw_role||'-')+' mesh='+(s.mesh_role||'-')+' ip='+(n.lan_ip||'-')+' pri='+(n.live_primary_ip||n.production_host||'-'),
+    'gw='+(n.gw_role||'-')+' epoch='+(n.role_epoch||1)+' mesh='+(s.mesh_role||'-')+' ip='+(n.lan_ip||'-')+' pri='+(n.live_primary_ip||n.production_host||'-'),
     'id='+(!!s.did)+' bound='+(!!s.bound)+' key='+(!!s.has_key)+' tok='+(!!s.has_token)+' pw='+(!!s.has_luci_password),
     'ble='+(!!b.enabled)+' run='+(!!bs.running)+' mode='+(bs.gateway_mode_effective||b.gateway_mode||'-')+' auth='+(bs.authed_count||0)+' esp='+(bs.esphome_connected||0)+'/'+(bs.esphome_configured||0),
     'mesh2='+(!!b.mesh_enabled)+' devs='+(bs.mesh_dev_count||0)+' proxy='+(!!bs.mesh_proxy_connected),
-    'ha='+(!!h.enabled)+' ha_conn='+(!!hs.connected)+' link='+(!!l.enabled)+' link_run='+(!!ls.running),
+    'ha='+(!!h.enabled)+' ha_conn='+(!!hs.connected)+' link='+(!!l.enabled)+' link_run='+(!!ls.running)+' link_key='+(!!l.has_key),
     'offline='+(!!o.offline_mode)+' pri='+(!!o.offline_standalone_primary)+' mkeys='+(!!o.has_mesh_keys)+' bkeys='+(o.ble_key_count||0)+' pack='+(o.pack_version||'-'),
   ].join('\n');
   copyText(txt).then(()=>toast('已复制脱敏诊断摘要','ok'),(e)=>toast('复制失败: '+e,'err'));
@@ -788,7 +1032,7 @@ on('#auth-form','submit',async(ev)=>{
     const nonce='0_'+Math.floor(Date.now()/1000)+'_'+Math.floor(Math.random()*1000000),hash=sha256Hex(nonce+sha256Hex(pwd+XQ_KEY));
     const r=await fetch(baseUrl('/cgi-bin/luci/api/xqsystem/login'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:'admin',nonce,password:hash})});
     const j=await r.json();
-    if(r.ok&&j.code===0&&j.token){stok=j.token;try{sessionStorage.setItem('xh_stok',stok);}catch(_){}$('#auth-pwd').value='';setMsg('#auth-msg','已解锁。','ok');$('#auth-box').hidden=true;syncAuth();toast('管理会话已解锁','ok');}
+    if(r.ok&&j.code===0&&j.token){stok=j.token;try{sessionStorage.setItem('xh_stok',stok);}catch(_){}$('#auth-pwd').value='';setMsg('#auth-msg','已解锁。','ok');$('#auth-box').hidden=true;syncAuth();toast('管理会话已解锁','ok');loadBootstrap().catch(()=>{});}
     else setMsg('#auth-msg',j.msg||'密码错误','err');
   }catch(e){setMsg('#auth-msg',String(e),'err');}finally{btn.disabled=false;}
 });
@@ -847,11 +1091,12 @@ async function pollQr(sid,left){
   if(sid!==_qsid)return;
   if(left<=0){setMsg('#off-msg','扫码超时，请重新生成。','err');$('#off-qr-box').hidden=true;return;}
   try{
-    const r=await fetch(apiUrl('/api/offline-qr'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'poll',session_id:sid})});
+    const hdrs={'Content-Type':'application/json'};if(stok)hdrs['X-XiaomiHub-Stok']=stok;
+    const r=await fetch(apiUrl('/api/offline-qr'),{method:'POST',headers:hdrs,body:JSON.stringify({action:'poll',session_id:sid})});
     const j=await r.json();
     if(sid!==_qsid)return;
     if(!r.ok||j.status==='expired'||j.status==='error'){setMsg('#off-msg',j.error||j.msg||'扫码拉取失败','err');$('#off-qr-box').hidden=true;return;}
-    if(j.status==='synced'){$('#off-qr-box').hidden=true;const m='已提取 BLE '+((j.ble_key_count)||0)+' 条，Mesh '+((j.mesh_dev_count)||0)+' 个，凭据已销毁。'+(j.warning?' 提示：'+j.warning:'');setMsg('#off-msg',m,'ok');toast(m,'ok');loadOff().catch(()=>{});loadBle().catch(()=>{});return;}
+    if(j.status==='synced'){$('#off-qr-box').hidden=true;const m='已提取 BLE '+((j.ble_key_count)||0)+' 条，Mesh '+((j.mesh_dev_count)||0)+' 个，凭据已销毁。'+(j.warning?' 提示：'+j.warning:'');setMsg('#off-msg',m,'ok');toast(m,'ok');loadOff().catch(()=>{});loadBle().catch(()=>{});loadDevices().catch(()=>{});return;}
     _qt=setTimeout(()=>pollQr(sid,left-1),2200);
   }catch(e){if(sid===_qsid)setMsg('#off-msg',String(e),'err');}
 }
@@ -865,7 +1110,7 @@ on('#off-ota-btn','click',()=>postJson('/api/offline-ota',null,'#off-msg','#off-
 on('#off-form','submit',(ev)=>{
   ev.preventDefault();
   const payload={offline_mode:$('#off-mode').checked,offline_standalone_primary:$('#off-promote').checked,geek_auto_login:$('#off-geek-auto').checked,net_key:$('#off-netkey').value.trim(),app_key:$('#off-appkey').value.trim(),iv_index:$('#off-iv').value.trim(),uni_address:Number($('#off-uni').value||1),import_json:$('#off-json').value.trim(),clear_keys:$('#off-clear').checked};
-  postJson('/api/offline-keys',payload,'#off-msg','#off-save','保存中…','请先解锁管理密码。','已保存并热重载离线密钥。',(j)=>{$('#off-netkey').value='';$('#off-appkey').value='';$('#off-json').value='';$('#off-clear').checked=false;renderOff(j);sched('ble',loadBle,1500);});
+  postJson('/api/offline-keys',payload,'#off-msg','#off-save','保存中…','请先解锁管理密码。','已保存并热重载离线密钥。',(j)=>{$('#off-netkey').value='';$('#off-appkey').value='';$('#off-json').value='';$('#off-preview-hint').textContent='';$('#off-clear').checked=false;renderOff(j);sched('ble',loadBle,1500);sched('devs',loadDevices,1500);});
 });
 
 syncAuth();
@@ -878,7 +1123,12 @@ else{
   else{try{const savedTab=sessionStorage.getItem('xh_tab');if(savedTab&&_tabsMeta[savedTab])initTab=savedTab;}catch(_){}}
 }
 activateTab(initTab,null);
-loadBootstrap().catch(()=>{load().catch(()=>{});loadBle().catch(()=>{});loadLink().catch(()=>{});loadHa().catch(()=>{});loadOff().catch(()=>{});});
+loadBootstrap().catch(()=>{});
+setInterval(()=>{
+  if(document.hidden||!$('#auth-box').hidden)return;
+  loadLiveStatus().catch(()=>{});
+  if(_activeTab==='devices')loadDevices().catch(()=>{});
+},5000);
 </script>
 </body>
 </html>

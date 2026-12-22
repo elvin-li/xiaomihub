@@ -10,7 +10,10 @@
 pub mod automation;
 
 use crate::bus::{topic_matches, MipsBus};
-use crate::certs::{build_mtls_server_config, load_or_generate_central_certs};
+use crate::certs::{
+    build_mtls_server_config, extract_leaf_cn_der, load_or_generate_central_certs,
+    verify_peer_cert_uid,
+};
 use crate::config::NativeConfig;
 use crate::mips_wire::{pack_mips_message, unpack_mips_message};
 use crate::secondary::mqtt_wire::{decode_mqtt_packet, encode_mqtt_packet, MqttPacket};
@@ -342,10 +345,11 @@ async fn run_primary_services(
                 let cl_map = Arc::clone(&clients);
                 let st_c = Arc::clone(&store);
                 let bus_c = Arc::clone(&bus);
+                let uid_peer = uid.clone();
                 let c_tok = cancel.child_token();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let _ = handle_primary_mqtt_peer(cid, tcp, acc, cl_map, st_c, bus_c, c_tok).await;
+                    let _ = handle_primary_mqtt_peer(cid, tcp, acc, cl_map, st_c, bus_c, uid_peer, c_tok).await;
                 });
             }
         }
@@ -382,6 +386,7 @@ async fn primary_write_timed<S: AsyncWriteExt + Unpin>(tls: &mut S, buf: &[u8]) 
     write_all_timed(tls, buf, Duration::from_secs(5), "primary MQTT").await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_primary_mqtt_peer(
     cid: u64,
     tcp: tokio::net::TcpStream,
@@ -389,9 +394,21 @@ async fn handle_primary_mqtt_peer(
     clients: PeerMap,
     store: Arc<HubStore>,
     bus: Arc<MipsBus>,
+    expected_uid: String,
     cancel: CancellationToken,
 ) -> Result<()> {
     let mut tls = tokio::time::timeout(Duration::from_secs(6), acceptor.accept(tcp)).await??;
+    let peer_cn = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .and_then(|leaf| extract_leaf_cn_der(leaf.as_ref()))
+        .unwrap_or_default();
+    if !verify_peer_cert_uid(&peer_cn, &expected_uid) {
+        tracing::warn!(cid, peer_cn = %peer_cn, expected_uid = %expected_uid, "rejecting mTLS client certificate from foreign UID");
+        return Ok(());
+    }
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(128);
     clients.lock().unwrap_or_else(|e| e.into_inner()).insert(cid, (String::new(), Vec::new(), tx.clone()));
     let _peer_guard = PeerGuard {
@@ -414,7 +431,16 @@ async fn handle_primary_mqtt_peer(
             }
             match pkt {
                 MqttPacket::Connect { client_id, keepalive, .. } => {
-                    peer_did = client_id.trim().to_string();
+                    let candidate = client_id.trim();
+                    if candidate.is_empty()
+                        || candidate.len() > 128
+                        || candidate.eq_ignore_ascii_case("master")
+                        || candidate.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'/' || b == b'+' || b == b'#')
+                    {
+                        let _ = primary_write_timed(&mut tls, &encode_mqtt_packet(&MqttPacket::ConnAck { code: 2 })?).await;
+                        return Ok(());
+                    }
+                    peer_did = candidate.to_string();
                     idle_timeout = if keepalive > 0 {
                         Duration::from_secs(((keepalive as u64) * 3 / 2).max(45))
                     } else {
@@ -446,11 +472,24 @@ async fn handle_primary_mqtt_peer(
                         .await?;
                 }
                 MqttPacket::Publish { topic, payload, qos, packet_id } => {
+                    if peer_did.is_empty() {
+                        return Ok(());
+                    }
                     if qos == 1 {
                         if let Some(pid) = packet_id {
                             primary_write_timed(&mut tls, &encode_mqtt_packet(&MqttPacket::PubAck { packet_id: pid })?)
                                 .await?;
                         }
+                    }
+                    // Prevent a Secondary peer from spoofing Primary broadcasts or another node's hotDataSync stream
+                    let spoofed_sync = topic == "remote/hotDataSync/commit"
+                        || topic.ends_with("/hotDataSync/sync2")
+                        || (topic.contains("/hotDataSync/")
+                            && !topic.starts_with("master/")
+                            && !topic.starts_with(&format!("{peer_did}/")));
+                    if spoofed_sync {
+                        tracing::warn!(cid, peer_did = %peer_did, topic = %topic, "dropping unauthorized Secondary MQTT publish");
+                        continue;
                     }
                     // Unpack MIPS TLV if Secondary sent official `master/hotDataSync/secondaryReady`
                     let inner_bytes = unpack_mips_message(&payload)
@@ -544,6 +583,13 @@ const MAX_FILESYNC_TOTAL_BYTES: usize = 6 * 1024 * 1024;
 /// mid-scan I/O error marks the snapshot incomplete (`ok=false`, `complete=false`, `files=null`)
 /// so receivers never mistake a partial listing for an authoritative deletion manifest.
 pub fn collect_filesync_snapshot(store: &HubStore) -> Value {
+    collect_filesync_snapshot_filtered(store, None)
+}
+
+pub fn collect_filesync_snapshot_filtered(
+    store: &HubStore,
+    only_dirs: Option<&[String]>,
+) -> Value {
     let cfg_dump = match store.hot_dump("config") {
         Ok(c) => c,
         Err(e) => {
@@ -570,6 +616,15 @@ pub fn collect_filesync_snapshot(store: &HubStore) -> Value {
     ];
 
     for (dir_tag, path) in dirs {
+        if let Some(wanted) = only_dirs {
+            if !wanted.is_empty() && !wanted.iter().any(|d| d == dir_tag) {
+                dirs_meta.insert(
+                    dir_tag.to_string(),
+                    json!({"status": "not_provided", "count": 0}),
+                );
+                continue;
+            }
+        }
         match std::fs::symlink_metadata(&path) {
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 dirs_meta.insert(
@@ -792,9 +847,21 @@ async fn run_primary_filesync_server(
                         Duration::from_secs(6),
                         PskSession::accept(tcp, |_| Some(psk_c.clone())),
                     ).await {
-                        let _ = tokio::time::timeout(Duration::from_secs(5), sess.read_app_chunk(1024)).await;
+                        let req_dirs: Option<Vec<String>> = match tokio::time::timeout(Duration::from_secs(5), sess.read_app_chunk(1024)).await {
+                            Ok(Ok(chunk)) if !chunk.is_empty() => serde_json::from_slice::<Value>(&chunk)
+                                .ok()
+                                .and_then(|v| v.get("dirs")?.as_array().cloned())
+                                .map(|arr| {
+                                    arr.into_iter()
+                                        .filter_map(|x| x.as_str().map(str::to_string))
+                                        .collect::<Vec<_>>()
+                                })
+                                .filter(|v| !v.is_empty()),
+                            _ => None,
+                        };
                         let body = tokio::task::spawn_blocking(move || {
-                            serde_json::to_vec(&collect_filesync_snapshot(&st_c)).unwrap_or_default()
+                            serde_json::to_vec(&collect_filesync_snapshot_filtered(&st_c, req_dirs.as_deref()))
+                                .unwrap_or_default()
                         })
                         .await
                         .unwrap_or_default();

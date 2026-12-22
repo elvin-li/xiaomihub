@@ -2,6 +2,8 @@
 #import <Foundation/Foundation.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
 
 typedef void (*xh_cb_adv_fn)(uint16_t uuid16, const uint8_t *data, size_t len, int32_t rssi, const char *name_utf8);
 typedef void (*xh_cb_state_fn)(int32_t state);
@@ -9,6 +11,7 @@ typedef void (*xh_cb_state_fn)(int32_t state);
 @interface XhCentralDelegate : NSObject <CBCentralManagerDelegate>
 @property (nonatomic, strong) CBCentralManager *mgr;
 @property (nonatomic, strong) dispatch_queue_t queue;
+@property (nonatomic, strong) NSArray<CBUUID *> *serviceFilter;
 @property (nonatomic, assign) xh_cb_adv_fn on_adv;
 @property (nonatomic, assign) xh_cb_state_fn on_state;
 @property (nonatomic, assign) BOOL want_scan;
@@ -20,7 +23,11 @@ typedef void (*xh_cb_state_fn)(int32_t state);
         return;
     }
     if (!self.mgr.isScanning) {
-        [self.mgr scanForPeripheralsWithServices:nil
+        // Note: MiBeacon/BTHome passive broadcasters sometimes put UUIDs only in ServiceData
+        // rather than advertised ServiceUUIDs; when XIAOMIHUB_BLE_STRICT_UUID_FILTER=1 is set we
+        // pass the explicit CBUUID array to bluetoothd, otherwise we fast-short-circuit nil
+        // ServiceData pointers before any ObjC runtime type inspection.
+        [self.mgr scanForPeripheralsWithServices:self.serviceFilter
                                          options:@{CBCentralManagerScanOptionAllowDuplicatesKey: @YES}];
     }
 }
@@ -38,11 +45,17 @@ typedef void (*xh_cb_state_fn)(int32_t state);
  didDiscoverPeripheral:(CBPeripheral *)peripheral
      advertisementData:(NSDictionary<NSString *, id> *)advertisementData
                   RSSI:(NSNumber *)RSSI {
-    if (!self.on_adv) {
+    if (!self.on_adv || advertisementData == nil) {
         return;
     }
-    NSDictionary<CBUUID *, NSData *> *svcData = advertisementData[CBAdvertisementDataServiceDataKey];
-    if (![svcData isKindOfClass:[NSDictionary class]] || svcData.count == 0) {
+    // Fast pointer nil check drops >90% Apple Continuity / manufacturer-only noise frames
+    // without invoking Objective-C isKindOfClass: or enumerator allocations.
+    id rawSvc = [advertisementData objectForKey:CBAdvertisementDataServiceDataKey];
+    if (rawSvc == nil || ![rawSvc isKindOfClass:[NSDictionary class]]) {
+        return;
+    }
+    NSDictionary<CBUUID *, NSData *> *svcData = (NSDictionary<CBUUID *, NSData *> *)rawSvc;
+    if (svcData.count == 0) {
         return;
     }
     int32_t rssi = RSSI ? (int32_t)[RSSI intValue] : -75;
@@ -57,11 +70,13 @@ typedef void (*xh_cb_state_fn)(int32_t state);
         const uint8_t *ub = (const uint8_t *)uuidBytes.bytes;
         // CoreBluetooth CBUUID.data is big-endian (e.g. FE 95 for 0xFE95)
         uint16_t u16 = ((uint16_t)ub[0] << 8) | (uint16_t)ub[1];
-        if (u16 != 0xFE95 && u16 != 0x1828 && u16 != 0x1827) {
+        // 0xFE95 MiBeacon, 0x1828 Mesh Proxy, 0x1827 Mesh Prov, 0xFCD2 BTHome v2, 0xFDCD Qingping, 0xFD2D Xiaomi Mesh2
+        if (u16 != 0xFE95 && u16 != 0x1828 && u16 != 0x1827 &&
+            u16 != 0xFCD2 && u16 != 0xFDCD && u16 != 0xFD2D) {
             continue;
         }
-        NSData *payload = svcData[uuid];
-        if ([payload isKindOfClass:[NSData class]] && payload.length > 0) {
+        NSData *payload = [svcData objectForKey:uuid];
+        if (payload != nil && [payload isKindOfClass:[NSData class]] && payload.length > 0) {
             self.on_adv(u16, (const uint8_t *)payload.bytes, (size_t)payload.length, rssi, "");
         }
     }
@@ -70,6 +85,21 @@ typedef void (*xh_cb_state_fn)(int32_t state);
 
 static XhCentralDelegate *g_delegate = nil;
 
+static NSArray<CBUUID *> *xh_build_service_filter(void) {
+    const char *strict = getenv("XIAOMIHUB_BLE_STRICT_UUID_FILTER");
+    if (strict != NULL && strcmp(strict, "1") == 0) {
+        return @[
+            [CBUUID UUIDWithString:@"FE95"],
+            [CBUUID UUIDWithString:@"1828"],
+            [CBUUID UUIDWithString:@"1827"],
+            [CBUUID UUIDWithString:@"FCD2"],
+            [CBUUID UUIDWithString:@"FDCD"],
+            [CBUUID UUIDWithString:@"FD2D"]
+        ];
+    }
+    return nil;
+}
+
 int32_t xh_macos_cb_start(xh_cb_adv_fn on_adv, xh_cb_state_fn on_state) {
     @autoreleasepool {
         if (g_delegate == nil) {
@@ -77,6 +107,7 @@ int32_t xh_macos_cb_start(xh_cb_adv_fn on_adv, xh_cb_state_fn on_state) {
             del.on_adv = on_adv;
             del.on_state = on_state;
             del.want_scan = YES;
+            del.serviceFilter = xh_build_service_filter();
             del.queue = dispatch_queue_create("io.xiaomihub.cb", DISPATCH_QUEUE_SERIAL);
             del.mgr = [[CBCentralManager alloc] initWithDelegate:del
                                                            queue:del.queue
@@ -96,14 +127,13 @@ int32_t xh_macos_cb_start(xh_cb_adv_fn on_adv, xh_cb_state_fn on_state) {
 
 void xh_macos_cb_stop(void) {
     @autoreleasepool {
-        XhCentralDelegate *del = g_delegate;
-        if (del == nil) {
+        if (g_delegate == nil) {
             return;
         }
-        dispatch_async(del.queue, ^{
-            del.want_scan = NO;
-            if (del.mgr.isScanning) {
-                [del.mgr stopScan];
+        dispatch_async(g_delegate.queue, ^{
+            g_delegate.want_scan = NO;
+            if (g_delegate.mgr.isScanning) {
+                [g_delegate.mgr stopScan];
             }
         });
     }

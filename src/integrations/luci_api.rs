@@ -5,9 +5,14 @@
 use crate::ble::mesh_proxy::{MeshCommandBus, MeshOp};
 use crate::ble::BleStats;
 use crate::config::{atomic_write_bytes, NativeConfig};
-use crate::crypto::{random_bytes, sha256_bytes};
 use crate::integrations::geek_ui::GeekUiState;
 use crate::integrations::ha_mqtt::HaMqttStats;
+pub use crate::integrations::luci_auth::{
+    csrf_ok, effective_stok, split_luci_path, verify_xq_password, StokStore, XQ_KEY,
+};
+pub(crate) use crate::integrations::luci_auth::{
+    deny_identity_read, deny_identity_write, is_verified_ingress, percent_decode_utf8, verified_ingress_path,
+};
 use crate::integrations::offline_qr::OfflineQrStore;
 use crate::integrations::unihome_link::UniHomeLinkHub;
 use crate::integrations::LoginThrottle;
@@ -16,23 +21,18 @@ use crate::store::{HubStore, OfflineKeys};
 use crate::supervisor::Supervisor;
 use crate::util::http_response;
 pub use crate::util::json_resp as json_resp_val;
-use hyper::header::{HeaderMap, ORIGIN, REFERER};
-use hyper::{body::Bytes, Response, StatusCode};
 use http_body_util::Full;
+use hyper::header::HeaderMap;
+use hyper::{body::Bytes, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
 
-pub const XQ_KEY: &str = "a2ffa5c9be07488bbb04a3a47d3c5f6a";
 pub const MAX_LUCI_BODY: usize = 600 * 1024;
-const MAX_STOK_ENTRIES: usize = 64;
-const STOK_TTL: Duration = Duration::from_secs(24 * 3600);
 
 /// Original landing shell served at `/`, `/web`, `/web/home`.
 pub const HOME_HTML: &str = concat!(
@@ -56,184 +56,6 @@ pub const HOME_HTML: &str = concat!(
     "</body></html>"
 );
 
-/// Bounded `;stok=` web session table.
-#[derive(Default)]
-pub struct StokStore {
-    tokens: HashMap<String, Instant>,
-}
-
-impl StokStore {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn prune(&mut self, now: Instant) {
-        self.tokens.retain(|_, exp| *exp > now);
-    }
-
-    pub fn issue(&mut self) -> String {
-        let now = Instant::now();
-        self.prune(now);
-        if self.tokens.len() >= MAX_STOK_ENTRIES {
-            if let Some(oldest) = self
-                .tokens
-                .iter()
-                .min_by_key(|(_, exp)| **exp)
-                .map(|(k, _)| k.clone())
-            {
-                self.tokens.remove(&oldest);
-            }
-        }
-        let mut raw = [0u8; 16];
-        random_bytes(&mut raw);
-        let tok = hex::encode(raw);
-        self.tokens.insert(tok.clone(), now + STOK_TTL);
-        tok
-    }
-
-    pub fn is_valid(&mut self, tok: &str) -> bool {
-        if tok.is_empty() || tok.len() > 64 {
-            return false;
-        }
-        let now = Instant::now();
-        self.prune(now);
-        self.tokens.get(tok).is_some_and(|exp| *exp > now)
-    }
-}
-
-/// Normalize LuCI URL paths (`/cgi-bin/luci/...`, `/;stok=<tok>/...`), returning `(tok, api, via_luci)`.
-pub fn split_luci_path(raw_path: &str) -> Option<(String, String, bool)> {
-    if raw_path.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return None;
-    }
-    let decoded = percent_decode_utf8(raw_path);
-    if decoded.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return None;
-    }
-    let mut segs: Vec<&str> = Vec::new();
-    for seg in decoded.split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            return None;
-        }
-        segs.push(seg);
-    }
-    let mut joined = if segs.is_empty() {
-        "/".to_string()
-    } else {
-        format!("/{}", segs.join("/"))
-    };
-
-    let mut via_luci = false;
-    for prefix in ["/cgi-bin/luci.ubus", "/cgi-bin/luci"] {
-        if joined == prefix {
-            joined = "/".to_string();
-            via_luci = true;
-            break;
-        } else if let Some(rest) = joined.strip_prefix(&format!("{prefix}/")) {
-            joined = format!("/{rest}");
-            via_luci = true;
-            break;
-        }
-    }
-
-    let mut tok = String::new();
-    if let Some(rest) = joined.strip_prefix("/;stok=") {
-        if let Some((t, tail)) = rest.split_once('/') {
-            tok = t.to_string();
-            joined = format!("/{tail}");
-        } else {
-            tok = rest.to_string();
-            joined = "/".to_string();
-        }
-    }
-
-    Some((tok, joined.trim_matches('/').to_string(), via_luci))
-}
-
-fn percent_decode_utf8(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&String::from_utf8_lossy(&bytes[i + 1..i + 3]), 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-pub fn verify_xq_password(nonce: &str, supplied: &str, admin_pwd: &str) -> bool {
-    if nonce.is_empty() || supplied.is_empty() || admin_pwd.is_empty() {
-        return false;
-    }
-    let inner_sha256 = hex::encode(sha256_bytes(format!("{admin_pwd}{XQ_KEY}").as_bytes()));
-    let expect_sha256 = hex::encode(sha256_bytes(format!("{nonce}{inner_sha256}").as_bytes()));
-    if mesh_core::crypto::ct_eq(supplied.as_bytes(), expect_sha256.as_bytes()) {
-        return true;
-    }
-    let mut h1 = Sha1::new();
-    h1.update(format!("{admin_pwd}{XQ_KEY}").as_bytes());
-    let inner_sha1 = hex::encode(h1.finalize());
-    let mut h2 = Sha1::new();
-    h2.update(format!("{nonce}{inner_sha1}").as_bytes());
-    let expect_sha1 = hex::encode(h2.finalize());
-    mesh_core::crypto::ct_eq(supplied.as_bytes(), expect_sha1.as_bytes())
-}
-
-fn csrf_ok(headers: &HeaderMap, listen_port: u16) -> bool {
-    let raw = headers
-        .get(ORIGIN)
-        .or_else(|| headers.get(REFERER))
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .unwrap_or("");
-    if raw.is_empty() {
-        return true;
-    }
-    if raw.eq_ignore_ascii_case("null") {
-        return false;
-    }
-    let Some(rest) = raw
-        .strip_prefix("http://")
-        .or_else(|| raw.strip_prefix("https://"))
-    else {
-        return false;
-    };
-    let is_https = raw.starts_with("https://");
-    let authority = rest.split('/').next().unwrap_or("");
-    let (host, port_opt) = if let Some(after) = authority.strip_prefix('[') {
-        let Some((h, tail)) = after.split_once(']') else {
-            return false;
-        };
-        let p = tail
-            .strip_prefix(':')
-            .and_then(|s| s.parse::<u16>().ok());
-        (h, p)
-    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
-        let Ok(p) = p_str.parse::<u16>() else {
-            return false;
-        };
-        (h, Some(p))
-    } else {
-        (authority, None)
-    };
-    let hl = host.to_ascii_lowercase();
-    if !matches!(hl.as_str(), "127.0.0.1" | "localhost" | "::1") {
-        return false;
-    }
-    let effective = port_opt.unwrap_or(if is_https { 443 } else { 80 });
-    effective == listen_port
-}
-
 pub fn html_resp_bytes(status: StatusCode, body: &'static [u8]) -> Response<Full<Bytes>> {
     http_response(
         status,
@@ -244,66 +66,6 @@ pub fn html_resp_bytes(status: StatusCode, body: &'static [u8]) -> Response<Full
             ("x-content-type-options", "nosniff"),
         ],
     )
-}
-
-/// Returns `Some(ingress_path)` ONLY when the request comes from the verified HA Supervisor
-/// ingress proxy (`172.30.32.2` or loopback) with a valid `/api/hassio_ingress/<token>` header.
-/// Spoofed `X-Ingress-Path` headers from arbitrary LAN peers always return `None`.
-pub(crate) fn verified_ingress_path(peer: SocketAddr, headers: &HeaderMap) -> Option<String> {
-    let raw = headers
-        .get("x-ingress-path")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)?;
-    if !raw.starts_with("/api/hassio_ingress/") || raw.contains("..") || raw.len() > 256 {
-        return None;
-    }
-    if !raw
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_'))
-    {
-        return None;
-    }
-    let ip = peer.ip().to_canonical();
-    let supervisor_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(172, 30, 32, 2));
-    if ip == supervisor_ip || ip.is_loopback() {
-        Some(raw.trim_end_matches('/').to_string())
-    } else {
-        None
-    }
-}
-
-pub(crate) fn is_verified_ingress(peer: SocketAddr, headers: &HeaderMap) -> bool {
-    verified_ingress_path(peer, headers).is_some()
-}
-
-async fn deny_identity_write(
-    peer: SocketAddr,
-    tok: &str,
-    headers: &HeaderMap,
-    listen_port: u16,
-    stoks: &Arc<tokio::sync::Mutex<StokStore>>,
-) -> Option<Response<Full<Bytes>>> {
-    if is_verified_ingress(peer, headers) {
-        return None;
-    }
-    let is_loop = peer.ip().to_canonical().is_loopback();
-    // LAN-09: Enforce Origin/Referer CSRF check on loopback writes even when a valid stok is present.
-    if is_loop && !csrf_ok(headers, listen_port) {
-        return Some(json_resp_val(
-            StatusCode::FORBIDDEN,
-            &json!({"code": 403, "error": "cross-origin request rejected", "msg": "cross-origin request rejected"}),
-        ));
-    }
-    if stoks.lock().await.is_valid(tok) {
-        return None;
-    }
-    if !is_loop {
-        return Some(json_resp_val(
-            StatusCode::OK,
-            &json!({"code": 401, "msg": "Invalid token"}),
-        ));
-    }
-    None
 }
 
 pub fn parse_json_or_form(headers: &HeaderMap, raw: &[u8]) -> Result<Map<String, Value>, String> {
@@ -611,9 +373,15 @@ pub fn build_unihome_link_state(
 ) -> Value {
     let g = cfg.read().unwrap_or_else(|e| e.into_inner());
     let file_obj = read_json_object(&g.core.data_dir.join("local/unihome-link.json"));
-    let host = {
+    let has_key = !g.unihome_link.key.trim().is_empty() || !opt_str(&file_obj, "key").is_empty();
+    let raw_host = {
         let h = opt_str(&file_obj, "host");
         if h.is_empty() { g.unihome_link.host.clone() } else { h }
+    };
+    let host = if !has_key && !raw_host.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false) {
+        "127.0.0.1".to_string()
+    } else {
+        raw_host
     };
     let tcp_port = opt_i64(&file_obj, "tcp_port", g.ports.unihome_link_tcp as i64);
     let sock = g.ports.unihome_link_sock.to_string_lossy().into_owned();
@@ -623,7 +391,7 @@ pub fn build_unihome_link_state(
         "tcp_port": tcp_port,
         "socket_path": sock,
         "require_auth_on_unix": g.unihome_link.require_auth_on_unix,
-        "has_key": !g.unihome_link.key.is_empty(),
+        "has_key": has_key,
         "status": {
             "running": g.features.unihome_link,
             "clients": link_hub.clients_count.load(Ordering::Relaxed),
@@ -694,6 +462,10 @@ pub fn build_hub_lan_state(
         "luci_port": g.ports.luci_http,
         "geek_ui_port": g.ports.geek_ui,
         "gw_role": gw_role,
+        "role_epoch": role_state.epoch(),
+        "rss_kib": crate::integrations::read_rss_kib(),
+        "cloud_connected": role_state.cloud_connected.load(Ordering::Relaxed),
+        "secondary_connected": role_state.connected_to_primary.load(Ordering::Relaxed),
         "live_primary_ip": live_pri,
         "mesh_role": identity_pub.get("mesh_role").and_then(|v| v.as_str()).unwrap_or("alone"),
         "mesh_reason": identity_pub.get("mesh_reason").and_then(|v| v.as_str()).unwrap_or(""),
@@ -752,6 +524,20 @@ pub(crate) async fn dispatch_luci_route(
     stoks: &Arc<tokio::sync::Mutex<StokStore>>,
 ) -> Option<Response<Full<Bytes>>> {
     if method == hyper::Method::GET {
+        if matches!(
+            api,
+            "api/bootstrap"
+                | "api/state"
+                | "api/ble-gateway"
+                | "api/ha-bridge"
+                | "api/unihome-link"
+                | "api/offline-keys"
+        ) && !via_luci
+        {
+            if let Some(denied) = deny_identity_read(peer, tok, headers, stoks).await {
+                return Some(denied);
+            }
+        }
         match api {
             "" | "web" | "web/home" => return Some(html_resp_bytes(StatusCode::OK, HOME_HTML.as_bytes())),
             "api/bootstrap" if !via_luci => {
@@ -815,7 +601,7 @@ pub(crate) async fn dispatch_luci_route(
     }
 
     if api == "api/xqsystem/login" {
-        if !is_verified_ingress(peer, headers) && peer.ip().to_canonical().is_loopback() && !csrf_ok(headers, listen_port) {
+        if !is_verified_ingress(peer, headers) && !csrf_ok(headers, listen_port) {
             let msg = "cross-origin request rejected";
             return Some(json_resp_val(
                 StatusCode::FORBIDDEN,
@@ -1498,11 +1284,17 @@ async fn handle_save_unihome_link(
             opt_str(&stored, "key")
         };
 
+        let effective_host = if key.is_empty() && !host_c.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false) {
+            "127.0.0.1".to_string()
+        } else {
+            host_c
+        };
         stored.insert("enabled".into(), Value::Bool(enabled));
-        stored.insert("host".into(), Value::String(host_c));
+        stored.insert("host".into(), Value::String(effective_host));
         stored.insert("tcp_port".into(), Value::Number(tcp_port.into()));
         stored.insert("socket_path".into(), Value::String(sock_c));
         stored.insert("key".into(), Value::String(key.clone()));
+        stored.insert("clear_key".into(), Value::Bool(clear_key && key.is_empty()));
         stored.insert("require_auth_on_unix".into(), Value::Bool(req_unix));
         if !stored.contains_key("server_name") {
             stored.insert("server_name".into(), Value::String("xiaomihub".into()));
@@ -1536,7 +1328,11 @@ async fn handle_save_unihome_link(
         g.features.unihome_link = enabled;
         g.ports.unihome_link_tcp = tcp_port as u16;
         g.ports.unihome_link_sock = PathBuf::from(sock);
-        g.unihome_link.host = host;
+        g.unihome_link.host = if key.is_empty() && !host.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false) {
+            "127.0.0.1".to_string()
+        } else {
+            host
+        };
         g.unihome_link.key = key;
         g.unihome_link.require_auth_on_unix = req_unix;
         (was_enabled, g.features.clone(), g.clone())
@@ -1747,6 +1543,8 @@ async fn handle_geek_passcode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+    use hyper::header::ORIGIN;
     use std::net::{IpAddr, Ipv4Addr};
     use tokio_util::sync::CancellationToken;
 

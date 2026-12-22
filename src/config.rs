@@ -31,7 +31,7 @@ pub struct UniHomeLinkConfig {
 impl Default for UniHomeLinkConfig {
     fn default() -> Self {
         Self {
-            host: "0.0.0.0".to_string(),
+            host: "127.0.0.1".to_string(),
             key: String::new(),
             require_auth_on_unix: false,
             allow_unframed_tcp_auth: false,
@@ -324,7 +324,7 @@ impl NativeConfig {
         if let Ok(raw) = fs::read_to_string(self.core.data_dir.join("local/unihome-link.json")) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
                 if let Some(h) = v.get("host").and_then(|x| x.as_str()) {
-                    if !h.trim().is_empty() && self.unihome_link.host == "0.0.0.0" {
+                    if !h.trim().is_empty() && matches!(self.unihome_link.host.as_str(), "127.0.0.1" | "0.0.0.0") {
                         self.unihome_link.host = h.trim().to_string();
                     }
                 }
@@ -384,6 +384,59 @@ impl NativeConfig {
         let generated = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
         atomic_write_bytes(&pw_path, format!("{generated}\n").as_bytes(), 0o600)?;
         self.identity.admin_password = generated;
+        Ok(true)
+    }
+
+    /// Ensure a strong random 32-byte (`64` hex chars) `LINK-01` shared key exists on first boot,
+    /// persisting to `<data_dir>/local/unihome-link.json` (`0600`) unless `clear_key: true` was explicitly saved.
+    /// If `clear_key: true` is active and key is empty, clamps TCP host to `127.0.0.1`.
+    pub fn ensure_unihome_link_key(&mut self) -> Result<bool> {
+        if let Ok(env_k) = std::env::var("UNIHOME_LINK_KEY") {
+            let t = env_k.trim();
+            if !t.is_empty() {
+                self.unihome_link.key = t.to_string();
+                return Ok(false);
+            }
+        }
+        if !self.unihome_link.key.trim().is_empty() {
+            return Ok(false);
+        }
+        let link_path = self.core.data_dir.join("local/unihome-link.json");
+        let mut obj = fs::read_to_string(&link_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        if let Some(existing) = obj.get("key").and_then(|v| v.as_str()).map(str::trim) {
+            if !existing.is_empty() {
+                self.unihome_link.key = existing.to_string();
+                return Ok(false);
+            }
+        }
+        if obj.get("clear_key").and_then(|v| v.as_bool()) == Some(true) {
+            if matches!(self.unihome_link.host.trim(), "" | "0.0.0.0" | "::") {
+                self.unihome_link.host = "127.0.0.1".to_string();
+            }
+            return Ok(false);
+        }
+        let mut raw = [0u8; 32];
+        crate::crypto::random_bytes(&mut raw);
+        let generated = hex::encode(raw);
+        obj.insert("key".into(), serde_json::Value::String(generated.clone()));
+        obj.entry("enabled")
+            .or_insert_with(|| serde_json::Value::Bool(self.features.unihome_link));
+        obj.entry("host")
+            .or_insert_with(|| serde_json::Value::String(self.unihome_link.host.clone()));
+        obj.entry("tcp_port")
+            .or_insert_with(|| serde_json::Value::Number(self.ports.unihome_link_tcp.into()));
+        obj.entry("socket_path").or_insert_with(|| {
+            serde_json::Value::String(self.ports.unihome_link_sock.to_string_lossy().into_owned())
+        });
+        obj.entry("server_name")
+            .or_insert_with(|| serde_json::Value::String(self.unihome_link.server_name.clone()));
+        let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(obj))?;
+        atomic_write_bytes(&link_path, &bytes, 0o600)?;
+        self.unihome_link.key = generated;
         Ok(true)
     }
 

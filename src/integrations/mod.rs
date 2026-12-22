@@ -4,6 +4,7 @@
 pub mod geek_ui;
 pub mod ha_mqtt;
 pub mod luci_api;
+pub mod luci_auth;
 pub mod offline_qr;
 pub mod unihome_link;
 
@@ -144,10 +145,10 @@ pub(crate) fn check_admin_auth(
     expected: &str,
     thr: &mut LoginThrottle,
 ) -> std::result::Result<(), StatusCode> {
-    if peer.ip().is_loopback() {
+    let ip = peer.ip().to_canonical();
+    if ip.is_loopback() {
         return Ok(());
     }
-    let ip = peer.ip();
     if thr.check(ip) {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
@@ -366,6 +367,9 @@ async fn handle_http(
     }
 
     if method == Method::GET && api == "api/status" && !via_luci {
+        if let Some(denied) = luci_auth::deny_identity_read(peer, &tok, &headers, &stoks).await {
+            return Ok(denied);
+        }
         let (flags, did, model, lan_ip) = {
             let g = cfg.read().unwrap_or_else(|e| e.into_inner());
             (
@@ -387,6 +391,7 @@ async fn handle_http(
 
         let body = json!({
             "role": role_state.get(),
+            "role_epoch": role_state.epoch(),
             "role_name": role_state.role_name(),
             "did": did,
             "model": model,
@@ -435,12 +440,21 @@ async fn handle_http(
     }
 
     if method == Method::GET && api == "api/devices" && !via_luci {
+        if let Some(denied) = luci_auth::deny_identity_read(peer, &tok, &headers, &stoks).await {
+            return Ok(denied);
+        }
         let devs = link_hub.snapshot_devices_json();
         return Ok(json_resp(StatusCode::OK, &json!({"count": devs.len(), "devices": devs})));
     }
 
     if method == Method::POST && api == "api/features" && !via_luci {
         if !luci_api::is_verified_ingress(peer, &headers) {
+            if !luci_auth::csrf_ok(&headers, listen_port) {
+                return Ok(json_resp(
+                    StatusCode::FORBIDDEN,
+                    &json!({"code": 403, "error": "cross-origin request rejected"}),
+                ));
+            }
             let expected = cfg.read().unwrap_or_else(|e| e.into_inner()).identity.admin_password.clone();
             let supplied = headers
                 .get("x-xiaomihub-pass")

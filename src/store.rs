@@ -125,7 +125,12 @@ impl HubStore {
         hotdata_db.execute_batch(
             r#"CREATE TABLE IF NOT EXISTS "config"(key CHAR PRIMARY KEY, value CHAR NOT NULL);
                CREATE TABLE IF NOT EXISTS "automation"(key CHAR PRIMARY KEY, value CHAR NOT NULL);
-               CREATE TABLE IF NOT EXISTS "appMsg"(key CHAR PRIMARY KEY, value CHAR NOT NULL);"#,
+               CREATE TABLE IF NOT EXISTS "appMsg"(key CHAR PRIMARY KEY, value CHAR NOT NULL);
+               CREATE TABLE IF NOT EXISTS "_automation_timers"(
+                 timer_key TEXT PRIMARY KEY NOT NULL,
+                 fire_at INTEGER NOT NULL,
+                 payload TEXT NOT NULL
+               );"#,
         )?;
 
         let store = Self {
@@ -461,12 +466,67 @@ impl HubStore {
         Ok(())
     }
 
+    /// Run non-blocking `PRAGMA wal_checkpoint(PASSIVE)` during steady-state idle maintenance.
+    pub fn checkpoint_passive(&self) {
+        for db in [&self.devinfo_db, &self.hotdata_db] {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+    }
+
     /// Run `PRAGMA wal_checkpoint(TRUNCATE)` on both SQLite WAL databases during clean shutdown.
     pub fn checkpoint_truncate(&self) {
         for db in [&self.devinfo_db, &self.hotdata_db] {
             let conn = db.lock().unwrap_or_else(|e| e.into_inner());
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         }
+    }
+
+    pub fn upsert_automation_timer(&self, timer_key: &str, fire_at: i64, payload_json: &str) -> Result<()> {
+        let conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare_cached(
+            r#"INSERT INTO "_automation_timers"(timer_key, fire_at, payload) VALUES (?1, ?2, ?3)
+               ON CONFLICT(timer_key) DO UPDATE SET fire_at=excluded.fire_at, payload=excluded.payload
+               WHERE "_automation_timers".fire_at IS NOT excluded.fire_at
+                  OR "_automation_timers".payload IS NOT excluded.payload"#,
+        )?;
+        stmt.execute(params![timer_key, fire_at, payload_json])?;
+        Ok(())
+    }
+
+    pub fn delete_automation_timers(&self, timer_keys: &[String]) -> Result<()> {
+        if timer_keys.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(r#"DELETE FROM "_automation_timers" WHERE timer_key = ?1"#)?;
+            for k in timer_keys {
+                let _ = stmt.execute(params![k]);
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn clear_automation_timers(&self) -> Result<()> {
+        let conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(r#"DELETE FROM "_automation_timers""#, [])?;
+        Ok(())
+    }
+
+    pub fn load_automation_timers(&self) -> Result<Vec<(String, i64, String)>> {
+        let conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare_cached(
+            r#"SELECT timer_key, fire_at, payload FROM "_automation_timers" ORDER BY fire_at ASC"#,
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     #[cfg(test)]
@@ -575,16 +635,16 @@ fn open_wal(path: &Path) -> Result<Connection> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
-    conn.pragma_update(None, "mmap_size", 2_097_152i64)?;
-    conn.pragma_update(None, "cache_size", -512i64)?;
-    conn.pragma_update(None, "wal_autocheckpoint", 200i64)?;
+    conn.pragma_update(None, "mmap_size", 16_777_216i64)?;
+    conn.pragma_update(None, "cache_size", -4000i64)?;
+    conn.pragma_update(None, "wal_autocheckpoint", 400i64)?;
     conn.pragma_update(None, "journal_size_limit", 4_194_304i64)?;
     conn.busy_timeout(std::time::Duration::from_millis(5000))?;
     Ok(conn)
 }
 
 pub fn valid_sync2_table(name: &str) -> bool {
-    if name.is_empty() || name.to_ascii_lowercase().starts_with("sqlite_") {
+    if name.is_empty() || name.starts_with('_') || name.to_ascii_lowercase().starts_with("sqlite_") {
         return false;
     }
     let mut chars = name.chars();

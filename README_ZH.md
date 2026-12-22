@@ -23,7 +23,7 @@
 > [!IMPORTANT]
 > **许可声明 / License**：本项目为 **源码公开・仅限个人非商用原样自用（严禁商用、严禁修改）**（Source-Available, Personal Non-Commercial, No-Modification），**并非开源软件**。未经 `elvin-li` 书面许可，禁止任何商业用途、禁止任何形式的代码修改或制作/运行修改版、禁止复制移植、禁止再分发或发布第三方镜像。详见 [LICENSE](LICENSE)。
 
-**XiaomiHub Native（`v0.9.21-native`）现已成为本仓库默认主分支。** HAOS 应用商店双入口（`xiaomihub` 与 `xiaomihub_native`）以及多架构 Docker 镜像（`ghcr.io/elvin-li/xiaomihub:latest` 与 `xiaomihub-native:latest`）均已统一切换为**单文件编译型 Rust 原生运行时**（常驻仅约 **14 MB 内存**、发布二进制约 **4.6 MB**）：**无需 Python、无需 Docker/容器、无需 `qemu-arm` / `mosquitto` / `stunnel` / `nginx`，且无需任何自备小米私有二进制文件。**
+**XiaomiHub Native（`v0.9.22-native`）现已成为本仓库默认主分支。** HAOS 应用商店双入口（`xiaomihub` 与 `xiaomihub_native`）以及多架构 Docker 镜像（`ghcr.io/elvin-li/xiaomihub:latest` 与 `xiaomihub-native:latest`）均已统一切换为**单文件编译型 Rust 原生运行时**（常驻仅约 **14 MB 内存**、发布二进制约 **4.6 MB**）：**无需 Python、无需 Docker/容器、无需 `qemu-arm` / `mosquitto` / `stunnel` / `nginx`，且无需任何自备小米私有二进制文件。**
 
 > **停更说明**：旧版 Python 容器分支（[`main`](https://github.com/elvin-li/xiaomihub/tree/main)，止步于 `v0.6.7`）**已停更**，不再接收新功能、修复或新版本发布；未来仅用于跟踪获取小米官方中枢更新库，辅助 Rust 原生版（`native`）持续更新。
 
@@ -64,7 +64,7 @@
 | **Mesh 健康监测** | **Phase-2 Lifeguard 三态健康监测**（`Online`/`Suspect`/`Offline`） | 基础超时与重连 |
 | **子系统按需开关** | **12 项零开销 `[features]`** 热开关（关闭即 0 任务/0 句柄） | 多服务容器配置 |
 | **配置文件与 CLI** | `config.local.toml`（`xiaomihub run` / `check` / `service-unit`） | `hub.yaml` / `docker-compose.linux.yml` / `apple-up.sh` |
-| **HAOS 与 GHCR** | 主线 `xiaomihub` 与 `xiaomihub_native`（`0.9.21`）及 `:latest` | 归档于 `main` 分支（`v0.6.6`） |
+| **HAOS 与 GHCR** | 主线 `xiaomihub` 与 `xiaomihub_native`（`0.9.22`）及 `:latest` | 归档于 `main` 分支（`v0.6.6`） |
 | **升级方式** | GitHub Release 二进制 / Docker Pull / HAOS 更新 | 容器镜像 / `ota_package.tar.xz` |
 
 ---
@@ -120,9 +120,9 @@
 
 ### 1. Home Assistant OS（HAOS `2026.9+`）应用商店（推荐）
 
-两个商店入口现已统一运行**相同的 Native Rust `0.9.21` 镜像**（`aarch64`、`amd64`、`armv7`）：
-- **XiaomiHub（`xiaomihub`）**：主入口（`ghcr.io/elvin-li/xiaomihub-addon-{arch}:0.9.21`）
-- **XiaomiHub Native（`xiaomihub_native`）**：原生独立标识（`ghcr.io/elvin-li/xiaomihub-native-addon-{arch}:0.9.21`）
+两个商店入口现已统一运行**相同的 Native Rust `0.9.22` 镜像**（`aarch64`、`amd64`、`armv7`）：
+- **XiaomiHub（`xiaomihub`）**：主入口（`ghcr.io/elvin-li/xiaomihub-addon-{arch}:0.9.22`）
+- **XiaomiHub Native（`xiaomihub_native`）**：原生独立标识（`ghcr.io/elvin-li/xiaomihub-native-addon-{arch}:0.9.22`）
 
 1. 点击下方按钮一键添加仓库（或前往 **设置 → 应用 → 应用商店 → `⋮` → 仓库** 添加 `https://github.com/elvin-li/xiaomihub`）：
 
@@ -133,7 +133,7 @@
 
 ### 2. 直接下载预编译二进制（macOS / Linux，零 Docker / 零 Rust 环境）
 
-前往 [Releases (`native-v0.9.21` / latest)](https://github.com/elvin-li/xiaomihub/releases/latest) 下载并校验 `SHA256SUMS.txt`：
+前往 [Releases (`native-v0.9.22` / latest)](https://github.com/elvin-li/xiaomihub/releases/latest) 下载并校验 `SHA256SUMS.txt`：
 
 | 平台架构 | 压缩包文件名 | 说明 |
 | --- | --- | --- |
@@ -146,7 +146,7 @@
 
 ```sh
 # 1. 下载解压（以 Linux arm64 为例）
-curl -fLO https://github.com/elvin-li/xiaomihub/releases/download/native-v0.9.21/xiaomihub-linux-arm64.tar.gz
+curl -fLO https://github.com/elvin-li/xiaomihub/releases/download/native-v0.9.22/xiaomihub-linux-arm64.tar.gz
 tar -xzf xiaomihub-linux-arm64.tar.gz
 
 # 2. 复制配置、校验并运行
@@ -188,7 +188,7 @@ docker run -d \
 | `xiaomihub run --config <path> [--haos-options <options.json>]` | 启动受监督的 XiaomiHub 原生守护进程 |
 | `xiaomihub check --config <path> [--haos-options <options.json>]` | 校验 TOML 配置、防冲突护栏并打印启用特性 |
 | `xiaomihub service-unit --platform <macos\|linux> --config <path>` | 输出 macOS `launchd` plist 或 Linux `systemd` 单元文件 |
-| `xiaomihub -h \| --help` · `xiaomihub -V \| --version` | 输出帮助或版本号（`0.9.21-native`） |
+| `xiaomihub -h \| --help` · `xiaomihub -V \| --version` | 输出帮助或版本号（`0.9.22-native`） |
 
 ### `[features]` 零开销开关
 
@@ -248,7 +248,7 @@ docker run -d \
 <details>
 <summary><strong>1. 新用户应该用 <code>native</code> 分支还是 <code>main</code> 分支？</strong></summary>
 
-**直接用默认的 <code>native</code> 分支。** 常驻仅约 14 MB 内存，单文件零依赖、零 `qemu-arm`、零私有二进制需求，并内置 11 节点 `.jsonz` DAG 引擎与 Phase-2 Lifeguard 三态健康监测。HAOS 应用商店与 `ghcr.io/elvin-li/xiaomihub:latest` 均已指向 Native Rust `0.9.21`。`main` 分支保留旧版 Python 容器版（`v0.6.6`）。
+**直接用默认的 <code>native</code> 分支。** 常驻仅约 14 MB 内存，单文件零依赖、零 `qemu-arm`、零私有二进制需求，并内置 11 节点 `.jsonz` DAG 引擎与 Phase-2 Lifeguard 三态健康监测。HAOS 应用商店与 `ghcr.io/elvin-li/xiaomihub:latest` 均已指向 Native Rust `0.9.22`。`main` 分支保留旧版 Python 容器版（`v0.6.6`）。
 </details>
 
 <details>
@@ -260,7 +260,7 @@ docker run -d \
 <details>
 <summary><strong>3. HAOS 商店里的 <code>xiaomihub</code> 和 <code>xiaomihub_native</code> 有什么区别？</strong></summary>
 
-两者运行**完全相同的 Native Rust `0.9.21` 镜像**且共享全部 21 项配置选项。`xiaomihub` 便于旧版容器用户无痛原地升级；`xiaomihub_native` 为独立原生标识。
+两者运行**完全相同的 Native Rust `0.9.22` 镜像**且共享全部 21 项配置选项。`xiaomihub` 便于旧版容器用户无痛原地升级；`xiaomihub_native` 为独立原生标识。
 </details>
 
 <details>
@@ -299,7 +299,7 @@ docker run -d \
 | **[docs/INSTALL.md](docs/INSTALL.md#简体中文)** | HAOS 21 项配置、独立二进制与 `launchd`/`systemd`、Docker、旧版迁移与完整 TOML 字段参考 |
 | **[docs/TUTORIAL.md](docs/TUTORIAL.md#简体中文)** | 路径 A/B 上手、控制台英中对照、JSON API、Lifeguard 三态监测、UniHome Link 与 HA MQTT |
 | **[docs/FAQ.md](docs/FAQ.md#简体中文)** | 16 项高频问答（Native vs 容器、安全、ESP32 代理、Lifeguard 与排障） |
-| **[xiaomihub/DOCS.md](xiaomihub/DOCS.md#简体中文)** · **[xiaomihub-native/DOCS.md](xiaomihub-native/DOCS.md#简体中文)** | HAOS 应用商店说明页（均为 `0.9.21` 原生 Rust） |
+| **[xiaomihub/DOCS.md](xiaomihub/DOCS.md#简体中文)** · **[xiaomihub-native/DOCS.md](xiaomihub-native/DOCS.md#简体中文)** | HAOS 应用商店说明页（均为 `0.9.22` 原生 Rust） |
 | **[xiaomihub-native/CHANGELOG.md](xiaomihub-native/CHANGELOG.md)** · **[xiaomihub/CHANGELOG.md](xiaomihub/CHANGELOG.md)** | 原生 Rust 版本迭代与历史容器版更新记录 |
 | `src/main.rs` · `src/supervisor.rs` · `src/config.rs` · `src/bus.rs` · `src/store.rs` | CLI 入口、Tokio 监督器、TOML/HAOS 配置、有界总线与 SQLite WAL 存储 |
 | `src/cloud_ot/` · `src/mdns.rs` · `src/secondary/` · `src/primary/` | 云 OT（`ots`/`otu`）、mDNS 选举、备机同步、惰性升主与 11 节点 `.jsonz` DAG 引擎 |

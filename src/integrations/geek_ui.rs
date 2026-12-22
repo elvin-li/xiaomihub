@@ -77,7 +77,7 @@ const PRIMARY_OFFLINE_HTML: &str = r#"<!DOCTYPE html>
 <a href="/identity" id="con">前往控制台 (:18088/identity)</a>
 </main><script>(function(){var c=document.getElementById("con");if(c){c.href=location.protocol+"//"+location.hostname+":18088/identity";}})();</script></body></html>"#;
 
-const AUTO_LOGIN_SNIPPET: &[u8] = br#"<script>(function(){if(window.__xhGeekAutoLogin)return;window.__xhGeekAutoLogin=1;var htok="";try{var sp=new URLSearchParams(location.search);htok=sp.get("xh_handoff")||"";if(htok&&history.replaceState){sp.delete("xh_handoff");var q=sp.toString();history.replaceState(null,"",location.pathname+(q?"?"+q:"")+location.hash);}}catch(_){}var busy=0,tries=0,obs=null;function fill(){if(busy||tries>=5)return;var pw=document.querySelector('input[type="password"],input[maxlength="6"],input[name*="pass" i]');if(!pw&&location.pathname==="/"){}busy=1;tries++;var hdrs={};if(htok){hdrs["X-XH-Geek-Handoff"]=htok;htok="";}fetch("/__xh_geek_passcode",{cache:"no-store",headers:hdrs}).then(function(r){return r.json();}).then(function(d){if(!d||d.code!==0||!d.passcode)return;var c=d.passcode;for(var i=0;i<6;i++){var n=48+c.charCodeAt(i)-48;document.dispatchEvent(new KeyboardEvent("keydown",{keyCode:n,which:n,key:c[i],bubbles:true}));}if(obs){obs.disconnect();obs=null;}}).catch(function(){}).finally(function(){busy=0;});}if(typeof MutationObserver!=="undefined"){obs=new MutationObserver(fill);obs.observe(document.documentElement||document,{childList:true,subtree:true});}fill();})();</script>"#;
+const AUTO_LOGIN_SNIPPET: &str = r#"<script>(function(){if(window.__xhGeekAutoLogin)return;window.__xhGeekAutoLogin=1;var htok="";try{var sp=new URLSearchParams(location.search);htok=sp.get("xh_handoff")||"";if(htok&&history.replaceState){sp.delete("xh_handoff");var q=sp.toString();history.replaceState(null,"",location.pathname+(q?"?"+q:"")+location.hash);}}catch(_){}function mountBar(){if(document.getElementById("xh-geek-pill")||!document.body)return;var bar=document.createElement("div");bar.id="xh-geek-pill";bar.style.cssText="position:fixed;right:12px;bottom:12px;z-index:99999;display:inline-flex;align-items:center;gap:8px;padding:5px 11px;border-radius:999px;background:rgba(15,23,42,.82);color:#f8fafc;font:600 12px/1.3 -apple-system,BlinkMacSystemFont,sans-serif;backdrop-filter:blur(8px);box-shadow:0 4px 14px rgba(0,0,0,.22);border:1px solid rgba(148,163,184,.28)";var dot=document.createElement("span");dot.style.cssText="width:7px;height:7px;border-radius:50%;background:#34d399;flex:none";var lbl=document.createElement("span");lbl.textContent="XiaomiHub 主中枢本地代理";var lnk=document.createElement("a");lnk.href=location.protocol+"//"+location.hostname+":18088/identity";lnk.target="_blank";lnk.rel="noopener";lnk.textContent="管理台";lnk.style.cssText="color:#93c5fd;text-decoration:none;padding-left:6px;border-left:1px solid rgba(148,163,184,.3)";var cls=document.createElement("button");cls.type="button";cls.textContent="×";cls.setAttribute("aria-label","隐藏状态栏");cls.style.cssText="border:0;background:none;color:#94a3b8;cursor:pointer;padding:0 0 0 4px;font:700 14px/1 sans-serif";cls.onclick=function(){bar.remove();};bar.appendChild(dot);bar.appendChild(lbl);bar.appendChild(lnk);bar.appendChild(cls);document.body.appendChild(bar);}if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",mountBar,{once:true});}else{mountBar();}var busy=0,tries=0,obs=null;function fill(){if(busy||tries>=5)return;var pw=document.querySelector('input[type="password"],input[maxlength="6"],input[name*="pass" i]');if(!pw&&location.pathname==="/"){}busy=1;tries++;var hdrs={};if(htok){hdrs["X-XH-Geek-Handoff"]=htok;htok="";}fetch("/__xh_geek_passcode",{cache:"no-store",headers:hdrs}).then(function(r){return r.json();}).then(function(d){if(!d||d.code!==0||!d.passcode)return;var c=d.passcode;for(var i=0;i<6;i++){var n=48+c.charCodeAt(i)-48;document.dispatchEvent(new KeyboardEvent("keydown",{keyCode:n,which:n,key:c[i],bubbles:true}));}if(obs){obs.disconnect();obs=null;}}).catch(function(){}).finally(function(){busy=0;});}if(typeof MutationObserver!=="undefined"){obs=new MutationObserver(fill);obs.observe(document.documentElement||document,{childList:true,subtree:true});}fill();})();</script>"#;
 
 #[derive(Clone)]
 struct CachedAsset {
@@ -132,6 +132,7 @@ pub struct GeekUiState {
     passcode: RwLock<String>,
     handoffs: RwLock<HashMap<String, Instant>>,
     disk_cache_dir: PathBuf,
+    disk_index: std::sync::Mutex<HashMap<String, (usize, u64)>>,
     ram_cache: tokio::sync::Mutex<RamAssetCache>,
     ws_throttle: tokio::sync::Mutex<crate::integrations::LoginThrottle>,
     pub cached_count: AtomicUsize,
@@ -157,18 +158,30 @@ impl GeekUiState {
 
         let cache_dir = local_dir.join("geek_ui_cache");
         let _ = std::fs::create_dir_all(&cache_dir);
-        let init_cnt = std::fs::read_dir(&cache_dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".json"))
-            .count();
+        let mut init_idx: HashMap<String, (usize, u64)> = HashMap::new();
+        if let Ok(entries) = std::fs::read_dir(&cache_dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("bin") {
+                    if let (Some(stem), Ok(md)) = (p.file_stem().and_then(|s| s.to_str()), ent.metadata()) {
+                        let ts = md
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        init_idx.insert(stem.to_string(), (md.len() as usize, ts));
+                    }
+                }
+            }
+        }
+        let init_cnt = init_idx.len();
 
         Arc::new(Self {
             passcode: RwLock::new(passcode),
             handoffs: RwLock::new(HashMap::new()),
             disk_cache_dir: cache_dir,
+            disk_index: std::sync::Mutex::new(init_idx),
             ram_cache: tokio::sync::Mutex::new(RamAssetCache::default()),
             ws_throttle: tokio::sync::Mutex::new(crate::integrations::LoginThrottle::new()),
             cached_count: AtomicUsize::new(init_cnt),
@@ -259,13 +272,17 @@ impl GeekUiState {
         })
     }
 
-    fn disk_put_sync(disk_cache_dir: &Path, path: &str, asset: &CachedAsset) -> Option<usize> {
+    fn disk_put_sync(
+        &self,
+        path: &str,
+        asset: &CachedAsset,
+    ) -> Option<usize> {
         if asset.body.len() > MAX_SINGLE_ASSET_BYTES {
             return None;
         }
         let stem = Self::cache_stem(path);
-        let bin_path = disk_cache_dir.join(format!("{stem}.bin"));
-        let meta_path = disk_cache_dir.join(format!("{stem}.json"));
+        let bin_path = self.disk_cache_dir.join(format!("{stem}.bin"));
+        let meta_path = self.disk_cache_dir.join(format!("{stem}.json"));
         let now_s = unix_now_secs();
         let meta = serde_json::to_vec(&json!({
             "ctype": asset.content_type,
@@ -275,53 +292,56 @@ impl GeekUiState {
         }))
         .ok()?;
 
-        // Enforce 8 MiB total disk cache cap
-        if let Ok(entries) = std::fs::read_dir(disk_cache_dir) {
-            let mut total: usize = 0;
-            let mut bins: Vec<(PathBuf, usize, std::time::SystemTime)> = Vec::new();
-            for ent in entries.flatten() {
-                let p = ent.path();
-                if p.extension().and_then(|e| e.to_str()) == Some("bin") {
-                    if let Ok(md) = ent.metadata() {
-                        total += md.len() as usize;
-                        let mt = md.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                        bins.push((p, md.len() as usize, mt));
-                    }
-                }
-            }
+        // O(1) in-memory quota accounting without per-write read_dir() filesystem scans
+        let evict_stems: Vec<String> = {
+            let mut idx = self.disk_index.lock().unwrap_or_else(|e| e.into_inner());
+            idx.remove(&stem);
+            let mut total: usize = idx.values().map(|(sz, _)| *sz).sum();
+            let mut victims = Vec::new();
             if total + asset.body.len() > MAX_DISK_CACHE_BYTES {
-                bins.sort_by_key(|(_, _, mt)| *mt);
-                for (bp, sz, _) in bins {
+                let mut ordered: Vec<(String, usize, u64)> = idx
+                    .iter()
+                    .map(|(k, (sz, ts))| (k.clone(), *sz, *ts))
+                    .collect();
+                ordered.sort_by_key(|(_, _, ts)| *ts);
+                for (v_stem, sz, _) in ordered {
                     if total + asset.body.len() <= MAX_DISK_CACHE_BYTES {
                         break;
                     }
-                    let _ = std::fs::remove_file(&bp);
-                    let _ = std::fs::remove_file(bp.with_extension("json"));
+                    idx.remove(&v_stem);
                     total = total.saturating_sub(sz);
+                    victims.push(v_stem);
                 }
             }
+            victims
+        };
+
+        for v_stem in evict_stems {
+            let _ = std::fs::remove_file(self.disk_cache_dir.join(format!("{v_stem}.bin")));
+            let _ = std::fs::remove_file(self.disk_cache_dir.join(format!("{v_stem}.json")));
         }
 
-        let _ = atomic_write_bytes_nosync(&bin_path, &asset.body, 0o644);
-        let _ = atomic_write_bytes_nosync(&meta_path, &meta, 0o644);
-        std::fs::read_dir(disk_cache_dir).ok().map(|rd| {
-            rd.flatten()
-                .filter(|e| e.file_name().to_string_lossy().ends_with(".json"))
-                .count()
-        })
+        if atomic_write_bytes_nosync(&bin_path, &asset.body, 0o644).is_err()
+            || atomic_write_bytes_nosync(&meta_path, &meta, 0o644).is_err()
+        {
+            return None;
+        }
+        let mut idx = self.disk_index.lock().unwrap_or_else(|e| e.into_inner());
+        idx.insert(stem, (asset.body.len(), now_s));
+        Some(idx.len())
     }
 
-    pub async fn cache_put(&self, path: &str, ctype: &str, etag: &str, body: Vec<u8>) {
+    pub async fn cache_put(self: &Arc<Self>, path: &str, ctype: &str, etag: &str, body: Vec<u8>) {
         let asset = CachedAsset {
             content_type: ctype.to_string(),
             etag: etag.to_string(),
             body: Bytes::from(body),
             fetched_at: Instant::now(),
         };
-        let dir = self.disk_cache_dir.clone();
+        let st = Arc::clone(self);
         let p = path.to_string();
         let a_c = asset.clone();
-        if let Ok(Some(cnt)) = tokio::task::spawn_blocking(move || Self::disk_put_sync(&dir, &p, &a_c)).await {
+        if let Ok(Some(cnt)) = tokio::task::spawn_blocking(move || st.disk_put_sync(&p, &a_c)).await {
             self.cached_count.store(cnt, Ordering::Relaxed);
         }
         self.ram_cache.lock().await.insert(path.to_string(), asset);
@@ -353,13 +373,13 @@ pub fn inject_auto_login(html: &[u8]) -> Vec<u8> {
     {
         let mut out = Vec::with_capacity(html.len() + AUTO_LOGIN_SNIPPET.len());
         out.extend_from_slice(&html[..pos]);
-        out.extend_from_slice(AUTO_LOGIN_SNIPPET);
+        out.extend_from_slice(AUTO_LOGIN_SNIPPET.as_bytes());
         out.extend_from_slice(&html[pos..]);
         out
     } else {
         let mut out = Vec::with_capacity(html.len() + AUTO_LOGIN_SNIPPET.len());
         out.extend_from_slice(html);
-        out.extend_from_slice(AUTO_LOGIN_SNIPPET);
+        out.extend_from_slice(AUTO_LOGIN_SNIPPET.as_bytes());
         out
     }
 }

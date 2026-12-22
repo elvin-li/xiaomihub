@@ -317,6 +317,12 @@ async fn run_daemon(config_path: PathBuf, haos_options: Option<PathBuf>) -> Resu
             "generated random Web Console admin password on first boot (mode 0600)"
         );
     }
+    if loaded.ensure_unihome_link_key()? {
+        tracing::info!(
+            path = %loaded.core.data_dir.join("local/unihome-link.json").display(),
+            "generated random 32-byte UniHome Link shared key on first boot (mode 0600)"
+        );
+    }
     loaded.validate()?;
     if haos_options.is_some() && !config_path.is_file() {
         if let Some(parent) = config_path.parent() {
@@ -509,8 +515,27 @@ async fn run_daemon(config_path: PathBuf, haos_options: Option<PathBuf>) -> Resu
     sup.reconcile(&flags).await;
     tracing::info!("xiaomihub native supervisor started cleanly");
 
+    let wal_tok = root_cancel.child_token();
+    let wal_tok_c = wal_tok.clone();
+    let wal_store = Arc::clone(&store);
+    let wal_task = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(900));
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                _ = wal_tok_c.cancelled() => break,
+                _ = tick.tick() => {
+                    let st = Arc::clone(&wal_store);
+                    let _ = tokio::task::spawn_blocking(move || st.checkpoint_passive()).await;
+                }
+            }
+        }
+    });
+
     wait_shutdown_signal().await;
     tracing::info!("shutdown signal received; draining all modules");
+    wal_tok.cancel();
+    let _ = wal_task.await;
     sup.shutdown_all().await;
     let st_ckpt = Arc::clone(&store);
     let _ = tokio::task::spawn_blocking(move || st_ckpt.checkpoint_truncate()).await;
