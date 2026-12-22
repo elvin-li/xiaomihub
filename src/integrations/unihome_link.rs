@@ -1646,7 +1646,7 @@ mod tests {
         );
         let avail_ble = drain_avail_frames(&mut rx);
         assert_eq!(avail_ble.len(), 1);
-        assert_eq!(avail_ble[0].1, true);
+        assert!(avail_ble[0].1);
 
         // Second packet when already online must not re-emit FT_AVAIL
         hub.publish_mibeacon(
@@ -1660,7 +1660,7 @@ mod tests {
         hub.publish_mesh_props("mesh.rec.1", &[(2, 1, LinkVal::Bool(true))]);
         let avail_mesh = drain_avail_frames(&mut rx);
         assert_eq!(avail_mesh.len(), 1);
-        assert_eq!(avail_mesh[0].1, true);
+        assert!(avail_mesh[0].1);
 
         // Second mesh update when already online must not re-emit FT_AVAIL
         hub.publish_mesh_props("mesh.rec.1", &[(2, 1, LinkVal::Bool(false))]);

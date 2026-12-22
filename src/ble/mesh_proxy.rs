@@ -308,6 +308,8 @@ fn prune_and_cap_cands(
     }
 }
 
+type ActiveProbe = (String, Instant, u64, Option<Instant>, (u32, u32), bool);
+
 #[allow(clippy::too_many_arguments)]
 async fn publish_decoded_mesh_event(
     ev: DecodedMeshEvent,
@@ -320,7 +322,7 @@ async fn publish_decoded_mesh_event(
     bus: &MipsBus,
     health_tracker: &mut MeshHealthTracker,
     lifeguard: &mut LifeguardObserver,
-    active_probe: &mut Option<(String, Instant, u64, Option<Instant>, (u32, u32), bool)>,
+    active_probe: &mut Option<ActiveProbe>,
 ) {
     if let Some(ref ack_params) = ev.ind_ack_params {
         let ack_pdu = encode_xiaomi_ind_ack(ack_params);
@@ -470,7 +472,7 @@ pub async fn run_mesh_proxy_manager(
     let mut lifeguard = LifeguardObserver::default();
     let mut mac_to_did: HashMap<String, String> = HashMap::new();
     let mut last_adv_health: HashMap<String, Instant> = HashMap::new();
-    let mut active_probe: Option<(String, Instant, u64, Option<Instant>, (u32, u32), bool)> = None;
+    let mut active_probe: Option<ActiveProbe> = None;
     let mut last_probe_sent: Option<Instant> = None;
     let init_now = Instant::now();
     for entry in dev_index.by_did.values() {
@@ -520,14 +522,32 @@ pub async fn run_mesh_proxy_manager(
                         }
                     }
                 }
+                let has_proxy_1828 = cand
+                    .svc_data_16
+                    .iter()
+                    .any(|(u, d)| *u == SVC_MESH_PROXY && !d.is_empty());
+                let fe95_prov_hint = cand
+                    .svc_data_16
+                    .iter()
+                    .find_map(|(u, d)| (*u == 0xFE95).then(|| mesh_core::mibeacon::is_fe95_provisioned(d)).flatten());
+                if (has_proxy_1828 || fe95_prov_hint == Some(true)) && !cand.mac.is_empty() {
+                    unprov_cands.remove(&cand.mac);
+                }
                 for (u16_id, data) in &cand.svc_data_16 {
                     if *u16_id == SVC_MESH_PROXY && decoder.keys.matches_proxy_service_data(data) {
+                        if !cand.mac.is_empty() {
+                            unprov_cands.remove(&cand.mac);
+                        }
                         if cand.rssi >= proxy_rssi_min && (proxy_filter.is_empty() || cand.mac.contains(&proxy_filter_upper) || cand.local_name.contains(&proxy_filter)) {
                             proxy_cands.insert(cand.mac.clone(), (cand.rssi, now));
                         }
                     } else if *u16_id == AD_UUID_MESH_MESSAGE {
                         ble_stats.mesh_rx_pdus.fetch_add(1, Ordering::Relaxed);
-                        for ev in decoder.ingest_network_pdu(data) {
+                        let events = decoder.ingest_network_pdu(data);
+                        if !events.is_empty() && !cand.mac.is_empty() {
+                            unprov_cands.remove(&cand.mac);
+                        }
+                        for ev in events {
                             publish_decoded_mesh_event(
                                 ev,
                                 &decoder,
@@ -544,22 +564,38 @@ pub async fn run_mesh_proxy_manager(
                             .await;
                         }
                     } else if *u16_id == AD_UUID_MESH_BEACON {
-                        if decoder.ingest_mesh_beacon(data).is_some() && decoder.keys.iv_index > seq_store.iv_index() {
-                            if let Err(e) = seq_store.sync_iv_index_async(decoder.keys.iv_index).await {
-                                tracing::warn!(error = %e, "failed to persist advanced Mesh IV index from ADV beacon");
+                        if decoder.ingest_mesh_beacon(data).is_some() {
+                            if !cand.mac.is_empty() {
+                                unprov_cands.remove(&cand.mac);
                             }
-                        } else if data.first() == Some(&0x00) && !cand.mac.is_empty() {
+                            if decoder.keys.iv_index > seq_store.iv_index() {
+                                if let Err(e) = seq_store.sync_iv_index_async(decoder.keys.iv_index).await {
+                                    tracing::warn!(error = %e, "failed to persist advanced Mesh IV index from ADV beacon");
+                                }
+                            }
+                        } else if !has_proxy_1828
+                            && fe95_prov_hint != Some(true)
+                            && data.len() >= 17
+                            && data.first() == Some(&0x00)
+                            && !cand.mac.is_empty()
+                        {
                             unprov_cands.insert(cand.mac.clone(), (now, 0));
                         }
                     } else if *u16_id == 0xFE95 && data.len() >= 5 {
-                        let fctrl = u16::from_le_bytes([data[0], data[1]]);
-                        let pdid = u16::from_le_bytes([data[2], data[3]]);
-                        // Bit 11/mesh unprovisioned beacon tracking (0x1827 or unbonded 0xFE95)
-                        if (fctrl & 0x0080) != 0 && (fctrl & 0x0008) == 0 && !cand.mac.is_empty() {
-                            unprov_cands.insert(cand.mac.clone(), (now, pdid));
+                        if let Ok(hdr) = mesh_core::mibeacon::parse_mibeacon_header(data) {
+                            if hdr.provisioned_hint() == Some(true) {
+                                unprov_cands.remove(&cand.mac);
+                            } else if !has_proxy_1828 && hdr.is_mesh_unprovisioned() && !cand.mac.is_empty() {
+                                unprov_cands.insert(cand.mac.clone(), (now, hdr.product_id));
+                            }
                         }
-                    } else if *u16_id == 0x1827 && !cand.mac.is_empty() {
-                        let pdid = if data.len() >= 12 { u16::from_le_bytes([data[10], data[11]]) } else { 0 };
+                    } else if *u16_id == 0x1827
+                        && !has_proxy_1828
+                        && fe95_prov_hint != Some(true)
+                        && data.len() >= 16
+                        && !cand.mac.is_empty()
+                    {
+                        let pdid = u16::from_le_bytes([data[10], data[11]]);
                         unprov_cands.insert(cand.mac.clone(), (now, pdid));
                     }
                 }
