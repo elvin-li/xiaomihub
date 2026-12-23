@@ -205,6 +205,8 @@ pub async fn run_mesh_proxy_manager(
                     || unprov_cands.len() > MAX_MESH_CANDS
                 {
                     prune_and_cap_cands(&mut proxy_cands, &mut unprov_cands, now);
+                    last_adv_health.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(3600));
+                    if last_adv_health.len() > MAX_MESH_CANDS { last_adv_health.clear(); }
                     last_cand_prune = now;
                 }
                 ble_stats.mesh_proxy_count.store(proxy_cands.len(), Ordering::Relaxed);
@@ -573,6 +575,8 @@ pub async fn run_mesh_proxy_manager(
             } => {
                 let now = Instant::now();
                 prune_and_cap_cands(&mut proxy_cands, &mut unprov_cands, now);
+                last_adv_health.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(3600));
+                if last_adv_health.len() > MAX_MESH_CANDS { last_adv_health.clear(); }
                 last_cand_prune = now;
                 ble_stats.mesh_proxy_count.store(proxy_cands.len(), Ordering::Relaxed);
                 ble_stats.mesh_unprov_count.store(unprov_cands.len(), Ordering::Relaxed);

@@ -286,6 +286,11 @@ pub(super) async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
                                 for (dtopic, dpayload) in build_discovery_messages(settings, meta, Some(&obs_keys)) {
                                     let digest = sha256_bytes(&dpayload);
                                     if discovery_hashes.get(&dtopic) != Some(&digest) {
+                                        if discovery_hashes.len() >= MAX_HA_DISCOVERY_HASHES
+                                            && !discovery_hashes.contains_key(&dtopic)
+                                        {
+                                            discovery_hashes.clear();
+                                        }
                                         discovery_hashes.insert(dtopic.clone(), digest);
                                         dyn_updates.push((dtopic, dpayload));
                                     }

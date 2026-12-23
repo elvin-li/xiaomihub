@@ -27,11 +27,15 @@ impl UniHomeLinkHub {
                 out.push(LinkVal::List(vec![LinkVal::Null, LinkVal::Int(ERR_NOT_FOUND)]));
                 continue;
             };
-            let (Some(siid), Some(piid)) = (arr[1].as_i64(), arr[2].as_i64()) else {
+            let (Some(siid_i), Some(piid_i)) = (arr[1].as_i64(), arr[2].as_i64()) else {
                 out.push(LinkVal::List(vec![LinkVal::Null, LinkVal::Int(ERR_UNREADABLE)]));
                 continue;
             };
-            if let Some(val) = g.devices[idx].props.get(&(siid as u32, piid as u32)) {
+            let (Ok(siid), Ok(piid)) = (u32::try_from(siid_i), u32::try_from(piid_i)) else {
+                out.push(LinkVal::List(vec![LinkVal::Null, LinkVal::Int(ERR_UNREADABLE)]));
+                continue;
+            };
+            if let Some(val) = g.devices[idx].props.get(&(siid, piid)) {
                 out.push(LinkVal::List(vec![val.clone(), LinkVal::Int(0)]));
             } else {
                 out.push(LinkVal::List(vec![LinkVal::Null, LinkVal::Int(ERR_UNREADABLE)]));
@@ -65,8 +69,14 @@ impl UniHomeLinkHub {
                 if !dev.mesh_capable || !is_primary {
                     pre_codes.push(LinkVal::Int(ERR_READONLY));
                 } else {
-                    let siid = arr[1].as_i64().unwrap_or(0) as u8;
-                    let piid = arr[2].as_i64().unwrap_or(0) as u8;
+                    let (Some(siid_i), Some(piid_i)) = (arr[1].as_i64(), arr[2].as_i64()) else {
+                        pre_codes.push(LinkVal::Int(ERR_UNREADABLE));
+                        continue;
+                    };
+                    let (Ok(siid), Ok(piid)) = (u8::try_from(siid_i), u8::try_from(piid_i)) else {
+                        pre_codes.push(LinkVal::Int(ERR_UNREADABLE));
+                        continue;
+                    };
                     let val = arr[3].to_json();
                     parsed_ops.push((pos, Some((dev.did.clone(), siid, piid, val))));
                     pre_codes.push(LinkVal::Int(0));
@@ -122,8 +132,12 @@ impl UniHomeLinkHub {
             }
             g.devices[idx].did.clone()
         };
-        let siid = arr[1].as_i64().unwrap_or(0) as u8;
-        let aiid = arr[2].as_i64().unwrap_or(0) as u8;
+        let (Some(siid_i), Some(aiid_i)) = (arr[1].as_i64(), arr[2].as_i64()) else {
+            return Err((E_BAD_REQUEST, "invalid action siid/aiid".into()));
+        };
+        let (Ok(siid), Ok(aiid)) = (u8::try_from(siid_i), u8::try_from(aiid_i)) else {
+            return Err((E_BAD_REQUEST, "action siid/aiid out of u8 range".into()));
+        };
         let in_params: Vec<serde_json::Value> = arr
             .get(3)
             .and_then(|v| v.as_list())

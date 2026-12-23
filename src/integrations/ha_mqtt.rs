@@ -70,6 +70,7 @@ struct IotNotifyMsg<'a> {
 }
 
 const MAX_HA_CACHED_DEVICES: usize = 4096;
+const MAX_HA_DISCOVERY_HASHES: usize = MAX_HA_CACHED_DEVICES * 12;
 
 impl HaMqttStats {
     pub fn new() -> Arc<Self> {
@@ -428,6 +429,11 @@ fn collect_discovery_updates(
         for (dtopic, dpayload) in build_discovery_messages(settings, &dev, obs) {
             let digest = sha256_bytes(&dpayload);
             if discovery_hashes.get(&dtopic) != Some(&digest) {
+                if discovery_hashes.len() >= MAX_HA_DISCOVERY_HASHES
+                    && !discovery_hashes.contains_key(&dtopic)
+                {
+                    discovery_hashes.clear();
+                }
                 discovery_hashes.insert(dtopic.clone(), digest);
                 pending.push((dtopic, dpayload));
             }
