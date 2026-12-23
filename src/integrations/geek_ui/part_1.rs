@@ -27,7 +27,16 @@ pub(super) fn geek_same_origin_ok(headers: &hyper::HeaderMap, listen_port: u16) 
         let Some((h, tail)) = after.split_once(']') else {
             return false;
         };
-        let p = tail.strip_prefix(':').and_then(|s| s.parse::<u16>().ok());
+        let p = if tail.is_empty() {
+            None
+        } else if let Some(ps) = tail.strip_prefix(':') {
+            let Ok(parsed) = ps.parse::<u16>() else {
+                return false;
+            };
+            Some(parsed)
+        } else {
+            return false;
+        };
         (h, p)
     } else if let Some((h, p_str)) = authority.rsplit_once(':') {
         let Ok(p) = p_str.parse::<u16>() else {
@@ -39,7 +48,7 @@ pub(super) fn geek_same_origin_ok(headers: &hyper::HeaderMap, listen_port: u16) 
     };
     let effective = port_opt.unwrap_or(if is_https { 443 } else { 80 });
     if let Some(host_hdr) = headers.get(hyper::header::HOST).and_then(|v| v.to_str().ok()) {
-        if authority.eq_ignore_ascii_case(host_hdr.trim()) {
+        if authority.eq_ignore_ascii_case(host_hdr.trim()) && effective == listen_port {
             return true;
         }
     }
@@ -201,15 +210,10 @@ pub(super) async fn handle_geek_http(
                     .unwrap_or_else(|| guess_content_type(&asset_path))
                     .to_string();
                 let etag = resp.header("etag").unwrap_or("").to_string();
-                geek_state
-                    .cache_put(&asset_path, &ctype, &etag, resp.body.clone())
+                let cached = geek_state
+                    .cache_put(&asset_path, &ctype, &etag, resp.body)
                     .await;
-                chosen = Some(CachedAsset {
-                    content_type: ctype,
-                    etag,
-                    body: Bytes::from(resp.body),
-                    fetched_at: Instant::now(),
-                });
+                chosen = Some(cached);
             } else if resp.status == 304 {
                 if let Some(ref mut c) = chosen {
                     geek_state.touch_revalidated(&asset_path, c).await;
@@ -289,26 +293,10 @@ pub(super) async fn handle_ws_connection(
     geek_state: Arc<GeekUiState>,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let data_dir = cfg.read().unwrap_or_else(|e| e.into_inner()).core.data_dir.clone();
-
-    // Proxy to local UNIX socket if native Xiaomi geek backend exists
-    let sock_candidates = [
-        data_dir.join("local/centrallinkws.sock"),
-        PathBuf::from("/tmp/centrallinkws.sock"),
-    ];
-    for sp in sock_candidates {
-        if sp.exists() {
-            if let Ok(Ok(mut unix)) = tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(&sp)).await {
-                if tokio::time::timeout(Duration::from_secs(5), unix.write_all(&hdr_buf)).await.is_ok() {
-                    tokio::select! {
-                        _ = cancel.cancelled() => {}
-                        _ = tokio::time::timeout(Duration::from_secs(600), copy_bidirectional(&mut tcp, &mut unix)) => {}
-                    }
-                }
-                return Ok(());
-            }
-        }
-    }
+    let (data_dir, listen_port) = {
+        let g = cfg.read().unwrap_or_else(|e| e.into_inner());
+        (g.core.data_dir.clone(), g.ports.geek_ui)
+    };
 
     let head_end = hdr_buf
         .windows(4)
@@ -316,14 +304,64 @@ pub(super) async fn handle_ws_connection(
         .map(|p| p + 4)
         .unwrap_or(hdr_buf.len());
     let req_head = String::from_utf8_lossy(&hdr_buf[..head_end]);
+    let mut head_lines = req_head.lines();
+    let req_line = head_lines.next().unwrap_or("");
+    let req_target = req_line.split_whitespace().nth(1).unwrap_or("/");
+    let req_query = req_target.split_once('?').map(|(_, q)| q).unwrap_or("");
 
-    let ws_key = req_head
-        .lines()
-        .find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            k.trim().eq_ignore_ascii_case("sec-websocket-key").then(|| v.trim())
-        })
-        .unwrap_or("");
+    let mut ws_headers = hyper::HeaderMap::new();
+    let mut ws_key = "";
+    let mut handoff_hdr: Option<&str> = None;
+    for line in head_lines {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let kt = k.trim();
+        let vt = v.trim();
+        if kt.eq_ignore_ascii_case("sec-websocket-key") {
+            ws_key = vt;
+        } else if kt.eq_ignore_ascii_case("origin") {
+            if let Ok(hv) = HeaderValue::from_str(vt) {
+                ws_headers.insert(hyper::header::ORIGIN, hv);
+            }
+        } else if kt.eq_ignore_ascii_case("referer") {
+            if let Ok(hv) = HeaderValue::from_str(vt) {
+                ws_headers.insert(hyper::header::REFERER, hv);
+            }
+        } else if kt.eq_ignore_ascii_case("host") {
+            if let Ok(hv) = HeaderValue::from_str(vt) {
+                ws_headers.insert(hyper::header::HOST, hv);
+            }
+        } else if kt.eq_ignore_ascii_case("x-xh-geek-handoff") && !vt.is_empty() {
+            handoff_hdr = Some(vt);
+        }
+    }
+    if !geek_same_origin_ok(&ws_headers, listen_port) {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            tcp.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        return Ok(());
+    }
+
+    // Proxy to local UNIX socket if native Xiaomi geek backend exists (without blocking stat on Tokio thread)
+    let sock_candidates = [
+        data_dir.join("local/centrallinkws.sock"),
+        PathBuf::from("/tmp/centrallinkws.sock"),
+    ];
+    for sp in sock_candidates {
+        if let Ok(Ok(mut unix)) = tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(&sp)).await {
+            if tokio::time::timeout(Duration::from_secs(5), unix.write_all(&hdr_buf)).await.is_ok() {
+                tokio::select! {
+                    _ = cancel.cancelled() => {}
+                    _ = tokio::time::timeout(Duration::from_secs(600), copy_bidirectional(&mut tcp, &mut unix)) => {}
+                }
+            }
+            return Ok(());
+        }
+    }
+
     if ws_key.is_empty() {
         return Ok(());
     }
@@ -337,11 +375,18 @@ pub(super) async fn handle_ws_connection(
     );
     tokio::time::timeout(Duration::from_secs(5), tcp.write_all(resp.as_bytes())).await??;
 
-    let dd_auth = data_dir.clone();
-    let auto_on = tokio::task::spawn_blocking(move || geek_auto_login_enabled(&dd_auth))
-        .await
-        .unwrap_or(false);
-    let mut authed = role_state.get() == ROLE_PRIMARY && auto_on;
+    let handoff_tok = handoff_hdr.or_else(|| extract_query_param(req_query, "handoff"));
+    let valid_handoff = handoff_tok.is_some_and(|t| geek_state.consume_handoff(t));
+    let is_loopback = peer.ip().to_canonical().is_loopback();
+    let auto_on = if is_loopback && !valid_handoff {
+        let dd_auth = data_dir.clone();
+        tokio::task::spawn_blocking(move || geek_auto_login_enabled(&dd_auth))
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    let mut authed = role_state.get() == ROLE_PRIMARY && (valid_handoff || (is_loopback && auto_on));
     let expected_code = geek_state.passcode();
     let mut bus_rx = authed.then(|| bus.subscribe("local/appMsg/#"));
 

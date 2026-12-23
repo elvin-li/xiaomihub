@@ -81,7 +81,7 @@ const PRIMARY_OFFLINE_HTML: &str = r#"<!DOCTYPE html>
 const AUTO_LOGIN_SNIPPET: &str = r#"<script>(function(){if(window.__xhGeekAutoLogin)return;window.__xhGeekAutoLogin=1;var htok="";try{var sp=new URLSearchParams(location.search);htok=sp.get("xh_handoff")||"";if(htok&&history.replaceState){sp.delete("xh_handoff");var q=sp.toString();history.replaceState(null,"",location.pathname+(q?"?"+q:"")+location.hash);}}catch(_){}function mountBar(){if(document.getElementById("xh-geek-pill")||!document.body)return;var bar=document.createElement("div");bar.id="xh-geek-pill";bar.style.cssText="position:fixed;right:12px;bottom:12px;z-index:99999;display:inline-flex;align-items:center;gap:8px;padding:5px 11px;border-radius:999px;background:rgba(15,23,42,.82);color:#f8fafc;font:600 12px/1.3 -apple-system,BlinkMacSystemFont,sans-serif;backdrop-filter:blur(8px);box-shadow:0 4px 14px rgba(0,0,0,.22);border:1px solid rgba(148,163,184,.28)";var dot=document.createElement("span");dot.style.cssText="width:7px;height:7px;border-radius:50%;background:#34d399;flex:none";var lbl=document.createElement("span");lbl.textContent="XiaomiHub 主中枢本地代理";var lnk=document.createElement("a");lnk.href=location.protocol+"//"+location.hostname+":18088/identity";lnk.target="_blank";lnk.rel="noopener";lnk.textContent="管理台";lnk.style.cssText="color:#93c5fd;text-decoration:none;padding-left:6px;border-left:1px solid rgba(148,163,184,.3)";var cls=document.createElement("button");cls.type="button";cls.textContent="×";cls.setAttribute("aria-label","隐藏状态栏");cls.style.cssText="border:0;background:none;color:#94a3b8;cursor:pointer;padding:0 0 0 4px;font:700 14px/1 sans-serif";cls.onclick=function(){bar.remove();};bar.appendChild(dot);bar.appendChild(lbl);bar.appendChild(lnk);bar.appendChild(cls);document.body.appendChild(bar);}if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",mountBar,{once:true});}else{mountBar();}var busy=0,tries=0,obs=null;function fill(){if(busy||tries>=5)return;var pw=document.querySelector('input[type="password"],input[maxlength="6"],input[name*="pass" i]');if(!pw&&location.pathname==="/"){}busy=1;tries++;var hdrs={};if(htok){hdrs["X-XH-Geek-Handoff"]=htok;htok="";}fetch("/__xh_geek_passcode",{cache:"no-store",headers:hdrs}).then(function(r){return r.json();}).then(function(d){if(!d||d.code!==0||!d.passcode)return;var c=d.passcode;for(var i=0;i<6;i++){var n=48+c.charCodeAt(i)-48;document.dispatchEvent(new KeyboardEvent("keydown",{keyCode:n,which:n,key:c[i],bubbles:true}));}if(obs){obs.disconnect();obs=null;}}).catch(function(){}).finally(function(){busy=0;});}if(typeof MutationObserver!=="undefined"){obs=new MutationObserver(fill);obs.observe(document.documentElement||document,{childList:true,subtree:true});}fill();})();</script>"#;
 
 #[derive(Clone)]
-struct CachedAsset {
+pub(crate) struct CachedAsset {
     content_type: String,
     etag: String,
     body: Bytes,
@@ -91,8 +91,9 @@ struct CachedAsset {
 #[derive(Default)]
 struct RamAssetCache {
     total_bytes: usize,
-    order: VecDeque<String>,
-    entries: HashMap<String, CachedAsset>,
+    seq: u64,
+    order: VecDeque<(String, u64)>,
+    entries: HashMap<String, (CachedAsset, u64)>,
 }
 
 const MAX_GEEK_CONNS: usize = 64;
@@ -104,6 +105,7 @@ pub struct GeekUiState {
     passcode: RwLock<String>,
     handoffs: RwLock<HashMap<String, Instant>>,
     disk_cache_dir: PathBuf,
+    disk_write_lock: std::sync::Mutex<()>,
     disk_index: std::sync::Mutex<HashMap<String, (usize, u64)>>,
     ram_cache: tokio::sync::Mutex<RamAssetCache>,
     ws_throttle: tokio::sync::Mutex<crate::integrations::LoginThrottle>,
@@ -118,30 +120,37 @@ struct PrefixedIo<S> {
 
 impl RamAssetCache {
     fn get(&self, path: &str) -> Option<CachedAsset> {
-        self.entries.get(path).cloned()
+        self.entries.get(path).map(|(a, _)| a.clone())
     }
 
     fn insert(&mut self, path: String, asset: CachedAsset) {
         if asset.body.len() > MAX_RAM_CACHE_BYTES / 2 {
             return;
         }
-        if let Some(old) = self.entries.remove(&path) {
+        self.seq = self.seq.wrapping_add(1);
+        let gen = self.seq;
+        if let Some((old, _)) = self.entries.remove(&path) {
             self.total_bytes = self.total_bytes.saturating_sub(old.body.len());
-            self.order.retain(|k| k != &path);
         }
         while self.total_bytes + asset.body.len() > MAX_RAM_CACHE_BYTES
             || self.entries.len() >= MAX_RAM_CACHE_ENTRIES
         {
-            let Some(evict_k) = self.order.pop_front() else {
+            let Some((evict_k, evict_gen)) = self.order.pop_front() else {
                 break;
             };
-            if let Some(ev) = self.entries.remove(&evict_k) {
-                self.total_bytes = self.total_bytes.saturating_sub(ev.body.len());
+            if self.entries.get(&evict_k).is_some_and(|(_, g)| *g == evict_gen) {
+                if let Some((ev, _)) = self.entries.remove(&evict_k) {
+                    self.total_bytes = self.total_bytes.saturating_sub(ev.body.len());
+                }
             }
         }
+        if self.order.len() > MAX_RAM_CACHE_ENTRIES * 4 {
+            self.order
+                .retain(|(k, g)| self.entries.get(k).is_some_and(|(_, cur_g)| *cur_g == *g));
+        }
         self.total_bytes += asset.body.len();
-        self.order.push_back(path.clone());
-        self.entries.insert(path, asset);
+        self.order.push_back((path.clone(), gen));
+        self.entries.insert(path, (asset, gen));
     }
 }
 
@@ -188,6 +197,7 @@ impl GeekUiState {
             passcode: RwLock::new(passcode),
             handoffs: RwLock::new(HashMap::new()),
             disk_cache_dir: cache_dir,
+            disk_write_lock: std::sync::Mutex::new(()),
             disk_index: std::sync::Mutex::new(init_idx),
             ram_cache: tokio::sync::Mutex::new(RamAssetCache::default()),
             ws_throttle: tokio::sync::Mutex::new(crate::integrations::LoginThrottle::new()),
@@ -287,6 +297,7 @@ impl GeekUiState {
         if asset.body.len() > MAX_SINGLE_ASSET_BYTES {
             return None;
         }
+        let _write_guard = self.disk_write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let stem = Self::cache_stem(path);
         let bin_path = self.disk_cache_dir.join(format!("{stem}.bin"));
         let meta_path = self.disk_cache_dir.join(format!("{stem}.json"));
@@ -299,7 +310,7 @@ impl GeekUiState {
         }))
         .ok()?;
 
-        // O(1) in-memory quota accounting without per-write read_dir() filesystem scans
+        // Serialized O(1) in-memory quota accounting without per-write read_dir() scans or race windows
         let evict_stems: Vec<String> = {
             let mut idx = self.disk_index.lock().unwrap_or_else(|e| e.into_inner());
             idx.remove(&stem);
@@ -331,6 +342,8 @@ impl GeekUiState {
         if atomic_write_bytes_nosync(&bin_path, &asset.body, 0o644).is_err()
             || atomic_write_bytes_nosync(&meta_path, &meta, 0o644).is_err()
         {
+            let _ = std::fs::remove_file(&bin_path);
+            let _ = std::fs::remove_file(&meta_path);
             return None;
         }
         let mut idx = self.disk_index.lock().unwrap_or_else(|e| e.into_inner());
@@ -338,11 +351,17 @@ impl GeekUiState {
         Some(idx.len())
     }
 
-    pub async fn cache_put(self: &Arc<Self>, path: &str, ctype: &str, etag: &str, body: Vec<u8>) {
+    pub(crate) async fn cache_put(
+        self: &Arc<Self>,
+        path: &str,
+        ctype: &str,
+        etag: &str,
+        body: impl Into<Bytes>,
+    ) -> CachedAsset {
         let asset = CachedAsset {
             content_type: ctype.to_string(),
             etag: etag.to_string(),
-            body: Bytes::from(body),
+            body: body.into(),
             fetched_at: Instant::now(),
         };
         let st = Arc::clone(self);
@@ -351,7 +370,8 @@ impl GeekUiState {
         if let Ok(Some(cnt)) = tokio::task::spawn_blocking(move || st.disk_put_sync(&p, &a_c)).await {
             self.cached_count.store(cnt, Ordering::Relaxed);
         }
-        self.ram_cache.lock().await.insert(path.to_string(), asset);
+        self.ram_cache.lock().await.insert(path.to_string(), asset.clone());
+        asset
     }
 
     async fn touch_revalidated(&self, path: &str, asset: &mut CachedAsset) {

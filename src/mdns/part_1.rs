@@ -6,6 +6,7 @@ pub(super) fn read_dns_name(pkt: &[u8], mut off: usize) -> Option<(String, usize
     let mut out = String::with_capacity(48);
     let mut end_off: Option<usize> = None;
     let mut jumps = 0usize;
+    let mut max_ptr = usize::MAX;
 
     loop {
         if off >= pkt.len() || jumps > 16 {
@@ -23,9 +24,13 @@ pub(super) fn read_dns_name(pkt: &[u8], mut off: usize) -> Option<(String, usize
                 return None;
             }
             let ptr = (((b & 0x3F) as usize) << 8) | (pkt[off + 1] as usize);
+            if ptr >= off || ptr >= max_ptr {
+                return None;
+            }
             if end_off.is_none() {
                 end_off = Some(off + 2);
             }
+            max_ptr = ptr;
             off = ptr;
             jumps += 1;
             continue;
@@ -96,7 +101,9 @@ pub fn parse_mdns_packet(pkt: &[u8]) -> ParsedMdns {
         let ttl = u32::from_be_bytes([pkt[next + 4], pkt[next + 5], pkt[next + 6], pkt[next + 7]]);
         let rlen = u16::from_be_bytes([pkt[next + 8], pkt[next + 9]]) as usize;
         let rstart = next + 10;
-        let rend = rstart + rlen;
+        let Some(rend) = rstart.checked_add(rlen) else {
+            break;
+        };
         if rend > pkt.len() {
             break;
         }
