@@ -1,0 +1,207 @@
+use super::*;
+use crate::crypto::aes128_ccm_encrypt;
+
+#[test]
+fn mibeacon_ccm_and_seq_block_dedup() {
+    let key = *b"0123456789abcdef";
+    let mac = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+    let mut nonce = [0u8; 12];
+    nonce[0..6].copy_from_slice(&mac);
+    nonce[6..8].copy_from_slice(&0x038fu16.to_le_bytes());
+    nonce[8] = 7;
+    nonce[9..12].copy_from_slice(&[1, 0, 0]);
+    let pt = &[0x01, 0x10, 0x02, 0xfa, 0x00];
+    let (ct, tag) = aes128_ccm_encrypt(&key, &nonce, &[0x11], pt, 4).unwrap();
+    let mic4: [u8; 4] = tag.try_into().unwrap();
+    let dec = decrypt_mibeacon_payload(&key, &mac, 0x038f, 7, &[1, 0, 0], &ct, &mic4).unwrap();
+    assert_eq!(dec, pt);
+
+    let mut dedup = BoundedDedup::new(64, Duration::from_secs(60));
+    let now = Instant::now();
+    assert!(dedup.check_and_insert((1u32, 10u32, 0x0005u16), now));
+    assert!(!dedup.check_and_insert((1u32, 10u32, 0x0005u16), now));
+
+    let mut seqs = SeqAllocator::new(1);
+    let (_, p) = seqs.next();
+    assert!(p.is_none());
+    let frame = encode_miot_mesh_frame(2, 1, 1, 42);
+    assert_eq!(frame, [0x02, 0x01, 0x01, 0x00, 0x00, 0x00, 0x2a, 0x00]);
+}
+
+#[test]
+fn bounded_dedup_full_capacity_hit_before_eviction() {
+    let mut dedup = BoundedDedup::new(16, Duration::from_secs(60));
+    let now = Instant::now();
+    for i in 0u32..16 {
+        assert!(dedup.check_and_insert(i, now));
+    }
+    // Immediate repeat of oldest key while full must still be rejected as duplicate.
+    assert!(!dedup.check_and_insert(0, now));
+    // Genuinely new key evicts oldest (`0`), after which `0` is accepted again.
+    assert!(dedup.check_and_insert(16, now));
+    assert!(dedup.check_and_insert(0, now));
+}
+
+#[test]
+fn mesh_seq_store_boundaries_fail_closed_and_24bit_ceiling() {
+    let dir = std::env::temp_dir().join(format!("xh_seq_test_{}_{}", std::process::id(), 1));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mesh_seq.json");
+
+    {
+        let mut st = MeshSeqStore::open(path.clone(), 5);
+        let s0 = st.reserve(1).unwrap();
+        assert_eq!(s0, 1);
+        assert_eq!(st.persisted_end(), 1 + MESH_SEQ_BLOCK);
+
+        // Consume across MESH_SEQ_BLOCK boundary; persisted_end stays strictly ahead.
+        for _ in 0..(MESH_SEQ_BLOCK + 50) {
+            let s = st.reserve(1).unwrap();
+            assert!(s < st.persisted_end());
+        }
+        assert_eq!(st.next_seq(), 2 + MESH_SEQ_BLOCK + 50);
+        assert_eq!(st.persisted_end(), 1 + 2 * MESH_SEQ_BLOCK);
+    }
+
+    // Re-open after simulated restart: must never reuse < persisted_end (1 + 2 * MESH_SEQ_BLOCK).
+    {
+        let st2 = MeshSeqStore::open(path.clone(), 5);
+        assert_eq!(st2.next_seq(), 1 + 2 * MESH_SEQ_BLOCK);
+        assert_eq!(st2.iv_index(), 5);
+    }
+
+    // Write failure: parent path is an existing regular file so atomic_write_bytes fails.
+    let bad_parent = dir.join("not_a_dir");
+    std::fs::write(&bad_parent, b"blocker").unwrap();
+    let bad_path = bad_parent.join("mesh_seq.json");
+    let mut bad_st = MeshSeqStore::open(bad_path, 5);
+    assert!(bad_st.reserve(1).is_err());
+    assert_eq!(bad_st.next_seq(), 1);
+    assert_eq!(bad_st.persisted_end(), 1);
+
+    // 24-bit ceiling and IV advance reset.
+    let ceil_path = dir.join("ceil_seq.json");
+    std::fs::write(&ceil_path, format!(r#"{{"seq":{},"iv_index":5}}"#, MESH_SEQ_MAX - 1)).unwrap();
+    let mut cst = MeshSeqStore::open(ceil_path, 5);
+    assert_eq!(cst.reserve(2).unwrap(), MESH_SEQ_MAX - 1);
+    assert!(cst.reserve(1).is_err());
+    cst.sync_iv_index(6).unwrap();
+    assert_eq!(cst.iv_index(), 6);
+    assert_eq!(cst.reserve(1).unwrap(), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mesh_seq_store_corrupt_file_pauses_without_overwrite() {
+    let dir = std::env::temp_dir().join(format!("xh_seq_corrupt_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mesh_seq.json");
+
+    {
+        let mut st = MeshSeqStore::open(path.clone(), 5);
+        for _ in 0..(MESH_SEQ_BLOCK + 1) {
+            let _ = st.reserve(1).unwrap();
+        }
+        assert_eq!(st.persisted_end(), 1 + 2 * MESH_SEQ_BLOCK);
+    }
+
+    // Simulate corrupted seq file with same IV: store must pause WITHOUT overwriting or resetting to 1!
+    let corrupt_bytes = br#"{"seq":"corrupted"#;
+    std::fs::write(&path, corrupt_bytes).unwrap();
+    let mut st_bad = MeshSeqStore::open(path.clone(), 5);
+    assert!(st_bad.is_corrupted());
+    assert!(st_bad.reserve(1).is_err());
+    assert!(st_bad.sync_iv_index(6).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), corrupt_bytes);
+
+    // Recovering from a trusted floor persists a new block and resumes monotonically.
+    let floor = 1 + 2 * MESH_SEQ_BLOCK;
+    st_bad.recover_from_trusted_floor(floor, 5).unwrap();
+    assert!(!st_bad.is_corrupted());
+    assert_eq!(st_bad.reserve(1).unwrap(), floor);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn hot_toggle_ble_mesh_while_esphome_active() {
+    let dir = std::env::temp_dir().join(format!("xh_ble_hot_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut cfg = NativeConfig::default();
+    cfg.core.data_dir = dir.clone();
+    cfg.features = crate::config::FeatureFlags::minimal();
+    cfg.features.esphome_proxies = true;
+    cfg.features.ble_mesh = false;
+
+    let store = Arc::new(HubStore::open(&dir).unwrap());
+    let role = Arc::new(HubRoleState::new(ROLE_PRIMARY));
+    let link = UniHomeLinkHub::new();
+    let cfg_rw = Arc::new(RwLock::new(cfg));
+    let bus = Arc::new(MipsBus::new());
+    let stats = BleStats::new();
+    let mcb = MeshCommandBus::new();
+
+    let sup = crate::supervisor::Supervisor::new(CancellationToken::new());
+    let (c2, b2, s2, r2, l2, st2, m2) = (
+        Arc::clone(&cfg_rw),
+        Arc::clone(&bus),
+        Arc::clone(&store),
+        Arc::clone(&role),
+        Arc::clone(&link),
+        Arc::clone(&stats),
+        Arc::clone(&mcb),
+    );
+    sup.register_versioned(
+        "ble_gateway",
+        |f| f.ble_gateway || f.ble_mesh || f.esphome_proxies || f.host_ble,
+        features_bitmask,
+        move |tok| {
+            run_ble_engine(
+                Arc::clone(&c2),
+                Arc::clone(&b2),
+                Arc::clone(&s2),
+                Arc::clone(&r2),
+                Arc::clone(&l2),
+                Arc::clone(&st2),
+                Arc::clone(&m2),
+                tok,
+            )
+        },
+    )
+    .await;
+
+    let mut flags = cfg_rw.read().unwrap().features.clone();
+    sup.reconcile(&flags).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let r1 = bus
+        .call_rpc(
+            "local/ble/meshWrite",
+            br#"{"did":"demo","siid":2,"piid":1,"value":true}"#.to_vec(),
+            Duration::from_millis(500),
+        )
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&r1).contains("-4004"));
+
+    // Enable ble_mesh while esphome_proxies stays enabled: Supervisor must restart & reach -4001!
+    flags.ble_mesh = true;
+    cfg_rw.write().unwrap().features = flags.clone();
+    sup.reconcile(&flags).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let r2 = bus
+        .call_rpc(
+            "local/ble/meshWrite",
+            br#"{"did":"demo","siid":2,"piid":1,"value":true}"#.to_vec(),
+            Duration::from_millis(500),
+        )
+        .await
+        .unwrap();
+    let s_r2 = String::from_utf8_lossy(&r2);
+    assert!(s_r2.contains("-4001"), "expected -4001 after enabling ble_mesh, got {s_r2}");
+
+    sup.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

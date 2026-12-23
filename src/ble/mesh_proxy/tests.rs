@@ -1,0 +1,353 @@
+use super::*;
+use crate::crypto::aes128_cmac;
+use crate::ble::SeqAllocator;
+
+#[test]
+fn mesh_network_proxy_config_and_access_roundtrip() {
+    let netkey = *b"0123456789abcdef";
+    let appkey = *b"fedcba9876543210";
+    let keys = MeshKeySet::new(netkey, appkey, 0x0000_0005, 0x0001);
+
+    // Proxy Blacklist config
+    let proxy_chunks = build_proxy_blacklist_filter(&keys, 42, 23).unwrap();
+    assert_eq!(proxy_chunks.len(), 1);
+    let mut sar = ProxySarAssembler::default();
+    let (mtype, raw_cfg) = sar.feed(&proxy_chunks[0]).unwrap();
+    assert_eq!(mtype, PROXY_MSG_CONFIG);
+    let dec_cfg = decrypt_network_pdu(&keys, &raw_cfg, true).unwrap();
+    assert_eq!(dec_cfg.transport_pdu, &[PROXY_CFG_SET_FILTER_TYPE, PROXY_FILTER_BLACKLIST]);
+
+    // Xiaomi 0x038F Set + Decode (segmented if long + unsegmented)
+    let mut dec_state = MeshDecoderState::new(MeshKeySet::new(netkey, appkey, 0x0000_0005, 0x0022));
+    let mut seqs = SeqAllocator::new(100);
+    let set_pdu = encode_xiaomi_set(2, 1, &Value::Bool(true), 7, true).unwrap();
+    assert_eq!(&set_pdu[..5], &[0xC3, 0x8F, 0x03, 2, 1]);
+    let chunks = build_access_tx_chunks(&keys, 0x0022, &set_pdu, &mut seqs, 7, 23).unwrap();
+    assert!(!chunks.is_empty());
+
+    // Simulate status notification from node 0x0022 -> decrypt in dec_state
+    let status_access = vec![0xC5, 0x8F, 0x03, 2, 1, 1, 0, 0, 0, 7, 1];
+    let mut node_seqs = SeqAllocator::new(10);
+    let node_keys = MeshKeySet::new(netkey, appkey, 0x0000_0005, 0x0022);
+    let rx_chunks = build_access_tx_chunks(&node_keys, 0x0001, &status_access, &mut node_seqs, 5, 20).unwrap();
+    let mut events = Vec::new();
+    for c in &rx_chunks {
+        events.extend(dec_state.ingest_proxy_chunk(c));
+    }
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].src, 0x0022);
+    assert_eq!(events[0].props[0].0, 2);
+    assert_eq!(events[0].props[0].1, 1);
+    assert_eq!(events[0].props[0].2, MeshValue::Bool(true));
+
+    // SIG OnOff / Lightness / CTL roundtrip decode
+    let ev_onoff = decode_access_pdu(0x0033, &[0x82, 0x04, 1]).unwrap();
+    assert_eq!(ev_onoff.props[0], (2, 1, MeshValue::Bool(true)));
+    let ev_ctl = decode_access_pdu(0x0033, &[0x82, 0x60, 0xFF, 0x7F, 0xA0, 0x0F]).unwrap();
+    assert_eq!(ev_ctl.props[0].0, 2);
+    assert_eq!(ev_ctl.props[1], (2, 3, MeshValue::Int(4000)));
+}
+
+#[test]
+fn mesh_secure_beacon_iv_update_and_segmentation() {
+    let netkey = *b"0123456789abcdef";
+    let appkey = *b"fedcba9876543210";
+    let mut keys = MeshKeySet::new(netkey, appkey, 10, 0x0001);
+
+    let mut beacon = vec![0x01u8, 0x00];
+    beacon.extend_from_slice(&keys.network_id);
+    beacon.extend_from_slice(&12u32.to_be_bytes());
+    let auth = aes128_cmac(&keys.beacon_key, &beacon[1..14]);
+    beacon.extend_from_slice(&auth[..8]);
+    assert_eq!(keys.verify_and_apply_beacon(&beacon), Some(12));
+    assert_eq!(keys.iv_index, 12);
+
+    // Long segmented access message (> 15B encrypted)
+    let mut rx_state = MeshDecoderState::new(MeshKeySet::new(netkey, appkey, 12, 0x0001));
+    let sender_keys = MeshKeySet::new(netkey, appkey, 12, 0x0044);
+    let mut seqs = SeqAllocator::new(1);
+    let long_status = vec![0xC5, 0x8F, 0x03, 3, 2, 0x2A, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let sar_chunks = build_access_tx_chunks(&sender_keys, 0x0001, &long_status, &mut seqs, 7, 23).unwrap();
+    assert!(sar_chunks.len() >= 2);
+    let mut out = Vec::new();
+    for c in &sar_chunks {
+        out.extend(rx_state.ingest_proxy_chunk(c));
+    }
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].src, 0x0044);
+}
+
+#[tokio::test]
+async fn send_sar_chunks_rejects_partial_failure() {
+    let pkts = vec![vec![1, 2], vec![3, 4], vec![5, 6]];
+    let mut calls = 0usize;
+    let res = send_sar_chunks(&pkts, |_pkt| {
+        calls += 1;
+        let cur = calls;
+        async move {
+            if cur == 2 {
+                bail!("simulated GATT write error");
+            }
+            Ok(())
+        }
+    })
+    .await;
+    assert!(res.is_err());
+    assert_eq!(calls, 2);
+
+    let ok_res = send_sar_chunks(&pkts, |_pkt| async { Ok(()) }).await;
+    assert_eq!(ok_res.unwrap(), 3);
+}
+
+#[tokio::test]
+async fn expired_mesh_command_dropped_and_non_numeric_set_rejected() {
+    // Unsupported string value must return Err instead of silently encoding 0.
+    assert!(encode_xiaomi_set(2, 1, &json!("fixture"), 42, true).is_err());
+
+    // Saturated queue + caller timeout must mark envelope expired so late dequeue drops it.
+    let bus = MeshCommandBus::new();
+    let (tx, mut rx) = mpsc::channel(1);
+    bus.attach(Some(tx));
+    // Occupy channel with 1 message.
+    let b1 = Arc::clone(&bus);
+    tokio::spawn(async move {
+        let _ = b1
+            .dispatch_with_timeout(
+                MeshOp::Get { did: "d1".into(), siid: 2, piid: 1 },
+                Duration::from_millis(200),
+            )
+            .await;
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let res = bus
+        .dispatch_with_timeout(
+            MeshOp::Get { did: "d2".into(), siid: 2, piid: 1 },
+            Duration::from_millis(25),
+        )
+        .await;
+    assert!(res.is_err());
+
+    // Drain channel; if first/second arrives after expiry, remaining queued expired command is marked expired.
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    let first = rx.recv().await.unwrap();
+    assert!(first.is_expired());
+}
+
+#[tokio::test]
+async fn mesh_adv_0x2a_and_0x2b_publish_state_and_advance_iv() {
+    let dir = std::env::temp_dir().join(format!("xh_mesh_adv_pub_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = Arc::new(HubStore::open(&dir).unwrap());
+    let netkey_hex = "30313233343536373839616263646566";
+    let appkey_hex = "66656463626139383736353433323130";
+    let okeys_json = json!({
+        "mesh_netkey": netkey_hex,
+        "mesh_appkey": appkey_hex,
+        "mesh_iv_index": 10,
+        "mesh_devices": [{
+            "did": "mesh_lamp_1",
+            "mac": "AA:BB:CC:DD:EE:22",
+            "pri_address": 34,
+            "sig": false
+        }]
+    });
+    std::fs::create_dir_all(dir.join("local")).unwrap();
+    std::fs::write(dir.join("local/offline-keys.json"), okeys_json.to_string()).unwrap();
+
+    let bus = Arc::new(MipsBus::new());
+    let mut iot_rx = bus.subscribe("local/appMsg/notify/iot/#");
+    let role = Arc::new(HubRoleState::new(ROLE_PRIMARY));
+    let link_hub = UniHomeLinkHub::new();
+    let ble_stats = BleStats::new();
+    let pool = EsphomeProxyPool::new();
+    let mesh_bus = MeshCommandBus::new();
+    let (adv_tx, adv_rx) = mpsc::channel(16);
+    let tok = CancellationToken::new();
+
+    let mgr = tokio::spawn({
+        let d = dir.clone();
+        let b = Arc::clone(&bus);
+        let s = Arc::clone(&store);
+        let r = Arc::clone(&role);
+        let lh = Arc::clone(&link_hub);
+        let bs = Arc::clone(&ble_stats);
+        let pl = Arc::clone(&pool);
+        let mb = Arc::clone(&mesh_bus);
+        let t = tok.clone();
+        async move {
+            run_mesh_proxy_manager(
+                d,
+                b,
+                s,
+                r,
+                lh,
+                bs,
+                pl,
+                mb,
+                adv_rx,
+                "auto".into(),
+                -85,
+                30,
+                String::new(),
+                false,
+                t,
+            )
+            .await;
+        }
+    });
+
+    let netkey = *b"0123456789abcdef";
+    let appkey = *b"fedcba9876543210";
+    let keys10 = MeshKeySet::new(netkey, appkey, 10, 0x0001);
+
+    // 1. Feed AD 0x2B Secure Network Beacon advancing IV index 10 -> 12
+    let mut beacon = vec![0x01u8, 0x00];
+    beacon.extend_from_slice(&keys10.network_id);
+    beacon.extend_from_slice(&12u32.to_be_bytes());
+    let auth = aes128_cmac(&keys10.beacon_key, &beacon[1..14]);
+    beacon.extend_from_slice(&auth[..8]);
+    adv_tx
+        .send(MeshAdvCandidate {
+            mac: "AA:BB:CC:DD:EE:22".into(),
+            rssi: -52,
+            local_name: String::new(),
+            svc_data_16: vec![(AD_UUID_MESH_BEACON, beacon)],
+            seen_at: Instant::now(),
+        })
+        .await
+        .unwrap();
+
+    let seq_path = dir.join("local/mesh_seq.json");
+    let saved_seq: Value = {
+        let mut found = None;
+        for _ in 0..100 {
+            if let Ok(raw) = std::fs::read_to_string(&seq_path) {
+                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                    if val["iv_index"] == 12 {
+                        found = Some(val);
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        found.expect("local/mesh_seq.json should advance iv_index to 12")
+    };
+    assert_eq!(saved_seq["iv_index"], 12);
+
+    // 2. Feed AD 0x2A encrypted Mesh Network PDU from node 0x0022 (siid=2, piid=1, val=true)
+    let node_keys12 = MeshKeySet::new(netkey, appkey, 12, 0x0022);
+    let status_access = vec![0xC5, 0x8F, 0x03, 2, 1, 1, 0, 0, 0, 7, 1];
+    let enc_acc = encrypt_access_payload(&appkey, 12, 55, 0x0022, 0x0001, &status_access, 0).unwrap();
+    let mut lt = vec![0x40 | (node_keys12.aid & 0x3F)];
+    lt.extend_from_slice(&enc_acc);
+    let raw_net = encrypt_network_pdu(&node_keys12, false, 5, 55, 0x0022, 0x0001, &lt, false).unwrap();
+
+    adv_tx
+        .send(MeshAdvCandidate {
+            mac: String::new(),
+            rssi: -50,
+            local_name: String::new(),
+            svc_data_16: vec![(AD_UUID_MESH_MESSAGE, raw_net)],
+            seen_at: Instant::now(),
+        })
+        .await
+        .unwrap();
+
+    let bus_msg = tokio::time::timeout(Duration::from_secs(2), iot_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&*bus_msg.topic, "local/appMsg/notify/iot/mesh_lamp_1");
+    let ev_json: Value = serde_json::from_slice(&bus_msg.payload).unwrap();
+    assert_eq!(ev_json["siid"], 2);
+    assert_eq!(ev_json["piid"], 1);
+    assert_eq!(ev_json["value"], true);
+
+    let snap = link_hub.snapshot_devices_json();
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap[0]["did"], "mesh_lamp_1");
+    assert_eq!(snap[0]["props"]["2.1"], true);
+    assert!(ble_stats.mesh_rx_pdus.load(Ordering::Relaxed) >= 1);
+    assert!(ble_stats.mesh_events_sent.load(Ordering::Relaxed) >= 1);
+
+    tok.cancel();
+    let _ = mgr.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn device_index_skips_zero_unicast_blt_and_wifi_overrides() {
+    let dir = std::env::temp_dir().join(format!("xh_mesh_idx_filter_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("local")).unwrap();
+    let okeys_json = json!({
+        "mesh_devices": [
+            { "did": "mesh_ok", "mac": "AA:BB:CC:00:00:01", "pri_address": 16, "model": "lemesh.light.wy0c15" },
+            { "did": "mesh_zero", "mac": "AA:BB:CC:00:00:02", "pri_address": 0, "model": "lemesh.light.wy0c15" },
+            { "did": "blt.3.skip", "mac": "AA:BB:CC:00:00:03", "pri_address": 17, "model": "miaomiaoce.sensor_ht.t2" },
+            { "did": "wifi_1", "mac": "AA:BB:CC:00:00:04", "pri_address": 18, "model": "jdjz.light.grf2" },
+            { "did": "wifi_2", "mac": "AA:BB:CC:00:00:05", "pri_address": 19, "model": "xiaomi.light.lamp34" }
+        ]
+    });
+    std::fs::write(dir.join("local/offline-keys.json"), okeys_json.to_string()).unwrap();
+    let store = HubStore::open(&dir).unwrap();
+    let idx = MeshDeviceIndex::load(&store);
+    assert_eq!(idx.by_did.len(), 1);
+    assert!(idx.by_did.contains_key("mesh_ok"));
+    assert!(!idx.by_did.contains_key("mesh_zero"));
+    assert!(!idx.by_did.contains_key("blt.3.skip"));
+    assert!(!idx.by_did.contains_key("wifi_1"));
+    assert!(!idx.by_did.contains_key("wifi_2"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sig_tx_lightness_ctl_rgb_and_multi_element_routing() {
+    let sw3 = MeshDeviceEntry {
+        did: "sw3".into(),
+        unicast: 0x0030,
+        ele_num: 3,
+        mac: "AA:BB:CC:00:00:10".into(),
+        use_sig: true,
+        model: "isa.switch.kg03hl".into(),
+        category: "switch".into(),
+    };
+    // Key 1 -> 0x0030, Key 2 -> 0x0031, Key 3 -> 0x0032
+    let (dst1, pdu1) = encode_mesh_set_for_entry(Some(&sw3), 2, 1, &json!(true), 5, true, 0).unwrap();
+    assert_eq!((dst1, pdu1), (0x0030, vec![0x82, 0x02, 1, 5]));
+    let (dst2, pdu2) = encode_mesh_set_for_entry(Some(&sw3), 3, 1, &json!(false), 6, true, 0).unwrap();
+    assert_eq!((dst2, pdu2), (0x0031, vec![0x82, 0x02, 0, 6]));
+    let (dst3, pdu3) = encode_mesh_set_for_entry(Some(&sw3), 4, 1, &json!(1), 7, false, 0).unwrap();
+    assert_eq!((dst3, pdu3), (0x0032, vec![0x82, 0x03, 1, 7]));
+
+    // Standard 16-bit SIG light vs wy0* 0..100 percentage SIG light
+    let std_light = MeshDeviceEntry {
+        did: "lamp_std".into(),
+        unicast: 0x0040,
+        ele_num: 2,
+        mac: "AA:BB:CC:00:00:20".into(),
+        use_sig: true,
+        model: "yeelink.light.mbulb3".into(),
+        category: "cct_light".into(),
+    };
+    let (dst_l, pdu_l) = encode_mesh_set_for_entry(Some(&std_light), 2, 2, &json!(100), 8, true, 0).unwrap();
+    assert_eq!((dst_l, pdu_l), (0x0040, vec![0x82, 0x4C, 0xFF, 0xFF, 8]));
+
+    // Learned secondary element (+1) for CTL Temp 0x8264
+    let (dst_ct, pdu_ct) = encode_mesh_set_for_entry(Some(&std_light), 2, 3, &json!(4000), 9, true, 1).unwrap();
+    assert_eq!((dst_ct, pdu_ct), (0x0041, vec![0x82, 0x64, 0xA0, 0x0F, 0, 0, 9]));
+
+    let wy_light = MeshDeviceEntry {
+        did: "lamp_wy".into(),
+        unicast: 0x0050,
+        ele_num: 1,
+        mac: "AA:BB:CC:00:00:30".into(),
+        use_sig: true,
+        model: "lemesh.light.wy0c15".into(),
+        category: "light".into(),
+    };
+    let (dst_wy, pdu_wy) = encode_mesh_set_for_entry(Some(&wy_light), 2, 2, &json!(42), 10, true, 0).unwrap();
+    assert_eq!((dst_wy, pdu_wy), (0x0050, vec![0x82, 0x4C, 42, 0, 10]));
+}

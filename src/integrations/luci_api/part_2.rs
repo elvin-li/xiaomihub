@@ -1,0 +1,428 @@
+#![allow(unused_imports)]
+use super::*;
+
+
+pub(super) async fn handle_save_ha_bridge(
+    cfg: &Arc<RwLock<NativeConfig>>,
+    config_path: &Path,
+    supervisor: &Arc<Supervisor>,
+    ha_stats: &Arc<HaMqttStats>,
+    body: &Map<String, Value>,
+) -> Response<Full<Bytes>> {
+    let enabled = opt_bool(body, "enabled", false);
+    let host = opt_str(body, "host");
+    let port = opt_i64(body, "port", 1883);
+    let username = opt_str(body, "username");
+    let password_in = opt_str(body, "password");
+    let tls = opt_bool(body, "tls", false);
+    let disc = opt_str(body, "discovery_prefix");
+    let disc = if disc.is_empty() { "homeassistant".to_string() } else { disc };
+    let topic = opt_str(body, "topic_prefix");
+    let topic = if topic.is_empty() { "xiaomihub".to_string() } else { topic };
+
+    if enabled && host.is_empty() {
+        return json_resp_val(
+            StatusCode::BAD_REQUEST,
+            &json!({"code": 400, "error": "MQTT Broker host is required"}),
+        );
+    }
+    if !(1..=65535).contains(&port) {
+        return json_resp_val(
+            StatusCode::BAD_REQUEST,
+            &json!({"code": 400, "error": "invalid MQTT port"}),
+        );
+    }
+
+    let data_dir = cfg.read().unwrap_or_else(|e| e.into_inner()).core.data_dir.clone();
+    let ha_path = data_dir.join("local/ha-bridge.json");
+    let (host_c, username_c, disc_c) = (host.clone(), username.clone(), disc.clone());
+    let pw_res = tokio::task::spawn_blocking(move || -> Result<String, Box<Response<Full<Bytes>>>> {
+        let mut stored = read_json_object(&ha_path);
+        let password = if !password_in.is_empty() {
+            password_in
+        } else {
+            opt_str(&stored, "password")
+        };
+
+        stored.insert("enabled".into(), Value::Bool(enabled));
+        stored.insert("host".into(), Value::String(host_c));
+        stored.insert("port".into(), Value::Number(port.into()));
+        stored.insert("username".into(), Value::String(username_c));
+        stored.insert("password".into(), Value::String(password.clone()));
+        stored.insert("tls".into(), Value::Bool(tls));
+        stored.insert("discovery_prefix".into(), Value::String(disc_c));
+        stored.insert("topic_prefix".into(), Value::String(topic));
+
+        if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(stored)) {
+            if let Err(e) = atomic_write_bytes(&ha_path, &bytes, 0o600) {
+                return Err(Box::new(json_resp_val(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &json!({"code": 503, "error": format!("write ha-bridge.json failed: {e}")}),
+                )));
+            }
+        }
+        Ok(password)
+    })
+    .await;
+    let password = match pw_res {
+        Ok(Ok(p)) => p,
+        Ok(Err(resp)) => return *resp,
+        Err(e) => {
+            return json_resp_val(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"code": 500, "error": e.to_string()}),
+            );
+        }
+    };
+
+    let (was_enabled, flags, snap_cfg) = {
+        let mut g = cfg.write().unwrap_or_else(|e| e.into_inner());
+        let was_enabled = g.features.ha_mqtt;
+        g.features.ha_mqtt = enabled;
+        if !host.is_empty() {
+            g.ha_mqtt.broker_host = host;
+        }
+        g.ha_mqtt.broker_port = port as u16;
+        g.ha_mqtt.username = username;
+        if !password.is_empty() {
+            g.ha_mqtt.password = password;
+        }
+        g.ha_mqtt.discovery_prefix = disc;
+        (was_enabled, g.features.clone(), g.clone())
+    };
+    let cp = config_path.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || snap_cfg.save_atomic(&cp)).await;
+    supervisor.reconcile(&flags).await;
+    if was_enabled && enabled {
+        supervisor.restart("ha_mqtt").await;
+    }
+    let (c, h) = (Arc::clone(cfg), Arc::clone(ha_stats));
+    let state = tokio::task::spawn_blocking(move || build_ha_bridge_state(&c, &h))
+        .await
+        .unwrap_or_default();
+    json_resp_val(StatusCode::OK, &state)
+}
+
+pub(super) async fn handle_ha_mesh_cmd(
+    mesh_cmd_bus: &Arc<MeshCommandBus>,
+    body: &Map<String, Value>,
+) -> Response<Full<Bytes>> {
+    let did = opt_str(body, "did");
+    if did.is_empty() {
+        return json_resp_val(StatusCode::BAD_REQUEST, &json!({"code": 400, "error": "did required"}));
+    }
+    let siid = opt_i64(body, "siid", 2).clamp(1, 255) as u8;
+    let op = if body.contains_key("aiid") {
+        let aiid = opt_i64(body, "aiid", 1).clamp(1, 255) as u8;
+        let ins = body.get("in").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        MeshOp::Action { did, siid, aiid, in_params: ins }
+    } else if let Some(val) = body.get("value") {
+        let piid = opt_i64(body, "piid", 1).clamp(1, 255) as u8;
+        MeshOp::Set { did, siid, piid, value: val.clone(), ack: true }
+    } else if let Some(on_v) = body.get("on") {
+        let on_b = on_v.as_bool().unwrap_or(false);
+        MeshOp::Set { did, siid, piid: 1, value: Value::Bool(on_b), ack: true }
+    } else {
+        let piid = opt_i64(body, "piid", 1).clamp(1, 255) as u8;
+        MeshOp::Get { did, siid, piid }
+    };
+    match mesh_cmd_bus.dispatch(op).await {
+        Ok(()) => json_resp_val(StatusCode::OK, &json!({"code": 0, "ok": true})),
+        Err(e) => json_resp_val(StatusCode::SERVICE_UNAVAILABLE, &json!({"code": 503, "error": e.to_string()})),
+    }
+}
+
+pub(super) async fn handle_save_unihome_link(
+    cfg: &Arc<RwLock<NativeConfig>>,
+    config_path: &Path,
+    supervisor: &Arc<Supervisor>,
+    link_hub: &Arc<UniHomeLinkHub>,
+    body: &Map<String, Value>,
+) -> Response<Full<Bytes>> {
+    let enabled = opt_bool(body, "enabled", true);
+    let host = {
+        let h = opt_str(body, "host");
+        if h.is_empty() { "0.0.0.0".to_string() } else { h }
+    };
+    let tcp_port = opt_i64(body, "tcp_port", 18089);
+    let sock = opt_str(body, "socket_path");
+    let key_in = opt_str(body, "key");
+    let clear_key = opt_bool(body, "clear_key", false);
+    let req_unix = opt_bool(body, "require_auth_on_unix", false);
+
+    if !(0..=65535).contains(&tcp_port) || sock.len() > 103 || host.parse::<std::net::IpAddr>().is_err() {
+        return json_resp_val(
+            StatusCode::BAD_REQUEST,
+            &json!({"code": 400, "error": "invalid host, tcp_port, or socket_path"}),
+        );
+    }
+
+    let data_dir = cfg.read().unwrap_or_else(|e| e.into_inner()).core.data_dir.clone();
+    let link_path = data_dir.join("local/unihome-link.json");
+    let host_c = host.clone();
+    let sock_c = sock.clone();
+    let key_res = tokio::task::spawn_blocking(move || -> Result<String, Box<Response<Full<Bytes>>>> {
+        let mut stored = read_json_object(&link_path);
+        let key = if clear_key {
+            String::new()
+        } else if !key_in.is_empty() {
+            key_in
+        } else {
+            opt_str(&stored, "key")
+        };
+
+        let effective_host = if key.is_empty() && !host_c.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false) {
+            "127.0.0.1".to_string()
+        } else {
+            host_c
+        };
+        stored.insert("enabled".into(), Value::Bool(enabled));
+        stored.insert("host".into(), Value::String(effective_host));
+        stored.insert("tcp_port".into(), Value::Number(tcp_port.into()));
+        stored.insert("socket_path".into(), Value::String(sock_c));
+        stored.insert("key".into(), Value::String(key.clone()));
+        stored.insert("clear_key".into(), Value::Bool(clear_key && key.is_empty()));
+        stored.insert("require_auth_on_unix".into(), Value::Bool(req_unix));
+        if !stored.contains_key("server_name") {
+            stored.insert("server_name".into(), Value::String("xiaomihub".into()));
+        }
+
+        if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(stored)) {
+            if let Err(e) = atomic_write_bytes(&link_path, &bytes, 0o600) {
+                return Err(Box::new(json_resp_val(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &json!({"code": 503, "error": format!("write unihome-link.json failed: {e}")}),
+                )));
+            }
+        }
+        Ok(key)
+    })
+    .await;
+    let key = match key_res {
+        Ok(Ok(k)) => k,
+        Ok(Err(resp)) => return *resp,
+        Err(e) => {
+            return json_resp_val(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"code": 500, "error": e.to_string()}),
+            );
+        }
+    };
+
+    let (was_enabled, flags, snap_cfg) = {
+        let mut g = cfg.write().unwrap_or_else(|e| e.into_inner());
+        let was_enabled = g.features.unihome_link;
+        g.features.unihome_link = enabled;
+        g.ports.unihome_link_tcp = tcp_port as u16;
+        g.ports.unihome_link_sock = PathBuf::from(sock);
+        g.unihome_link.host = if key.is_empty() && !host.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false) {
+            "127.0.0.1".to_string()
+        } else {
+            host
+        };
+        g.unihome_link.key = key;
+        g.unihome_link.require_auth_on_unix = req_unix;
+        (was_enabled, g.features.clone(), g.clone())
+    };
+    let cp = config_path.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || snap_cfg.save_atomic(&cp)).await;
+    supervisor.reconcile(&flags).await;
+    if was_enabled && enabled {
+        supervisor.restart("unihome_link").await;
+    }
+    let (c, l) = (Arc::clone(cfg), Arc::clone(link_hub));
+    let state = tokio::task::spawn_blocking(move || build_unihome_link_state(&c, &l))
+        .await
+        .unwrap_or_default();
+    json_resp_val(StatusCode::OK, &state)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn handle_save_offline_keys(
+    cfg: &Arc<RwLock<NativeConfig>>,
+    config_path: &Path,
+    supervisor: &Arc<Supervisor>,
+    store: &Arc<HubStore>,
+    link_hub: &Arc<UniHomeLinkHub>,
+    role_state: &Arc<HubRoleState>,
+    ble_stats: &Arc<BleStats>,
+    geek_state: &Arc<GeekUiState>,
+    body: &Map<String, Value>,
+) -> Response<Full<Bytes>> {
+    let data_dir = cfg.read().unwrap_or_else(|e| e.into_inner()).core.data_dir.clone();
+    let body_c = body.clone();
+    let st_c = Arc::clone(store);
+    let lh_c = Arc::clone(link_hub);
+    let rs_c = Arc::clone(role_state);
+    let bs_c = Arc::clone(ble_stats);
+    let io_res = tokio::task::spawn_blocking(move || -> Result<bool, Box<Response<Full<Bytes>>>> {
+        let ble_path = data_dir.join("local/ble-gateway.json");
+        let mut stored = read_json_object(&ble_path);
+        for k in ["offline_mode", "offline_standalone_primary", "geek_auto_login"] {
+            if body_c.contains_key(k) {
+                stored.insert(k.into(), Value::Bool(opt_bool(&body_c, k, false)));
+            }
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(stored)) {
+            let _ = atomic_write_bytes(&ble_path, &bytes, 0o600);
+        }
+
+        let mut keys_mutated = false;
+        if opt_bool(&body_c, "clear_keys", false) {
+            let empty = OfflineKeys::default();
+            let _ = st_c.save_offline_keys(&empty);
+            bs_c.authed_devices.store(0, Ordering::Relaxed);
+            bs_c.mesh_dev_count.store(0, Ordering::Relaxed);
+            bs_c.mesh_keys_ready.store(false, Ordering::Relaxed);
+            keys_mutated = true;
+        } else {
+            let net = opt_str(&body_c, "net_key");
+            let app = opt_str(&body_c, "app_key");
+            let imp = opt_str(&body_c, "import_json");
+            if !net.is_empty() || !app.is_empty() || !imp.is_empty() {
+                let mut okeys = st_c.load_offline_keys().unwrap_or_default();
+                if !net.is_empty() {
+                    okeys.mesh_netkey = net;
+                }
+                if !app.is_empty() {
+                    okeys.mesh_appkey = app;
+                }
+                if !imp.is_empty() {
+                    if let Ok(parsed) = serde_json::from_str::<OfflineKeys>(&imp) {
+                        if !parsed.ble_devices.is_empty() {
+                            okeys.ble_devices = parsed.ble_devices;
+                        }
+                        if !parsed.legacy_devices.is_empty() {
+                            okeys.legacy_devices = parsed.legacy_devices;
+                        }
+                        if !parsed.ble_prods.is_empty() {
+                            okeys.ble_prods = parsed.ble_prods;
+                        }
+                        if !parsed.catalog.is_empty() {
+                            okeys.catalog.extend(parsed.catalog);
+                        }
+                        if !parsed.mesh_ctl.is_empty() {
+                            for (k, v) in parsed.mesh_ctl {
+                                okeys.mesh_ctl.insert(k, v);
+                            }
+                        }
+                        if !parsed.mesh_devices.is_empty() {
+                            okeys.mesh_devices = parsed.mesh_devices;
+                        }
+                        if !parsed.mesh_rules.is_empty() {
+                            okeys.mesh_rules = parsed.mesh_rules;
+                        }
+                        if !parsed.mesh_netkey.is_empty() {
+                            okeys.mesh_netkey = parsed.mesh_netkey;
+                        }
+                        if !parsed.mesh_appkey.is_empty() {
+                            okeys.mesh_appkey = parsed.mesh_appkey;
+                        }
+                        if parsed.mesh_iv_index > okeys.mesh_iv_index {
+                            okeys.mesh_iv_index = parsed.mesh_iv_index;
+                        }
+                    } else {
+                        return Err(Box::new(json_resp_val(
+                            StatusCode::BAD_REQUEST,
+                            &json!({"code": 400, "error": "invalid import_json: expected JSON matching OfflineKeys schema"}),
+                        )));
+                    }
+                }
+                if let Err(e) = st_c.save_offline_keys(&okeys) {
+                    return Err(Box::new(json_resp_val(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        &json!({"code": 503, "error": format!("save offline keys failed: {e}")}),
+                    )));
+                }
+                lh_c.seed_from_store(&st_c, &rs_c);
+                bs_c.authed_devices
+                    .store(okeys.all_ble_devices().count(), Ordering::Relaxed);
+                bs_c.mesh_dev_count
+                    .store(okeys.mesh_devices.len(), Ordering::Relaxed);
+                bs_c.mesh_keys_ready.store(
+                    !okeys.mesh_netkey.is_empty() && !okeys.mesh_appkey.is_empty(),
+                    Ordering::Relaxed,
+                );
+                keys_mutated = true;
+            }
+        }
+        Ok(keys_mutated)
+    })
+    .await;
+    let keys_mutated = match io_res {
+        Ok(Ok(m)) => m,
+        Ok(Err(resp)) => return *resp,
+        Err(e) => {
+            return json_resp_val(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"code": 500, "error": e.to_string()}),
+            );
+        }
+    };
+
+    let (offline_changed, old_cloud_ot, flags, snap_cfg) = {
+        let mut g = cfg.write().unwrap_or_else(|e| e.into_inner());
+        let old_offline = g.core.offline_floor;
+        let old_cloud_ot = g.features.cloud_ot;
+        if body.contains_key("offline_mode") {
+            let om = opt_bool(body, "offline_mode", false);
+            g.core.offline_floor = om;
+            g.features.cloud_ot = !om;
+        }
+        (g.core.offline_floor != old_offline, old_cloud_ot, g.features.clone(), g.clone())
+    };
+    let cp = config_path.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || snap_cfg.save_atomic(&cp)).await;
+    supervisor.reconcile(&flags).await;
+    if offline_changed {
+        for m in ["secondary", "mdns_discovery", "ha_mqtt"] {
+            supervisor.restart(m).await;
+        }
+        if old_cloud_ot && flags.cloud_ot {
+            supervisor.restart("cloud_ot").await;
+        }
+    }
+    if keys_mutated {
+        supervisor.restart("ble_gateway").await;
+    }
+    let (c, s, g) = (Arc::clone(cfg), Arc::clone(store), Arc::clone(geek_state));
+    let state = tokio::task::spawn_blocking(move || build_offline_keys_state(&c, &s, &g))
+        .await
+        .unwrap_or_default();
+    json_resp_val(StatusCode::OK, &state)
+}
+
+pub(super) async fn handle_geek_passcode(
+    cfg: &Arc<RwLock<NativeConfig>>,
+    role_state: &Arc<HubRoleState>,
+    geek_state: &Arc<GeekUiState>,
+) -> Response<Full<Bytes>> {
+    let (c, r, gs) = (Arc::clone(cfg), Arc::clone(role_state), Arc::clone(geek_state));
+    let res = tokio::task::spawn_blocking(move || {
+        let g = c.read().unwrap_or_else(|e| e.into_inner());
+        let ble_obj = read_json_object(&g.core.data_dir.join("local/ble-gateway.json"));
+        let auto_login = opt_bool(&ble_obj, "geek_auto_login", false);
+        if r.get() == ROLE_PRIMARY || auto_login {
+            let url = format!("http://{}:{}/", g.effective_lan_ip(), g.ports.geek_ui);
+            let handoff = gs.issue_handoff();
+            let handoff_url = format!("{url}?xh_handoff={handoff}");
+            (
+                StatusCode::OK,
+                json!({"code": 0, "passcode": gs.passcode(), "url": url, "handoff_url": handoff_url}),
+            )
+        } else {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"code": 503, "error": "当前为备中枢模式，极客版连接码仅在主中枢或启用免码时可用"}),
+            )
+        }
+    })
+    .await;
+    match res {
+        Ok((code, val)) => json_resp_val(code, &val),
+        Err(e) => json_resp_val(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({"code": 500, "error": e.to_string()}),
+        ),
+    }
+}

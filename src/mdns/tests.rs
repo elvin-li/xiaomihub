@@ -1,0 +1,164 @@
+use super::*;
+
+#[test]
+fn failover_tracker_ignores_pending_and_promotes_after_threshold() {
+    let mut tr = FailoverTracker::new(2);
+    assert!(!tr.record(ProbeState::Failed));
+    assert!(!tr.record(ProbeState::Pending));
+    assert!(tr.record(ProbeState::Failed));
+    assert!(!tr.record(ProbeState::Healthy));
+}
+
+#[test]
+fn live_23byte_profile_and_udp_beacon_match_xiaomi_wire() {
+    let mid = compute_mid("1000000001", "200000000001");
+    let pri = CentralProfile {
+        ver: 1,
+        online: 1,
+        bit0: 0,
+        did: 200000001,
+        mid,
+        priority: [192, 0, 0],
+        role: ROLE_PRIMARY,
+        link_type: 0,
+        signed_b21: 0,
+        flags_b22: 2,
+    };
+    let b64 = pri.to_b64();
+    let raw = base64::engine::general_purpose::STANDARD.decode(&b64).unwrap();
+    assert_eq!(raw.len(), 23);
+    assert_eq!(raw[0], 0x14);
+    let p = CentralProfile::from_b64(&b64).unwrap();
+    assert_eq!(p.ver, 1);
+    assert_eq!(p.online, 1);
+    assert_eq!(p.did, 200000001);
+    assert_eq!(hex::encode(p.mid), "98884de7ec5a902e");
+    assert_eq!(p.priority, [192, 0, 0]);
+    assert_eq!(p.role, ROLE_PRIMARY);
+    assert_eq!(p.to_b64(), b64);
+
+    let pkt = pack_ot_beacon(&p, 18883);
+    assert_eq!(pkt.len(), 32);
+    let (p2, port) = parse_ot_beacon(&pkt).unwrap();
+    assert_eq!(p2, p);
+    assert_eq!(port, 18883);
+
+    let sec = CentralProfile {
+        did: 200000002,
+        mid: p.mid,
+        priority: [160, 0, 0],
+        role: ROLE_SECONDARY,
+        ..Default::default()
+    };
+    assert_eq!(compare_profiles(&p, &sec), std::cmp::Ordering::Greater);
+}
+
+#[test]
+fn linux_mdns_announce_parse_and_goodbye_roundtrip() {
+    let prof = CentralProfile {
+        ver: 1,
+        online: 1,
+        bit0: 0,
+        did: 200000001,
+        mid: [1, 2, 3, 4, 5, 6, 7, 8],
+        priority: [192, 0, 0],
+        role: ROLE_PRIMARY,
+        link_type: 0,
+        signed_b21: 0,
+        flags_b22: 2,
+    };
+    let txt = encode_profile_txt(&prof);
+    let pkt = build_mdns_announce("xiaomi-gateway-hub1-0001", "MiWiFi-RD08-0000", Ipv4Addr::new(10, 0, 0, 2), 18883, &txt, 120);
+    let parsed = parse_mdns_packet(&pkt);
+    assert_eq!(parsed.services.len(), 1);
+    let svc = &parsed.services[0];
+    assert_eq!(svc.instance, "xiaomi-gateway-hub1-0001");
+    assert_eq!(svc.ip, Some(Ipv4Addr::new(10, 0, 0, 2)));
+    assert_eq!(svc.port, Some(18883));
+    assert_eq!(svc.ttl, 120);
+    assert_eq!(svc.profile_b64.as_deref().and_then(CentralProfile::from_b64), Some(prof));
+
+    let q = build_ptr_query(SERVICE_MIOT_CENTRAL);
+    assert!(parse_mdns_packet(&q).has_miot_query);
+
+    let bye = build_mdns_announce("xiaomi-gateway-hub1-0001", "MiWiFi-RD08-0000", Ipv4Addr::new(10, 0, 0, 2), 18883, &txt, 0);
+    assert_eq!(parse_mdns_packet(&bye).services[0].ttl, 0);
+}
+
+#[test]
+fn mdns_ptr_only_preserves_peer_query_known_answers_ignored_and_expired_pruned() {
+    let p = CentralProfile {
+        did: 42,
+        role: ROLE_PRIMARY,
+        mid: [1; 8],
+        ..Default::default()
+    };
+    let ip = Ipv4Addr::new(192, 0, 2, 3);
+    let pkt = build_mdns_announce("demo", "test", ip, 20001, &encode_profile_txt(&p), 120);
+
+    // Construct PTR-only response referencing the same instance.
+    let mut ptr_only = pkt.clone();
+    ptr_only[6..8].copy_from_slice(&1u16.to_be_bytes());
+    let (_, pos) = read_dns_name(&ptr_only, 12).unwrap();
+    let end = pos + 10 + u16::from_be_bytes([ptr_only[pos + 8], ptr_only[pos + 9]]) as usize;
+    ptr_only.truncate(end);
+
+    // Also test Query (QR=0) carrying a known-answer section: must be ignored.
+    let mut query_ka = pkt.clone();
+    query_ka[2] = 0x00;
+
+    let db = PeerDiscoveryStore::new();
+    for svc in parse_mdns_packet(&pkt).services {
+        db.merge_mdns_service(&svc, ip);
+    }
+    assert_eq!(db.best_primary_for_home(&p.mid, 99, Ipv4Addr::LOCALHOST).map(|d| d.profile.did), Some(42));
+    assert_eq!(db.list()[0].port, 20001);
+
+    for svc in parse_mdns_packet(&ptr_only).services {
+        db.merge_mdns_service(&svc, ip);
+    }
+    assert_eq!(db.best_primary_for_home(&p.mid, 99, Ipv4Addr::LOCALHOST).map(|d| d.profile.did), Some(42));
+    assert_eq!(db.list()[0].port, 20001);
+
+    assert!(parse_mdns_packet(&query_ka).services.is_empty());
+
+    // Expired peers pruned & active peers capped at MAX_PEERS.
+    let stale_db = PeerDiscoveryStore::new();
+    for i in 0..1000u32 {
+        stale_db.upsert(
+            i.to_string(),
+            DiscoveredPeer {
+                instance: i.to_string(),
+                host: "demo".into(),
+                ip,
+                port: 20001,
+                profile: p.clone(),
+                last_seen: Instant::now() - Duration::from_secs(200),
+            },
+        );
+    }
+    assert_eq!(stale_db.list().len(), 0);
+    for i in 0..300u32 {
+        stale_db.upsert(
+            format!("live-{i}"),
+            DiscoveredPeer {
+                instance: format!("live-{i}"),
+                host: "demo".into(),
+                ip,
+                port: 20001,
+                profile: p.clone(),
+                last_seen: Instant::now(),
+            },
+        );
+    }
+    assert_eq!(stale_db.list().len(), MAX_PEERS);
+}
+
+#[test]
+fn utf8_safe_last_n_chars() {
+    assert_eq!(last_n_chars("123456", 4), Some("3456"));
+    assert_eq!(last_n_chars("123", 4), None);
+    assert_eq!(last_n_chars("a中b", 4), None);
+    assert_eq!(last_n_chars("ab中cd", 4), Some("b中cd"));
+    assert_eq!(last_n_chars("中", 1), Some("中"));
+}
