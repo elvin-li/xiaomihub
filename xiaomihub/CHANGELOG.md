@@ -4,6 +4,10 @@ Starting with **`0.9.14`**, the canonical `xiaomihub` HAOS App and Docker image 
 
 自 **`0.9.14`** 起，主线 `xiaomihub` HAOS 应用与 Docker 镜像已统一切换为 **`native` 默认主分支的单文件 Rust 原生版**；下方 `0.6.4`–`0.2.0` 为历史 Python 容器版记录（归档于 `main` 分支）。
 
+## 0.9.23 - 2026-12-23
+
+- Sync `smarthome-core` to `8b33f9e` (`mesh-core` BTHome v2 `0x62`–`0x67` objects and `0xF0`–`0xF2` metadata framing).
+
 ## 0.9.22 - 2026-12-22
 
 - **Security, Cluster Stability & Durable Timers (`smarthome-core@5dc5c0c`)**: Dynamic `Host`-aware CSRF validation, IPv4-mapped IPv6 (`::ffff:`) normalization, and LAN-only `/cgi-bin/luci/;stok=` guard (`luci_auth.rs`); `_`-prefixed internal SQLite table isolation (`_automation_timers` survives `sync2` hot replication); durable SQLite automation `delay`/`for`/`cooldown` timers across restarts; hysteresis cluster primary election; and dynamic HA MQTT BLE capability discovery.
