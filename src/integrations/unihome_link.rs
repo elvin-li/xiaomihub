@@ -54,9 +54,19 @@ struct LinkTable {
     by_ref: HashMap<i64, usize>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct HubSelfIdentity {
+    pub did: String,
+    pub model: String,
+    pub mac: String,
+    pub name: String,
+    pub room: String,
+}
+
 /// Shared UniHome Link v1 state backed by real `HubStore` + live BLE/Mesh updates.
 pub struct UniHomeLinkHub {
     table: RwLock<LinkTable>,
+    hub_identity: RwLock<HubSelfIdentity>,
     broadcast_tx: broadcast::Sender<Bytes>,
     mesh_bus: RwLock<Option<Arc<MeshCommandBus>>>,
     last_is_primary: AtomicBool,
@@ -120,6 +130,7 @@ impl UniHomeLinkHub {
         let (tx, _) = broadcast::channel(512);
         Arc::new(Self {
             table: RwLock::new(LinkTable::default()),
+            hub_identity: RwLock::new(HubSelfIdentity::default()),
             broadcast_tx: tx,
             mesh_bus: RwLock::new(None),
             last_is_primary: AtomicBool::new(false),
@@ -128,6 +139,10 @@ impl UniHomeLinkHub {
             tx_frames: AtomicU64::new(0),
             rx_cmds: AtomicU64::new(0),
         })
+    }
+
+    pub fn set_hub_identity(&self, identity: HubSelfIdentity) {
+        *self.hub_identity.write().unwrap_or_else(|e| e.into_inner()) = identity;
     }
 
     pub fn attach_mesh_bus(&self, bus: Arc<MeshCommandBus>) {
@@ -587,11 +602,34 @@ impl UniHomeLinkHub {
                 ]));
             }
         }
-        LinkVal::Map(vec![
+        let mut map = vec![
             ("bridge_online".to_string(), LinkVal::Bool(true)),
             ("devices".to_string(), LinkVal::List(devs)),
             ("props".to_string(), LinkVal::List(props)),
-        ])
+        ];
+        drop(g);
+        let hid = self.hub_identity.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let did = hid.did.trim();
+        if !did.is_empty() && did != "0" && did != "100000001" {
+            map.push(("hub_did".to_string(), LinkVal::Str(did.to_string())));
+            if !hid.model.trim().is_empty() {
+                map.push(("hub_model".to_string(), LinkVal::Str(hid.model.trim().to_string())));
+            }
+            if !hid.mac.trim().is_empty() {
+                map.push(("hub_mac".to_string(), LinkVal::Str(hid.mac.trim().to_string())));
+            }
+            if !hid.name.trim().is_empty() {
+                map.push(("hub_name".to_string(), LinkVal::Str(hid.name.trim().to_string())));
+            }
+            if !hid.room.trim().is_empty() {
+                map.push(("hub_room".to_string(), LinkVal::Str(hid.room.trim().to_string())));
+            }
+            map.push((
+                "hub_role".to_string(),
+                LinkVal::Str(if is_primary { "primary" } else { "secondary" }.to_string()),
+            ));
+        }
+        LinkVal::Map(map)
     }
 }
 

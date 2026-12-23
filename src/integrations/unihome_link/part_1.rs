@@ -155,10 +155,29 @@ pub async fn run_unihome_link_server(
     link_hub: Arc<UniHomeLinkHub>,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let (data_dir, bind_host_cfg, tcp_port, sock_path, cfg_key, req_unix_auth, allow_unframed_tcp_auth, server_name) = {
+    let (
+        data_dir,
+        id_dir,
+        cfg_did,
+        cfg_model,
+        cfg_mac,
+        cfg_disp,
+        bind_host_cfg,
+        tcp_port,
+        sock_path,
+        cfg_key,
+        req_unix_auth,
+        allow_unframed_tcp_auth,
+        server_name,
+    ) = {
         let g = cfg.read().unwrap_or_else(|e| e.into_inner());
         (
             g.core.data_dir.clone(),
+            g.core.identity_dir.clone(),
+            g.identity.did.trim().to_string(),
+            g.identity.model.trim().to_string(),
+            g.identity.mac.trim().to_string(),
+            g.identity.display_name.trim().to_string(),
             g.unihome_link.host.clone(),
             g.ports.unihome_link_tcp,
             g.ports.unihome_link_sock.clone(),
@@ -170,10 +189,48 @@ pub async fn run_unihome_link_server(
     };
     let dd_c = data_dir.clone();
     let trimmed = bind_host_cfg.trim().to_string();
-    let (raw_host, auth_key) = tokio::task::spawn_blocking(move || {
-        let file_val = std::fs::read_to_string(dd_c.join("local/unihome-link.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    let (raw_host, auth_key, hub_id) = tokio::task::spawn_blocking(move || {
+        let read_json = |p: std::path::PathBuf| -> Option<serde_json::Value> {
+            std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str(&s).ok())
+        };
+        let jstr = |v: Option<&serde_json::Value>, k: &str| -> String {
+            v.and_then(|o| o.get(k))
+                .map(|x| match x {
+                    serde_json::Value::String(s) => s.trim().to_string(),
+                    serde_json::Value::Number(n) => n.to_string(),
+                    _ => String::new(),
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_default()
+        };
+        let file_val = read_json(dd_c.join("local/unihome-link.json"));
+        let dinfo = read_json(id_dir.join("current/dinfo.json"));
+        let basegw = read_json(dd_c.join("local/basegw_state.json"));
+        let offk = read_json(dd_c.join("local/offline-keys.json"));
+        let did = [cfg_did, jstr(dinfo.as_ref(), "did"), jstr(basegw.as_ref(), "did")]
+            .into_iter()
+            .find(|s| !s.is_empty() && s != "0")
+            .unwrap_or_default();
+        let cat_entry = offk
+            .as_ref()
+            .and_then(|v| v.get("catalog"))
+            .and_then(|c| if did.is_empty() { None } else { c.get(&did) });
+        let pick = |items: &[String]| -> String {
+            items.iter().find(|s| !s.trim().is_empty()).cloned().unwrap_or_default()
+        };
+        let disp_fallback = if cfg_disp == "XiaomiHub Native" { String::new() } else { cfg_disp };
+        let hub_id = HubSelfIdentity {
+            did,
+            model: pick(&[jstr(cat_entry, "model"), jstr(dinfo.as_ref(), "model"), cfg_model]),
+            mac: pick(&[jstr(dinfo.as_ref(), "mac"), cfg_mac, jstr(cat_entry, "mac")]),
+            name: pick(&[
+                jstr(cat_entry, "name"),
+                jstr(dinfo.as_ref(), "routername"),
+                disp_fallback,
+                jstr(dinfo.as_ref(), "displayName"),
+            ]),
+            room: jstr(cat_entry, "room"),
+        };
         let json_host = file_val
             .as_ref()
             .and_then(|v| v.get("host").and_then(|x| x.as_str()).map(|s| s.trim().to_string()))
@@ -188,10 +245,11 @@ pub async fn run_unihome_link_server(
         } else {
             json_host.unwrap_or_else(|| if trimmed.is_empty() { "127.0.0.1".to_string() } else { trimmed })
         };
-        (eff_host, eff_key.into_bytes())
+        (eff_host, eff_key.into_bytes(), hub_id)
     })
     .await
-    .unwrap_or_else(|_| ("127.0.0.1".to_string(), Vec::new()));
+    .unwrap_or_else(|_| ("127.0.0.1".to_string(), Vec::new(), HubSelfIdentity::default()));
+    link_hub.set_hub_identity(hub_id);
 
     let bind_host = if auth_key.is_empty() && !raw_host.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false) {
         tracing::warn!(
