@@ -479,7 +479,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 [[package]]
 name = "mesh-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=7b05d2f6ab9ba6aa01441b67193f6af20b9b92cc#7b05d2f6ab9ba6aa01441b67193f6af20b9b92cc"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=ed8bbdbbcba6a5e378236896391e3258be9d3298#ed8bbdbbcba6a5e378236896391e3258be9d3298"
 dependencies = [
  "aes",
  "anyhow",
@@ -577,7 +577,7 @@ dependencies = [
 [[package]]
 name = "protocols-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=7b05d2f6ab9ba6aa01441b67193f6af20b9b92cc#7b05d2f6ab9ba6aa01441b67193f6af20b9b92cc"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=ed8bbdbbcba6a5e378236896391e3258be9d3298#ed8bbdbbcba6a5e378236896391e3258be9d3298"
 dependencies = [
  "aes",
  "aes-gcm",
