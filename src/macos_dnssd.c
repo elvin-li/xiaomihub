@@ -112,12 +112,17 @@ static void DNSSD_API on_addr_info(
             break;
         }
     }
+    if (idx < 0) return;
     if (err == kDNSServiceErr_NoError && (flags & kDNSServiceFlagsAdd) &&
-        address && address->sa_family == AF_INET && idx >= 0 && g_on_peer) {
-        const struct sockaddr_in *sin = (const struct sockaddr_in *)address;
-        uint32_t ip_be = sin->sin_addr.s_addr;
-        g_on_peer(1, g_tasks[idx].instance, g_tasks[idx].host, ip_be,
-                  g_tasks[idx].port, g_tasks[idx].txt, g_tasks[idx].txt_len);
+        address && address->sa_family == AF_INET) {
+        if (g_on_peer) {
+            const struct sockaddr_in *sin = (const struct sockaddr_in *)address;
+            uint32_t ip_be = sin->sin_addr.s_addr;
+            g_on_peer(1, g_tasks[idx].instance, g_tasks[idx].host, ip_be,
+                      g_tasks[idx].port, g_tasks[idx].txt, g_tasks[idx].txt_len);
+        }
+        drop_task(idx);
+    } else if (err != kDNSServiceErr_NoError || !(flags & kDNSServiceFlagsMoreComing)) {
         drop_task(idx);
     }
 }
@@ -150,7 +155,7 @@ static void DNSSD_API on_resolve(
         snprintf(t.instance, sizeof(t.instance), "%s", g_tasks[idx].instance);
         snprintf(t.host, sizeof(t.host), "%s", hosttarget);
         t.port = ntohs(port_be);
-        t.txt_len = txtLen < sizeof(t.txt) ? txtLen : (uint16_t)(sizeof(t.txt) - 1);
+        t.txt_len = txtLen <= sizeof(t.txt) ? txtLen : (uint16_t)sizeof(t.txt);
         if (txtRecord && t.txt_len > 0) {
             memcpy(t.txt, txtRecord, t.txt_len);
         }
@@ -283,7 +288,7 @@ static void *dnssd_worker(void *arg) {
             continue;
         }
 
-        int timeout_ms = -1;
+        int timeout_ms = (wake_rfd >= 0) ? -1 : 250;
         if (g_task_cnt > 0) {
             uint64_t tnow = now_ms();
             uint64_t min_rem = 2000;
@@ -291,7 +296,9 @@ static void *dnssd_worker(void *arg) {
                 uint64_t rem = (g_tasks[i].deadline_ms > tnow) ? (g_tasks[i].deadline_ms - tnow) : 0;
                 if (rem < min_rem) min_rem = rem;
             }
-            timeout_ms = (int)min_rem;
+            if (timeout_ms < 0 || (int)min_rem < timeout_ms) {
+                timeout_ms = (int)min_rem;
+            }
         }
 
         int r = poll(pfds, (nfds_t)n, timeout_ms);

@@ -189,20 +189,24 @@ mod macos_dnssd_ffi {
         let cell = PEER_CTX.get_or_init(|| RwLock::new(None));
         *cell.write().unwrap_or_else(|e| e.into_inner()) = Some((store, bus));
         let c_inst = CString::new(reg_instance).unwrap_or_default();
+        let len = txt.len().min(512) as u16;
+        let ptr = if len == 0 { std::ptr::null() } else { txt.as_ptr() };
         unsafe {
             xh_dnssd_start(
                 c_inst.as_ptr(),
                 mqtt_port,
-                txt.as_ptr(),
-                txt.len() as u16,
+                ptr,
+                len,
                 on_dnssd_peer,
             );
         }
     }
 
     pub fn update_txt(txt: &[u8]) {
+        let len = txt.len().min(512) as u16;
+        let ptr = if len == 0 { std::ptr::null() } else { txt.as_ptr() };
         unsafe {
-            xh_dnssd_update_txt(txt.as_ptr(), txt.len() as u16);
+            xh_dnssd_update_txt(ptr, len);
         }
     }
 
@@ -548,12 +552,13 @@ fn encode_dns_name(name: &str, out: &mut Vec<u8>) {
 }
 
 fn push_rr_header(out: &mut Vec<u8>, owner: &str, rtype: u16, class: u16, ttl: u32, rdata: &[u8]) {
+    let capped = &rdata[..rdata.len().min(u16::MAX as usize)];
     encode_dns_name(owner, out);
     out.extend_from_slice(&rtype.to_be_bytes());
     out.extend_from_slice(&class.to_be_bytes());
     out.extend_from_slice(&ttl.to_be_bytes());
-    out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
-    out.extend_from_slice(rdata);
+    out.extend_from_slice(&(capped.len() as u16).to_be_bytes());
+    out.extend_from_slice(capped);
 }
 
 /// Build an RFC 6762 unsolicited/response mDNS packet advertising `_miot-central._tcp.local.` (PTR+SRV+TXT+A).

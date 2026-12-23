@@ -12,6 +12,10 @@ permissions:
   contents: write
   packages: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test-linux:
     name: Cargo Test (Linux)
@@ -205,7 +209,7 @@ jobs:
   build-macos:
     name: Test, Build & Publish (macOS arm64 + x86_64)
     if: startsWith(github.ref, 'refs/tags/native-v') || github.event_name == 'workflow_dispatch'
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - name: Configure git credentials for private smarthome-core
