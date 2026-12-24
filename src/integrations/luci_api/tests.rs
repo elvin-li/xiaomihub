@@ -255,3 +255,91 @@ async fn pkg01_verified_ingress_allowed_and_spoofed_lan_rejected() {
     );
     assert!(!is_verified_ingress(sup_peer, &bad_hdrs));
 }
+
+#[tokio::test]
+async fn wave2_rejects_bad_mqtt_prefix_socket_path_and_miot_ids() {
+    let root = std::env::temp_dir().join(format!("xh_luci_w2_val_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::create_dir_all(&root);
+    let cfg_path = root.join("config.toml");
+
+    let mut cfg = NativeConfig::default();
+    cfg.core.data_dir = root.clone();
+    cfg.save_atomic(&cfg_path).unwrap();
+    let cfg_rw = Arc::new(RwLock::new(cfg));
+    let store = Arc::new(HubStore::open(&root).unwrap());
+    let role = Arc::new(HubRoleState::new(ROLE_PRIMARY));
+    let link_hub = UniHomeLinkHub::new();
+    let ble_stats = BleStats::new();
+    let ha_stats = HaMqttStats::new();
+    let geek_state = GeekUiState::new(&root);
+    let mesh_bus = MeshCommandBus::new();
+    let qr_store = OfflineQrStore::new();
+    let throttle = Arc::new(tokio::sync::Mutex::new(LoginThrottle::new()));
+    let stoks = Arc::new(tokio::sync::Mutex::new(StokStore::new()));
+    let sup = Arc::new(Supervisor::new(CancellationToken::new()));
+    let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345);
+    let hdrs = HeaderMap::new();
+
+    // 1. HA bridge rejects wildcard/slash MQTT prefixes
+    for body in [
+        r#"{"enabled":false,"discovery_prefix":"ha/#"}"#,
+        r#"{"enabled":false,"topic_prefix":"xh/+/bad"}"#,
+        r#"{"enabled":false,"topic_prefix":"/leading"}"#,
+    ] {
+        let resp = dispatch_luci_route(
+            &hyper::Method::POST, "api/ha-bridge", "", false, peer, &hdrs, body.as_bytes(),
+            18088, &cfg_rw, &cfg_path, &sup, &role, &store, &link_hub, &ble_stats, &ha_stats,
+            &geek_state, &mesh_bus, &qr_store, &throttle, &stoks,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "body={body}");
+    }
+
+    // 2. handle_ha_mesh_cmd rejects out-of-range siid/piid/aiid instead of clamping
+    for body in [
+        r#"{"did":"mesh.1","siid":258,"piid":1,"value":true}"#,
+        r#"{"did":"mesh.1","siid":0,"piid":1,"value":true}"#,
+        r#"{"did":"mesh.1","siid":2,"piid":300,"value":true}"#,
+        r#"{"did":"mesh.1","siid":2,"aiid":256}"#,
+    ] {
+        let resp = dispatch_luci_route(
+            &hyper::Method::POST, "api/ha-mesh-cmd", "", false, peer, &hdrs, body.as_bytes(),
+            18088, &cfg_rw, &cfg_path, &sup, &role, &store, &link_hub, &ble_stats, &ha_stats,
+            &geek_state, &mesh_bus, &qr_store, &throttle, &stoks,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "body={body}");
+    }
+
+    // 3. unihome-link rejects uncontained, relative, traversal, non-.sock, and >88-byte socket_path
+    let valid_sock = root.join("link.sock").to_string_lossy().into_owned();
+    assert!(self::part_2::valid_unix_socket_path("", &root));
+    assert!(self::part_2::valid_unix_socket_path(&valid_sock, &root));
+    assert!(self::part_2::valid_unix_socket_path("/tmp/xiaomihub/link.sock", &root));
+    let long_sock = format!("/tmp/xiaomihub/{}.sock", "a".repeat(80));
+    assert!(long_sock.len() > 88);
+    for bad in [
+        "/etc/evil.sock",
+        "relative.sock",
+        "/tmp/xiaomihub/../evil.sock",
+        "/tmp/xiaomihub/not_a_socket",
+        long_sock.as_str(),
+    ] {
+        assert!(!self::part_2::valid_unix_socket_path(bad, &root), "should reject {bad}");
+        let body = serde_json::json!({"enabled": true, "socket_path": bad}).to_string();
+        let resp = dispatch_luci_route(
+            &hyper::Method::POST, "api/unihome-link", "", false, peer, &hdrs, body.as_bytes(),
+            18088, &cfg_rw, &cfg_path, &sup, &role, &store, &link_hub, &ble_stats, &ha_stats,
+            &geek_state, &mesh_bus, &qr_store, &throttle, &stoks,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "bad={bad}");
+    }
+
+    sup.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(&root);
+}

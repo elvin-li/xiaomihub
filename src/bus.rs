@@ -27,10 +27,14 @@ struct SubscriberEntry {
 
 type RpcRequest = (Vec<u8>, oneshot::Sender<Vec<u8>>);
 
+const DROP_WARN_INTERVAL_MS: u64 = 5_000;
+
 /// Thread-safe in-process MIPS message & RPC bus.
 pub struct MipsBus {
     next_sub_id: AtomicU64,
     pub dropped_messages: AtomicU64,
+    last_drop_warn_ms: AtomicU64,
+    drops_since_warn: AtomicU64,
     subscribers: RwLock<Vec<SubscriberEntry>>,
     rpc_handlers: RwLock<HashMap<String, mpsc::Sender<RpcRequest>>>,
 }
@@ -46,6 +50,8 @@ impl MipsBus {
         Self {
             next_sub_id: AtomicU64::new(1),
             dropped_messages: AtomicU64::new(0),
+            last_drop_warn_ms: AtomicU64::new(0),
+            drops_since_warn: AtomicU64::new(0),
             subscribers: RwLock::new(Vec::new()),
             rpc_handlers: RwLock::new(HashMap::new()),
         }
@@ -88,6 +94,7 @@ impl MipsBus {
         let payload: Bytes = payload.into();
         let mut topic_arc: Option<Arc<str>> = None;
         let mut drop_ids = Vec::new();
+        let mut drop_warn: Option<(String, u64, u64, u64)> = None;
         {
             let guard = self.subscribers.read().unwrap_or_else(|e| e.into_inner());
             for sub in guard.iter() {
@@ -104,8 +111,20 @@ impl MipsBus {
                     match sub.tx.try_send(msg) {
                         Ok(()) => {}
                         Err(mpsc::error::TrySendError::Full(_)) => {
-                            self.dropped_messages.fetch_add(1, Ordering::Relaxed);
-                            sub.dropped.fetch_add(1, Ordering::Relaxed);
+                            let total = self.dropped_messages.fetch_add(1, Ordering::Relaxed) + 1;
+                            let sub_total = sub.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                            self.drops_since_warn.fetch_add(1, Ordering::Relaxed);
+                            let now_ms = crate::util::unix_now_millis();
+                            let last_ms = self.last_drop_warn_ms.load(Ordering::Relaxed);
+                            if now_ms.saturating_sub(last_ms) >= DROP_WARN_INTERVAL_MS
+                                && self
+                                    .last_drop_warn_ms
+                                    .compare_exchange(last_ms, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                                    .is_ok()
+                            {
+                                let dropped_in_window = self.drops_since_warn.swap(0, Ordering::Relaxed);
+                                drop_warn = Some((sub.filter.clone(), sub_total, total, dropped_in_window));
+                            }
                         }
                         Err(mpsc::error::TrySendError::Closed(_)) => {
                             drop_ids.push(sub.id);
@@ -113,6 +132,16 @@ impl MipsBus {
                     }
                 }
             }
+        }
+        if let Some((filter, sub_dropped, total_dropped, dropped_in_window)) = drop_warn {
+            tracing::warn!(
+                filter = %filter,
+                topic,
+                sub_dropped,
+                total_dropped,
+                dropped_in_window,
+                "MIPS bus dropped message for slow subscriber"
+            );
         }
         if !drop_ids.is_empty() {
             let mut guard = self.subscribers.write().unwrap_or_else(|e| e.into_inner());
@@ -267,6 +296,13 @@ mod tests {
         }
         assert_eq!(bus.dropped_messages(), 6);
         assert_eq!(sub_drops.load(Ordering::Relaxed), 6);
+        let first_warn = bus.last_drop_warn_ms.load(Ordering::Relaxed);
+        assert!(first_warn > 0);
+        // Subsequent drops within the cooldown window accumulate without resetting last_drop_warn_ms.
+        assert_eq!(bus.drops_since_warn.load(Ordering::Relaxed), 5);
+        bus.publish("iot/dev1", b"payload-extra".to_vec());
+        assert_eq!(bus.last_drop_warn_ms.load(Ordering::Relaxed), first_warn);
+        assert_eq!(bus.drops_since_warn.load(Ordering::Relaxed), 6);
         assert_eq!(&rx_fast.recv().await.unwrap().payload[..], b"payload-0");
     }
 

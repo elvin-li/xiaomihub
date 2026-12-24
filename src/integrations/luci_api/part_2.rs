@@ -20,6 +20,14 @@ pub(super) async fn handle_save_ha_bridge(
     let topic = opt_str(body, "topic_prefix");
     let topic = if topic.is_empty() { "xiaomihub".to_string() } else { topic };
 
+    if !crate::integrations::ha_mqtt::valid_mqtt_prefix(&disc)
+        || !crate::integrations::ha_mqtt::valid_mqtt_prefix(&topic)
+    {
+        return json_resp_val(
+            StatusCode::BAD_REQUEST,
+            &json!({"code": 400, "error": "invalid discovery_prefix or topic_prefix"}),
+        );
+    }
     if enabled && host.is_empty() {
         return json_resp_val(
             StatusCode::BAD_REQUEST,
@@ -103,6 +111,18 @@ pub(super) async fn handle_save_ha_bridge(
     json_resp_val(StatusCode::OK, &state)
 }
 
+fn parse_miot_id(body: &Map<String, Value>, key: &str, default: u8) -> Option<u8> {
+    let Some(v) = body.get(key) else {
+        return Some(default);
+    };
+    let n = match v {
+        Value::Number(n) => n.as_u64()?,
+        Value::String(s) => s.trim().parse::<u64>().ok()?,
+        _ => return None,
+    };
+    u8::try_from(n).ok().filter(|&id| id >= 1)
+}
+
 pub(super) async fn handle_ha_mesh_cmd(
     mesh_cmd_bus: &Arc<MeshCommandBus>,
     body: &Map<String, Value>,
@@ -111,25 +131,102 @@ pub(super) async fn handle_ha_mesh_cmd(
     if did.is_empty() {
         return json_resp_val(StatusCode::BAD_REQUEST, &json!({"code": 400, "error": "did required"}));
     }
-    let siid = opt_i64(body, "siid", 2).clamp(1, 255) as u8;
+    let Some(siid) = parse_miot_id(body, "siid", 2) else {
+        return json_resp_val(
+            StatusCode::BAD_REQUEST,
+            &json!({"code": 400, "error": "siid must be in 1..=255"}),
+        );
+    };
     let op = if body.contains_key("aiid") {
-        let aiid = opt_i64(body, "aiid", 1).clamp(1, 255) as u8;
+        let Some(aiid) = parse_miot_id(body, "aiid", 1) else {
+            return json_resp_val(
+                StatusCode::BAD_REQUEST,
+                &json!({"code": 400, "error": "aiid must be in 1..=255"}),
+            );
+        };
         let ins = body.get("in").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         MeshOp::Action { did, siid, aiid, in_params: ins }
     } else if let Some(val) = body.get("value") {
-        let piid = opt_i64(body, "piid", 1).clamp(1, 255) as u8;
+        let Some(piid) = parse_miot_id(body, "piid", 1) else {
+            return json_resp_val(
+                StatusCode::BAD_REQUEST,
+                &json!({"code": 400, "error": "piid must be in 1..=255"}),
+            );
+        };
         MeshOp::Set { did, siid, piid, value: val.clone(), ack: true }
     } else if let Some(on_v) = body.get("on") {
         let on_b = on_v.as_bool().unwrap_or(false);
         MeshOp::Set { did, siid, piid: 1, value: Value::Bool(on_b), ack: true }
     } else {
-        let piid = opt_i64(body, "piid", 1).clamp(1, 255) as u8;
+        let Some(piid) = parse_miot_id(body, "piid", 1) else {
+            return json_resp_val(
+                StatusCode::BAD_REQUEST,
+                &json!({"code": 400, "error": "piid must be in 1..=255"}),
+            );
+        };
         MeshOp::Get { did, siid, piid }
     };
     match mesh_cmd_bus.dispatch(op).await {
         Ok(()) => json_resp_val(StatusCode::OK, &json!({"code": 0, "ok": true})),
         Err(e) => json_resp_val(StatusCode::SERVICE_UNAVAILABLE, &json!({"code": 503, "error": e.to_string()})),
     }
+}
+
+pub(super) fn valid_unix_socket_path(sock: &str, data_dir: &Path) -> bool {
+    if sock.is_empty() {
+        return true;
+    }
+    // Cap at 88 bytes so ".<name>.tmp.<pid>" fits inside OS sun_path limits (104B macOS / 108B Linux).
+    if sock.len() > 88 || sock.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let p = Path::new(sock);
+    if !p.is_absolute() {
+        return false;
+    }
+    if p.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir))
+    {
+        return false;
+    }
+    let Some(file_name) = p.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if file_name.len() <= 5 || !file_name.ends_with(".sock") {
+        return false;
+    }
+    let allowed_roots = [
+        data_dir,
+        Path::new("/tmp/xiaomihub"),
+        Path::new("/private/tmp/xiaomihub"),
+    ];
+    let Some(matched_root) = allowed_roots.iter().copied().find(|r| p.starts_with(r)) else {
+        return false;
+    };
+    if *matched_root != *data_dir {
+        if let Ok(md) = std::fs::symlink_metadata(matched_root) {
+            if md.file_type().is_symlink() {
+                return false;
+            }
+        }
+    }
+    if let Ok(canon_root) = matched_root.canonicalize() {
+        let mut anc = p.parent();
+        while let Some(dir) = anc {
+            if dir.exists() {
+                if let Ok(canon_anc) = dir.canonicalize() {
+                    if !canon_anc.starts_with(&canon_root) {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+                break;
+            }
+            anc = dir.parent();
+        }
+    }
+    true
 }
 
 pub(super) async fn handle_save_unihome_link(
@@ -150,7 +247,7 @@ pub(super) async fn handle_save_unihome_link(
     let clear_key = opt_bool(body, "clear_key", false);
     let req_unix = opt_bool(body, "require_auth_on_unix", false);
 
-    if !(0..=65535).contains(&tcp_port) || sock.len() > 103 || host.parse::<std::net::IpAddr>().is_err() {
+    if !(0..=65535).contains(&tcp_port) || host.parse::<std::net::IpAddr>().is_err() {
         return json_resp_val(
             StatusCode::BAD_REQUEST,
             &json!({"code": 400, "error": "invalid host, tcp_port, or socket_path"}),
@@ -158,6 +255,18 @@ pub(super) async fn handle_save_unihome_link(
     }
 
     let data_dir = cfg.read().unwrap_or_else(|e| e.into_inner()).core.data_dir.clone();
+    let sock_chk = sock.clone();
+    let dd_chk = data_dir.clone();
+    let sock_ok = tokio::task::spawn_blocking(move || valid_unix_socket_path(&sock_chk, &dd_chk))
+        .await
+        .unwrap_or(false);
+    if !sock_ok {
+        return json_resp_val(
+            StatusCode::BAD_REQUEST,
+            &json!({"code": 400, "error": "invalid socket_path"}),
+        );
+    }
+
     let link_path = data_dir.join("local/unihome-link.json");
     let host_c = host.clone();
     let sock_c = sock.clone();

@@ -121,8 +121,12 @@ pub async fn run_secondary_hub(
         let prev = role_state.set(ROLE_PRIMARY);
         role_state.connected_to_primary.store(false, Ordering::Relaxed);
         if prev != ROLE_PRIMARY {
-            persist_role_change_async(&data_dir, &props, "primary").await;
             bus.publish("local/central/selfRoleChange", br#"{"role":1,"source":"offline"}"#.to_vec());
+            let dd = data_dir.clone();
+            let pr = Arc::clone(&props);
+            tokio::spawn(async move {
+                persist_role_change_async(&dd, &pr, "primary").await;
+            });
         }
         cancel.cancelled().await;
     } else {
@@ -218,11 +222,15 @@ pub async fn run_secondary_hub(
                     role_state.set(ROLE_SECONDARY);
                     let ep = role_state.epoch();
                     tracing::info!(host = %target_ip, port = target_port, epoch = ep, "higher-priority Primary verified healthy via mTLS+MQTT; yielding back to Secondary");
-                    persist_role_change_async(&data_dir, &props, "secondary").await;
                     bus.publish(
                         "local/central/selfRoleChange",
                         format!(r#"{{"role":2,"source":"abdicate","epoch":{ep}}}"#).into_bytes(),
                     );
+                    let dd = data_dir.clone();
+                    let pr = Arc::clone(&props);
+                    tokio::spawn(async move {
+                        persist_role_change_async(&dd, &pr, "secondary").await;
+                    });
                     unhealthy_since = None;
                     tracker.record(ProbeState::Healthy);
                 } else {
@@ -273,11 +281,15 @@ pub async fn run_secondary_hub(
                             promoted_at = Some(Instant::now());
                             let ep = role_state.epoch();
                             tracing::warn!(host = %target_ip, elapsed_s = elapsed, epoch = ep, "primary central unreachable; promoting to PRIMARY takeover");
-                            persist_role_change_async(&data_dir, &props, "primary").await;
                             bus.publish(
                                 "local/central/selfRoleChange",
                                 format!(r#"{{"role":1,"source":"failover","epoch":{ep}}}"#).into_bytes(),
                             );
+                            let dd = data_dir.clone();
+                            let pr = Arc::clone(&props);
+                            tokio::spawn(async move {
+                                persist_role_change_async(&dd, &pr, "primary").await;
+                            });
                         }
                     }
                 }

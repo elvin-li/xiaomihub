@@ -1,6 +1,7 @@
 use super::*;
 use crate::crypto::aes128_cmac;
 use crate::ble::SeqAllocator;
+use crate::ble::mesh_health::HealthState;
 
 #[test]
 fn mesh_network_proxy_config_and_access_roundtrip() {
@@ -350,4 +351,170 @@ fn sig_tx_lightness_ctl_rgb_and_multi_element_routing() {
     };
     let (dst_wy, pdu_wy) = encode_mesh_set_for_entry(Some(&wy_light), 2, 2, &json!(42), 10, true, 0).unwrap();
     assert_eq!((dst_wy, pdu_wy), (0x0050, vec![0x82, 0x4C, 42, 0, 10]));
+}
+
+#[test]
+fn proxy_candidate_rejects_empty_mac_and_applies_backoff_fallback() {
+    assert!(!should_accept_proxy_cand("", -40, -85, "", "", ""));
+    assert!(should_accept_proxy_cand("AA:BB:CC:DD:EE:01", -50, -85, "", "", ""));
+    assert!(!should_accept_proxy_cand("AA:BB:CC:DD:EE:01", -90, -85, "", "", ""));
+    assert!(!should_accept_proxy_cand("AA:BB:CC:DD:EE:01", -50, -85, "living", "LIVING", "bedroom"));
+    assert!(should_accept_proxy_cand("AA:BB:CC:DD:EE:01", -50, -85, "EE:01", "EE:01", ""));
+
+    let t0 = Instant::now();
+    let mut cands = HashMap::new();
+    // Even if an empty MAC somehow appeared in the map, selection ignores it.
+    cands.insert(String::new(), (-20, t0));
+    cands.insert("AA:BB:CC:DD:EE:01".to_string(), (-45, t0));
+    cands.insert("AA:BB:CC:DD:EE:02".to_string(), (-58, t0));
+    let mut backoff = HashMap::new();
+
+    assert_eq!(
+        select_best_proxy_candidate(&cands, &backoff, t0),
+        Some(("AA:BB:CC:DD:EE:01".to_string(), -45))
+    );
+
+    // First failure puts highest-RSSI proxy on cooldown; selection falls back to next-best.
+    let cd1 = record_proxy_connect_failure(&mut backoff, "AA:BB:CC:DD:EE:01", Duration::from_secs(10), t0);
+    assert_eq!(cd1, Duration::from_secs(10));
+    assert_eq!(
+        select_best_proxy_candidate(&cands, &backoff, t0 + Duration::from_secs(1)),
+        Some(("AA:BB:CC:DD:EE:02".to_string(), -58))
+    );
+
+    // Exponential backoff caps at PROXY_MAX_BACKOFF_SECS.
+    let cd2 = record_proxy_connect_failure(&mut backoff, "AA:BB:CC:DD:EE:01", Duration::from_secs(10), t0);
+    assert_eq!(cd2, Duration::from_secs(20));
+    let mut cd_last = cd2;
+    for _ in 0..8 {
+        cd_last = record_proxy_connect_failure(&mut backoff, "AA:BB:CC:DD:EE:01", Duration::from_secs(10), t0);
+    }
+    assert_eq!(cd_last, Duration::from_secs(PROXY_MAX_BACKOFF_SECS));
+
+    // When both proxies are cooling down, next_proxy_connect_delay waits for soonest cooldown.
+    let _ = record_proxy_connect_failure(&mut backoff, "AA:BB:CC:DD:EE:02", Duration::from_secs(10), t0);
+    assert_eq!(select_best_proxy_candidate(&cands, &backoff, t0), None);
+    let wait = next_proxy_connect_delay(&cands, &backoff, Some(t0), Duration::from_secs(10), t0);
+    assert!(
+        wait == Some(Duration::from_secs(10))
+            || wait.is_some_and(|w| w >= Duration::from_secs(9) && w <= Duration::from_secs(10))
+    );
+
+    // After cooldown expires, candidate is eligible again.
+    assert_eq!(
+        select_best_proxy_candidate(&cands, &backoff, t0 + Duration::from_secs(PROXY_MAX_BACKOFF_SECS)),
+        Some(("AA:BB:CC:DD:EE:01".to_string(), -45))
+    );
+}
+
+#[tokio::test]
+async fn drop_active_conn_clears_probe_inflight_and_records_proxy_disconnected() {
+    let cfg = HealthMonitorConfig {
+        startup_grace_min_s: 0.0,
+        probe_max_retries: 2,
+        ..Default::default()
+    };
+    let t0 = Instant::now();
+    let mut tracker = MeshHealthTracker::new(cfg);
+    tracker.register("lamp_p", PowerSource::Mains, t0, true);
+    tracker.register_probe_candidate("lamp_p", 2, 1, true);
+    tracker.submit_suspect_evidence("lamp_p", "silence_timeout", t0, None);
+    let (gen, tr) = {
+        let rec = tracker.records.get_mut("lamp_p").unwrap();
+        rec.probe_inflight = true;
+        (rec.generation, rec.last_trusted)
+    };
+
+    let ble_stats = BleStats::new();
+    ble_stats.mesh_proxy_connected.store(true, Ordering::Relaxed);
+    let mut lifeguard = LifeguardObserver::default();
+    lifeguard.proxy_connected = true;
+    let mut active_conn = None;
+    let mut active_probe = Some(("lamp_p".to_string(), t0, gen, tr, (2, 1), true));
+
+    drop_active_conn(&mut active_conn, &ble_stats, &mut tracker, &mut lifeguard, &mut active_probe).await;
+
+    assert!(!ble_stats.mesh_proxy_connected.load(Ordering::Relaxed));
+    assert!(!lifeguard.proxy_connected);
+    assert!(active_probe.is_none());
+    let rec = &tracker.records["lamp_p"];
+    assert!(!rec.probe_inflight);
+    assert_eq!(rec.state, HealthState::Suspect);
+    assert_eq!(rec.retry_count, 0);
+}
+
+#[tokio::test]
+async fn adv_rx_does_not_mask_stalled_gatt_rx_in_lifeguard() {
+    let dir = std::env::temp_dir().join(format!("xh_mesh_adv_lg_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("local")).unwrap();
+    let okeys_json = json!({
+        "mesh_netkey": "30313233343536373839616263646566",
+        "mesh_appkey": "66656463626139383736353433323130",
+        "mesh_iv_index": 1,
+        "mesh_devices": [{
+            "did": "mesh_lg_1",
+            "mac": "AA:BB:CC:DD:EE:99",
+            "pri_address": 40,
+            "sig": false
+        }]
+    });
+    std::fs::write(dir.join("local/offline-keys.json"), okeys_json.to_string()).unwrap();
+
+    let mut lg = LifeguardObserver::default();
+    let t0 = Instant::now();
+    lg.proxy_connected = true;
+    lg.record_rx(t0);
+    assert!(lg.is_rx_healthy(t0 + Duration::from_secs(10), 120.0, true));
+    // Without subsequent GATT 0x2ADE RX, health becomes false after stale timeout.
+    assert!(!lg.is_rx_healthy(t0 + Duration::from_secs(125), 120.0, true));
+
+    // Verify empty-MAC 0x1828 candidate sent to run_mesh_proxy_manager is NOT counted in mesh_proxy_count.
+    let store = Arc::new(HubStore::open(&dir).unwrap());
+    let bus = Arc::new(MipsBus::new());
+    let role = Arc::new(HubRoleState::new(ROLE_PRIMARY));
+    let link_hub = UniHomeLinkHub::new();
+    let ble_stats = BleStats::new();
+    let pool = EsphomeProxyPool::new();
+    let mesh_bus = MeshCommandBus::new();
+    let (adv_tx, adv_rx) = mpsc::channel(16);
+    let tok = CancellationToken::new();
+
+    let mgr = tokio::spawn(run_mesh_proxy_manager(
+        dir.clone(),
+        bus,
+        store,
+        role,
+        link_hub,
+        Arc::clone(&ble_stats),
+        pool,
+        mesh_bus,
+        adv_rx,
+        "auto".into(),
+        -85,
+        10,
+        String::new(),
+        false,
+        tok.clone(),
+    ));
+
+    let keys = MeshKeySet::new(*b"0123456789abcdef", *b"fedcba9876543210", 1, 0x0001);
+    let mut proxy_sd = vec![0x00u8];
+    proxy_sd.extend_from_slice(&keys.network_id);
+    adv_tx
+        .send(MeshAdvCandidate {
+            mac: String::new(),
+            rssi: -30,
+            local_name: String::new(),
+            svc_data_16: vec![(SVC_MESH_PROXY, proxy_sd)],
+            seen_at: Instant::now(),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(ble_stats.mesh_proxy_count.load(Ordering::Relaxed), 0);
+
+    tok.cancel();
+    let _ = mgr.await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

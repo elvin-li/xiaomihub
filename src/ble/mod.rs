@@ -544,6 +544,34 @@ impl Default for MeshGatewaySettings {
     }
 }
 
+pub(crate) fn is_esphome_auth_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("noise")
+        || lower.contains("psk")
+        || lower.contains("handshake")
+        || lower.contains("auth")
+}
+
+pub(crate) fn should_reset_esphome_backoff(saw_frame: bool, session_elapsed: Duration) -> bool {
+    saw_frame || session_elapsed >= Duration::from_secs(30)
+}
+
+pub(crate) fn esphome_reconnect_delay(attempts: u32, is_auth_error: bool, jitter_seed: u64) -> Duration {
+    let base_s = if is_auth_error { 30u64 } else { 5u64 };
+    let cap_s = if is_auth_error { 300u64 } else { 60u64 };
+    let shift = attempts.saturating_sub(1).min(5);
+    let raw_ms = base_s.saturating_mul(1u64 << shift).min(cap_s).saturating_mul(1000);
+    // SplitMix64 mixing for deterministic ±20% jitter without extra RNG dependencies.
+    let mut z = jitter_seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let span = raw_ms / 5; // 20%
+    let offset = if span > 0 { z % (span * 2 + 1) } else { 0 };
+    let jittered_ms = raw_ms.saturating_sub(span).saturating_add(offset);
+    Duration::from_millis(jittered_ms.max(1000))
+}
+
 fn load_ble_gateway_mesh_settings(data_dir: &std::path::Path) -> MeshGatewaySettings {
     let mut s = MeshGatewaySettings::default();
     if let Ok(raw) = std::fs::read_to_string(data_dir.join("local/ble-gateway.json")) {

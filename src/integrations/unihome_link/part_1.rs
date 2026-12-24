@@ -11,7 +11,13 @@ impl UniHomeLinkHub {
         }
     }
 
-    pub(super) fn handle_get(&self, records: &[LinkVal]) -> LinkVal {
+    pub(super) fn handle_get(&self, records: &[LinkVal]) -> Result<LinkVal, (i64, String)> {
+        if records.len() > MAX_BATCH_OPS {
+            return Err((
+                E_BAD_REQUEST,
+                format!("batch size {} exceeds limit {MAX_BATCH_OPS}", records.len()),
+            ));
+        }
         let g = self.table.read().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::with_capacity(records.len());
         for rec in records {
@@ -41,10 +47,21 @@ impl UniHomeLinkHub {
                 out.push(LinkVal::List(vec![LinkVal::Null, LinkVal::Int(ERR_UNREADABLE)]));
             }
         }
-        LinkVal::List(out)
+        Ok(LinkVal::List(out))
     }
 
-    pub(super) async fn handle_set(&self, records: &[LinkVal], role_state: &HubRoleState) -> LinkVal {
+    pub(super) async fn handle_set(
+        &self,
+        records: &[LinkVal],
+        role_state: &HubRoleState,
+        cancel: &CancellationToken,
+    ) -> Result<LinkVal, (i64, String)> {
+        if records.len() > MAX_BATCH_OPS {
+            return Err((
+                E_BAD_REQUEST,
+                format!("batch size {} exceeds limit {MAX_BATCH_OPS}", records.len()),
+            ));
+        }
         type PendingSetOp = (usize, Option<(String, u8, u8, serde_json::Value)>);
         let is_primary = role_state.get() == ROLE_PRIMARY;
         let mesh_bus = self.mesh_bus.read().unwrap_or_else(|e| e.into_inner()).clone();
@@ -84,20 +101,31 @@ impl UniHomeLinkHub {
             }
         }
         if let Some(mb) = mesh_bus {
+            let mut cancelled = false;
             for (pos, op_opt) in parsed_ops {
                 if let Some((did, siid, piid, value)) = op_opt {
-                    if mb
-                        .dispatch(MeshOp::Set {
-                            did,
-                            siid,
-                            piid,
-                            value,
-                            ack: true,
-                        })
-                        .await
-                        .is_err()
-                    {
+                    if cancelled || cancel.is_cancelled() {
+                        cancelled = true;
                         pre_codes[pos] = LinkVal::Int(ERR_UNREADABLE);
+                        continue;
+                    }
+                    let dispatch_fut = mb.dispatch(MeshOp::Set {
+                        did,
+                        siid,
+                        piid,
+                        value,
+                        ack: true,
+                    });
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            cancelled = true;
+                            pre_codes[pos] = LinkVal::Int(ERR_UNREADABLE);
+                        }
+                        res = dispatch_fut => {
+                            if res.is_err() {
+                                pre_codes[pos] = LinkVal::Int(ERR_UNREADABLE);
+                            }
+                        }
                     }
                 }
             }
@@ -109,7 +137,7 @@ impl UniHomeLinkHub {
             }
         }
         self.rx_cmds.fetch_add(records.len() as u64, Ordering::Relaxed);
-        LinkVal::List(pre_codes)
+        Ok(LinkVal::List(pre_codes))
     }
 
     pub(super) async fn handle_action(&self, body: Option<&LinkVal>, role_state: &HubRoleState) -> Result<LinkVal, (i64, String)> {
@@ -304,7 +332,8 @@ pub async fn run_unihome_link_server(
         tracing::info!(path = %sock_path.display(), "UniHome Link v1 Unix socket listening");
     }
 
-    let client_sem = Arc::new(tokio::sync::Semaphore::new(MAX_LINK_CLIENTS));
+    let tcp_sem = Arc::new(tokio::sync::Semaphore::new(MAX_TCP_LINK_CLIENTS));
+    let unix_sem = Arc::new(tokio::sync::Semaphore::new(MAX_UNIX_LINK_CLIENTS));
 
     loop {
         tokio::select! {
@@ -320,8 +349,8 @@ pub async fn run_unihome_link_server(
             } => {
                 match res {
                     Ok(stream) => {
-                        let Ok(permit) = Arc::clone(&client_sem).try_acquire_owned() else {
-                            tracing::warn!("UniHome Link client cap ({MAX_LINK_CLIENTS}) reached; dropping TCP peer");
+                        let Ok(permit) = Arc::clone(&tcp_sem).try_acquire_owned() else {
+                            tracing::warn!("UniHome Link TCP client cap ({MAX_TCP_LINK_CLIENTS}) reached; dropping TCP peer");
                             drop(stream);
                             continue;
                         };
@@ -350,8 +379,8 @@ pub async fn run_unihome_link_server(
             } => {
                 match res {
                     Ok(stream) => {
-                        let Ok(permit) = Arc::clone(&client_sem).try_acquire_owned() else {
-                            tracing::warn!("UniHome Link client cap ({MAX_LINK_CLIENTS}) reached; dropping Unix peer");
+                        let Ok(permit) = Arc::clone(&unix_sem).try_acquire_owned() else {
+                            tracing::warn!("UniHome Link Unix client cap ({MAX_UNIX_LINK_CLIENTS}) reached; dropping Unix peer");
                             drop(stream);
                             continue;
                         };
@@ -385,12 +414,25 @@ pub async fn run_unihome_link_server(
 
 pub(super) fn prepare_std_unix_listener(path: &Path) -> Option<std::os::unix::net::UnixListener> {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        let mut to_create = Vec::new();
+        let mut cur = Some(parent);
+        while let Some(d) = cur {
+            if d.as_os_str().is_empty() || d.exists() {
+                break;
+            }
+            to_create.push(d.to_path_buf());
+            cur = d.parent();
+        }
+        if std::fs::create_dir_all(parent).is_err() {
+            return None;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            if parent != Path::new("/tmp") && parent != Path::new("/var/tmp") {
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            for d in to_create {
+                if d != Path::new("/tmp") && d != Path::new("/var/tmp") {
+                    let _ = std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700));
+                }
             }
         }
     }
@@ -398,10 +440,37 @@ pub(super) fn prepare_std_unix_listener(path: &Path) -> Option<std::os::unix::ne
         if meta.file_type().is_symlink() {
             return None;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            if !meta.file_type().is_socket() {
+                return None;
+            }
+        }
     }
     let file_name = path.file_name()?.to_string_lossy();
     let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
-    let _ = std::fs::remove_file(&tmp_path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if tmp_path.as_os_str().as_bytes().len() > 103 {
+            return None;
+        }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&tmp_path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            if !meta.file_type().is_socket() {
+                return None;
+            }
+        }
+        #[cfg(not(unix))]
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        let _ = std::fs::remove_file(&tmp_path);
+    }
     let listener = std::os::unix::net::UnixListener::bind(&tmp_path).ok()?;
     if listener.set_nonblocking(true).is_err() {
         let _ = std::fs::remove_file(&tmp_path);

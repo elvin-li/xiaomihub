@@ -50,6 +50,61 @@ struct PeerGuard {
 }
 
 const MAX_FILESYNC_TOTAL_BYTES: usize = 6 * 1024 * 1024;
+const MAX_FILESYNC_WIRE_BYTES: usize = 12 * 1024 * 1024;
+
+#[inline]
+fn is_active_primary(role_state: &HubRoleState, expected_epoch: u64) -> bool {
+    role_state.get() == ROLE_PRIMARY && role_state.epoch() == expected_epoch
+}
+
+struct PrimaryRpcUnregGuard {
+    bus: Arc<MipsBus>,
+}
+
+impl Drop for PrimaryRpcUnregGuard {
+    fn drop(&mut self) {
+        self.bus.unregister_rpc("local/devInfo/getInfo");
+        self.bus.unregister_rpc("local/devInfo/devAdd");
+        self.bus.unregister_rpc("local/appMsg/getDevList");
+        self.bus.unregister_rpc("local/hotDataSync/pull");
+        self.bus.unregister_rpc("local/hotDataSync/commit");
+    }
+}
+
+pub(crate) fn is_allowed_secondary_sub_filter(filter: &str, peer_did: &str) -> bool {
+    if filter.is_empty() || peer_did.is_empty() {
+        return false;
+    }
+    if filter.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let peer_prefix = format!("{peer_did}/");
+    filter == "master/#"
+        || filter.starts_with("master/")
+        || filter.starts_with("remote/")
+        || filter == format!("{peer_did}/#")
+        || filter.starts_with(&peer_prefix)
+}
+
+pub(crate) fn is_allowed_secondary_publish_topic(topic: &str, peer_did: &str) -> bool {
+    if topic.is_empty() || peer_did.is_empty() {
+        return false;
+    }
+    if topic.bytes().any(|b| b < 0x20 || b == 0x7f) || topic.contains('#') || topic.contains('+') {
+        return false;
+    }
+    if topic.starts_with("local/")
+        || topic.starts_with("remote/")
+        || topic.ends_with("/hotDataSync/sync2")
+    {
+        return false;
+    }
+    if topic == "master/hotDataSync/secondaryReady" {
+        return true;
+    }
+    let peer_prefix = format!("{peer_did}/");
+    topic.starts_with(&peer_prefix)
+}
 
 /// Lazy Primary Hub supervisor: waits silently while Secondary, starts Primary stack on promotion.
 pub async fn run_primary_failover(
@@ -70,8 +125,10 @@ pub async fn run_primary_failover(
         let cfg_c = Arc::clone(&cfg);
         let bus_c = Arc::clone(&bus);
         let store_c = Arc::clone(&store);
+        let role_c = Arc::clone(&role_state);
+        let expected_epoch = role_state.epoch();
         let jh = tokio::spawn(async move {
-            if let Err(e) = run_primary_services(cfg_c, bus_c, store_c, c2).await {
+            if let Err(e) = run_primary_services(cfg_c, bus_c, store_c, role_c, expected_epoch, c2).await {
                 tracing::error!(error = %e, "primary services exited with error");
             }
         });
@@ -153,6 +210,8 @@ async fn run_primary_services(
     cfg: Arc<RwLock<NativeConfig>>,
     bus: Arc<MipsBus>,
     store: Arc<HubStore>,
+    role_state: Arc<HubRoleState>,
+    expected_epoch: u64,
     cancel: CancellationToken,
 ) -> Result<()> {
     let (did, uid, mqtt_port, fs_port, data_dir, identity_dir, enable_auto, miot_key) = {
@@ -185,10 +244,14 @@ async fn run_primary_services(
     let mut rpc_app_list = bus.register_rpc("local/appMsg/getDevList");
     let mut rpc_hds_pull = bus.register_rpc("local/hotDataSync/pull");
     let mut rpc_hds_commit = bus.register_rpc("local/hotDataSync/commit");
+    let _rpc_unreg_guard = PrimaryRpcUnregGuard {
+        bus: Arc::clone(&bus),
+    };
 
     let store_rpc = Arc::clone(&store);
     let bus_rpc = Arc::clone(&bus);
     let clients_rpc = Arc::clone(&clients);
+    let role_rpc = Arc::clone(&role_state);
     let rpc_tok = cancel.child_token();
     let rpc_tok_c = rpc_tok.clone();
     let rpc_handle = tokio::spawn(async move {
@@ -204,6 +267,10 @@ async fn run_primary_services(
                     let _ = rep.send(json!({"result": devs}).to_string().into_bytes());
                 }
                 Some((req, rep)) = rpc_dev_add.recv() => {
+                    if !is_active_primary(&role_rpc, expected_epoch) {
+                        let _ = rep.send(br#"{"result":"error","error":"stale primary role"}"#.to_vec());
+                        continue;
+                    }
                     let st_c = Arc::clone(&store_rpc);
                     let req_c = req.clone();
                     let ok = tokio::task::spawn_blocking(move || {
@@ -213,7 +280,7 @@ async fn run_primary_services(
                     })
                     .await
                     .unwrap_or(false);
-                    if ok {
+                    if ok && is_active_primary(&role_rpc, expected_epoch) {
                         bus_rpc.publish("local/devInfo/devAdd", req);
                     }
                     let _ = rep.send(br#"{"result":"ok"}"#.to_vec());
@@ -238,6 +305,10 @@ async fn run_primary_services(
                     let _ = rep.send(json!({"table": tbl, "items": dump}).to_string().into_bytes());
                 }
                 Some((req, rep)) = rpc_hds_commit.recv() => {
+                    if !is_active_primary(&role_rpc, expected_epoch) {
+                        let _ = rep.send(br#"{"result":"error","error":"stale primary role"}"#.to_vec());
+                        continue;
+                    }
                     let st_c = Arc::clone(&store_rpc);
                     let req_c = req.clone();
                     let commit_res: Result<usize> = tokio::task::spawn_blocking(move || {
@@ -249,6 +320,10 @@ async fn run_primary_services(
                     .unwrap_or_else(|e| Err(anyhow::anyhow!("hotDataSync task failed: {e}")));
                     match commit_res {
                         Ok(applied) => {
+                            if !is_active_primary(&role_rpc, expected_epoch) {
+                                let _ = rep.send(br#"{"result":"error","error":"stale primary role"}"#.to_vec());
+                                continue;
+                            }
                             bus_rpc.publish("remote/hotDataSync/commit", req.clone());
                             let wire_legacy = encode_mqtt_packet(&MqttPacket::Publish {
                                 topic: "remote/hotDataSync/commit".into(),
@@ -299,9 +374,12 @@ async fn run_primary_services(
     let auto_handle = if enable_auto {
         let st = Arc::clone(&store);
         let b = Arc::clone(&bus);
+        let rs = Arc::clone(&role_state);
         let tok = auto_tok.clone();
         Some(tokio::spawn(async move {
-            let _ = automation::run_automation_daemon(st, b, tok).await;
+            if let Err(e) = automation::run_automation_daemon_fenced(st, b, Some((rs, expected_epoch)), tok).await {
+                tracing::error!(error = %e, "primary automation daemon exited with error");
+            }
         }))
     } else {
         None
@@ -371,11 +449,6 @@ async fn run_primary_services(
     if let Some(h) = fs_handle {
         stop_task_grace(fs_tok, h, Duration::from_millis(500)).await;
     }
-    bus.unregister_rpc("local/devInfo/getInfo");
-    bus.unregister_rpc("local/devInfo/devAdd");
-    bus.unregister_rpc("local/appMsg/getDevList");
-    bus.unregister_rpc("local/hotDataSync/pull");
-    bus.unregister_rpc("local/hotDataSync/commit");
     Ok(())
 }
 
@@ -400,7 +473,10 @@ async fn handle_primary_mqtt_peer(
     expected_uid: String,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let mut tls = tokio::time::timeout(Duration::from_secs(6), acceptor.accept(tcp)).await??;
+    let mut tls = tokio::select! {
+        _ = cancel.cancelled() => return Ok(()),
+        r = tokio::time::timeout(Duration::from_secs(6), acceptor.accept(tcp)) => r??,
+    };
     let peer_cn = tls
         .get_ref()
         .1
@@ -456,10 +532,16 @@ async fn handle_primary_mqtt_peer(
                         .await?;
                 }
                 MqttPacket::Subscribe { packet_id, filters } => {
+                    if peer_did.is_empty() {
+                        return Ok(());
+                    }
                     let mut codes = Vec::with_capacity(filters.len());
                     if let Some((_, subs, _)) = clients.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&cid) {
                         for f in filters {
-                            if subs.contains(&f) {
+                            if !is_allowed_secondary_sub_filter(&f, &peer_did) {
+                                tracing::warn!(cid, peer_did = %peer_did, filter = %f, "rejecting unauthorized Secondary MQTT subscription");
+                                codes.push(0x80);
+                            } else if subs.contains(&f) {
                                 codes.push(0x00);
                             } else if subs.len() < MAX_SUBS_PER_CLIENT {
                                 subs.push(f);
@@ -484,13 +566,8 @@ async fn handle_primary_mqtt_peer(
                                 .await?;
                         }
                     }
-                    // Prevent a Secondary peer from spoofing Primary broadcasts or another node's hotDataSync stream
-                    let spoofed_sync = topic == "remote/hotDataSync/commit"
-                        || topic.ends_with("/hotDataSync/sync2")
-                        || (topic.contains("/hotDataSync/")
-                            && !topic.starts_with("master/")
-                            && !topic.starts_with(&format!("{peer_did}/")));
-                    if spoofed_sync {
+                    // Allowlist client-publishable MQTT topics; never forward local/*, remote/*, or foreign peer topics.
+                    if !is_allowed_secondary_publish_topic(&topic, &peer_did) {
                         tracing::warn!(cid, peer_did = %peer_did, topic = %topic, "dropping unauthorized Secondary MQTT publish");
                         continue;
                     }
@@ -592,3 +669,7 @@ mod part_1;
 pub use self::part_1::collect_filesync_snapshot_filtered;
 #[allow(unused_imports)]
 use self::part_1::run_primary_filesync_server;
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;

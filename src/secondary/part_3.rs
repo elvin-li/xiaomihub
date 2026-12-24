@@ -112,6 +112,8 @@ pub(super) async fn connect_and_sync_once(
     ping_tick.tick().await;
     let mut last_rx = Instant::now();
     let mut pending_hds: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut pending_hds_bytes: usize = 0;
+    const MAX_PENDING_HDS_BYTES: usize = 4 * 1024 * 1024;
     let mut hds_first_at: Option<tokio::time::Instant> = None;
     let mut hds_flush_at: Option<tokio::time::Instant> = None;
 
@@ -147,8 +149,12 @@ pub(super) async fn connect_and_sync_once(
                         *role_state.master_priority.write().unwrap_or_else(|e| e.into_inner()) = target_prio.to_string();
                     }
                     if prev != ROLE_SECONDARY {
-                        persist_role_change_async(data_dir, props, "secondary").await;
                         bus.publish("local/central/selfRoleChange", br#"{"role":2,"source":"mtls"}"#.to_vec());
+                        let dd = data_dir.to_path_buf();
+                        let pr = Arc::clone(props);
+                        tokio::spawn(async move {
+                            persist_role_change_async(&dd, &pr, "secondary").await;
+                        });
                     }
                     if !sub_sent {
                         sub_sent = true;
@@ -203,11 +209,13 @@ pub(super) async fn connect_and_sync_once(
                         if pending_hds.is_empty() {
                             hds_first_at = Some(now);
                         }
+                        pending_hds_bytes = pending_hds_bytes.saturating_add(topic.len() + json_bytes.len());
                         pending_hds.push((topic.clone(), json_bytes.clone()));
                         let max_dl = hds_first_at.unwrap_or(now) + Duration::from_millis(1800);
                         hds_flush_at = Some((now + Duration::from_millis(1000)).min(max_dl));
-                        if pending_hds.len() >= 256 {
+                        if pending_hds.len() >= 256 || pending_hds_bytes >= MAX_PENDING_HDS_BYTES {
                             flush_hds_batch(&mut pending_hds, &mut hds_first_at, &mut hds_flush_at, store, role_state).await;
+                            pending_hds_bytes = 0;
                         }
                     } else if topic_matches("remote/fileSync/#", &topic) && filesync_port > 0 && !psk_secret.is_empty() {
                         fs_pending.store(true, Ordering::Release);
@@ -249,6 +257,7 @@ pub(super) async fn connect_and_sync_once(
                 }
             } => {
                 flush_hds_batch(&mut pending_hds, &mut hds_first_at, &mut hds_flush_at, store, role_state).await;
+                pending_hds_bytes = 0;
             }
             n_res = tls.read(&mut tmp) => {
                 match n_res {

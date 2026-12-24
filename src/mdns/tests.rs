@@ -162,3 +162,155 @@ fn utf8_safe_last_n_chars() {
     assert_eq!(last_n_chars("ab中cd", 4), Some("b中cd"));
     assert_eq!(last_n_chars("中", 1), Some("中"));
 }
+
+#[test]
+fn beacon_quota_cannot_evict_mdns_peers() {
+    let db = PeerDiscoveryStore::new();
+    let mid = [7u8; 8];
+    let mdns_peer = DiscoveredPeer {
+        instance: "legit-primary".into(),
+        host: "primary.local".into(),
+        ip: Ipv4Addr::new(192, 168, 1, 10),
+        port: 18883,
+        profile: CentralProfile {
+            did: 1001,
+            mid,
+            online: 1,
+            role: ROLE_PRIMARY,
+            priority: [192, 0, 0],
+            ..Default::default()
+        },
+        last_seen: Instant::now() - Duration::from_secs(60),
+    };
+    db.upsert("legit@192.168.1.10".into(), mdns_peer);
+
+    // Flood 300 unauthenticated beacons — must stay capped at MAX_BEACON_PEERS and never evict mDNS peer.
+    for i in 0..300u64 {
+        db.upsert_beacon(
+            format!("udp:{i}@192.168.1.50"),
+            DiscoveredPeer {
+                instance: format!("beacon-{i}"),
+                host: "192.168.1.50".into(),
+                ip: Ipv4Addr::new(192, 168, 1, 50),
+                port: 18883,
+                profile: CentralProfile {
+                    did: 5000 + i,
+                    mid,
+                    online: 1,
+                    role: ROLE_PRIMARY,
+                    ..Default::default()
+                },
+                last_seen: Instant::now(),
+            },
+        );
+    }
+    assert_eq!(db.list().len(), 1 + MAX_BEACON_PEERS);
+    assert_eq!(
+        db.best_primary_for_home(&mid, 9999, Ipv4Addr::new(192, 168, 1, 20))
+            .map(|p| p.profile.did),
+        Some(1001)
+    );
+}
+
+#[test]
+fn best_primary_filters_online_port_and_zero_mid() {
+    let db = PeerDiscoveryStore::new();
+    let mid = [9u8; 8];
+    let ip = Ipv4Addr::new(192, 168, 2, 10);
+
+    // Zero-port beacon rejected at upsert_beacon.
+    db.upsert_beacon(
+        "udp:0".into(),
+        DiscoveredPeer {
+            instance: "zero-port".into(),
+            host: "192.168.2.10".into(),
+            ip,
+            port: 0,
+            profile: CentralProfile {
+                did: 2001,
+                mid,
+                online: 1,
+                role: ROLE_PRIMARY,
+                priority: [250, 0, 0],
+                ..Default::default()
+            },
+            last_seen: Instant::now(),
+        },
+    );
+    assert!(db.list().is_empty());
+
+    // Offline peer must not be elected.
+    db.upsert(
+        "offline".into(),
+        DiscoveredPeer {
+            instance: "offline-pri".into(),
+            host: "off.local".into(),
+            ip,
+            port: 18883,
+            profile: CentralProfile {
+                did: 2002,
+                mid,
+                online: 0,
+                role: ROLE_PRIMARY,
+                priority: [250, 0, 0],
+                ..Default::default()
+            },
+            last_seen: Instant::now(),
+        },
+    );
+    assert!(db.best_primary_for_home(&mid, 9999, Ipv4Addr::new(192, 168, 2, 20)).is_none());
+
+    // Zero self_mid must return None instead of matching foreign homes.
+    db.upsert(
+        "foreign".into(),
+        DiscoveredPeer {
+            instance: "foreign-pri".into(),
+            host: "f.local".into(),
+            ip,
+            port: 18883,
+            profile: CentralProfile {
+                did: 2003,
+                mid,
+                online: 1,
+                role: ROLE_PRIMARY,
+                priority: [200, 0, 0],
+                ..Default::default()
+            },
+            last_seen: Instant::now(),
+        },
+    );
+    assert!(db.best_primary_for_home(&[0u8; 8], 9999, Ipv4Addr::new(192, 168, 2, 20)).is_none());
+    assert_eq!(
+        db.best_primary_for_home(&mid, 9999, Ipv4Addr::new(192, 168, 2, 20))
+            .map(|p| p.profile.did),
+        Some(2003)
+    );
+}
+
+#[test]
+fn merge_mdns_service_normalizes_port_zero() {
+    let db = PeerDiscoveryStore::new();
+    let ip = Ipv4Addr::new(192, 168, 3, 10);
+    let svc_zero = MdnsServiceRecord {
+        instance: "gw-zero".into(),
+        host: Some("gw.local".into()),
+        ip: Some(ip),
+        port: Some(0),
+        profile_b64: None,
+        ttl: 120,
+    };
+    let merged = db.merge_mdns_service(&svc_zero, ip).unwrap();
+    assert_eq!(merged.port, DEFAULT_MQTT_PORT);
+
+    let svc_real = MdnsServiceRecord {
+        instance: "gw-zero".into(),
+        host: None,
+        ip: None,
+        port: Some(20002),
+        profile_b64: None,
+        ttl: 120,
+    };
+    assert_eq!(db.merge_mdns_service(&svc_real, ip).unwrap().port, 20002);
+    // Subsequent SRV with port=0 must NOT clobber valid port 20002.
+    assert_eq!(db.merge_mdns_service(&svc_zero, ip).unwrap().port, 20002);
+}

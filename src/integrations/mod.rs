@@ -39,6 +39,8 @@ use tokio_util::sync::CancellationToken;
 use unihome_link::UniHomeLinkHub;
 
 const MAX_HTTP_BODY: usize = 256 * 1024;
+const MAX_LOGIN_BODY: usize = 4 * 1024;
+const THROTTLE_FAIL_WINDOW: Duration = Duration::from_secs(120);
 const IDENTITY_HTML_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/console.html.gz"));
 
 /// Run UniHome Link v1 (`link-tcp` `:18089` & `link.sock`).
@@ -93,6 +95,7 @@ pub async fn run_geek_ui(
 #[derive(Default)]
 struct ThrottleSlot {
     failures: u32,
+    last_fail: Option<Instant>,
     locked_until: Option<Instant>,
 }
 
@@ -107,6 +110,7 @@ impl LoginThrottle {
     }
 
     pub(crate) fn check(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
         self.by_ip
             .get(&ip)
             .and_then(|s| s.locked_until)
@@ -115,10 +119,26 @@ impl LoginThrottle {
 
     pub(crate) fn record_fail(&mut self, ip: IpAddr) {
         let now = Instant::now();
+        let ip = ip.to_canonical();
         if self.by_ip.len() >= 1024 && !self.by_ip.contains_key(&ip) {
-            self.by_ip.retain(|_, s| s.locked_until.is_some_and(|u| u > now));
+            self.by_ip.retain(|_, s| {
+                s.locked_until.is_some_and(|u| u > now)
+                    || s.last_fail
+                        .is_some_and(|t| now.saturating_duration_since(t) < THROTTLE_FAIL_WINDOW)
+            });
             if self.by_ip.len() >= 1024 {
-                if let Some(k) = self.by_ip.keys().next().copied() {
+                let victim = self
+                    .by_ip
+                    .iter()
+                    .filter(|(_, s)| !s.locked_until.is_some_and(|u| u > now))
+                    .min_by_key(|(_, s)| s.last_fail)
+                    .or_else(|| {
+                        self.by_ip
+                            .iter()
+                            .min_by_key(|(_, s)| s.locked_until.unwrap_or(now))
+                    })
+                    .map(|(k, _)| *k);
+                if let Some(k) = victim {
                     self.by_ip.remove(&k);
                 }
             }
@@ -127,6 +147,13 @@ impl LoginThrottle {
         if s.locked_until.is_some_and(|u| now >= u) {
             s.locked_until = None;
         }
+        if s.locked_until.is_none()
+            && s.last_fail
+                .is_some_and(|t| now.saturating_duration_since(t) >= THROTTLE_FAIL_WINDOW)
+        {
+            s.failures = 0;
+        }
+        s.last_fail = Some(now);
         s.failures += 1;
         if s.failures >= 5 {
             s.locked_until = Some(now + Duration::from_secs(60));
@@ -135,7 +162,7 @@ impl LoginThrottle {
     }
 
     pub(crate) fn reset(&mut self, ip: IpAddr) {
-        self.by_ip.remove(&ip);
+        self.by_ip.remove(&ip.to_canonical());
     }
 }
 
@@ -497,9 +524,51 @@ async fn handle_http(
     }
 
     let raw_body = if method == Method::POST {
+        let is_login = api == "api/xqsystem/login";
+        let is_luci_write = matches!(
+            api.as_str(),
+            "identity"
+                | "api/save"
+                | "api/mesh-reset"
+                | "api/ble-gateway"
+                | "api/ha-bridge"
+                | "api/ha-mesh-cmd"
+                | "api/unihome-link"
+                | "api/offline-keys"
+                | "api/geek-passcode"
+                | "api/offline-ota"
+                | "api/offline-qr"
+        ) && (api == "identity" || !via_luci);
+        if !is_login && !is_luci_write {
+            return Ok(http_response(
+                StatusCode::NOT_FOUND,
+                "text/plain; charset=utf-8",
+                Bytes::from_static(b"not found"),
+                &[],
+            ));
+        }
+        let max_body = if is_login {
+            if !luci_api::is_verified_ingress(peer, &headers)
+                && !luci_auth::csrf_ok(&headers, listen_port)
+            {
+                let msg = "cross-origin request rejected";
+                return Ok(luci_api::json_resp_val(
+                    StatusCode::FORBIDDEN,
+                    &json!({"code": 403, "error": msg, "msg": msg}),
+                ));
+            }
+            MAX_LOGIN_BODY
+        } else {
+            if let Some(denied) =
+                luci_auth::deny_identity_write(peer, &tok, &headers, listen_port, &stoks).await
+            {
+                return Ok(denied);
+            }
+            luci_api::MAX_LUCI_BODY
+        };
         match tokio::time::timeout(
             Duration::from_secs(15),
-            Limited::new(req.into_body(), luci_api::MAX_LUCI_BODY).collect(),
+            Limited::new(req.into_body(), max_body).collect(),
         )
         .await
         {
@@ -611,4 +680,59 @@ pub fn read_rss_kib() -> u64 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv6Addr;
+
+    #[test]
+    fn login_throttle_canonicalizes_ipv6_and_preserves_lockouts_on_churn() {
+        let mut thr = LoginThrottle::new();
+        let v4: IpAddr = "192.168.1.50".parse().unwrap();
+        let v6_mapped = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc0a8, 0x0132));
+        for _ in 0..5 {
+            thr.record_fail(v6_mapped);
+        }
+        assert!(thr.check(v4), "IPv4 and v4-mapped IPv6 must share lockout bucket");
+
+        // Record an in-progress failure counter (failures = 1)
+        let pending_ip: IpAddr = "192.168.1.51".parse().unwrap();
+        thr.record_fail(pending_ip);
+
+        // Churn > 1024 distinct IPs (unlocked single failures)
+        for i in 0..1100u32 {
+            let ip = IpAddr::V4(Ipv4Addr::new(10, 0, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8));
+            thr.record_fail(ip);
+        }
+        assert!(thr.check(v4), "active lockout must never be evicted by unlocked IP churn");
+        assert!(thr.by_ip.len() <= 1024);
+
+        // Verify pending_ip is preserved until evicted in oldest-first order (it was added before 1100 churn IPs,
+        // so it may be evicted when capacity hits 1024; verify active lockout specifically survived AND reset works).
+        thr.reset(v6_mapped);
+        assert!(!thr.check(v4));
+    }
+
+    #[test]
+    fn login_throttle_keeps_in_progress_counters_under_capacity() {
+        let mut thr = LoginThrottle::new();
+        // Seed 1023 older unlocked IPs first
+        for i in 0..1023u32 {
+            let ip = IpAddr::V4(Ipv4Addr::new(10, 1, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8));
+            thr.record_fail(ip);
+        }
+        let target: IpAddr = "203.0.113.10".parse().unwrap();
+        for _ in 0..4 {
+            thr.record_fail(target);
+        }
+        assert!(!thr.check(target));
+        // 1025th distinct IP triggers retain + oldest-first eviction; target must survive with 4/5 failures
+        let newcomer: IpAddr = "203.0.113.250".parse().unwrap();
+        thr.record_fail(newcomer);
+        assert_eq!(thr.by_ip.len(), 1024);
+        thr.record_fail(target);
+        assert!(thr.check(target), "in-progress 4/5 failure counter must survive capacity prune");
+    }
 }

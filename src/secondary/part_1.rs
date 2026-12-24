@@ -120,7 +120,9 @@ pub(super) fn apply_filesync_payload(
                         let Some(cnt) = info_obj.get("count").and_then(|x| x.as_u64()) else {
                             bail!("fileSync dirs.{dir_tag} missing count");
                         };
-                        dir_specs.insert(dir_tag, DirSpec::Complete(cnt as usize));
+                        let cnt_usize = usize::try_from(cnt)
+                            .map_err(|_| anyhow::anyhow!("fileSync dirs.{dir_tag} count out of range: {cnt}"))?;
+                        dir_specs.insert(dir_tag, DirSpec::Complete(cnt_usize));
                     }
                     Some("not_provided") => {
                         dir_specs.insert(dir_tag, DirSpec::NotProvided);
@@ -388,25 +390,28 @@ pub(super) fn apply_filesync_payload(
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
 
     // Phase 0: Prepare durable staging & backup journal in txn.tmp -> txn.
-    std::fs::create_dir_all(&fs_root)?;
+    ensure_private_dir(&fs_root)?;
     let txn_tmp = fs_root.join("txn.tmp");
     let txn_dir = fs_root.join("txn");
     if txn_tmp.exists() {
         std::fs::remove_dir_all(&txn_tmp)?;
     }
-    std::fs::create_dir_all(&txn_tmp)?;
+    ensure_private_dir(&txn_tmp)?;
     for (w, new_bytes, prev_opt) in &writes {
-        sync_write_file(&txn_tmp.join("stage").join(&w.dir).join(&w.name), new_bytes, 0o644)?;
+        ensure_private_dir(&txn_tmp.join("stage").join(&w.dir))?;
+        sync_write_file(&txn_tmp.join("stage").join(&w.dir).join(&w.name), new_bytes, 0o600)?;
         if let Some(prev_bytes) = prev_opt {
-            sync_write_file(&txn_tmp.join("backup").join(&w.dir).join(&w.name), prev_bytes, 0o644)?;
+            ensure_private_dir(&txn_tmp.join("backup").join(&w.dir))?;
+            sync_write_file(&txn_tmp.join("backup").join(&w.dir).join(&w.name), prev_bytes, 0o600)?;
         }
     }
     for (d, prev_opt) in &deletes {
         if let Some(prev_bytes) = prev_opt {
-            sync_write_file(&txn_tmp.join("backup").join(&d.dir).join(&d.name), prev_bytes, 0o644)?;
+            ensure_private_dir(&txn_tmp.join("backup").join(&d.dir))?;
+            sync_write_file(&txn_tmp.join("backup").join(&d.dir).join(&d.name), prev_bytes, 0o600)?;
         }
     }
-    sync_write_file(&txn_tmp.join("manifest.json"), &manifest_bytes, 0o644)?;
+    sync_write_file(&txn_tmp.join("manifest.json"), &manifest_bytes, 0o600)?;
     sync_dir_best_effort(&txn_tmp);
     std::fs::rename(&txn_tmp, &txn_dir)?;
     sync_dir_best_effort(&fs_root);

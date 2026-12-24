@@ -9,7 +9,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+fn redact_secret(s: &str) -> &'static str {
+    if s.is_empty() { "" } else { "<redacted>" }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeviceRecord {
     pub did: String,
@@ -27,7 +31,27 @@ pub struct DeviceRecord {
     pub homeid: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+impl std::fmt::Debug for DeviceRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceRecord")
+            .field("did", &self.did)
+            .field("roomid", &self.roomid)
+            .field("dev_name", &self.dev_name)
+            .field("connect_type", &self.connect_type)
+            .field("pdid", &self.pdid)
+            .field("token", &redact_secret(&self.token))
+            .field("mac", &self.mac)
+            .field("room_name", &self.room_name)
+            .field("urn", &self.urn)
+            .field("model", &self.model)
+            .field("online", &self.online)
+            .field("ip", &self.ip)
+            .field("homeid", &self.homeid)
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OfflineKeys {
     pub ble_devices: Vec<OfflineBleKey>,
@@ -43,13 +67,30 @@ pub struct OfflineKeys {
     pub mesh_iv_index: u32,
 }
 
+impl std::fmt::Debug for OfflineKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OfflineKeys")
+            .field("ble_devices", &self.ble_devices)
+            .field("legacy_devices", &self.legacy_devices)
+            .field("ble_prods", &self.ble_prods)
+            .field("catalog", &self.catalog)
+            .field("mesh_ctl", &self.mesh_ctl)
+            .field("mesh_devices", &self.mesh_devices)
+            .field("mesh_rules", &self.mesh_rules)
+            .field("mesh_netkey", &redact_secret(&self.mesh_netkey))
+            .field("mesh_appkey", &redact_secret(&self.mesh_appkey))
+            .field("mesh_iv_index", &self.mesh_iv_index)
+            .finish()
+    }
+}
+
 impl OfflineKeys {
     pub fn all_ble_devices(&self) -> impl Iterator<Item = &OfflineBleKey> {
         self.ble_devices.iter().chain(self.legacy_devices.iter())
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OfflineBleKey {
     pub did: String,
@@ -62,6 +103,21 @@ pub struct OfflineBleKey {
     pub room: String,
     #[serde(default, deserialize_with = "deserialize_bool_or_int")]
     pub spec_supported: bool,
+}
+
+impl std::fmt::Debug for OfflineBleKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OfflineBleKey")
+            .field("did", &self.did)
+            .field("mac", &self.mac)
+            .field("pdid", &self.pdid)
+            .field("name", &self.name)
+            .field("model", &self.model)
+            .field("beaconkey", &redact_secret(&self.beaconkey))
+            .field("room", &self.room)
+            .field("spec_supported", &self.spec_supported)
+            .finish()
+    }
 }
 
 fn deserialize_bool_or_int<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
@@ -108,6 +164,8 @@ impl HubStore {
         let hotdata_dir = data_dir.join("local/hotdatasync");
         std::fs::create_dir_all(&devinfo_dir)?;
         std::fs::create_dir_all(&hotdata_dir)?;
+        set_unix_mode(&devinfo_dir, 0o700);
+        set_unix_mode(&hotdata_dir, 0o700);
 
         let devinfo_db = open_wal(&devinfo_dir.join("devInfo.db"))?;
         devinfo_db.execute_batch(
@@ -286,9 +344,10 @@ impl HubStore {
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
         )?;
         let table_names: Vec<String> = tstmt
-            .query_map([], |r| r.get(0))?
-            .filter_map(|r| r.ok())
-            .filter(|n: &String| valid_sync2_table(n))
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?
+            .into_iter()
+            .filter(|n| valid_sync2_table(n))
             .collect();
         drop(tstmt);
 
@@ -326,9 +385,10 @@ impl HubStore {
                     "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
                 )?;
                 let v: Vec<String> = s
-                    .query_map([], |r| r.get(0))?
-                    .filter_map(|r| r.ok())
-                    .filter(|n: &String| valid_sync2_table(n))
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()?
+                    .into_iter()
+                    .filter(|n| valid_sync2_table(n))
                     .collect();
                 v
             };
@@ -503,7 +563,7 @@ impl HubStore {
         {
             let mut stmt = tx.prepare_cached(r#"DELETE FROM "_automation_timers" WHERE timer_key = ?1"#)?;
             for k in timer_keys {
-                let _ = stmt.execute(params![k]);
+                stmt.execute(params![k])?;
             }
         }
         tx.commit()?;
@@ -625,13 +685,58 @@ fn diff_replace_table(
     Ok(ops)
 }
 
+#[cfg(unix)]
+fn set_unix_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = std::fs::metadata(path) {
+        if (meta.permissions().mode() & 0o777) != mode {
+            if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
+                tracing::warn!(path = %path.display(), mode = format_args!("{mode:o}"), error = %e, "failed to tighten SQLite permissions");
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn set_unix_mode(_path: &Path, _mode: u32) {}
+
+fn sqlite_sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn restrict_sqlite_files(path: &Path) {
+    set_unix_mode(path, 0o600);
+    set_unix_mode(&sqlite_sibling(path, "-wal"), 0o600);
+    set_unix_mode(&sqlite_sibling(path, "-shm"), 0o600);
+}
+
+#[cfg(unix)]
+fn precreate_private_file(path: &Path) {
+    use std::os::unix::fs::OpenOptionsExt;
+    if !path.exists() {
+        let _ = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(path);
+    }
+}
+
+#[cfg(not(unix))]
+fn precreate_private_file(_path: &Path) {}
+
 fn open_wal(path: &Path) -> Result<Connection> {
+    precreate_private_file(path);
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    restrict_sqlite_files(path);
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
@@ -639,7 +744,7 @@ fn open_wal(path: &Path) -> Result<Connection> {
     conn.pragma_update(None, "cache_size", -4000i64)?;
     conn.pragma_update(None, "wal_autocheckpoint", 400i64)?;
     conn.pragma_update(None, "journal_size_limit", 4_194_304i64)?;
-    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    restrict_sqlite_files(path);
     Ok(conn)
 }
 
@@ -676,86 +781,5 @@ fn trim_q(s: String) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn store_roundtrip_wal() {
-        let dir = std::env::temp_dir().join(format!("xh_store_{}", std::process::id()));
-        let store = HubStore::open(&dir).unwrap();
-        store
-            .upsert_device(&DeviceRecord {
-                did: "1001".into(),
-                roomid: "10".into(),
-                dev_name: "吸顶灯".into(),
-                connect_type: "16".into(),
-                pdid: "3169".into(),
-                token: "".into(),
-                mac: "AA:BB:CC:DD:EE:FF".into(),
-                room_name: "客厅".into(),
-                urn: "urn:miot-spec-v2:device:light:0000A001:yeelink-lamp:1".into(),
-                ..Default::default()
-            })
-            .unwrap();
-        let devs = store.list_devices().unwrap();
-        assert_eq!(devs.len(), 1);
-        assert_eq!(devs[0].urn, "urn:miot-spec-v2:device:light:0000A001:yeelink-lamp:1");
-        assert!(!dir.join("share/custom/bt_service/bt_service_rpc.db").exists());
-        assert_eq!(store.device_count().unwrap(), 1);
-        store.hot_set("appMsg", "1001\u{1f602}2.1", r#"{"value":true,"ts":1}"#).unwrap();
-        assert!(store.hot_get("appMsg", "1001\u{1f602}2.1").unwrap().is_some());
-        assert_eq!(store.hot_set_batch("appMsg", &[("k1", "v1".into()), ("k2", "v2".into())]).unwrap(), 2);
-        assert_eq!(store.hot_table_counts().get("appMsg").copied(), Some(3));
-        store.bt_rpc_upsert("miIO.ble", r#"{"a":1}"#, "ok", 5).unwrap();
-
-        let sample = serde_json::json!({
-            "ble_devices": [{
-                "did": "blt.3.abc",
-                "mac": "11:22:33:44:55:66",
-                "pdid": 2038,
-                "name": "Temp",
-                "model": "miaomiaoce.sensor_ht.t2",
-                "beaconkey": "00112233445566778899aabbccddeeff",
-                "room": "Hall",
-                "spec_supported": 1
-            }],
-            "ble_prods": [],
-            "catalog": {},
-            "mesh_ctl": {},
-            "mesh_devices": [],
-            "mesh_rules": []
-        });
-        std::fs::write(dir.join("local/offline-keys.json"), sample.to_string()).unwrap();
-        let loaded = store.load_offline_keys().unwrap();
-        assert_eq!(loaded.all_ble_devices().count(), 1);
-        assert!(loaded.ble_devices[0].spec_supported);
-
-        // Idempotent updates & row-diff replace must cause 0 SQLite changes.
-        let chg_before = store.hot_total_changes();
-        assert_eq!(store.hot_set_batch("appMsg", &[("k1", "v1".into()), ("k2", "v2".into())]).unwrap(), 0);
-        let mut rep_map = BTreeMap::new();
-        rep_map.insert("k1".into(), "v1".into());
-        rep_map.insert("k2".into(), "v2".into());
-        store.hot_replace_all("config", &rep_map).unwrap();
-        let chg_after_set = store.hot_total_changes();
-        assert_eq!(chg_after_set - chg_before, 2);
-        store.hot_replace_all("config", &rep_map).unwrap();
-        assert_eq!(store.hot_total_changes(), chg_after_set);
-
-        let mut patches = BTreeMap::new();
-        for (tbl, map) in store.hot_dump_all_tables().unwrap() {
-            patches.insert(
-                tbl,
-                TablePatch {
-                    replace: Some(map),
-                    ..Default::default()
-                },
-            );
-        }
-        assert_eq!(store.hot_apply_sync2(true, &patches).unwrap(), 0);
-        assert_eq!(store.hot_total_changes(), chg_after_set);
-        store.checkpoint_truncate();
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+#[path = "store_tests.rs"]
+mod tests;

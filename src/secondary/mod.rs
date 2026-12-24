@@ -313,39 +313,16 @@ fn live_rule_dir(data_dir: &Path, dir_tag: &str) -> Result<PathBuf> {
     }
 }
 
-fn sync_dir_best_effort(dir: &Path) {
-    #[cfg(unix)]
-    if let Ok(f) = std::fs::File::open(dir) {
-        let _ = f.sync_all();
-    }
-    #[cfg(not(unix))]
-    let _ = dir;
-}
-
-fn sync_write_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(mode);
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
-    let mut f = opts.open(path)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    Ok(())
-}
+mod fs_safe;
+#[allow(unused_imports)]
+pub(crate) use self::fs_safe::{o_nofollow_flag, open_nofollow_read};
+use self::fs_safe::{ensure_private_dir, sync_dir_best_effort, sync_write_file};
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     if !src.exists() {
         return Ok(());
     }
-    std::fs::create_dir_all(dst)?;
+    ensure_private_dir(dst)?;
     for ent_res in std::fs::read_dir(src)? {
         let ent = ent_res?;
         let sp = ent.path();
@@ -353,8 +330,10 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         if ent.file_type()?.is_dir() {
             copy_dir_recursive(&sp, &dp)?;
         } else {
-            let bytes = std::fs::read(&sp)?;
-            sync_write_file(&dp, &bytes, 0o644)?;
+            let (mut f, _) = open_nofollow_read(&sp)?;
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut f, &mut bytes)?;
+            sync_write_file(&dp, &bytes, 0o600)?;
         }
     }
     sync_dir_best_effort(dst);
@@ -372,8 +351,9 @@ fn read_filesync_state(fs_root: &Path) -> FileSyncState {
 }
 
 fn write_filesync_state(fs_root: &Path, state: &FileSyncState) -> Result<()> {
+    ensure_private_dir(fs_root)?;
     let raw = serde_json::to_vec_pretty(state)?;
-    atomic_write_bytes(&fs_root.join("state.json"), &raw, 0o644)?;
+    sync_write_file(&fs_root.join("state.json"), &raw, 0o600)?;
     sync_dir_best_effort(fs_root);
     Ok(())
 }
@@ -388,8 +368,8 @@ fn archive_prev_gen(fs_root: &Path, txn_dir: &Path, manifest_bytes: &[u8]) -> Re
     if prev_old.exists() {
         let _ = std::fs::remove_dir_all(&prev_old);
     }
-    std::fs::create_dir_all(&prev_tmp)?;
-    sync_write_file(&prev_tmp.join("manifest.json"), manifest_bytes, 0o644)?;
+    ensure_private_dir(&prev_tmp)?;
+    sync_write_file(&prev_tmp.join("manifest.json"), manifest_bytes, 0o600)?;
     let txn_backup = txn_dir.join("backup");
     if txn_backup.is_dir() {
         copy_dir_recursive(&txn_backup, &prev_tmp.join("backup"))?;
@@ -421,7 +401,7 @@ fn write_live_atomic(target: &Path, bytes: &[u8], generation: u32) -> Result<()>
     }
     let tmp = parent.join(format!(".{name}.fsync.{generation}.tmp"));
     let res: Result<()> = (|| {
-        sync_write_file(&tmp, bytes, 0o644)?;
+        sync_write_file(&tmp, bytes, 0o600)?;
         std::fs::rename(&tmp, target)?;
         sync_dir_best_effort(parent);
         Ok(())
@@ -440,15 +420,23 @@ fn rollback_live_from_txn(
 ) -> Result<()> {
     let mut touched_dirs: HashSet<PathBuf> = HashSet::new();
     for w in &manifest.writes {
+        if !safe_sync_filename(&w.name) {
+            bail!("invalid write filename in fileSync manifest: {}", w.name);
+        }
         let dir = live_rule_dir(data_dir, &w.dir)?;
         let target = dir.join(&w.name);
         let temp_file = dir.join(format!(".{}.fsync.{}.tmp", w.name, manifest.generation));
-        if temp_file.exists() {
+        if std::fs::symlink_metadata(&temp_file)
+            .ok()
+            .is_some_and(|m| m.file_type().is_file())
+        {
             let _ = std::fs::remove_file(&temp_file);
         }
         if w.had_prev {
             let bak = txn_dir.join("backup").join(&w.dir).join(&w.name);
-            let bytes = std::fs::read(&bak)?;
+            let (mut bf, _) = open_nofollow_read(&bak)?;
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut bf, &mut bytes)?;
             write_live_atomic(&target, &bytes, manifest.generation)?;
         } else if let Ok(meta) = std::fs::symlink_metadata(&target) {
             if meta.is_file() {
@@ -458,11 +446,16 @@ fn rollback_live_from_txn(
         touched_dirs.insert(dir);
     }
     for d in &manifest.deletes {
+        if !safe_sync_filename(&d.name) {
+            bail!("invalid delete filename in fileSync manifest: {}", d.name);
+        }
         let dir = live_rule_dir(data_dir, &d.dir)?;
         let target = dir.join(&d.name);
         if d.backed_up {
             let bak = txn_dir.join("backup").join(&d.dir).join(&d.name);
-            let bytes = std::fs::read(&bak)?;
+            let (mut bf, _) = open_nofollow_read(&bak)?;
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut bf, &mut bytes)?;
             write_live_atomic(&target, &bytes, manifest.generation)?;
         }
         touched_dirs.insert(dir);
@@ -487,11 +480,31 @@ pub fn recover_filesync_txn(store: &HubStore) -> Result<()> {
         return Ok(());
     }
     let manifest_path = txn_dir.join("manifest.json");
-    let Ok(manifest_raw) = std::fs::read(&manifest_path) else {
-        let _ = std::fs::remove_dir_all(&txn_dir);
-        return Ok(());
+    let manifest_raw = match open_nofollow_read(&manifest_path) {
+        Ok((mut mf, _)) => {
+            let mut buf = Vec::new();
+            if std::io::Read::read_to_end(&mut mf, &mut buf).is_err() {
+                let _ = std::fs::remove_dir_all(&txn_dir);
+                return Ok(());
+            }
+            buf
+        }
+        Err(_) => {
+            let _ = std::fs::remove_dir_all(&txn_dir);
+            return Ok(());
+        }
     };
     let manifest: FileSyncTxnManifest = serde_json::from_slice(&manifest_raw)?;
+    for w in &manifest.writes {
+        if !safe_sync_filename(&w.name) {
+            bail!("invalid write filename in fileSync manifest: {}", w.name);
+        }
+    }
+    for d in &manifest.deletes {
+        if !safe_sync_filename(&d.name) {
+            bail!("invalid delete filename in fileSync manifest: {}", d.name);
+        }
+    }
     let state = read_filesync_state(&fs_root);
     let db_gen = store.hot_user_version()?;
     let committed = if manifest.config_changed {
@@ -506,7 +519,9 @@ pub fn recover_filesync_txn(store: &HubStore) -> Result<()> {
             let dir = live_rule_dir(&store.data_dir, &w.dir)?;
             let target = dir.join(&w.name);
             let stage = txn_dir.join("stage").join(&w.dir).join(&w.name);
-            let stage_bytes = std::fs::read(&stage)?;
+            let (mut sf, _) = open_nofollow_read(&stage)?;
+            let mut stage_bytes = Vec::new();
+            std::io::Read::read_to_end(&mut sf, &mut stage_bytes)?;
             let already_matches = std::fs::symlink_metadata(&target)
                 .ok()
                 .is_some_and(|m| m.is_file())

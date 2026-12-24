@@ -174,7 +174,11 @@ pub async fn run_ble_engine(
         macos_cb::start_scan(adv_tx.clone());
         host_scanning = true;
     } else if host_ble_enabled && cfg!(target_os = "linux") {
-        hci_handle = linux_hci::spawn_linux_hci_scan(adv_tx.clone(), engine_tok.child_token());
+        hci_handle = linux_hci::spawn_linux_hci_scan_tracked(
+            adv_tx.clone(),
+            engine_tok.child_token(),
+            Some(Arc::clone(&ble_stats)),
+        );
         host_scanning = hci_handle.is_some();
     }
     ble_stats.scanning.store(host_scanning, Ordering::Relaxed);
@@ -188,7 +192,17 @@ pub async fn run_ble_engine(
             let pool = Arc::clone(&esphome_pool);
             let stats = Arc::clone(&ble_stats);
             let h = tokio::spawn(async move {
+                let mut fail_attempts: u32 = 0;
+                let node_hash = {
+                    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                    for b in spec.key().bytes() {
+                        h ^= u64::from(b);
+                        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                    h
+                };
                 while !tok.is_cancelled() {
+                    let session_start = Instant::now();
                     let mut conn_guard = EsphomeConnGuard {
                         up: false,
                         stats: Arc::clone(&stats),
@@ -223,13 +237,36 @@ pub async fn run_ble_engine(
                         }
                     })
                     .await;
+                    let saw_frame = conn_guard.up;
+                    let session_elapsed = session_start.elapsed();
                     conn_guard.reset();
+                    if should_reset_esphome_backoff(saw_frame, session_elapsed) {
+                        fail_attempts = 0;
+                    }
+                    fail_attempts = fail_attempts.saturating_add(1);
+                    let is_auth_err = r.as_ref().err().is_some_and(|e| is_esphome_auth_error(&e.to_string()));
+                    let time_seed = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as u64)
+                        .unwrap_or(0);
+                    let delay = esphome_reconnect_delay(
+                        fail_attempts,
+                        is_auth_err,
+                        node_hash ^ u64::from(fail_attempts) ^ time_seed,
+                    );
                     if let Err(e) = r {
-                        tracing::debug!(node = %spec.key(), error = %e, "ESPHome node disconnected; retrying");
+                        tracing::debug!(
+                            node = %spec.key(),
+                            error = %e,
+                            attempts = fail_attempts,
+                            retry_ms = delay.as_millis() as u64,
+                            auth_error = is_auth_err,
+                            "ESPHome node disconnected; retrying with backoff"
+                        );
                     }
                     tokio::select! {
                         _ = tok.cancelled() => break,
-                        _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                        _ = tokio::time::sleep(delay) => {}
                     }
                 }
             });

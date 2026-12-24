@@ -199,7 +199,10 @@ fn number_logic_none_eq_is_false_and_pending_timers_capped() {
 
 #[test]
 fn time_range_and_wait_secs_saturate_on_extreme_integers() {
-    assert_eq!(parse_wait_secs(&json!({"ms": i64::MAX})), i64::MAX / 1000);
+    assert_eq!(parse_wait_secs(&json!({"ms": i64::MAX})), MAX_WAIT_SECS);
+    assert_eq!(parse_wait_secs(&json!({"delay": i64::MAX})), MAX_WAIT_SECS);
+    assert_eq!(parse_wait_secs(&json!({"delay": 1e30})), MAX_WAIT_SECS);
+    assert_eq!(parse_wait_secs(&json!({"delay": -10})), 0);
     let extreme = json!({
         "offset": i64::MAX,
         "start": {"h": i64::MAX, "m": i64::MAX, "s": i64::MAX},
@@ -207,6 +210,87 @@ fn time_range_and_wait_secs_saturate_on_extreme_integers() {
     });
     let _ = eval_in_time_range(&extreme, i64::MAX);
     let _ = eval_in_time_range(&extreme, i64::MIN);
+}
+
+#[test]
+fn duplicate_graph_ids_do_not_panic_and_replace_edges() {
+    let g1: AutomationGraph = serde_json::from_value(json!({
+        "id": "dup_g",
+        "nodes": [
+            {"id": "p", "type": "property", "props": {"did": "d1", "siid": 2, "piid": 1}, "outputs": {"output": ["c1.in"]}},
+            {"id": "c1", "type": "condition", "outputs": {"met": ["c2.in"]}},
+            {"id": "c2", "type": "condition", "outputs": {"met": ["c3.in"]}},
+            {"id": "c3", "type": "condition", "outputs": {"met": ["r.in"]}},
+            {"id": "r", "type": "legacyRPC", "props": {"method": "old_branch"}}
+        ]
+    }))
+    .unwrap();
+    let g2: AutomationGraph = serde_json::from_value(json!({
+        "id": "dup_g",
+        "nodes": [
+            {"id": "p", "type": "property", "props": {"did": "d1", "siid": 2, "piid": 1}, "outputs": {"output": ["r2.in"]}},
+            {"id": "r2", "type": "legacyRPC", "props": {"method": "new_branch"}}
+        ]
+    }))
+    .unwrap();
+
+    let eng = AutomationEngine::new(vec![g1, g2]);
+    assert_eq!(eng.graph_count(), 1);
+    let acts = eng.on_property_change("d1", 2, 1, &Value::Bool(true), 100);
+    assert_eq!(acts.len(), 1);
+    assert_eq!(acts[0].1["method"], "new_branch");
+}
+
+#[test]
+fn diamond_dag_hits_step_budget_without_exponential_blowup() {
+    let mut nodes = vec![json!({
+        "id": "p",
+        "type": "property",
+        "props": {"did": "d_diamond", "siid": 2, "piid": 1},
+        "outputs": {"output": ["n0.in"]}
+    })];
+    let layers = 24usize;
+    for i in 0..layers {
+        let next = if i + 1 < layers {
+            vec![format!("n{}.in", i + 1), format!("n{}.in", i + 1)]
+        } else {
+            vec!["leaf.in".to_string()]
+        };
+        nodes.push(json!({
+            "id": format!("n{i}"),
+            "type": "condition",
+            "outputs": {"met": next}
+        }));
+    }
+    nodes.push(json!({"id": "leaf", "type": "legacyRPC", "props": {"method": "boom"}}));
+    let g: AutomationGraph = serde_json::from_value(json!({"id": "g_diamond", "nodes": nodes})).unwrap();
+    let eng = AutomationEngine::new(vec![g]);
+    let t0 = std::time::Instant::now();
+    let _ = eng.on_property_change("d_diamond", 2, 1, &Value::Bool(true), 100);
+    assert!(t0.elapsed() < Duration::from_secs(2), "diamond DAG exceeded step budget protection");
+}
+
+#[cfg(unix)]
+#[test]
+fn load_graphs_rejects_symlink_and_oversized_before_reading() {
+    let root = std::env::temp_dir().join(format!("xh_auto_sec_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let g_dir = root.join("graphs");
+    std::fs::create_dir_all(&g_dir).unwrap();
+
+    let outside = root.join("outside.json");
+    std::fs::write(&outside, br#"{"id":"g_sym","nodes":[]}"#).unwrap();
+    std::os::unix::fs::symlink(&outside, g_dir.join("sym.json")).unwrap();
+
+    let huge = std::fs::File::create(g_dir.join("huge.json")).unwrap();
+    huge.set_len((MAX_JSONZ_BYTES + 10) as u64).unwrap();
+
+    let rep = load_graphs_from_dir_report(&g_dir);
+    assert!(rep.graphs.is_empty(), "symlink rule must be skipped");
+    assert_eq!(rep.error_count, 1, "oversized rule must fail pre-read guard");
+    assert!(rep.errors[0].contains("4 MiB"));
+
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

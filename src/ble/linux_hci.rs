@@ -80,10 +80,16 @@ pub fn parse_hci_le_adv_packet(pkt: &[u8]) -> Vec<HciAdvReport> {
     out
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn should_retry_hci_io_err(kind: std::io::ErrorKind) -> bool {
+    kind == std::io::ErrorKind::Interrupted
+}
+
 #[cfg(target_os = "linux")]
 mod sys {
-    use super::parse_hci_le_adv_packet;
+    use super::{parse_hci_le_adv_packet, should_retry_hci_io_err};
     use std::os::raw::{c_int, c_short, c_ulong, c_void};
+    use std::sync::atomic::Ordering;
     use std::sync::Arc;
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
@@ -148,10 +154,51 @@ mod sys {
         }
     }
 
+    struct ScanningDropGuard(Option<Arc<crate::ble::BleStats>>);
+
+    impl Drop for ScanningDropGuard {
+        fn drop(&mut self) {
+            if let Some(ref stats) = self.0 {
+                stats.scanning.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn write_all_hci(fd: c_int, buf: &[u8]) -> std::io::Result<()> {
+        let mut off = 0usize;
+        while off < buf.len() {
+            let n = unsafe { write(fd, buf[off..].as_ptr().cast::<c_void>(), buf.len() - off) };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if should_retry_hci_io_err(err.kind()) {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "short HCI write",
+                ));
+            }
+            off += n as usize;
+        }
+        Ok(())
+    }
+
     /// Start Linux raw HCI passive LE scan thread (`hci0`). Returns join handle if opened.
     pub fn spawn_linux_hci_scan(
         adv_tx: mpsc::Sender<crate::ble::BleAdvMsg>,
         cancel: CancellationToken,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        spawn_linux_hci_scan_tracked(adv_tx, cancel, None)
+    }
+
+    /// Start Linux raw HCI passive LE scan thread (`hci0`), clearing `ble_stats.scanning` on exit.
+    pub fn spawn_linux_hci_scan_tracked(
+        adv_tx: mpsc::Sender<crate::ble::BleAdvMsg>,
+        cancel: CancellationToken,
+        ble_stats: Option<Arc<crate::ble::BleStats>>,
     ) -> Option<std::thread::JoinHandle<()>> {
         let fd = unsafe { socket(AF_BLUETOOTH, SOCK_RAW, BTPROTO_HCI) };
         if fd < 0 {
@@ -184,21 +231,42 @@ mod sys {
             event_mask: [0u32, 1u32 << (0x3Eu32 - 32)],
             opcode: 0,
         };
-        unsafe {
+        let src = unsafe {
             setsockopt(
                 fd,
                 SOL_HCI,
                 HCI_FILTER_OPT,
                 (&flt as *const HciFilter).cast::<c_void>(),
                 std::mem::size_of::<HciFilter>() as u32,
-            );
-            // LE Set Scan Parameters: passive (0x00), interval=0x0060, window=0x0030
-            let scan_params: [u8; 11] = [0x01, 0x0B, 0x20, 0x07, 0x00, 0x60, 0x00, 0x30, 0x00, 0x00, 0x00];
-            let _ = write(fd, scan_params.as_ptr().cast::<c_void>(), scan_params.len());
-            // LE Set Scan Enable: enable=1, filter_dup=0
-            let scan_on: [u8; 6] = [0x01, 0x0C, 0x20, 0x02, 0x01, 0x00];
-            let _ = write(fd, scan_on.as_ptr().cast::<c_void>(), scan_on.len());
+            )
+        };
+        if src < 0 {
+            tracing::warn!(error = %std::io::Error::last_os_error(), "Linux HCI setsockopt HCI_FILTER failed");
+            unsafe {
+                close(fd);
+            }
+            return None;
         }
+
+        // LE Set Scan Parameters: passive (0x00), interval=0x0060, window=0x0030
+        let scan_params: [u8; 11] = [0x01, 0x0B, 0x20, 0x07, 0x00, 0x60, 0x00, 0x30, 0x00, 0x00, 0x00];
+        if let Err(e) = write_all_hci(fd, &scan_params) {
+            tracing::warn!(error = %e, "Linux HCI LE Set Scan Parameters failed");
+            unsafe {
+                close(fd);
+            }
+            return None;
+        }
+        // LE Set Scan Enable: enable=1, filter_dup=0
+        let scan_on: [u8; 6] = [0x01, 0x0C, 0x20, 0x02, 0x01, 0x00];
+        if let Err(e) = write_all_hci(fd, &scan_on) {
+            tracing::warn!(error = %e, "Linux HCI LE Set Scan Enable failed");
+            unsafe {
+                close(fd);
+            }
+            return None;
+        }
+        let scan_enabled = true;
 
         let wake_opt: Option<Arc<WakeFd>> = if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let efd = unsafe { eventfd(0, 0) };
@@ -221,9 +289,11 @@ mod sys {
             None
         };
 
+        let scanning_guard = ScanningDropGuard(ble_stats);
         match std::thread::Builder::new()
             .name("xh-linux-hci".into())
             .spawn(move || {
+                let _scan_guard = scanning_guard;
                 let mut buf = [0u8; 512];
                 while !cancel.is_cancelled() {
                     let prc = if let Some(ref wake) = wake_opt {
@@ -241,7 +311,7 @@ mod sys {
                         ];
                         let rc = unsafe { poll(pfds.as_mut_ptr(), 2, -1) };
                         if rc < 0 {
-                            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                            if should_retry_hci_io_err(std::io::Error::last_os_error().kind()) {
                                 continue;
                             }
                             break;
@@ -268,7 +338,7 @@ mod sys {
                         };
                         let rc = unsafe { poll(&mut pfd, 1, 200) };
                         if rc < 0 {
-                            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                            if should_retry_hci_io_err(std::io::Error::last_os_error().kind()) {
                                 continue;
                             }
                             break;
@@ -284,8 +354,20 @@ mod sys {
                     if prc <= 0 {
                         continue;
                     }
-                    let n = unsafe { read(fd, buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
+                    let n = loop {
+                        let rc = unsafe { read(fd, buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
+                        if rc < 0 && should_retry_hci_io_err(std::io::Error::last_os_error().kind()) {
+                            if cancel.is_cancelled() {
+                                break 0;
+                            }
+                            continue;
+                        }
+                        break rc;
+                    };
                     if n <= 0 {
+                        if n < 0 {
+                            tracing::warn!(error = %std::io::Error::last_os_error(), "Linux HCI read failed; exiting scanner thread");
+                        }
                         break;
                     }
                     for (mac_le, rssi, svcs) in parse_hci_le_adv_packet(&buf[..n as usize]) {
@@ -299,18 +381,23 @@ mod sys {
                         }
                     }
                 }
-                unsafe {
+                if scan_enabled {
                     let scan_off: [u8; 6] = [0x01, 0x0C, 0x20, 0x02, 0x00, 0x00];
-                    let _ = write(fd, scan_off.as_ptr().cast::<c_void>(), scan_off.len());
+                    let _ = write_all_hci(fd, &scan_off);
+                }
+                unsafe {
                     close(fd);
                 }
                 drop(wake_opt);
             }) {
             Ok(jh) => Some(jh),
-            Err(_) => {
-                unsafe {
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to spawn Linux HCI scanner thread");
+                if scan_enabled {
                     let scan_off: [u8; 6] = [0x01, 0x0C, 0x20, 0x02, 0x00, 0x00];
-                    let _ = write(fd, scan_off.as_ptr().cast::<c_void>(), scan_off.len());
+                    let _ = write_all_hci(fd, &scan_off);
+                }
+                unsafe {
                     close(fd);
                 }
                 None
@@ -321,6 +408,8 @@ mod sys {
 
 #[cfg(not(target_os = "linux"))]
 mod sys {
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
 
@@ -330,9 +419,20 @@ mod sys {
     ) -> Option<std::thread::JoinHandle<()>> {
         None
     }
+
+    pub fn spawn_linux_hci_scan_tracked(
+        _adv_tx: mpsc::Sender<crate::ble::BleAdvMsg>,
+        _cancel: CancellationToken,
+        ble_stats: Option<Arc<crate::ble::BleStats>>,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        if let Some(stats) = ble_stats {
+            stats.scanning.store(false, Ordering::Relaxed);
+        }
+        None
+    }
 }
 
-pub use sys::spawn_linux_hci_scan;
+pub use sys::{spawn_linux_hci_scan, spawn_linux_hci_scan_tracked};
 
 #[cfg(test)]
 mod tests {

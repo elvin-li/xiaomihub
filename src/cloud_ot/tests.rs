@@ -220,7 +220,7 @@ async fn miio_lan_udp_replies_to_get_properties() {
         "params": [{ "did": "729061043", "siid": 2, "piid": 1 }]
     }))
     .unwrap();
-    let pkt = encode_miio_udp_packet(729061043, 1700000123, &tok, &req).unwrap();
+    let pkt = encode_miio_udp_packet(729061043, unix_now_secs() as u32, &tok, &req).unwrap();
     cli.send_to(&pkt, srv_addr).await.unwrap();
 
     let mut buf = [0u8; 2048];
@@ -236,4 +236,143 @@ async fn miio_lan_udp_replies_to_get_properties() {
 
     cancel.cancel();
     let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn run_lan_miio_udp_fails_closed_on_empty_or_invalid_token() {
+    for bad in ["", "   ", "not-a-valid-hex-token", "001122"] {
+        let res = run_lan_miio_udp(
+            0,
+            "729061043".into(),
+            bad.into(),
+            "xiaomi.router.rd08".into(),
+            Ipv4Addr::new(127, 0, 0, 1),
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(res.is_err(), "expected fail-closed error for token={bad:?}");
+    }
+}
+
+#[test]
+fn replay_guard_wrap_safe_and_bounded() {
+    let mut g = UdpReplayGuard::new(120, 4);
+    assert!(g.check_and_record(100, 100, "id:1".into()));
+    assert!(!g.check_and_record(100, 100, "id:1".into()), "duplicate must be rejected");
+    assert!(g.check_and_record(u32::MAX - 5, 5, "id:wrap".into()), "wrap-around within window must pass");
+    assert!(!g.check_and_record(100, 1000, "id:stale".into()), "stale packet must be rejected");
+    assert!(!g.check_and_record(100u32 ^ 0x8000_0000, 100, "id:half".into()));
+    // Eviction when exceeding cap
+    assert!(g.check_and_record(101, 100, "id:2".into()));
+    assert!(g.check_and_record(102, 100, "id:3".into()));
+    assert!(g.check_and_record(103, 100, "id:4".into()));
+    assert!(g.check_and_record(100, 100, "id:1".into()), "evicted entry may be recorded again");
+}
+
+#[tokio::test]
+async fn lan_udp_rejects_stale_and_replayed_packets() {
+    let tok = *b"0123456789abcdef";
+    let tok_hex = "30313233343536373839616263646566".to_string();
+    let srv_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = srv_sock.local_addr().unwrap();
+    let cancel = CancellationToken::new();
+    let srv_task = tokio::spawn(serve_lan_miio_sock(
+        srv_sock,
+        729061043,
+        tok,
+        tok_hex,
+        "xiaomi.router.rd08".into(),
+        Ipv4Addr::new(192, 168, 1, 206),
+        cancel.clone(),
+    ));
+
+    let cli = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut buf = [0u8; 2048];
+    let now = unix_now_secs() as u32;
+
+    // 1. Stale packet (> 120s old) must receive NO reply.
+    let req_stale = serde_json::to_vec(&json!({ "id": 1, "method": "miIO.info", "params": [] })).unwrap();
+    let pkt_stale = encode_miio_udp_packet(729061043, now.wrapping_sub(600), &tok, &req_stale).unwrap();
+    cli.send_to(&pkt_stale, srv_addr).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(120), cli.recv_from(&mut buf)).await.is_err());
+
+    // 2. Fresh packet receives reply; exact replay receives NO reply.
+    let req_ok = serde_json::to_vec(&json!({ "id": 2, "method": "miIO.info", "params": [] })).unwrap();
+    let pkt_ok = encode_miio_udp_packet(729061043, now, &tok, &req_ok).unwrap();
+    cli.send_to(&pkt_ok, srv_addr).await.unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), cli.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(decode_miio_udp_packet(&buf[..n], &tok).is_ok());
+
+    cli.send_to(&pkt_ok, srv_addr).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(120), cli.recv_from(&mut buf)).await.is_err());
+
+    cancel.cancel();
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn otu_rejects_stale_and_replayed_packets_without_confirming() {
+    let tok = *b"0123456789abcdef";
+    let srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = srv.local_addr().unwrap();
+
+    let srv_task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        let (_, peer) = srv.recv_from(&mut buf).await.unwrap();
+        let mut hello_ack = [0u8; 32];
+        hello_ack[..2].copy_from_slice(&0x2131u16.to_be_bytes());
+        hello_ack[2..4].copy_from_slice(&32u16.to_be_bytes());
+        hello_ack[8..12].copy_from_slice(&200000002u32.to_be_bytes());
+        hello_ack[12..16].copy_from_slice(&1700000100u32.to_be_bytes());
+        srv.send_to(&hello_ack, peer).await.unwrap();
+
+        let _ = srv.recv_from(&mut buf).await.unwrap();
+        // Send stale RPC (stamp 500s behind base_stamp) — must NOT confirm or publish.
+        let stale_rpc = encode_miio_udp_packet(
+            200000002,
+            1700000100u32 - 500,
+            &tok,
+            br#"{"id":7,"method":"local.status","params":[]}"#,
+        )
+        .unwrap();
+        srv.send_to(&stale_rpc, peer).await.unwrap();
+    });
+
+    let bus = Arc::new(MipsBus::new());
+    let mut rpc_down = bus.subscribe("local/ot/rpcDown/#");
+    let role = Arc::new(HubRoleState::new(crate::secondary::ROLE_SECONDARY));
+    let (_tx, mut rx) = tokio::sync::mpsc::channel(4);
+
+    let res = run_otu_session(
+        addr,
+        200000002,
+        &tok,
+        "xiaomi.router.rd08",
+        "RD08",
+        "00:11:22:33:44:55",
+        "30313233343536373839616263646566",
+        Ipv4Addr::new(127, 0, 0, 1),
+        &bus,
+        &role,
+        &mut rx,
+        Duration::from_millis(200),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(res.is_err());
+    assert!(!role.cloud_connected.load(Ordering::Relaxed));
+    assert!(rpc_down.try_recv().is_err());
+    srv_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn bind_udp_for_peer_matches_family() {
+    let v4_sock = bind_udp_for_peer("127.0.0.1:8053".parse().unwrap()).await.unwrap();
+    assert!(v4_sock.local_addr().unwrap().is_ipv4());
+    if let Ok(v6_sock) = bind_udp_for_peer("[::1]:8053".parse().unwrap()).await {
+        assert!(v6_sock.local_addr().unwrap().is_ipv6());
+    }
 }

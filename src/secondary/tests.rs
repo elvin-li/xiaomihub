@@ -78,3 +78,62 @@ fn peer_outranks_self_rejects_equal_and_lower_priority() {
     };
     assert!(peer_outranks_self(&higher, &self_p));
 }
+
+#[cfg(unix)]
+#[test]
+fn filesync_permissions_0600_0700_and_manifest_filename_validation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(format!("xh_fs_perm_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let store = HubStore::open(&root).unwrap();
+    let fs_root = root.join("local/filesync");
+    ensure_private_dir(&fs_root).unwrap();
+    let dir_mode = std::fs::metadata(&fs_root).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700);
+
+    let state_path = fs_root.join("state.json");
+    write_filesync_state(
+        &fs_root,
+        &FileSyncState {
+            generation: 1,
+            prev_generation: 0,
+        },
+    )
+    .unwrap();
+    let file_mode = std::fs::metadata(&state_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(file_mode, 0o600);
+
+    // Pre-existing symlink target must not be followed by sync_write_file (replaced atomically or rejected).
+    let secret = root.join("secret.txt");
+    std::fs::write(&secret, b"KEEP").unwrap();
+    let sym = fs_root.join("target.json");
+    std::os::unix::fs::symlink(&secret, &sym).unwrap();
+    sync_write_file(&sym, b"NEW", 0o600).unwrap();
+    assert_eq!(std::fs::read(&secret).unwrap(), b"KEEP");
+    assert_eq!(std::fs::read(&sym).unwrap(), b"NEW");
+    assert_eq!(std::fs::symlink_metadata(&sym).unwrap().permissions().mode() & 0o777, 0o600);
+
+    // recover_filesync_txn must reject traversal filenames inside manifest.json
+    let txn_dir = fs_root.join("txn");
+    ensure_private_dir(&txn_dir).unwrap();
+    let bad_manifest = serde_json::to_vec(&FileSyncTxnManifest {
+        generation: 2,
+        prev_generation: 1,
+        config_changed: false,
+        old_config: BTreeMap::new(),
+        new_config: BTreeMap::new(),
+        writes: vec![TxnWriteEntry {
+            dir: "cloudGraphs".into(),
+            name: "../escape.json".into(),
+            sha256: String::new(),
+            had_prev: false,
+        }],
+        deletes: vec![],
+    })
+    .unwrap();
+    sync_write_file(&txn_dir.join("manifest.json"), &bad_manifest, 0o600).unwrap();
+    assert!(recover_filesync_txn(&store).is_err());
+
+    let _ = std::fs::remove_dir_all(&root);
+}

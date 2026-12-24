@@ -72,6 +72,18 @@ struct IotNotifyMsg<'a> {
 const MAX_HA_CACHED_DEVICES: usize = 4096;
 const MAX_HA_DISCOVERY_HASHES: usize = MAX_HA_CACHED_DEVICES * 12;
 
+/// Validate MQTT topic/discovery prefixes against wildcards, nulls, whitespace, control chars, and empty/edge slashes.
+pub(crate) fn valid_mqtt_prefix(s: &str) -> bool {
+    if s.is_empty() || s.len() > 64 {
+        return false;
+    }
+    if s.starts_with('/') || s.ends_with('/') || s.contains("//") {
+        return false;
+    }
+    !s.chars()
+        .any(|c| matches!(c, '+' | '#' | '\0') || c.is_control() || c.is_whitespace())
+}
+
 impl HaMqttStats {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
@@ -97,10 +109,10 @@ impl HaBridgeSettings {
             username: def_user,
             password: def_pw,
             tls: false,
-            discovery_prefix: if def_disc.is_empty() {
-                "homeassistant".to_string()
+            discovery_prefix: if valid_mqtt_prefix(def_disc.trim()) {
+                def_disc.trim().to_string()
             } else {
-                def_disc
+                "homeassistant".to_string()
             },
             topic_prefix: "xiaomihub".to_string(),
         };
@@ -125,11 +137,19 @@ impl HaBridgeSettings {
                 if let Some(t) = obj.get("tls").and_then(|v| v.as_bool()) {
                     s.tls = t;
                 }
-                if let Some(d) = obj.get("discovery_prefix").and_then(|v| v.as_str()).filter(|v| !v.trim().is_empty()) {
-                    s.discovery_prefix = d.trim().to_string();
+                if let Some(d) = obj.get("discovery_prefix").and_then(|v| v.as_str()).map(str::trim) {
+                    s.discovery_prefix = if valid_mqtt_prefix(d) {
+                        d.to_string()
+                    } else {
+                        "homeassistant".to_string()
+                    };
                 }
-                if let Some(tp) = obj.get("topic_prefix").and_then(|v| v.as_str()).filter(|v| !v.trim().is_empty()) {
-                    s.topic_prefix = tp.trim().to_string();
+                if let Some(tp) = obj.get("topic_prefix").and_then(|v| v.as_str()).map(str::trim) {
+                    s.topic_prefix = if valid_mqtt_prefix(tp) {
+                        tp.to_string()
+                    } else {
+                        "xiaomihub".to_string()
+                    };
                 }
             }
         }

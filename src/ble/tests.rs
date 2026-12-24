@@ -205,3 +205,41 @@ async fn hot_toggle_ble_mesh_while_esphome_active() {
     sup.shutdown_all().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn esphome_backoff_exponential_jitter_auth_cap_and_reset() {
+    assert!(is_esphome_auth_error("Noise handshake failed: invalid PSK"));
+    assert!(is_esphome_auth_error("Authentication error"));
+    assert!(!is_esphome_auth_error("connection refused"));
+
+    assert!(!should_reset_esphome_backoff(false, Duration::from_secs(5)));
+    assert!(should_reset_esphome_backoff(true, Duration::from_secs(1)));
+    assert!(should_reset_esphome_backoff(false, Duration::from_secs(30)));
+
+    // Normal errors ramp 5s -> 10s -> 20s -> 40s -> capped at 60s (±20% jitter).
+    let d1 = esphome_reconnect_delay(1, false, 1);
+    let d2 = esphome_reconnect_delay(2, false, 1);
+    let d5 = esphome_reconnect_delay(5, false, 1);
+    assert!((4_000..=6_000).contains(&d1.as_millis()));
+    assert!((8_000..=12_000).contains(&d2.as_millis()));
+    assert!((48_000..=72_000).contains(&d5.as_millis()));
+
+    // Auth/Noise errors use higher backoff capped at 300s (±20% jitter).
+    let a1 = esphome_reconnect_delay(1, true, 7);
+    let a6 = esphome_reconnect_delay(6, true, 7);
+    assert!((24_000..=36_000).contains(&a1.as_millis()));
+    assert!((240_000..=360_000).contains(&a6.as_millis()));
+
+    // Different seeds spread reconnect delays to avoid lockstep storms.
+    let spread: std::collections::HashSet<u128> = (0u64..16)
+        .map(|s| esphome_reconnect_delay(2, false, s * 97).as_millis())
+        .collect();
+    assert!(spread.len() > 1);
+}
+
+#[test]
+fn linux_hci_retries_only_on_eintr() {
+    assert!(linux_hci::should_retry_hci_io_err(std::io::ErrorKind::Interrupted));
+    assert!(!linux_hci::should_retry_hci_io_err(std::io::ErrorKind::WouldBlock));
+    assert!(!linux_hci::should_retry_hci_io_err(std::io::ErrorKind::BrokenPipe));
+}

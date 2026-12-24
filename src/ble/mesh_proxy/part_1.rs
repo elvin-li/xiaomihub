@@ -55,10 +55,13 @@ pub async fn run_mesh_proxy_manager(
     let mut pct_addrs: Vec<u16> = Vec::new();
     let mut ct_elem_map: HashMap<String, u16> = HashMap::new();
     let mut proxy_cands: HashMap<String, (i32, Instant)> = HashMap::new();
+    let mut proxy_fail_backoff: HashMap<String, (u32, Instant)> = HashMap::new();
     let mut unprov_cands: HashMap<String, (Instant, u16)> = HashMap::new();
     let mut active_conn: Option<(EsphomeGattConn, u32, mpsc::Receiver<Vec<u8>>)> = None;
+    let mut active_conn_mac: Option<String> = None;
     type PendingGattConnect = tokio::task::JoinHandle<Result<(EsphomeGattConn, u32, mpsc::Receiver<Vec<u8>>, i32)>>;
     let mut pending_connect: Option<(CancellationToken, PendingGattConnect)> = None;
+    let mut pending_connect_mac: Option<String> = None;
     let reconnect_wait = Duration::from_secs(reconnect_secs.max(10));
     let mut last_connect_try: Option<Instant> = None;
     let mut health_tracker = MeshHealthTracker::new(HealthMonitorConfig::default());
@@ -95,11 +98,13 @@ pub async fn run_mesh_proxy_manager(
     let mut tid_counter: u8 = 1;
 
     loop {
-        let connect_sleep_dur = if active_conn.is_none() && pending_connect.is_none() && !proxy_cands.is_empty() {
-            Some(
-                last_connect_try
-                    .map(|t| reconnect_wait.saturating_sub(t.elapsed()))
-                    .unwrap_or(Duration::ZERO),
+        let connect_sleep_dur = if active_conn.is_none() && pending_connect.is_none() {
+            next_proxy_connect_delay(
+                &proxy_cands,
+                &proxy_fail_backoff,
+                last_connect_try,
+                reconnect_wait,
+                Instant::now(),
             )
         } else {
             None
@@ -108,7 +113,6 @@ pub async fn run_mesh_proxy_manager(
             _ = cancel.cancelled() => break,
             Some(cand) = adv_rx.recv() => {
                 let now = Instant::now();
-                lifeguard.record_rx(now);
                 if !cand.mac.is_empty() {
                     if let Some(did) = mac_to_did.get(&cand.mac) {
                         let allow = last_adv_health
@@ -138,7 +142,14 @@ pub async fn run_mesh_proxy_manager(
                         if !cand.mac.is_empty() {
                             unprov_cands.remove(&cand.mac);
                         }
-                        if cand.rssi >= proxy_rssi_min && (proxy_filter.is_empty() || cand.mac.contains(&proxy_filter_upper) || cand.local_name.contains(&proxy_filter)) {
+                        if should_accept_proxy_cand(
+                            &cand.mac,
+                            cand.rssi,
+                            proxy_rssi_min,
+                            &proxy_filter,
+                            &proxy_filter_upper,
+                            &cand.local_name,
+                        ) {
                             proxy_cands.insert(cand.mac.clone(), (cand.rssi, now));
                         }
                     } else if *u16_id == AD_UUID_MESH_MESSAGE {
@@ -148,6 +159,7 @@ pub async fn run_mesh_proxy_manager(
                             unprov_cands.remove(&cand.mac);
                         }
                         for ev in events {
+                            let had_conn = active_conn.is_some();
                             publish_decoded_mesh_event(
                                 ev,
                                 &decoder,
@@ -163,6 +175,11 @@ pub async fn run_mesh_proxy_manager(
                                 &mut active_probe,
                             )
                             .await;
+                            if had_conn && active_conn.is_none() {
+                                if let Some(m) = active_conn_mac.take() {
+                                    record_proxy_connect_failure(&mut proxy_fail_backoff, &m, reconnect_wait, Instant::now());
+                                }
+                            }
                         }
                     } else if *u16_id == AD_UUID_MESH_BEACON {
                         if decoder.ingest_mesh_beacon(data).is_some() {
@@ -205,6 +222,7 @@ pub async fn run_mesh_proxy_manager(
                     || unprov_cands.len() > MAX_MESH_CANDS
                 {
                     prune_and_cap_cands(&mut proxy_cands, &mut unprov_cands, now);
+                    prune_proxy_fail_backoff(&mut proxy_fail_backoff, &proxy_cands, now);
                     last_adv_health.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(3600));
                     if last_adv_health.len() > MAX_MESH_CANDS { last_adv_health.clear(); }
                     last_cand_prune = now;
@@ -298,10 +316,17 @@ pub async fn run_mesh_proxy_manager(
                                         Err(e) => Err(e),
                                     };
                                     if drop_dead_conn {
-                                        if let Some((gatt, _, _)) = active_conn.take() {
-                                            gatt.disconnect().await;
+                                        drop_active_conn(
+                                            &mut active_conn,
+                                            &ble_stats,
+                                            &mut health_tracker,
+                                            &mut lifeguard,
+                                            &mut active_probe,
+                                        )
+                                        .await;
+                                        if let Some(m) = active_conn_mac.take() {
+                                            record_proxy_connect_failure(&mut proxy_fail_backoff, &m, reconnect_wait, Instant::now());
                                         }
-                                        ble_stats.mesh_proxy_connected.store(false, Ordering::Relaxed);
                                     }
                                     tx_out
                                 } else {
@@ -490,6 +515,7 @@ pub async fn run_mesh_proxy_manager(
                 }
             } => {
                 if let Some(chunk) = n_res {
+                    lifeguard.record_rx(Instant::now());
                     ble_stats.mesh_rx_pdus.fetch_add(1, Ordering::Relaxed);
                     let events = decoder.ingest_proxy_chunk(&chunk);
                     if decoder.keys.iv_index > seq_store.iv_index() {
@@ -498,6 +524,7 @@ pub async fn run_mesh_proxy_manager(
                         }
                     }
                     for ev in events {
+                        let had_conn = active_conn.is_some();
                         publish_decoded_mesh_event(
                             ev,
                             &decoder,
@@ -513,12 +540,24 @@ pub async fn run_mesh_proxy_manager(
                             &mut active_probe,
                         )
                         .await;
+                        if had_conn && active_conn.is_none() {
+                            if let Some(m) = active_conn_mac.take() {
+                                record_proxy_connect_failure(&mut proxy_fail_backoff, &m, reconnect_wait, Instant::now());
+                            }
+                        }
                     }
                 } else {
-                    if let Some((gatt, _, _)) = active_conn.take() {
-                        gatt.disconnect().await;
+                    drop_active_conn(
+                        &mut active_conn,
+                        &ble_stats,
+                        &mut health_tracker,
+                        &mut lifeguard,
+                        &mut active_probe,
+                    )
+                    .await;
+                    if let Some(m) = active_conn_mac.take() {
+                        record_proxy_connect_failure(&mut proxy_fail_backoff, &m, reconnect_wait, Instant::now());
                     }
-                    ble_stats.mesh_proxy_connected.store(false, Ordering::Relaxed);
                 }
             }
             conn_res = async {
@@ -528,6 +567,7 @@ pub async fn run_mesh_proxy_manager(
                 }
             } => {
                 pending_connect = None;
+                let tried_mac = pending_connect_mac.take();
                 if let Ok(Ok((gatt, h_in, rx, rssi))) = conn_res {
                     if active_conn.is_some() {
                         gatt.disconnect().await;
@@ -551,9 +591,17 @@ pub async fn run_mesh_proxy_manager(
                                 }
                                 if filter_failed {
                                     gatt.disconnect().await;
+                                    if let Some(ref m) = tried_mac {
+                                        record_proxy_connect_failure(&mut proxy_fail_backoff, m, reconnect_wait, Instant::now());
+                                    }
                                 } else {
+                                    if let Some(ref m) = tried_mac {
+                                        proxy_fail_backoff.remove(m);
+                                    }
                                     ble_stats.mesh_proxy_connected.store(true, Ordering::Relaxed);
                                     ble_stats.mesh_proxy_rssi.store(rssi, Ordering::Relaxed);
+                                    lifeguard.proxy_connected = true;
+                                    active_conn_mac = tried_mac;
                                     active_conn = Some((gatt, h_in, rx));
                                     tracing::info!(rssi, "BLE Mesh GATT Proxy session active");
                                 }
@@ -561,9 +609,14 @@ pub async fn run_mesh_proxy_manager(
                             Err(e) => {
                                 tracing::warn!(error = %e, "refusing Mesh proxy filter setup: SEQ persistence failed");
                                 gatt.disconnect().await;
+                                if let Some(ref m) = tried_mac {
+                                    record_proxy_connect_failure(&mut proxy_fail_backoff, m, reconnect_wait, Instant::now());
+                                }
                             }
                         }
                     }
+                } else if let Some(ref m) = tried_mac {
+                    record_proxy_connect_failure(&mut proxy_fail_backoff, m, reconnect_wait, Instant::now());
                 }
             }
             _ = async {
@@ -575,14 +628,16 @@ pub async fn run_mesh_proxy_manager(
             } => {
                 let now = Instant::now();
                 prune_and_cap_cands(&mut proxy_cands, &mut unprov_cands, now);
+                prune_proxy_fail_backoff(&mut proxy_fail_backoff, &proxy_cands, now);
                 last_adv_health.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(3600));
                 if last_adv_health.len() > MAX_MESH_CANDS { last_adv_health.clear(); }
                 last_cand_prune = now;
                 ble_stats.mesh_proxy_count.store(proxy_cands.len(), Ordering::Relaxed);
                 ble_stats.mesh_unprov_count.store(unprov_cands.len(), Ordering::Relaxed);
                 if active_conn.is_none() && pending_connect.is_none() && last_connect_try.is_none_or(|t| t.elapsed() >= reconnect_wait) {
-                    if let Some((best_mac, (rssi, _))) = proxy_cands.iter().max_by_key(|(_, (r, _))| *r).map(|(m, (r, t))| (m.clone(), (*r, *t))) {
-                        last_connect_try = Some(Instant::now());
+                    if let Some((best_mac, rssi)) = select_best_proxy_candidate(&proxy_cands, &proxy_fail_backoff, now) {
+                        last_connect_try = Some(now);
+                        pending_connect_mac = Some(best_mac.clone());
                         let pool = Arc::clone(&esphome_pool);
                         let ctok = cancel.child_token();
                         let ctok_c = ctok.clone();

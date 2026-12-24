@@ -22,6 +22,12 @@ use std::time::Duration;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio_util::sync::CancellationToken;
 
+mod replay;
+use self::replay::{
+    bind_udp_for_peer, build_miio_rpc_response, replay_key_for_payload, UdpReplayGuard,
+    MAX_REPLAY_ENTRIES, MAX_UDP_STAMP_SKEW_SECS,
+};
+
 /// Run Cloud OT (`ots` + LAN UDP `:54321` discovery responder) until cancelled.
 pub async fn run_cloud_ot(
     cfg: Arc<RwLock<NativeConfig>>,
@@ -134,8 +140,14 @@ pub async fn run_cloud_ot(
                     _ = cancel.cancelled() => break,
                     r = tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((otu_host.as_str(), 8053))) => r,
                 };
-                if let Ok(Ok(mut addrs)) = lookup_res {
-                    if let Some(otu_addr) = addrs.next() {
+                if let Ok(Ok(addrs)) = lookup_res {
+                    let addrs_vec: Vec<SocketAddr> = addrs.collect();
+                    let otu_addr = addrs_vec
+                        .iter()
+                        .copied()
+                        .find(|a| a.is_ipv4())
+                        .or_else(|| addrs_vec.first().copied());
+                    if let Some(otu_addr) = otu_addr {
                         tracing::info!(host = %otu_host, addr = %otu_addr, "falling back to cloud otu UDP :8053");
                         if let Err(e) = run_otu_session(
                             otu_addr,
@@ -474,7 +486,7 @@ pub async fn run_otu_session(
     max_duration: Duration,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let sock = UdpSocket::bind("0.0.0.0:0").await?;
+    let sock = bind_udp_for_peer(addr).await?;
     sock.connect(addr).await?;
 
     let mut hello_buf = [0u8; 2048];
@@ -529,6 +541,7 @@ pub async fn run_otu_session(
     req_id = req_id.wrapping_add(1);
 
     let mut confirmed = false;
+    let mut replay_guard = UdpReplayGuard::new(MAX_UDP_STAMP_SKEW_SECS, MAX_REPLAY_ENTRIES);
     let mut last_rx = tokio::time::Instant::now();
     let confirm_deadline = last_rx + Duration::from_secs(6).min(max_duration);
     let stale_timeout = Duration::from_secs(95);
@@ -582,6 +595,12 @@ pub async fn run_otu_session(
                 let n = r?;
                 if let Ok((_, pkt_stamp, Some(pt))) = decode_miio_udp_packet(&hello_buf[..n], &tok_key) {
                     if let Ok(v) = serde_json::from_slice::<Value>(&pt) {
+                        let expected_stamp = base_stamp.wrapping_add(probe_at.elapsed().as_secs() as u32);
+                        let rkey = replay_key_for_payload(&v, &pt);
+                        if !replay_guard.check_and_record(pkt_stamp, expected_stamp, rkey) {
+                            tracing::debug!(addr = %addr, pkt_stamp, expected_stamp, "dropping stale or replayed otu UDP packet");
+                            continue;
+                        }
                         last_rx = tokio::time::Instant::now();
                         if !confirmed {
                             confirmed = true;
@@ -619,90 +638,6 @@ pub async fn run_otu_session(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_miio_rpc_response(
-    req: &Value,
-    method: &str,
-    fallback_id: Value,
-    did: u64,
-    model: &str,
-    token: &str,
-    mac: &str,
-    hw: &str,
-    lan_ip: Ipv4Addr,
-    role_name: Option<&str>,
-    lan_mode: bool,
-) -> Value {
-    let id = req.get("id").cloned().unwrap_or(fallback_id);
-    let result_val = match method {
-        "miIO.info" | "_otc.info" => {
-            let mut info = json!({
-                "life": 600,
-                "cfg_time": 0,
-                "fw_ver": env!("CARGO_PKG_VERSION"),
-                "model": model,
-                "netif": { "localIp": lan_ip.to_string(), "mask": "255.255.255.0" }
-            });
-            if !token.is_empty() {
-                info["token"] = json!(token);
-            }
-            if !mac.is_empty() {
-                info["mac"] = json!(mac);
-            }
-            if !hw.is_empty() {
-                info["hw_ver"] = json!(hw);
-            }
-            info
-        }
-        "local.status" => json!([{
-            "role": role_name.unwrap_or("secondary"),
-            "model": model,
-            "did": did.to_string()
-        }]),
-        "get_properties" | "set_properties" => {
-            let did_s = did.to_string();
-            let items: Vec<Value> = req
-                .get("params")
-                .and_then(|p| p.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .map(|item| {
-                            json!({
-                                "did": item.get("did").cloned().unwrap_or_else(|| json!(did_s)),
-                                "siid": item.get("siid").cloned().unwrap_or(json!(0)),
-                                "piid": item.get("piid").cloned().unwrap_or(json!(0)),
-                                "code": -4001
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            Value::Array(items)
-        }
-        "action" => {
-            let params = req.get("params");
-            json!({
-                "did": params.and_then(|p| p.get("did")).cloned().unwrap_or_else(|| json!(did.to_string())),
-                "siid": params.and_then(|p| p.get("siid")).cloned().unwrap_or(json!(0)),
-                "aiid": params.and_then(|p| p.get("aiid")).cloned().unwrap_or(json!(0)),
-                "code": -4001,
-                "out": []
-            })
-        }
-        _ if lan_mode => {
-            return json!({
-                "id": id,
-                "error": { "code": -32601, "message": "Method not found" }
-            });
-        }
-        _ => json!(["ok"]),
-    };
-    json!({
-        "id": id,
-        "result": result_val
-    })
-}
-
 async fn run_lan_miio_udp(
     port: u16,
     did_str: String,
@@ -711,9 +646,12 @@ async fn run_lan_miio_udp(
     lan_ip: Ipv4Addr,
     cancel: CancellationToken,
 ) -> Result<()> {
+    let Some(tok) = parse_key16(&token_str) else {
+        tracing::warn!(port, "identity.token is empty or invalid; refusing to bind LAN miIO UDP socket (fail-closed)");
+        bail!("invalid or empty miIO LAN token");
+    };
     let sock = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))).await?;
     let did: u64 = did_str.trim().parse::<u64>().unwrap_or(0);
-    let tok = parse_key16(&token_str).unwrap_or([0xffu8; 16]);
     serve_lan_miio_sock(sock, did, tok, token_str, model, lan_ip, cancel).await
 }
 
@@ -728,6 +666,7 @@ async fn serve_lan_miio_sock(
 ) -> Result<()> {
     let mut buf = [0u8; 2048];
     let did32 = did as u32;
+    let mut replay_guard = UdpReplayGuard::new(MAX_UDP_STAMP_SKEW_SECS, MAX_REPLAY_ENTRIES);
 
     loop {
         tokio::select! {
@@ -747,8 +686,13 @@ async fn serve_lan_miio_sock(
                     reply[8..12].copy_from_slice(&did32.to_be_bytes());
                     reply[12..16].copy_from_slice(&stamp.to_be_bytes());
                     let _ = sock.send_to(&reply, peer).await;
-                } else if let Ok((_, _, Some(pt))) = decode_miio_udp_packet(&buf[..n], &tok) {
+                } else if let Ok((_, pkt_stamp, Some(pt))) = decode_miio_udp_packet(&buf[..n], &tok) {
                     if let Ok(req) = serde_json::from_slice::<Value>(&pt) {
+                        let rkey = replay_key_for_payload(&req, &pt);
+                        if !replay_guard.check_and_record(pkt_stamp, stamp, rkey) {
+                            tracing::debug!(peer = %peer, pkt_stamp, stamp, "dropping stale or replayed LAN miIO UDP packet");
+                            continue;
+                        }
                         if let Some(method) = req.get("method").and_then(|v| v.as_str()) {
                             let resp_val = build_miio_rpc_response(
                                 &req,

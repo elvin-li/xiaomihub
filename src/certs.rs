@@ -2,7 +2,10 @@
 
 use crate::config::atomic_write_bytes;
 use anyhow::{bail, Context, Result};
-use rcgen::{BasicConstraints, CertificateParams, DistinguishedName as RcgenDn, DnType, IsCa, KeyPair};
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName as RcgenDn, DnType,
+    ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
+};
 use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
@@ -11,7 +14,7 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{ClientConfig, DigitallySignedStruct, DistinguishedName, ServerConfig, SignatureScheme};
 use sha1::{Digest, Sha1};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 fn crypto_provider() -> Arc<CryptoProvider> {
     static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
@@ -43,18 +46,21 @@ pub fn extract_leaf_cn_der(der: &[u8]) -> Option<String> {
     parse_x509_der(der).ok().map(|p| p.subject_cn)
 }
 
-/// Verify that a peer client certificate CN (`mips.<uid>.<sha1(did)>.<type>`) belongs to `expected_uid` when present.
+/// Verify that a peer client certificate CN (`mips.<uid>.<sha1(did)>.<type>`) belongs to `expected_uid` when configured.
+/// Fails closed when `expected_uid` is non-empty and the CN is empty, lacks the `mips.` prefix, or is malformed.
 pub fn verify_peer_cert_uid(cert_cn: &str, expected_uid: &str) -> bool {
     let exp = expected_uid.trim();
-    if exp.is_empty() || cert_cn.trim().is_empty() {
+    if exp.is_empty() {
         return true;
     }
-    if let Some(rest) = cert_cn.trim().strip_prefix("mips.") {
-        if let Some((cert_uid, _)) = rest.split_once('.') {
-            return cert_uid == exp;
-        }
-    }
-    true
+    let cn = cert_cn.trim();
+    let Some(rest) = cn.strip_prefix("mips.") else {
+        return false;
+    };
+    let Some((cert_uid, tail)) = rest.split_once('.') else {
+        return false;
+    };
+    !cert_uid.is_empty() && !tail.is_empty() && cert_uid == exp
 }
 
 /// Format Xiaomi central mTLS certificate Common Name (`mips.<uid>.<sha1(did)>.<device_type>`).
@@ -82,11 +88,28 @@ pub fn load_or_generate_central_certs(
     ensure_central_certs_with_uid(&id_cdir, uid, did, &hex::encode(mid))
 }
 
+#[cfg(unix)]
+fn tighten_key_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.is_file() && (meta.permissions().mode() & 0o777) != 0o600 {
+            if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+                tracing::warn!(path = %path.display(), error = %e, "failed to tighten private key permissions to 0600");
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn tighten_key_permissions(_path: &Path) {}
+
 fn read_cert_bundle_if_present(cdir: &Path) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     let ca_p = cdir.join("ca.crt");
     let crt_p = cdir.join("device.crt");
     let key_p = cdir.join("device.key");
     if ca_p.is_file() && crt_p.is_file() && key_p.is_file() {
+        tighten_key_permissions(&cdir.join("ca.key"));
+        tighten_key_permissions(&key_p);
         let ca = std::fs::read(&ca_p).ok()?;
         let crt = std::fs::read(&crt_p).ok()?;
         let key = std::fs::read(&key_p).ok()?;
@@ -112,13 +135,28 @@ fn ensure_central_certs_with_uid(
     did: &str,
     mid: &str,
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    static GEN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _guard = GEN_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(bundle) = read_cert_bundle_if_present(cert_dir) {
         return Ok(bundle);
     }
 
+    let now = std::time::SystemTime::now();
+    let not_before = now
+        .checked_sub(std::time::Duration::from_secs(86_400))
+        .unwrap_or(now);
+    let ca_not_after = now + std::time::Duration::from_secs(10 * 365 * 86_400);
+    let dev_not_after = now + std::time::Duration::from_secs(3 * 365 * 86_400);
+
     let ca_key = KeyPair::generate()?;
     let mut ca_params = CertificateParams::default();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.not_before = not_before.into();
+    ca_params.not_after = ca_not_after.into();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     let mut ca_dn = RcgenDn::new();
     ca_dn.push(DnType::CommonName, "XiaomiHub-Central-CA");
     ca_params.distinguished_name = ca_dn;
@@ -131,6 +169,14 @@ fn ensure_central_certs_with_uid(
     };
     let dev_key = KeyPair::generate()?;
     let mut dev_params = CertificateParams::new(vec![cn.clone(), "localhost".into()])?;
+    dev_params.not_before = not_before.into();
+    dev_params.not_after = dev_not_after.into();
+    dev_params.is_ca = IsCa::ExplicitNoCa;
+    dev_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    dev_params.extended_key_usages = vec![
+        ExtendedKeyUsagePurpose::ServerAuth,
+        ExtendedKeyUsagePurpose::ClientAuth,
+    ];
     let mut dev_dn = RcgenDn::new();
     dev_dn.push(DnType::CommonName, cn);
     dev_params.distinguished_name = dev_dn;
@@ -141,10 +187,11 @@ fn ensure_central_certs_with_uid(
     let dev_pem = dev_cert.pem().into_bytes();
     let dev_key_pem = dev_key.serialize_pem().into_bytes();
 
-    atomic_write_bytes(&cert_dir.join("ca.crt"), &ca_pem, 0o644)?;
+    // Persist private keys (0600) before public certs so readers never observe certs without matching keys.
     atomic_write_bytes(&cert_dir.join("ca.key"), &ca_key_pem, 0o600)?;
-    atomic_write_bytes(&cert_dir.join("device.crt"), &dev_pem, 0o644)?;
     atomic_write_bytes(&cert_dir.join("device.key"), &dev_key_pem, 0o600)?;
+    atomic_write_bytes(&cert_dir.join("ca.crt"), &ca_pem, 0o644)?;
+    atomic_write_bytes(&cert_dir.join("device.crt"), &dev_pem, 0o644)?;
 
     Ok((ca_pem, dev_pem, dev_key_pem))
 }
@@ -624,8 +671,21 @@ mod tests {
         assert!(build_mtls_client_config_with_cn(&ca, &crt, &key, &expected_cn).is_ok());
         assert!(build_mtls_server_config(&ca, &crt, &key).is_ok());
 
-        // Validity bounds check: rcgen default notBefore is ~1975; timestamp before notBefore or far future must reject.
+        // Bounded validity windows and X.509 constraints check.
+        let now_secs = crate::util::unix_now_secs();
+        let ca_der = &parse_certs(&ca).unwrap()[0];
+        let ca_parsed = parse_x509_der(ca_der.as_ref()).unwrap();
+        let ca_span = ca_parsed.not_after_unix.saturating_sub(ca_parsed.not_before_unix);
+        assert!(ca_span > 9 * 365 * 86_400 && ca_span < 11 * 365 * 86_400, "unexpected CA span: {ca_span}");
+        assert!(ca_parsed.not_before_unix <= now_secs && ca_parsed.not_before_unix + 2 * 86_400 >= now_secs);
+        assert!(ca_der.as_ref().windows(8).any(|w| w == [0x30, 0x06, 0x01, 0x01, 0xff, 0x02, 0x01, 0x00]));
+
         let parsed = parse_x509_der(leaf.as_ref()).unwrap();
+        let leaf_span = parsed.not_after_unix.saturating_sub(parsed.not_before_unix);
+        assert!(leaf_span > 2 * 365 * 86_400 && leaf_span < 4 * 365 * 86_400, "unexpected leaf span: {leaf_span}");
+        assert!(leaf.as_ref().windows(3).any(|w| w == [0x55, 0x1d, 0x0f])); // KeyUsage
+        assert!(leaf.as_ref().windows(8).any(|w| w == [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01])); // ServerAuth
+        assert!(leaf.as_ref().windows(8).any(|w| w == [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02])); // ClientAuth
         assert!(matches!(
             verifier.verify_leaf_der_at(leaf.as_ref(), UnixTime::since_unix_epoch(Duration::from_secs(parsed.not_before_unix.saturating_sub(1)))),
             Err(rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidYet))
@@ -634,6 +694,55 @@ mod tests {
             verifier.verify_leaf_der_at(leaf.as_ref(), UnixTime::since_unix_epoch(Duration::from_secs(parsed.not_after_unix.saturating_add(1)))),
             Err(rustls::Error::InvalidCertificate(rustls::CertificateError::Expired))
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_peer_cert_uid_fails_closed() {
+        assert!(verify_peer_cert_uid("anything", ""));
+        assert!(verify_peer_cert_uid("", ""));
+        assert!(verify_peer_cert_uid("mips.1000000001.deadbeef.14", "1000000001"));
+        assert!(!verify_peer_cert_uid("mips.9999999999.deadbeef.14", "1000000001"));
+        assert!(!verify_peer_cert_uid("", "1000000001"));
+        assert!(!verify_peer_cert_uid("   ", "1000000001"));
+        assert!(!verify_peer_cert_uid("legacy-cn-without-prefix", "1000000001"));
+        assert!(!verify_peer_cert_uid("mips.1000000001", "1000000001"));
+        assert!(!verify_peer_cert_uid("mips.1000000001.", "1000000001"));
+        assert!(!verify_peer_cert_uid("mips..deadbeef.14", "1000000001"));
+    }
+
+    #[test]
+    fn concurrent_cert_gen_produces_single_consistent_bundle_and_tightens_keys() {
+        let dir = std::env::temp_dir().join(format!("xh_certs_race_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mid = hex::encode(compute_mid("1000000001", "200000000001"));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let d = dir.clone();
+            let m = mid.clone();
+            handles.push(std::thread::spawn(move || {
+                ensure_central_certs_with_uid(&d, "1000000001", "200000002", &m).unwrap()
+            }));
+        }
+        let first = handles.remove(0).join().unwrap();
+        for h in handles {
+            assert_eq!(h.join().unwrap(), first);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for name in ["ca.key", "device.key"] {
+                let p = dir.join(name);
+                let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{name} should be 0600");
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            assert!(read_cert_bundle_if_present(&dir).is_some());
+            for name in ["ca.key", "device.key"] {
+                let mode = std::fs::metadata(dir.join(name)).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{name} should be tightened to 0600 on load");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

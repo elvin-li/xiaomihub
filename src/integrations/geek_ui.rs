@@ -97,6 +97,7 @@ struct RamAssetCache {
 }
 
 const MAX_GEEK_CONNS: usize = 64;
+const MAX_FDS_FETCHES: usize = 4;
 const MAX_HANDOFF_TOKENS: usize = 32;
 const HANDOFF_TTL: Duration = Duration::from_secs(60);
 
@@ -108,6 +109,7 @@ pub struct GeekUiState {
     disk_write_lock: std::sync::Mutex<()>,
     disk_index: std::sync::Mutex<HashMap<String, (usize, u64)>>,
     ram_cache: tokio::sync::Mutex<RamAssetCache>,
+    fds_sem: Arc<tokio::sync::Semaphore>,
     ws_throttle: tokio::sync::Mutex<crate::integrations::LoginThrottle>,
     pub cached_count: AtomicUsize,
 }
@@ -200,6 +202,7 @@ impl GeekUiState {
             disk_write_lock: std::sync::Mutex::new(()),
             disk_index: std::sync::Mutex::new(init_idx),
             ram_cache: tokio::sync::Mutex::new(RamAssetCache::default()),
+            fds_sem: Arc::new(tokio::sync::Semaphore::new(MAX_FDS_FETCHES)),
             ws_throttle: tokio::sync::Mutex::new(crate::integrations::LoginThrottle::new()),
             cached_count: AtomicUsize::new(init_cnt),
         })
@@ -419,18 +422,106 @@ fn geek_auto_login_enabled(data_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn is_allowed_asset_ext(seg: &str) -> bool {
+    let Some((_, ext)) = seg.rsplit_once('.') else {
+        return false;
+    };
+    let lower = ext.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "html"
+            | "htm"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "css"
+            | "json"
+            | "map"
+            | "svg"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "ico"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "eot"
+            | "otf"
+            | "wasm"
+            | "xml"
+            | "txt"
+            | "mp3"
+            | "wav"
+    )
+}
+
 fn sanitize_asset_path(raw: &str) -> Option<String> {
-    if raw.contains("..") || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    let clean_raw = raw.split('?').next().unwrap_or("/");
+    if clean_raw.is_empty() || clean_raw == "/" {
+        return Some("/index.html".to_string());
+    }
+    if clean_raw.len() > 256
+        || clean_raw.contains("..")
+        || clean_raw.contains('\\')
+        || clean_raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
         return None;
     }
-    let clean = raw.split('?').next().unwrap_or("/");
-    if clean == "/" || clean.is_empty() {
-        Some("/index.html".to_string())
-    } else if clean.starts_with('/') {
-        Some(clean.to_string())
-    } else {
-        Some(format!("/{clean}"))
+    let lower_raw = clean_raw.to_ascii_lowercase();
+    if lower_raw.contains("%2f") || lower_raw.contains("%5c") || lower_raw.contains("%00") {
+        return None;
     }
+    let raw_bytes = clean_raw.as_bytes();
+    let mut i = 0usize;
+    while i < raw_bytes.len() {
+        if raw_bytes[i] == b'%' {
+            if i + 2 >= raw_bytes.len()
+                || !raw_bytes[i + 1].is_ascii_hexdigit()
+                || !raw_bytes[i + 2].is_ascii_hexdigit()
+            {
+                return None;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    let decoded = crate::integrations::luci_auth::percent_decode_utf8(clean_raw);
+    if decoded.is_empty() || decoded == "/" {
+        return Some("/index.html".to_string());
+    }
+    if decoded.len() > 256
+        || decoded.contains('%')
+        || decoded.contains('\\')
+        || decoded.contains("//")
+        || decoded.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    let normalized = if decoded.starts_with('/') {
+        decoded
+    } else {
+        format!("/{decoded}")
+    };
+    let mut last_seg = "";
+    for seg in normalized[1..].split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        if !seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return None;
+        }
+        last_seg = seg;
+    }
+    if last_seg.is_empty() || !is_allowed_asset_ext(last_seg) {
+        return None;
+    }
+    Some(normalized)
 }
 
 fn guess_content_type(path: &str) -> &'static str {
@@ -513,9 +604,34 @@ async fn read_http_head(tcp: &mut TcpStream, timeout_dur: Duration, max_bytes: u
     Ok(buf)
 }
 
+fn is_centrallink_ws_path(req_target: &str) -> bool {
+    let raw_path = req_target.split('?').next().unwrap_or("");
+    if raw_path.contains("..")
+        || raw_path.contains('\\')
+        || raw_path.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    let lower = raw_path.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") || lower.contains("%00") {
+        return false;
+    }
+    raw_path == "/centrallinkws" || raw_path.starts_with("/centrallinkws/")
+}
+
 fn is_ws_upgrade_head(head: &[u8]) -> bool {
     let text = String::from_utf8_lossy(head);
-    text.lines().any(|line| {
+    let mut lines = text.lines();
+    let Some(req_line) = lines.next() else {
+        return false;
+    };
+    let Some(req_target) = req_line.split_whitespace().nth(1) else {
+        return false;
+    };
+    if !is_centrallink_ws_path(req_target) {
+        return false;
+    }
+    lines.any(|line| {
         if let Some((k, v)) = line.split_once(':') {
             k.trim().eq_ignore_ascii_case("upgrade")
                 && v.to_ascii_lowercase().contains("websocket")
@@ -630,6 +746,12 @@ use self::part_1::try_parse_ws_frame;
 #[cfg(test)]
 #[allow(unused_imports)]
 use self::part_1::ws_read_frame;
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::part_1::parse_ws_headers;
+#[cfg(test)]
+#[allow(unused_imports)]
+use self::part_1::is_trusted_ws_unix_socket;
 
 #[cfg(test)]
 mod tests;

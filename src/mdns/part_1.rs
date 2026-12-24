@@ -389,12 +389,21 @@ pub async fn run_mdns_discovery(
             } => {
                 if let Ok((n, peer_addr)) = res {
                     if let (Some((prof, port)), SocketAddr::V4(v4)) = (parse_ot_beacon(&buf[..n]), peer_addr) {
-                        peers.upsert(
-                            format!("udp:{}@{}", prof.did, v4.ip()),
+                        let ip = *v4.ip();
+                        if port == 0
+                            || ip == lan_ip
+                            || ip.is_loopback()
+                            || ip.is_unspecified()
+                            || (did != 0 && prof.did == did)
+                        {
+                            continue;
+                        }
+                        peers.upsert_beacon(
+                            format!("udp:{}@{ip}", prof.did),
                             DiscoveredPeer {
                                 instance: format!("beacon-{}", prof.did),
-                                host: v4.ip().to_string(),
-                                ip: *v4.ip(),
+                                host: ip.to_string(),
+                                ip,
                                 port,
                                 profile: prof,
                                 last_seen: Instant::now(),

@@ -85,6 +85,8 @@ pub struct MeshDeviceIndex {
 }
 
 const MAX_MESH_CANDS: usize = 64;
+const PROXY_MAX_BACKOFF_SECS: u64 = 180;
+const IND_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 
 type ActiveProbe = (String, Instant, u64, Option<Instant>, (u32, u32), bool);
 
@@ -401,6 +403,131 @@ fn prune_and_cap_cands(
     }
 }
 
+fn should_accept_proxy_cand(
+    mac: &str,
+    rssi: i32,
+    rssi_min: i32,
+    filter: &str,
+    filter_upper: &str,
+    local_name: &str,
+) -> bool {
+    !mac.is_empty()
+        && rssi >= rssi_min
+        && (filter.is_empty() || mac.contains(filter_upper) || local_name.contains(filter))
+}
+
+fn select_best_proxy_candidate(
+    proxy_cands: &HashMap<String, (i32, Instant)>,
+    fail_backoff: &HashMap<String, (u32, Instant)>,
+    now: Instant,
+) -> Option<(String, i32)> {
+    proxy_cands
+        .iter()
+        .filter(|(mac, _)| {
+            !mac.is_empty()
+                && fail_backoff
+                    .get(*mac)
+                    .is_none_or(|(_, until)| now >= *until)
+        })
+        .max_by_key(|(_, (rssi, _))| *rssi)
+        .map(|(mac, (rssi, _))| (mac.clone(), *rssi))
+}
+
+fn next_proxy_connect_delay(
+    proxy_cands: &HashMap<String, (i32, Instant)>,
+    fail_backoff: &HashMap<String, (u32, Instant)>,
+    last_connect_try: Option<Instant>,
+    reconnect_wait: Duration,
+    now: Instant,
+) -> Option<Duration> {
+    if proxy_cands.is_empty() {
+        return None;
+    }
+    let global_wait = last_connect_try
+        .map(|t| reconnect_wait.saturating_sub(now.saturating_duration_since(t)))
+        .unwrap_or(Duration::ZERO);
+    if select_best_proxy_candidate(proxy_cands, fail_backoff, now).is_some() {
+        return Some(global_wait);
+    }
+    let next_cd = proxy_cands
+        .keys()
+        .filter(|mac| !mac.is_empty())
+        .filter_map(|mac| fail_backoff.get(mac).map(|(_, until)| *until))
+        .min()
+        .map(|until| until.saturating_duration_since(now))?;
+    Some(global_wait.max(next_cd))
+}
+
+fn record_proxy_connect_failure(
+    fail_backoff: &mut HashMap<String, (u32, Instant)>,
+    mac: &str,
+    base_wait: Duration,
+    now: Instant,
+) -> Duration {
+    if mac.is_empty() {
+        return base_wait;
+    }
+    let entry = fail_backoff.entry(mac.to_string()).or_insert((0, now));
+    entry.0 = entry.0.saturating_add(1);
+    let mult = 1u32 << entry.0.saturating_sub(1).min(5);
+    let base = base_wait.max(Duration::from_secs(10));
+    let cooldown = base
+        .saturating_mul(mult)
+        .min(Duration::from_secs(PROXY_MAX_BACKOFF_SECS));
+    entry.1 = now + cooldown;
+    cooldown
+}
+
+fn prune_proxy_fail_backoff(
+    fail_backoff: &mut HashMap<String, (u32, Instant)>,
+    proxy_cands: &HashMap<String, (i32, Instant)>,
+    now: Instant,
+) {
+    fail_backoff.retain(|mac, (_, until)| *until > now || proxy_cands.contains_key(mac));
+    while fail_backoff.len() > MAX_MESH_CANDS {
+        if let Some(soonest) = fail_backoff
+            .iter()
+            .min_by_key(|(_, (_, until))| *until)
+            .map(|(m, _)| m.clone())
+        {
+            fail_backoff.remove(&soonest);
+        } else {
+            break;
+        }
+    }
+}
+
+async fn drop_active_conn(
+    active_conn: &mut Option<(EsphomeGattConn, u32, mpsc::Receiver<Vec<u8>>)>,
+    ble_stats: &BleStats,
+    health_tracker: &mut MeshHealthTracker,
+    lifeguard: &mut LifeguardObserver,
+    active_probe: &mut Option<ActiveProbe>,
+) {
+    if let Some((gatt, _, _)) = active_conn.take() {
+        gatt.disconnect().await;
+    }
+    ble_stats.mesh_proxy_connected.store(false, Ordering::Relaxed);
+    lifeguard.proxy_connected = false;
+    if let Some((pd, _, gen, tr, pcmd, pver)) = active_probe.take() {
+        if let Some(rec) = health_tracker.records.get_mut(&pd) {
+            rec.probe_inflight = false;
+        }
+        let now = Instant::now();
+        let _ = health_tracker.record_probe_result(
+            &pd,
+            ProbeOutcome::ProxyDisconnected,
+            Some(gen),
+            tr,
+            None,
+            None,
+            Some(pcmd),
+            pver,
+            now,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn publish_decoded_mesh_event(
     ev: DecodedMeshEvent,
@@ -416,39 +543,37 @@ async fn publish_decoded_mesh_event(
     lifeguard: &mut LifeguardObserver,
     active_probe: &mut Option<ActiveProbe>,
 ) {
+    let mut ind_ack_failed = false;
     if let Some(ref ack_params) = ev.ind_ack_params {
         let ack_pdu = encode_xiaomi_ind_ack(ack_params);
         if active_conn.is_some() {
             let _ = seq_store.ensure_headroom_async(8).await;
-            let write_failed = if let Some((ref gatt, h_in, _)) = *active_conn {
+            ind_ack_failed = if let Some((ref gatt, h_in, _)) = *active_conn {
                 if let Ok(pks) =
                     build_access_tx_chunks(&decoder.keys, ev.src, &ack_pdu, seq_store, 7, gatt.mtu as usize)
                 {
                     let gatt_ref = gatt;
-                    send_sar_chunks(&pks, |p| async move {
+                    let ack_fut = send_sar_chunks(&pks, |p| async move {
                         gatt_ref.write_char(h_in, &p, false).await?;
                         tokio::time::sleep(Duration::from_millis(12)).await;
                         Ok(())
-                    })
-                    .await
-                    .is_err()
+                    });
+                    !matches!(tokio::time::timeout(IND_ACK_TIMEOUT, ack_fut).await, Ok(Ok(_)))
                 } else {
                     false
                 }
             } else {
                 false
             };
-            if write_failed {
-                if let Some((gatt, _, _)) = active_conn.take() {
-                    gatt.disconnect().await;
-                }
-                ble_stats.mesh_proxy_connected.store(false, Ordering::Relaxed);
-            }
         }
     }
     if let Some((did, elem_idx)) = dev_index.by_unicast.get(&ev.src).cloned() {
         let now = Instant::now();
-        lifeguard.record_rx(now);
+        // When a GATT Proxy session is active, only incoming 0x2ADE chunks refresh Lifeguard RX
+        // so unrelated ADV relays cannot mask a stalled GATT notification pipe.
+        if active_conn.is_none() {
+            lifeguard.record_rx(now);
+        }
         ble_stats.mesh_events_sent.fetch_add(1, Ordering::Relaxed);
         let link_props: Vec<(u32, u32, LinkVal)> = ev
             .props
@@ -501,6 +626,9 @@ async fn publish_decoded_mesh_event(
                 payload.to_string().into_bytes(),
             );
         }
+    }
+    if ind_ack_failed {
+        drop_active_conn(active_conn, ble_stats, health_tracker, lifeguard, active_probe).await;
     }
 }
 

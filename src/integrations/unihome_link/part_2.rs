@@ -24,7 +24,12 @@ pub(super) async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
     let mut need_auth = false;
     let mut server_features: u64 = 0;
     let mut frame_auth: Option<FrameAuthSession> = None;
-    let handshake_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let handshake_deadline = tokio::time::Instant::now()
+        + if is_unix {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_secs(5)
+        };
     let mut last_rx = tokio::time::Instant::now();
 
     loop {
@@ -200,15 +205,31 @@ pub(super) async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                     FT_GET => {
                         let vals = body.as_ref().and_then(|v| v.as_list()).unwrap_or(&[]);
-                        let res_val = hub.handle_get(vals);
-                        let reply = encode_frame(FT_RESULT, seq, Some(&res_val))?;
-                        write_link_wire(&mut stream, &reply, &mut frame_auth).await?;
+                        match hub.handle_get(vals) {
+                            Ok(res_val) => {
+                                let reply = encode_frame(FT_RESULT, seq, Some(&res_val))?;
+                                write_link_wire(&mut stream, &reply, &mut frame_auth).await?;
+                            }
+                            Err((code, msg)) => {
+                                let err = LinkVal::List(vec![LinkVal::Int(code), LinkVal::Str(msg)]);
+                                let reply = encode_frame(FT_ERROR, seq, Some(&err))?;
+                                write_link_wire(&mut stream, &reply, &mut frame_auth).await?;
+                            }
+                        }
                     }
                     FT_SET => {
                         let vals = body.as_ref().and_then(|v| v.as_list()).unwrap_or(&[]);
-                        let res_val = hub.handle_set(vals, &role_state).await;
-                        let reply = encode_frame(FT_RESULT, seq, Some(&res_val))?;
-                        write_link_wire(&mut stream, &reply, &mut frame_auth).await?;
+                        match hub.handle_set(vals, &role_state, &cancel).await {
+                            Ok(res_val) => {
+                                let reply = encode_frame(FT_RESULT, seq, Some(&res_val))?;
+                                write_link_wire(&mut stream, &reply, &mut frame_auth).await?;
+                            }
+                            Err((code, msg)) => {
+                                let err = LinkVal::List(vec![LinkVal::Int(code), LinkVal::Str(msg)]);
+                                let reply = encode_frame(FT_ERROR, seq, Some(&err))?;
+                                write_link_wire(&mut stream, &reply, &mut frame_auth).await?;
+                            }
+                        }
                     }
                     FT_ACTION => {
                         match hub.handle_action(body.as_ref(), &role_state).await {
@@ -249,16 +270,19 @@ pub(super) async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
             _ = cancel.cancelled() => {
                 if stage == ClientStage::Ready {
                     if let Ok(bye) = encode_frame(FT_BYE, 0, None) {
-                        let wire = if let Some(ref mut fa) = frame_auth {
-                            fa.tx_seq = fa.tx_seq.wrapping_add(1).max(1);
-                            strip_frame_length(&bye)
-                                .ok()
-                                .and_then(|inner| wrap_auth_frame(&fa.s2c_key, MAC_DIR_S2C, fa.tx_seq, inner).ok())
-                                .unwrap_or(bye)
+                        let wire_opt = if let Some(ref mut fa) = frame_auth {
+                            fa.tx_seq.checked_add(1).and_then(|next_seq| {
+                                let inner = strip_frame_length(&bye).ok()?;
+                                let wrapped = wrap_auth_frame(&fa.s2c_key, MAC_DIR_S2C, next_seq, inner).ok()?;
+                                fa.tx_seq = next_seq;
+                                Some(wrapped)
+                            })
                         } else {
-                            bye
+                            Some(bye)
                         };
-                        let _ = write_all_timed(&mut stream, &wire, Duration::from_millis(200), "unihome link bye").await;
+                        if let Some(wire) = wire_opt {
+                            let _ = write_all_timed(&mut stream, &wire, Duration::from_millis(200), "unihome link bye").await;
+                        }
                     }
                 }
                 return Ok(());

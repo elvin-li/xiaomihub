@@ -51,10 +51,17 @@ pub struct DiscoveredPeer {
 
 pub const PEER_TTL: Duration = Duration::from_secs(180);
 pub const MAX_PEERS: usize = 256;
+pub const MAX_BEACON_PEERS: usize = 64;
+
+#[derive(Default)]
+struct PeerMaps {
+    mdns: HashMap<String, DiscoveredPeer>,
+    beacon: HashMap<String, DiscoveredPeer>,
+}
 
 #[derive(Default)]
 pub struct PeerDiscoveryStore {
-    peers: RwLock<HashMap<String, DiscoveredPeer>>,
+    peers: RwLock<PeerMaps>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -363,9 +370,9 @@ impl PeerDiscoveryStore {
         Arc::new(Self::default())
     }
 
-    fn prune_and_cap_locked(g: &mut HashMap<String, DiscoveredPeer>, now: Instant) {
+    fn prune_and_cap_map(g: &mut HashMap<String, DiscoveredPeer>, cap: usize, now: Instant) {
         g.retain(|_, p| now.saturating_duration_since(p.last_seen) <= PEER_TTL);
-        while g.len() > MAX_PEERS {
+        while g.len() > cap {
             if let Some(oldest_k) = g
                 .iter()
                 .min_by_key(|(_, p)| p.last_seen)
@@ -378,11 +385,30 @@ impl PeerDiscoveryStore {
         }
     }
 
+    fn prune_and_cap_locked(g: &mut PeerMaps, now: Instant) {
+        Self::prune_and_cap_map(&mut g.mdns, MAX_PEERS, now);
+        Self::prune_and_cap_map(&mut g.beacon, MAX_BEACON_PEERS, now);
+    }
+
     pub fn upsert(&self, key: String, peer: DiscoveredPeer) {
         let now = Instant::now();
         let mut g = self.peers.write().unwrap_or_else(|e| e.into_inner());
         if now.saturating_duration_since(peer.last_seen) <= PEER_TTL {
-            g.insert(key, peer);
+            g.mdns.insert(key, peer);
+        }
+        Self::prune_and_cap_locked(&mut g, now);
+    }
+
+    /// Insert an unauthenticated UDP `:53535` OT beacon peer into its own bounded quota
+    /// so forged beacons can never evict legitimate mDNS peers.
+    pub fn upsert_beacon(&self, key: String, peer: DiscoveredPeer) {
+        if peer.port == 0 {
+            return;
+        }
+        let now = Instant::now();
+        let mut g = self.peers.write().unwrap_or_else(|e| e.into_inner());
+        if now.saturating_duration_since(peer.last_seen) <= PEER_TTL {
+            g.beacon.insert(key, peer);
         }
         Self::prune_and_cap_locked(&mut g, now);
     }
@@ -399,16 +425,17 @@ impl PeerDiscoveryStore {
         Self::prune_and_cap_locked(&mut g, now);
 
         let existing_key = g
+            .mdns
             .iter()
             .find(|(_, p)| p.instance.eq_ignore_ascii_case(&svc.instance))
             .map(|(k, _)| k.clone());
 
         let new_ip = svc.ip;
         let new_host = svc.host.clone();
-        let new_port = svc.port;
+        let new_port = svc.port.filter(|&p| p > 0);
         let new_prof = svc.profile_b64.as_deref().and_then(CentralProfile::from_b64);
 
-        let result = if let Some(mut merged) = existing_key.and_then(|old_k| g.remove(&old_k)) {
+        let result = if let Some(mut merged) = existing_key.and_then(|old_k| g.mdns.remove(&old_k)) {
             if let Some(ip) = new_ip {
                 merged.ip = ip;
             }
@@ -418,12 +445,15 @@ impl PeerDiscoveryStore {
             if let Some(p) = new_port {
                 merged.port = p;
             }
+            if merged.port == 0 {
+                merged.port = DEFAULT_MQTT_PORT;
+            }
             if let Some(prof) = new_prof {
                 merged.profile = prof;
             }
             merged.last_seen = now;
             let k = format!("{}@{}", merged.instance, merged.ip);
-            g.insert(k, merged.clone());
+            g.mdns.insert(k, merged.clone());
             merged
         } else {
             let ip = new_ip.unwrap_or(fallback_ip);
@@ -435,7 +465,7 @@ impl PeerDiscoveryStore {
                 profile: new_prof.unwrap_or_default(),
                 last_seen: now,
             };
-            g.insert(format!("{}@{}", peer.instance, peer.ip), peer.clone());
+            g.mdns.insert(format!("{}@{}", peer.instance, peer.ip), peer.clone());
             peer
         };
         Self::prune_and_cap_locked(&mut g, now);
@@ -444,30 +474,37 @@ impl PeerDiscoveryStore {
 
     pub fn remove_instance(&self, instance: &str) {
         let mut g = self.peers.write().unwrap_or_else(|e| e.into_inner());
-        g.retain(|_, v| !v.instance.eq_ignore_ascii_case(instance));
+        g.mdns.retain(|_, v| !v.instance.eq_ignore_ascii_case(instance));
     }
 
     pub fn list(&self) -> Vec<DiscoveredPeer> {
         let now = Instant::now();
         let mut g = self.peers.write().unwrap_or_else(|e| e.into_inner());
         Self::prune_and_cap_locked(&mut g, now);
-        g.values().cloned().collect()
+        g.mdns.values().chain(g.beacon.values()).cloned().collect()
     }
 
     /// Find best Primary candidate in the same home (`mid`), excluding self.
+    /// Rejects offline peers, port 0, and returns `None` when `self_mid` is all-zero.
     pub fn best_primary_for_home(
         &self,
         self_mid: &[u8; 8],
         self_did: u64,
         self_ip: Ipv4Addr,
     ) -> Option<DiscoveredPeer> {
+        if *self_mid == [0u8; 8] {
+            return None;
+        }
         let now = Instant::now();
         let mut g = self.peers.write().unwrap_or_else(|e| e.into_inner());
         Self::prune_and_cap_locked(&mut g, now);
-        g.values()
+        g.mdns
+            .values()
+            .chain(g.beacon.values())
             .filter(|p| p.ip != self_ip && !p.ip.is_loopback() && !p.ip.is_unspecified())
+            .filter(|p| p.port > 0 && p.profile.online == 1)
             .filter(|p| self_did == 0 || p.profile.did != self_did)
-            .filter(|p| *self_mid == [0u8; 8] || p.profile.mid == *self_mid)
+            .filter(|p| p.profile.mid == *self_mid)
             .filter(|p| p.profile.role == ROLE_PRIMARY)
             .max_by(|a, b| compare_profiles(&a.profile, &b.profile))
             .cloned()

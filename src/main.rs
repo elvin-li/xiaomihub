@@ -537,6 +537,10 @@ async fn run_daemon(config_path: PathBuf, haos_options: Option<PathBuf>) -> Resu
     wal_tok.cancel();
     let _ = wal_task.await;
     sup.shutdown_all().await;
+    let bus_drops = bus.dropped_messages();
+    if bus_drops > 0 {
+        tracing::warn!(dropped_messages = bus_drops, "MIPS bus experienced overflow drops during run");
+    }
     let st_ckpt = Arc::clone(&store);
     let _ = tokio::task::spawn_blocking(move || st_ckpt.checkpoint_truncate()).await;
     Ok(())

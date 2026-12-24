@@ -20,6 +20,31 @@ pub fn collect_filesync_snapshot_filtered(
             });
         }
     };
+    let cfg_wire_len = match serde_json::to_vec(&cfg_dump) {
+        Ok(b) => b.len(),
+        Err(e) => {
+            return json!({
+                "version": 2,
+                "ok": false,
+                "complete": false,
+                "config_complete": false,
+                "error": format!("config serialize failed: {e}"),
+                "dirs": {},
+                "files": Value::Null,
+            });
+        }
+    };
+    if cfg_wire_len > MAX_FILESYNC_WIRE_BYTES {
+        return json!({
+            "version": 2,
+            "ok": false,
+            "complete": false,
+            "config_complete": false,
+            "error": format!("config payload ({cfg_wire_len} bytes) exceeds 12 MiB wire limit"),
+            "dirs": {},
+            "files": Value::Null,
+        });
+    }
 
     let mut entries = Vec::new();
     let mut total_bytes = 0usize;
@@ -55,21 +80,19 @@ pub fn collect_filesync_snapshot_filtered(
                 overall_err = Some(msg);
                 break;
             }
-            Ok(_) => match std::fs::metadata(&path) {
-                Ok(m) if m.is_dir() => {}
-                Ok(_) => {
-                    let msg = format!("{dir_tag} is not a directory");
-                    dirs_meta.insert(dir_tag.to_string(), json!({"status": "error", "error": &msg}));
-                    overall_err = Some(msg);
-                    break;
-                }
-                Err(e) => {
-                    let msg = format!("stat {dir_tag} target failed: {e}");
-                    dirs_meta.insert(dir_tag.to_string(), json!({"status": "error", "error": &msg}));
-                    overall_err = Some(msg);
-                    break;
-                }
-            },
+            Ok(m) if m.file_type().is_symlink() => {
+                let msg = format!("{dir_tag} must not be a symlink");
+                dirs_meta.insert(dir_tag.to_string(), json!({"status": "error", "error": &msg}));
+                overall_err = Some(msg);
+                break;
+            }
+            Ok(m) if m.file_type().is_dir() => {}
+            Ok(_) => {
+                let msg = format!("{dir_tag} is not a directory");
+                dirs_meta.insert(dir_tag.to_string(), json!({"status": "error", "error": &msg}));
+                overall_err = Some(msg);
+                break;
+            }
         }
 
         let rd = match std::fs::read_dir(&path) {
@@ -129,7 +152,7 @@ pub fn collect_filesync_snapshot_filtered(
 
         let mut dir_count = 0usize;
         for (name, p) in candidates {
-            let meta = match std::fs::metadata(&p) {
+            let meta = match std::fs::symlink_metadata(&p) {
                 Ok(m) => m,
                 Err(e) => {
                     let msg = format!("stat {dir_tag}/{name} failed: {e}");
@@ -138,7 +161,7 @@ pub fn collect_filesync_snapshot_filtered(
                     break;
                 }
             };
-            if !meta.is_file() {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
                 let msg = format!("{dir_tag}/{name} is not a regular file");
                 dirs_meta.insert(dir_tag.to_string(), json!({"status": "error", "error": &msg}));
                 overall_err = Some(msg);
@@ -157,8 +180,8 @@ pub fn collect_filesync_snapshot_filtered(
                 break;
             }
 
-            let file = match std::fs::File::open(&p) {
-                Ok(f) => f,
+            let (file, _) = match crate::secondary::open_nofollow_read(&p) {
+                Ok(pair) => pair,
                 Err(e) => {
                     let msg = format!("open {dir_tag}/{name} failed: {e}");
                     dirs_meta.insert(dir_tag.to_string(), json!({"status": "error", "error": &msg}));
@@ -218,16 +241,37 @@ pub fn collect_filesync_snapshot_filtered(
         });
     }
 
-    json!({
+    let snap = json!({
         "version": 2,
         "ok": true,
         "complete": true,
         "config_complete": true,
         "error": Value::Null,
         "config": cfg_dump,
-        "dirs": Value::Object(dirs_meta),
+        "dirs": Value::Object(dirs_meta.clone()),
         "files": entries,
-    })
+    });
+    match serde_json::to_vec(&snap) {
+        Ok(wire) if wire.len() <= MAX_FILESYNC_WIRE_BYTES => snap,
+        Ok(wire) => json!({
+            "version": 2,
+            "ok": false,
+            "complete": false,
+            "config_complete": false,
+            "error": format!("serialized fileSync snapshot ({} bytes) exceeds 12 MiB wire limit", wire.len()),
+            "dirs": Value::Object(dirs_meta),
+            "files": Value::Null,
+        }),
+        Err(e) => json!({
+            "version": 2,
+            "ok": false,
+            "complete": false,
+            "config_complete": false,
+            "error": format!("serialize fileSync snapshot failed: {e}"),
+            "dirs": Value::Object(dirs_meta),
+            "files": Value::Null,
+        }),
+    }
 }
 
 pub(super) async fn run_primary_filesync_server(
@@ -257,31 +301,53 @@ pub(super) async fn run_primary_filesync_server(
                 };
                 let psk_c = psk.clone();
                 let st_c = Arc::clone(&store);
+                let conn_tok = cancel.child_token();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Ok(Ok((mut sess, _id))) = tokio::time::timeout(
-                        Duration::from_secs(6),
-                        PskSession::accept(tcp, |_| Some(psk_c.clone())),
-                    ).await {
-                        let req_dirs: Option<Vec<String>> = match tokio::time::timeout(Duration::from_secs(5), sess.read_app_chunk(1024)).await {
-                            Ok(Ok(chunk)) if !chunk.is_empty() => serde_json::from_slice::<Value>(&chunk)
-                                .ok()
-                                .and_then(|v| v.get("dirs")?.as_array().cloned())
-                                .map(|arr| {
-                                    arr.into_iter()
-                                        .filter_map(|x| x.as_str().map(str::to_string))
-                                        .collect::<Vec<_>>()
-                                })
-                                .filter(|v| !v.is_empty()),
-                            _ => None,
+                    let accept_res = tokio::select! {
+                        _ = conn_tok.cancelled() => return,
+                        r = tokio::time::timeout(
+                            Duration::from_secs(6),
+                            PskSession::accept(tcp, |_| Some(psk_c.clone())),
+                        ) => r,
+                    };
+                    if let Ok(Ok((mut sess, _id))) = accept_res {
+                        let req_dirs: Option<Vec<String>> = tokio::select! {
+                            _ = conn_tok.cancelled() => {
+                                let _ = tokio::time::timeout(Duration::from_secs(1), sess.close()).await;
+                                return;
+                            }
+                            r = tokio::time::timeout(Duration::from_secs(5), sess.read_app_chunk(1024)) => match r {
+                                Ok(Ok(chunk)) if !chunk.is_empty() => serde_json::from_slice::<Value>(&chunk)
+                                    .ok()
+                                    .and_then(|v| v.get("dirs")?.as_array().cloned())
+                                    .map(|arr| {
+                                        arr.into_iter()
+                                            .filter_map(|x| x.as_str().map(str::to_string))
+                                            .collect::<Vec<_>>()
+                                    })
+                                    .filter(|v| !v.is_empty()),
+                                _ => None,
+                            }
                         };
-                        let body = tokio::task::spawn_blocking(move || {
-                            serde_json::to_vec(&collect_filesync_snapshot_filtered(&st_c, req_dirs.as_deref()))
-                                .unwrap_or_default()
-                        })
-                        .await
-                        .unwrap_or_default();
-                        let _ = tokio::time::timeout(Duration::from_secs(15), sess.write_all_app(&body)).await;
+                        let body = tokio::select! {
+                            _ = conn_tok.cancelled() => {
+                                let _ = tokio::time::timeout(Duration::from_secs(1), sess.close()).await;
+                                return;
+                            }
+                            r = tokio::task::spawn_blocking(move || {
+                                serde_json::to_vec(&collect_filesync_snapshot_filtered(&st_c, req_dirs.as_deref()))
+                                    .unwrap_or_default()
+                            }) => r.unwrap_or_default(),
+                        };
+                        if conn_tok.is_cancelled() {
+                            let _ = tokio::time::timeout(Duration::from_secs(1), sess.close()).await;
+                            return;
+                        }
+                        tokio::select! {
+                            _ = conn_tok.cancelled() => {}
+                            _ = tokio::time::timeout(Duration::from_secs(15), sess.write_all_app(&body)) => {}
+                        }
                         let _ = tokio::time::timeout(Duration::from_secs(2), sess.close()).await;
                     }
                 });

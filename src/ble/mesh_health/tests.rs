@@ -247,3 +247,115 @@ fn unverified_probe_rotation_backoff_and_silence_offline_convergence() {
     assert_eq!(tracker.records["lamp_unv"].state, HealthState::Offline);
     assert_eq!(tracker.records["lamp_unv"].offline_reason, "unverified_silence_timeout");
 }
+
+#[test]
+fn probe_inflight_cleared_on_reply_conclusion_and_trusted_traffic() {
+    let mut cfg = HealthMonitorConfig::default();
+    cfg.startup_grace_min_s = 0.0;
+    cfg.fallback_silence_timeout_s = 15.0;
+    cfg.fallback_jitter_max_s = 0.0;
+    cfg.probe_max_retries = 2;
+
+    let t0 = Instant::now();
+    let mut tracker = MeshHealthTracker::new(cfg);
+    tracker.register("lamp1", PowerSource::Mains, t0, true);
+    tracker.register_probe_candidate("lamp1", 2, 1, true);
+
+    // 1. Responded clears probe_inflight so subsequent silence triggers evaluate_due().
+    tracker.submit_suspect_evidence("lamp1", "silence_timeout", t0, None);
+    let gen1 = tracker.records["lamp1"].generation;
+    let tr1 = tracker.records["lamp1"].last_trusted;
+    tracker.records.get_mut("lamp1").unwrap().probe_inflight = true;
+    tracker.record_probe_result(
+        "lamp1",
+        ProbeOutcome::Responded,
+        Some(gen1),
+        tr1,
+        Some(40.0),
+        None,
+        Some((2, 1)),
+        true,
+        t0 + Duration::from_secs(1),
+    );
+    assert!(!tracker.records["lamp1"].probe_inflight);
+    assert_eq!(tracker.records["lamp1"].state, HealthState::Online);
+    let (due, _) = tracker.evaluate_due(t0 + Duration::from_secs(20));
+    assert_eq!(due, vec!["lamp1".to_string()]);
+
+    // 2. Non-failure outcome clears probe_inflight.
+    tracker.records.get_mut("lamp1").unwrap().probe_inflight = true;
+    let gen2 = tracker.records["lamp1"].generation;
+    let tr2 = tracker.records["lamp1"].last_trusted;
+    tracker.record_probe_result(
+        "lamp1",
+        ProbeOutcome::TxFailed,
+        Some(gen2),
+        tr2,
+        None,
+        None,
+        Some((2, 1)),
+        true,
+        t0 + Duration::from_secs(21),
+    );
+    assert!(!tracker.records["lamp1"].probe_inflight);
+
+    // 3. Unverified NoResponse clears probe_inflight.
+    tracker.records.get_mut("lamp1").unwrap().probe_inflight = true;
+    tracker.record_probe_result(
+        "lamp1",
+        ProbeOutcome::NoResponse,
+        Some(gen2),
+        tr2,
+        None,
+        None,
+        Some((2, 1)),
+        false,
+        t0 + Duration::from_secs(22),
+    );
+    assert!(!tracker.records["lamp1"].probe_inflight);
+
+    // 4. Verified NoResponse clears probe_inflight.
+    tracker.records.get_mut("lamp1").unwrap().probe_inflight = true;
+    tracker.record_probe_result(
+        "lamp1",
+        ProbeOutcome::NoResponse,
+        Some(gen2),
+        tr2,
+        None,
+        None,
+        Some((2, 1)),
+        true,
+        t0 + Duration::from_secs(23),
+    );
+    assert!(!tracker.records["lamp1"].probe_inflight);
+
+    // 5. PassivePropEvent trusted traffic clears probe_inflight.
+    tracker.records.get_mut("lamp1").unwrap().probe_inflight = true;
+    tracker.record_seen(
+        "lamp1",
+        TrafficSource::PassivePropEvent,
+        t0 + Duration::from_secs(24),
+        None,
+        None,
+        Some((2, 1)),
+    );
+    assert!(!tracker.records["lamp1"].probe_inflight);
+
+    // 6. Stale CancelledByFreshTraffic must NOT clear a newer inflight probe.
+    tracker.records.get_mut("lamp1").unwrap().probe_inflight = true;
+    assert_eq!(
+        tracker.record_probe_result(
+            "lamp1",
+            ProbeOutcome::NoResponse,
+            Some(gen2),
+            tr2,
+            None,
+            None,
+            Some((2, 1)),
+            true,
+            t0 + Duration::from_secs(25),
+        ),
+        None
+    );
+    assert!(tracker.records["lamp1"].probe_inflight);
+}

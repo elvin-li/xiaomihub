@@ -383,8 +383,14 @@ pub(super) fn parse_ha_set_payload(did: &str, payload: &[u8]) -> Option<MeshOp> 
     }
     let v: Value = serde_json::from_str(text).ok()?;
     if let Some(act) = v.get("action").and_then(|x| x.as_object()) {
-        let siid = act.get("siid").and_then(|x| x.as_u64()).unwrap_or(2) as u8;
-        let aiid = act.get("aiid").and_then(|x| x.as_u64()).unwrap_or(1) as u8;
+        let siid = match act.get("siid") {
+            None => 2u8,
+            Some(x) => u8::try_from(x.as_u64()?).ok().filter(|&n| n >= 1)?,
+        };
+        let aiid = match act.get("aiid") {
+            None => 1u8,
+            Some(x) => u8::try_from(x.as_u64()?).ok().filter(|&n| n >= 1)?,
+        };
         let in_params = act
             .get("in")
             .and_then(|x| x.as_array())
@@ -406,8 +412,8 @@ pub(super) fn parse_ha_set_payload(did: &str, payload: &[u8]) -> Option<MeshOp> 
             ack: true,
         });
     }
-    let siid = v.get("siid").and_then(|x| x.as_u64())? as u8;
-    let piid = v.get("piid").and_then(|x| x.as_u64())? as u8;
+    let siid = u8::try_from(v.get("siid")?.as_u64()?).ok().filter(|&n| n >= 1)?;
+    let piid = u8::try_from(v.get("piid")?.as_u64()?).ok().filter(|&n| n >= 1)?;
     let value = v.get("value")?.clone();
     Some(MeshOp::Set {
         did: did.to_string(),

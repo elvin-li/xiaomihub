@@ -76,7 +76,9 @@ pub struct UniHomeLinkHub {
     pub rx_cmds: AtomicU64,
 }
 
-const MAX_LINK_CLIENTS: usize = 32;
+const MAX_TCP_LINK_CLIENTS: usize = 24;
+const MAX_UNIX_LINK_CLIENTS: usize = 8;
+const MAX_BATCH_OPS: usize = 64;
 
 #[derive(PartialEq, Eq)]
 enum ClientStage {
@@ -648,3 +650,5 @@ use self::part_2::serve_link_client;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_wave2;

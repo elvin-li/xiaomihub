@@ -260,3 +260,49 @@ fn ha_mqtt_capability_driven_ble_and_mesh_discovery() {
     assert!(mesh_msgs.iter().any(|(t, _)| t.ends_with("/brightness/config")));
     assert!(mesh_msgs.iter().any(|(t, _)| t.ends_with("/color_temp/config")));
 }
+
+#[test]
+fn wave2_valid_mqtt_prefix_and_load_fallback() {
+    assert!(valid_mqtt_prefix("homeassistant"));
+    assert!(valid_mqtt_prefix("xiaomihub"));
+    assert!(valid_mqtt_prefix("home/assistant"));
+    assert!(!valid_mqtt_prefix(""));
+    assert!(!valid_mqtt_prefix("ha/+"));
+    assert!(!valid_mqtt_prefix("ha/#"));
+    assert!(!valid_mqtt_prefix("/ha"));
+    assert!(!valid_mqtt_prefix("ha/"));
+    assert!(!valid_mqtt_prefix("ha//sub"));
+    assert!(!valid_mqtt_prefix("ha sub"));
+    assert!(!valid_mqtt_prefix("ha\0sub"));
+    assert!(!valid_mqtt_prefix(&"a".repeat(65)));
+
+    let root = std::env::temp_dir().join(format!("xh_hamqtt_w2_pfx_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::create_dir_all(root.join("local"));
+    std::fs::write(
+        root.join("local/ha-bridge.json"),
+        br#"{"discovery_prefix":"ha/#","topic_prefix":"+evil/topic"}"#,
+    )
+    .unwrap();
+    let mut cfg = NativeConfig::default();
+    cfg.core.data_dir = root.clone();
+    cfg.ha_mqtt.discovery_prefix = "bad/+".into();
+    let cfg_rw = Arc::new(RwLock::new(cfg));
+    let loaded = HaBridgeSettings::load(&cfg_rw);
+    assert_eq!(loaded.discovery_prefix, "homeassistant");
+    assert_eq!(loaded.topic_prefix, "xiaomihub");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn wave2_parse_ha_set_payload_rejects_out_of_range_ids() {
+    assert!(parse_ha_set_payload("mesh.1", br#"{"siid":2,"piid":1,"value":true}"#).is_some());
+    assert!(parse_ha_set_payload("mesh.1", br#"{"siid":258,"piid":1,"value":true}"#).is_none());
+    assert!(parse_ha_set_payload("mesh.1", br#"{"siid":2,"piid":257,"value":true}"#).is_none());
+    assert!(parse_ha_set_payload("mesh.1", br#"{"siid":0,"piid":1,"value":true}"#).is_none());
+    assert!(parse_ha_set_payload("mesh.1", br#"{"siid":2,"piid":0,"value":true}"#).is_none());
+    assert!(parse_ha_set_payload("mesh.1", br#"{"action":{"siid":258,"aiid":1}}"#).is_none());
+    assert!(parse_ha_set_payload("mesh.1", br#"{"action":{"siid":2,"aiid":256}}"#).is_none());
+    assert!(parse_ha_set_payload("mesh.1", br#"{"action":{"siid":0,"aiid":1}}"#).is_none());
+    assert!(parse_ha_set_payload("mesh.1", br#"{"action":{"siid":2,"aiid":1}}"#).is_some());
+}

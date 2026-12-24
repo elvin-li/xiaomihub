@@ -129,7 +129,7 @@ pub(crate) async fn dispatch_luci_route(
             .admin_password
             .clone();
 
-        let peer_ip = peer.ip();
+        let peer_ip = peer.ip().to_canonical();
         let mut thr = throttle.lock().await;
         if thr.check(peer_ip) {
             return Some(json_resp_val(

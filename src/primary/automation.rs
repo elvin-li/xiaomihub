@@ -46,6 +46,8 @@ pub struct GraphLoadReport {
 }
 
 const MAX_PROPAGATE_DEPTH: usize = 64;
+const MAX_EVAL_STEPS: usize = 4096;
+const MAX_WAIT_SECS: i64 = 366 * 86_400;
 const MAX_PENDING_TIMERS: usize = 4096;
 const MAX_BOOL_GRAPHS: usize = 1024;
 const MAX_BOOL_PORTS_PER_GRAPH: usize = 256;
@@ -139,7 +141,10 @@ pub fn load_graphs_from_dir_report(dir: &Path) -> GraphLoadReport {
     let mut paths: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).collect();
     paths.sort();
     for p in paths {
-        if !p.is_file() {
+        let Ok(lmeta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
             continue;
         }
         let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
@@ -147,13 +152,18 @@ pub fn load_graphs_from_dir_report(dir: &Path) -> GraphLoadReport {
             continue;
         }
         let res: Result<AutomationGraph> = (|| {
-            let raw = std::fs::read(&p)?;
+            if lmeta.len() > MAX_JSONZ_BYTES as u64 {
+                bail!("automation rule exceeds 4 MiB guard");
+            }
+            let (file, _) = crate::secondary::open_nofollow_read(&p)?;
+            let mut raw = Vec::with_capacity((lmeta.len() as usize).min(64 * 1024));
+            file.take((MAX_JSONZ_BYTES as u64) + 1).read_to_end(&mut raw)?;
+            if raw.len() > MAX_JSONZ_BYTES {
+                bail!("automation rule exceeds 4 MiB guard");
+            }
             let plain = if ext == "jsonz" {
                 decode_jsonz(&raw)?
             } else {
-                if raw.len() > MAX_JSONZ_BYTES {
-                    bail!("json rule exceeds 4 MiB guard");
-                }
                 raw
             };
             Ok(serde_json::from_slice::<AutomationGraph>(&plain)?)
@@ -256,11 +266,19 @@ impl IndexedGraph {
 
 impl AutomationSnapshot {
     fn from_graphs(graphs: Vec<AutomationGraph>) -> Self {
-        let mut graphs_by_id = HashMap::with_capacity(graphs.len());
+        let mut deduped: HashMap<String, AutomationGraph> = HashMap::with_capacity(graphs.len());
+        for g in graphs {
+            if deduped.contains_key(&g.id) {
+                tracing::warn!(graph_id = %g.id, "duplicate automation graph id; replacing earlier definition");
+            }
+            deduped.insert(g.id.clone(), g);
+        }
+
+        let mut graphs_by_id = HashMap::with_capacity(deduped.len());
         let mut by_prop: PropTriggerMap = HashMap::new();
         let mut by_hyperlink: HashMap<String, Vec<(String, Vec<CompiledEdge>)>> = HashMap::new();
 
-        for g in graphs {
+        for g in deduped.into_values() {
             let gid = g.id.clone();
             let ig = IndexedGraph::build(g);
             for cn in &ig.nodes {
@@ -308,6 +326,7 @@ use self::part_1::parse_wait_secs;
 pub use self::part_1::eval_number_logic;
 pub use self::part_1::eval_in_time_range;
 pub use self::part_1::run_automation_daemon;
+pub(crate) use self::part_1::run_automation_daemon_fenced;
 
 #[cfg(test)]
 mod tests;

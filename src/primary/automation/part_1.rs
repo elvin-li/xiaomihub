@@ -169,10 +169,21 @@ impl AutomationEngine {
         }
         let snap = Arc::clone(&self.snapshot.read().unwrap_or_else(|e| e.into_inner()));
         let mut actions = Vec::new();
+        let mut steps = 0usize;
+        let mut visiting = HashSet::new();
         for t in due {
             if let Some(ig) = snap.graphs_by_id.get(&t.graph_id) {
                 for edge in &t.out_edges {
-                    self.propagate(ig, edge, t.val.clone(), now_unix_secs, &mut actions, 0);
+                    self.propagate(
+                        ig,
+                        edge,
+                        t.val.clone(),
+                        now_unix_secs,
+                        &mut actions,
+                        0,
+                        &mut steps,
+                        &mut visiting,
+                    );
                 }
             }
         }
@@ -193,10 +204,21 @@ impl AutomationEngine {
             return Vec::new();
         };
         let mut actions = Vec::new();
+        let mut steps = 0usize;
+        let mut visiting = HashSet::new();
         for (gid, edges) in targets {
             if let Some(ig) = snap.graphs_by_id.get(gid) {
                 for edge in edges {
-                    self.propagate(ig, edge, value.clone(), now_unix_secs, &mut actions, 0);
+                    self.propagate(
+                        ig,
+                        edge,
+                        value.clone(),
+                        now_unix_secs,
+                        &mut actions,
+                        0,
+                        &mut steps,
+                        &mut visiting,
+                    );
                 }
             }
         }
@@ -210,16 +232,28 @@ impl AutomationEngine {
             return Vec::new();
         };
         let mut actions = Vec::new();
+        let mut steps = 0usize;
+        let mut visiting = HashSet::new();
         for (gid, edges) in targets {
             if let Some(ig) = snap.graphs_by_id.get(gid) {
                 for edge in edges {
-                    self.propagate(ig, edge, Value::Bool(true), now_unix_secs, &mut actions, 0);
+                    self.propagate(
+                        ig,
+                        edge,
+                        Value::Bool(true),
+                        now_unix_secs,
+                        &mut actions,
+                        0,
+                        &mut steps,
+                        &mut visiting,
+                    );
                 }
             }
         }
         actions
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn propagate(
         &self,
         ig: &IndexedGraph,
@@ -228,7 +262,14 @@ impl AutomationEngine {
         now_unix_secs: i64,
         actions: &mut Vec<(String, Value)>,
         depth: usize,
+        steps: &mut usize,
+        visiting: &mut HashSet<usize>,
     ) {
+        if *steps >= MAX_EVAL_STEPS {
+            tracing::warn!(graph_id = %ig.id, limit = MAX_EVAL_STEPS, "automation DAG eval step budget exceeded");
+            return;
+        }
+        *steps += 1;
         if depth >= MAX_PROPAGATE_DEPTH {
             tracing::warn!(graph_id = %ig.id, edge = %edge.port_key, "automation DAG recursion depth guard triggered");
             return;
@@ -236,7 +277,14 @@ impl AutomationEngine {
         let Some(node_idx) = edge.target_idx else {
             return;
         };
-        let cn = &ig.nodes[node_idx];
+        let Some(cn) = ig.nodes.get(node_idx) else {
+            tracing::warn!(graph_id = %ig.id, node_idx, "automation DAG node index out of bounds");
+            return;
+        };
+        if !visiting.insert(node_idx) {
+            tracing::warn!(graph_id = %ig.id, node_id = %cn.raw.id, "automation DAG cycle detected; halting branch");
+            return;
+        }
         let node = &cn.raw;
         let graph_id = ig.id.as_str();
 
@@ -246,7 +294,7 @@ impl AutomationEngine {
                 self.set_port_bool(graph_id, &edge.state_key, matched);
                 if matched {
                     for next_e in &cn.next_edges {
-                        self.propagate(ig, next_e, Value::Bool(true), now_unix_secs, actions, depth + 1);
+                        self.propagate(ig, next_e, Value::Bool(true), now_unix_secs, actions, depth + 1, steps, visiting);
                     }
                 }
             }
@@ -254,21 +302,21 @@ impl AutomationEngine {
                 self.set_port_bool(graph_id, &edge.port_key, val.as_bool().unwrap_or(false));
                 let res = self.eval_logic_gate(ig, cn, now_unix_secs);
                 for next_e in &cn.output_edges {
-                    self.propagate(ig, next_e, Value::Bool(res), now_unix_secs, actions, depth + 1);
+                    self.propagate(ig, next_e, Value::Bool(res), now_unix_secs, actions, depth + 1, steps, visiting);
                 }
             }
             "condition" => {
                 if edge.target_port == "condition" {
                     self.set_port_bool(graph_id, &edge.cond_key, val.as_bool().unwrap_or(false));
-                    return;
-                }
-                let default_cond = !ig.wired_conds.contains(node.id.as_str());
-                let cond_met = self
-                    .get_port_bool(graph_id, &edge.cond_key)
-                    .unwrap_or(default_cond);
-                if cond_met {
-                    for next_e in &cn.met_edges {
-                        self.propagate(ig, next_e, val.clone(), now_unix_secs, actions, depth + 1);
+                } else {
+                    let default_cond = !ig.wired_conds.contains(node.id.as_str());
+                    let cond_met = self
+                        .get_port_bool(graph_id, &edge.cond_key)
+                        .unwrap_or(default_cond);
+                    if cond_met {
+                        for next_e in &cn.met_edges {
+                            self.propagate(ig, next_e, val.clone(), now_unix_secs, actions, depth + 1, steps, visiting);
+                        }
                     }
                 }
             }
@@ -289,38 +337,38 @@ impl AutomationEngine {
                             let _ = st.delete_automation_timers(&removed);
                         }
                     }
-                    return;
-                }
-                let wait_s = cn.wait_secs;
-                if wait_s <= 0 {
-                    for next_e in &cn.next_edges {
-                        self.propagate(ig, next_e, val.clone(), now_unix_secs, actions, depth + 1);
-                    }
-                } else if !cn.next_edges.is_empty() {
-                    let mut timers = self.pending_timers.write().unwrap_or_else(|e| e.into_inner());
-                    let already_armed = timers
-                        .iter()
-                        .any(|t| t.graph_id == graph_id && t.node_id == node.id && t.kind == "duration");
-                    if !already_armed {
-                        if timers.len() >= MAX_PENDING_TIMERS {
-                            tracing::warn!(limit = MAX_PENDING_TIMERS, "pending_timers cap reached; dropping duration timer");
-                        } else {
-                            let tkey = format!("dur:{}:{}:{}", graph_id, node.id, now_unix_secs);
-                            let entry = PendingTimer {
-                                timer_key: tkey.clone(),
-                                fire_at: now_unix_secs.saturating_add(wait_s),
-                                graph_id: graph_id.to_string(),
-                                node_id: node.id.clone(),
-                                kind: "duration".to_string(),
-                                out_edges: cn.next_edges.clone(),
-                                val,
-                            };
-                            if let Some(ref st) = self.store {
-                                if let Ok(raw) = serde_json::to_string(&entry) {
-                                    let _ = st.upsert_automation_timer(&tkey, entry.fire_at, &raw);
+                } else {
+                    let wait_s = cn.wait_secs;
+                    if wait_s <= 0 {
+                        for next_e in &cn.next_edges {
+                            self.propagate(ig, next_e, val.clone(), now_unix_secs, actions, depth + 1, steps, visiting);
+                        }
+                    } else if !cn.next_edges.is_empty() {
+                        let mut timers = self.pending_timers.write().unwrap_or_else(|e| e.into_inner());
+                        let already_armed = timers
+                            .iter()
+                            .any(|t| t.graph_id == graph_id && t.node_id == node.id && t.kind == "duration");
+                        if !already_armed {
+                            if timers.len() >= MAX_PENDING_TIMERS {
+                                tracing::warn!(limit = MAX_PENDING_TIMERS, "pending_timers cap reached; dropping duration timer");
+                            } else {
+                                let tkey = format!("dur:{}:{}:{}", graph_id, node.id, now_unix_secs);
+                                let entry = PendingTimer {
+                                    timer_key: tkey.clone(),
+                                    fire_at: now_unix_secs.saturating_add(wait_s),
+                                    graph_id: graph_id.to_string(),
+                                    node_id: node.id.clone(),
+                                    kind: "duration".to_string(),
+                                    out_edges: cn.next_edges.clone(),
+                                    val,
+                                };
+                                if let Some(ref st) = self.store {
+                                    if let Ok(raw) = serde_json::to_string(&entry) {
+                                        let _ = st.upsert_automation_timer(&tkey, entry.fire_at, &raw);
+                                    }
                                 }
+                                timers.push(entry);
                             }
-                            timers.push(entry);
                         }
                     }
                 }
@@ -329,7 +377,7 @@ impl AutomationEngine {
                 let wait_s = cn.wait_secs;
                 if wait_s <= 0 {
                     for next_e in &cn.next_edges {
-                        self.propagate(ig, next_e, val.clone(), now_unix_secs, actions, depth + 1);
+                        self.propagate(ig, next_e, val.clone(), now_unix_secs, actions, depth + 1, steps, visiting);
                     }
                 } else if !cn.next_edges.is_empty() {
                     let mut timers = self.pending_timers.write().unwrap_or_else(|e| e.into_inner());
@@ -365,6 +413,7 @@ impl AutomationEngine {
             }
             _ => {}
         }
+        visiting.remove(&node_idx);
     }
 
     pub(super) fn set_port_bool(&self, gid: &str, key: &str, val: bool) {
@@ -409,7 +458,9 @@ impl AutomationEngine {
                 let mut found = *default_bool;
                 if let Some(up_idxs) = ig.in_time_ranges.get(key.as_str()) {
                     for &uidx in up_idxs {
-                        found = eval_in_time_range(&ig.nodes[uidx].raw.props, now_unix_secs);
+                        if let Some(up_node) = ig.nodes.get(uidx) {
+                            found = eval_in_time_range(&up_node.raw.props, now_unix_secs);
+                        }
                     }
                 }
                 found
@@ -428,18 +479,22 @@ impl AutomationEngine {
 pub(super) fn parse_wait_secs(props: &Value) -> i64 {
     for k in ["delay", "duration", "seconds", "second", "sec", "time", "timeout", "value"] {
         if let Some(n) = props.get(k).and_then(|v| v.as_i64()) {
-            return n.max(0);
+            return n.clamp(0, MAX_WAIT_SECS);
         }
         if let Some(f) = props.get(k).and_then(|v| v.as_f64()) {
             if f.is_finite() && f > 0.0 {
-                return f.ceil().clamp(0.0, i64::MAX as f64) as i64;
+                return f.ceil().clamp(0.0, MAX_WAIT_SECS as f64) as i64;
             }
             return 0;
         }
     }
     for k in ["ms", "milliseconds"] {
         if let Some(ms) = props.get(k).and_then(|v| v.as_i64()) {
-            return if ms <= 0 { 0 } else { ms.saturating_add(999) / 1000 };
+            return if ms <= 0 {
+                0
+            } else {
+                (ms.saturating_add(999) / 1000).min(MAX_WAIT_SECS)
+            };
         }
     }
     0
@@ -512,6 +567,19 @@ pub async fn run_automation_daemon(
     bus: Arc<MipsBus>,
     cancel: CancellationToken,
 ) -> Result<()> {
+    run_automation_daemon_fenced(store, bus, None, cancel).await
+}
+
+pub(crate) async fn run_automation_daemon_fenced(
+    store: Arc<HubStore>,
+    bus: Arc<MipsBus>,
+    role_fence: Option<(Arc<crate::secondary::HubRoleState>, u64)>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let is_fenced_primary = || match role_fence {
+        Some((ref rs, ep)) => rs.get() == crate::secondary::ROLE_PRIMARY && rs.epoch() == ep,
+        None => true,
+    };
     let cloud_dir = store.data_dir.join("share/custom/automation/cloudGraphs");
     let local_dir = store.data_dir.join("share/custom/autoLocal/graphs");
     let (cd_init, ld_init) = (cloud_dir.clone(), local_dir.clone());
@@ -538,11 +606,13 @@ pub async fn run_automation_daemon(
     let mut rpc_exec = bus.register_rpc("local/automation/execMijiaActionGroup");
 
     loop {
-        let next_deadline = engine.next_deadline_unix_secs().map(|fire_at| {
+        let next_deadline = engine.next_deadline_unix_secs().and_then(|fire_at| {
             let now_dur = Duration::from_secs(unix_now_secs());
             let target_dur = Duration::from_secs(u64::try_from(fire_at).unwrap_or(0));
-            let wait = target_dur.saturating_sub(now_dur).max(Duration::from_millis(5));
-            tokio::time::Instant::now() + wait
+            let wait = target_dur
+                .saturating_sub(now_dur)
+                .clamp(Duration::from_millis(5), Duration::from_secs(MAX_WAIT_SECS as u64));
+            tokio::time::Instant::now().checked_add(wait)
         });
 
         tokio::select! {
@@ -553,19 +623,35 @@ pub async fn run_automation_daemon(
                     None => std::future::pending::<()>().await,
                 }
             } => {
+                if !is_fenced_primary() {
+                    let eng = Arc::clone(&engine);
+                    let _ = tokio::task::spawn_blocking(move || eng.cancel_all_timers()).await;
+                    continue;
+                }
                 let now = unix_now_secs() as i64;
-                for (gid, act) in engine.poll_due(now) {
-                    tracing::info!(graph_id = %gid, method = ?act.get("method"), "executing delayed/duration automation RPC");
-                    if let Ok(bytes) = serde_json::to_vec(&act) {
-                        bus.publish("local/appMsg/rpcReq", bytes);
+                let eng = Arc::clone(&engine);
+                let actions = tokio::task::spawn_blocking(move || eng.poll_due(now))
+                    .await
+                    .unwrap_or_default();
+                if is_fenced_primary() {
+                    for (gid, act) in actions {
+                        tracing::info!(graph_id = %gid, method = ?act.get("method"), "executing delayed/duration automation RPC");
+                        if let Ok(bytes) = serde_json::to_vec(&act) {
+                            bus.publish("local/appMsg/rpcReq", bytes);
+                        }
                     }
                 }
             }
             Some(msg) = role_rx.recv() => {
-                if let Ok(v) = serde_json::from_slice::<Value>(&msg.payload) {
-                    if v.get("role").and_then(|r| r.as_u64()) != Some(1) {
-                        engine.cancel_all_timers();
-                    }
+                let should_cancel = match role_fence {
+                    Some((ref rs, ep)) => rs.get() != crate::secondary::ROLE_PRIMARY || rs.epoch() != ep,
+                    None => serde_json::from_slice::<Value>(&msg.payload)
+                        .ok()
+                        .is_some_and(|v| v.get("role").and_then(|r| r.as_u64()) != Some(crate::secondary::ROLE_PRIMARY as u64)),
+                };
+                if should_cancel {
+                    let eng = Arc::clone(&engine);
+                    let _ = tokio::task::spawn_blocking(move || eng.cancel_all_timers()).await;
                 }
             }
             Some(_) = reload_rx.recv() => {
@@ -579,31 +665,49 @@ pub async fn run_automation_daemon(
                 }
             }
             Some(msg) = iot_rx.recv() => {
+                if !is_fenced_primary() {
+                    continue;
+                }
                 if let Ok(v) = serde_json::from_slice::<Value>(&msg.payload) {
                     if let (Some(did), Some(siid), Some(piid), Some(val)) = (
-                        v.get("did").and_then(|x| x.as_str()),
+                        v.get("did").and_then(|x| x.as_str()).map(str::to_string),
                         v.get("siid").and_then(|x| x.as_u64()),
                         v.get("piid").and_then(|x| x.as_u64()),
-                        v.get("value"),
+                        v.get("value").cloned(),
                     ) {
                         let now = unix_now_secs() as i64;
-                        let actions = engine.on_property_change(did, siid, piid, val, now);
-                        for (gid, act) in actions {
-                            tracing::info!(graph_id = %gid, method = ?act.get("method"), "executing automation RPC");
-                            if let Ok(bytes) = serde_json::to_vec(&act) {
-                                bus.publish("local/appMsg/rpcReq", bytes);
+                        let eng = Arc::clone(&engine);
+                        let actions = tokio::task::spawn_blocking(move || eng.on_property_change(&did, siid, piid, &val, now))
+                            .await
+                            .unwrap_or_default();
+                        if is_fenced_primary() {
+                            for (gid, act) in actions {
+                                tracing::info!(graph_id = %gid, method = ?act.get("method"), "executing automation RPC");
+                                if let Ok(bytes) = serde_json::to_vec(&act) {
+                                    bus.publish("local/appMsg/rpcReq", bytes);
+                                }
                             }
                         }
                     }
                 }
             }
             Some((req, reply)) = rpc_exec.recv() => {
+                if !is_fenced_primary() {
+                    let _ = reply.send(br#"{"code":-1,"error":"stale primary role"}"#.to_vec());
+                    continue;
+                }
                 let now = unix_now_secs() as i64;
                 if let Ok(v) = serde_json::from_slice::<Value>(&req) {
-                    if let Some(sig) = v.get("signature").and_then(|x| x.as_str()) {
-                        for (_, act) in engine.on_hyperlink(sig, now) {
-                            if let Ok(bytes) = serde_json::to_vec(&act) {
-                                bus.publish("local/appMsg/rpcReq", bytes);
+                    if let Some(sig) = v.get("signature").and_then(|x| x.as_str()).map(str::to_string) {
+                        let eng = Arc::clone(&engine);
+                        let actions = tokio::task::spawn_blocking(move || eng.on_hyperlink(&sig, now))
+                            .await
+                            .unwrap_or_default();
+                        if is_fenced_primary() {
+                            for (_, act) in actions {
+                                if let Ok(bytes) = serde_json::to_vec(&act) {
+                                    bus.publish("local/appMsg/rpcReq", bytes);
+                                }
                             }
                         }
                     }
@@ -612,7 +716,8 @@ pub async fn run_automation_daemon(
             }
         }
     }
-    engine.cancel_all_timers();
+    let eng = Arc::clone(&engine);
+    let _ = tokio::task::spawn_blocking(move || eng.cancel_all_timers()).await;
     bus.unregister_rpc("local/automation/execMijiaActionGroup");
     Ok(())
 }

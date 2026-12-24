@@ -229,6 +229,7 @@ impl MeshHealthTracker {
         rec.last_trusted = Some(now);
         rec.last_seen = now;
         rec.retry_count = 0;
+        rec.probe_inflight = false;
         rec.suspect_reason = "";
         rec.offline_reason = "";
         rec.next_probe_at = None;
@@ -448,6 +449,7 @@ impl MeshHealthTracker {
         }
         if outcome.is_non_failure() {
             if let Some(rec) = self.records.get_mut(did) {
+                rec.probe_inflight = false;
                 match rec.state {
                     HealthState::Suspect => {
                         let delay = cfg.retry_backoff_base_s * 1.5_f64.powi(rec.retry_count.min(4) as i32);
@@ -464,6 +466,7 @@ impl MeshHealthTracker {
         if !cmd_verified {
             *self.outcome_counts.entry(ProbeOutcome::UnverifiedCommand).or_insert(0) += 1;
             if let Some(rec) = self.records.get_mut(did) {
+                rec.probe_inflight = false;
                 if let Some((si, pi)) = cmd_key {
                     if let Some(c) = rec.probe_commands.iter_mut().find(|c| c.siid == si && c.piid == pi) {
                         c.fail_count += 1;
@@ -497,6 +500,7 @@ impl MeshHealthTracker {
         let mut mark_offline = false;
         let mut reason = "probe_timeout";
         if let Some(rec) = self.records.get_mut(did) {
+            rec.probe_inflight = false;
             rec.probe_outcomes.push(false);
             if let Some((si, pi)) = cmd_key {
                 if let Some(c) = rec.probe_commands.iter_mut().find(|c| c.siid == si && c.piid == pi) {
