@@ -4,6 +4,14 @@ Starting with **`0.9.14`**, the canonical `xiaomihub` HAOS App and Docker image 
 
 自 **`0.9.14`** 起，主线 `xiaomihub` HAOS 应用与 Docker 镜像已统一切换为 **`native` 默认主分支的单文件 Rust 原生版**；下方 `0.6.4`–`0.2.0` 为历史 Python 容器版记录（归档于 `main` 分支）。
 
+## 0.9.24 - 2026-12-24
+
+- **Sync `smarthome-core` to `a981335` (`Waves 1–9`)**: Inherits 12-crate security/DoS/zero-alloc hot-path optimizations (single-hash BLE dedup, zero-copy MQTT/MIPS payload slices, stack varint framing, `SigLightExtra`, `FxHashMap` `EventGateCore`, QR cookie UTF-8 & CTL/semicolon sanitization) and 84k+ PRNG/differential fuzz hardening.
+- **LuCI Auth, OfflineKeys, macOS CoreBluetooth & Reliability Hardening (46+ fixes)**:
+  - Added single-use bounded nonce replay tracking (`used_nonces`) and `StokStore::clear()` on password rotation in `luci_auth.rs`; restricted loopback `X-Ingress-Path` trust behind `XIAOMIHUB_TRUST_LOOPBACK_INGRESS=1`; tightened `dinfo.json` and `mesh_role.json` to `0o600`; normalized leading zeros in the production DID guard; added proper IPv6 parsing in ESPHome proxy configs; capped form-urlencoded pairs (`128`) and trimmed whitespace before JSON sniffing; and sanitized raw internal errors in HTTP JSON responses.
+  - Propagated `save_atomic`, JSON serialization, `ble-gateway.json`, and `clear_keys` write failures as `503 SERVICE_UNAVAILABLE` before mutating in-memory state; serialized `OfflineKeys` read-modify-write behind `HubStore::update_offline_keys` with collection caps & 32-hex validation; bounded QR worker pool/timeouts/cancellation; hardened `macos_cb.rs`/`.m` with `CB_CTRL` lock, `spawn_blocking` stop, `nil` checks, and `catch_unwind`; replaced direct indexing with `.get()`/`.get_mut()`; and wired `bus.dropped_messages()` into `/api/status` with tracked lag recovery.
+  - Hardened `certs.rs`, `store.rs` (`0o600`/WAL/tx rollback), `cloud_ot`, `primary` mTLS/fileSync journal retention, `automation` DAG cycle/budget checks, `ble` `probe_inflight` / `adv_rx`, and `geek_ui` tests; added 15+ deterministic `xorshift64` PRNG fuzz & concurrent `OfflineKeys` tests (`161/161` tests green).
+
 ## 0.9.23 - 2026-12-23
 
 - Sync `smarthome-core` to `8b33f9e` (`mesh-core` BTHome v2 `0x62`–`0x67` objects and `0xF0`–`0xF2` metadata framing).

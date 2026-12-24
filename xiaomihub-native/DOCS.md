@@ -6,9 +6,9 @@
 
 ## English
 
-**XiaomiHub Native (`0.9.23`)** is an ultra-lean **single-binary Rust** Home Assistant OS `2026.9.0+` App (`~14 MB RAM`, `~4.6 MB` stripped binary, `aarch64` / `amd64` / `armv7`) — zero Python, zero `qemu-arm`, zero external `mosquitto` / `stunnel` / `nginx`, and **zero proprietary Xiaomi binaries required**.
+**XiaomiHub Native (`0.9.24`)** is an ultra-lean **single-binary Rust** Home Assistant OS `2026.9.0+` App (`~14 MB RAM`, `~4.6 MB` stripped binary, `aarch64` / `amd64` / `armv7`) — zero Python, zero `qemu-arm`, zero external `mosquitto` / `stunnel` / `nginx`, and **zero proprietary Xiaomi binaries required**.
 
-> Both `xiaomihub_native` and the canonical `xiaomihub` App Store entries run the identical `0.9.23` Native Rust image. The legacy Python container edition (`v0.6.6`) stays preserved on the [`main` branch](https://github.com/elvin-li/xiaomihub/tree/main).
+> Both `xiaomihub_native` and the canonical `xiaomihub` App Store entries run the identical `0.9.24` Native Rust image. The legacy Python container edition (`v0.6.6`) stays preserved on the [`main` branch](https://github.com/elvin-li/xiaomihub/tree/main).
 
 ![XiaomiHub Native Single-Binary Rust Architecture](https://raw.githubusercontent.com/elvin-li/xiaomihub/native/docs/architecture.svg)
 
@@ -35,9 +35,9 @@ All 21 HAOS options (`lan_ip`, `production_host`, `production_did`, `miwifi_host
 
 ## 简体中文
 
-**XiaomiHub Native（`0.9.23`）** 是超轻量**单文件原生 Rust** 小米中枢备网关 HAOS `2026.9.0+` 应用（常驻约 **14 MB 内存**、发布二进制约 **4.6 MB**，支持 `aarch64` / `amd64` / `armv7`），无需 Python、无需 `qemu-arm`、无需外部 `mosquitto`/`stunnel`/`nginx`，**且无需任何自备小米私有二进制文件**。
+**XiaomiHub Native（`0.9.24`）** 是超轻量**单文件原生 Rust** 小米中枢备网关 HAOS `2026.9.0+` 应用（常驻约 **14 MB 内存**、发布二进制约 **4.6 MB**，支持 `aarch64` / `amd64` / `armv7`），无需 Python、无需 `qemu-arm`、无需外部 `mosquitto`/`stunnel`/`nginx`，**且无需任何自备小米私有二进制文件**。
 
-> 商店中的 `xiaomihub_native` 与主入口 `xiaomihub` 均运行完全相同的 `0.9.23` 原生 Rust 镜像；旧版 Python 容器版（`v0.6.6`）保留在 [`main` 分支](https://github.com/elvin-li/xiaomihub/tree/main)。
+> 商店中的 `xiaomihub_native` 与主入口 `xiaomihub` 均运行完全相同的 `0.9.24` 原生 Rust 镜像；旧版 Python 容器版（`v0.6.6`）保留在 [`main` 分支](https://github.com/elvin-li/xiaomihub/tree/main)。
 
 ![XiaomiHub Native 单文件原生 Rust 架构](https://raw.githubusercontent.com/elvin-li/xiaomihub/native/docs/architecture_zh.svg)
 
