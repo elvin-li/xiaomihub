@@ -17,11 +17,14 @@ use std::time::{Duration, Instant};
 pub const XQ_KEY: &str = "a2ffa5c9be07488bbb04a3a47d3c5f6a";
 const MAX_STOK_ENTRIES: usize = 64;
 const STOK_TTL: Duration = Duration::from_secs(24 * 3600);
+const MAX_USED_NONCES: usize = 512;
+const NONCE_TTL: Duration = Duration::from_secs(600);
 
 /// Bounded `;stok=` web session table.
 #[derive(Default)]
 pub struct StokStore {
     tokens: HashMap<String, Instant>,
+    used_nonces: HashMap<String, Instant>,
 }
 
 impl StokStore {
@@ -31,6 +34,35 @@ impl StokStore {
 
     fn prune(&mut self, now: Instant) {
         self.tokens.retain(|_, exp| *exp > now);
+        self.used_nonces.retain(|_, exp| *exp > now);
+    }
+
+    pub fn clear(&mut self) {
+        self.tokens.clear();
+    }
+
+    /// Mark a verified login nonce as used. Returns `false` if empty, oversized, or replayed within TTL.
+    pub fn consume_nonce(&mut self, nonce: &str) -> bool {
+        if nonce.is_empty() || nonce.len() > 256 {
+            return false;
+        }
+        let now = Instant::now();
+        self.used_nonces.retain(|_, exp| *exp > now);
+        if self.used_nonces.contains_key(nonce) {
+            return false;
+        }
+        if self.used_nonces.len() >= MAX_USED_NONCES {
+            if let Some(oldest) = self
+                .used_nonces
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+            {
+                self.used_nonces.remove(&oldest);
+            }
+        }
+        self.used_nonces.insert(nonce.to_string(), now + NONCE_TTL);
+        true
     }
 
     pub fn issue(&mut self) -> String {
@@ -226,7 +258,8 @@ pub fn csrf_ok(headers: &HeaderMap, listen_port: u16) -> bool {
 }
 
 /// Returns `Some(ingress_path)` ONLY when the request comes from the verified HA Supervisor
-/// ingress proxy (`172.30.32.2` or loopback) with a valid `/api/hassio_ingress/<token>` header.
+/// ingress proxy (`172.30.32.2`), or loopback when `XIAOMIHUB_TRUST_LOOPBACK_INGRESS=1`,
+/// with a valid `/api/hassio_ingress/<token>` header.
 /// Spoofed `X-Ingress-Path` headers from arbitrary LAN peers always return `None`.
 pub(crate) fn verified_ingress_path(peer: SocketAddr, headers: &HeaderMap) -> Option<String> {
     let raw = headers
@@ -244,7 +277,9 @@ pub(crate) fn verified_ingress_path(peer: SocketAddr, headers: &HeaderMap) -> Op
     }
     let ip = peer.ip().to_canonical();
     let supervisor_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(172, 30, 32, 2));
-    if ip == supervisor_ip || ip.is_loopback() {
+    let trust_loopback =
+        std::env::var("XIAOMIHUB_TRUST_LOOPBACK_INGRESS").ok().as_deref() == Some("1");
+    if ip == supervisor_ip || (ip.is_loopback() && trust_loopback) {
         Some(raw.trim_end_matches('/').to_string())
     } else {
         None

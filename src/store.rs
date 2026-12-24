@@ -155,6 +155,7 @@ pub struct HubStore {
     #[cfg(test)]
     btrpc_db: Arc<Mutex<Option<Connection>>>,
     offline_keys_path: PathBuf,
+    offline_keys_lock: Arc<Mutex<()>>,
     pub(crate) filesync_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -198,6 +199,7 @@ impl HubStore {
             #[cfg(test)]
             btrpc_db: Arc::new(Mutex::new(None)),
             offline_keys_path: data_dir.join("local/offline-keys.json"),
+            offline_keys_lock: Arc::new(Mutex::new(())),
             filesync_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
         crate::secondary::recover_filesync_txn(&store)?;
@@ -627,6 +629,14 @@ impl HubStore {
     pub fn save_offline_keys(&self, keys: &OfflineKeys) -> Result<()> {
         let json = serde_json::to_vec_pretty(keys)?;
         atomic_write_bytes(&self.offline_keys_path, &json, 0o600)
+    }
+
+    pub fn update_offline_keys<R>(&self, f: impl FnOnce(&mut OfflineKeys) -> Result<R>) -> Result<R> {
+        let _g = self.offline_keys_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut keys = self.load_offline_keys().unwrap_or_default();
+        let out = f(&mut keys)?;
+        self.save_offline_keys(&keys)?;
+        Ok(out)
     }
 
     pub fn load_offline_keys(&self) -> Result<OfflineKeys> {

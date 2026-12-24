@@ -144,9 +144,19 @@ pub(crate) async fn dispatch_luci_route(
                 &json!({"code": 401, "msg": "Invalid login"}),
             ));
         }
+        let new_tok = {
+            let mut sg = stoks.lock().await;
+            if !sg.consume_nonce(&nonce) {
+                thr.record_fail(peer_ip);
+                return Some(json_resp_val(
+                    StatusCode::OK,
+                    &json!({"code": 401, "msg": "Invalid login"}),
+                ));
+            }
+            sg.issue()
+        };
         thr.reset(peer_ip);
         drop(thr);
-        let new_tok = stoks.lock().await.issue();
         let url = format!("/cgi-bin/luci/;stok={new_tok}/web/home");
         return Some(json_resp_val(
             StatusCode::OK,
@@ -190,7 +200,7 @@ pub(crate) async fn dispatch_luci_route(
 
     match api {
         "api/save" | "identity" => {
-            Some(handle_save_identity(cfg, config_path, supervisor, &body).await)
+            Some(handle_save_identity(cfg, config_path, supervisor, stoks, &body).await)
         }
         "api/mesh-reset" => Some(handle_mesh_reset(cfg).await),
         "api/ble-gateway" => {
@@ -258,6 +268,7 @@ pub(super) async fn handle_save_identity(
     cfg: &Arc<RwLock<NativeConfig>>,
     config_path: &Path,
     supervisor: &Arc<Supervisor>,
+    stoks: &Arc<tokio::sync::Mutex<StokStore>>,
     body: &Map<String, Value>,
 ) -> Response<Full<Bytes>> {
     let did = opt_str(body, "did");
@@ -270,6 +281,18 @@ pub(super) async fn handle_save_identity(
     let token = opt_str(body, "token");
     let luci_pw = opt_str(body, "luci_password");
 
+    if !valid_clean_str(&model, 256)
+        || !valid_clean_str(&vendor, 256)
+        || !valid_clean_str(&source_host, 256)
+        || !valid_clean_str(&miot_key, 256)
+        || !valid_clean_str(&token, 256)
+        || !valid_clean_str(&luci_pw, 256)
+    {
+        return json_resp_val(
+            StatusCode::BAD_REQUEST,
+            &json!({"code": 400, "error": "invalid identity field length or control character"}),
+        );
+    }
     if !did.is_empty() && !valid_did(&did) {
         return json_resp_val(
             StatusCode::FORBIDDEN,
@@ -287,7 +310,11 @@ pub(super) async fn handle_save_identity(
         let g = cfg.read().unwrap_or_else(|e| e.into_inner());
         (g.core.identity_dir.clone(), g.core.production_did.clone())
     };
-    if !did.is_empty() && (did == "100000001" || (!prod_did.is_empty() && did == prod_did)) {
+    let did_norm = normalize_did(&did);
+    if !did.is_empty()
+        && (did_norm == "100000001"
+            || (!prod_did.is_empty() && did_norm == normalize_did(&prod_did)))
+    {
         return json_resp_val(
             StatusCode::FORBIDDEN,
             &json!({"code": 403, "error": "refusing production DID on standby node"}),
@@ -324,13 +351,16 @@ pub(super) async fn handle_save_identity(
         if body_c.contains_key("bound") {
             dinfo.insert("bound".into(), Value::Bool(bound));
         }
-        if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(dinfo)) {
-            if let Err(e) = atomic_write_bytes(&cur.join("dinfo.json"), &bytes, 0o644) {
-                return Err((
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    json!({"code": 503, "error": format!("write dinfo failed: {e}")}),
-                ));
-            }
+        let dinfo_bytes = serde_json::to_vec_pretty(&Value::Object(dinfo)).map_err(|e| {
+            tracing::warn!(error = %e, "serialize dinfo.json failed");
+            (StatusCode::SERVICE_UNAVAILABLE, json!({"code": 503, "error": "write dinfo failed"}))
+        })?;
+        if let Err(e) = atomic_write_bytes(&cur.join("dinfo.json"), &dinfo_bytes, 0o600) {
+            tracing::warn!(error = %e, "write dinfo.json failed");
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"code": 503, "error": "write dinfo failed"}),
+            ));
         }
         if !miot_c.is_empty() || !tok_c.is_empty() {
             let mut secrets = read_json_object(&cur.join("secrets.json"));
@@ -340,61 +370,92 @@ pub(super) async fn handle_save_identity(
             if !tok_c.is_empty() {
                 secrets.insert("token".into(), Value::String(tok_c));
             }
-            if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(secrets)) {
-                if let Err(e) = atomic_write_bytes(&cur.join("secrets.json"), &bytes, 0o600) {
-                    return Err((
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        json!({"code": 503, "error": format!("write secrets failed: {e}")}),
-                    ));
-                }
+            let sec_bytes = serde_json::to_vec_pretty(&Value::Object(secrets)).map_err(|e| {
+                tracing::warn!(error = %e, "serialize secrets.json failed");
+                (StatusCode::SERVICE_UNAVAILABLE, json!({"code": 503, "error": "write secrets failed"}))
+            })?;
+            if let Err(e) = atomic_write_bytes(&cur.join("secrets.json"), &sec_bytes, 0o600) {
+                tracing::warn!(error = %e, "write secrets.json failed");
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"code": 503, "error": "write secrets failed"}),
+                ));
             }
         }
         if !pw_c.is_empty() {
             if let Err(e) = atomic_write_bytes(&cur.join("luci_password"), format!("{pw_c}\n").as_bytes(), 0o600) {
+                tracing::warn!(error = %e, "write luci_password failed");
                 return Err((
                     StatusCode::SERVICE_UNAVAILABLE,
-                    json!({"code": 503, "error": format!("write luci_password failed: {e}")}),
+                    json!({"code": 503, "error": "write luci_password failed"}),
                 ));
             }
         }
         Ok(())
     })
     .await
-    .unwrap_or_else(|e| Err((StatusCode::INTERNAL_SERVER_ERROR, json!({"code": 500, "error": e.to_string()}))));
+    .unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "save identity task failed");
+        Err((StatusCode::INTERNAL_SERVER_ERROR, json!({"code": 500, "error": "internal error"})))
+    });
     if let Err((code, val)) = io_res {
         return json_resp_val(code, &val);
     }
 
-    let (identity_changed, snap_cfg) = {
+    let snap_cfg = {
+        let mut g = cfg.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if body.contains_key("did") { g.identity.did = did.clone(); }
+        if body.contains_key("mac") { g.identity.mac = mac.clone(); }
+        if !model.is_empty() { g.identity.model = model.clone(); }
+        if !miot_key.is_empty() { g.identity.miot_key = miot_key.clone(); }
+        if !token.is_empty() { g.identity.token = token.clone(); }
+        if !luci_pw.is_empty() { g.identity.admin_password = luci_pw.clone(); }
+        g
+    };
+    let cp = config_path.to_path_buf();
+    match tokio::task::spawn_blocking(move || snap_cfg.save_atomic(&cp)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "save config failed in handle_save_identity");
+            return json_resp_val(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({"code": 503, "error": "failed to save configuration"}),
+            );
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "save config task failed in handle_save_identity");
+            return json_resp_val(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({"code": 503, "error": "failed to save configuration"}),
+            );
+        }
+    }
+
+    let (identity_changed, pw_changed) = {
         let mut g = cfg.write().unwrap_or_else(|e| e.into_inner());
         let before = g.identity.clone();
-        if body.contains_key("did") {
-            g.identity.did = did;
-        }
-        if body.contains_key("mac") {
-            g.identity.mac = mac;
-        }
-        if !model.is_empty() {
-            g.identity.model = model;
-        }
-        if !miot_key.is_empty() {
-            g.identity.miot_key = miot_key;
-        }
-        if !token.is_empty() {
-            g.identity.token = token;
-        }
-        if !luci_pw.is_empty() {
+        if body.contains_key("did") { g.identity.did = did; }
+        if body.contains_key("mac") { g.identity.mac = mac; }
+        if !model.is_empty() { g.identity.model = model; }
+        if !miot_key.is_empty() { g.identity.miot_key = miot_key; }
+        if !token.is_empty() { g.identity.token = token; }
+        let pw_chg = if !luci_pw.is_empty() {
+            let chg = g.identity.admin_password != luci_pw;
             g.identity.admin_password = luci_pw;
-        }
-        let changed = g.identity.did != before.did
+            chg
+        } else {
+            false
+        };
+        let id_chg = g.identity.did != before.did
             || g.identity.mac != before.mac
             || g.identity.model != before.model
             || g.identity.miot_key != before.miot_key
             || g.identity.token != before.token;
-        (changed, g.clone())
+        (id_chg, pw_chg)
     };
-    let cp = config_path.to_path_buf();
-    let _ = tokio::task::spawn_blocking(move || snap_cfg.save_atomic(&cp)).await;
+    if pw_changed {
+        stoks.lock().await.clear();
+    }
     if identity_changed {
         for m in ["cloud_ot", "mdns_discovery", "secondary", "primary_failover"] {
             supervisor.restart(m).await;
@@ -417,23 +478,30 @@ pub(super) async fn handle_mesh_reset(cfg: &Arc<RwLock<NativeConfig>>) -> Respon
         "cap_address": "",
         "join_gate": false,
     });
-    let bytes = serde_json::to_vec_pretty(&payload).unwrap_or_default();
+    let Ok(bytes) = serde_json::to_vec_pretty(&payload) else {
+        return json_resp_val(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({"code": 503, "error": "mesh reset failed"}),
+        );
+    };
     let wr = tokio::task::spawn_blocking(move || {
-        atomic_write_bytes(&data_dir.join("local/mesh_role.json"), &bytes, 0o644)
+        atomic_write_bytes(&data_dir.join("local/mesh_role.json"), &bytes, 0o600)
     })
     .await;
     match wr {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
+            tracing::warn!(error = %e, "mesh reset write failed");
             return json_resp_val(
                 StatusCode::SERVICE_UNAVAILABLE,
-                &json!({"code": 503, "error": format!("mesh reset failed: {e}")}),
+                &json!({"code": 503, "error": "mesh reset failed"}),
             );
         }
         Err(e) => {
+            tracing::warn!(error = %e, "mesh reset task failed");
             return json_resp_val(
                 StatusCode::SERVICE_UNAVAILABLE,
-                &json!({"code": 503, "error": format!("mesh reset failed: {e}")}),
+                &json!({"code": 503, "error": "mesh reset failed"}),
             );
         }
     }
@@ -477,6 +545,12 @@ pub(super) async fn handle_save_ble_gateway(
     let mesh_filter = opt_str(body, "mesh_proxy_filter");
     let esp_text = opt_str(body, "esphome_proxies_text");
 
+    if !valid_clean_str(&mesh_filter, 256) {
+        return json_resp_val(
+            StatusCode::BAD_REQUEST,
+            &json!({"code": 400, "error": "invalid mesh_proxy_filter"}),
+        );
+    }
     if !(-120..=-30).contains(&rssi_min)
         || !(30..=600).contains(&keepalive_s)
         || !(300..=7200).contains(&offline_s)
@@ -504,7 +578,7 @@ pub(super) async fn handle_save_ble_gateway(
                     let p = opt_i64(obj, "port", 6053);
                     let k = opt_str(obj, "psk");
                     if !h.is_empty() && !k.is_empty() {
-                        old_psks.insert(format!("{h}:{p}"), k);
+                        old_psks.insert(format_host_port(&h, p), k);
                     }
                 }
             }
@@ -521,27 +595,25 @@ pub(super) async fn handle_save_ble_gateway(
             let hp = parts.next().unwrap_or("").trim();
             let psk_in = parts.next().unwrap_or("").trim();
             let name = parts.next().unwrap_or("").trim();
-            let (host, port) = if let Some((h, ps)) = hp.rsplit_once(':') {
-                let Ok(p) = ps.trim().parse::<i64>() else {
+            let (host, port) = match parse_esphome_host_port(hp) {
+                Ok(v) => v,
+                Err(msg) => {
                     return Err(Box::new(json_resp_val(
                         StatusCode::BAD_REQUEST,
-                        &json!({"code": 400, "error": "invalid ESPHome proxy port"}),
-                    )));
-                };
-                if !(1..=65535).contains(&p) {
-                    return Err(Box::new(json_resp_val(
-                        StatusCode::BAD_REQUEST,
-                        &json!({"code": 400, "error": "ESPHome proxy port must be in 1..=65535"}),
+                        &json!({"code": 400, "error": msg}),
                     )));
                 }
-                (h.trim().to_string(), p)
-            } else {
-                (hp.to_string(), 6053)
             };
             if host.is_empty() {
                 continue;
             }
-            let key = format!("{host}:{port}");
+            if !valid_clean_str(&host, 256) || !valid_clean_str(name, 256) {
+                return Err(Box::new(json_resp_val(
+                    StatusCode::BAD_REQUEST,
+                    &json!({"code": 400, "error": "invalid ESPHome proxy host or name"}),
+                )));
+            }
+            let key = format_host_port(&host, port);
             let psk = if psk_in == "***" {
                 old_psks.get(&key).cloned().unwrap_or_default()
             } else {
@@ -565,13 +637,19 @@ pub(super) async fn handle_save_ble_gateway(
         stored.insert("mesh_reconnect_s".into(), Value::Number(mesh_reconn.into()));
         stored.insert("mesh_proxy_filter".into(), Value::String(mesh_filter));
 
-        if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(stored)) {
-            if let Err(e) = atomic_write_bytes(&ble_path, &bytes, 0o600) {
-                return Err(Box::new(json_resp_val(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    &json!({"code": 503, "error": format!("write ble-gateway.json failed: {e}")}),
-                )));
-            }
+        let bytes = serde_json::to_vec_pretty(&Value::Object(stored)).map_err(|e| {
+            tracing::warn!(error = %e, "serialize ble-gateway.json failed");
+            Box::new(json_resp_val(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({"code": 503, "error": "write ble-gateway.json failed"}),
+            ))
+        })?;
+        if let Err(e) = atomic_write_bytes(&ble_path, &bytes, 0o600) {
+            tracing::warn!(error = %e, "write ble-gateway.json failed");
+            return Err(Box::new(json_resp_val(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({"code": 503, "error": "write ble-gateway.json failed"}),
+            )));
         }
         Ok(node_addrs)
     })
@@ -580,14 +658,46 @@ pub(super) async fn handle_save_ble_gateway(
         Ok(Ok(v)) => v,
         Ok(Err(resp)) => return *resp,
         Err(e) => {
+            tracing::warn!(error = %e, "save ble-gateway task failed");
             return json_resp_val(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                &json!({"code": 500, "error": e.to_string()}),
+                &json!({"code": 500, "error": "internal error"}),
             );
         }
     };
 
-    let (old_fp, old_any, flags, snap_cfg) = {
+    let snap_cfg = {
+        let mut g = cfg.read().unwrap_or_else(|e| e.into_inner()).clone();
+        g.features.ble_gateway = enabled;
+        g.features.host_ble = local_ble;
+        g.features.esphome_proxies = esp_en;
+        g.features.ble_mesh = mesh_enabled;
+        g.ble.mode = gw_mode.clone();
+        g.ble.rssi_threshold = rssi_min as i32;
+        g.ble.offline_timeout_secs = offline_s as u64;
+        g.ble.esphome_nodes = node_addrs.clone();
+        g
+    };
+    let cp = config_path.to_path_buf();
+    match tokio::task::spawn_blocking(move || snap_cfg.save_atomic(&cp)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "save config failed in handle_save_ble_gateway");
+            return json_resp_val(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({"code": 503, "error": "failed to save configuration"}),
+            );
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "save config task failed in handle_save_ble_gateway");
+            return json_resp_val(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({"code": 503, "error": "failed to save configuration"}),
+            );
+        }
+    }
+
+    let (old_fp, old_any, flags) = {
         let mut g = cfg.write().unwrap_or_else(|e| e.into_inner());
         let old_fp = ble_features_fp(&g.features);
         let old_any = g.features.ble_gateway
@@ -602,10 +712,8 @@ pub(super) async fn handle_save_ble_gateway(
         g.ble.rssi_threshold = rssi_min as i32;
         g.ble.offline_timeout_secs = offline_s as u64;
         g.ble.esphome_nodes = node_addrs;
-        (old_fp, old_any, g.features.clone(), g.clone())
+        (old_fp, old_any, g.features.clone())
     };
-    let cp = config_path.to_path_buf();
-    let _ = tokio::task::spawn_blocking(move || snap_cfg.save_atomic(&cp)).await;
     supervisor.reconcile(&flags).await;
     let new_any = flags.ble_gateway || flags.ble_mesh || flags.esphome_proxies || flags.host_ble;
     if old_any && new_any && ble_features_fp(&flags) == old_fp {

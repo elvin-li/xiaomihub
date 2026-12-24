@@ -119,10 +119,25 @@ int32_t xh_macos_cb_start(xh_cb_adv_fn on_adv, xh_cb_state_fn on_state) {
             del.want_scan = YES;
             del.serviceFilter = xh_build_service_filter();
             del.queue = dispatch_queue_create("io.xiaomihub.cb", DISPATCH_QUEUE_SERIAL);
+            if (del.queue == nil) {
+                del.on_adv = NULL;
+                del.on_state = NULL;
+                del.want_scan = NO;
+                pthread_mutex_unlock(&g_delegate_mu);
+                return -1;
+            }
             dispatch_queue_set_specific(del.queue, kXhCbQueueKey, (void *)1, NULL);
             del.mgr = [[CBCentralManager alloc] initWithDelegate:del
                                                            queue:del.queue
                                                          options:@{CBCentralManagerOptionShowPowerAlertKey: @NO}];
+            if (del.mgr == nil) {
+                del.on_adv = NULL;
+                del.on_state = NULL;
+                del.want_scan = NO;
+                del.queue = nil;
+                pthread_mutex_unlock(&g_delegate_mu);
+                return -1;
+            }
             g_delegate = del;
             pthread_mutex_unlock(&g_delegate_mu);
             return 0;

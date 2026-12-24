@@ -34,6 +34,63 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 
 pub const MAX_LUCI_BODY: usize = 600 * 1024;
+const MAX_FORM_PAIRS: usize = 128;
+pub(crate) const MAX_OFFLINE_CATALOG: usize = 2000;
+pub(crate) const MAX_OFFLINE_MESH_DEVICES: usize = 1024;
+pub(crate) const MAX_OFFLINE_BLE_DEVICES: usize = 2048;
+pub(crate) const MAX_OFFLINE_MESH_RULES: usize = 1024;
+
+pub(crate) fn valid_clean_str(s: &str, max_len: usize) -> bool {
+    s.len() <= max_len && !s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+pub(crate) fn valid_hex32(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(super) fn normalize_did(s: &str) -> &str {
+    let trimmed = s.trim_start_matches('0');
+    if trimmed.is_empty() { "0" } else { trimmed }
+}
+
+pub(super) fn format_host_port(host: &str, port: i64) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+pub(super) fn parse_esphome_host_port(hp: &str) -> Result<(String, i64), &'static str> {
+    if let Some(after) = hp.strip_prefix('[') {
+        let (h, tail) = after.split_once(']').ok_or("invalid ESPHome IPv6 address")?;
+        let host = h.trim();
+        if host.is_empty() {
+            return Err("invalid ESPHome IPv6 address");
+        }
+        if tail.is_empty() {
+            return Ok((host.to_string(), 6053));
+        }
+        let ps = tail.strip_prefix(':').ok_or("invalid ESPHome proxy port")?;
+        let p = ps.trim().parse::<i64>().map_err(|_| "invalid ESPHome proxy port")?;
+        if !(1..=65535).contains(&p) {
+            return Err("ESPHome proxy port must be in 1..=65535");
+        }
+        return Ok((host.to_string(), p));
+    }
+    if hp.parse::<std::net::IpAddr>().is_ok() {
+        return Ok((hp.to_string(), 6053));
+    }
+    if let Some((h, ps)) = hp.rsplit_once(':') {
+        let p = ps.trim().parse::<i64>().map_err(|_| "invalid ESPHome proxy port")?;
+        if !(1..=65535).contains(&p) {
+            return Err("ESPHome proxy port must be in 1..=65535");
+        }
+        Ok((h.trim().to_string(), p))
+    } else {
+        Ok((hp.to_string(), 6053))
+    }
+}
 
 /// Original landing shell served at `/`, `/web`, `/web/home`.
 pub const HOME_HTML: &str = concat!(
@@ -79,7 +136,9 @@ pub fn parse_json_or_form(headers: &HeaderMap, raw: &[u8]) -> Result<Map<String,
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if ctype == "application/json" || raw.first().is_some_and(|b| *b == b'{') {
+    if ctype == "application/json"
+        || raw.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{')
+    {
         let v: Value = if raw.is_empty() {
             Value::Object(Map::new())
         } else {
@@ -92,9 +151,14 @@ pub fn parse_json_or_form(headers: &HeaderMap, raw: &[u8]) -> Result<Map<String,
     }
     let text = String::from_utf8_lossy(raw);
     let mut map = Map::new();
+    let mut pair_count = 0usize;
     for pair in text.split('&') {
         if pair.is_empty() {
             continue;
+        }
+        pair_count += 1;
+        if pair_count > MAX_FORM_PAIRS {
+            return Err("too many form parameters".to_string());
         }
         let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
         let k = percent_decode_utf8(&k_raw.replace('+', " "));

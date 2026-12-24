@@ -171,8 +171,10 @@ pub async fn run_ble_engine(
     let mut hci_handle: Option<std::thread::JoinHandle<()>> = None;
     let mut host_scanning = false;
     if want_cb && cfg!(target_os = "macos") {
-        macos_cb::start_scan(adv_tx.clone());
-        host_scanning = true;
+        host_scanning = macos_cb::start_scan(adv_tx.clone());
+        if !host_scanning {
+            tracing::warn!("macOS CoreBluetooth scanner failed to initialize");
+        }
     } else if host_ble_enabled && cfg!(target_os = "linux") {
         hci_handle = linux_hci::spawn_linux_hci_scan_tracked(
             adv_tx.clone(),
@@ -470,7 +472,11 @@ pub async fn run_ble_engine(
 
     engine_tok.cancel();
     if want_cb && cfg!(target_os = "macos") {
-        macos_cb::stop_scan();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            tokio::task::spawn_blocking(macos_cb::stop_scan),
+        )
+        .await;
     }
     if let Some(jh) = hci_handle.take() {
         let _ = tokio::time::timeout(

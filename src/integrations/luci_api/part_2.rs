@@ -61,13 +61,19 @@ pub(super) async fn handle_save_ha_bridge(
         stored.insert("discovery_prefix".into(), Value::String(disc_c));
         stored.insert("topic_prefix".into(), Value::String(topic));
 
-        if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(stored)) {
-            if let Err(e) = atomic_write_bytes(&ha_path, &bytes, 0o600) {
-                return Err(Box::new(json_resp_val(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    &json!({"code": 503, "error": format!("write ha-bridge.json failed: {e}")}),
-                )));
-            }
+        let bytes = serde_json::to_vec_pretty(&Value::Object(stored)).map_err(|e| {
+            tracing::warn!(error = %e, "serialize ha-bridge.json failed");
+            Box::new(json_resp_val(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({"code": 503, "error": "write ha-bridge.json failed"}),
+            ))
+        })?;
+        if let Err(e) = atomic_write_bytes(&ha_path, &bytes, 0o600) {
+            tracing::warn!(error = %e, "write ha-bridge.json failed");
+            return Err(Box::new(json_resp_val(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({"code": 503, "error": "write ha-bridge.json failed"}),
+            )));
         }
         Ok(password)
     })
@@ -76,14 +82,44 @@ pub(super) async fn handle_save_ha_bridge(
         Ok(Ok(p)) => p,
         Ok(Err(resp)) => return *resp,
         Err(e) => {
+            tracing::warn!(error = %e, "save ha-bridge task failed");
             return json_resp_val(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                &json!({"code": 500, "error": e.to_string()}),
+                &json!({"code": 500, "error": "internal error"}),
             );
         }
     };
 
-    let (was_enabled, flags, snap_cfg) = {
+    let snap_cfg = {
+        let mut g = cfg.read().unwrap_or_else(|e| e.into_inner()).clone();
+        g.features.ha_mqtt = enabled;
+        if !host.is_empty() { g.ha_mqtt.broker_host = host.clone(); }
+        g.ha_mqtt.broker_port = port as u16;
+        g.ha_mqtt.username = username.clone();
+        if !password.is_empty() { g.ha_mqtt.password = password.clone(); }
+        g.ha_mqtt.discovery_prefix = disc.clone();
+        g
+    };
+    let cp = config_path.to_path_buf();
+    match tokio::task::spawn_blocking(move || snap_cfg.save_atomic(&cp)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "save config failed in handle_save_ha_bridge");
+            return json_resp_val(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({"code": 503, "error": "failed to save configuration"}),
+            );
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "save config task failed in handle_save_ha_bridge");
+            return json_resp_val(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({"code": 503, "error": "failed to save configuration"}),
+            );
+        }
+    }
+
+    let (was_enabled, flags) = {
         let mut g = cfg.write().unwrap_or_else(|e| e.into_inner());
         let was_enabled = g.features.ha_mqtt;
         g.features.ha_mqtt = enabled;
@@ -96,10 +132,8 @@ pub(super) async fn handle_save_ha_bridge(
             g.ha_mqtt.password = password;
         }
         g.ha_mqtt.discovery_prefix = disc;
-        (was_enabled, g.features.clone(), g.clone())
+        (was_enabled, g.features.clone())
     };
-    let cp = config_path.to_path_buf();
-    let _ = tokio::task::spawn_blocking(move || snap_cfg.save_atomic(&cp)).await;
     supervisor.reconcile(&flags).await;
     if was_enabled && enabled {
         supervisor.restart("ha_mqtt").await;
@@ -168,7 +202,10 @@ pub(super) async fn handle_ha_mesh_cmd(
     };
     match mesh_cmd_bus.dispatch(op).await {
         Ok(()) => json_resp_val(StatusCode::OK, &json!({"code": 0, "ok": true})),
-        Err(e) => json_resp_val(StatusCode::SERVICE_UNAVAILABLE, &json!({"code": 503, "error": e.to_string()})),
+        Err(e) => {
+            tracing::warn!(error = %e, "ha mesh command dispatch failed");
+            json_resp_val(StatusCode::SERVICE_UNAVAILABLE, &json!({"code": 503, "error": "mesh command dispatch failed"}))
+        }
     }
 }
 
@@ -296,13 +333,19 @@ pub(super) async fn handle_save_unihome_link(
             stored.insert("server_name".into(), Value::String("xiaomihub".into()));
         }
 
-        if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(stored)) {
-            if let Err(e) = atomic_write_bytes(&link_path, &bytes, 0o600) {
-                return Err(Box::new(json_resp_val(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    &json!({"code": 503, "error": format!("write unihome-link.json failed: {e}")}),
-                )));
-            }
+        let bytes = serde_json::to_vec_pretty(&Value::Object(stored)).map_err(|e| {
+            tracing::warn!(error = %e, "serialize unihome-link.json failed");
+            Box::new(json_resp_val(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({"code": 503, "error": "write unihome-link.json failed"}),
+            ))
+        })?;
+        if let Err(e) = atomic_write_bytes(&link_path, &bytes, 0o600) {
+            tracing::warn!(error = %e, "write unihome-link.json failed");
+            return Err(Box::new(json_resp_val(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({"code": 503, "error": "write unihome-link.json failed"}),
+            )));
         }
         Ok(key)
     })
@@ -311,30 +354,59 @@ pub(super) async fn handle_save_unihome_link(
         Ok(Ok(k)) => k,
         Ok(Err(resp)) => return *resp,
         Err(e) => {
+            tracing::warn!(error = %e, "save unihome-link task failed");
             return json_resp_val(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                &json!({"code": 500, "error": e.to_string()}),
+                &json!({"code": 500, "error": "internal error"}),
             );
         }
     };
 
-    let (was_enabled, flags, snap_cfg) = {
+    let effective_host = if key.is_empty() && !host.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false) {
+        "127.0.0.1".to_string()
+    } else {
+        host
+    };
+    let snap_cfg = {
+        let mut g = cfg.read().unwrap_or_else(|e| e.into_inner()).clone();
+        g.features.unihome_link = enabled;
+        g.ports.unihome_link_tcp = tcp_port as u16;
+        g.ports.unihome_link_sock = PathBuf::from(&sock);
+        g.unihome_link.host = effective_host.clone();
+        g.unihome_link.key = key.clone();
+        g.unihome_link.require_auth_on_unix = req_unix;
+        g
+    };
+    let cp = config_path.to_path_buf();
+    match tokio::task::spawn_blocking(move || snap_cfg.save_atomic(&cp)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "save config failed in handle_save_unihome_link");
+            return json_resp_val(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({"code": 503, "error": "failed to save configuration"}),
+            );
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "save config task failed in handle_save_unihome_link");
+            return json_resp_val(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({"code": 503, "error": "failed to save configuration"}),
+            );
+        }
+    }
+
+    let (was_enabled, flags) = {
         let mut g = cfg.write().unwrap_or_else(|e| e.into_inner());
         let was_enabled = g.features.unihome_link;
         g.features.unihome_link = enabled;
         g.ports.unihome_link_tcp = tcp_port as u16;
         g.ports.unihome_link_sock = PathBuf::from(sock);
-        g.unihome_link.host = if key.is_empty() && !host.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false) {
-            "127.0.0.1".to_string()
-        } else {
-            host
-        };
+        g.unihome_link.host = effective_host;
         g.unihome_link.key = key;
         g.unihome_link.require_auth_on_unix = req_unix;
-        (was_enabled, g.features.clone(), g.clone())
+        (was_enabled, g.features.clone())
     };
-    let cp = config_path.to_path_buf();
-    let _ = tokio::task::spawn_blocking(move || snap_cfg.save_atomic(&cp)).await;
     supervisor.reconcile(&flags).await;
     if was_enabled && enabled {
         supervisor.restart("unihome_link").await;
@@ -358,6 +430,55 @@ pub(super) async fn handle_save_offline_keys(
     geek_state: &Arc<GeekUiState>,
     body: &Map<String, Value>,
 ) -> Response<Full<Bytes>> {
+    let clear_keys = opt_bool(body, "clear_keys", false);
+    let net_in = opt_str(body, "net_key");
+    let app_in = opt_str(body, "app_key");
+    let imp_in = opt_str(body, "import_json");
+    if !clear_keys {
+        if !net_in.is_empty() && !valid_hex32(&net_in) {
+            return json_resp_val(
+                StatusCode::BAD_REQUEST,
+                &json!({"code": 400, "error": "invalid net_key: expected 32 hex chars"}),
+            );
+        }
+        if !app_in.is_empty() && !valid_hex32(&app_in) {
+            return json_resp_val(
+                StatusCode::BAD_REQUEST,
+                &json!({"code": 400, "error": "invalid app_key: expected 32 hex chars"}),
+            );
+        }
+    }
+    let parsed_imp = if !clear_keys && !imp_in.is_empty() {
+        let Ok(parsed) = serde_json::from_str::<OfflineKeys>(&imp_in) else {
+            return json_resp_val(
+                StatusCode::BAD_REQUEST,
+                &json!({"code": 400, "error": "invalid import_json: expected JSON matching OfflineKeys schema"}),
+            );
+        };
+        if (!parsed.mesh_netkey.is_empty() && !valid_hex32(&parsed.mesh_netkey))
+            || (!parsed.mesh_appkey.is_empty() && !valid_hex32(&parsed.mesh_appkey))
+        {
+            return json_resp_val(
+                StatusCode::BAD_REQUEST,
+                &json!({"code": 400, "error": "invalid mesh net_key or app_key in import_json: expected 32 hex chars"}),
+            );
+        }
+        if parsed.catalog.len() > MAX_OFFLINE_CATALOG
+            || parsed.mesh_devices.len() > MAX_OFFLINE_MESH_DEVICES
+            || parsed.ble_devices.len() > MAX_OFFLINE_BLE_DEVICES
+            || parsed.legacy_devices.len() > MAX_OFFLINE_BLE_DEVICES
+            || parsed.mesh_rules.len() > MAX_OFFLINE_MESH_RULES
+        {
+            return json_resp_val(
+                StatusCode::BAD_REQUEST,
+                &json!({"code": 400, "error": "import_json exceeds maximum collection limits"}),
+            );
+        }
+        Some(parsed)
+    } else {
+        None
+    };
+
     let data_dir = cfg.read().unwrap_or_else(|e| e.into_inner()).core.data_dir.clone();
     let body_c = body.clone();
     let st_c = Arc::clone(store);
@@ -372,88 +493,114 @@ pub(super) async fn handle_save_offline_keys(
                 stored.insert(k.into(), Value::Bool(opt_bool(&body_c, k, false)));
             }
         }
-        if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(stored)) {
-            let _ = atomic_write_bytes(&ble_path, &bytes, 0o600);
+        let ble_bytes = serde_json::to_vec_pretty(&Value::Object(stored)).map_err(|e| {
+            tracing::warn!(error = %e, "serialize ble-gateway.json failed");
+            Box::new(json_resp_val(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({"code": 503, "error": "write ble-gateway.json failed"}),
+            ))
+        })?;
+        if let Err(e) = atomic_write_bytes(&ble_path, &ble_bytes, 0o600) {
+            tracing::warn!(error = %e, "write ble-gateway.json failed");
+            return Err(Box::new(json_resp_val(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({"code": 503, "error": "write ble-gateway.json failed"}),
+            )));
         }
 
         let mut keys_mutated = false;
-        if opt_bool(&body_c, "clear_keys", false) {
-            let empty = OfflineKeys::default();
-            let _ = st_c.save_offline_keys(&empty);
+        if clear_keys {
+            if let Err(e) = st_c.update_offline_keys(|okeys| {
+                *okeys = OfflineKeys::default();
+                Ok(())
+            }) {
+                tracing::warn!(error = %e, "clear offline keys failed");
+                return Err(Box::new(json_resp_val(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &json!({"code": 503, "error": "save offline keys failed"}),
+                )));
+            }
             bs_c.authed_devices.store(0, Ordering::Relaxed);
             bs_c.mesh_dev_count.store(0, Ordering::Relaxed);
             bs_c.mesh_keys_ready.store(false, Ordering::Relaxed);
             keys_mutated = true;
-        } else {
-            let net = opt_str(&body_c, "net_key");
-            let app = opt_str(&body_c, "app_key");
-            let imp = opt_str(&body_c, "import_json");
-            if !net.is_empty() || !app.is_empty() || !imp.is_empty() {
-                let mut okeys = st_c.load_offline_keys().unwrap_or_default();
-                if !net.is_empty() {
-                    okeys.mesh_netkey = net;
+        } else if !net_in.is_empty() || !app_in.is_empty() || parsed_imp.is_some() {
+            let upd = st_c.update_offline_keys(|okeys| {
+                if !net_in.is_empty() {
+                    okeys.mesh_netkey = net_in;
                 }
-                if !app.is_empty() {
-                    okeys.mesh_appkey = app;
+                if !app_in.is_empty() {
+                    okeys.mesh_appkey = app_in;
                 }
-                if !imp.is_empty() {
-                    if let Ok(parsed) = serde_json::from_str::<OfflineKeys>(&imp) {
-                        if !parsed.ble_devices.is_empty() {
-                            okeys.ble_devices = parsed.ble_devices;
+                if let Some(parsed) = parsed_imp {
+                    if !parsed.ble_devices.is_empty() {
+                        okeys.ble_devices = parsed.ble_devices;
+                    }
+                    if !parsed.legacy_devices.is_empty() {
+                        okeys.legacy_devices = parsed.legacy_devices;
+                    }
+                    if !parsed.ble_prods.is_empty() {
+                        okeys.ble_prods = parsed.ble_prods;
+                    }
+                    if !parsed.catalog.is_empty() {
+                        okeys.catalog.extend(parsed.catalog);
+                    }
+                    if !parsed.mesh_ctl.is_empty() {
+                        for (k, v) in parsed.mesh_ctl {
+                            okeys.mesh_ctl.insert(k, v);
                         }
-                        if !parsed.legacy_devices.is_empty() {
-                            okeys.legacy_devices = parsed.legacy_devices;
-                        }
-                        if !parsed.ble_prods.is_empty() {
-                            okeys.ble_prods = parsed.ble_prods;
-                        }
-                        if !parsed.catalog.is_empty() {
-                            okeys.catalog.extend(parsed.catalog);
-                        }
-                        if !parsed.mesh_ctl.is_empty() {
-                            for (k, v) in parsed.mesh_ctl {
-                                okeys.mesh_ctl.insert(k, v);
-                            }
-                        }
-                        if !parsed.mesh_devices.is_empty() {
-                            okeys.mesh_devices = parsed.mesh_devices;
-                        }
-                        if !parsed.mesh_rules.is_empty() {
-                            okeys.mesh_rules = parsed.mesh_rules;
-                        }
-                        if !parsed.mesh_netkey.is_empty() {
-                            okeys.mesh_netkey = parsed.mesh_netkey;
-                        }
-                        if !parsed.mesh_appkey.is_empty() {
-                            okeys.mesh_appkey = parsed.mesh_appkey;
-                        }
-                        if parsed.mesh_iv_index > okeys.mesh_iv_index {
-                            okeys.mesh_iv_index = parsed.mesh_iv_index;
-                        }
-                    } else {
-                        return Err(Box::new(json_resp_val(
-                            StatusCode::BAD_REQUEST,
-                            &json!({"code": 400, "error": "invalid import_json: expected JSON matching OfflineKeys schema"}),
-                        )));
+                    }
+                    if !parsed.mesh_devices.is_empty() {
+                        okeys.mesh_devices = parsed.mesh_devices;
+                    }
+                    if !parsed.mesh_rules.is_empty() {
+                        okeys.mesh_rules = parsed.mesh_rules;
+                    }
+                    if !parsed.mesh_netkey.is_empty() {
+                        okeys.mesh_netkey = parsed.mesh_netkey;
+                    }
+                    if !parsed.mesh_appkey.is_empty() {
+                        okeys.mesh_appkey = parsed.mesh_appkey;
+                    }
+                    if parsed.mesh_iv_index > okeys.mesh_iv_index {
+                        okeys.mesh_iv_index = parsed.mesh_iv_index;
                     }
                 }
-                if let Err(e) = st_c.save_offline_keys(&okeys) {
+                if okeys.catalog.len() > MAX_OFFLINE_CATALOG
+                    || okeys.mesh_devices.len() > MAX_OFFLINE_MESH_DEVICES
+                    || okeys.ble_devices.len() > MAX_OFFLINE_BLE_DEVICES
+                    || okeys.legacy_devices.len() > MAX_OFFLINE_BLE_DEVICES
+                    || okeys.mesh_rules.len() > MAX_OFFLINE_MESH_RULES
+                {
+                    anyhow::bail!("cap_exceeded");
+                }
+                Ok((
+                    okeys.all_ble_devices().count(),
+                    okeys.mesh_devices.len(),
+                    !okeys.mesh_netkey.is_empty() && !okeys.mesh_appkey.is_empty(),
+                ))
+            });
+            let (ble_cnt, mesh_cnt, mesh_ready) = match upd {
+                Ok(v) => v,
+                Err(e) if e.to_string() == "cap_exceeded" => {
                     return Err(Box::new(json_resp_val(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        &json!({"code": 503, "error": format!("save offline keys failed: {e}")}),
+                        StatusCode::BAD_REQUEST,
+                        &json!({"code": 400, "error": "offline keys exceed maximum collection limits"}),
                     )));
                 }
-                lh_c.seed_from_store(&st_c, &rs_c);
-                bs_c.authed_devices
-                    .store(okeys.all_ble_devices().count(), Ordering::Relaxed);
-                bs_c.mesh_dev_count
-                    .store(okeys.mesh_devices.len(), Ordering::Relaxed);
-                bs_c.mesh_keys_ready.store(
-                    !okeys.mesh_netkey.is_empty() && !okeys.mesh_appkey.is_empty(),
-                    Ordering::Relaxed,
-                );
-                keys_mutated = true;
-            }
+                Err(e) => {
+                    tracing::warn!(error = %e, "save offline keys failed");
+                    return Err(Box::new(json_resp_val(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        &json!({"code": 503, "error": "save offline keys failed"}),
+                    )));
+                }
+            };
+            lh_c.seed_from_store(&st_c, &rs_c);
+            bs_c.authed_devices.store(ble_cnt, Ordering::Relaxed);
+            bs_c.mesh_dev_count.store(mesh_cnt, Ordering::Relaxed);
+            bs_c.mesh_keys_ready.store(mesh_ready, Ordering::Relaxed);
+            keys_mutated = true;
         }
         Ok(keys_mutated)
     })
@@ -462,14 +609,43 @@ pub(super) async fn handle_save_offline_keys(
         Ok(Ok(m)) => m,
         Ok(Err(resp)) => return *resp,
         Err(e) => {
+            tracing::warn!(error = %e, "save offline keys task failed");
             return json_resp_val(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                &json!({"code": 500, "error": e.to_string()}),
+                &json!({"code": 500, "error": "internal error"}),
             );
         }
     };
 
-    let (offline_changed, old_cloud_ot, flags, snap_cfg) = {
+    let snap_cfg = {
+        let mut g = cfg.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if body.contains_key("offline_mode") {
+            let om = opt_bool(body, "offline_mode", false);
+            g.core.offline_floor = om;
+            g.features.cloud_ot = !om;
+        }
+        g
+    };
+    let cp = config_path.to_path_buf();
+    match tokio::task::spawn_blocking(move || snap_cfg.save_atomic(&cp)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "save config failed in handle_save_offline_keys");
+            return json_resp_val(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({"code": 503, "error": "failed to save configuration"}),
+            );
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "save config task failed in handle_save_offline_keys");
+            return json_resp_val(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({"code": 503, "error": "failed to save configuration"}),
+            );
+        }
+    }
+
+    let (offline_changed, old_cloud_ot, flags) = {
         let mut g = cfg.write().unwrap_or_else(|e| e.into_inner());
         let old_offline = g.core.offline_floor;
         let old_cloud_ot = g.features.cloud_ot;
@@ -478,10 +654,8 @@ pub(super) async fn handle_save_offline_keys(
             g.core.offline_floor = om;
             g.features.cloud_ot = !om;
         }
-        (g.core.offline_floor != old_offline, old_cloud_ot, g.features.clone(), g.clone())
+        (g.core.offline_floor != old_offline, old_cloud_ot, g.features.clone())
     };
-    let cp = config_path.to_path_buf();
-    let _ = tokio::task::spawn_blocking(move || snap_cfg.save_atomic(&cp)).await;
     supervisor.reconcile(&flags).await;
     if offline_changed {
         for m in ["secondary", "mdns_discovery", "ha_mqtt"] {
@@ -529,9 +703,12 @@ pub(super) async fn handle_geek_passcode(
     .await;
     match res {
         Ok((code, val)) => json_resp_val(code, &val),
-        Err(e) => json_resp_val(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &json!({"code": 500, "error": e.to_string()}),
-        ),
+        Err(e) => {
+            tracing::warn!(error = %e, "geek passcode task failed");
+            json_resp_val(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"code": 500, "error": "internal error"}),
+            )
+        }
     }
 }

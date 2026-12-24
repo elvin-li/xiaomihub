@@ -230,11 +230,19 @@ async fn pkg01_verified_ingress_allowed_and_spoofed_lan_rejected() {
     let loop_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 51001);
     let lan_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 51002);
 
-    // Verified Supervisor peer & loopback allowed
+    // Verified Supervisor peer allowed; loopback without XIAOMIHUB_TRUST_LOOPBACK_INGRESS=1 rejected
     assert!(is_verified_ingress(sup_peer, &ingress_hdrs));
     assert!(deny_identity_write(sup_peer, "", &ingress_hdrs, 18088, &stoks).await.is_none());
-    assert!(is_verified_ingress(loop_peer, &ingress_hdrs));
-    assert!(deny_identity_write(loop_peer, "", &ingress_hdrs, 18088, &stoks).await.is_none());
+    let trust_loop = std::env::var("XIAOMIHUB_TRUST_LOOPBACK_INGRESS").ok().as_deref() == Some("1");
+    assert_eq!(is_verified_ingress(loop_peer, &ingress_hdrs), trust_loop);
+    if !trust_loop {
+        let mut loop_evil = ingress_hdrs.clone();
+        loop_evil.insert(ORIGIN, hyper::header::HeaderValue::from_static("https://evil.example"));
+        let denied_loop = deny_identity_write(loop_peer, "", &loop_evil, 18088, &stoks)
+            .await
+            .expect("loopback ingress bypass must be disabled by default");
+        assert_eq!(denied_loop.status(), StatusCode::FORBIDDEN);
+    }
 
     // Arbitrary LAN peer spoofing X-Ingress-Path must be rejected!
     assert!(!is_verified_ingress(lan_peer, &ingress_hdrs));

@@ -321,19 +321,21 @@ impl MeshHealthTracker {
         let mut newly_offline = Vec::new();
         let keys: Vec<String> = self.records.keys().cloned().collect();
         for did in keys {
-            let (action, silent_t) = {
-                let rec = &self.records[&did];
-                (rec.power_source, self.silence_timeout_s(rec))
+            let Some((action, silent_t)) = self
+                .records
+                .get(&did)
+                .map(|rec| (rec.power_source, self.silence_timeout_s(rec)))
+            else {
+                continue;
             };
             if action == PowerSource::EventOnly {
                 continue;
             }
             if matches!(action, PowerSource::Battery | PowerSource::Sleepy) {
-                let expired = {
-                    let rec = &self.records[&did];
+                let expired = self.records.get(&did).is_some_and(|rec| {
                     rec.state == HealthState::Online
                         && now.saturating_duration_since(rec.last_seen).as_secs_f64() > cfg.battery_timeout_s
-                };
+                });
                 if expired {
                     if let Some(rec) = self.records.get_mut(&did) {
                         rec.shadow_state = HealthState::Offline;

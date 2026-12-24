@@ -41,7 +41,11 @@ impl UniHomeLinkHub {
                 out.push(LinkVal::List(vec![LinkVal::Null, LinkVal::Int(ERR_UNREADABLE)]));
                 continue;
             };
-            if let Some(val) = g.devices[idx].props.get(&(siid, piid)) {
+            let Some(dev) = g.devices.get(idx) else {
+                out.push(LinkVal::List(vec![LinkVal::Null, LinkVal::Int(ERR_NOT_FOUND)]));
+                continue;
+            };
+            if let Some(val) = dev.props.get(&(siid, piid)) {
                 out.push(LinkVal::List(vec![val.clone(), LinkVal::Int(0)]));
             } else {
                 out.push(LinkVal::List(vec![LinkVal::Null, LinkVal::Int(ERR_UNREADABLE)]));
@@ -82,7 +86,10 @@ impl UniHomeLinkHub {
                     pre_codes.push(LinkVal::Int(ERR_NOT_FOUND));
                     continue;
                 };
-                let dev = &g.devices[idx];
+                let Some(dev) = g.devices.get(idx) else {
+                    pre_codes.push(LinkVal::Int(ERR_NOT_FOUND));
+                    continue;
+                };
                 if !dev.mesh_capable || !is_primary {
                     pre_codes.push(LinkVal::Int(ERR_READONLY));
                 } else {
@@ -106,7 +113,9 @@ impl UniHomeLinkHub {
                 if let Some((did, siid, piid, value)) = op_opt {
                     if cancelled || cancel.is_cancelled() {
                         cancelled = true;
-                        pre_codes[pos] = LinkVal::Int(ERR_UNREADABLE);
+                        if let Some(slot) = pre_codes.get_mut(pos) {
+                            *slot = LinkVal::Int(ERR_UNREADABLE);
+                        }
                         continue;
                     }
                     let dispatch_fut = mb.dispatch(MeshOp::Set {
@@ -119,11 +128,15 @@ impl UniHomeLinkHub {
                     tokio::select! {
                         _ = cancel.cancelled() => {
                             cancelled = true;
-                            pre_codes[pos] = LinkVal::Int(ERR_UNREADABLE);
+                            if let Some(slot) = pre_codes.get_mut(pos) {
+                                *slot = LinkVal::Int(ERR_UNREADABLE);
+                            }
                         }
                         res = dispatch_fut => {
                             if res.is_err() {
-                                pre_codes[pos] = LinkVal::Int(ERR_UNREADABLE);
+                                if let Some(slot) = pre_codes.get_mut(pos) {
+                                    *slot = LinkVal::Int(ERR_UNREADABLE);
+                                }
                             }
                         }
                     }
@@ -132,7 +145,9 @@ impl UniHomeLinkHub {
         } else {
             for (pos, op_opt) in parsed_ops {
                 if op_opt.is_some() {
-                    pre_codes[pos] = LinkVal::Int(ERR_UNREADABLE);
+                    if let Some(slot) = pre_codes.get_mut(pos) {
+                        *slot = LinkVal::Int(ERR_UNREADABLE);
+                    }
                 }
             }
         }
@@ -155,10 +170,13 @@ impl UniHomeLinkHub {
             let Some(idx) = Self::resolve_idx(&g, &arr[0]) else {
                 return Err((ERR_NOT_FOUND, "device not found".into()));
             };
-            if !g.devices[idx].mesh_capable {
+            let Some(dev) = g.devices.get(idx) else {
+                return Err((ERR_NOT_FOUND, "device not found".into()));
+            };
+            if !dev.mesh_capable {
                 return Err((ERR_READONLY, "ERR_READONLY".into()));
             }
-            g.devices[idx].did.clone()
+            dev.did.clone()
         };
         let (Some(siid_i), Some(aiid_i)) = (arr[1].as_i64(), arr[2].as_i64()) else {
             return Err((E_BAD_REQUEST, "invalid action siid/aiid".into()));
