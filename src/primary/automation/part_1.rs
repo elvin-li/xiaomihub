@@ -600,12 +600,29 @@ pub(crate) async fn run_automation_daemon_fenced(
         "native DAG automation engine armed"
     );
 
-    let mut iot_rx = bus.subscribe("local/appMsg/notify/iot/#");
-    let mut role_rx = bus.subscribe("local/central/selfRoleChange");
-    let mut reload_rx = bus.subscribe("local/automation/reload");
+    let (mut iot_rx, iot_drops) = bus.subscribe_tracked("local/appMsg/notify/iot/#", 1024);
+    let (mut role_rx, role_drops) = bus.subscribe_tracked("local/central/selfRoleChange", 64);
+    let (mut reload_rx, reload_drops) = bus.subscribe_tracked("local/automation/reload", 64);
+    let (mut last_iot_drops, mut last_role_drops, mut last_reload_drops) = (0u64, 0u64, 0u64);
+    let (mut last_iot_warn, mut pending_iot_drops) = (None::<std::time::Instant>, 0u64);
     let mut rpc_exec = bus.register_rpc("local/automation/execMijiaActionGroup");
 
     loop {
+        if let d @ 1.. = take_drop_delta(&role_drops, &mut last_role_drops) {
+            tracing::warn!(dropped = d, "automation daemon missed selfRoleChange; checking live role fence");
+            if !is_fenced_primary() {
+                let eng = Arc::clone(&engine);
+                let _ = tokio::task::spawn_blocking(move || eng.cancel_all_timers()).await;
+            }
+        }
+        if let d @ 1.. = take_drop_delta(&reload_drops, &mut last_reload_drops) {
+            tracing::warn!(dropped = d, "automation daemon missed reload event(s); reloading DAG rules");
+            reload_automation_graphs(&engine, &cloud_dir, &local_dir).await;
+        }
+        let iot_d = take_drop_delta(&iot_drops, &mut last_iot_drops);
+        if let Some(total_w) = should_warn_iot_lag(iot_d, &mut last_iot_warn, &mut pending_iot_drops, std::time::Instant::now()) {
+            tracing::warn!(dropped = total_w, "automation daemon lagged on IoT notifications; triggers lost");
+        }
         let next_deadline = engine.next_deadline_unix_secs().and_then(|fire_at| {
             let now_dur = Duration::from_secs(unix_now_secs());
             let target_dur = Duration::from_secs(u64::try_from(fire_at).unwrap_or(0));
@@ -655,14 +672,7 @@ pub(crate) async fn run_automation_daemon_fenced(
                 }
             }
             Some(_) = reload_rx.recv() => {
-                let eng = Arc::clone(&engine);
-                let cd = cloud_dir.clone();
-                let ld = local_dir.clone();
-                match tokio::task::spawn_blocking(move || eng.reload_from_dirs(&[&cd, &ld])).await {
-                    Ok(Ok(cnt)) => tracing::info!(graph_count = cnt, "reloaded automation graphs"),
-                    Ok(Err(e)) => tracing::warn!(error = %e, "automation reload rejected"),
-                    Err(e) => tracing::warn!(error = %e, "automation reload task panicked"),
-                }
+                reload_automation_graphs(&engine, &cloud_dir, &local_dir).await;
             }
             Some(msg) = iot_rx.recv() => {
                 if !is_fenced_primary() {
@@ -720,4 +730,37 @@ pub(crate) async fn run_automation_daemon_fenced(
     let _ = tokio::task::spawn_blocking(move || eng.cancel_all_timers()).await;
     bus.unregister_rpc("local/automation/execMijiaActionGroup");
     Ok(())
+}
+
+pub(super) fn take_drop_delta(counter: &std::sync::atomic::AtomicU64, last: &mut u64) -> u64 {
+    let cur = counter.load(std::sync::atomic::Ordering::Relaxed);
+    let delta = cur.saturating_sub(*last);
+    *last = cur;
+    delta
+}
+
+pub(super) fn should_warn_iot_lag(
+    delta: u64,
+    last_warn: &mut Option<std::time::Instant>,
+    pending: &mut u64,
+    now: std::time::Instant,
+) -> Option<u64> {
+    if delta == 0 {
+        return None;
+    }
+    *pending = pending.saturating_add(delta);
+    if last_warn.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(5)) {
+        *last_warn = Some(now);
+        return Some(std::mem::take(pending));
+    }
+    None
+}
+
+async fn reload_automation_graphs(engine: &Arc<AutomationEngine>, cloud_dir: &Path, local_dir: &Path) {
+    let (eng, cd, ld) = (Arc::clone(engine), cloud_dir.to_path_buf(), local_dir.to_path_buf());
+    match tokio::task::spawn_blocking(move || eng.reload_from_dirs(&[&cd, &ld])).await {
+        Ok(Ok(cnt)) => tracing::info!(graph_count = cnt, "reloaded automation graphs"),
+        Ok(Err(e)) => tracing::warn!(error = %e, "automation reload rejected"),
+        Err(e) => tracing::warn!(error = %e, "automation reload task panicked"),
+    }
 }

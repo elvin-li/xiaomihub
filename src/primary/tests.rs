@@ -97,3 +97,21 @@ fn filesync_snapshot_enforces_wire_limit_for_config() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn primary_role_reconcile_and_drop_delta_tracking() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    assert_eq!(plan_primary_role_action(true, false), PrimaryRoleAction::Start);
+    assert_eq!(plan_primary_role_action(true, true), PrimaryRoleAction::None);
+    assert_eq!(plan_primary_role_action(false, true), PrimaryRoleAction::Stop);
+    assert_eq!(plan_primary_role_action(false, false), PrimaryRoleAction::None);
+
+    let drops = AtomicU64::new(0);
+    let mut last = 0u64;
+    assert_eq!(take_role_drop_delta(&drops, &mut last), 0);
+    drops.store(4, Ordering::Relaxed);
+    assert_eq!(take_role_drop_delta(&drops, &mut last), 4);
+    assert_eq!(last, 4);
+    assert_eq!(take_role_drop_delta(&drops, &mut last), 0);
+}

@@ -97,7 +97,9 @@ pub(super) async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
         .store(discovery_hashes.len(), Ordering::Relaxed);
 
     let mesh_cmd_prefix = format!("{}/mesh/", settings.topic_prefix);
-    let mut iot_rx = bus.subscribe("local/appMsg/notify/iot/#");
+    let (mut iot_rx, iot_drops) = bus.subscribe_tracked("local/appMsg/notify/iot/#", 1024);
+    let mut last_iot_drops = 0u64;
+    let mut pending_state_resync = false;
     let mut state_cache: HashMap<String, Map<String, Value>> = HashMap::new();
     let mut telemetry_gate = mesh_core::telemetry::TelemetryGate::new(1024, 60.0);
     let gate_epoch = std::time::Instant::now();
@@ -190,6 +192,16 @@ pub(super) async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             }
             _ = discovery_tick.tick() => {
+                match evaluate_ha_iot_lag(&iot_drops, &mut last_iot_drops) {
+                    (HaLagAction::Reconnect, delta) => {
+                        bail!("HA MQTT IoT subscriber severely lagged ({delta} dropped); forcing clean resync reconnect");
+                    }
+                    (HaLagAction::Resync, delta) => {
+                        tracing::warn!(dropped = delta, "HA MQTT IoT subscriber lagged; republishing retained state cache");
+                        pending_state_resync = true;
+                    }
+                    (HaLagAction::None, _) => {}
+                }
                 let st_c = Arc::clone(store);
                 let settings_c = settings.clone();
                 let obs_snap = snapshot_observed_keys(&state_cache);
@@ -211,8 +223,29 @@ pub(super) async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
                         .entities_discovered
                         .store(discovery_hashes.len(), Ordering::Relaxed);
                 }
+                if pending_state_resync {
+                    for (topic, payload) in collect_retained_state_resync(&by_did, &state_cache, &settings.topic_prefix) {
+                        mqtt_write_timed(
+                            &mut stream,
+                            &encode_mqtt_publish_ex(&topic, &payload, 0, None, true)?,
+                        )
+                        .await?;
+                        ha_stats.published.fetch_add(1, Ordering::Relaxed);
+                    }
+                    pending_state_resync = false;
+                }
             }
             Some(msg) = iot_rx.recv() => {
+                match evaluate_ha_iot_lag(&iot_drops, &mut last_iot_drops) {
+                    (HaLagAction::Reconnect, delta) => {
+                        bail!("HA MQTT IoT subscriber severely lagged ({delta} dropped); forcing clean resync reconnect");
+                    }
+                    (HaLagAction::Resync, delta) => {
+                        tracing::warn!(dropped = delta, "HA MQTT IoT subscriber lagged; scheduling retained state resync");
+                        pending_state_resync = true;
+                    }
+                    (HaLagAction::None, _) => {}
+                }
                 if let Ok(ev) = serde_json::from_slice::<IotNotifyMsg<'_>>(&msg.payload) {
                     let did_str = ev.did.as_ref();
                     if !did_str.is_empty() && ev.siid > 0 && ev.piid > 0 {
@@ -422,4 +455,54 @@ pub(super) fn parse_ha_set_payload(did: &str, payload: &[u8]) -> Option<MeshOp> 
         value,
         ack: true,
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HaLagAction {
+    None,
+    Resync,
+    Reconnect,
+}
+
+const HA_SEVERE_LAG_THRESHOLD: u64 = 4096;
+
+pub(super) fn evaluate_ha_iot_lag(
+    iot_drops: &std::sync::atomic::AtomicU64,
+    last_drops: &mut u64,
+) -> (HaLagAction, u64) {
+    let cur = iot_drops.load(Ordering::Relaxed);
+    let delta = cur.saturating_sub(*last_drops);
+    *last_drops = cur;
+    if delta == 0 {
+        (HaLagAction::None, 0)
+    } else if delta >= HA_SEVERE_LAG_THRESHOLD {
+        (HaLagAction::Reconnect, delta)
+    } else {
+        (HaLagAction::Resync, delta)
+    }
+}
+
+pub(super) fn collect_retained_state_resync(
+    by_did: &HashMap<String, HaDeviceMeta>,
+    state_cache: &HashMap<String, Map<String, Value>>,
+    topic_prefix: &str,
+) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::with_capacity(state_cache.len());
+    for (did, props) in state_cache {
+        if props.is_empty() {
+            continue;
+        }
+        let Ok(payload) = serde_json::to_vec(props) else {
+            continue;
+        };
+        let topic = by_did
+            .get(did)
+            .map(|m| m.state_topic.clone())
+            .unwrap_or_else(|| {
+                let proto = if did.starts_with("blt.") { "ble" } else { "mesh" };
+                format!("{topic_prefix}/{proto}/{}/state", anonymize_node_id(did))
+            });
+        out.push((topic, payload));
+    }
+    out
 }

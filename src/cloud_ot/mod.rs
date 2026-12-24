@@ -75,7 +75,8 @@ pub async fn run_cloud_ot(
         None
     };
 
-    let mut rpc_rx = bus.subscribe("local/ot/#");
+    let (mut rpc_rx, rpc_drops) = bus.subscribe_tracked("local/ot/#", 512);
+    let mut last_rpc_drops = 0u64;
 
     let did_num: u64 = did_str.trim().parse().unwrap_or(0);
     let matches_prod = !prod_did.trim().is_empty() && prod_did.trim() != "0" && did_str.trim() == prod_did.trim();
@@ -94,7 +95,7 @@ pub async fn run_cloud_ot(
         let mut ots_consec_fails = 0u32;
 
         while !cancel.is_cancelled() {
-            match run_ots_session(
+            let ots_res = run_ots_session(
                 &host,
                 did_num,
                 &psk_id,
@@ -107,9 +108,13 @@ pub async fn run_cloud_ot(
                 &bus,
                 &role_state,
                 &mut rpc_rx,
+                &rpc_drops,
+                &mut last_rpc_drops,
                 cancel.clone(),
             )
-            .await
+            .await;
+            take_rpc_drop_delta("ots_exit", &rpc_drops, &mut last_rpc_drops, true);
+            match ots_res
             {
                 Ok(was_stable) => {
                     role_state.cloud_connected.store(false, Ordering::Relaxed);
@@ -149,6 +154,7 @@ pub async fn run_cloud_ot(
                         .or_else(|| addrs_vec.first().copied());
                     if let Some(otu_addr) = otu_addr {
                         tracing::info!(host = %otu_host, addr = %otu_addr, "falling back to cloud otu UDP :8053");
+                        take_rpc_drop_delta("otu_enter", &rpc_drops, &mut last_rpc_drops, true);
                         if let Err(e) = run_otu_session(
                             otu_addr,
                             did_num,
@@ -168,6 +174,7 @@ pub async fn run_cloud_ot(
                         {
                             tracing::debug!(error = %e, "otu UDP :8053 fallback ended");
                         }
+                        take_rpc_drop_delta("otu_exit", &rpc_drops, &mut last_rpc_drops, true);
                         role_state.cloud_connected.store(false, Ordering::Relaxed);
                         ots_consec_fails = 0;
                     }
@@ -192,10 +199,13 @@ pub async fn run_cloud_ot(
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 Some(msg) = rpc_rx.recv() => {
+                    take_rpc_drop_delta("offline_standby", &rpc_drops, &mut last_rpc_drops, false);
                     tracing::trace!(topic = %msg.topic, "cloud_ot offline absorbed upstream msg");
                 }
             }
         }
+        // Reset cleanly on offline standby exit so standby overflow never triggers active-session warnings.
+        take_rpc_drop_delta("offline_standby_exit", &rpc_drops, &mut last_rpc_drops, false);
     }
 
     role_state.cloud_connected.store(false, Ordering::Relaxed);
@@ -235,8 +245,11 @@ async fn run_ots_session(
     bus: &Arc<MipsBus>,
     role_state: &Arc<HubRoleState>,
     up_rx: &mut tokio::sync::mpsc::Receiver<crate::bus::BusMessage>,
+    rpc_drops: &std::sync::atomic::AtomicU64,
+    last_rpc_drops: &mut u64,
     cancel: CancellationToken,
 ) -> Result<bool> {
+    take_rpc_drop_delta("ots_enter", rpc_drops, last_rpc_drops, true);
     tracing::debug!(host, psk_id, "connecting ots TCP :443");
     let tcp = tokio::select! {
         _ = cancel.cancelled() => return Ok(false),
@@ -440,6 +453,7 @@ async fn run_ots_session(
                 rx_buf.extend_from_slice(&chunk);
             }
             Some(up) = up_rx.recv() => {
+                take_rpc_drop_delta("ots_recv", rpc_drops, last_rpc_drops, true);
                 if logged_in && !up.topic.starts_with("local/ot/cloudStatus") && !up.topic.starts_with("local/ot/rpcDown") {
                     match encode_ots_frame(seq, OTS_MSG_RPC_UP, &up.payload) {
                         Ok(frame) => {
@@ -456,6 +470,7 @@ async fn run_ots_session(
                 }
             }
             _ = kplv_tick.tick() => {
+                take_rpc_drop_delta("ots_keepalive", rpc_drops, last_rpc_drops, true);
                 if logged_in {
                     let kplv_frame = encode_ots_frame(seq, OTS_MSG_KPLV, &[])?;
                     if !ots_write_timed(&mut sess, &kplv_frame, &cancel).await? {
@@ -719,6 +734,26 @@ async fn serve_lan_miio_sock(
         }
     }
     Ok(())
+}
+
+pub(super) fn take_rpc_drop_delta(
+    stage: &str,
+    rpc_drops: &std::sync::atomic::AtomicU64,
+    last_drops: &mut u64,
+    warn: bool,
+) -> u64 {
+    let cur = rpc_drops.load(Ordering::Relaxed);
+    let delta = cur.saturating_sub(*last_drops);
+    *last_drops = cur;
+    if warn && delta > 0 {
+        tracing::warn!(
+            stage,
+            dropped = delta,
+            total_dropped = cur,
+            "cloud_ot upstream bus subscriber lagged"
+        );
+    }
+    delta
 }
 
 #[cfg(test)]

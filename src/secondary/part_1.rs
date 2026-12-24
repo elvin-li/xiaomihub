@@ -63,6 +63,23 @@ pub(super) async fn sync_filesync_psk_internal(
     .map_err(|e| anyhow::anyhow!("fileSync apply task panicked: {e}"))?
 }
 
+pub(super) fn finalize_rollback_txn_dir(txn_dir: &Path, rollback_res: Result<()>) -> bool {
+    match rollback_res {
+        Ok(()) => {
+            let _ = std::fs::remove_dir_all(txn_dir);
+            true
+        }
+        Err(rb_err) => {
+            tracing::error!(
+                error = %rb_err,
+                txn_dir = %txn_dir.display(),
+                "fileSync rollback failed; retaining txn journal for recovery"
+            );
+            false
+        }
+    }
+}
+
 pub(super) fn apply_filesync_payload(
     store: &HubStore,
     resp: &[u8],
@@ -455,8 +472,8 @@ pub(super) fn apply_filesync_payload(
         if fault == Some(FileSyncFault::AfterFirstFileWrite) {
             return Err(e);
         }
-        let _ = rollback_live_from_txn(&store.data_dir, &txn_dir, &manifest);
-        let _ = std::fs::remove_dir_all(&txn_dir);
+        let rb = rollback_live_from_txn(&store.data_dir, &txn_dir, &manifest);
+        finalize_rollback_txn_dir(&txn_dir, rb);
         return Err(e);
     }
 
@@ -481,8 +498,8 @@ pub(super) fn apply_filesync_payload(
     };
 
     if let Err(e) = commit_res {
-        let _ = rollback_live_from_txn(&store.data_dir, &txn_dir, &manifest);
-        let _ = std::fs::remove_dir_all(&txn_dir);
+        let rb = rollback_live_from_txn(&store.data_dir, &txn_dir, &manifest);
+        finalize_rollback_txn_dir(&txn_dir, rb);
         return Err(e);
     }
 

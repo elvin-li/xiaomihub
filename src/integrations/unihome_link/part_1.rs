@@ -309,7 +309,8 @@ pub async fn run_unihome_link_server(
         let rs = Arc::clone(&role_state);
         let _ = tokio::task::spawn_blocking(move || lh.seed_from_store(&st, &rs)).await;
     }
-    let mut role_rx = bus.subscribe("local/central/selfRoleChange");
+    let (mut role_rx, role_drops) = bus.subscribe_tracked("local/central/selfRoleChange", 64);
+    let mut last_role_drops = 0u64;
 
     let tcp_listener = if tcp_port > 0 {
         let l = TcpListener::bind((bind_host.as_str(), tcp_port)).await?;
@@ -336,6 +337,14 @@ pub async fn run_unihome_link_server(
     let unix_sem = Arc::new(tokio::sync::Semaphore::new(MAX_UNIX_LINK_CLIENTS));
 
     loop {
+        let drop_delta = sync_role_if_lagged(&role_drops, &mut last_role_drops, &link_hub, &role_state);
+        if drop_delta > 0 {
+            tracing::warn!(
+                dropped = drop_delta,
+                role = role_state.get(),
+                "UniHome Link missed selfRoleChange event(s); resynced role capabilities"
+            );
+        }
         tokio::select! {
             _ = cancel.cancelled() => break,
             Some(_) = role_rx.recv() => {
@@ -410,6 +419,21 @@ pub async fn run_unihome_link_server(
         .await;
     }
     Ok(())
+}
+
+pub(super) fn sync_role_if_lagged(
+    role_drops: &std::sync::atomic::AtomicU64,
+    last_drops: &mut u64,
+    link_hub: &UniHomeLinkHub,
+    role_state: &HubRoleState,
+) -> u64 {
+    let cur = role_drops.load(std::sync::atomic::Ordering::Relaxed);
+    let delta = cur.saturating_sub(*last_drops);
+    *last_drops = cur;
+    if delta > 0 {
+        link_hub.sync_role_capabilities(role_state);
+    }
+    delta
 }
 
 pub(super) fn prepare_std_unix_listener(path: &Path) -> Option<std::os::unix::net::UnixListener> {

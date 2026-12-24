@@ -306,3 +306,41 @@ fn wave2_parse_ha_set_payload_rejects_out_of_range_ids() {
     assert!(parse_ha_set_payload("mesh.1", br#"{"action":{"siid":0,"aiid":1}}"#).is_none());
     assert!(parse_ha_set_payload("mesh.1", br#"{"action":{"siid":2,"aiid":1}}"#).is_some());
 }
+
+#[test]
+fn wave5_ha_lag_action_and_retained_state_resync() {
+    use std::sync::atomic::AtomicU64;
+
+    let drops = AtomicU64::new(0);
+    let mut last = 0u64;
+    assert_eq!(part_1::evaluate_ha_iot_lag(&drops, &mut last), (part_1::HaLagAction::None, 0));
+
+    drops.store(12, Ordering::Relaxed);
+    assert_eq!(part_1::evaluate_ha_iot_lag(&drops, &mut last), (part_1::HaLagAction::Resync, 12));
+    assert_eq!(last, 12);
+
+    drops.fetch_add(4096, Ordering::Relaxed);
+    assert_eq!(part_1::evaluate_ha_iot_lag(&drops, &mut last), (part_1::HaLagAction::Reconnect, 4096));
+
+    let mut by_did = HashMap::new();
+    by_did.insert(
+        "mesh.1".to_string(),
+        HaDeviceMeta {
+            did: "mesh.1".into(),
+            node_id: "xh_1".into(),
+            name: "Lamp".into(),
+            model: "m".into(),
+            proto: "mesh",
+            state_topic: "xiaomihub/mesh/xh_1/state".into(),
+        },
+    );
+    let mut cache: HashMap<String, Map<String, Value>> = HashMap::new();
+    let mut props = Map::new();
+    props.insert("p_2_1".into(), Value::Bool(true));
+    cache.insert("mesh.1".into(), props);
+
+    let resync = part_1::collect_retained_state_resync(&by_did, &cache, "xiaomihub");
+    assert_eq!(resync.len(), 1);
+    assert_eq!(resync[0].0, "xiaomihub/mesh/xh_1/state");
+    assert_eq!(serde_json::from_slice::<Value>(&resync[0].1).unwrap()["p_2_1"], true);
+}

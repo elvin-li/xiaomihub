@@ -275,7 +275,8 @@ pub async fn run_mdns_discovery(
 
     // UDP :53535 OT election beacon listener/sender (best-effort)
     let udp_sock = bind_ot_beacon_socket(lan_ip).await.ok();
-    let mut role_rx = bus.subscribe("local/central/selfRoleChange");
+    let (mut role_rx, role_drops) = bus.subscribe_tracked("local/central/selfRoleChange", 64);
+    let mut last_role_drops = 0u64;
     let mut buf = [0u8; 1024];
     let mut mdns_buf = [0u8; 2048];
     let mut last_role = init_role;
@@ -283,56 +284,80 @@ pub async fn run_mdns_discovery(
     let mut mdns_tick = tokio::time::interval(Duration::from_secs(30));
 
     loop {
-        let send_ot_beacon = udp_sock.is_some() && (last_role == ROLE_PRIMARY || last_role == ROLE_UNKNOWN);
+        let drop_delta = check_role_lag(&role_drops, &mut last_role_drops);
+        if drop_delta > 0 {
+            tracing::warn!(dropped = drop_delta, cur_role = role_state.get(), "mDNS role subscriber lagged; resyncing advertisements");
+            sync_role_advertisements(
+                role_state.get(),
+                &mut last_role,
+                &build_profile,
+                &mdns_udp,
+                &mdns_inst,
+                &prod_inst,
+                &host_name,
+                lan_ip,
+                mqtt_port,
+                &udp_sock,
+                &mut beacon_tick,
+            )
+            .await;
+        }
         tokio::select! {
             _ = cancel.cancelled() => break,
             Some(_) = role_rx.recv() => {
-                let cur_role = role_state.get();
-                if cur_role != last_role {
-                    last_role = cur_role;
-                    let prof = build_profile(cur_role);
-                    let txt = encode_profile_txt(&prof);
-                    #[cfg(target_os = "macos")]
-                    macos_dnssd_ffi::update_txt(&txt);
-                    #[cfg(not(target_os = "macos"))]
-                    if let Some(ref ms) = mdns_udp {
-                        if !mdns_inst.is_empty() && prod_inst.as_deref() != Some(mdns_inst.as_str()) {
-                            let ann = build_mdns_announce(&mdns_inst, &host_name, lan_ip, mqtt_port, &txt, 120);
-                            let _ = ms.send_to(&ann, SocketAddr::V4(SocketAddrV4::new(MDNS_MULTICAST, MDNS_PORT))).await;
-                        }
-                    }
-                    if cur_role == ROLE_PRIMARY || cur_role == ROLE_UNKNOWN {
-                        beacon_tick.reset();
-                        if let Some(ref s) = udp_sock {
-                            let pkt = pack_ot_beacon(&prof, mqtt_port);
-                            let _ = s.send_to(&pkt, SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, OT_BEACON_PORT))).await;
-                        }
-                    }
-                }
+                sync_role_advertisements(
+                    role_state.get(),
+                    &mut last_role,
+                    &build_profile,
+                    &mdns_udp,
+                    &mdns_inst,
+                    &prod_inst,
+                    &host_name,
+                    lan_ip,
+                    mqtt_port,
+                    &udp_sock,
+                    &mut beacon_tick,
+                )
+                .await;
             }
-            _ = beacon_tick.tick(), if send_ot_beacon => {
+            _ = beacon_tick.tick() => {
                 let cur_role = role_state.get();
-                let prof = build_profile(cur_role);
-                if cur_role != last_role {
-                    last_role = cur_role;
-                    #[cfg(target_os = "macos")]
-                    macos_dnssd_ffi::update_txt(&encode_profile_txt(&prof));
-                    #[cfg(not(target_os = "macos"))]
-                    if let Some(ref ms) = mdns_udp {
-                        if !mdns_inst.is_empty() && prod_inst.as_deref() != Some(mdns_inst.as_str()) {
-                            let ann = build_mdns_announce(&mdns_inst, &host_name, lan_ip, mqtt_port, &encode_profile_txt(&prof), 120);
-                            let _ = ms.send_to(&ann, SocketAddr::V4(SocketAddrV4::new(MDNS_MULTICAST, MDNS_PORT))).await;
-                        }
-                    }
-                }
+                sync_role_advertisements(
+                    cur_role,
+                    &mut last_role,
+                    &build_profile,
+                    &mdns_udp,
+                    &mdns_inst,
+                    &prod_inst,
+                    &host_name,
+                    lan_ip,
+                    mqtt_port,
+                    &udp_sock,
+                    &mut beacon_tick,
+                )
+                .await;
                 if let Some(ref s) = udp_sock {
                     if cur_role == ROLE_PRIMARY || cur_role == ROLE_UNKNOWN {
-                        let pkt = pack_ot_beacon(&prof, mqtt_port);
+                        let pkt = pack_ot_beacon(&build_profile(cur_role), mqtt_port);
                         let _ = s.send_to(&pkt, SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, OT_BEACON_PORT))).await;
                     }
                 }
             }
             _ = mdns_tick.tick(), if mdns_udp.is_some() => {
+                sync_role_advertisements(
+                    role_state.get(),
+                    &mut last_role,
+                    &build_profile,
+                    &mdns_udp,
+                    &mdns_inst,
+                    &prod_inst,
+                    &host_name,
+                    lan_ip,
+                    mqtt_port,
+                    &udp_sock,
+                    &mut beacon_tick,
+                )
+                .await;
                 #[cfg(not(target_os = "macos"))]
                 if let Some(ref ms) = mdns_udp {
                     let target = SocketAddr::V4(SocketAddrV4::new(MDNS_MULTICAST, MDNS_PORT));
@@ -426,6 +451,69 @@ pub async fn run_mdns_discovery(
         }
     }
     Ok(())
+}
+
+pub(super) fn check_role_lag(
+    role_drops: &std::sync::atomic::AtomicU64,
+    last_drops: &mut u64,
+) -> u64 {
+    let cur = role_drops.load(std::sync::atomic::Ordering::Relaxed);
+    let delta = cur.saturating_sub(*last_drops);
+    *last_drops = cur;
+    delta
+}
+
+#[cfg(test)]
+pub(super) fn should_resync_role(
+    cur_role: u8,
+    last_role: u8,
+    role_drops: &std::sync::atomic::AtomicU64,
+    last_drops: &mut u64,
+) -> (bool, u64) {
+    let drop_delta = check_role_lag(role_drops, last_drops);
+    (cur_role != last_role, drop_delta)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_role_advertisements(
+    cur_role: u8,
+    last_role: &mut u8,
+    build_profile: &impl Fn(u8) -> CentralProfile,
+    mdns_udp: &Option<UdpSocket>,
+    mdns_inst: &str,
+    prod_inst: &Option<String>,
+    host_name: &str,
+    lan_ip: Ipv4Addr,
+    mqtt_port: u16,
+    udp_sock: &Option<UdpSocket>,
+    beacon_tick: &mut tokio::time::Interval,
+) -> bool {
+    if cur_role == *last_role {
+        return false;
+    }
+    *last_role = cur_role;
+    let prof = build_profile(cur_role);
+    let txt = encode_profile_txt(&prof);
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (mdns_udp, mdns_inst, prod_inst, host_name, lan_ip);
+        macos_dnssd_ffi::update_txt(&txt);
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(ref ms) = mdns_udp {
+        if !mdns_inst.is_empty() && prod_inst.as_deref() != Some(mdns_inst) {
+            let ann = build_mdns_announce(mdns_inst, host_name, lan_ip, mqtt_port, &txt, 120);
+            let _ = ms.send_to(&ann, SocketAddr::V4(SocketAddrV4::new(MDNS_MULTICAST, MDNS_PORT))).await;
+        }
+    }
+    if cur_role == ROLE_PRIMARY || cur_role == ROLE_UNKNOWN {
+        beacon_tick.reset();
+        if let Some(ref s) = udp_sock {
+            let pkt = pack_ot_beacon(&prof, mqtt_port);
+            let _ = s.send_to(&pkt, SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, OT_BEACON_PORT))).await;
+        }
+    }
+    true
 }
 
 #[cfg(not(target_os = "macos"))]

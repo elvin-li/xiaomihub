@@ -518,3 +518,19 @@ async fn adv_rx_does_not_mask_stalled_gatt_rx_in_lifeguard() {
     let _ = mgr.await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn send_sar_chunks_timed_aborts_stalled_gatt_write() {
+    let pkts = vec![vec![0x01u8, 0x02]];
+    let start = Instant::now();
+    let res = send_sar_chunks_timed(&pkts, Duration::from_millis(40), |_p| async {
+        std::future::pending::<Result<()>>().await
+    })
+    .await;
+    assert!(res.is_err());
+    assert!(res.unwrap_err().to_string().contains("timed out"));
+    assert!(start.elapsed() < Duration::from_secs(1));
+
+    let ok_res = send_sar_chunks_timed(&pkts, Duration::from_secs(1), |_p| async { Ok(()) }).await;
+    assert_eq!(ok_res.unwrap(), 1);
+}

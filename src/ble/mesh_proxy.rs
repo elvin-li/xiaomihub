@@ -87,6 +87,7 @@ pub struct MeshDeviceIndex {
 const MAX_MESH_CANDS: usize = 64;
 const PROXY_MAX_BACKOFF_SECS: u64 = 180;
 const IND_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const PROXY_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 
 type ActiveProbe = (String, Instant, u64, Option<Instant>, (u32, u32), bool);
 
@@ -180,6 +181,21 @@ where
             .map_err(|e| anyhow::anyhow!("partial Mesh SAR write failed at chunk {}/{total}: {e}", idx + 1))?;
     }
     Ok(total)
+}
+
+/// Send every SAR chunk within a total wall-clock timeout so stalled GATT writes cannot hang callers.
+pub(super) async fn send_sar_chunks_timed<F, Fut>(
+    chunks: &[Vec<u8>],
+    timeout: Duration,
+    write_fn: F,
+) -> Result<usize>
+where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    tokio::time::timeout(timeout, send_sar_chunks(chunks, write_fn))
+        .await
+        .map_err(|_| anyhow::anyhow!("Mesh proxy SAR write timed out after {timeout:?}"))?
 }
 
 // ---------------------------------------------------------------------------

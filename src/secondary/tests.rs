@@ -137,3 +137,29 @@ fn filesync_permissions_0600_0700_and_manifest_filename_validation() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn filesync_retains_txn_journal_when_rollback_fails() {
+    let root = std::env::temp_dir().join(format!("xh_fs_rb_keep_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let txn_dir = root.join("local/filesync/txn");
+    ensure_private_dir(&txn_dir).unwrap();
+    let manifest_path = txn_dir.join("manifest.json");
+    std::fs::write(&manifest_path, b"{\"generation\":7}").unwrap();
+
+    // Failed rollback must preserve txn_dir and its manifest for recovery.
+    let removed_on_err = part_1::finalize_rollback_txn_dir(
+        &txn_dir,
+        Err(anyhow::anyhow!("simulated ENOSPC during rollback")),
+    );
+    assert!(!removed_on_err);
+    assert!(txn_dir.is_dir());
+    assert!(manifest_path.is_file());
+
+    // Successful rollback removes txn_dir cleanly.
+    let removed_on_ok = part_1::finalize_rollback_txn_dir(&txn_dir, Ok(()));
+    assert!(removed_on_ok);
+    assert!(!txn_dir.exists());
+
+    let _ = std::fs::remove_dir_all(&root);
+}

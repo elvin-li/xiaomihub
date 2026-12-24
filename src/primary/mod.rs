@@ -106,6 +106,96 @@ pub(crate) fn is_allowed_secondary_publish_topic(topic: &str, peer_did: &str) ->
     topic.starts_with(&peer_prefix)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PrimaryRoleAction {
+    None,
+    Start,
+    Stop,
+}
+
+pub(super) fn plan_primary_role_action(is_primary: bool, has_task: bool) -> PrimaryRoleAction {
+    if is_primary && !has_task {
+        PrimaryRoleAction::Start
+    } else if !is_primary && has_task {
+        PrimaryRoleAction::Stop
+    } else {
+        PrimaryRoleAction::None
+    }
+}
+
+pub(super) fn take_role_drop_delta(
+    counter: &std::sync::atomic::AtomicU64,
+    last: &mut u64,
+) -> u64 {
+    let cur = counter.load(std::sync::atomic::Ordering::Relaxed);
+    let delta = cur.saturating_sub(*last);
+    *last = cur;
+    delta
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_primary_role(
+    cfg: &Arc<RwLock<NativeConfig>>,
+    bus: &Arc<MipsBus>,
+    store: &Arc<HubStore>,
+    role_state: &Arc<HubRoleState>,
+    cancel: &CancellationToken,
+    primary_task: &mut Option<(CancellationToken, tokio::task::JoinHandle<()>)>,
+    restart_at: &mut Option<tokio::time::Instant>,
+    backoff_ms: &mut u64,
+    started_at: &mut Option<std::time::Instant>,
+) {
+    loop {
+        let is_primary = role_state.get() == ROLE_PRIMARY;
+        match plan_primary_role_action(is_primary, primary_task.is_some()) {
+            PrimaryRoleAction::Start => {
+                tracing::info!("Primary Hub promoted — activating full native Primary suite");
+                *restart_at = None;
+                *backoff_ms = 1000;
+                *primary_task = Some(spawn_primary_task(cfg, bus, store, role_state, cancel));
+                *started_at = Some(std::time::Instant::now());
+                break;
+            }
+            PrimaryRoleAction::Stop => {
+                *restart_at = None;
+                if let Some((t, jh)) = primary_task.take() {
+                    tracing::info!("Primary Hub yielded back to Secondary — stopping Primary suite");
+                    stop_task_grace(t, jh, Duration::from_secs(2)).await;
+                }
+                // Re-check live role immediately after stop_task_grace in case a promotion flipped back during teardown.
+            }
+            PrimaryRoleAction::None => {
+                if !is_primary {
+                    *restart_at = None;
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn spawn_primary_task(
+    cfg: &Arc<RwLock<NativeConfig>>,
+    bus: &Arc<MipsBus>,
+    store: &Arc<HubStore>,
+    role_state: &Arc<HubRoleState>,
+    parent: &CancellationToken,
+) -> (CancellationToken, tokio::task::JoinHandle<()>) {
+    let tok = parent.child_token();
+    let c2 = tok.clone();
+    let cfg_c = Arc::clone(cfg);
+    let bus_c = Arc::clone(bus);
+    let store_c = Arc::clone(store);
+    let role_c = Arc::clone(role_state);
+    let expected_epoch = role_state.epoch();
+    let jh = tokio::spawn(async move {
+        if let Err(e) = run_primary_services(cfg_c, bus_c, store_c, role_c, expected_epoch, c2).await {
+            tracing::error!(error = %e, "primary services exited with error");
+        }
+    });
+    (tok, jh)
+}
+
 /// Lazy Primary Hub supervisor: waits silently while Secondary, starts Primary stack on promotion.
 pub async fn run_primary_failover(
     cfg: Arc<RwLock<NativeConfig>>,
@@ -114,34 +204,41 @@ pub async fn run_primary_failover(
     role_state: Arc<HubRoleState>,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let mut role_rx = bus.subscribe("local/central/selfRoleChange");
+    let (mut role_rx, role_drops) = bus.subscribe_tracked("local/central/selfRoleChange", 64);
+    let mut last_role_drops = 0u64;
     let mut primary_task: Option<(CancellationToken, tokio::task::JoinHandle<()>)> = None;
     let mut restart_at: Option<tokio::time::Instant> = None;
     let mut backoff_ms: u64 = 1000;
 
-    let spawn_primary = |parent: &CancellationToken| -> (CancellationToken, tokio::task::JoinHandle<()>) {
-        let tok = parent.child_token();
-        let c2 = tok.clone();
-        let cfg_c = Arc::clone(&cfg);
-        let bus_c = Arc::clone(&bus);
-        let store_c = Arc::clone(&store);
-        let role_c = Arc::clone(&role_state);
-        let expected_epoch = role_state.epoch();
-        let jh = tokio::spawn(async move {
-            if let Err(e) = run_primary_services(cfg_c, bus_c, store_c, role_c, expected_epoch, c2).await {
-                tracing::error!(error = %e, "primary services exited with error");
-            }
-        });
-        (tok, jh)
-    };
-
     let mut started_at: Option<std::time::Instant> = None;
     if role_state.get() == ROLE_PRIMARY {
-        primary_task = Some(spawn_primary(&cancel));
+        primary_task = Some(spawn_primary_task(&cfg, &bus, &store, &role_state, &cancel));
         started_at = Some(std::time::Instant::now());
     }
 
     loop {
+        let drop_delta = take_role_drop_delta(&role_drops, &mut last_role_drops);
+        if drop_delta > 0 {
+            tracing::warn!(
+                dropped = drop_delta,
+                current_role = role_state.get(),
+                "primary failover missed selfRoleChange event(s); reconciling live role"
+            );
+            if !cancel.is_cancelled() {
+                reconcile_primary_role(
+                    &cfg,
+                    &bus,
+                    &store,
+                    &role_state,
+                    &cancel,
+                    &mut primary_task,
+                    &mut restart_at,
+                    &mut backoff_ms,
+                    &mut started_at,
+                )
+                .await;
+            }
+        }
         tokio::select! {
             _ = cancel.cancelled() => break,
             join_res = async {
@@ -175,26 +272,24 @@ pub async fn run_primary_failover(
             } => {
                 restart_at = None;
                 if role_state.get() == ROLE_PRIMARY && primary_task.is_none() && !cancel.is_cancelled() {
-                    primary_task = Some(spawn_primary(&cancel));
+                    primary_task = Some(spawn_primary_task(&cfg, &bus, &store, &role_state, &cancel));
                     started_at = Some(std::time::Instant::now());
                 }
             }
             Some(msg) = role_rx.recv() => {
                 if &*msg.topic == "local/central/selfRoleChange" {
-                    let is_primary = role_state.get() == ROLE_PRIMARY;
-                    if is_primary && primary_task.is_none() {
-                        tracing::info!("Primary Hub promoted — activating full native Primary suite");
-                        restart_at = None;
-                        backoff_ms = 1000;
-                        primary_task = Some(spawn_primary(&cancel));
-                        started_at = Some(std::time::Instant::now());
-                    } else if !is_primary {
-                        restart_at = None;
-                        if let Some((t, jh)) = primary_task.take() {
-                            tracing::info!("Primary Hub yielded back to Secondary — stopping Primary suite");
-                            stop_task_grace(t, jh, Duration::from_secs(2)).await;
-                        }
-                    }
+                    reconcile_primary_role(
+                        &cfg,
+                        &bus,
+                        &store,
+                        &role_state,
+                        &cancel,
+                        &mut primary_task,
+                        &mut restart_at,
+                        &mut backoff_ms,
+                        &mut started_at,
+                    )
+                    .await;
                 }
             }
         }

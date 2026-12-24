@@ -485,6 +485,7 @@ async fn run_daemon(config_path: PathBuf, haos_options: Option<PathBuf>) -> Resu
         let c = Arc::clone(&cfg);
         let cp = config_path.clone();
         let sup_c = Arc::clone(&sup);
+        let b = Arc::clone(&bus);
         let r = Arc::clone(&role_state);
         let s = Arc::clone(&store);
         let lh = Arc::clone(&link_hub);
@@ -498,6 +499,7 @@ async fn run_daemon(config_path: PathBuf, haos_options: Option<PathBuf>) -> Resu
                 Arc::clone(&c),
                 cp.clone(),
                 Arc::clone(&sup_c),
+                Arc::clone(&b),
                 Arc::clone(&r),
                 Arc::clone(&s),
                 Arc::clone(&lh),

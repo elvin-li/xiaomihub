@@ -460,6 +460,7 @@ pub async fn run_mesh_proxy_manager(
                             ) {
                                 let pdu = encode_xiaomi_get(cmd.siid as u8, cmd.piid as u8);
                                 let _ = seq_store.ensure_headroom_async(4).await;
+                                let mut drop_probe_conn = false;
                                 let sent = if let Some((ref gatt, h_in, _)) = active_conn {
                                     if let Ok(pks) = build_access_tx_chunks(
                                         &decoder.keys,
@@ -470,19 +471,39 @@ pub async fn run_mesh_proxy_manager(
                                         gatt.mtu as usize,
                                     ) {
                                         let gatt_ref = gatt;
-                                        send_sar_chunks(&pks, |p| async move {
+                                        match send_sar_chunks_timed(&pks, PROXY_WRITE_TIMEOUT, |p| async move {
                                             gatt_ref.write_char(h_in, &p, false).await?;
                                             tokio::time::sleep(Duration::from_millis(12)).await;
                                             Ok(())
                                         })
                                         .await
-                                        .is_ok()
+                                        {
+                                            Ok(_) => true,
+                                            Err(e) => {
+                                                tracing::warn!(did = %did, error = %e, "Mesh proxy health probe write failed/timed out; dropping stalled proxy");
+                                                drop_probe_conn = true;
+                                                false
+                                            }
+                                        }
                                     } else {
                                         false
                                     }
                                 } else {
                                     false
                                 };
+                                if drop_probe_conn {
+                                    drop_active_conn(
+                                        &mut active_conn,
+                                        &ble_stats,
+                                        &mut health_tracker,
+                                        &mut lifeguard,
+                                        &mut active_probe,
+                                    )
+                                    .await;
+                                    if let Some(m) = active_conn_mac.take() {
+                                        record_proxy_connect_failure(&mut proxy_fail_backoff, &m, reconnect_wait, now);
+                                    }
+                                }
                                 last_probe_sent = Some(now);
                                 lifeguard.record_tx_result(
                                     sent,
@@ -578,14 +599,14 @@ pub async fn run_mesh_proxy_manager(
                                 let mut filter_failed = false;
                                 if let Ok(fpkts) = build_proxy_blacklist_filter(&decoder.keys, fseq, gatt.mtu as usize) {
                                     let gatt_ref = &gatt;
-                                    if send_sar_chunks(&fpkts, |p| async move {
+                                    if let Err(e) = send_sar_chunks_timed(&fpkts, PROXY_WRITE_TIMEOUT, |p| async move {
                                         gatt_ref.write_char(h_in, &p, false).await?;
                                         tokio::time::sleep(Duration::from_millis(12)).await;
                                         Ok(())
                                     })
                                     .await
-                                    .is_err()
                                     {
+                                        tracing::warn!(error = %e, "Mesh proxy filter setup write failed/timed out; disconnecting");
                                         filter_failed = true;
                                     }
                                 }

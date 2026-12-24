@@ -1,4 +1,5 @@
 use super::*;
+use crate::secondary::ROLE_SECONDARY;
 use tokio::io::AsyncWriteExt;
 
 #[tokio::test]
@@ -161,4 +162,27 @@ fn wave2_handle_set_respects_cancel_immediately() {
         let res = hub.handle_set(&recs, &role, &cancel).await.unwrap();
         assert_eq!(res.as_list().unwrap()[0].as_i64(), Some(ERR_UNREADABLE));
     });
+}
+
+#[test]
+fn wave5_sync_role_if_lagged_updates_writable_capabilities() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let hub = UniHomeLinkHub::new();
+    let role = HubRoleState::new(ROLE_SECONDARY);
+    hub.publish_mesh_props("mesh.lag1", &[(2, 1, LinkVal::Bool(false))]);
+    hub.sync_role_capabilities(&role);
+    assert_eq!(hub.snapshot_devices_json()[0]["writable"], false);
+
+    // Promote live role without delivering bus event, then simulate a subscriber drop.
+    role.set(ROLE_PRIMARY);
+    let drops = AtomicU64::new(0);
+    let mut last = 0u64;
+    assert_eq!(part_1::sync_role_if_lagged(&drops, &mut last, &hub, &role), 0);
+    assert_eq!(hub.snapshot_devices_json()[0]["writable"], false);
+
+    drops.store(2, Ordering::Relaxed);
+    assert_eq!(part_1::sync_role_if_lagged(&drops, &mut last, &hub, &role), 2);
+    assert_eq!(last, 2);
+    assert_eq!(hub.snapshot_devices_json()[0]["writable"], true);
 }

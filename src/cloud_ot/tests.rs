@@ -376,3 +376,22 @@ async fn bind_udp_for_peer_matches_family() {
         assert!(v6_sock.local_addr().unwrap().is_ipv6());
     }
 }
+
+#[test]
+fn rpc_drop_delta_tracks_and_resets_cleanly() {
+    use std::sync::atomic::AtomicU64;
+
+    let drops = AtomicU64::new(0);
+    let mut last = 0u64;
+    assert_eq!(take_rpc_drop_delta("ots_enter", &drops, &mut last, true), 0);
+
+    drops.store(5, Ordering::Relaxed);
+    assert_eq!(take_rpc_drop_delta("offline_standby_exit", &drops, &mut last, false), 5);
+    assert_eq!(last, 5);
+    // Subsequent active-session check must not re-report standby drops.
+    assert_eq!(take_rpc_drop_delta("ots_enter", &drops, &mut last, true), 0);
+
+    drops.fetch_add(3, Ordering::Relaxed);
+    assert_eq!(take_rpc_drop_delta("ots_recv", &drops, &mut last, true), 3);
+    assert_eq!(last, 8);
+}

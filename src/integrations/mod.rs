@@ -195,6 +195,7 @@ pub async fn run_web_console(
     cfg: Arc<RwLock<NativeConfig>>,
     config_path: std::path::PathBuf,
     supervisor: Arc<Supervisor>,
+    bus: Arc<MipsBus>,
     role_state: Arc<HubRoleState>,
     store: Arc<HubStore>,
     link_hub: Arc<UniHomeLinkHub>,
@@ -247,6 +248,7 @@ pub async fn run_web_console(
                 let cfg_c = Arc::clone(&cfg);
                 let cp_c = config_path.clone();
                 let sup_c = Arc::clone(&supervisor);
+                let bus_c = Arc::clone(&bus);
                 let role_c = Arc::clone(&role_state);
                 let st_c = Arc::clone(&store);
                 let lh_c = Arc::clone(&link_hub);
@@ -267,6 +269,7 @@ pub async fn run_web_console(
                             Arc::clone(&cfg_c),
                             cp_c.clone(),
                             Arc::clone(&sup_c),
+                            Arc::clone(&bus_c),
                             Arc::clone(&role_c),
                             Arc::clone(&st_c),
                             Arc::clone(&lh_c),
@@ -306,6 +309,7 @@ async fn handle_http(
     cfg: Arc<RwLock<NativeConfig>>,
     config_path: std::path::PathBuf,
     supervisor: Arc<Supervisor>,
+    bus: Arc<MipsBus>,
     role_state: Arc<HubRoleState>,
     store: Arc<HubStore>,
     link_hub: Arc<UniHomeLinkHub>,
@@ -416,6 +420,9 @@ async fn handle_http(
         .await
         .unwrap_or_default();
 
+        let (bus_subs, bus_rpcs) = bus.counts();
+        let bus_dropped = bus.dropped_messages();
+
         let body = json!({
             "role": role_state.get(),
             "role_epoch": role_state.epoch(),
@@ -429,6 +436,11 @@ async fn handle_http(
             "master_did": master_did,
             "master_ip": master_ip,
             "last_sync_ts": role_state.last_sync_ts.load(Ordering::Relaxed),
+            "bus": {
+                "dropped_messages": bus_dropped,
+                "subscribers": bus_subs,
+                "rpc_handlers": bus_rpcs,
+            },
             "ble": {
                 "scanning": ble_stats.scanning.load(Ordering::Relaxed),
                 "frames_rx": ble_stats.frames_rx.load(Ordering::Relaxed),

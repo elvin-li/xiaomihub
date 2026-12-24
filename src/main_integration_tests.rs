@@ -294,6 +294,7 @@ async fn web_console_status_hot_toggle_and_auth_guard() {
         let c = Arc::clone(&cfg_rw);
         let cp = cfg_path.clone();
         let s = Arc::clone(&sup);
+        let b = Arc::clone(&bus);
         let r = Arc::clone(&role);
         let st = Arc::clone(&store);
         let lh = Arc::clone(&link_hub);
@@ -307,6 +308,7 @@ async fn web_console_status_hot_toggle_and_auth_guard() {
                 Arc::clone(&c),
                 cp.clone(),
                 Arc::clone(&s),
+                Arc::clone(&b),
                 Arc::clone(&r),
                 Arc::clone(&st),
                 Arc::clone(&lh),
@@ -453,6 +455,12 @@ async fn web_console_status_hot_toggle_and_auth_guard() {
     assert_eq!(cg, 200);
     assert!(bg.contains("18088/identity"));
 
+    // Verify live MIPS bus drop & count telemetry in GET /api/status
+    let (_overflow_rx, overflow_drops) = bus.subscribe_tracked("test/status/overflow", 1);
+    bus.publish("test/status/overflow", b"first".to_vec());
+    bus.publish("test/status/overflow", b"second".to_vec());
+    assert_eq!(overflow_drops.load(std::sync::atomic::Ordering::Relaxed), 1);
+
     let (c2, b2) = http_exchange(
         http_port,
         b"GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
@@ -462,6 +470,10 @@ async fn web_console_status_hot_toggle_and_auth_guard() {
     let st_json: serde_json::Value = serde_json::from_str(&b2).unwrap();
     let mods = st_json["modules"].as_array().unwrap();
     assert!(mods.iter().any(|m| m["name"] == "geek_ui" && m["state"] == "running"));
+    assert_eq!(st_json["bus"]["dropped_messages"].as_u64(), Some(1));
+    assert!(st_json["bus"]["subscribers"].as_u64().unwrap_or(0) >= 1);
+    assert!(st_json["bus"]["rpc_handlers"].as_u64().is_some());
+    drop(_overflow_rx);
 
     let body = serde_json::to_string(&FeatureFlags::minimal()).unwrap();
     let req = format!(
