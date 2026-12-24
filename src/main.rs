@@ -573,3 +573,6 @@ async fn wait_shutdown_signal() {
 #[cfg(test)]
 #[path = "main_integration_tests.rs"]
 mod integration_tests;
+
+#[cfg(test)]
+mod fuzz_tests;

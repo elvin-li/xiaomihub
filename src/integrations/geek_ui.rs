@@ -755,3 +755,5 @@ use self::part_1::is_trusted_ws_unix_socket;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod fuzz_tests;
