@@ -592,3 +592,5 @@ use self::part_2::handle_geek_passcode;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wave9_tests;
