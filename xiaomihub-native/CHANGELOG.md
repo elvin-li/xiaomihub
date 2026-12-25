@@ -4,6 +4,10 @@ Release history for **XiaomiHub Native (`native` default branch, single-binary R
 
 **XiaomiHub Native（`native` 默认主分支，单文件 Rust 原生版）**更新日志。
 
+## 0.9.25 - 2026-12-25
+
+- **Security, Link Capacity & Reconnect Hardening (`smarthome-core@1a828a80`)**: Added `verify_peer_cert_uid_strict` and empty-UID CN mismatch warning, bounded TLS chunk reads to `256 KiB`, raised `LINK_BROADCAST_CAP` from `512` to `2048`, added SplitMix64 `±20%` `jitter_ot_backoff`, enforced header-only `X-XH-Geek-Handoff` (removing URL query token fallback), fixed `BoundedDedup` exact-cap eviction with `2x` deque compaction, and consolidated all 17 hard-split Rust fragments.
+
 ## 0.9.24 - 2026-12-24
 
 - **Sync `smarthome-core` to `a981335` (`Waves 1–9`)**: Inherits 12-crate security/DoS/zero-alloc hot-path optimizations (single-hash BLE dedup, zero-copy MQTT/MIPS payload slices, stack varint framing, `SigLightExtra`, `FxHashMap` `EventGateCore`, QR cookie UTF-8 & CTL/semicolon sanitization) and 84k+ PRNG/differential fuzz hardening.

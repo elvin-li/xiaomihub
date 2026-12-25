@@ -24,7 +24,7 @@
 > **License Notice / 许可声明**: This repository is **Source-Available, Personal Non-Commercial, No-Modification**, **NOT open-source software**. Without prior written permission from `elvin-li`, any commercial use, modification (including private patches, rebranding, or running modified versions), copying, derivative works, or redistribution is strictly prohibited. See [LICENSE](LICENSE).
 > 本项目为**源码公开・仅限个人非商用原样自用（严禁商用、严禁修改）**，**并非开源软件**，未经著作权人书面许可严禁任何商用、修改或再分发。详见 [LICENSE](LICENSE)。
 
-**XiaomiHub Native (`v0.9.24-native`) is now the default and canonical branch of this repository.** Both the Home Assistant OS App Store packages (`xiaomihub` and `xiaomihub_native`) and the multi-arch Docker images (`ghcr.io/elvin-li/xiaomihub:latest` & `xiaomihub-native:latest`) ship the compiled **single-binary Rust** runtime (`~14 MB RAM`, `~4.6 MB` stripped binary) — with **zero Python, zero Docker requirement, zero `qemu-arm` / `mosquitto` / `stunnel` / `nginx`, and zero proprietary Xiaomi binaries ever required**.
+**XiaomiHub Native (`v0.9.25-native`) is now the default and canonical branch of this repository.** Both the Home Assistant OS App Store packages (`xiaomihub` and `xiaomihub_native`) and the multi-arch Docker images (`ghcr.io/elvin-li/xiaomihub:latest` & `xiaomihub-native:latest`) ship the compiled **single-binary Rust** runtime (`~14 MB RAM`, `~4.6 MB` stripped binary) — with **zero Python, zero Docker requirement, zero `qemu-arm` / `mosquitto` / `stunnel` / `nginx`, and zero proprietary Xiaomi binaries ever required**.
 
 > **Notice**: The previous Python container branch ([`main`](https://github.com/elvin-li/xiaomihub/tree/main), frozen at `v0.6.7`) is **discontinued** and receives no further feature updates, bug fixes, or releases. It is retained solely to track official Xiaomi central-hub update libraries/firmware changes as a reference for updating the Rust `native` edition.
 
@@ -66,7 +66,7 @@
 | **Mesh health monitoring** | **Phase-2 Lifeguard 3-state monitor** (`Online`/`Suspect`/`Offline`) | Basic timeout & proxy reconnect |
 | **Subsystem overhead** | **12 zero-cost `[features]`** hot toggles (0 tasks/sockets when off) | Multi-service container config |
 | **Config file & CLI** | `config.local.toml` (`xiaomihub run` / `check` / `service-unit`) | `hub.yaml` / `docker-compose.linux.yml` / `apple-up.sh` |
-| **HAOS App Store & GHCR** | Canonical `xiaomihub` & `xiaomihub_native` (`0.9.24`), `ghcr.io/...:latest` | Archived on `main` branch (`v0.6.6`) |
+| **HAOS App Store & GHCR** | Canonical `xiaomihub` & `xiaomihub_native` (`0.9.25`), `ghcr.io/...:latest` | Archived on `main` branch (`v0.6.6`) |
 | **Upgrades** | GitHub Release binary, Docker pull, or HAOS App Store | Container image / `ota_package.tar.xz` |
 
 ---
@@ -122,9 +122,9 @@
 
 ### 1. Home Assistant OS (HAOS `2026.9+`) App Store (Recommended)
 
-Both App Store entries now run the **identical Native Rust `0.9.24` image** (`aarch64`, `amd64`, `armv7`):
-- **XiaomiHub (`xiaomihub`)** — canonical app (`ghcr.io/elvin-li/xiaomihub-addon-{arch}:0.9.24`)
-- **XiaomiHub Native (`xiaomihub_native`)** — dedicated native slug (`ghcr.io/elvin-li/xiaomihub-native-addon-{arch}:0.9.24`)
+Both App Store entries now run the **identical Native Rust `0.9.25` image** (`aarch64`, `amd64`, `armv7`):
+- **XiaomiHub (`xiaomihub`)** — canonical app (`ghcr.io/elvin-li/xiaomihub-addon-{arch}:0.9.25`)
+- **XiaomiHub Native (`xiaomihub_native`)** — dedicated native slug (`ghcr.io/elvin-li/xiaomihub-native-addon-{arch}:0.9.25`)
 
 1. Click the badge below (or add `https://github.com/elvin-li/xiaomihub` under **Settings → Apps → App Store → ⋮ → Repositories**):
 
@@ -136,7 +136,7 @@ See [xiaomihub/DOCS.md](xiaomihub/DOCS.md) and [xiaomihub-native/DOCS.md](xiaomi
 
 ### 2. Prebuilt Standalone Binary (macOS & Linux — Zero Docker / Rust Required)
 
-Download your platform archive from [Releases (`native-v0.9.24` / latest)](https://github.com/elvin-li/xiaomihub/releases/latest) and verify `SHA256SUMS.txt`:
+Download your platform archive from [Releases (`native-v0.9.25` / latest)](https://github.com/elvin-li/xiaomihub/releases/latest) and verify `SHA256SUMS.txt`:
 
 | Platform | Archive | Notes |
 | --- | --- | --- |
@@ -149,7 +149,7 @@ Download your platform archive from [Releases (`native-v0.9.24` / latest)](https
 
 ```sh
 # 1. Download & extract (example: Linux arm64; swap archive name for your platform)
-curl -fLO https://github.com/elvin-li/xiaomihub/releases/download/native-v0.9.24/xiaomihub-linux-arm64.tar.gz
+curl -fLO https://github.com/elvin-li/xiaomihub/releases/download/native-v0.9.25/xiaomihub-linux-arm64.tar.gz
 tar -xzf xiaomihub-linux-arm64.tar.gz
 
 # 2. Copy config, validate, and run
@@ -196,7 +196,7 @@ docker run -d \
 | `xiaomihub run --config <path> [--haos-options <options.json>]` | Run the supervised XiaomiHub native daemon |
 | `xiaomihub check --config <path> [--haos-options <options.json>]` | Validate TOML config, guardrails, and print active features |
 | `xiaomihub service-unit --platform <macos\|linux> --config <path>` | Print a `launchd` plist or `systemd` unit file to stdout |
-| `xiaomihub -h \| --help` · `xiaomihub -V \| --version` | Print usage help or version (`0.9.24-native`) |
+| `xiaomihub -h \| --help` · `xiaomihub -V \| --version` | Print usage help or version (`0.9.25-native`) |
 
 ### `[features]` Hot Toggles (Zero Overhead When `false`)
 
@@ -256,7 +256,7 @@ docker run -d \
 <details>
 <summary><strong>1. Which branch should new users pick — <code>native</code> or <code>main</code>?</strong></summary>
 
-**`native` (default branch).** It is a ~14 MB single Rust binary with zero Python, zero `qemu-arm`, zero proprietary Xiaomi files, built-in 11-node `.jsonz` DAG automation, and Phase-2 Lifeguard 3-state Mesh health monitoring. Both HAOS App Store entries and `ghcr.io/elvin-li/xiaomihub:latest` now point to Native Rust `0.9.24`. The `main` branch preserves the legacy Python container edition (`v0.6.6`).
+**`native` (default branch).** It is a ~14 MB single Rust binary with zero Python, zero `qemu-arm`, zero proprietary Xiaomi files, built-in 11-node `.jsonz` DAG automation, and Phase-2 Lifeguard 3-state Mesh health monitoring. Both HAOS App Store entries and `ghcr.io/elvin-li/xiaomihub:latest` now point to Native Rust `0.9.25`. The `main` branch preserves the legacy Python container edition (`v0.6.6`).
 </details>
 
 <details>
@@ -268,7 +268,7 @@ docker run -d \
 <details>
 <summary><strong>3. What is the difference between <code>xiaomihub</code> and <code>xiaomihub_native</code> in HAOS?</strong></summary>
 
-Both run the **exact same `0.9.24` Native Rust single binary** and expose the exact same 21 configuration options. `xiaomihub` exists so existing HAOS users seamlessly upgrade from the legacy container edition without losing their App slug; `xiaomihub_native` is the dedicated native slug.
+Both run the **exact same `0.9.25` Native Rust single binary** and expose the exact same 21 configuration options. `xiaomihub` exists so existing HAOS users seamlessly upgrade from the legacy container edition without losing their App slug; `xiaomihub_native` is the dedicated native slug.
 </details>
 
 <details>
@@ -314,7 +314,7 @@ In default `auto` mode while a healthy primary hub is online, XiaomiHub acts as 
 | **[docs/INSTALL.md](docs/INSTALL.md)** | HAOS (21 options), standalone binary + `launchd`/`systemd`, Docker, legacy migration & full TOML schema |
 | **[docs/TUTORIAL.md](docs/TUTORIAL.md)** | Path A/B setup, EN ↔ ZH Web Console cheat sheet, JSON APIs, Lifeguard 3-state monitor, UniHome Link & HA MQTT |
 | **[docs/FAQ.md](docs/FAQ.md)** | 16 Q&As covering Native vs Container, security, ESP32 proxies, Lifeguard & troubleshooting |
-| **[xiaomihub/DOCS.md](xiaomihub/DOCS.md)** · **[xiaomihub-native/DOCS.md](xiaomihub-native/DOCS.md)** | HAOS App Store docs (both `0.9.24` Native Rust) |
+| **[xiaomihub/DOCS.md](xiaomihub/DOCS.md)** · **[xiaomihub-native/DOCS.md](xiaomihub-native/DOCS.md)** | HAOS App Store docs (both `0.9.25` Native Rust) |
 | **[xiaomihub-native/CHANGELOG.md](xiaomihub-native/CHANGELOG.md)** · **[xiaomihub/CHANGELOG.md](xiaomihub/CHANGELOG.md)** | Native Rust release history & historical container changelog |
 | `src/main.rs` · `src/supervisor.rs` · `src/config.rs` · `src/bus.rs` · `src/store.rs` | CLI entrypoint, Tokio supervisor, TOML/HAOS config, bounded bus & SQLite WAL store |
 | `src/cloud_ot/` · `src/mdns.rs` · `src/secondary/` · `src/primary/` | Cloud OT (`ots`/`otu`), mDNS election, standby sync, lazy Primary & 11-node `.jsonz` DAG engine |
