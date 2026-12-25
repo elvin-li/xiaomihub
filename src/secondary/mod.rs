@@ -660,7 +660,7 @@ async fn sync_filesync_psk_internal(
 
         let mut resp = Vec::new();
         loop {
-            let chunk = tokio::time::timeout(Duration::from_secs(5), sess.read_app_chunk(65536)).await??;
+            let chunk = tokio::time::timeout(Duration::from_secs(5), sess.read_app_chunk(262_144)).await??;
             if chunk.is_empty() {
                 break;
             }

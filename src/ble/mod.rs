@@ -222,16 +222,21 @@ impl<K: Eq + std::hash::Hash + Clone> BoundedDedup<K> {
             if now.duration_since(prev) <= self.ttl {
                 return false;
             }
+            self.set.remove(&key);
         }
-        // 3. Evict oldest live entries only to make room for a genuinely new key.
-        while self.order.len() >= self.cap {
+        // 3. Evict oldest live entries based on unique `set` capacity, not stale `order` duplicates.
+        while self.set.len() >= self.cap {
             if let Some((fk, fts)) = self.order.pop_front() {
                 if self.set.get(&fk) == Some(&fts) {
                     self.set.remove(&fk);
                 }
             } else {
+                self.set.clear();
                 break;
             }
+        }
+        if self.order.len() >= self.cap.saturating_mul(2) {
+            self.order.retain(|(k, ts)| self.set.get(k) == Some(ts));
         }
         self.set.insert(key.clone(), now);
         self.order.push_back((key, now));

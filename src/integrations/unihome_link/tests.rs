@@ -77,8 +77,8 @@ async fn lagged_subscriber_disconnects_cleanly_for_resync() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(hub.subscribed_count.load(Ordering::Relaxed), 1);
 
-    // Overflow the 512-slot broadcast channel without draining `cli`
-    for i in 0..700 {
+    // Overflow the broadcast channel without draining `cli`
+    for i in 0..(LINK_BROADCAST_CAP as i64 + 200) {
         hub.publish_mibeacon(
             "blt.3.lag",
             2038,

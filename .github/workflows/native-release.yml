@@ -32,6 +32,7 @@ jobs:
           fi
           git config --global url."https://x-access-token:${SMARTHOME_CORE_TOKEN}@github.com/elvin-li/smarthome-core.git".insteadOf "https://github.com/elvin-li/smarthome-core.git"
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
 
   build-linux:
@@ -64,6 +65,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
       - name: Install Linux cross linkers
         run: |
           sudo apt-get update
@@ -224,6 +228,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
       - name: Build macOS arm64 & x86_64 archives
         run: |

@@ -395,3 +395,20 @@ fn rpc_drop_delta_tracks_and_resets_cleanly() {
     assert_eq!(take_rpc_drop_delta("ots_recv", &drops, &mut last, true), 3);
     assert_eq!(last, 8);
 }
+
+#[test]
+fn jitter_ot_backoff_stays_within_20_percent_and_spreads_seeds() {
+    let base = Duration::from_secs(10);
+    let mut distinct = std::collections::HashSet::new();
+    for seed in 0u64..16 {
+        let d = jitter_ot_backoff(base, seed * 131);
+        assert!(
+            (8_000..=12_000).contains(&d.as_millis()),
+            "unexpected jittered backoff: {:?}",
+            d
+        );
+        distinct.insert(d.as_millis());
+    }
+    assert!(distinct.len() > 4, "expected jitter spread across seeds");
+    assert_eq!(jitter_ot_backoff(Duration::ZERO, 42), Duration::ZERO);
+}

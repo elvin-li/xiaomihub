@@ -79,6 +79,7 @@ pub struct UniHomeLinkHub {
 const MAX_TCP_LINK_CLIENTS: usize = 24;
 const MAX_UNIX_LINK_CLIENTS: usize = 8;
 const MAX_BATCH_OPS: usize = 64;
+pub(crate) const LINK_BROADCAST_CAP: usize = 2048;
 
 #[derive(PartialEq, Eq)]
 enum ClientStage {
@@ -129,7 +130,7 @@ impl LinkDeviceEntry {
 
 impl UniHomeLinkHub {
     pub fn new() -> Arc<Self> {
-        let (tx, _) = broadcast::channel(512);
+        let (tx, _) = broadcast::channel(LINK_BROADCAST_CAP);
         Arc::new(Self {
             table: RwLock::new(LinkTable::default()),
             hub_identity: RwLock::new(HubSelfIdentity::default()),
@@ -954,6 +955,13 @@ pub async fn run_unihome_link_server(
     } else {
         raw_host
     };
+    if !auth_key.is_empty() && allow_unframed_tcp_auth && tcp_port > 0 {
+        tracing::warn!(
+            host = %bind_host,
+            port = tcp_port,
+            "unihome_link.allow_unframed_tcp_auth is enabled on a keyed TCP listener; post-handshake frames from legacy clients lack per-frame HMAC"
+        );
+    }
 
     {
         let lh = Arc::clone(&link_hub);
@@ -1328,20 +1336,23 @@ async fn serve_link_client<S: AsyncRead + AsyncWrite + Unpin>(
                         return Ok(());
                     }
                     let client_wants_frame_auth = (client_features & FEATURE_FRAME_AUTH) != 0;
-                    if !key_bytes.is_empty() && !is_unix && !client_wants_frame_auth && !allow_unframed_tcp_auth {
-                        let _ = link_write_timed(
-                            &mut stream,
-                            &encode_frame(
-                                FT_ERROR,
-                                0,
-                                Some(&LinkVal::List(vec![
-                                    LinkVal::Int(E_AUTH),
-                                    LinkVal::Str("frame auth required on keyed TCP link".into()),
-                                ])),
-                            )?,
-                        )
-                        .await;
-                        return Ok(());
+                    if !key_bytes.is_empty() && !is_unix && !client_wants_frame_auth {
+                        if !allow_unframed_tcp_auth {
+                            let _ = link_write_timed(
+                                &mut stream,
+                                &encode_frame(
+                                    FT_ERROR,
+                                    0,
+                                    Some(&LinkVal::List(vec![
+                                        LinkVal::Int(E_AUTH),
+                                        LinkVal::Str("frame auth required on keyed TCP link".into()),
+                                    ])),
+                                )?,
+                            )
+                            .await;
+                            return Ok(());
+                        }
+                        tracing::warn!("accepting legacy unframed TCP UniHome Link session due to allow_unframed_tcp_auth=true");
                     }
                     let use_frame_auth = !key_bytes.is_empty() && client_wants_frame_auth;
                     server_features = if use_frame_auth { FEATURE_FRAME_AUTH } else { 0 };

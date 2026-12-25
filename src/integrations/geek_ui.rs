@@ -823,7 +823,6 @@ async fn handle_geek_http(
     }
 
     let req_path = req.uri().path();
-    let req_query = req.uri().query().unwrap_or("");
     let wants_gzip = req
         .headers()
         .get("accept-encoding")
@@ -845,8 +844,7 @@ async fn handle_geek_http(
             .get("x-xh-geek-handoff")
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| extract_query_param(req_query, "handoff"));
+            .filter(|s| !s.is_empty());
         let valid_handoff = handoff_tok.is_some_and(|t| geek_state.consume_handoff(t));
         if !valid_handoff && !peer.ip().to_canonical().is_loopback() {
             return Ok(geek_resp(

@@ -40,6 +40,25 @@ fn bounded_dedup_full_capacity_hit_before_eviction() {
     // Genuinely new key evicts oldest (`0`), after which `0` is accepted again.
     assert!(dedup.check_and_insert(16, now));
     assert!(dedup.check_and_insert(0, now));
+
+    // Repeated refreshes of a hot key after its TTL expires while long-TTL entries remain
+    // must never cause premature eviction below `cap` or unbounded `order` growth.
+    let mut dedup2 = BoundedDedup::new(16, Duration::from_secs(10));
+    let t0 = Instant::now();
+    for i in 0u32..15 {
+        assert!(dedup2.check_and_insert(i, t0 + Duration::from_secs(5)));
+    }
+    // Insert key 99 at t0, then re-insert at t0+11s (key 99 expired, keys 0..15 still alive at 6s old).
+    let mut d3 = BoundedDedup::new(16, Duration::from_secs(10));
+    assert!(d3.check_and_insert(99, t0));
+    for i in 0u32..15 {
+        assert!(d3.check_and_insert(i, t0 + Duration::from_secs(5)));
+    }
+    assert!(d3.check_and_insert(99, t0 + Duration::from_secs(11)));
+    // All 15 keys (0..15) + key 99 = 16 live keys must still be retained!
+    for i in 0u32..15 {
+        assert!(!d3.check_and_insert(i, t0 + Duration::from_secs(11)));
+    }
 }
 
 #[test]

@@ -48,10 +48,30 @@ pub fn extract_leaf_cn_der(der: &[u8]) -> Option<String> {
 
 /// Verify that a peer client certificate CN (`mips.<uid>.<sha1(did)>.<type>`) belongs to `expected_uid` when configured.
 /// Fails closed when `expected_uid` is non-empty and the CN is empty, lacks the `mips.` prefix, or is malformed.
+/// Logs a one-time security warning if `expected_uid` is unconfigured while verifying a non-empty peer CN.
 pub fn verify_peer_cert_uid(cert_cn: &str, expected_uid: &str) -> bool {
+    static WARNED_EMPTY_UID: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     let exp = expected_uid.trim();
     if exp.is_empty() {
+        if !cert_cn.trim().is_empty()
+            && !WARNED_EMPTY_UID.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            tracing::warn!(
+                cert_cn = %cert_cn.trim(),
+                "identity.uid is empty during peer mTLS CN check; configure identity.uid for strict tenant isolation"
+            );
+        }
         return true;
+    }
+    verify_peer_cert_uid_strict(cert_cn, exp)
+}
+
+/// Strict variant of [`verify_peer_cert_uid`] that fails closed even when `expected_uid` is empty.
+pub fn verify_peer_cert_uid_strict(cert_cn: &str, expected_uid: &str) -> bool {
+    let exp = expected_uid.trim();
+    if exp.is_empty() {
+        return false;
     }
     let cn = cert_cn.trim();
     let Some(rest) = cn.strip_prefix("mips.") else {
@@ -709,6 +729,9 @@ mod tests {
         assert!(!verify_peer_cert_uid("mips.1000000001", "1000000001"));
         assert!(!verify_peer_cert_uid("mips.1000000001.", "1000000001"));
         assert!(!verify_peer_cert_uid("mips..deadbeef.14", "1000000001"));
+        assert!(!verify_peer_cert_uid_strict("mips.1000000001.deadbeef.14", ""));
+        assert!(!verify_peer_cert_uid_strict("", ""));
+        assert!(verify_peer_cert_uid_strict("mips.1000000001.deadbeef.14", "1000000001"));
     }
 
     #[test]

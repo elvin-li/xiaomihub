@@ -181,9 +181,13 @@ pub async fn run_cloud_ot(
                 }
             }
 
+            let jitter_seed = did_num
+                ^ u64::from(ots_consec_fails)
+                ^ unix_now_millis();
+            let sleep_dur = jitter_ot_backoff(backoff, jitter_seed);
             tokio::select! {
                 _ = cancel.cancelled() => break,
-                _ = tokio::time::sleep(backoff) => {}
+                _ = tokio::time::sleep(sleep_dur) => {}
             }
             backoff = (backoff * 2).min(Duration::from_secs(60));
         }
@@ -754,6 +758,20 @@ pub(super) fn take_rpc_drop_delta(
         );
     }
     delta
+}
+
+pub(crate) fn jitter_ot_backoff(base: Duration, jitter_seed: u64) -> Duration {
+    let raw_ms = base.as_millis() as u64;
+    if raw_ms == 0 {
+        return Duration::ZERO;
+    }
+    let mut z = jitter_seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let span = raw_ms / 5; // ±20%
+    let offset = if span > 0 { z % (span * 2 + 1) } else { 0 };
+    Duration::from_millis(raw_ms.saturating_sub(span).saturating_add(offset).max(200))
 }
 
 #[cfg(test)]
