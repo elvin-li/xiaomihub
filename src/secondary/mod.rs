@@ -627,37 +627,1368 @@ pub async fn sync_filesync_psk_with_fault(
     sync_filesync_psk_internal(primary_ip, port, psk_id, psk, store, fault).await
 }
 
-#[path = "part_1.rs"]
-mod part_1;
-#[allow(unused_imports)]
-use self::part_1::sync_filesync_psk_internal;
-#[allow(unused_imports)]
-use self::part_1::apply_filesync_payload;
-pub use self::part_1::peer_outranks_self;
-#[allow(unused_imports)]
-use self::part_1::tls_write_timed;
-pub use self::part_1::verify_primary_mtls_mqtt;
-#[allow(unused_imports)]
-use self::part_1::write_gw_role_file;
-#[allow(unused_imports)]
-use self::part_1::persist_role_change_async;
 
-#[path = "part_2.rs"]
-mod part_2;
-pub use self::part_2::run_secondary_hub;
-#[allow(unused_imports)]
-use self::part_2::merge_patch_into;
-#[allow(unused_imports)]
-use self::part_2::parse_hotdata_to_sync2;
-#[allow(unused_imports)]
-use self::part_2::apply_coalesced_hotdata_batch;
-#[allow(unused_imports)]
-use self::part_2::flush_hds_batch;
+async fn sync_filesync_psk_internal(
+    primary_ip: &str,
+    port: u16,
+    psk_id: &str,
+    psk: &[u8],
+    store: &HubStore,
+    #[cfg(test)] fault: Option<FileSyncFault>,
+) -> Result<FileSyncOutcome> {
+    if psk.is_empty() {
+        bail!("fileSync PSK cannot be empty");
+    }
+    let guard = store.filesync_lock.clone().lock_owned().await;
+    let st_rec = store.clone();
+    let (guard, rec_res) = tokio::task::spawn_blocking(move || {
+        let r = recover_filesync_txn(&st_rec);
+        (guard, r)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("fileSync recover task panicked: {e}"))?;
+    rec_res?;
 
-#[path = "part_3.rs"]
-mod part_3;
-#[allow(unused_imports)]
-use self::part_3::connect_and_sync_once;
+    let tcp = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect((primary_ip, port))).await??;
+    let mut sess = tokio::time::timeout(
+        Duration::from_secs(10),
+        PskSession::connect(tcp, psk_id, psk, None),
+    )
+    .await??;
+    let resp = tokio::time::timeout(Duration::from_secs(30), async {
+        sess.write_all_app(br#"{"cmd":"list"}"#).await?;
+
+        let mut resp = Vec::new();
+        loop {
+            let chunk = tokio::time::timeout(Duration::from_secs(5), sess.read_app_chunk(65536)).await??;
+            if chunk.is_empty() {
+                break;
+            }
+            if resp.len() + chunk.len() > MAX_FILESYNC_WIRE_BYTES {
+                sess.close().await;
+                bail!("fileSync payload exceeds 12 MiB wire limit");
+            }
+            resp.extend_from_slice(&chunk);
+        }
+        sess.close().await;
+        Ok::<_, anyhow::Error>(resp)
+    })
+    .await??;
+
+    let st_apply = store.clone();
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        apply_filesync_payload(
+            &st_apply,
+            &resp,
+            #[cfg(test)]
+            fault,
+        )
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("fileSync apply task panicked: {e}"))?
+}
+
+fn finalize_rollback_txn_dir(txn_dir: &Path, rollback_res: Result<()>) -> bool {
+    match rollback_res {
+        Ok(()) => {
+            let _ = std::fs::remove_dir_all(txn_dir);
+            true
+        }
+        Err(rb_err) => {
+            tracing::error!(
+                error = %rb_err,
+                txn_dir = %txn_dir.display(),
+                "fileSync rollback failed; retaining txn journal for recovery"
+            );
+            false
+        }
+    }
+}
+
+fn apply_filesync_payload(
+    store: &HubStore,
+    resp: &[u8],
+    #[cfg(test)] fault: Option<FileSyncFault>,
+) -> Result<FileSyncOutcome> {
+    let v: Value = serde_json::from_slice(resp)?;
+    let Some(root_obj) = v.as_object() else {
+        bail!("fileSync payload is not a JSON object");
+    };
+
+    if root_obj.get("ok").and_then(|x| x.as_bool()) == Some(false) {
+        let err = root_obj
+            .get("error")
+            .and_then(|x| x.as_str())
+            .unwrap_or("primary reported failure");
+        bail!("fileSync rejected by primary: {err}");
+    }
+    if let Some(err_val) = root_obj.get("error") {
+        if !err_val.is_null() {
+            let err = err_val.as_str().unwrap_or("primary reported error");
+            bail!("fileSync error from primary: {err}");
+        }
+    }
+    if root_obj.get("complete").and_then(|x| x.as_bool()) == Some(false) {
+        bail!("fileSync snapshot marked incomplete by primary");
+    }
+
+    let version = root_obj.get("version").and_then(|x| x.as_u64()).unwrap_or(1);
+    let has_v2_complete = version >= 2
+        && root_obj.get("ok").and_then(|x| x.as_bool()) == Some(true)
+        && root_obj.get("complete").and_then(|x| x.as_bool()) == Some(true);
+
+    let mut dir_specs: BTreeMap<&'static str, DirSpec> = BTreeMap::from([
+        (
+            "cloudGraphs",
+            if has_v2_complete { DirSpec::NotProvided } else { DirSpec::LegacyNoPrune },
+        ),
+        (
+            "autoLocal",
+            if has_v2_complete { DirSpec::NotProvided } else { DirSpec::LegacyNoPrune },
+        ),
+    ]);
+
+    if let Some(raw_dirs) = root_obj.get("dirs") {
+        let Some(dirs_obj) = raw_dirs.as_object() else {
+            bail!("fileSync dirs field is not an object");
+        };
+        for dir_tag in ["cloudGraphs", "autoLocal"] {
+            if let Some(info) = dirs_obj.get(dir_tag) {
+                let Some(info_obj) = info.as_object() else {
+                    bail!("fileSync dirs.{dir_tag} is not an object");
+                };
+                match info_obj.get("status").and_then(|x| x.as_str()) {
+                    Some("complete") => {
+                        let Some(cnt) = info_obj.get("count").and_then(|x| x.as_u64()) else {
+                            bail!("fileSync dirs.{dir_tag} missing count");
+                        };
+                        let cnt_usize = usize::try_from(cnt)
+                            .map_err(|_| anyhow::anyhow!("fileSync dirs.{dir_tag} count out of range: {cnt}"))?;
+                        dir_specs.insert(dir_tag, DirSpec::Complete(cnt_usize));
+                    }
+                    Some("not_provided") => {
+                        dir_specs.insert(dir_tag, DirSpec::NotProvided);
+                    }
+                    Some("error") => {
+                        let msg = info_obj
+                            .get("error")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("directory read error");
+                        bail!("fileSync dirs.{dir_tag} incomplete: {msg}");
+                    }
+                    other => {
+                        bail!("fileSync dirs.{dir_tag} invalid status: {other:?}");
+                    }
+                }
+            } else if has_v2_complete {
+                bail!("fileSync v2 payload missing dirs.{dir_tag} status");
+            }
+        }
+    } else if has_v2_complete {
+        bail!("fileSync v2 payload missing dirs manifest");
+    }
+
+    // Stage and validate every automation file BEFORE computing diff or mutating disk/DB.
+    let mut staged_incoming: Vec<(&'static str, String, String, Vec<u8>)> = Vec::new();
+    let mut expected_cloud: HashSet<String> = HashSet::new();
+    let mut expected_local: HashSet<String> = HashSet::new();
+    let mut seen_pairs: HashSet<(&'static str, String)> = HashSet::new();
+    let mut total_raw_bytes = 0usize;
+
+    if let Some(raw_files) = root_obj.get("files") {
+        let Some(arr) = raw_files.as_array() else {
+            bail!("fileSync files field is not an array");
+        };
+        for entry in arr {
+            let dir_tag = match entry.get("dir").and_then(|x| x.as_str()) {
+                Some("cloudGraphs") => "cloudGraphs",
+                Some("autoLocal") => "autoLocal",
+                _ => bail!("fileSync invalid dir tag"),
+            };
+            if dir_specs.get(dir_tag) == Some(&DirSpec::NotProvided) {
+                bail!("fileSync received entry for directory marked not_provided: {dir_tag}");
+            }
+            let Some(name) = entry.get("name").and_then(|x| x.as_str()).filter(|n| safe_sync_filename(n)) else {
+                bail!("fileSync invalid filename");
+            };
+            if !seen_pairs.insert((dir_tag, name.to_string())) {
+                bail!("fileSync duplicate entry {dir_tag}/{name}");
+            }
+            let Some(want_sha) = entry.get("sha256").and_then(|x| x.as_str()) else {
+                bail!("fileSync missing sha256 for {name}");
+            };
+            let Some(b64) = entry.get("data_b64").and_then(|x| x.as_str()) else {
+                bail!("fileSync missing data_b64 for {name}");
+            };
+            let bytes = base64::engine::general_purpose::STANDARD.decode(b64)?;
+            if bytes.len() > MAX_JSONZ_BYTES {
+                bail!("fileSync entry {name} exceeds 4 MiB guard");
+            }
+            total_raw_bytes = total_raw_bytes.saturating_add(bytes.len());
+            if total_raw_bytes > MAX_FILESYNC_TOTAL_BYTES {
+                bail!("fileSync total rule bytes exceed 6 MiB limit");
+            }
+            let actual_sha = hex::encode(Sha256::digest(&bytes));
+            if !actual_sha.eq_ignore_ascii_case(want_sha) {
+                bail!("fileSync SHA-256 mismatch for {name}");
+            }
+            let plain = if name.ends_with(".jsonz") {
+                decode_jsonz(&bytes)?
+            } else {
+                bytes.clone()
+            };
+            let _: AutomationGraph = serde_json::from_slice(&plain)?;
+            if dir_tag == "cloudGraphs" {
+                expected_cloud.insert(name.to_string());
+            } else {
+                expected_local.insert(name.to_string());
+            }
+            staged_incoming.push((dir_tag, name.to_string(), actual_sha, bytes));
+        }
+    } else if has_v2_complete {
+        bail!("fileSync v2 payload missing files array");
+    }
+
+    if dir_specs.get("cloudGraphs") == Some(&DirSpec::Complete(0)) && !expected_cloud.is_empty() {
+        bail!("fileSync cloudGraphs count mismatch");
+    }
+    if let Some(DirSpec::Complete(want)) = dir_specs.get("cloudGraphs") {
+        if expected_cloud.len() != *want {
+            bail!(
+                "fileSync cloudGraphs incomplete: expected {want}, received {}",
+                expected_cloud.len()
+            );
+        }
+    }
+    if let Some(DirSpec::Complete(want)) = dir_specs.get("autoLocal") {
+        if expected_local.len() != *want {
+            bail!(
+                "fileSync autoLocal incomplete: expected {want}, received {}",
+                expected_local.len()
+            );
+        }
+    }
+
+    let mut incoming_cfg: BTreeMap<String, String> = BTreeMap::new();
+    let has_cfg = root_obj.contains_key("config");
+    if let Some(raw_cfg) = root_obj.get("config") {
+        let Some(cfg) = raw_cfg.as_object() else {
+            bail!("fileSync config field is not an object");
+        };
+        for (k, val) in cfg {
+            let Some(s) = val.as_str() else {
+                bail!("fileSync config entry {k} is not a string");
+            };
+            incoming_cfg.insert(k.clone(), s.to_string());
+        }
+    }
+
+    // Compute diff against current on-disk state so unchanged items cause ZERO writes/inodes/DB ops.
+    let config_complete = has_v2_complete
+        && has_cfg
+        && root_obj.get("config_complete").and_then(|x| x.as_bool()) == Some(true);
+    let current_cfg = store.hot_dump("config")?;
+    let mut cfg_upserts: BTreeMap<String, String> = BTreeMap::new();
+    let mut cfg_deletes: Vec<String> = Vec::new();
+    let mut old_cfg_snap: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut new_cfg_snap: BTreeMap<String, Option<String>> = BTreeMap::new();
+
+    if has_cfg {
+        for (k, new_val) in &incoming_cfg {
+            let prev = current_cfg.get(k);
+            if prev != Some(new_val) {
+                old_cfg_snap.insert(k.clone(), prev.cloned());
+                new_cfg_snap.insert(k.clone(), Some(new_val.clone()));
+                cfg_upserts.insert(k.clone(), new_val.clone());
+            }
+        }
+        if config_complete {
+            for (k, old_val) in &current_cfg {
+                if !incoming_cfg.contains_key(k) {
+                    old_cfg_snap.insert(k.clone(), Some(old_val.clone()));
+                    new_cfg_snap.insert(k.clone(), None);
+                    cfg_deletes.push(k.clone());
+                }
+            }
+        }
+    }
+    let config_changes = cfg_upserts.len() + cfg_deletes.len();
+    let config_changed = config_changes > 0;
+
+    let mut writes: Vec<(TxnWriteEntry, Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+    for (dir_tag, name, sha256, bytes) in staged_incoming {
+        let dir = live_rule_dir(&store.data_dir, dir_tag)?;
+        let target = dir.join(&name);
+        match std::fs::symlink_metadata(&target) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                writes.push((
+                    TxnWriteEntry {
+                        dir: dir_tag.to_string(),
+                        name,
+                        sha256,
+                        had_prev: false,
+                    },
+                    bytes,
+                    None,
+                ));
+            }
+            Err(e) => return Err(e.into()),
+            Ok(meta) if meta.is_file() => {
+                let existing = std::fs::read(&target)?;
+                if existing == bytes {
+                    continue;
+                }
+                writes.push((
+                    TxnWriteEntry {
+                        dir: dir_tag.to_string(),
+                        name,
+                        sha256,
+                        had_prev: true,
+                    },
+                    bytes,
+                    Some(existing),
+                ));
+            }
+            Ok(_) => {
+                // Non-regular file (e.g. occupied directory): include in plan so batch fails atomically.
+                writes.push((
+                    TxnWriteEntry {
+                        dir: dir_tag.to_string(),
+                        name,
+                        sha256,
+                        had_prev: false,
+                    },
+                    bytes,
+                    None,
+                ));
+            }
+        }
+    }
+
+    let mut deletes: Vec<(TxnDeleteEntry, Option<Vec<u8>>)> = Vec::new();
+    for (dir_tag, keep_set) in [("cloudGraphs", &expected_cloud), ("autoLocal", &expected_local)] {
+        if !matches!(dir_specs.get(dir_tag), Some(DirSpec::Complete(_))) {
+            continue;
+        }
+        let dir = live_rule_dir(&store.data_dir, dir_tag)?;
+        match std::fs::symlink_metadata(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+            Ok(_) => {}
+        }
+        let mut names_to_delete: Vec<String> = Vec::new();
+        for ent_res in std::fs::read_dir(&dir)? {
+            let ent = ent_res?;
+            let raw_name = ent.file_name();
+            let Some(name) = raw_name.to_str() else {
+                continue;
+            };
+            if safe_sync_filename(name) && !keep_set.contains(name) {
+                names_to_delete.push(name.to_string());
+            }
+        }
+        names_to_delete.sort();
+        for name in names_to_delete {
+            let target = dir.join(&name);
+            let meta = std::fs::symlink_metadata(&target)?;
+            let prev = if meta.is_file() {
+                Some(std::fs::read(&target)?)
+            } else {
+                None
+            };
+            deletes.push((
+                TxnDeleteEntry {
+                    dir: dir_tag.to_string(),
+                    name,
+                    backed_up: prev.is_some(),
+                },
+                prev,
+            ));
+        }
+    }
+
+    let fs_root = store.data_dir.join("local/filesync");
+    let cur_state = read_filesync_state(&fs_root);
+    if !config_changed && writes.is_empty() && deletes.is_empty() {
+        return Ok(FileSyncOutcome {
+            generation: cur_state.generation,
+            config_changes: 0,
+            files_written: 0,
+            files_deleted: 0,
+        });
+    }
+
+    let db_gen = store.hot_user_version()?;
+    let next_gen = cur_state.generation.max(db_gen).saturating_add(1);
+    let manifest = FileSyncTxnManifest {
+        generation: next_gen,
+        prev_generation: cur_state.generation,
+        config_changed,
+        old_config: old_cfg_snap,
+        new_config: new_cfg_snap,
+        writes: writes.iter().map(|(w, _, _)| w.clone()).collect(),
+        deletes: deletes.iter().map(|(d, _)| d.clone()).collect(),
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+
+    // Phase 0: Prepare durable staging & backup journal in txn.tmp -> txn.
+    ensure_private_dir(&fs_root)?;
+    let txn_tmp = fs_root.join("txn.tmp");
+    let txn_dir = fs_root.join("txn");
+    if txn_tmp.exists() {
+        std::fs::remove_dir_all(&txn_tmp)?;
+    }
+    ensure_private_dir(&txn_tmp)?;
+    for (w, new_bytes, prev_opt) in &writes {
+        ensure_private_dir(&txn_tmp.join("stage").join(&w.dir))?;
+        sync_write_file(&txn_tmp.join("stage").join(&w.dir).join(&w.name), new_bytes, 0o600)?;
+        if let Some(prev_bytes) = prev_opt {
+            ensure_private_dir(&txn_tmp.join("backup").join(&w.dir))?;
+            sync_write_file(&txn_tmp.join("backup").join(&w.dir).join(&w.name), prev_bytes, 0o600)?;
+        }
+    }
+    for (d, prev_opt) in &deletes {
+        if let Some(prev_bytes) = prev_opt {
+            ensure_private_dir(&txn_tmp.join("backup").join(&d.dir))?;
+            sync_write_file(&txn_tmp.join("backup").join(&d.dir).join(&d.name), prev_bytes, 0o600)?;
+        }
+    }
+    sync_write_file(&txn_tmp.join("manifest.json"), &manifest_bytes, 0o600)?;
+    sync_dir_best_effort(&txn_tmp);
+    std::fs::rename(&txn_tmp, &txn_dir)?;
+    sync_dir_best_effort(&fs_root);
+
+    #[cfg(test)]
+    if fault == Some(FileSyncFault::AfterPrepare) {
+        bail!("injected crash fault AfterPrepare");
+    }
+
+    // Phase A: Apply rule writes and deletions; on ANY I/O error, undo immediately.
+    let apply_files_res: Result<()> = (|| {
+        let mut touched_dirs: HashSet<PathBuf> = HashSet::new();
+        for (idx, (w, new_bytes, _)) in writes.iter().enumerate() {
+            let dir = live_rule_dir(&store.data_dir, &w.dir)?;
+            let target = dir.join(&w.name);
+            write_live_atomic(&target, new_bytes, next_gen)?;
+            touched_dirs.insert(dir);
+            #[cfg(test)]
+            if idx == 0 && fault == Some(FileSyncFault::AfterFirstFileWrite) {
+                bail!("injected crash fault AfterFirstFileWrite");
+            }
+            let _ = idx;
+        }
+        for (d, _) in &deletes {
+            let dir = live_rule_dir(&store.data_dir, &d.dir)?;
+            let target = dir.join(&d.name);
+            std::fs::remove_file(&target)?;
+            if std::fs::symlink_metadata(&target).is_ok() {
+                bail!("failed to verify deletion of {}/{}", d.dir, d.name);
+            }
+            touched_dirs.insert(dir);
+        }
+        for d in touched_dirs {
+            sync_dir_best_effort(&d);
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = apply_files_res {
+        #[cfg(test)]
+        if fault == Some(FileSyncFault::AfterFirstFileWrite) {
+            return Err(e);
+        }
+        let rb = rollback_live_from_txn(&store.data_dir, &txn_dir, &manifest);
+        finalize_rollback_txn_dir(&txn_dir, rb);
+        return Err(e);
+    }
+
+    #[cfg(test)]
+    if fault == Some(FileSyncFault::AfterAllFilesBeforeCommit) {
+        bail!("injected crash fault AfterAllFilesBeforeCommit");
+    }
+
+    // Phase B: Single Commit Point (config TXN + user_version when config_changed, else state.json).
+    let commit_res: Result<()> = if config_changed {
+        store
+            .hot_apply_config_txn(&cfg_upserts, &cfg_deletes, next_gen)
+            .map(|_| ())
+    } else {
+        write_filesync_state(
+            &fs_root,
+            &FileSyncState {
+                generation: next_gen,
+                prev_generation: cur_state.generation,
+            },
+        )
+    };
+
+    if let Err(e) = commit_res {
+        let rb = rollback_live_from_txn(&store.data_dir, &txn_dir, &manifest);
+        finalize_rollback_txn_dir(&txn_dir, rb);
+        return Err(e);
+    }
+
+    #[cfg(test)]
+    if fault == Some(FileSyncFault::AfterCommitBeforeCleanup) {
+        bail!("injected crash fault AfterCommitBeforeCleanup");
+    }
+
+    // Phase C: Persist state.json (if DB commit came first), archive prev_gen, and delete txn/.
+    if config_changed {
+        let _ = write_filesync_state(
+            &fs_root,
+            &FileSyncState {
+                generation: next_gen,
+                prev_generation: cur_state.generation,
+            },
+        );
+    }
+    let _ = archive_prev_gen(&fs_root, &txn_dir, &manifest_bytes);
+    let _ = std::fs::remove_dir_all(&txn_dir);
+    sync_dir_best_effort(&fs_root);
+
+    Ok(FileSyncOutcome {
+        generation: next_gen,
+        config_changes,
+        files_written: writes.len(),
+        files_deleted: deletes.len(),
+    })
+}
+
+/// Strictly true only when `peer` outranks `self_prof` (prevents equal-priority oscillation).
+pub fn peer_outranks_self(peer: &CentralProfile, self_prof: &CentralProfile) -> bool {
+    compare_profiles(peer, self_prof) == std::cmp::Ordering::Greater
+}
+
+async fn tls_write_timed<S: tokio::io::AsyncWrite + Unpin>(tls: &mut S, buf: &[u8]) -> Result<()> {
+    write_all_timed(tls, buf, Duration::from_secs(5), "mTLS").await
+}
+
+/// Actively probe a candidate Primary via mTLS + MQTT `CONNECT` / `CONNACK(0)` before abdicating.
+pub async fn verify_primary_mtls_mqtt(
+    host: &str,
+    port: u16,
+    client_id: &str,
+    connector: &TlsConnector,
+) -> Result<()> {
+    let tcp = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect((host, port))).await??;
+    let sni_str = if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        "localhost".to_string()
+    } else {
+        host.to_string()
+    };
+    let sni = ServerName::try_from(sni_str)?;
+    let mut tls = tokio::time::timeout(Duration::from_secs(3), connector.connect(sni, tcp)).await??;
+    let connect = encode_mqtt_packet(&MqttPacket::Connect {
+        client_id: client_id.to_string(),
+        username: None,
+        password: None,
+        keepalive: 15,
+    })?;
+    tls_write_timed(&mut tls, &connect).await?;
+
+    let mut rx_buf = Vec::with_capacity(512);
+    let mut tmp = [0u8; 256];
+    let res = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            while let Some((pkt, used)) = decode_mqtt_packet(&rx_buf)? {
+                rx_buf.drain(..used);
+                if let MqttPacket::ConnAck { code } = pkt {
+                    if code == 0 {
+                        if let Ok(disc) = encode_mqtt_packet(&MqttPacket::Disconnect) {
+                            let _ = tls_write_timed(&mut tls, &disc).await;
+                        }
+                        return Ok(());
+                    }
+                    bail!("primary probe CONNACK rejected: code={code}");
+                }
+            }
+            let n = tls.read(&mut tmp).await?;
+            if n == 0 {
+                bail!("primary probe EOF before CONNACK");
+            }
+            if rx_buf.len() + n > 4096 {
+                bail!("primary probe response overflow");
+            }
+            rx_buf.extend_from_slice(&tmp[..n]);
+        }
+    })
+    .await?;
+    res
+}
+
+fn write_gw_role_file(data_dir: &std::path::Path, role_name: &str) {
+    let p = data_dir.join("local/gw_role");
+    let _ = atomic_write_bytes(&p, format!("{role_name}\n").as_bytes(), 0o644);
+}
+
+async fn persist_role_change_async(
+    data_dir: &Path,
+    props: &Arc<PropertyStore>,
+    role_name: &'static str,
+) {
+    let dd = data_dir.to_path_buf();
+    let pr = Arc::clone(props);
+    let _ = tokio::task::spawn_blocking(move || {
+        write_gw_role_file(&dd, role_name);
+        let _ = pr.set("persist.central.role", role_name);
+    })
+    .await;
+}
+
+
+/// Run Secondary Central mTLS client + role arbitrator + `local/central/*` MIPS handlers.
+pub async fn run_secondary_hub(
+    cfg: Arc<RwLock<NativeConfig>>,
+    bus: Arc<MipsBus>,
+    props: Arc<PropertyStore>,
+    store: Arc<HubStore>,
+    role_state: Arc<HubRoleState>,
+    peers: Arc<PeerDiscoveryStore>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let mut rpc_status = bus.register_rpc("local/central/getServiceStatus");
+    let mut rpc_ready = bus.register_rpc("local/central/getServiceReady");
+    let mut rpc_role = bus.register_rpc("local/central/getRole");
+    let mut rpc_master = bus.register_rpc("local/central/getMasterInfo");
+
+    let (
+        did,
+        uid,
+        homeid,
+        prod_host,
+        prod_did,
+        prod_port,
+        port,
+        fs_port,
+        miot_key,
+        data_dir,
+        identity_dir,
+        offline,
+        can_failover,
+        failover_secs,
+        lan_ip,
+        self_prio,
+    ) = {
+        let g = cfg.read().unwrap_or_else(|e| e.into_inner());
+        (
+            g.identity.did.clone(),
+            g.identity.uid.clone(),
+            g.identity.homeid.clone(),
+            g.core.production_host.clone(),
+            g.core.production_did.clone(),
+            g.core.production_port,
+            g.ports.central_mqtt_tls,
+            g.ports.filesync_tls_psk,
+            g.identity.miot_key.clone(),
+            g.core.data_dir.clone(),
+            g.core.identity_dir.clone(),
+            g.offline_barrier(),
+            g.features.primary_failover,
+            g.core.failover_timeout_secs.max(1),
+            g.effective_lan_ip(),
+            parse_priority(&g.identity.priority),
+        )
+    };
+    let fallback_port = if prod_port > 0 { prod_port } else { port };
+    let trimmed_key = miot_key.trim();
+    let (effective_fs_port, psk_secret) = if fs_port > 0 && trimmed_key.is_empty() {
+        tracing::warn!("identity.miot_key is empty; disabling fileSync TLS-PSK client (fail-closed)");
+        (0u16, Vec::new())
+    } else {
+        (fs_port, trimmed_key.as_bytes().to_vec())
+    };
+
+    let mid = compute_mid(&uid, &homeid);
+    let self_did_u64: u64 = did.trim().parse().unwrap_or(0);
+    let (dd_c, id_c, uid_c, did_c) = (data_dir.clone(), identity_dir.clone(), uid.clone(), did.clone());
+    let (ca_pem, dev_crt, dev_key) = tokio::task::spawn_blocking(move || {
+        load_or_generate_central_certs(&dd_c, &id_c, &uid_c, &did_c)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("secondary cert init task panicked: {e}"))??;
+
+    let role_rpc = Arc::clone(&role_state);
+    let rpc_tok = cancel.child_token();
+    let rpc_tok_c = rpc_tok.clone();
+    let mut rpc_task = Some(tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = rpc_tok_c.cancelled() => break,
+                Some((_req, rep)) = rpc_status.recv() => {
+                    let _ = rep.send(br#"{"version":"v1.1.1","resourceSynced":true}"#.to_vec());
+                }
+                Some((_req, rep)) = rpc_ready.recv() => {
+                    let _ = rep.send(br#"{"result":true}"#.to_vec());
+                }
+                Some((_req, rep)) = rpc_role.recv() => {
+                    let r = role_rpc.get();
+                    let _ = rep.send(format!(r#"{{"result":{r}}}"#).into_bytes());
+                }
+                Some((_req, rep)) = rpc_master.recv() => {
+                    let md = role_rpc.master_did.read().unwrap_or_else(|e| e.into_inner()).clone();
+                    let _ = rep.send(serde_json::to_vec(&serde_json::json!({"did": md})).unwrap_or_default());
+                }
+            }
+        }
+    }));
+
+    // Failover retry threshold
+    let retry_delay = Duration::from_secs(if failover_secs <= 5 { 1 } else { 5 });
+    let threshold = if failover_secs <= 5 {
+        2
+    } else {
+        ((failover_secs / 5) as u32).max(2)
+    };
+    let mut tracker = FailoverTracker::new(threshold);
+    let mut unhealthy_since: Option<Instant> = None;
+    let mut promoted_at: Option<Instant> = None;
+    let abdicate_cooldown = if failover_secs <= 5 {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(180)
+    };
+    let abdicate_needed: u32 = if failover_secs <= 5 { 2 } else { 6 };
+    let mut abdicate_streak: u32 = 0;
+    let mut tls_cfg_cache: HashMap<String, Arc<rustls::ClientConfig>> = HashMap::new();
+
+    if offline || prod_host.trim().is_empty() {
+        let prev = role_state.set(ROLE_PRIMARY);
+        role_state.connected_to_primary.store(false, Ordering::Relaxed);
+        if prev != ROLE_PRIMARY {
+            bus.publish("local/central/selfRoleChange", br#"{"role":1,"source":"offline"}"#.to_vec());
+            let dd = data_dir.clone();
+            let pr = Arc::clone(&props);
+            tokio::spawn(async move {
+                persist_role_change_async(&dd, &pr, "primary").await;
+            });
+        }
+        cancel.cancelled().await;
+    } else {
+        let self_prof = CentralProfile {
+            ver: 1,
+            online: 1,
+            bit0: 0,
+            did: self_did_u64,
+            mid,
+            priority: self_prio,
+            role: ROLE_PRIMARY,
+            link_type: 0,
+            signed_b21: 0,
+            flags_b22: 2,
+        };
+        while !cancel.is_cancelled() {
+            // Pick discovered Primary in same home if available, else fall back to configured production_host
+            let discovered = peers.best_primary_for_home(&mid, self_did_u64, lan_ip);
+            let (target_ip, target_port, target_did, target_prio, peer_prof) = match discovered {
+                Some(p) => (
+                    p.ip.to_string(),
+                    p.port,
+                    p.profile.did.to_string(),
+                    format!("{}.{}.{}", p.profile.priority[0], p.profile.priority[1], p.profile.priority[2]),
+                    p.profile,
+                ),
+                None => {
+                    let fb_did = prod_did.trim().parse::<u64>().unwrap_or(0);
+                    let (fb_prio_arr, fb_prio_str) = if fb_did > 0 {
+                        ([192, 0, 0], "192.0.0".to_string())
+                    } else {
+                        ([128, 0, 0], "128.0.0".to_string())
+                    };
+                    let fb_prof = CentralProfile {
+                        ver: 1,
+                        online: 1,
+                        bit0: 0,
+                        did: fb_did,
+                        mid,
+                        priority: fb_prio_arr,
+                        role: ROLE_PRIMARY,
+                        link_type: 0,
+                        signed_b21: 0,
+                        flags_b22: 2,
+                    };
+                    (prod_host.clone(), fallback_port, prod_did.clone(), fb_prio_str, fb_prof)
+                }
+            };
+
+            let expected_cn = if !uid.trim().is_empty() && !target_did.trim().is_empty() && target_did != "0" {
+                compute_cert_cn(&uid, &target_did, 14)
+            } else {
+                String::new()
+            };
+            let tls_cfg = if let Some(cached) = tls_cfg_cache.get(&expected_cn) {
+                Arc::clone(cached)
+            } else {
+                let built = build_mtls_client_config_with_cn(&ca_pem, &dev_crt, &dev_key, &expected_cn)?;
+                if tls_cfg_cache.len() >= 16 {
+                    tls_cfg_cache.clear();
+                }
+                tls_cfg_cache.insert(expected_cn, Arc::clone(&built));
+                built
+            };
+            let connector = TlsConnector::from(tls_cfg);
+
+            let client_id = if !did.trim().is_empty() {
+                did.trim().to_string()
+            } else {
+                format!("{}-{}", if did.is_empty() { "0" } else { &did }, hex::encode(mid))
+            };
+
+            let is_self_target = (!did.trim().is_empty() && target_did == did.trim())
+                || ((target_ip == "127.0.0.1" || target_ip == lan_ip.to_string()) && target_port == port);
+
+            // Asymmetric promotion/abdication hysteresis: require minimum promotion cooldown + consecutive healthy mTLS+MQTT probes
+            if role_state.get() == ROLE_PRIMARY {
+                let cooldown_done = promoted_at.is_none_or(|t| t.elapsed() >= abdicate_cooldown);
+                let can_yield = cooldown_done
+                    && !is_self_target
+                    && peer_outranks_self(&peer_prof, &self_prof)
+                    && verify_primary_mtls_mqtt(&target_ip, target_port, &client_id, &connector)
+                        .await
+                        .is_ok();
+                if can_yield {
+                    abdicate_streak += 1;
+                } else {
+                    abdicate_streak = 0;
+                }
+                if abdicate_streak >= abdicate_needed {
+                    abdicate_streak = 0;
+                    promoted_at = None;
+                    role_state.set(ROLE_SECONDARY);
+                    let ep = role_state.epoch();
+                    tracing::info!(host = %target_ip, port = target_port, epoch = ep, "higher-priority Primary verified healthy via mTLS+MQTT; yielding back to Secondary");
+                    bus.publish(
+                        "local/central/selfRoleChange",
+                        format!(r#"{{"role":2,"source":"abdicate","epoch":{ep}}}"#).into_bytes(),
+                    );
+                    let dd = data_dir.clone();
+                    let pr = Arc::clone(&props);
+                    tokio::spawn(async move {
+                        persist_role_change_async(&dd, &pr, "secondary").await;
+                    });
+                    unhealthy_since = None;
+                    tracker.record(ProbeState::Healthy);
+                } else {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(retry_delay) => {}
+                    }
+                    continue;
+                }
+            }
+
+            let connect_res = connect_and_sync_once(
+                &target_ip,
+                target_port,
+                effective_fs_port,
+                &psk_secret,
+                &client_id,
+                &target_did,
+                &target_prio,
+                &connector,
+                &data_dir,
+                &bus,
+                &props,
+                &store,
+                &role_state,
+                cancel.clone(),
+            )
+            .await;
+
+            role_state.connected_to_primary.store(false, Ordering::Relaxed);
+
+            match connect_res {
+                Ok(()) => {
+                    unhealthy_since = None;
+                    tracker.record(ProbeState::Healthy);
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let first_fail = *unhealthy_since.get_or_insert_with(Instant::now);
+                    let elapsed = first_fail.elapsed().as_secs();
+                    let offline_now = tracker.record(ProbeState::Failed) || elapsed >= failover_secs;
+                    tracing::debug!(error = %e, elapsed_s = elapsed, primary_offline = offline_now, "secondary mTLS link closed/failed");
+                    if offline_now && can_failover {
+                        let prev = role_state.set(ROLE_PRIMARY);
+                        if prev != ROLE_PRIMARY {
+                            promoted_at = Some(Instant::now());
+                            let ep = role_state.epoch();
+                            tracing::warn!(host = %target_ip, elapsed_s = elapsed, epoch = ep, "primary central unreachable; promoting to PRIMARY takeover");
+                            bus.publish(
+                                "local/central/selfRoleChange",
+                                format!(r#"{{"role":1,"source":"failover","epoch":{ep}}}"#).into_bytes(),
+                            );
+                            let dd = data_dir.clone();
+                            let pr = Arc::clone(&props);
+                            tokio::spawn(async move {
+                                persist_role_change_async(&dd, &pr, "primary").await;
+                            });
+                        }
+                    }
+                }
+            }
+
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(retry_delay) => {}
+            }
+        }
+    }
+
+    if let Some(jh) = rpc_task.take() {
+        stop_task_grace(rpc_tok, jh, Duration::from_millis(300)).await;
+    }
+    bus.unregister_rpc("local/central/getServiceStatus");
+    bus.unregister_rpc("local/central/getServiceReady");
+    bus.unregister_rpc("local/central/getRole");
+    bus.unregister_rpc("local/central/getMasterInfo");
+    Ok(())
+}
+
+fn merge_patch_into(dst: &mut TablePatch, incoming: TablePatch) {
+    if let Some(rep) = incoming.replace {
+        dst.replace = Some(rep);
+        dst.change = None;
+        dst.delete = None;
+        return;
+    }
+    if let Some(ref mut dst_rep) = dst.replace {
+        if let Some(chgs) = incoming.change {
+            for (k, v) in chgs {
+                dst_rep.insert(k, v);
+            }
+        }
+        if let Some(dels) = incoming.delete {
+            for k in dels {
+                dst_rep.remove(&k);
+            }
+        }
+        return;
+    }
+    if let Some(chgs) = incoming.change {
+        let dst_chg = dst.change.get_or_insert_with(BTreeMap::new);
+        for (k, v) in chgs {
+            if let Some(ref mut dst_del) = dst.delete {
+                dst_del.retain(|dk| dk != &k);
+            }
+            dst_chg.insert(k, v);
+        }
+    }
+    if let Some(dels) = incoming.delete {
+        let dst_del = dst.delete.get_or_insert_with(Vec::new);
+        for k in dels {
+            if let Some(ref mut dst_chg) = dst.change {
+                dst_chg.remove(&k);
+            }
+            if !dst_del.iter().any(|dk| dk == &k) {
+                dst_del.push(k);
+            }
+        }
+    }
+}
+
+fn parse_hotdata_to_sync2(obj: &Value) -> Result<(bool, BTreeMap<String, TablePatch>)> {
+    let Some(root) = obj.as_object() else {
+        bail!("Invalid hotDataSync payload");
+    };
+    if root.contains_key("data") || root.contains_key("clear") {
+        return parse_sync2_object(obj);
+    }
+    let table = match root.get("table") {
+        None | Some(Value::Null) => "appMsg",
+        Some(Value::String(s)) if valid_sync2_table(s) => s.as_str(),
+        _ => bail!("Invalid hotDataSync table field"),
+    };
+    let mut chg = BTreeMap::new();
+    if let Some(raw_items) = root.get("items") {
+        let Some(items) = raw_items.as_object() else {
+            bail!("Invalid hotDataSync items field");
+        };
+        for (k, v) in items {
+            chg.insert(k.clone(), encode_hot_value(v));
+        }
+    } else if root.contains_key("key") || root.contains_key("value") {
+        let Some(key) = root.get("key").and_then(|v| v.as_str()) else {
+            bail!("Invalid hotDataSync key field");
+        };
+        let Some(val) = root.get("value") else {
+            bail!("Invalid hotDataSync value field");
+        };
+        chg.insert(key.to_string(), encode_hot_value(val));
+    } else {
+        bail!("Invalid hotDataSync payload");
+    }
+    let mut tables = BTreeMap::new();
+    if !chg.is_empty() {
+        tables.insert(
+            table.to_string(),
+            TablePatch {
+                change: Some(chg),
+                ..Default::default()
+            },
+        );
+    }
+    Ok((false, tables))
+}
+
+fn apply_coalesced_hotdata_batch(store: &HubStore, batch: &[(String, Vec<u8>)]) -> Result<(usize, usize)> {
+    let mut accum_clear = false;
+    let mut accum_tables: BTreeMap<String, TablePatch> = BTreeMap::new();
+    let mut valid_msgs = 0usize;
+
+    for (topic, raw) in batch {
+        let parsed = serde_json::from_slice::<Value>(raw)
+            .map_err(anyhow::Error::from)
+            .and_then(|v| parse_hotdata_to_sync2(&v));
+        match parsed {
+            Ok((clear, tables)) => {
+                valid_msgs += 1;
+                if clear {
+                    accum_clear = true;
+                    accum_tables.clear();
+                }
+                for (tbl, patch) in tables {
+                    if let Some(existing) = accum_tables.get_mut(&tbl) {
+                        merge_patch_into(existing, patch);
+                    } else {
+                        accum_tables.insert(tbl, patch);
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(topic = %topic, error = %e, "hotDataSync apply failed; preserving previous snapshot");
+            }
+        }
+    }
+    if valid_msgs == 0 {
+        return Ok((0, 0));
+    }
+    let ops = if accum_clear || !accum_tables.is_empty() {
+        store.hot_apply_sync2(accum_clear, &accum_tables)?
+    } else {
+        0
+    };
+    Ok((ops, valid_msgs))
+}
+
+async fn flush_hds_batch(
+    pending: &mut Vec<(String, Vec<u8>)>,
+    first_at: &mut Option<tokio::time::Instant>,
+    flush_at: &mut Option<tokio::time::Instant>,
+    store: &Arc<HubStore>,
+    role_state: &Arc<HubRoleState>,
+) {
+    *first_at = None;
+    *flush_at = None;
+    if pending.is_empty() {
+        return;
+    }
+    let batch = std::mem::take(pending);
+    let batch_len = batch.len();
+    let st_c = Arc::clone(store);
+    match tokio::task::spawn_blocking(move || apply_coalesced_hotdata_batch(&st_c, &batch)).await {
+        Ok(Ok((ops, valid_msgs))) => {
+            if valid_msgs > 0 {
+                role_state.last_sync_ts.store(unix_now_secs(), Ordering::Relaxed);
+                tracing::debug!(msgs = batch_len, valid = valid_msgs, applied = ops, "applied coalesced Primary hotDataSync batch");
+            }
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "hotDataSync batch apply failed; preserving previous snapshot");
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "hotDataSync batch apply task panicked");
+        }
+    }
+}
+
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_and_sync_once(
+    host: &str,
+    port: u16,
+    filesync_port: u16,
+    psk_secret: &[u8],
+    client_id: &str,
+    target_did: &str,
+    target_prio: &str,
+    connector: &TlsConnector,
+    data_dir: &std::path::Path,
+    bus: &Arc<MipsBus>,
+    props: &Arc<PropertyStore>,
+    store: &Arc<HubStore>,
+    role_state: &Arc<HubRoleState>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let tcp = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect((host, port))).await??;
+    let sni_str = if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        "localhost".to_string()
+    } else {
+        host.to_string()
+    };
+    let sni = ServerName::try_from(sni_str)?;
+    let mut tls = tokio::time::timeout(Duration::from_secs(6), connector.connect(sni, tcp)).await??;
+
+    // Xiaomi central_service connects with client_id = DID, keepalive = 15s, no username/password
+    let connect = encode_mqtt_packet(&MqttPacket::Connect {
+        client_id: client_id.to_string(),
+        username: None,
+        password: None,
+        keepalive: 15,
+    })?;
+    tls_write_timed(&mut tls, &connect).await?;
+
+    struct FsRunnerGuard {
+        tok: CancellationToken,
+        handle: Option<tokio::task::JoinHandle<()>>,
+    }
+    impl FsRunnerGuard {
+        async fn shutdown(&mut self, grace: Duration) {
+            if let Some(jh) = self.handle.take() {
+                stop_task_grace(self.tok.clone(), jh, grace).await;
+            } else {
+                self.tok.cancel();
+            }
+        }
+    }
+    impl Drop for FsRunnerGuard {
+        fn drop(&mut self) {
+            self.tok.cancel();
+            if let Some(h) = self.handle.take() {
+                h.abort();
+            }
+        }
+    }
+
+    let fs_pending = Arc::new(AtomicBool::new(false));
+    let fs_notify = Arc::new(tokio::sync::Notify::new());
+    let mut fs_guard = if filesync_port > 0 && !psk_secret.is_empty() {
+        let fs_tok = cancel.child_token();
+        let fs_tok_c = fs_tok.clone();
+        let fs_host = host.to_string();
+        let fs_id = format!("DID={client_id}");
+        let fs_psk = psk_secret.to_vec();
+        let fs_store = Arc::clone(store);
+        let fs_bus = Arc::clone(bus);
+        let fs_pend = Arc::clone(&fs_pending);
+        let fs_not = Arc::clone(&fs_notify);
+        let jh = tokio::spawn(async move {
+            loop {
+                if !fs_pend.swap(false, Ordering::AcqRel) {
+                    tokio::select! {
+                        _ = fs_tok_c.cancelled() => break,
+                        _ = fs_not.notified() => continue,
+                    }
+                }
+                let res = tokio::select! {
+                    _ = fs_tok_c.cancelled() => break,
+                    r = sync_filesync_psk_detailed(&fs_host, filesync_port, &fs_id, &fs_psk, &fs_store) => r,
+                };
+                match res {
+                    Ok(out) => {
+                        tracing::debug!(changes = out.total_changes(), rules_changed = out.rules_changed(), "fileSync completed");
+                        if out.rules_changed() {
+                            fs_bus.publish("local/automation/reload", br#"{"source":"fileSync"}"#.to_vec());
+                        }
+                    }
+                    Err(e) => {
+                        tracing::debug!(error = %e, "fileSync skipped/failed");
+                    }
+                }
+            }
+        });
+        Some(FsRunnerGuard {
+            tok: fs_tok,
+            handle: Some(jh),
+        })
+    } else {
+        None
+    };
+
+    let mut rx_buf = Vec::with_capacity(16384);
+    let mut tmp = [0u8; 8192];
+    let mut sub_sent = false;
+    let mut seq = 1u32;
+    let mut ping_tick = tokio::time::interval(Duration::from_secs(10));
+    ping_tick.tick().await;
+    let mut last_rx = Instant::now();
+    let mut pending_hds: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut pending_hds_bytes: usize = 0;
+    const MAX_PENDING_HDS_BYTES: usize = 4 * 1024 * 1024;
+    let mut hds_first_at: Option<tokio::time::Instant> = None;
+    let mut hds_flush_at: Option<tokio::time::Instant> = None;
+
+    let session_res: Result<()> = loop {
+        while let Some((pkt, used)) = match decode_mqtt_packet(&rx_buf) {
+            Ok(v) => v,
+            Err(e) => {
+                flush_hds_batch(&mut pending_hds, &mut hds_first_at, &mut hds_flush_at, store, role_state).await;
+                if let Some(ref mut g) = fs_guard {
+                    g.shutdown(Duration::from_millis(500)).await;
+                }
+                return Err(e);
+            }
+        } {
+            if used == rx_buf.len() {
+                rx_buf.clear();
+            } else {
+                rx_buf.drain(..used);
+            }
+            match pkt {
+                MqttPacket::ConnAck { code } => {
+                    if code != 0 {
+                        bail!("primary MQTT CONNACK rejected: code={code}");
+                    }
+                    let prev = role_state.set(ROLE_SECONDARY);
+                    role_state.connected_to_primary.store(true, Ordering::Relaxed);
+                    role_state.master_port.store(port, Ordering::Relaxed);
+                    *role_state.master_ip.write().unwrap_or_else(|e| e.into_inner()) = host.to_string();
+                    if !target_did.is_empty() && target_did != "0" {
+                        *role_state.master_did.write().unwrap_or_else(|e| e.into_inner()) = target_did.to_string();
+                    }
+                    if !target_prio.is_empty() {
+                        *role_state.master_priority.write().unwrap_or_else(|e| e.into_inner()) = target_prio.to_string();
+                    }
+                    if prev != ROLE_SECONDARY {
+                        bus.publish("local/central/selfRoleChange", br#"{"role":2,"source":"mtls"}"#.to_vec());
+                        let dd = data_dir.to_path_buf();
+                        let pr = Arc::clone(props);
+                        tokio::spawn(async move {
+                            persist_role_change_async(&dd, &pr, "secondary").await;
+                        });
+                    }
+                    if !sub_sent {
+                        sub_sent = true;
+                        let mut filters = vec![
+                            "master/#".to_string(),
+                            "remote/central/#".to_string(),
+                            "remote/hotDataSync/#".to_string(),
+                            "remote/fileSync/#".to_string(),
+                        ];
+                        if !client_id.is_empty() {
+                            filters.push(format!("{client_id}/#"));
+                        }
+                        let sub = encode_mqtt_packet(&MqttPacket::Subscribe {
+                            packet_id: 1,
+                            filters,
+                        })?;
+                        tls_write_timed(&mut tls, &sub).await?;
+
+                        // Announce hotDataSync/secondaryReady in MIPS TLV framing
+                        let hds_ready = pack_mips_message(seq, br#"{"apiLevel":1}"#, None, "local");
+                        seq = seq.wrapping_add(1);
+                        let ready_wire = encode_mqtt_packet(&MqttPacket::Publish {
+                            topic: "master/hotDataSync/secondaryReady".into(),
+                            payload: hds_ready,
+                            qos: 0,
+                            packet_id: None,
+                        })?;
+                        tls_write_timed(&mut tls, &ready_wire).await?;
+                        tracing::info!(primary = %host, port, master_did = %target_did, "connected to Primary mTLS broker & subscribed");
+                        if filesync_port > 0 && !psk_secret.is_empty() {
+                            fs_pending.store(true, Ordering::Release);
+                            fs_notify.notify_one();
+                        }
+                    }
+                }
+                MqttPacket::Publish { topic, payload, qos, packet_id } => {
+                    if qos == 1 {
+                        if let Some(pid) = packet_id {
+                            tls_write_timed(&mut tls, &encode_mqtt_packet(&MqttPacket::PubAck { packet_id: pid })?)
+                                .await?;
+                        }
+                    }
+                    // Unpack MIPS TLV if wrapped by official Xiaomi central_service, else raw JSON
+                    let json_bytes: Vec<u8> = if let Some(msg) = unpack_mips_message(&payload) {
+                        msg.payload
+                    } else {
+                        payload.clone()
+                    };
+
+                    if topic.ends_with("/hotDataSync/sync2") || topic_matches("remote/hotDataSync/#", &topic) {
+                        let now = tokio::time::Instant::now();
+                        if pending_hds.is_empty() {
+                            hds_first_at = Some(now);
+                        }
+                        pending_hds_bytes = pending_hds_bytes.saturating_add(topic.len() + json_bytes.len());
+                        pending_hds.push((topic.clone(), json_bytes.clone()));
+                        let max_dl = hds_first_at.unwrap_or(now) + Duration::from_millis(1800);
+                        hds_flush_at = Some((now + Duration::from_millis(1000)).min(max_dl));
+                        if pending_hds.len() >= 256 || pending_hds_bytes >= MAX_PENDING_HDS_BYTES {
+                            flush_hds_batch(&mut pending_hds, &mut hds_first_at, &mut hds_flush_at, store, role_state).await;
+                            pending_hds_bytes = 0;
+                        }
+                    } else if topic_matches("remote/fileSync/#", &topic) && filesync_port > 0 && !psk_secret.is_empty() {
+                        fs_pending.store(true, Ordering::Release);
+                        fs_notify.notify_one();
+                    } else if json_bytes.windows(10).any(|w| w == b"master_did") {
+                        if let Ok(v) = serde_json::from_slice::<Value>(&json_bytes) {
+                            if let Some(md) = v.get("master_did").and_then(|x| x.as_str()) {
+                                *role_state.master_did.write().unwrap_or_else(|e| e.into_inner()) = md.to_string();
+                            }
+                        }
+                    }
+                    bus.publish(&topic, json_bytes);
+                }
+                MqttPacket::PingResp | MqttPacket::SubAck { .. } | MqttPacket::PubAck { .. } => {}
+                MqttPacket::Disconnect => {
+                    flush_hds_batch(&mut pending_hds, &mut hds_first_at, &mut hds_flush_at, store, role_state).await;
+                    if let Some(ref mut g) = fs_guard {
+                        g.shutdown(Duration::from_millis(500)).await;
+                    }
+                    bail!("primary sent MQTT DISCONNECT");
+                }
+                _ => {}
+            }
+        }
+        if rx_buf.is_empty() && rx_buf.capacity() > 65536 {
+            rx_buf.shrink_to(16384);
+        }
+
+        if last_rx.elapsed() >= Duration::from_secs(35) {
+            break Err(anyhow::anyhow!("mTLS primary keepalive rx timeout (>35s)"));
+        }
+
+        tokio::select! {
+            _ = cancel.cancelled() => break Ok(()),
+            _ = async {
+                match hds_flush_at {
+                    Some(dl) => tokio::time::sleep_until(dl).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                flush_hds_batch(&mut pending_hds, &mut hds_first_at, &mut hds_flush_at, store, role_state).await;
+                pending_hds_bytes = 0;
+            }
+            n_res = tls.read(&mut tmp) => {
+                match n_res {
+                    Ok(0) => break Err(anyhow::anyhow!("mTLS EOF from primary")),
+                    Ok(n) => {
+                        last_rx = Instant::now();
+                        if rx_buf.len() + n > 4 * 1024 * 1024 {
+                            break Err(anyhow::anyhow!("secondary MQTT buffer overflow"));
+                        }
+                        rx_buf.extend_from_slice(&tmp[..n]);
+                    }
+                    Err(e) => break Err(e.into()),
+                }
+            }
+            _ = ping_tick.tick() => {
+                if let Err(e) = tls_write_timed(&mut tls, &encode_mqtt_packet(&MqttPacket::PingReq)?).await {
+                    break Err(e);
+                }
+            }
+        }
+    };
+    flush_hds_batch(&mut pending_hds, &mut hds_first_at, &mut hds_flush_at, store, role_state).await;
+    if let Some(ref mut g) = fs_guard {
+        g.shutdown(Duration::from_millis(500)).await;
+    }
+    session_res
+}
 
 #[cfg(test)]
 #[path = "tests.rs"]

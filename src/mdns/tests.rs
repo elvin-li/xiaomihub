@@ -324,28 +324,28 @@ fn role_drift_and_lag_self_heals_from_secondary() {
 
     // Steady SECONDARY with no drops requires no resync.
     assert_eq!(
-        part_1::should_resync_role(ROLE_SECONDARY, ROLE_SECONDARY, &drops, &mut last_drops),
+        should_resync_role(ROLE_SECONDARY, ROLE_SECONDARY, &drops, &mut last_drops),
         (false, 0)
     );
 
     // Missed promotion edge (dropped selfRoleChange): live role drifted SECONDARY -> PRIMARY and drops > 0.
     drops.store(3, Ordering::Relaxed);
     assert_eq!(
-        part_1::should_resync_role(ROLE_PRIMARY, ROLE_SECONDARY, &drops, &mut last_drops),
+        should_resync_role(ROLE_PRIMARY, ROLE_SECONDARY, &drops, &mut last_drops),
         (true, 3)
     );
     assert_eq!(last_drops, 3);
 
     // Subsequent check with same role reports zero new drops and no drift.
     assert_eq!(
-        part_1::should_resync_role(ROLE_PRIMARY, ROLE_PRIMARY, &drops, &mut last_drops),
+        should_resync_role(ROLE_PRIMARY, ROLE_PRIMARY, &drops, &mut last_drops),
         (false, 0)
     );
 
     // Even if role is still SECONDARY when an unrelated event was dropped, drop delta is surfaced once.
     drops.fetch_add(2, Ordering::Relaxed);
     assert_eq!(
-        part_1::should_resync_role(ROLE_PRIMARY, ROLE_PRIMARY, &drops, &mut last_drops),
+        should_resync_role(ROLE_PRIMARY, ROLE_PRIMARY, &drops, &mut last_drops),
         (false, 2)
     );
     assert_eq!(last_drops, 5);

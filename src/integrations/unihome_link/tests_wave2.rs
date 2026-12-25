@@ -178,11 +178,11 @@ fn wave5_sync_role_if_lagged_updates_writable_capabilities() {
     role.set(ROLE_PRIMARY);
     let drops = AtomicU64::new(0);
     let mut last = 0u64;
-    assert_eq!(part_1::sync_role_if_lagged(&drops, &mut last, &hub, &role), 0);
+    assert_eq!(sync_role_if_lagged(&drops, &mut last, &hub, &role), 0);
     assert_eq!(hub.snapshot_devices_json()[0]["writable"], false);
 
     drops.store(2, Ordering::Relaxed);
-    assert_eq!(part_1::sync_role_if_lagged(&drops, &mut last, &hub, &role), 2);
+    assert_eq!(sync_role_if_lagged(&drops, &mut last, &hub, &role), 2);
     assert_eq!(last, 2);
     assert_eq!(hub.snapshot_devices_json()[0]["writable"], true);
 }

@@ -148,7 +148,7 @@ fn filesync_retains_txn_journal_when_rollback_fails() {
     std::fs::write(&manifest_path, b"{\"generation\":7}").unwrap();
 
     // Failed rollback must preserve txn_dir and its manifest for recovery.
-    let removed_on_err = part_1::finalize_rollback_txn_dir(
+    let removed_on_err = finalize_rollback_txn_dir(
         &txn_dir,
         Err(anyhow::anyhow!("simulated ENOSPC during rollback")),
     );
@@ -157,7 +157,7 @@ fn filesync_retains_txn_journal_when_rollback_fails() {
     assert!(manifest_path.is_file());
 
     // Successful rollback removes txn_dir cleanly.
-    let removed_on_ok = part_1::finalize_rollback_txn_dir(&txn_dir, Ok(()));
+    let removed_on_ok = finalize_rollback_txn_dir(&txn_dir, Ok(()));
     assert!(removed_on_ok);
     assert!(!txn_dir.exists());
 

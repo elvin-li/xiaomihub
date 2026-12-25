@@ -313,14 +313,14 @@ fn wave5_ha_lag_action_and_retained_state_resync() {
 
     let drops = AtomicU64::new(0);
     let mut last = 0u64;
-    assert_eq!(part_1::evaluate_ha_iot_lag(&drops, &mut last), (part_1::HaLagAction::None, 0));
+    assert_eq!(evaluate_ha_iot_lag(&drops, &mut last), (HaLagAction::None, 0));
 
     drops.store(12, Ordering::Relaxed);
-    assert_eq!(part_1::evaluate_ha_iot_lag(&drops, &mut last), (part_1::HaLagAction::Resync, 12));
+    assert_eq!(evaluate_ha_iot_lag(&drops, &mut last), (HaLagAction::Resync, 12));
     assert_eq!(last, 12);
 
     drops.fetch_add(4096, Ordering::Relaxed);
-    assert_eq!(part_1::evaluate_ha_iot_lag(&drops, &mut last), (part_1::HaLagAction::Reconnect, 4096));
+    assert_eq!(evaluate_ha_iot_lag(&drops, &mut last), (HaLagAction::Reconnect, 4096));
 
     let mut by_did = HashMap::new();
     by_did.insert(
@@ -339,7 +339,7 @@ fn wave5_ha_lag_action_and_retained_state_resync() {
     props.insert("p_2_1".into(), Value::Bool(true));
     cache.insert("mesh.1".into(), props);
 
-    let resync = part_1::collect_retained_state_resync(&by_did, &cache, "xiaomihub");
+    let resync = collect_retained_state_resync(&by_did, &cache, "xiaomihub");
     assert_eq!(resync.len(), 1);
     assert_eq!(resync[0].0, "xiaomihub/mesh/xh_1/state");
     assert_eq!(serde_json::from_slice::<Value>(&resync[0].1).unwrap()["p_2_1"], true);

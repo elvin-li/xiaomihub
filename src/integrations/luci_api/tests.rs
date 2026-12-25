@@ -324,9 +324,9 @@ async fn wave2_rejects_bad_mqtt_prefix_socket_path_and_miot_ids() {
 
     // 3. unihome-link rejects uncontained, relative, traversal, non-.sock, and >88-byte socket_path
     let valid_sock = root.join("link.sock").to_string_lossy().into_owned();
-    assert!(self::part_2::valid_unix_socket_path("", &root));
-    assert!(self::part_2::valid_unix_socket_path(&valid_sock, &root));
-    assert!(self::part_2::valid_unix_socket_path("/tmp/xiaomihub/link.sock", &root));
+    assert!(self::valid_unix_socket_path("", &root));
+    assert!(self::valid_unix_socket_path(&valid_sock, &root));
+    assert!(self::valid_unix_socket_path("/tmp/xiaomihub/link.sock", &root));
     let long_sock = format!("/tmp/xiaomihub/{}.sock", "a".repeat(80));
     assert!(long_sock.len() > 88);
     for bad in [
@@ -336,7 +336,7 @@ async fn wave2_rejects_bad_mqtt_prefix_socket_path_and_miot_ids() {
         "/tmp/xiaomihub/not_a_socket",
         long_sock.as_str(),
     ] {
-        assert!(!self::part_2::valid_unix_socket_path(bad, &root), "should reject {bad}");
+        assert!(!self::valid_unix_socket_path(bad, &root), "should reject {bad}");
         let body = serde_json::json!({"enabled": true, "socket_path": bad}).to_string();
         let resp = dispatch_luci_route(
             &hyper::Method::POST, "api/unihome-link", "", false, peer, &hdrs, body.as_bytes(),

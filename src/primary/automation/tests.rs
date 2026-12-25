@@ -338,16 +338,16 @@ fn automation_drop_delta_and_rate_limited_iot_warn() {
 
     let counter = AtomicU64::new(0);
     let mut last = 0u64;
-    assert_eq!(part_1::take_drop_delta(&counter, &mut last), 0);
+    assert_eq!(take_drop_delta(&counter, &mut last), 0);
     counter.store(7, Ordering::Relaxed);
-    assert_eq!(part_1::take_drop_delta(&counter, &mut last), 7);
-    assert_eq!(part_1::take_drop_delta(&counter, &mut last), 0);
+    assert_eq!(take_drop_delta(&counter, &mut last), 7);
+    assert_eq!(take_drop_delta(&counter, &mut last), 0);
 
     let t0 = std::time::Instant::now();
     let mut last_warn = None;
     let mut pending = 0u64;
-    assert_eq!(part_1::should_warn_iot_lag(0, &mut last_warn, &mut pending, t0), None);
-    assert_eq!(part_1::should_warn_iot_lag(3, &mut last_warn, &mut pending, t0), Some(3));
-    assert_eq!(part_1::should_warn_iot_lag(4, &mut last_warn, &mut pending, t0 + Duration::from_secs(1)), None);
-    assert_eq!(part_1::should_warn_iot_lag(5, &mut last_warn, &mut pending, t0 + Duration::from_secs(6)), Some(9));
+    assert_eq!(should_warn_iot_lag(0, &mut last_warn, &mut pending, t0), None);
+    assert_eq!(should_warn_iot_lag(3, &mut last_warn, &mut pending, t0), Some(3));
+    assert_eq!(should_warn_iot_lag(4, &mut last_warn, &mut pending, t0 + Duration::from_secs(1)), None);
+    assert_eq!(should_warn_iot_lag(5, &mut last_warn, &mut pending, t0 + Duration::from_secs(6)), Some(9));
 }
