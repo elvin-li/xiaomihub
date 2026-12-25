@@ -331,7 +331,43 @@ pub async fn run_ble_engine(
                         };
                     if is_mesh_cand {
                         let mac_str = fb_mac_le.as_ref().map(format_mac_le).unwrap_or_default();
-                        if uuid16 == 0xFE95 {
+                        if matches!(uuid16, mesh_core::QINGPING_UUID16 | mesh_core::ATC_PVVX_UUID16 | mesh_core::SWITCHBOT_UUID16) {
+                    let fb_str = fb_mac_le.as_ref().map(format_mac_le).unwrap_or_default();
+                    let decoded = match uuid16 {
+                        mesh_core::QINGPING_UUID16 => mesh_core::decode_qingping(&payload, &fb_str),
+                        mesh_core::ATC_PVVX_UUID16 => mesh_core::decode_atc_pvvx(&payload, &fb_str),
+                        mesh_core::SWITCHBOT_UUID16 => mesh_core::decode_switchbot(Some(&payload), None, &fb_str),
+                        _ => None,
+                    };
+                    if let Some(frame) = decoded {
+                        let topic = format!("local/ble/passive/{}", frame.mac);
+                        if bus.has_subscribers(&topic) {
+                            let mut readings_map = serde_json::Map::with_capacity(frame.readings.len());
+                            for r in &frame.readings {
+                                let jv = match r.value {
+                                    mesh_core::PassiveBleVal::Bool(b) => Value::Bool(b),
+                                    mesh_core::PassiveBleVal::Int(i) => json!(i),
+                                    mesh_core::PassiveBleVal::Float(fv) => json!(fv),
+                                };
+                                readings_map.insert(r.key.to_string(), jv);
+                            }
+                            if let Ok(ev_bytes) = serde_json::to_vec(&json!({
+                                "mac": frame.mac,
+                                "brand": frame.brand,
+                                "model": frame.model,
+                                "protocol": frame.protocol,
+                                "frame_cnt": frame.frame_cnt,
+                                "encrypted": frame.encrypted,
+                                "rssi": rssi,
+                                "readings": Value::Object(readings_map),
+                            })) {
+                                bus.publish(&topic, ev_bytes);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if uuid16 == 0xFE95 {
                             let _ = mtx.try_send(MeshAdvCandidate {
                                 mac: mac_str,
                                 rssi,

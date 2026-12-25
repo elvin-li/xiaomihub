@@ -76,9 +76,10 @@ typedef void (*xh_cb_state_fn)(int32_t state);
         }
         // CoreBluetooth CBUUID.data is big-endian (e.g. FE 95 for 0xFE95)
         uint16_t u16 = ((uint16_t)ub[0] << 8) | (uint16_t)ub[1];
-        // 0xFE95 MiBeacon, 0x1828 Mesh Proxy, 0x1827 Mesh Prov, 0xFCD2 BTHome v2, 0xFDCD Qingping, 0xFD2D Xiaomi Mesh2
+        // 0xFE95 MiBeacon, 0x1828 Mesh Proxy, 0x1827 Mesh Prov, 0xFCD2 BTHome v2, 0xFDCD Qingping, 0x181A ATC/PVVX, 0xFD3D SwitchBot, 0xFD2D Xiaomi Mesh2
         if (u16 != 0xFE95 && u16 != 0x1828 && u16 != 0x1827 &&
-            u16 != 0xFCD2 && u16 != 0xFDCD && u16 != 0xFD2D) {
+            u16 != 0xFCD2 && u16 != 0xFDCD && u16 != 0x181A &&
+            u16 != 0xFD3D && u16 != 0xFD2D) {
             continue;
         }
         NSData *payload = [svcData objectForKey:uuid];
@@ -102,6 +103,8 @@ static NSArray<CBUUID *> *xh_build_service_filter(void) {
             [CBUUID UUIDWithString:@"1827"],
             [CBUUID UUIDWithString:@"FCD2"],
             [CBUUID UUIDWithString:@"FDCD"],
+            [CBUUID UUIDWithString:@"181A"],
+            [CBUUID UUIDWithString:@"FD3D"],
             [CBUUID UUIDWithString:@"FD2D"]
         ];
     }
