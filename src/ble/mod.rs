@@ -22,10 +22,10 @@ use mesh_core::crypto::{Aes128Enc, AesKeyInit};
 use mesh_core::{format_mac_le, u64_to_mac_le};
 use mesh_proxy::{run_mesh_proxy_manager, MeshAdvCandidate, MeshCommandBus, MeshOp};
 use mibeacon::{
-    decode_mibeacon_eid_for_link, decode_mibeacon_eid_to_props, expand_legacy_beaconkey,
-    extract_fe95_dedup_fields, extract_mibeacon_full_counter_ref, mac_le_to_u64,
-    parse_beaconkey_hex, parse_mac_u64, parse_mibeacon_objects_ref, parse_mibeacon_ref,
-    decrypt_mibeacon_ref_with_cipher, MiBeaconReplayWindow,
+    decode_mibeacon_eid_for_link, decode_mibeacon_eid_to_props, decrypt_mibeacon_ref_with_cipher,
+    expand_legacy_beaconkey, extract_fe95_dedup_fields, extract_mibeacon_full_counter_ref,
+    mac_le_to_u64, parse_beaconkey_hex, parse_live_mibeacon_objects_ref, parse_mac_u64,
+    parse_mibeacon_ref, MiBeaconReplayWindow,
 };
 
 #[derive(Debug, Clone)]
@@ -996,8 +996,7 @@ pub async fn run_ble_engine(
                                 }
                                 if let Ok((pt, dec_cnt)) = decrypt_mibeacon_ref_with_cipher(&frame, dev.cipher.as_ref(), &dev.key) {
                                     replay_window.commit(frame.mac_u64, dec_cnt, now_ms, frame.payload);
-                                    let stop_on_zero = !(frame.encrypted && frame.version >= 4);
-                                    let objs = parse_mibeacon_objects_ref(&pt, stop_on_zero);
+                                    let objs = parse_live_mibeacon_objects_ref(&pt);
                                     let mut link_props = Vec::new();
                                     for (eid, edata) in &objs {
                                         if *eid == 0 {

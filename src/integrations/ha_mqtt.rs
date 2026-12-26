@@ -342,6 +342,22 @@ fn build_discovery_messages(
             });
             msgs.push((topic, serde_json::to_vec(&payload).unwrap_or_default()));
         }
+        if has_obs("p_90_10") {
+            let topic = format!(
+                "{}/sensor/{}/action/config",
+                settings.discovery_prefix, dev.node_id
+            );
+            let payload = json!({
+                "name": "Action",
+                "unique_id": format!("{}_action", dev.node_id),
+                "state_topic": state_topic,
+                "availability_topic": avail_topic,
+                "icon": "mdi:gesture-tap-button",
+                "value_template": "{{ value_json.get('p_90_10') }}",
+                "device": dev_block,
+            });
+            msgs.push((topic, serde_json::to_vec(&payload).unwrap_or_default()));
+        }
     } else {
         let topic = format!(
             "{}/switch/{}/switch/config",

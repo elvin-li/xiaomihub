@@ -4,6 +4,10 @@ Starting with **`0.9.14`**, the canonical `xiaomihub` HAOS App and Docker image 
 
 自 **`0.9.14`** 起，主线 `xiaomihub` HAOS 应用与 Docker 镜像已统一切换为 **`native` 默认主分支的单文件 Rust 原生版**；下方 `0.6.4`–`0.2.0` 为历史 Python 容器版记录（归档于 `main` 分支）。
 
+## 0.9.26 - 2026-12-26
+
+- **Zero-Length MiBeacon Button Events, Local Automation Bus & Dynamic HA MQTT Action (`smarthome-core@45264d1e`, `UniHome #140`)**: Synced `mesh-core` / `protocols-core` so zero-length MiBeacon v2–v5 button/event TLVs (`0x560C`–`0x560E` on `linp.sensor_ht.ks2bb`, `0x4A0C`–`0x4A0E`, `0x4E0C`–`0x4E0E`, `0x4A13`, `0x4A1C`/`0x561C`/`0x5661`, etc.) decrypt and map into `(SENSOR_SIID=90, PIID_ACTION=10, "single"|"double"|"long")` on `local/appMsg/notify/iot/<did>` (unlocking local `.jsonz` DAG automation triggers and dynamic HA MQTT `action` sensor discovery) while preserving raw `(0, eid, "00" | hex)` passthrough on UniHome Link and truncating trailing `00 00 00` padding.
+
 ## 0.9.25 - 2026-12-25
 
 - **Security, Link Capacity & Reconnect Hardening (`smarthome-core@1a828a80`)**: Added `verify_peer_cert_uid_strict` and empty-UID CN mismatch warning, bounded TLS chunk reads to `256 KiB`, raised `LINK_BROADCAST_CAP` from `512` to `2048`, added SplitMix64 `±20%` `jitter_ot_backoff`, enforced header-only `X-XH-Geek-Handoff` (removing URL query token fallback), fixed `BoundedDedup` exact-cap eviction with `2x` deque compaction, and consolidated all 17 hard-split Rust fragments.

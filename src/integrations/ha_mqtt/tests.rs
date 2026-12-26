@@ -259,6 +259,23 @@ fn ha_mqtt_capability_driven_ble_and_mesh_discovery() {
     assert_eq!(mesh_msgs.len(), 3);
     assert!(mesh_msgs.iter().any(|(t, _)| t.ends_with("/brightness/config")));
     assert!(mesh_msgs.iter().any(|(t, _)| t.ends_with("/color_temp/config")));
+
+    // BLE HT+button sensor (linp.sensor_ht.ks2bb) dynamically unlocks Action sensor on p_90_10
+    let ks2bb_dev = HaDeviceMeta {
+        did: "blt.3.ks2bb".into(),
+        node_id: anonymize_node_id("blt.3.ks2bb"),
+        name: "Kids Room HT".into(),
+        model: "linp.sensor_ht.ks2bb".into(),
+        proto: "ble",
+        state_topic: "xiaomihub/ble/xh_3/state".into(),
+    };
+    let ks2bb_base = build_discovery_messages(&settings, &ks2bb_dev, None);
+    assert_eq!(ks2bb_base.len(), 4);
+    assert!(!ks2bb_base.iter().any(|(t, _)| t.ends_with("/action/config")));
+    let ks2bb_obs = vec!["p_90_10".to_string()];
+    let ks2bb_with_btn = build_discovery_messages(&settings, &ks2bb_dev, Some(&ks2bb_obs));
+    assert_eq!(ks2bb_with_btn.len(), 5);
+    assert!(ks2bb_with_btn.iter().any(|(t, _)| t.ends_with("/action/config")));
 }
 
 #[test]

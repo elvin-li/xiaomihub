@@ -1,5 +1,5 @@
 name: "XiaomiHub (小米中枢备网关 · 原生 Rust 版)"
-version: "0.9.25"
+version: "0.9.26"
 slug: "xiaomihub"
 description: "Ultra-lean single-binary Rust Xiaomi Central Hub standby, failover & local BLE/Mesh 2.0 gateway (~14 MB RAM, zero Python/qemu-arm, ESP32 proxies, DAG automation, MQTT & UniHome Link) · 原生 Rust 小米中枢备网关"
 url: "https://github.com/elvin-li/xiaomihub"

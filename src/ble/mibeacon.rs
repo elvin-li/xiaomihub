@@ -3,15 +3,30 @@
 use crate::integrations::unihome_link::LinkVal;
 #[cfg(test)]
 use crate::integrations::unihome_link::{
-    PIID_HUMIDITY, PIID_NO_MOTION_SECONDS, PIID_OCCUPANCY, PIID_TEMPERATURE, SENSOR_SIID,
+    PIID_ACTION, PIID_HUMIDITY, PIID_NO_MOTION_SECONDS, PIID_OCCUPANCY, PIID_TEMPERATURE,
+    SENSOR_SIID,
 };
 pub use mesh_core::mibeacon::{
     decrypt_mibeacon_frame, decrypt_mibeacon_ref_with_cipher, expand_legacy_beaconkey,
     extract_fe95_dedup_fields, extract_mibeacon_full_counter_ref, is_mibeacon_event_eid,
-    is_placeholder_beaconkey, is_zero_payload_event_eid, mac_le_to_u64, parse_beaconkey_hex,
-    parse_mac_le, parse_mac_u64, parse_mibeacon, parse_mibeacon_objects, parse_mibeacon_objects_ref,
-    parse_mibeacon_ref, MiBeaconFrame, MiBeaconReplayWindow,
+    is_placeholder_beaconkey, is_valid_empty_mibeacon_eid, is_zero_payload_event_eid,
+    mac_le_to_u64, parse_beaconkey_hex, parse_mac_le, parse_mac_u64, parse_mibeacon,
+    parse_mibeacon_objects, parse_mibeacon_objects_ref, parse_mibeacon_ref, MiBeaconFrame,
+    MiBeaconReplayWindow,
 };
+
+/// Parse TLV objects from decrypted MiBeacon payload, preserving valid zero-length
+/// event/status TLVs across v2–v5 while truncating `00 00 00` zero-padding.
+pub fn parse_live_mibeacon_objects_ref(pt: &[u8]) -> Vec<(u16, &[u8])> {
+    let mut out = Vec::new();
+    for (eid, edata) in parse_mibeacon_objects_ref(pt, false) {
+        if eid == 0 && edata.is_empty() {
+            break;
+        }
+        out.push((eid, edata));
+    }
+    out
+}
 
 /// Map decoded MiBeacon EID TLV objects into `(SENSOR_SIID=90, piid, LinkVal)` tuples
 /// via the unified zero-panic `mesh_core::mibeacon` decoder.
@@ -24,8 +39,9 @@ pub fn decode_mibeacon_eid_to_props(eid: u16, edata: &[u8]) -> Vec<(u32, u32, Li
 
 /// Map a MiBeacon EID TLV object for UniHome Link:
 /// - Known `SENSOR_SIID=90` readings keep their mapped form.
-/// - EIDs with richer UniHome `objects.py` mappings (`0x484F`, `0x4850`, `0x5412`, `0x5413`)
-///   and any EID not handled by `mesh_core` are passed through as raw `(0, eid, hex)`.
+/// - EIDs with richer UniHome `objects.py` mappings (`0x484F`, `0x4850`, `0x5412`, `0x5413`),
+///   zero-payload button/doorbell/reset event EIDs (`is_zero_payload_event_eid`), and any EID not
+///   handled by `mesh_core` are passed through as raw `(0, eid, hex)`.
 /// - Zero-length authenticated event TLVs (button/reset/doorbell) emit `"00"` so UniHome's
 ///   `_decode_siid0` (which requires non-empty bytes) decodes them.
 pub fn decode_mibeacon_eid_for_link(eid: u16, edata: &[u8]) -> Vec<(u32, u32, LinkVal)> {
@@ -39,14 +55,20 @@ pub fn decode_mibeacon_eid_for_link(eid: u16, edata: &[u8]) -> Vec<(u32, u32, Li
             vec![(0, eid as u32, LinkVal::Str(hex::encode(edata)))]
         };
     }
+    if is_zero_payload_event_eid(eid) {
+        let hex_s = if edata.is_empty() {
+            "00".to_string()
+        } else {
+            hex::encode(edata)
+        };
+        return vec![(0, eid as u32, LinkVal::Str(hex_s))];
+    }
     let mapped = decode_mibeacon_eid_to_props(eid, edata);
     if !mapped.is_empty() {
         return mapped;
     }
     if !edata.is_empty() {
         vec![(0, eid as u32, LinkVal::Str(hex::encode(edata)))]
-    } else if is_zero_payload_event_eid(eid) {
-        vec![(0, eid as u32, LinkVal::Str("00".to_string()))]
     } else {
         Vec::new()
     }
@@ -175,5 +197,22 @@ mod tests {
         assert!(!is_mibeacon_event_eid(0x484F));
         assert!(!is_mibeacon_event_eid(0x4C1D));
         assert!(!is_mibeacon_event_eid(0x5C01));
+        assert!(is_valid_empty_mibeacon_eid(0x560C));
+    }
+
+    #[test]
+    fn zero_len_ks2bb_buttons_decode_to_action_props_and_truncate_padding() {
+        for (eid, expected) in [(0x560Cu16, "single"), (0x560D, "double"), (0x560E, "long")] {
+            assert_eq!(
+                decode_mibeacon_eid_to_props(eid, &[]),
+                vec![(SENSOR_SIID, PIID_ACTION, LinkVal::Str(expected.into()))]
+            );
+            assert_eq!(
+                decode_mibeacon_eid_for_link(eid, &[]),
+                vec![(0, eid as u32, LinkVal::Str("00".into()))]
+            );
+        }
+        let padded = [0x0C, 0x56, 0x00, 0x00, 0x00, 0x00, 0x0A, 0x10, 0x01, 0x50];
+        assert_eq!(parse_live_mibeacon_objects_ref(&padded), vec![(0x560C, &[][..])]);
     }
 }
