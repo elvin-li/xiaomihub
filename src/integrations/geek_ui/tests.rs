@@ -505,3 +505,13 @@ async fn wave2_ws_blocks_secondary_auth_and_out_of_range_set_property() {
     let _ = h.await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn extract_query_param_strips_fragment_and_handles_missing() {
+    assert_eq!(
+        extract_query_param("a=1&xh_handoff=tok123#section2", "xh_handoff"),
+        Some("tok123")
+    );
+    assert_eq!(extract_query_param("xh_handoff=#frag", "xh_handoff"), None);
+    assert_eq!(extract_query_param("other=1#xh_handoff=bad", "xh_handoff"), None);
+}

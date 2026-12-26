@@ -786,7 +786,8 @@ fn geek_same_origin_ok(headers: &hyper::HeaderMap, listen_port: u16) -> bool {
 }
 
 fn extract_query_param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
-    for pair in query.split('&') {
+    let q = query.split('#').next().unwrap_or(query);
+    for pair in q.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             if k == name && !v.is_empty() {
                 return Some(v);

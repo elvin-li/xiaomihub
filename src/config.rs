@@ -684,7 +684,7 @@ fn atomic_write_bytes_inner(path: &Path, bytes: &[u8], mode: u32, sync: bool) ->
     Ok(())
 }
 
-fn redact_secret(s: &str) -> &'static str {
+pub(crate) fn redact_secret(s: &str) -> &'static str {
     if s.is_empty() { "" } else { "<redacted>" }
 }
 

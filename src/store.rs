@@ -1,7 +1,7 @@
 //! Bundled SQLite WAL stores matching official Xiaomi Central Hub schemas
 //! (`devInfo.db`, `hot_data_v2.db`, and `offline-keys.json`).
 
-use crate::config::atomic_write_bytes;
+use crate::config::{atomic_write_bytes, redact_secret};
 use anyhow::Result;
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -9,9 +9,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-fn redact_secret(s: &str) -> &'static str {
-    if s.is_empty() { "" } else { "<redacted>" }
-}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
