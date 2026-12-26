@@ -931,7 +931,7 @@ pub fn collect_filesync_snapshot_filtered(
                 overall_err = Some(msg);
                 break;
             }
-            if total_bytes as u64 + meta.len() > MAX_FILESYNC_TOTAL_BYTES as u64 {
+            if (total_bytes as u64).saturating_add(meta.len()) > MAX_FILESYNC_TOTAL_BYTES as u64 {
                 let msg = format!("total fileSync payload exceeds 6 MiB limit at {dir_tag}/{name}");
                 dirs_meta.insert(dir_tag.to_string(), json!({"status": "error", "error": &msg}));
                 overall_err = Some(msg);
@@ -960,7 +960,7 @@ pub fn collect_filesync_snapshot_filtered(
                 overall_err = Some(msg);
                 break;
             }
-            if total_bytes + bytes.len() > MAX_FILESYNC_TOTAL_BYTES {
+            if total_bytes.saturating_add(bytes.len()) > MAX_FILESYNC_TOTAL_BYTES {
                 let msg = "total fileSync payload exceeds 6 MiB limit during read".to_string();
                 dirs_meta.insert(dir_tag.to_string(), json!({"status": "error", "error": &msg}));
                 overall_err = Some(msg);

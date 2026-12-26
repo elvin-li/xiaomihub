@@ -342,8 +342,6 @@ async fn run_ots_session(
                                 return Ok(logged_in);
                             }
                             seq = seq.wrapping_add(1);
-                            logged_in = true;
-                            authed_at.get_or_insert_with(tokio::time::Instant::now);
                             let ms = unix_now_millis();
                             let sync_frame = encode_ots_frame(
                                 seq,
@@ -355,9 +353,7 @@ async fn run_ots_session(
                                 return Ok(logged_in);
                             }
                             seq = seq.wrapping_add(1);
-                            role_state.cloud_connected.store(true, Ordering::Relaxed);
-                            bus.publish("local/ot/cloudStatus", br#"{"status":"cloud_connected"}"#.to_vec());
-                            tracing::info!(host, did, "native ots session authenticated");
+                            tracing::debug!(host, did, "ots challenge verify & sync sent; awaiting server ack");
                         } else if v.get("code").and_then(|x| x.as_i64()) == Some(0)
                             || v.get("status").and_then(|x| x.as_str()) == Some("ok")
                         {
@@ -374,10 +370,14 @@ async fn run_ots_session(
                     }
                 }
                 OTS_MSG_RPC_UP | OTS_MSG_RPC_ACK => {
+                    let was_logged_in = logged_in;
                     logged_in = true;
                     authed_at.get_or_insert_with(tokio::time::Instant::now);
                     rx_app_frames = rx_app_frames.saturating_add(1);
                     role_state.cloud_connected.store(true, Ordering::Relaxed);
+                    if !was_logged_in {
+                        bus.publish("local/ot/cloudStatus", br#"{"status":"cloud_connected"}"#.to_vec());
+                    }
                     if let Ok(v) = serde_json::from_slice::<Value>(&payload) {
                         if let Some(method) = v.get("method").and_then(|x| x.as_str()) {
                             let topic = format!("local/ot/rpcDown/{method}");
