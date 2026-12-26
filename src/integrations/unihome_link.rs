@@ -587,7 +587,7 @@ impl UniHomeLinkHub {
         }
     }
 
-    fn build_sub_snapshot(&self, role_state: &HubRoleState) -> LinkVal {
+    fn snapshot_devices_and_props(&self, role_state: &HubRoleState) -> (bool, Vec<LinkVal>, Vec<LinkVal>) {
         let is_primary = role_state.get() == ROLE_PRIMARY;
         let mut g = self.table.write().unwrap_or_else(|e| e.into_inner());
         for d in &mut g.devices {
@@ -605,12 +605,16 @@ impl UniHomeLinkHub {
                 ]));
             }
         }
+        (is_primary, devs, props)
+    }
+
+    fn build_sub_snapshot(&self, role_state: &HubRoleState) -> LinkVal {
+        let (is_primary, devs, props) = self.snapshot_devices_and_props(role_state);
         let mut map = vec![
             ("bridge_online".to_string(), LinkVal::Bool(true)),
             ("devices".to_string(), LinkVal::List(devs)),
             ("props".to_string(), LinkVal::List(props)),
         ];
-        drop(g);
         let hid = self.hub_identity.read().unwrap_or_else(|e| e.into_inner()).clone();
         let did = hid.did.trim();
         if !did.is_empty() && did != "0" && did != "100000001" {
