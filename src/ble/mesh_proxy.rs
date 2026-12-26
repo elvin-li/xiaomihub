@@ -1105,70 +1105,74 @@ pub async fn run_mesh_proxy_manager(
                                 dev_index.by_did.get(&did),
                                 health_tracker.select_probe_command(&did),
                             ) {
-                                let pdu = encode_xiaomi_get(cmd.siid as u8, cmd.piid as u8);
-                                let _ = seq_store.ensure_headroom_async(4).await;
-                                let mut drop_probe_conn = false;
-                                let sent = if let Some((ref gatt, h_in, _)) = active_conn {
-                                    if let Ok(pks) = build_access_tx_chunks(
-                                        &decoder.keys,
-                                        entry.unicast,
-                                        &pdu,
-                                        &mut seq_store,
-                                        7,
-                                        gatt.mtu as usize,
-                                    ) {
-                                        let gatt_ref = gatt;
-                                        match send_sar_chunks_timed(&pks, PROXY_WRITE_TIMEOUT, |p| async move {
-                                            gatt_ref.write_char(h_in, &p, false).await?;
-                                            tokio::time::sleep(Duration::from_millis(12)).await;
-                                            Ok(())
-                                        })
-                                        .await
-                                        {
-                                            Ok(_) => true,
-                                            Err(e) => {
-                                                tracing::warn!(did = %did, error = %e, "Mesh proxy health probe write failed/timed out; dropping stalled proxy");
-                                                drop_probe_conn = true;
-                                                false
+                                if let (Ok(siid_u8), Ok(piid_u8)) =
+                                    (u8::try_from(cmd.siid), u8::try_from(cmd.piid))
+                                {
+                                    let pdu = encode_xiaomi_get(siid_u8, piid_u8);
+                                    let _ = seq_store.ensure_headroom_async(4).await;
+                                    let mut drop_probe_conn = false;
+                                    let sent = if let Some((ref gatt, h_in, _)) = active_conn {
+                                        if let Ok(pks) = build_access_tx_chunks(
+                                            &decoder.keys,
+                                            entry.unicast,
+                                            &pdu,
+                                            &mut seq_store,
+                                            7,
+                                            gatt.mtu as usize,
+                                        ) {
+                                            let gatt_ref = gatt;
+                                            match send_sar_chunks_timed(&pks, PROXY_WRITE_TIMEOUT, |p| async move {
+                                                gatt_ref.write_char(h_in, &p, false).await?;
+                                                tokio::time::sleep(Duration::from_millis(12)).await;
+                                                Ok(())
+                                            })
+                                            .await
+                                            {
+                                                Ok(_) => true,
+                                                Err(e) => {
+                                                    tracing::warn!(did = %did, error = %e, "Mesh proxy health probe write failed/timed out; dropping stalled proxy");
+                                                    drop_probe_conn = true;
+                                                    false
+                                                }
                                             }
+                                        } else {
+                                            false
                                         }
                                     } else {
                                         false
+                                    };
+                                    if drop_probe_conn {
+                                        drop_active_conn(
+                                            &mut active_conn,
+                                            &ble_stats,
+                                            &mut health_tracker,
+                                            &mut lifeguard,
+                                            &mut active_probe,
+                                        )
+                                        .await;
+                                        if let Some(m) = active_conn_mac.take() {
+                                            record_proxy_connect_failure(&mut proxy_fail_backoff, &m, reconnect_wait, now);
+                                        }
                                     }
-                                } else {
-                                    false
-                                };
-                                if drop_probe_conn {
-                                    drop_active_conn(
-                                        &mut active_conn,
-                                        &ble_stats,
-                                        &mut health_tracker,
-                                        &mut lifeguard,
-                                        &mut active_probe,
-                                    )
-                                    .await;
-                                    if let Some(m) = active_conn_mac.take() {
-                                        record_proxy_connect_failure(&mut proxy_fail_backoff, &m, reconnect_wait, now);
-                                    }
-                                }
-                                last_probe_sent = Some(now);
-                                lifeguard.record_tx_result(
-                                    sent,
-                                    now,
-                                    health_tracker.config.tx_fail_breaker_threshold,
-                                    health_tracker.config.breaker_cooldown_s,
-                                );
-                                if sent {
-                                    if let Some(rec) = health_tracker.records.get_mut(&did) {
-                                        rec.probe_inflight = true;
-                                        active_probe = Some((
-                                            did,
-                                            now,
-                                            rec.generation,
-                                            rec.last_trusted,
-                                            (cmd.siid, cmd.piid),
-                                            cmd.verified,
-                                        ));
+                                    last_probe_sent = Some(now);
+                                    lifeguard.record_tx_result(
+                                        sent,
+                                        now,
+                                        health_tracker.config.tx_fail_breaker_threshold,
+                                        health_tracker.config.breaker_cooldown_s,
+                                    );
+                                    if sent {
+                                        if let Some(rec) = health_tracker.records.get_mut(&did) {
+                                            rec.probe_inflight = true;
+                                            active_probe = Some((
+                                                did,
+                                                now,
+                                                rec.generation,
+                                                rec.last_trusted,
+                                                (cmd.siid, cmd.piid),
+                                                cmd.verified,
+                                            ));
+                                        }
                                     }
                                 }
                             }
