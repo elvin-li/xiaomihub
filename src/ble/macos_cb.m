@@ -51,19 +51,35 @@ typedef void (*xh_cb_state_fn)(int32_t state);
     if (!cb || advertisementData == nil) {
         return;
     }
-    // Fast pointer nil check drops >90% Apple Continuity / manufacturer-only noise frames
+    // Fast pointer nil check drops >90% Apple Continuity / unrelated noise frames
     // without invoking Objective-C isKindOfClass: or enumerator allocations.
     id rawSvc = [advertisementData objectForKey:CBAdvertisementDataServiceDataKey];
+    id rawMfr = [advertisementData objectForKey:CBAdvertisementDataManufacturerDataKey];
+    if (rawSvc == nil && rawMfr == nil) {
+        return;
+    }
+    int32_t rssi = RSSI ? (int32_t)[RSSI intValue] : -75;
+    if (rssi >= 0 || rssi < -127) {
+        rssi = -75;
+    }
+    const char *uuid_utf8 = NULL;
+    if (rawMfr != nil && [rawMfr isKindOfClass:[NSData class]]) {
+        NSData *mfrData = (NSData *)rawMfr;
+        const uint8_t *mb = (const uint8_t *)mfrData.bytes;
+        if (mb != NULL && mfrData.length >= 13 && mb[0] == 0x8F && mb[1] == 0x03) {
+            uint8_t ver = (mb[3] >> 4) & 0x0F;
+            if ((mb[2] & 0x10) != 0 && ver >= 2 && ver <= 5) {
+                uuid_utf8 = peripheral ? [[peripheral.identifier UUIDString] UTF8String] : "";
+                cb(0x038F, mb + 2, (size_t)(mfrData.length - 2), rssi, uuid_utf8 ? uuid_utf8 : "");
+            }
+        }
+    }
     if (rawSvc == nil || ![rawSvc isKindOfClass:[NSDictionary class]]) {
         return;
     }
     NSDictionary<CBUUID *, NSData *> *svcData = (NSDictionary<CBUUID *, NSData *> *)rawSvc;
     if (svcData.count == 0) {
         return;
-    }
-    int32_t rssi = RSSI ? (int32_t)[RSSI intValue] : -75;
-    if (rssi >= 0 || rssi < -127) {
-        rssi = -75;
     }
     for (CBUUID *uuid in svcData) {
         NSData *uuidBytes = uuid.data;
@@ -84,7 +100,10 @@ typedef void (*xh_cb_state_fn)(int32_t state);
         }
         NSData *payload = [svcData objectForKey:uuid];
         if (payload != nil && [payload isKindOfClass:[NSData class]] && payload.length > 0 && payload.bytes != NULL) {
-            cb(u16, (const uint8_t *)payload.bytes, (size_t)payload.length, rssi, "");
+            if (uuid_utf8 == NULL) {
+                uuid_utf8 = peripheral ? [[peripheral.identifier UUIDString] UTF8String] : "";
+            }
+            cb(u16, (const uint8_t *)payload.bytes, (size_t)payload.length, rssi, uuid_utf8 ? uuid_utf8 : "");
         }
     }
 }

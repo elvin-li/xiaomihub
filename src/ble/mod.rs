@@ -928,7 +928,27 @@ pub async fn run_ble_engine(
                         };
                     if is_mesh_cand {
                         let mac_str = fb_mac_le.as_ref().map(format_mac_le).unwrap_or_default();
-                        if matches!(uuid16, mesh_core::QINGPING_UUID16 | mesh_core::ATC_PVVX_UUID16 | mesh_core::SWITCHBOT_UUID16) {
+                        if uuid16 == 0xFE95 {
+                            let _ = mtx.try_send(MeshAdvCandidate {
+                                mac: mac_str,
+                                rssi,
+                                local_name: String::new(),
+                                svc_data_16: vec![(uuid16, payload.clone())],
+                                seen_at: Instant::now(),
+                            });
+                        } else {
+                            let _ = mtx.try_send(MeshAdvCandidate {
+                                mac: mac_str,
+                                rssi,
+                                local_name: String::new(),
+                                svc_data_16: vec![(uuid16, payload)],
+                                seen_at: Instant::now(),
+                            });
+                            continue;
+                        }
+                    }
+                }
+                if matches!(uuid16, mesh_core::QINGPING_UUID16 | mesh_core::ATC_PVVX_UUID16 | mesh_core::SWITCHBOT_UUID16) {
                     let fb_str = fb_mac_le.as_ref().map(format_mac_le).unwrap_or_default();
                     let decoded = match uuid16 {
                         mesh_core::QINGPING_UUID16 => mesh_core::decode_qingping(&payload, &fb_str),
@@ -963,26 +983,6 @@ pub async fn run_ble_engine(
                         }
                     }
                     continue;
-                }
-                if uuid16 == 0xFE95 {
-                            let _ = mtx.try_send(MeshAdvCandidate {
-                                mac: mac_str,
-                                rssi,
-                                local_name: String::new(),
-                                svc_data_16: vec![(uuid16, payload.clone())],
-                                seen_at: Instant::now(),
-                            });
-                        } else {
-                            let _ = mtx.try_send(MeshAdvCandidate {
-                                mac: mac_str,
-                                rssi,
-                                local_name: String::new(),
-                                svc_data_16: vec![(uuid16, payload)],
-                                seen_at: Instant::now(),
-                            });
-                            continue;
-                        }
-                    }
                 }
                 if uuid16 == 0xFE95 {
                     let fb_mac_u64 = fb_mac_le.as_ref().map(mac_le_to_u64).unwrap_or(0);
