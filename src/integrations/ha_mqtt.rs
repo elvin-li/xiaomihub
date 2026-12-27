@@ -886,7 +886,6 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
                             }
                             st_topic_buf.as_str()
                         };
-                        let st_topic_owned = st_topic.to_string();
 
                         let cached_bytes = if let Some(entry) = state_cache.get_mut(did_str) {
                             if entry.contains_key(&prop_key) || entry.len() < 128 {
@@ -931,7 +930,7 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
                         if let Some(st_bytes) = cached_bytes {
                             mqtt_write_timed(
                                 &mut stream,
-                                &encode_mqtt_publish_ex(&st_topic_owned, &st_bytes, 0, None, true)?,
+                                &encode_mqtt_publish_ex(st_topic, &st_bytes, 0, None, true)?,
                             )
                             .await?;
                             ha_stats.published.fetch_add(1, Ordering::Relaxed);

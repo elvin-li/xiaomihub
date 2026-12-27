@@ -287,16 +287,31 @@ impl Default for HaMqttConfig {
     }
 }
 
+fn read_bounded_utf8(path: &Path, max_bytes: usize, label: &str) -> Result<String> {
+    use std::io::Read;
+    let file = fs::File::open(path)
+        .with_context(|| format!("failed to open {label} {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("failed to stat {label} {}", path.display()))?;
+    if meta.len() > max_bytes as u64 {
+        bail!("{label} {} exceeds {} KiB limit", path.display(), max_bytes / 1024);
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    file.take((max_bytes as u64) + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("failed to read {label} {}", path.display()))?;
+    if buf.len() > max_bytes {
+        bail!("{label} {} exceeds {} KiB limit", path.display(), max_bytes / 1024);
+    }
+    String::from_utf8(buf)
+        .with_context(|| format!("{label} {} is not valid UTF-8", path.display()))
+}
+
 impl NativeConfig {
     /// Load configuration from TOML file (up to 512 KiB) and validate guardrails.
     pub fn load(path: &Path) -> Result<Self> {
-        let meta = fs::metadata(path)
-            .with_context(|| format!("failed to stat config {}", path.display()))?;
-        if meta.len() > 512 * 1024 {
-            bail!("config {} exceeds 512 KiB limit", path.display());
-        }
-        let text = fs::read_to_string(path)
-            .with_context(|| format!("failed to read config {}", path.display()))?;
+        let text = read_bounded_utf8(path, 512 * 1024, "config")?;
         let mut cfg: Self = toml::from_str(&text)
             .with_context(|| format!("failed to parse TOML {}", path.display()))?;
         cfg.hydrate_from_legacy_dirs();
@@ -505,13 +520,7 @@ impl NativeConfig {
         if !path.is_file() {
             return Ok(());
         }
-        let meta = fs::metadata(path)
-            .with_context(|| format!("failed to stat HAOS options {}", path.display()))?;
-        if meta.len() > 64 * 1024 {
-            bail!("HAOS options {} exceeds 64 KiB limit", path.display());
-        }
-        let raw = fs::read_to_string(path)
-            .with_context(|| format!("failed to read HAOS options {}", path.display()))?;
+        let raw = read_bounded_utf8(path, 64 * 1024, "HAOS options")?;
         let val: serde_json::Value = serde_json::from_str(&raw)
             .with_context(|| format!("failed to parse HAOS options JSON {}", path.display()))?;
         let Some(obj) = val.as_object() else {
@@ -564,7 +573,7 @@ impl NativeConfig {
             }
         }
         if let Some(p) = obj.get("mqtt_lan_port").and_then(|v| v.as_u64()) {
-            if p <= 65535 {
+            if (1..=65535).contains(&p) {
                 self.ports.central_mqtt_tls = p as u16;
             }
         }

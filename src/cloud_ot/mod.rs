@@ -155,7 +155,7 @@ pub async fn run_cloud_ot(
                     if let Some(otu_addr) = otu_addr {
                         tracing::info!(host = %otu_host, addr = %otu_addr, "falling back to cloud otu UDP :8053");
                         take_rpc_drop_delta("otu_enter", &rpc_drops, &mut last_rpc_drops, true);
-                        if let Err(e) = run_otu_session(
+                        let otu_ok = match run_otu_session(
                             otu_addr,
                             did_num,
                             &psk_bytes,
@@ -172,11 +172,18 @@ pub async fn run_cloud_ot(
                         )
                         .await
                         {
-                            tracing::debug!(error = %e, "otu UDP :8053 fallback ended");
-                        }
+                            Ok(()) => true,
+                            Err(e) => {
+                                tracing::debug!(error = %e, "otu UDP :8053 fallback ended");
+                                false
+                            }
+                        };
                         take_rpc_drop_delta("otu_exit", &rpc_drops, &mut last_rpc_drops, true);
                         role_state.cloud_connected.store(false, Ordering::Relaxed);
-                        ots_consec_fails = 0;
+                        if otu_ok {
+                            ots_consec_fails = 0;
+                            backoff = Duration::from_secs(2);
+                        }
                     }
                 }
             }
@@ -233,6 +240,32 @@ async fn ots_write_timed(
             Ok(true)
         }
     }
+}
+
+#[inline]
+fn is_ots_session_stable(
+    logged_in: bool,
+    rx_app_frames: u64,
+    authed_at: Option<tokio::time::Instant>,
+) -> bool {
+    logged_in
+        && (rx_app_frames > 0
+            || authed_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(30)))
+}
+
+async fn send_ots_sync_timed(
+    sess: &mut PskSession<TcpStream>,
+    seq: &mut u16,
+    cancel: &CancellationToken,
+) -> Result<bool> {
+    let ms = unix_now_millis();
+    let sync_frame = encode_ots_frame(*seq, OTS_MSG_SYNC, &encode_ots_sync_payload(ms))?;
+    if !ots_write_timed(sess, &sync_frame, cancel).await? {
+        let _ = tokio::time::timeout(Duration::from_millis(500), sess.close()).await;
+        return Ok(false);
+    }
+    *seq = seq.wrapping_add(1);
+    Ok(true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -314,17 +347,9 @@ async fn run_ots_session(
                             authed_at.get_or_insert_with(tokio::time::Instant::now);
                             role_state.cloud_connected.store(true, Ordering::Relaxed);
                             bus.publish("local/ot/cloudStatus", br#"{"status":"cloud_connected"}"#.to_vec());
-                            let ms = unix_now_millis();
-                            let sync_frame = encode_ots_frame(
-                                seq,
-                                OTS_MSG_SYNC,
-                                &encode_ots_sync_payload(ms),
-                            )?;
-                            if !ots_write_timed(&mut sess, &sync_frame, &cancel).await? {
-                                let _ = tokio::time::timeout(Duration::from_millis(500), sess.close()).await;
-                                return Ok(logged_in);
+                            if !send_ots_sync_timed(&mut sess, &mut seq, &cancel).await? {
+                                return Ok(is_ots_session_stable(logged_in, rx_app_frames, authed_at));
                             }
-                            seq = seq.wrapping_add(1);
                             tracing::info!(host, did, "native ots TLS-PSK session online");
                         } else {
                             bail!("ots TLS-PSK login rejected with status byte 0x{:02x}", payload[0]);
@@ -339,20 +364,12 @@ async fn run_ots_session(
                             let verify_frame = encode_ots_frame(seq, OTS_MSG_LOGIN, &verify)?;
                             if !ots_write_timed(&mut sess, &verify_frame, &cancel).await? {
                                 let _ = tokio::time::timeout(Duration::from_millis(500), sess.close()).await;
-                                return Ok(logged_in);
+                                return Ok(is_ots_session_stable(logged_in, rx_app_frames, authed_at));
                             }
                             seq = seq.wrapping_add(1);
-                            let ms = unix_now_millis();
-                            let sync_frame = encode_ots_frame(
-                                seq,
-                                OTS_MSG_SYNC,
-                                &encode_ots_sync_payload(ms),
-                            )?;
-                            if !ots_write_timed(&mut sess, &sync_frame, &cancel).await? {
-                                let _ = tokio::time::timeout(Duration::from_millis(500), sess.close()).await;
-                                return Ok(logged_in);
+                            if !send_ots_sync_timed(&mut sess, &mut seq, &cancel).await? {
+                                return Ok(is_ots_session_stable(logged_in, rx_app_frames, authed_at));
                             }
-                            seq = seq.wrapping_add(1);
                             tracing::debug!(host, did, "ots challenge verify & sync sent; awaiting server ack");
                         } else if v.get("code").and_then(|x| x.as_i64()) == Some(0)
                             || v.get("status").and_then(|x| x.as_str()) == Some("ok")
@@ -399,7 +416,7 @@ async fn run_ots_session(
                             let ack_frame = encode_ots_frame(pkt_seq, OTS_MSG_RPC_ACK, &ack)?;
                             if !ots_write_timed(&mut sess, &ack_frame, &cancel).await? {
                                 let _ = tokio::time::timeout(Duration::from_millis(500), sess.close()).await;
-                                return Ok(logged_in);
+                                return Ok(is_ots_session_stable(logged_in, rx_app_frames, authed_at));
                             }
                         } else {
                             bus.publish("local/ot/rpcAck", payload.clone());
@@ -425,9 +442,7 @@ async fn run_ots_session(
         if rx_buf.is_empty() && rx_buf.capacity() > 32768 {
             rx_buf.shrink_to(8192);
         }
-        let session_stable = logged_in
-            && (rx_app_frames > 0
-                || authed_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(30)));
+        let session_stable = is_ots_session_stable(logged_in, rx_app_frames, authed_at);
 
         tokio::select! {
             _ = cancel.cancelled() => {
@@ -458,12 +473,16 @@ async fn run_ots_session(
             }
             Some(up) = up_rx.recv() => {
                 take_rpc_drop_delta("ots_recv", rpc_drops, last_rpc_drops, true);
-                if logged_in && !up.topic.starts_with("local/ot/cloudStatus") && !up.topic.starts_with("local/ot/rpcDown") {
+                if logged_in
+                    && !up.topic.starts_with("local/ot/cloudStatus")
+                    && !up.topic.starts_with("local/ot/rpcDown")
+                    && !up.topic.starts_with("local/ot/rpcAck")
+                {
                     match encode_ots_frame(seq, OTS_MSG_RPC_UP, &up.payload) {
                         Ok(frame) => {
                             if !ots_write_timed(&mut sess, &frame, &cancel).await? {
                                 let _ = tokio::time::timeout(Duration::from_millis(500), sess.close()).await;
-                                return Ok(logged_in);
+                                return Ok(is_ots_session_stable(logged_in, rx_app_frames, authed_at));
                             }
                             seq = seq.wrapping_add(1);
                         }
@@ -479,7 +498,7 @@ async fn run_ots_session(
                     let kplv_frame = encode_ots_frame(seq, OTS_MSG_KPLV, &[])?;
                     if !ots_write_timed(&mut sess, &kplv_frame, &cancel).await? {
                         let _ = tokio::time::timeout(Duration::from_millis(500), sess.close()).await;
-                        return Ok(logged_in);
+                        return Ok(is_ots_session_stable(logged_in, rx_app_frames, authed_at));
                     }
                     seq = seq.wrapping_add(1);
                 }
@@ -603,7 +622,10 @@ pub async fn run_otu_session(
                 sock.send(&pkt).await?;
             }
             Some(up) = up_rx.recv() => {
-                if !up.topic.starts_with("local/ot/cloudStatus") && !up.topic.starts_with("local/ot/rpcDown") {
+                if !up.topic.starts_with("local/ot/cloudStatus")
+                    && !up.topic.starts_with("local/ot/rpcDown")
+                    && !up.topic.starts_with("local/ot/rpcAck")
+                {
                     let stamp = base_stamp.wrapping_add(probe_at.elapsed().as_secs() as u32);
                     if let Ok(pkt) = encode_miio_udp_packet(did32, stamp, &tok_key, &up.payload) {
                         let _ = sock.send(&pkt).await;
@@ -684,7 +706,10 @@ async fn serve_lan_miio_sock(
     cancel: CancellationToken,
 ) -> Result<()> {
     let mut buf = [0u8; 2048];
-    let did32 = did as u32;
+    let did32 = u32::try_from(did).unwrap_or_else(|_| {
+        tracing::warn!(did, "64-bit LAN miIO DID exceeds 32-bit UDP header; clamping header DID to u32::MAX");
+        u32::MAX
+    });
     let mut replay_guard = UdpReplayGuard::new(MAX_UDP_STAMP_SKEW_SECS, MAX_REPLAY_ENTRIES);
 
     loop {

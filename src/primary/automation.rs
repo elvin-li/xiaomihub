@@ -102,6 +102,7 @@ pub struct AutomationEngine {
     snapshot: RwLock<Arc<AutomationSnapshot>>,
     pub bool_states: RwLock<HashMap<String, HashMap<String, bool>>>,
     pending_timers: RwLock<Vec<PendingTimer>>,
+    timer_persist_mu: std::sync::Mutex<()>,
     store: Option<Arc<HubStore>>,
     timer_seq: std::sync::atomic::AtomicU64,
 }
@@ -337,6 +338,7 @@ impl AutomationEngine {
             snapshot: RwLock::new(Arc::new(AutomationSnapshot::from_graphs(graphs))),
             bool_states: RwLock::new(HashMap::new()),
             pending_timers: RwLock::new(Vec::new()),
+            timer_persist_mu: std::sync::Mutex::new(()),
             store,
             timer_seq: std::sync::atomic::AtomicU64::new(1),
         }
@@ -417,6 +419,7 @@ impl AutomationEngine {
 
     /// Cancel every pending `delay` / `duration` timer (called on role abdication or exit).
     pub fn cancel_all_timers(&self) {
+        let _pg = self.timer_persist_mu.lock().unwrap_or_else(|e| e.into_inner());
         self.pending_timers.write().unwrap_or_else(|e| e.into_inner()).clear();
         if let Some(ref st) = self.store {
             let _ = st.clear_automation_timers();
@@ -438,21 +441,24 @@ impl AutomationEngine {
         }
         let n = next.len();
         let new_snap = Arc::new(AutomationSnapshot::from_graphs(next));
-        let mut removed_keys = Vec::new();
         {
-            let mut timers = self.pending_timers.write().unwrap_or_else(|e| e.into_inner());
-            timers.retain_mut(|t| {
-                if Self::rebind_timer_edges(&new_snap, t) {
-                    true
-                } else {
-                    removed_keys.push(t.timer_key.clone());
-                    false
+            let _pg = self.timer_persist_mu.lock().unwrap_or_else(|e| e.into_inner());
+            let mut removed_keys = Vec::new();
+            {
+                let mut timers = self.pending_timers.write().unwrap_or_else(|e| e.into_inner());
+                timers.retain_mut(|t| {
+                    if Self::rebind_timer_edges(&new_snap, t) {
+                        true
+                    } else {
+                        removed_keys.push(t.timer_key.clone());
+                        false
+                    }
+                });
+            }
+            if let Some(ref st) = self.store {
+                if !removed_keys.is_empty() {
+                    let _ = st.delete_automation_timers(&removed_keys);
                 }
-            });
-        }
-        if let Some(ref st) = self.store {
-            if !removed_keys.is_empty() {
-                let _ = st.delete_automation_timers(&removed_keys);
             }
         }
         *self.snapshot.write().unwrap_or_else(|e| e.into_inner()) = new_snap;
@@ -462,29 +468,44 @@ impl AutomationEngine {
 
     /// Evaluate all armed timers whose deadline `fire_at <= now_unix_secs` and return triggered RPC payloads.
     pub fn poll_due(&self, now_unix_secs: i64) -> Vec<(String, Value)> {
+        if !self
+            .pending_timers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|t| t.fire_at <= now_unix_secs)
+        {
+            return Vec::new();
+        }
         let due: Vec<PendingTimer> = {
-            let mut timers = self.pending_timers.write().unwrap_or_else(|e| e.into_inner());
-            if timers.is_empty() {
-                return Vec::new();
-            }
-            let mut ready = Vec::new();
-            let mut rest = Vec::new();
-            for t in timers.drain(..) {
-                if t.fire_at <= now_unix_secs {
-                    ready.push(t);
-                } else {
-                    rest.push(t);
+            let _pg = self.timer_persist_mu.lock().unwrap_or_else(|e| e.into_inner());
+            let ready: Vec<PendingTimer> = {
+                let mut timers = self.pending_timers.write().unwrap_or_else(|e| e.into_inner());
+                if !timers.iter().any(|t| t.fire_at <= now_unix_secs) {
+                    return Vec::new();
+                }
+                let mut ready = Vec::new();
+                let mut rest = Vec::with_capacity(timers.len());
+                for t in timers.drain(..) {
+                    if t.fire_at <= now_unix_secs {
+                        ready.push(t);
+                    } else {
+                        rest.push(t);
+                    }
+                }
+                *timers = rest;
+                ready
+            };
+            if let Some(ref st) = self.store {
+                if !ready.is_empty() {
+                    let fired_keys: Vec<String> = ready.iter().map(|t| t.timer_key.clone()).collect();
+                    let _ = st.delete_automation_timers(&fired_keys);
                 }
             }
-            *timers = rest;
             ready
         };
         if due.is_empty() {
             return Vec::new();
-        }
-        if let Some(ref st) = self.store {
-            let fired_keys: Vec<String> = due.iter().map(|t| t.timer_key.clone()).collect();
-            let _ = st.delete_automation_timers(&fired_keys);
         }
         let snap = Arc::clone(&self.snapshot.read().unwrap_or_else(|e| e.into_inner()));
         let mut actions = Vec::new();
@@ -642,15 +663,18 @@ impl AutomationEngine {
             "duration" => {
                 let active = val.as_bool().unwrap_or_else(|| val.as_i64().unwrap_or(0) != 0);
                 if !active {
-                    let mut timers = self.pending_timers.write().unwrap_or_else(|e| e.into_inner());
+                    let _pg = self.timer_persist_mu.lock().unwrap_or_else(|e| e.into_inner());
                     let mut removed = Vec::new();
-                    timers.retain(|t| {
-                        let drop_it = t.graph_id == graph_id && t.node_id == node.id && t.kind == "duration";
-                        if drop_it {
-                            removed.push(t.timer_key.clone());
-                        }
-                        !drop_it
-                    });
+                    {
+                        let mut timers = self.pending_timers.write().unwrap_or_else(|e| e.into_inner());
+                        timers.retain(|t| {
+                            let drop_it = t.graph_id == graph_id && t.node_id == node.id && t.kind == "duration";
+                            if drop_it {
+                                removed.push(t.timer_key.clone());
+                            }
+                            !drop_it
+                        });
+                    }
                     if let Some(ref st) = self.store {
                         if !removed.is_empty() {
                             let _ = st.delete_automation_timers(&removed);
@@ -663,31 +687,38 @@ impl AutomationEngine {
                             self.propagate(ig, next_e, val.clone(), now_unix_secs, actions, depth + 1, steps, visiting);
                         }
                     } else if !cn.next_edges.is_empty() {
-                        let mut timers = self.pending_timers.write().unwrap_or_else(|e| e.into_inner());
-                        let already_armed = timers
-                            .iter()
-                            .any(|t| t.graph_id == graph_id && t.node_id == node.id && t.kind == "duration");
-                        if !already_armed {
-                            if timers.len() >= MAX_PENDING_TIMERS {
-                                tracing::warn!(limit = MAX_PENDING_TIMERS, "pending_timers cap reached; dropping duration timer");
-                            } else {
-                                let tkey = format!("dur:{}:{}:{}", graph_id, node.id, now_unix_secs);
-                                let entry = PendingTimer {
-                                    timer_key: tkey.clone(),
-                                    fire_at: now_unix_secs.saturating_add(wait_s),
-                                    graph_id: graph_id.to_string(),
-                                    node_id: node.id.clone(),
-                                    kind: "duration".to_string(),
-                                    out_edges: cn.next_edges.clone(),
-                                    val,
-                                };
-                                if let Some(ref st) = self.store {
-                                    if let Ok(raw) = serde_json::to_string(&entry) {
-                                        let _ = st.upsert_automation_timer(&tkey, entry.fire_at, &raw);
+                        let _pg = self.timer_persist_mu.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut to_persist = None;
+                        {
+                            let mut timers = self.pending_timers.write().unwrap_or_else(|e| e.into_inner());
+                            let already_armed = timers
+                                .iter()
+                                .any(|t| t.graph_id == graph_id && t.node_id == node.id && t.kind == "duration");
+                            if !already_armed {
+                                if timers.len() >= MAX_PENDING_TIMERS {
+                                    tracing::warn!(limit = MAX_PENDING_TIMERS, "pending_timers cap reached; dropping duration timer");
+                                } else {
+                                    let tkey = format!("dur:{}:{}:{}", graph_id, node.id, now_unix_secs);
+                                    let entry = PendingTimer {
+                                        timer_key: tkey.clone(),
+                                        fire_at: now_unix_secs.saturating_add(wait_s),
+                                        graph_id: graph_id.to_string(),
+                                        node_id: node.id.clone(),
+                                        kind: "duration".to_string(),
+                                        out_edges: cn.next_edges.clone(),
+                                        val,
+                                    };
+                                    if self.store.is_some() {
+                                        if let Ok(raw) = serde_json::to_string(&entry) {
+                                            to_persist = Some((tkey, entry.fire_at, raw));
+                                        }
                                     }
+                                    timers.push(entry);
                                 }
-                                timers.push(entry);
                             }
+                        }
+                        if let (Some(ref st), Some((tkey, fire_at, raw))) = (&self.store, to_persist) {
+                            let _ = st.upsert_automation_timer(&tkey, fire_at, &raw);
                         }
                     }
                 }
@@ -699,27 +730,34 @@ impl AutomationEngine {
                         self.propagate(ig, next_e, val.clone(), now_unix_secs, actions, depth + 1, steps, visiting);
                     }
                 } else if !cn.next_edges.is_empty() {
-                    let mut timers = self.pending_timers.write().unwrap_or_else(|e| e.into_inner());
-                    if timers.len() >= MAX_PENDING_TIMERS {
-                        tracing::warn!(limit = MAX_PENDING_TIMERS, "pending_timers cap reached; dropping delay timer");
-                    } else {
-                        let seq = self.timer_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let tkey = format!("dly:{}:{}:{}:{}", graph_id, node.id, now_unix_secs, seq);
-                        let entry = PendingTimer {
-                            timer_key: tkey.clone(),
-                            fire_at: now_unix_secs.saturating_add(wait_s),
-                            graph_id: graph_id.to_string(),
-                            node_id: node.id.clone(),
-                            kind: "delay".to_string(),
-                            out_edges: cn.next_edges.clone(),
-                            val,
-                        };
-                        if let Some(ref st) = self.store {
-                            if let Ok(raw) = serde_json::to_string(&entry) {
-                                let _ = st.upsert_automation_timer(&tkey, entry.fire_at, &raw);
+                    let _pg = self.timer_persist_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut to_persist = None;
+                    {
+                        let mut timers = self.pending_timers.write().unwrap_or_else(|e| e.into_inner());
+                        if timers.len() >= MAX_PENDING_TIMERS {
+                            tracing::warn!(limit = MAX_PENDING_TIMERS, "pending_timers cap reached; dropping delay timer");
+                        } else {
+                            let seq = self.timer_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let tkey = format!("dly:{}:{}:{}:{}", graph_id, node.id, now_unix_secs, seq);
+                            let entry = PendingTimer {
+                                timer_key: tkey.clone(),
+                                fire_at: now_unix_secs.saturating_add(wait_s),
+                                graph_id: graph_id.to_string(),
+                                node_id: node.id.clone(),
+                                kind: "delay".to_string(),
+                                out_edges: cn.next_edges.clone(),
+                                val,
+                            };
+                            if self.store.is_some() {
+                                if let Ok(raw) = serde_json::to_string(&entry) {
+                                    to_persist = Some((tkey, entry.fire_at, raw));
+                                }
                             }
+                            timers.push(entry);
                         }
-                        timers.push(entry);
+                    }
+                    if let (Some(ref st), Some((tkey, fire_at, raw))) = (&self.store, to_persist) {
+                        let _ = st.upsert_automation_timer(&tkey, fire_at, &raw);
                     }
                 }
             }

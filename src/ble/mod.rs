@@ -582,7 +582,7 @@ fn load_ble_gateway_mesh_settings(data_dir: &std::path::Path) -> MeshGatewaySett
     if let Ok(raw) = std::fs::read_to_string(data_dir.join("local/ble-gateway.json")) {
         if let Ok(v) = serde_json::from_str::<Value>(&raw) {
             if let Some(n) = v.get("mesh_proxy_rssi_min").and_then(|x| x.as_i64()) {
-                s.rssi_min = n as i32;
+                s.rssi_min = n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
             }
             if let Some(n) = v.get("mesh_reconnect_s").and_then(|x| x.as_u64()) {
                 s.reconn_s = n;
@@ -1074,19 +1074,34 @@ pub async fn run_ble_engine(
                     let _ = rep.send(br#"{"code":-4003,"message":"ERR_READONLY"}"#.to_vec());
                 } else if let Ok(v) = serde_json::from_slice::<Value>(&req) {
                     let did = v.get("did").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                    let siid = v.get("siid").and_then(|x| x.as_u64()).unwrap_or(2) as u8;
-                    if let Some(aiid) = v.get("aiid").and_then(|x| x.as_u64()) {
+                    let siid_opt = match v.get("siid").filter(|x| !x.is_null()) {
+                        None => Some(2u8),
+                        Some(x) => x.as_u64().and_then(|n| u8::try_from(n).ok()).filter(|&n| n >= 1),
+                    };
+                    let Some(siid) = siid_opt else {
+                        let _ = rep.send(br#"{"code":-4004,"message":"siid/piid/aiid out of u8 range"}"#.to_vec());
+                        continue;
+                    };
+                    if let Some(raw_aiid) = v.get("aiid").filter(|x| !x.is_null()) {
+                        let Some(aiid) = raw_aiid.as_u64().and_then(|n| u8::try_from(n).ok()).filter(|&n| n >= 1) else {
+                            let _ = rep.send(br#"{"code":-4004,"message":"siid/piid/aiid out of u8 range"}"#.to_vec());
+                            continue;
+                        };
                         let ins = v.get("in").and_then(|x| x.as_array()).cloned().unwrap_or_default();
-                        match mesh_cmd_bus.dispatch(MeshOp::Action { did, siid, aiid: aiid as u8, in_params: ins }).await {
+                        match mesh_cmd_bus.dispatch(MeshOp::Action { did, siid, aiid, in_params: ins }).await {
                             Ok(()) => { let _ = rep.send(br#"{"code":0,"message":"ok"}"#.to_vec()); }
                             Err(e) => { let _ = rep.send(json!({"code":-4001,"message":e.to_string()}).to_string().into_bytes()); }
                         }
-                    } else if let Some(piid) = v.get("piid").and_then(|x| x.as_u64()) {
+                    } else if let Some(raw_piid) = v.get("piid").filter(|x| !x.is_null()) {
+                        let Some(piid) = raw_piid.as_u64().and_then(|n| u8::try_from(n).ok()).filter(|&n| n >= 1) else {
+                            let _ = rep.send(br#"{"code":-4004,"message":"siid/piid/aiid out of u8 range"}"#.to_vec());
+                            continue;
+                        };
                         let val = v.get("value").cloned().unwrap_or(Value::Null);
                         let op = if val.is_null() {
-                            MeshOp::Get { did, siid, piid: piid as u8 }
+                            MeshOp::Get { did, siid, piid }
                         } else {
-                            MeshOp::Set { did, siid, piid: piid as u8, value: val, ack: true }
+                            MeshOp::Set { did, siid, piid, value: val, ack: true }
                         };
                         match mesh_cmd_bus.dispatch(op).await {
                             Ok(()) => { let _ = rep.send(br#"{"code":0,"message":"ok"}"#.to_vec()); }

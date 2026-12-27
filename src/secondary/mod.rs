@@ -1248,10 +1248,42 @@ pub async fn run_secondary_hub(
     peers: Arc<PeerDiscoveryStore>,
     cancel: CancellationToken,
 ) -> Result<()> {
+    struct CentralRpcGuard<'a>(&'a MipsBus);
+    impl Drop for CentralRpcGuard<'_> {
+        fn drop(&mut self) {
+            self.0.unregister_rpc("local/central/getServiceStatus");
+            self.0.unregister_rpc("local/central/getServiceReady");
+            self.0.unregister_rpc("local/central/getRole");
+            self.0.unregister_rpc("local/central/getMasterInfo");
+        }
+    }
+    struct RpcTaskGuard {
+        tok: CancellationToken,
+        handle: Option<tokio::task::JoinHandle<()>>,
+    }
+    impl RpcTaskGuard {
+        async fn shutdown(&mut self, grace: Duration) {
+            if let Some(jh) = self.handle.take() {
+                stop_task_grace(self.tok.clone(), jh, grace).await;
+            } else {
+                self.tok.cancel();
+            }
+        }
+    }
+    impl Drop for RpcTaskGuard {
+        fn drop(&mut self) {
+            self.tok.cancel();
+            if let Some(h) = self.handle.take() {
+                h.abort();
+            }
+        }
+    }
+
     let mut rpc_status = bus.register_rpc("local/central/getServiceStatus");
     let mut rpc_ready = bus.register_rpc("local/central/getServiceReady");
     let mut rpc_role = bus.register_rpc("local/central/getRole");
     let mut rpc_master = bus.register_rpc("local/central/getMasterInfo");
+    let _rpc_cleanup = CentralRpcGuard(&bus);
 
     let (
         did,
@@ -1312,34 +1344,37 @@ pub async fn run_secondary_hub(
     let role_rpc = Arc::clone(&role_state);
     let rpc_tok = cancel.child_token();
     let rpc_tok_c = rpc_tok.clone();
-    let mut rpc_task = Some(tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = rpc_tok_c.cancelled() => break,
-                Some((_req, rep)) = rpc_status.recv() => {
-                    let _ = rep.send(br#"{"version":"v1.1.1","resourceSynced":true}"#.to_vec());
-                }
-                Some((_req, rep)) = rpc_ready.recv() => {
-                    let _ = rep.send(br#"{"result":true}"#.to_vec());
-                }
-                Some((_req, rep)) = rpc_role.recv() => {
-                    let r = role_rpc.get();
-                    let _ = rep.send(format!(r#"{{"result":{r}}}"#).into_bytes());
-                }
-                Some((_req, rep)) = rpc_master.recv() => {
-                    let md = role_rpc.master_did.read().unwrap_or_else(|e| e.into_inner()).clone();
-                    let _ = rep.send(serde_json::to_vec(&serde_json::json!({"did": md})).unwrap_or_default());
+    let mut rpc_task = RpcTaskGuard {
+        tok: rpc_tok,
+        handle: Some(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = rpc_tok_c.cancelled() => break,
+                    Some((_req, rep)) = rpc_status.recv() => {
+                        let _ = rep.send(br#"{"version":"v1.1.1","resourceSynced":true}"#.to_vec());
+                    }
+                    Some((_req, rep)) = rpc_ready.recv() => {
+                        let _ = rep.send(br#"{"result":true}"#.to_vec());
+                    }
+                    Some((_req, rep)) = rpc_role.recv() => {
+                        let r = role_rpc.get();
+                        let _ = rep.send(format!(r#"{{"result":{r}}}"#).into_bytes());
+                    }
+                    Some((_req, rep)) = rpc_master.recv() => {
+                        let md = role_rpc.master_did.read().unwrap_or_else(|e| e.into_inner()).clone();
+                        let _ = rep.send(serde_json::to_vec(&serde_json::json!({"did": md})).unwrap_or_default());
+                    }
                 }
             }
-        }
-    }));
+        })),
+    };
 
     // Failover retry threshold
     let retry_delay = Duration::from_secs(if failover_secs <= 5 { 1 } else { 5 });
     let threshold = if failover_secs <= 5 {
         2
     } else {
-        ((failover_secs / 5) as u32).max(2)
+        u32::try_from(failover_secs / 5).unwrap_or(u32::MAX).max(2)
     };
     let mut tracker = FailoverTracker::new(threshold);
     let mut unhealthy_since: Option<Instant> = None;
@@ -1538,13 +1573,7 @@ pub async fn run_secondary_hub(
         }
     }
 
-    if let Some(jh) = rpc_task.take() {
-        stop_task_grace(rpc_tok, jh, Duration::from_millis(300)).await;
-    }
-    bus.unregister_rpc("local/central/getServiceStatus");
-    bus.unregister_rpc("local/central/getServiceReady");
-    bus.unregister_rpc("local/central/getRole");
-    bus.unregister_rpc("local/central/getMasterInfo");
+    rpc_task.shutdown(Duration::from_millis(300)).await;
     Ok(())
 }
 
@@ -1569,11 +1598,11 @@ fn merge_patch_into(dst: &mut TablePatch, incoming: TablePatch) {
         return;
     }
     if let Some(chgs) = incoming.change {
+        if let Some(ref mut dst_del) = dst.delete {
+            dst_del.retain(|dk| !chgs.contains_key(dk));
+        }
         let dst_chg = dst.change.get_or_insert_with(BTreeMap::new);
         for (k, v) in chgs {
-            if let Some(ref mut dst_del) = dst.delete {
-                dst_del.retain(|dk| dk != &k);
-            }
             dst_chg.insert(k, v);
         }
     }
@@ -1583,10 +1612,10 @@ fn merge_patch_into(dst: &mut TablePatch, incoming: TablePatch) {
             if let Some(ref mut dst_chg) = dst.change {
                 dst_chg.remove(&k);
             }
-            if !dst_del.iter().any(|dk| dk == &k) {
-                dst_del.push(k);
-            }
+            dst_del.push(k);
         }
+        dst_del.sort_unstable();
+        dst_del.dedup();
     }
 }
 

@@ -130,7 +130,7 @@ fn deserialize_bool_or_int<'de, D: serde::Deserializer<'de>>(d: D) -> std::resul
 fn deserialize_u32_or_str<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u32, D::Error> {
     let v = serde_json::Value::deserialize(d)?;
     Ok(match v {
-        serde_json::Value::Number(n) => n.as_u64().unwrap_or(0) as u32,
+        serde_json::Value::Number(n) => n.as_u64().and_then(|v| u32::try_from(v).ok()).unwrap_or(0),
         serde_json::Value::String(s) => s.trim().parse().unwrap_or(0),
         _ => 0,
     })
@@ -411,8 +411,9 @@ impl HubStore {
                     ops += tx.execute(&format!(r#"DELETE FROM "{tbl}""#), [])?;
                 }
             } else if clear_all {
-                let target = patch.change.as_ref().cloned().unwrap_or_default();
-                ops += diff_replace_table(&tx, tbl, &target)?;
+                static EMPTY_MAP: BTreeMap<String, String> = BTreeMap::new();
+                let target = patch.change.as_ref().unwrap_or(&EMPTY_MAP);
+                ops += diff_replace_table(&tx, tbl, target)?;
             } else {
                 if let Some(ref chgs) = patch.change {
                     let mut stmt = tx.prepare_cached(&format!(
@@ -667,25 +668,37 @@ fn diff_replace_table(
         }
         return Ok(ops);
     }
-    let has_deletes = existing.keys().any(|k| !desired.contains_key(k));
-    if has_deletes {
-        let mut del_stmt = tx.prepare_cached(&format!(r#"DELETE FROM "{tbl}" WHERE key = ?1"#))?;
+    {
+        let mut del_stmt = None;
         for k in existing.keys() {
             if !desired.contains_key(k) {
-                ops += del_stmt.execute(params![k])?;
+                let stmt = match del_stmt {
+                    Some(ref mut s) => s,
+                    None => {
+                        del_stmt = Some(tx.prepare_cached(&format!(r#"DELETE FROM "{tbl}" WHERE key = ?1"#))?);
+                        del_stmt.as_mut().unwrap()
+                    }
+                };
+                ops += stmt.execute(params![k])?;
             }
         }
     }
-    let has_upserts = desired.iter().any(|(k, v)| existing.get(k) != Some(v));
-    if has_upserts {
-        let mut up_stmt = tx.prepare_cached(&format!(
-            r#"INSERT INTO "{tbl}"(key, value) VALUES (?1, ?2)
-               ON CONFLICT(key) DO UPDATE SET value=excluded.value
-               WHERE "{tbl}".value IS NOT excluded.value"#
-        ))?;
+    {
+        let mut up_stmt = None;
         for (k, v) in desired {
             if existing.get(k) != Some(v) {
-                ops += up_stmt.execute(params![k, v])?;
+                let stmt = match up_stmt {
+                    Some(ref mut s) => s,
+                    None => {
+                        up_stmt = Some(tx.prepare_cached(&format!(
+                            r#"INSERT INTO "{tbl}"(key, value) VALUES (?1, ?2)
+                               ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                               WHERE "{tbl}".value IS NOT excluded.value"#
+                        ))?);
+                        up_stmt.as_mut().unwrap()
+                    }
+                };
+                ops += stmt.execute(params![k, v])?;
             }
         }
     }

@@ -585,7 +585,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<S> {
 async fn read_http_head(tcp: &mut TcpStream, timeout_dur: Duration, max_bytes: usize) -> Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 2048];
-    let deadline = tokio::time::Instant::now() + timeout_dur;
+    let now = tokio::time::Instant::now();
+    let deadline = now
+        .checked_add(timeout_dur.min(Duration::from_secs(3600)))
+        .unwrap_or(now);
     loop {
         if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= max_bytes {
             break;

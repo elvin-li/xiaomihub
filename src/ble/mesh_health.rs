@@ -27,6 +27,21 @@ use std::time::{Duration, Instant};
 const MAX_PROBE_COMMANDS: usize = 8;
 const MAX_DIAG_REASONS: usize = 64;
 
+#[inline]
+fn safe_duration(s: f64) -> Duration {
+    if s.is_finite() && s > 0.0 {
+        Duration::from_secs_f64(s.min(31_536_000.0))
+    } else {
+        Duration::ZERO
+    }
+}
+
+#[inline]
+fn checked_after(now: Instant, s: f64) -> Instant {
+    let dur = safe_duration(s);
+    now.checked_add(dur).unwrap_or(now)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HealthState {
     Online,
@@ -325,7 +340,7 @@ impl MeshHealthTracker {
 
     pub fn register(&mut self, did: &str, power_source: PowerSource, now: Instant, initial_online: bool) {
         let cfg = &self.config;
-        let grace = now + Duration::from_secs_f64(cfg.startup_grace_min_s.max(0.0));
+        let grace = checked_after(now, cfg.startup_grace_min_s);
         let state = if initial_online { HealthState::Online } else { HealthState::Offline };
         self.records.insert(
             did.to_string(),
@@ -343,7 +358,7 @@ impl MeshHealthTracker {
                 next_probe_at: if initial_online {
                     None
                 } else {
-                    Some(now + Duration::from_secs_f64(cfg.offline_backoff_s.max(0.0)))
+                    Some(checked_after(now, cfg.offline_backoff_s))
                 },
                 grace_until: grace,
                 jitter_s: 0.0,
@@ -691,8 +706,7 @@ impl MeshHealthTracker {
                         && now.saturating_duration_since(rec.last_seen).as_secs_f64() > unv_timeout
                     {
                         rec.shadow_state = HealthState::Offline;
-                        let backoff = Duration::from_secs_f64(cfg.offline_backoff_s.max(0.0));
-                        rec.next_probe_at = Some(now + backoff);
+                        rec.next_probe_at = Some(checked_after(now, cfg.offline_backoff_s));
                         if cfg.shadow_mode {
                             self.shadow_deltas += 1;
                         } else {
@@ -734,7 +748,7 @@ impl MeshHealthTracker {
     ) -> Option<bool> {
         let cfg = self.config.clone();
         {
-            let rec = self.records.get(did)?;
+            let rec = self.records.get_mut(did)?;
             if outcome != ProbeOutcome::Responded {
                 let stale_gen = start_generation.is_some_and(|g| rec.generation != g);
                 let newer_trusted = matches!((start_trusted, rec.last_trusted), (Some(st), Some(lt)) if lt > st);
@@ -747,6 +761,7 @@ impl MeshHealthTracker {
         *self.outcome_counts.entry(outcome).or_insert(0) += 1;
         if outcome == ProbeOutcome::Responded {
             if let Some(rec) = self.records.get_mut(did) {
+                rec.probe_inflight = false;
                 rec.probe_outcomes.push(true);
                 if let Some((si, pi)) = cmd_key {
                     if let Some(c) = rec.probe_commands.iter_mut().find(|c| c.siid == si && c.piid == pi) {
@@ -764,10 +779,10 @@ impl MeshHealthTracker {
                 match rec.state {
                     HealthState::Suspect => {
                         let delay = cfg.retry_backoff_base_s * 1.5_f64.powi(rec.retry_count.min(4) as i32);
-                        rec.next_probe_at = Some(now + Duration::from_secs_f64(delay));
+                        rec.next_probe_at = Some(checked_after(now, delay));
                     }
                     HealthState::Offline => {
-                        rec.next_probe_at = Some(now + Duration::from_secs_f64(cfg.offline_backoff_s.max(0.0)));
+                        rec.next_probe_at = Some(checked_after(now, cfg.offline_backoff_s));
                     }
                     HealthState::Online => {}
                 }
@@ -798,10 +813,10 @@ impl MeshHealthTracker {
                                 raw_delay
                             }
                         };
-                        rec.next_probe_at = Some(now + Duration::from_secs_f64(delay.max(0.0)));
+                        rec.next_probe_at = Some(checked_after(now, delay));
                     }
                     HealthState::Offline => {
-                        rec.next_probe_at = Some(now + Duration::from_secs_f64(cfg.offline_backoff_s.max(0.0)));
+                        rec.next_probe_at = Some(checked_after(now, cfg.offline_backoff_s));
                     }
                     HealthState::Online => {}
                 }
@@ -825,22 +840,22 @@ impl MeshHealthTracker {
                         rec.shadow_state = HealthState::Offline;
                         if cfg.shadow_mode {
                             self.shadow_deltas += 1;
-                            rec.next_probe_at = Some(now + Duration::from_secs_f64(cfg.offline_backoff_s.max(0.0)));
+                            rec.next_probe_at = Some(checked_after(now, cfg.offline_backoff_s));
                         } else {
                             reason = if rec.suspect_reason.is_empty() { "probe_timeout" } else { rec.suspect_reason };
                             rec.state = HealthState::Offline;
                             rec.offline_reason = reason;
                             rec.dimensions = HealthDimensions::all(false);
-                            rec.next_probe_at = Some(now + Duration::from_secs_f64(cfg.offline_backoff_s.max(0.0)));
+                            rec.next_probe_at = Some(checked_after(now, cfg.offline_backoff_s));
                             mark_offline = true;
                         }
                     } else {
                         let delay = cfg.retry_backoff_base_s * 1.5_f64.powi((rec.retry_count - 1) as i32);
-                        rec.next_probe_at = Some(now + Duration::from_secs_f64(delay));
+                        rec.next_probe_at = Some(checked_after(now, delay));
                     }
                 }
                 HealthState::Offline => {
-                    rec.next_probe_at = Some(now + Duration::from_secs_f64(cfg.offline_backoff_s.max(0.0)));
+                    rec.next_probe_at = Some(checked_after(now, cfg.offline_backoff_s));
                 }
                 HealthState::Online => {}
             }

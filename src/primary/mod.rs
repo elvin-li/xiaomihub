@@ -78,12 +78,12 @@ pub(crate) fn is_allowed_secondary_sub_filter(filter: &str, peer_did: &str) -> b
     if filter.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return false;
     }
-    let peer_prefix = format!("{peer_did}/");
     filter == "master/#"
         || filter.starts_with("master/")
         || filter.starts_with("remote/")
-        || filter == format!("{peer_did}/#")
-        || filter.starts_with(&peer_prefix)
+        || filter
+            .strip_prefix(peer_did)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 pub(crate) fn is_allowed_secondary_publish_topic(topic: &str, peer_did: &str) -> bool {
@@ -102,8 +102,9 @@ pub(crate) fn is_allowed_secondary_publish_topic(topic: &str, peer_did: &str) ->
     if topic == "master/hotDataSync/secondaryReady" {
         return true;
     }
-    let peer_prefix = format!("{peer_did}/");
-    topic.starts_with(&peer_prefix)
+    topic
+        .strip_prefix(peer_did)
+        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -697,16 +698,25 @@ async fn handle_primary_mqtt_peer(
                     }
 
                     bus.publish(&topic, inner_bytes);
-                    if let Ok(wire) = encode_mqtt_packet(&MqttPacket::Publish {
-                        topic: topic.clone(),
-                        payload,
-                        qos: 0,
-                        packet_id: None,
-                    }) {
+                    {
                         let peers = clients.lock().unwrap_or_else(|e| e.into_inner());
-                        for (&other_id, (_pdid, subs, ptx)) in peers.iter() {
-                            if other_id != cid && subs.iter().any(|f| topic_matches(f, &topic)) {
-                                let _ = ptx.try_send(wire.clone());
+                        let has_match = peers
+                            .iter()
+                            .any(|(&other_id, (_pdid, subs, _ptx))| {
+                                other_id != cid && subs.iter().any(|f| topic_matches(f, &topic))
+                            });
+                        if has_match {
+                            if let Ok(wire) = encode_mqtt_packet(&MqttPacket::Publish {
+                                topic: topic.clone(),
+                                payload,
+                                qos: 0,
+                                packet_id: None,
+                            }) {
+                                for (&other_id, (_pdid, subs, ptx)) in peers.iter() {
+                                    if other_id != cid && subs.iter().any(|f| topic_matches(f, &topic)) {
+                                        let _ = ptx.try_send(wire.clone());
+                                    }
+                                }
                             }
                         }
                     }

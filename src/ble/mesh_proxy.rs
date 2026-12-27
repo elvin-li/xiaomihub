@@ -143,8 +143,11 @@ impl MeshCommandBus {
             flag: Arc::clone(&cancelled),
             armed: true,
         };
-        let deadline = Instant::now() + timeout;
-        let tokio_deadline = tokio::time::Instant::now() + timeout;
+        let clamped_timeout = timeout.min(Duration::from_secs(3600));
+        let now_std = Instant::now();
+        let deadline = now_std.checked_add(clamped_timeout).unwrap_or(now_std);
+        let now_tok = tokio::time::Instant::now();
+        let tokio_deadline = now_tok.checked_add(clamped_timeout).unwrap_or(now_tok);
         let (rt, rr) = oneshot::channel();
         let env = MeshCmdEnvelope {
             op,
@@ -196,6 +199,29 @@ where
     tokio::time::timeout(timeout, send_sar_chunks(chunks, write_fn))
         .await
         .map_err(|_| anyhow::anyhow!("Mesh proxy SAR write timed out after {timeout:?}"))?
+}
+
+async fn write_sar_paced(gatt: &EsphomeGattConn, h_in: u32, chunks: &[Vec<u8>]) -> Result<usize> {
+    send_sar_chunks(chunks, |pkt| async move {
+        gatt.write_char(h_in, &pkt, false).await?;
+        tokio::time::sleep(Duration::from_millis(12)).await;
+        Ok(())
+    })
+    .await
+}
+
+async fn write_sar_paced_timed(
+    gatt: &EsphomeGattConn,
+    h_in: u32,
+    chunks: &[Vec<u8>],
+    timeout: Duration,
+) -> Result<usize> {
+    send_sar_chunks_timed(chunks, timeout, |pkt| async move {
+        gatt.write_char(h_in, &pkt, false).await?;
+        tokio::time::sleep(Duration::from_millis(12)).await;
+        Ok(())
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -323,9 +349,10 @@ impl MeshDeviceIndex {
                     .or_else(|| item.get("addr"))
                     .and_then(|v| {
                         v.as_u64()
+                            .and_then(|n| u16::try_from(n).ok())
                             .or_else(|| v.as_str().and_then(parse_hex_or_dec_u16))
                     })
-                    .unwrap_or(0) as u16;
+                    .unwrap_or(0);
                 let ele_num = item
                     .get("ele_num")
                     .and_then(|v| {
@@ -379,12 +406,12 @@ impl MeshDeviceIndex {
     }
 }
 
-fn parse_hex_or_dec_u16(s: &str) -> Option<u64> {
+fn parse_hex_or_dec_u16(s: &str) -> Option<u16> {
     let t = s.trim();
     if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        u64::from_str_radix(h, 16).ok()
+        u16::from_str_radix(h, 16).ok()
     } else {
-        t.parse::<u64>().ok()
+        t.parse::<u16>().ok()
     }
 }
 
@@ -527,7 +554,9 @@ async fn drop_active_conn(
     lifeguard.proxy_connected = false;
     if let Some((pd, _, gen, tr, pcmd, pver)) = active_probe.take() {
         if let Some(rec) = health_tracker.records.get_mut(&pd) {
-            rec.probe_inflight = false;
+            if rec.generation == gen {
+                rec.probe_inflight = false;
+            }
         }
         let now = Instant::now();
         let _ = health_tracker.record_probe_result(
@@ -568,13 +597,10 @@ async fn publish_decoded_mesh_event(
                 if let Ok(pks) =
                     build_access_tx_chunks(&decoder.keys, ev.src, &ack_pdu, seq_store, 7, gatt.mtu as usize)
                 {
-                    let gatt_ref = gatt;
-                    let ack_fut = send_sar_chunks(&pks, |p| async move {
-                        gatt_ref.write_char(h_in, &p, false).await?;
-                        tokio::time::sleep(Duration::from_millis(12)).await;
-                        Ok(())
-                    });
-                    !matches!(tokio::time::timeout(IND_ACK_TIMEOUT, ack_fut).await, Ok(Ok(_)))
+                    !matches!(
+                        tokio::time::timeout(IND_ACK_TIMEOUT, write_sar_paced(gatt, h_in, &pks)).await,
+                        Ok(Ok(_))
+                    )
                 } else {
                     false
                 }
@@ -610,6 +636,11 @@ async fn publish_decoded_mesh_event(
         let is_probe_reply = active_probe.as_ref().is_some_and(|(pd, ..)| pd == &did);
         if is_probe_reply {
             if let Some((_, t0, gen, tr, pcmd, pver)) = active_probe.take() {
+                if let Some(rec) = health_tracker.records.get_mut(&did) {
+                    if rec.generation == gen {
+                        rec.probe_inflight = false;
+                    }
+                }
                 let rtt_ms = now.saturating_duration_since(t0).as_secs_f64() * 1000.0;
                 lifeguard.record_tx_result(true, now, health_tracker.config.tx_fail_breaker_threshold, health_tracker.config.breaker_cooldown_s);
                 if let Some(true) = health_tracker.record_probe_result(
@@ -777,13 +808,15 @@ pub async fn run_mesh_proxy_manager(
                     .svc_data_16
                     .iter()
                     .any(|(u, d)| *u == SVC_MESH_PROXY && !d.is_empty());
-                let fe95_prov_hint = cand
+                let first_fe95_hdr = cand
                     .svc_data_16
                     .iter()
-                    .find_map(|(u, d)| (*u == 0xFE95).then(|| mesh_core::mibeacon::is_fe95_provisioned(d)).flatten());
+                    .find_map(|(u, d)| (*u == 0xFE95 && d.len() >= 5).then(|| mesh_core::mibeacon::parse_mibeacon_header(d).ok()).flatten());
+                let fe95_prov_hint = first_fe95_hdr.as_ref().and_then(|hdr| hdr.provisioned_hint());
                 if (has_proxy_1828 || fe95_prov_hint == Some(true)) && !cand.mac.is_empty() {
                     unprov_cands.remove(&cand.mac);
                 }
+                let mut used_first_fe95 = false;
                 for (u16_id, data) in &cand.svc_data_16 {
                     if *u16_id == SVC_MESH_PROXY && decoder.keys.matches_proxy_service_data(data) {
                         if !cand.mac.is_empty() {
@@ -847,7 +880,13 @@ pub async fn run_mesh_proxy_manager(
                             unprov_cands.insert(cand.mac.clone(), (now, 0));
                         }
                     } else if *u16_id == 0xFE95 && data.len() >= 5 {
-                        if let Ok(hdr) = mesh_core::mibeacon::parse_mibeacon_header(data) {
+                        let hdr_opt = if !used_first_fe95 {
+                            used_first_fe95 = true;
+                            first_fe95_hdr
+                        } else {
+                            mesh_core::mibeacon::parse_mibeacon_header(data).ok()
+                        };
+                        if let Some(hdr) = hdr_opt {
                             if hdr.provisioned_hint() == Some(true) {
                                 unprov_cands.remove(&cand.mac);
                             } else if !has_proxy_1828 && hdr.is_mesh_unprovisioned() && !cand.mac.is_empty() {
@@ -878,7 +917,7 @@ pub async fn run_mesh_proxy_manager(
                 ble_stats.mesh_unprov_count.store(unprov_cands.len(), Ordering::Relaxed);
 
                 if prov_enabled {
-                    if let Some((umac, (_, up_pdid))) = unprov_cands.iter().next().map(|(m, (t, p))| (m.clone(), (*t, *p))) {
+                    if let Some((umac, &(_, up_pdid))) = unprov_cands.iter().next() {
                         if up_pdid > 0 && *ble_stats.mesh_prov_stage.read().unwrap_or_else(|e| e.into_inner()) == "idle" {
                             tracing::debug!(mac = %umac, pdid = up_pdid, "unprovisioned Mesh candidate tracked");
                         }
@@ -894,6 +933,7 @@ pub async fn run_mesh_proxy_manager(
                     continue;
                 }
                 let allowed = ble_mode == "parallel" || role_state.get() == ROLE_PRIMARY;
+                let mut tx_attempted = false;
                 let res = if !allowed {
                     Err(anyhow::anyhow!("ERR_READONLY: secondary node cannot write Mesh"))
                 } else {
@@ -936,13 +976,8 @@ pub async fn run_mesh_proxy_manager(
                                     let mtu = gatt.mtu as usize;
                                     let tx_out = match build_access_tx_chunks(&decoder.keys, dst, &access, &mut seq_store, 7, mtu) {
                                         Ok(sar_pkts) => {
-                                            let gatt_ref = gatt;
-                                            let tx_fut = send_sar_chunks(&sar_pkts, |pkt| async move {
-                                                gatt_ref.write_char(h_in, &pkt, false).await?;
-                                                tokio::time::sleep(Duration::from_millis(12)).await;
-                                                Ok(())
-                                            });
-                                            match tokio::time::timeout(rem, tx_fut).await {
+                                            tx_attempted = true;
+                                            match tokio::time::timeout(rem, write_sar_paced(gatt, h_in, &sar_pkts)).await {
                                                 Ok(Ok(n)) => {
                                                     ble_stats.mesh_tx_pdus.fetch_add(n as u64, Ordering::Relaxed);
                                                     ble_stats.mesh_cmds_sent.fetch_add(1, Ordering::Relaxed);
@@ -1004,12 +1039,20 @@ pub async fn run_mesh_proxy_manager(
                                         Ok(raw_net) => {
                                             match tokio::time::timeout(rem, esphome_pool.send_mesh_pdu_adv(&raw_net)).await {
                                                 Ok(Ok(true)) => {
+                                                    tx_attempted = true;
                                                     ble_stats.mesh_tx_pdus.fetch_add(1, Ordering::Relaxed);
                                                     ble_stats.mesh_cmds_sent.fetch_add(1, Ordering::Relaxed);
                                                     Ok(())
                                                 }
-                                                Ok(_) => Err(anyhow::anyhow!("no connected Mesh GATT proxy or send_mesh_pdu relay")),
-                                                Err(_) => Err(anyhow::anyhow!("dispatched Mesh ADV relay unconfirmed before deadline")),
+                                                Ok(Ok(false)) => Err(anyhow::anyhow!("no connected Mesh GATT proxy or send_mesh_pdu relay")),
+                                                Ok(Err(e)) => {
+                                                    tx_attempted = true;
+                                                    Err(e)
+                                                }
+                                                Err(_) => {
+                                                    tx_attempted = true;
+                                                    Err(anyhow::anyhow!("dispatched Mesh ADV relay unconfirmed before deadline"))
+                                                }
                                             }
                                         }
                                         Err(e) => Err(e),
@@ -1018,17 +1061,15 @@ pub async fn run_mesh_proxy_manager(
                         }
                     }
                 };
+                if tx_attempted && res.is_err() {
+                    let did = match &env.op {
+                        MeshOp::Set { did, .. }
+                        | MeshOp::Get { did, .. }
+                        | MeshOp::Action { did, .. } => did.as_str(),
+                    };
+                    health_tracker.submit_suspect_evidence(did, "control_timeout", Instant::now(), None);
+                }
                 if let Some(tx) = env.reply {
-                    if res.is_err() {
-                        let cmd_did = match &env.op {
-                            MeshOp::Set { did, .. }
-                            | MeshOp::Get { did, .. }
-                            | MeshOp::Action { did, .. } => Some(did.as_str()),
-                        };
-                        if let Some(did) = cmd_did {
-                            health_tracker.submit_suspect_evidence(did, "control_timeout", Instant::now(), None);
-                        }
-                    }
                     let _ = tx.send(res);
                 }
             }
@@ -1047,7 +1088,9 @@ pub async fn run_mesh_proxy_manager(
                         let (gen, tr, pcmd, pver) = (*gen, *tr, *pcmd, *pver);
                         active_probe = None;
                         if let Some(rec) = health_tracker.records.get_mut(&pd) {
-                            rec.probe_inflight = false;
+                            if rec.generation == gen {
+                                rec.probe_inflight = false;
+                            }
                         }
                         let rx_ok = lifeguard.is_rx_healthy(
                             now,
@@ -1120,14 +1163,7 @@ pub async fn run_mesh_proxy_manager(
                                             7,
                                             gatt.mtu as usize,
                                         ) {
-                                            let gatt_ref = gatt;
-                                            match send_sar_chunks_timed(&pks, PROXY_WRITE_TIMEOUT, |p| async move {
-                                                gatt_ref.write_char(h_in, &p, false).await?;
-                                                tokio::time::sleep(Duration::from_millis(12)).await;
-                                                Ok(())
-                                            })
-                                            .await
-                                            {
+                                            match write_sar_paced_timed(gatt, h_in, &pks, PROXY_WRITE_TIMEOUT).await {
                                                 Ok(_) => true,
                                                 Err(e) => {
                                                     tracing::warn!(did = %did, error = %e, "Mesh proxy health probe write failed/timed out; dropping stalled proxy");
@@ -1249,14 +1285,7 @@ pub async fn run_mesh_proxy_manager(
                             Ok(fseq) => {
                                 let mut filter_failed = false;
                                 if let Ok(fpkts) = build_proxy_blacklist_filter(&decoder.keys, fseq, gatt.mtu as usize) {
-                                    let gatt_ref = &gatt;
-                                    if let Err(e) = send_sar_chunks_timed(&fpkts, PROXY_WRITE_TIMEOUT, |p| async move {
-                                        gatt_ref.write_char(h_in, &p, false).await?;
-                                        tokio::time::sleep(Duration::from_millis(12)).await;
-                                        Ok(())
-                                    })
-                                    .await
-                                    {
+                                    if let Err(e) = write_sar_paced_timed(&gatt, h_in, &fpkts, PROXY_WRITE_TIMEOUT).await {
                                         tracing::warn!(error = %e, "Mesh proxy filter setup write failed/timed out; disconnecting");
                                         filter_failed = true;
                                     }

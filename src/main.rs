@@ -255,9 +255,9 @@ fn main() -> Result<()> {
             };
             if let Some(ref hp) = haos_options {
                 cfg.apply_haos_options(hp)?;
-                cfg.hydrate_from_legacy_dirs();
-                cfg.validate()?;
             }
+            cfg.hydrate_from_legacy_dirs();
+            cfg.validate()?;
             println!(
                 "config valid: did={:?} uid={:?} lan_ip={} features={:?}",
                 cfg.identity.did,
@@ -271,12 +271,16 @@ fn main() -> Result<()> {
             let exe = std::env::current_exe()?.display().to_string();
             let cfg_abs = std::fs::canonicalize(&config).unwrap_or(config).display().to_string();
             if platform == "linux" {
+                let exe_q = escape_systemd_arg(&exe);
+                let cfg_q = escape_systemd_arg(&cfg_abs);
                 println!(
-                    "[Unit]\nDescription=XiaomiHub Native Gateway\nAfter=network-online.target\n\n[Service]\nExecStart={exe} run --config {cfg_abs}\nRestart=always\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target"
+                    "[Unit]\nDescription=XiaomiHub Native Gateway\nAfter=network-online.target\n\n[Service]\nExecStart={exe_q} run --config {cfg_q}\nRestart=always\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target"
                 );
             } else {
+                let exe_x = escape_xml_text(&exe);
+                let cfg_x = escape_xml_text(&cfg_abs);
                 println!(
-                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>io.xiaomihub.native</string><key>ProgramArguments</key><array><string>{exe}</string><string>run</string><string>--config</string><string>{cfg_abs}</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/></dict></plist>"
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>io.xiaomihub.native</string><key>ProgramArguments</key><array><string>{exe_x}</string><string>run</string><string>--config</string><string>{cfg_x}</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/></dict></plist>"
                 );
             }
             Ok(())
@@ -296,6 +300,37 @@ fn main() -> Result<()> {
             rt.block_on(run_daemon(config, haos_options))
         }
     }
+}
+
+fn escape_xml_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn escape_systemd_arg(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '$' => out.push_str("$$"),
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
 }
 
 async fn run_daemon(config_path: PathBuf, haos_options: Option<PathBuf>) -> Result<()> {

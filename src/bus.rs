@@ -19,7 +19,6 @@ pub struct BusMessage {
 }
 
 struct SubscriberEntry {
-    id: u64,
     filter: String,
     tx: mpsc::Sender<BusMessage>,
     dropped: Arc<AtomicU64>,
@@ -31,7 +30,6 @@ const DROP_WARN_INTERVAL_MS: u64 = 5_000;
 
 /// Thread-safe in-process MIPS message & RPC bus.
 pub struct MipsBus {
-    next_sub_id: AtomicU64,
     pub dropped_messages: AtomicU64,
     last_drop_warn_ms: AtomicU64,
     drops_since_warn: AtomicU64,
@@ -48,7 +46,6 @@ impl Default for MipsBus {
 impl MipsBus {
     pub fn new() -> Self {
         Self {
-            next_sub_id: AtomicU64::new(1),
             dropped_messages: AtomicU64::new(0),
             last_drop_warn_ms: AtomicU64::new(0),
             drops_since_warn: AtomicU64::new(0),
@@ -73,13 +70,11 @@ impl MipsBus {
         filter: impl Into<String>,
         cap: usize,
     ) -> (mpsc::Receiver<BusMessage>, Arc<AtomicU64>) {
-        let id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(cap.max(1));
         let dropped = Arc::new(AtomicU64::new(0));
         let mut guard = self.subscribers.write().unwrap_or_else(|e| e.into_inner());
         guard.retain(|sub| !sub.tx.is_closed());
         guard.push(SubscriberEntry {
-            id,
             filter: filter.into(),
             tx,
             dropped: Arc::clone(&dropped),
@@ -93,13 +88,13 @@ impl MipsBus {
     pub fn publish(&self, topic: &str, payload: impl Into<Bytes>) {
         let payload: Bytes = payload.into();
         let mut topic_arc: Option<Arc<str>> = None;
-        let mut drop_ids = Vec::new();
+        let mut has_closed = false;
         let mut drop_warn: Option<(String, u64, u64, u64)> = None;
         {
             let guard = self.subscribers.read().unwrap_or_else(|e| e.into_inner());
             for sub in guard.iter() {
                 if sub.tx.is_closed() {
-                    drop_ids.push(sub.id);
+                    has_closed = true;
                     continue;
                 }
                 if topic_matches(&sub.filter, topic) {
@@ -127,7 +122,7 @@ impl MipsBus {
                             }
                         }
                         Err(mpsc::error::TrySendError::Closed(_)) => {
-                            drop_ids.push(sub.id);
+                            has_closed = true;
                         }
                     }
                 }
@@ -143,9 +138,9 @@ impl MipsBus {
                 "MIPS bus dropped message for slow subscriber"
             );
         }
-        if !drop_ids.is_empty() {
+        if has_closed {
             let mut guard = self.subscribers.write().unwrap_or_else(|e| e.into_inner());
-            guard.retain(|sub| !drop_ids.contains(&sub.id));
+            guard.retain(|sub| !sub.tx.is_closed());
         }
     }
 
@@ -181,7 +176,10 @@ impl MipsBus {
         payload: Vec<u8>,
         timeout: Duration,
     ) -> Result<Vec<u8>> {
-        let deadline = tokio::time::Instant::now() + timeout;
+        let now = tokio::time::Instant::now();
+        let deadline = now
+            .checked_add(timeout.min(Duration::from_secs(3600)))
+            .unwrap_or(now);
         let tx = {
             let guard = self.rpc_handlers.read().unwrap_or_else(|e| e.into_inner());
             guard.get(topic).cloned()

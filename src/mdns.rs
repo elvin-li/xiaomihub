@@ -905,12 +905,8 @@ pub async fn run_mdns_discovery(
     #[cfg(not(target_os = "macos"))]
     if let Some(ref ms) = mdns_udp {
         let target = SocketAddr::V4(SocketAddrV4::new(MDNS_MULTICAST, MDNS_PORT));
-        let query = build_ptr_query(SERVICE_MIOT_CENTRAL);
-        let _ = ms.send_to(&query, target).await;
-        if !mdns_inst.is_empty() && prod_inst.as_deref() != Some(mdns_inst.as_str()) {
-            let ann = build_mdns_announce(&mdns_inst, &host_name, lan_ip, mqtt_port, &init_txt, 120);
-            let _ = ms.send_to(&ann, target).await;
-        }
+        let _ = ms.send_to(&build_ptr_query(SERVICE_MIOT_CENTRAL), target).await;
+        send_linux_mdns_announce(&mdns_udp, &mdns_inst, &prod_inst, &host_name, lan_ip, mqtt_port, &init_txt, 120).await;
         tracing::info!(instance = %mdns_inst, port = mqtt_port, "Linux native mDNS _miot-central._tcp active");
     }
     #[cfg(target_os = "macos")]
@@ -1005,11 +1001,8 @@ pub async fn run_mdns_discovery(
                 if let Some(ref ms) = mdns_udp {
                     let target = SocketAddr::V4(SocketAddrV4::new(MDNS_MULTICAST, MDNS_PORT));
                     let _ = ms.send_to(&build_ptr_query(SERVICE_MIOT_CENTRAL), target).await;
-                    if !mdns_inst.is_empty() && prod_inst.as_deref() != Some(mdns_inst.as_str()) {
-                        let txt = encode_profile_txt(&build_profile(role_state.get()));
-                        let ann = build_mdns_announce(&mdns_inst, &host_name, lan_ip, mqtt_port, &txt, 120);
-                        let _ = ms.send_to(&ann, target).await;
-                    }
+                    let txt = encode_profile_txt(&build_profile(role_state.get()));
+                    send_linux_mdns_announce(&mdns_udp, &mdns_inst, &prod_inst, &host_name, lan_ip, mqtt_port, &txt, 120).await;
                 }
             }
             mres = async {
@@ -1021,12 +1014,9 @@ pub async fn run_mdns_discovery(
                 #[cfg(not(target_os = "macos"))]
                 if let Ok((n, SocketAddr::V4(v4))) = mres {
                     let parsed = parse_mdns_packet(&mdns_buf[..n]);
-                    if parsed.has_miot_query && !mdns_inst.is_empty() && prod_inst.as_deref() != Some(mdns_inst.as_str()) {
-                        if let Some(ref ms) = mdns_udp {
-                            let txt = encode_profile_txt(&build_profile(role_state.get()));
-                            let ann = build_mdns_announce(&mdns_inst, &host_name, lan_ip, mqtt_port, &txt, 120);
-                            let _ = ms.send_to(&ann, SocketAddr::V4(SocketAddrV4::new(MDNS_MULTICAST, MDNS_PORT))).await;
-                        }
+                    if parsed.has_miot_query {
+                        let txt = encode_profile_txt(&build_profile(role_state.get()));
+                        send_linux_mdns_announce(&mdns_udp, &mdns_inst, &prod_inst, &host_name, lan_ip, mqtt_port, &txt, 120).await;
                     }
                     for svc in parsed.services {
                         if svc.instance.eq_ignore_ascii_case(&mdns_inst) {
@@ -1086,12 +1076,9 @@ pub async fn run_mdns_discovery(
     #[cfg(target_os = "macos")]
     macos_dnssd_ffi::stop();
     #[cfg(not(target_os = "macos"))]
-    if let Some(ref ms) = mdns_udp {
-        if !mdns_inst.is_empty() && prod_inst.as_deref() != Some(mdns_inst.as_str()) {
-            let txt = encode_profile_txt(&build_profile(role_state.get()));
-            let bye = build_mdns_announce(&mdns_inst, &host_name, lan_ip, mqtt_port, &txt, 0);
-            let _ = ms.send_to(&bye, SocketAddr::V4(SocketAddrV4::new(MDNS_MULTICAST, MDNS_PORT))).await;
-        }
+    {
+        let txt = encode_profile_txt(&build_profile(role_state.get()));
+        send_linux_mdns_announce(&mdns_udp, &mdns_inst, &prod_inst, &host_name, lan_ip, mqtt_port, &txt, 0).await;
     }
     Ok(())
 }
@@ -1143,12 +1130,7 @@ async fn sync_role_advertisements(
         macos_dnssd_ffi::update_txt(&txt);
     }
     #[cfg(not(target_os = "macos"))]
-    if let Some(ref ms) = mdns_udp {
-        if !mdns_inst.is_empty() && prod_inst.as_deref() != Some(mdns_inst) {
-            let ann = build_mdns_announce(mdns_inst, host_name, lan_ip, mqtt_port, &txt, 120);
-            let _ = ms.send_to(&ann, SocketAddr::V4(SocketAddrV4::new(MDNS_MULTICAST, MDNS_PORT))).await;
-        }
-    }
+    send_linux_mdns_announce(mdns_udp, mdns_inst, prod_inst, host_name, lan_ip, mqtt_port, &txt, 120).await;
     if cur_role == ROLE_PRIMARY || cur_role == ROLE_UNKNOWN {
         beacon_tick.reset();
         if let Some(ref s) = udp_sock {
@@ -1157,6 +1139,28 @@ async fn sync_role_advertisements(
         }
     }
     true
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+async fn send_linux_mdns_announce(
+    mdns_udp: &Option<UdpSocket>,
+    mdns_inst: &str,
+    prod_inst: &Option<String>,
+    host_name: &str,
+    lan_ip: Ipv4Addr,
+    mqtt_port: u16,
+    txt: &[u8],
+    ttl: u32,
+) {
+    if let Some(ref ms) = mdns_udp {
+        if !mdns_inst.is_empty() && prod_inst.as_deref() != Some(mdns_inst) {
+            let pkt = build_mdns_announce(mdns_inst, host_name, lan_ip, mqtt_port, txt, ttl);
+            let _ = ms
+                .send_to(&pkt, SocketAddr::V4(SocketAddrV4::new(MDNS_MULTICAST, MDNS_PORT)))
+                .await;
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
