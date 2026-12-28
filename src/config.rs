@@ -667,14 +667,34 @@ impl NativeConfig {
     }
 }
 
-/// Detect the host's default outbound LAN IPv4 using a connectionless UDP route probe.
+/// Detect the host's default outbound LAN IPv4 using multi-subnet connectionless UDP route probes,
+/// filtering loopback, link-local (`169.254.0.0/16`), and TUN/Fake-IP (`198.18.0.0/15`) interfaces.
 pub fn detect_primary_lan_ip() -> Option<Ipv4Addr> {
-    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("192.168.1.1:5353").ok()?;
-    match sock.local_addr().ok()?.ip() {
-        std::net::IpAddr::V4(v4) if !v4.is_loopback() => Some(v4),
-        _ => None,
+    const PROBE_TARGETS: [&str; 5] = [
+        "192.168.31.1:5353",
+        "192.168.1.1:5353",
+        "192.168.0.1:5353",
+        "10.0.0.1:5353",
+        "172.16.0.1:5353",
+    ];
+    for target in PROBE_TARGETS {
+        let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
+        if sock.connect(target).is_err() {
+            continue;
+        }
+        if let Ok(addr) = sock.local_addr() {
+            if let std::net::IpAddr::V4(v4) = addr.ip() {
+                let oct = v4.octets();
+                let is_fake_tun = oct[0] == 198 && (oct[1] == 18 || oct[1] == 19);
+                if !v4.is_loopback() && !v4.is_unspecified() && !v4.is_link_local() && !v4.is_multicast() && !is_fake_tun {
+                    return Some(v4);
+                }
+            }
+        }
     }
+    None
 }
 
 /// Write `bytes` atomically via sibling temp file + `rename` with restricted mode on Unix,
