@@ -832,12 +832,11 @@ fn apply_filesync_payload(
             if !actual_sha.eq_ignore_ascii_case(want_sha) {
                 bail!("fileSync SHA-256 mismatch for {name}");
             }
-            let plain = if name.ends_with(".jsonz") {
-                decode_jsonz(&bytes)?
+            let _: AutomationGraph = if name.ends_with(".jsonz") {
+                serde_json::from_slice(&decode_jsonz(&bytes)?)?
             } else {
-                bytes.clone()
+                serde_json::from_slice(&bytes)?
             };
-            let _: AutomationGraph = serde_json::from_slice(&plain)?;
             if dir_tag == "cloudGraphs" {
                 expected_cloud.insert(name.to_string());
             } else {
@@ -1930,10 +1929,9 @@ async fn connect_and_sync_once(
                         }
                     }
                     // Unpack MIPS TLV if wrapped by official Xiaomi central_service, else raw JSON
-                    let json_bytes: Vec<u8> = if let Some(msg) = unpack_mips_message(&payload) {
-                        msg.payload
-                    } else {
-                        payload.clone()
+                    let json_bytes: Vec<u8> = match unpack_mips_message(&payload) {
+                        Some(msg) => msg.payload,
+                        None => payload,
                     };
 
                     if topic.ends_with("/hotDataSync/sync2") || topic_matches("remote/hotDataSync/#", &topic) {
