@@ -217,6 +217,21 @@ impl Engine {
         self.install_graph(graph, backup)
     }
 
+    /// Dry-run construction of `content` (`{id, nodes}`): build every node, load no backups and
+    /// run every `init` on a throw-away engine, so a graph that fails here is never written to
+    /// disk or started. The throw-away engine has no hot store, no log file and no device
+    /// backend: whatever `init` emits goes nowhere, and the running engine is not touched.
+    /// Official `setGraph` writes the files first and fails afterwards (spec §10.1).
+    pub fn validate_graph(&self, content: &Value) -> Result<(), String> {
+        let mut trial = Engine::new(EngineParts {
+            clock: Arc::clone(&self.clock),
+            storage: self.storage.clone(),
+            kv: None,
+            logger: RuleLogger::discard(),
+        });
+        trial.add_graph(content, None)
+    }
+
     /// Next graph instance generation (for [`Graph::from_nodes`]).
     pub fn next_generation(&mut self) -> u64 {
         self.next_gen += 1;

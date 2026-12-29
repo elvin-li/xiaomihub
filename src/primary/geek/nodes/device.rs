@@ -359,10 +359,11 @@ pub fn create_device_input(mut base: NodeBase) -> Result<Box<dyn Node>, String> 
 
 impl DeviceInput {
     fn eval_event(&mut self, ctx: &mut NodeCtx) -> NodeResult {
+        // No `arguments` list: every event fires (spec §4.1 intent). The official
+        // `for (const e of props.arguments)` throws on the missing list and nothing is emitted.
         let args = match self.base.props.get("arguments") {
             Some(Value::Array(a)) => a.clone(),
-            // `for (const e of props.arguments)` on a missing list throws before any emit.
-            _ => return Err("cannot read property 'Symbol(Symbol.iterator)' of undefined".into()),
+            _ => Vec::new(),
         };
         let mut fire = true;
         for e in &args {
@@ -531,13 +532,48 @@ pub fn create_device_output(base: NodeBase) -> Result<Box<dyn Node>, String> {
 }
 
 /// `value` of a prop/argument object, or the variable it names (`VarDB.getValue`).
+///
+/// A variable value of a `dtype: "number"` source is constrained to the `min`/`max`/`step` the
+/// UI copied from the property's value range (see [`constrain_number`]); the official engine
+/// sends the raw variable value.
 fn value_or_var(ctx: &NodeCtx, o: &Value) -> Result<Value, NodeError> {
     if has(o, "value") {
         return Ok(o.get("value").cloned().unwrap_or(Value::Null));
     }
     let scope = o.get("scope").and_then(Value::as_str).unwrap_or_default();
     let id = o.get("id").and_then(Value::as_str).unwrap_or_default();
-    ctx.var_get(scope, id)
+    ctx.var_get(scope, id).map(|v| constrain_number(o, v))
+}
+
+/// Number of decimal places of `x` (0 for integers and for exponent notations).
+fn decimals(x: f64) -> i32 {
+    let s = js::number_to_string(x);
+    match s.split_once('.') {
+        Some((_, frac)) if !frac.contains('e') => frac.len() as i32,
+        _ => 0,
+    }
+}
+
+/// Clamp a number to `[min, max]` and round it to the nearest `min + k * step`, when the source
+/// object is `dtype: "number"` with `min < max` and `step > 0`. Anything else (other dtypes,
+/// strings, missing or inconsistent range) is returned unchanged. The result is rounded to the
+/// decimals of `step`/`min` so `0.1` steps do not leak float noise to the device.
+fn constrain_number(o: &Value, v: Value) -> Value {
+    if o.get("dtype").and_then(Value::as_str) != Some("number") {
+        return v;
+    }
+    let Value::Number(n) = &v else { return v };
+    let Some(x) = n.as_f64().filter(|x| x.is_finite()) else { return v };
+    let f = |k: &str| o.get(k).and_then(Value::as_f64).filter(|f| f.is_finite());
+    let (Some(min), Some(max), Some(step)) = (f("min"), f("max"), f("step")) else { return v };
+    if min >= max || step <= 0.0 {
+        return v;
+    }
+    let stepped = min + ((x.clamp(min, max) - min) / step).round() * step;
+    let dec = decimals(step).max(decimals(min)).min(12);
+    let scale = 10f64.powi(dec);
+    let rounded = (stepped * scale).round() / scale;
+    js::num(rounded.clamp(min, max))
 }
 
 impl DeviceOutput {

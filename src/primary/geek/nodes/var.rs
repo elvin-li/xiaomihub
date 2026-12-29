@@ -1,10 +1,12 @@
 //! Variable family: varChange, varGet, varSetNumber, varSetString (spec §4.23–§4.26).
 //!
 //! * `varChange` is `deviceInput` (property form) over a variable: edge-triggered on the
-//!   compare result, `true` also pulses. Quirk (spec §10.7): `generate_backup` writes
-//!   `lastStatus` while `load_backup` and the incremental backup use `lastState`, so only a
-//!   latch written since the previous boot is restored, and the next startup rewrites it under
-//!   the wrong key.
+//!   compare result, `true` also pulses. The latch lives under the single key `lastState`
+//!   (incremental backup, `generate_backup` and `load_backup`), so it survives any number of
+//!   restarts. The official engine writes `lastStatus` in its full backup and reads
+//!   `lastState` (spec §10.7), which loses the latch on every second restart; that mismatch is
+//!   fixed here. Rows still stored under `lastStatus` (written by earlier builds) are read as
+//!   a fallback and deleted with the node.
 //! * `varGet` branches on the compare result of the current value.
 //! * `varSetNumber` / `varSetString` concatenate their `elements`; the number node evaluates the
 //!   text with the [calculator](crate::primary::geek::calculator), both store through
@@ -129,20 +131,22 @@ impl Node for VarChange {
         Ok(())
     }
     fn load_backup(&mut self, backup: Option<&Map<String, Value>>) {
-        // Reads `lastState` (the incremental key); `generate_backup` writes `lastStatus`.
-        if let Some(Value::Bool(b)) = backup.and_then(|b| b.get("lastState")) {
+        // `lastStatus` is the key the official full backup (and earlier builds) wrote.
+        let row = backup.and_then(|b| b.get("lastState").or_else(|| b.get("lastStatus")));
+        if let Some(Value::Bool(b)) = row {
             self.last = Tri::from_bool(*b);
         }
     }
     fn generate_backup(&self) -> Map<String, Value> {
         let mut m = Map::new();
         if let Some(b) = self.last.as_bool() {
-            m.insert("lastStatus".into(), Value::Bool(b));
+            m.insert("lastState".into(), Value::Bool(b));
         }
         m
     }
     fn clear_backup(&mut self, ctx: &mut NodeCtx) {
         ctx.delete_backup("lastState");
+        ctx.delete_backup("lastStatus");
     }
     fn init(&mut self, ctx: &mut NodeCtx) -> NodeResult {
         if self.base.prop("preload") == Some(&Value::Bool(true)) {
@@ -327,14 +331,22 @@ fn set_var_value(ctx: &mut NodeCtx, scope: &str, id: &str, v: Option<Assigned>) 
         Some(v) => v,
     };
     let ty = ctx.var_type(scope, id).ok_or("Variable does not exist")?;
+    // The official engine stores ±Infinity (and persists it as `null`). A variable cannot hold
+    // it here, and a string variable showing "Infinity" is no better: the same `Math error`
+    // the calculator reports for `0/0` is raised instead, whatever the target type is.
+    let infinite = match &v {
+        Assigned::Number(n) => n.is_infinite(),
+        Assigned::Text(s) => ty == VarType::Number && js::string_to_number(s).is_infinite(),
+    };
+    if infinite {
+        return Err("Math error".into());
+    }
     let value = match (ty, v) {
         (VarType::Number, Assigned::Number(n)) => js::num(n),
         (VarType::Number, Assigned::Text(s)) => js::num(js::string_to_number(&s)),
         (VarType::String, Assigned::Number(n)) => Value::String(js::number_to_string(n)),
         (VarType::String, Assigned::Text(s)) => Value::String(s),
     };
-    // `js::num` maps NaN and ±Infinity to `null`, which `VarDB` rejects as `Invalid value type`
-    // (the official engine stores ±Infinity; see the deviation note in the module tests).
     ctx.var_set(scope, id, value).map(Some)
 }
 
@@ -384,7 +396,7 @@ impl Node for VarSet {
 mod tests {
     use super::super::{check_node, create_node};
     use crate::primary::geek::harness::{node, Harness};
-    use crate::primary::geek::hotkv::TABLE_DEFAULT;
+    use crate::primary::geek::hotkv::{HotKv, TABLE_DEFAULT};
     use serde_json::{json, Value};
     use std::collections::BTreeMap;
 
@@ -683,34 +695,47 @@ mod tests {
     }
 
     #[test]
-    fn var_change_backup_key_quirk() {
+    fn var_change_latch_survives_every_restart_under_one_key() {
         let mut h = Harness::new();
         mk_var(&mut h, "global", "n", "number", Some(json!(1)));
         start(&mut h, vec![change(cmp_props("number", ">", json!(5))), lvl("l"), sig("s")]);
         set_var(&mut h, "n", json!(6));
         h.take_log();
-        // The incremental path writes `lastState`.
         let b = backup(&mut h);
         assert_eq!(b.get("g|v|lastState").map(String::as_str), Some("true"));
         assert!(!b.contains_key("g|v|lastStatus"));
 
-        // First restart reads `lastState`: the latch is restored, `true` again is no edge.
-        h.restart();
-        h.take_log();
-        set_var(&mut h, "n", json!(7));
-        h.expect_log(&[]);
-        // The startup `Backup.replace` rewrote the row from `generate_backup` under the other key.
-        let b = h.kv.table(TABLE_DEFAULT);
-        assert_eq!(b.get("g|v|lastStatus").map(String::as_str), Some("true"), "{b:?}");
-        assert!(!b.contains_key("g|v|lastState"), "{b:?}");
+        // Any number of restarts: the latch is restored each time, `true` again is no edge,
+        // and the startup `Backup.replace` keeps writing the same key.
+        for round in 0..3 {
+            h.restart();
+            h.take_log();
+            set_var(&mut h, "n", json!(7 + round));
+            h.expect_log(&[]);
+            let b = h.kv.table(TABLE_DEFAULT);
+            assert_eq!(b.get("g|v|lastState").map(String::as_str), Some("true"), "{b:?}");
+            assert!(!b.contains_key("g|v|lastStatus"), "{b:?}");
+        }
+        // A real edge still works afterwards.
+        set_var(&mut h, "n", json!(0));
+        h.expect_log(&["|l|g|v.output|l.input1|false"]);
+    }
 
-        // The next restart finds only `lastStatus`, which `load_backup` never reads: the latch is lost.
+    #[test]
+    fn var_change_reads_a_legacy_last_status_row() {
+        let mut h = Harness::new();
+        mk_var(&mut h, "global", "n", "number", Some(json!(1)));
+        start(&mut h, vec![change(cmp_props("number", ">", json!(5))), lvl("l"), sig("s")]);
+        h.engine.flush_backups();
+        // Earlier builds left the full-backup row under the other key.
+        h.kv.apply(TABLE_DEFAULT, &[("g|v|lastStatus".to_string(), "true".to_string())], &["g|v|lastState".to_string()]).unwrap();
         h.restart();
         h.take_log();
         set_var(&mut h, "n", json!(8));
-        h.expect_log(&["|l|g|v.output|l.input1|true", "|l|g|v.output|s.input1|null"]);
-        // ... and that edge writes `lastState` again.
-        assert_eq!(backup(&mut h).get("g|v|lastState").map(String::as_str), Some("true"));
+        h.expect_log(&[]);
+        let b = h.kv.table(TABLE_DEFAULT);
+        assert_eq!(b.get("g|v|lastState").map(String::as_str), Some("true"), "{b:?}");
+        assert!(!b.contains_key("g|v|lastStatus"), "{b:?}");
     }
 
     #[test]
@@ -726,10 +751,9 @@ mod tests {
         set_var(&mut h, "n", json!(3));
         h.expect_log(&[]); // false restored: no edge on another false
         h.engine.delete_graph("g");
-        // `clearBackup` deletes `lastState` only; the `lastStatus` row written by the startup
-        // replace stays behind (same quirk as the key mismatch).
         let b = backup(&mut h);
         assert!(!b.contains_key("g|v|lastState"), "{b:?}");
+        assert!(!b.contains_key("g|v|lastStatus"), "{b:?}");
     }
 
     // ------------------------------------------------------------------ varGet
@@ -888,11 +912,21 @@ mod tests {
         start(&mut h, vec![n, sig("s")]);
         h.inject_signal("g", "sn", "input");
         h.expect_log(&["|e|g|sn|-1|Variable does not exist"]);
-        // Infinity cannot be represented in the variable store (deviation: the official engine
-        // stores it and persists `null`); it is rejected with the VarDB type error instead.
-        start(&mut h, vec![setter("varSetNumber", json!([el_const("1/0")])), sig("s")]);
+        // Infinity cannot be represented in the variable store (the official engine stores it
+        // and persists `null`); it is a `Math error`, like the calculator's `0/0`.
+        for expr in ["1/0", "-1/0", "1e308*10"] {
+            start(&mut h, vec![setter("varSetNumber", json!([el_const(expr)])), sig("s")]);
+            h.inject_signal("g", "sn", "input");
+            h.expect_log(&["|e|g|sn|-1|Math error"]);
+        }
+        assert_eq!(value_of(&h, "m"), json!(1), "the variable keeps its old value");
+        // Also into a string variable.
+        mk_var(&mut h, "global", "str", "string", None);
+        let mut n = setter("varSetNumber", json!([el_const("1/0")]));
+        n["props"]["id"] = json!("str");
+        start(&mut h, vec![n, sig("s")]);
         h.inject_signal("g", "sn", "input");
-        h.expect_log(&["|e|g|sn|-1|Invalid value type"]);
+        h.expect_log(&["|e|g|sn|-1|Math error"]);
     }
 
     #[test]
@@ -998,10 +1032,10 @@ mod tests {
             h.inject_signal("g", "sn", "input");
             h.expect_log(&["|e|g|sn|-1|Invalid value type"]);
         }
-        // Deviation: `Number("Infinity")` is accepted by the official engine; here it is rejected.
+        // `Number("Infinity")` is accepted by the official engine; here it is a `Math error`.
         start(&mut h, vec![setter("varSetString", json!([el_const("Infinity")])), sig("s")]);
         h.inject_signal("g", "sn", "input");
-        h.expect_log(&["|e|g|sn|-1|Invalid value type"]);
+        h.expect_log(&["|e|g|sn|-1|Math error"]);
     }
 
     #[test]

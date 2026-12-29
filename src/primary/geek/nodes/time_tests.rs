@@ -1,4 +1,5 @@
-//! Tests of the time family (spec §4.4–§4.6, §4.12, §4.17, §4.18, §10 quirks 6, 8, 10).
+//! Tests of the time family (spec §4.4–§4.6, §4.12, §4.17, §4.18; the fixed official quirks of
+//! §10: 6 holiday table, 8 statusLast, 10 timer persistence, plus `loop` interval > 0).
 //!
 //! The harness clock starts at 2026-01-01 00:00 UTC+8, a Thursday. `sig` sinks log signal
 //! links, `lvl` sinks log level links; every node under test feeds both.
@@ -209,6 +210,9 @@ fn simple_time_node_validation_messages() {
     assert_eq!(check_node(&lp(json!({"interval": 10}), ins.clone(), json!({"output": []}))), Ok(()));
     assert_eq!(super::check_loop(&mk("nop", json!({}), json!({}), json!({}))), Err("Wrong type".into()));
     assert_eq!(err(lp(json!({"interval": 1.5}), ins.clone(), json!({"output": []}))), "Invalid interval");
+    // Official accepts 0 and negative intervals (a zero interval spins the engine).
+    assert_eq!(err(lp(json!({"interval": 0}), ins.clone(), json!({"output": []}))), "Invalid interval");
+    assert_eq!(err(lp(json!({"interval": -1000}), ins.clone(), json!({"output": []}))), "Invalid interval");
     assert_eq!(err(lp(json!({}), ins.clone(), json!({"output": []}))), "Invalid interval");
     assert_eq!(err(lp(json!({"interval": 1}), json!({"stop": null}), json!({"output": []}))), "No start");
     assert_eq!(err(lp(json!({"interval": 1}), json!({"start": null}), json!({"output": []}))), "No stop");
@@ -343,34 +347,37 @@ fn alarm_in_holiday_filter_follows_the_holiday_table() {
 }
 
 #[test]
-fn alarm_with_holiday_filter_and_no_table_dies_silently() {
+fn alarm_with_holiday_filter_and_no_table_logs_and_keeps_rearming() {
     let mut h = Harness::new();
     start(&mut h, vec![alarm("a", periodic(8, 0, 0, json!({"inHoliday": true})))]).unwrap();
     h.take_log();
     assert_eq!(h.engine.timer_count(), 1);
     h.advance(8 * H);
-    // The filter threw (`Holiday setting not synced`): no pulse, no `e` line, no re-arm.
-    h.expect_log(&[]);
-    assert_eq!(h.engine.timer_count(), 0);
-    // A table appearing later does not revive the node.
+    // The lookup failed (`Holiday setting not synced`): no pulse, an `e` line, and the next
+    // day's alarm is armed (official: the exception skipped the re-arm for good).
+    h.expect_log(&["|e|g|a|-1|Holiday setting not synced"]);
+    assert_eq!(h.engine.timer_count(), 1);
+    h.advance(DAY);
+    h.expect_log(&["|e|g|a|-1|Holiday setting not synced"]);
+    // The table appears: 2026-01-03 is a holiday, the node fires normally again.
     put_holiday(&h);
-    h.advance(3 * DAY);
-    h.expect_log(&[]);
-    // Re-adding the graph does.
-    start(&mut h, vec![alarm("a", periodic(8, 0, 0, json!({"inHoliday": true})))]).unwrap();
+    h.advance(DAY);
+    h.expect_log(&[&pulse("a")]);
     assert_eq!(h.engine.timer_count(), 1);
 }
 
 #[test]
-fn alarm_dies_when_the_table_lacks_the_year_it_fires_in() {
+fn alarm_survives_a_table_that_lacks_the_year_it_fires_in() {
     // 2027-12-31 23:00 → fires 2028-01-01 00:30, the table only has 2026 and 2027.
     let mut h = Harness::at(T0_MS + (730 * DAY) as i64 - H as i64, UTC8_MS);
     put_holiday(&h);
     start(&mut h, vec![alarm("a", periodic(0, 30, 0, json!({"inHoliday": true})))]).unwrap();
     h.take_log();
     h.advance(H + 30 * MIN);
-    h.expect_log(&[]);
-    assert_eq!(h.engine.timer_count(), 0, "`Does not have setting for year 2028` escaped the callback");
+    h.expect_log(&["|e|g|a|-1|Does not have setting for year 2028"]);
+    assert_eq!(h.engine.timer_count(), 1, "re-armed for the next day");
+    h.advance(DAY);
+    h.expect_log(&["|e|g|a|-1|Does not have setting for year 2028"]);
 }
 
 #[test]
@@ -584,16 +591,52 @@ fn time_range_in_holiday_filter() {
 }
 
 #[test]
-fn time_range_with_holiday_filter_and_no_table_fails_the_graph() {
+fn time_range_with_holiday_filter_and_no_table_loads_and_retries() {
+    // Official: `Holiday setting not synced` thrown from `init` fails the whole graph load.
     let mut h = Harness::new();
-    let e = start(&mut h, vec![range("t", (8, 0, 0), (18, 0, 0), json!({"inHoliday": false}))]).unwrap_err();
-    assert_eq!(e, "Holiday setting not synced");
-    assert!(!h.engine.has_graph("g"));
-    // Year missing: 2028.
+    start(&mut h, vec![range("t", (8, 0, 0), (18, 0, 0), json!({"inHoliday": false}))]).unwrap();
+    assert!(h.engine.has_graph("g"));
+    // One `e` line, no emission (output stays high-Z), a retry alarm is armed.
+    h.expect_log(&[&rule_on(), "|e|g|t|-1|Holiday setting not synced"]);
+    assert_eq!(h.engine.timer_count(), 1);
+    // Further retries while the table is missing stay quiet.
+    h.advance(3 * H);
+    h.expect_log(&[]);
+    assert_eq!(h.engine.timer_count(), 1);
+    // The table is synced: the next retry resolves the level (01-01 is a holiday: outside the
+    // work-day window) and arms the real boundary, the next work day's 08:00 (01-04).
+    put_holiday(&h);
+    h.advance(super::HOLIDAY_RETRY_MS as u64);
+    h.expect_log(&[&level("t", false)]);
+    assert_eq!(h.engine.timer_count(), 1);
+    h.advance(3 * DAY + 8 * H);
+    let got = h.log_lines();
+    assert_eq!(got, vec![level("t", true), pulse("t")]);
+}
+
+#[test]
+fn time_range_with_a_year_missing_from_the_table_loads_and_logs_once() {
     let mut h = Harness::at(T0_MS + (731 * DAY) as i64, UTC8_MS);
     put_holiday(&h);
-    let e = start(&mut h, vec![range("t", (8, 0, 0), (18, 0, 0), json!({"inHoliday": false}))]).unwrap_err();
-    assert_eq!(e, "Does not have setting for year 2028");
+    start(&mut h, vec![range("t", (8, 0, 0), (18, 0, 0), json!({"inHoliday": false}))]).unwrap();
+    assert!(h.engine.has_graph("g"));
+    h.expect_log(&[&rule_on(), "|e|g|t|-1|Does not have setting for year 2028"]);
+    h.advance(2 * DAY);
+    h.expect_log(&[]);
+    // A timezone change re-evaluates immediately; still unknown, still quiet.
+    h.clock.set_offset(0);
+    h.engine.check_time_change();
+    h.settle();
+    h.expect_log(&[]);
+}
+
+#[test]
+fn time_range_hard_errors_still_fail_the_graph() {
+    // An empty weekday list never matches: no boundary within 100 days is a real error.
+    let mut h = Harness::new();
+    let e = start(&mut h, vec![range("t", (8, 0, 0), (18, 0, 0), json!({"day": []}))]).unwrap_err();
+    assert_eq!(e, "Can not find the next start");
+    assert!(!h.engine.has_graph("g"));
 }
 
 #[test]
@@ -730,17 +773,83 @@ fn delay_zero_timeout_fires_immediately_and_deleting_cancels() {
     assert_eq!(h.engine.timer_count(), 0);
 }
 
+fn deadline_row(h: &mut Harness, node: &str) -> Option<String> {
+    backup(h).get(&format!("g|{node}|deadline")).cloned()
+}
+
 #[test]
-fn delay_is_not_persisted() {
+fn delay_survives_a_restart_with_its_remaining_time() {
     let mut h = Harness::new();
     start_persisted(&mut h, vec![delay(1000)]);
     h.take_log();
+    h.advance(50);
     h.inject_signal("g", "d", "input");
+    let deadline = T0_MS + 1050;
+    assert_eq!(deadline_row(&mut h, "d"), Some(deadline.to_string()));
+    h.advance(400);
     h.restart();
     h.take_log();
+    assert_eq!(h.engine.timer_count(), 1, "re-armed by init");
+    h.advance(599);
+    h.expect_log(&[]);
+    h.advance(1);
+    h.expect_log(&[&pulse("d")]);
+    // Fired: the row is gone and a second restart arms nothing.
+    assert_eq!(deadline_row(&mut h, "d"), None);
+    h.restart();
+    h.take_log();
+    assert_eq!(h.engine.timer_count(), 0);
     h.advance(5000);
     h.expect_log(&[]);
-    assert!(backup(&mut h).keys().all(|k| !k.starts_with("g|d|")));
+}
+
+#[test]
+fn delay_retrigger_moves_the_stored_deadline_and_a_resave_clears_it() {
+    let mut h = Harness::new();
+    start_persisted(&mut h, vec![delay(1000)]);
+    h.inject_signal("g", "d", "input");
+    h.advance(600);
+    h.inject_signal("g", "d", "input");
+    assert_eq!(deadline_row(&mut h, "d"), Some((T0_MS + 1600).to_string()));
+    h.take_log();
+    h.restart();
+    h.take_log();
+    h.advance(999);
+    h.expect_log(&[]);
+    h.advance(1);
+    h.expect_log(&[&pulse("d")]);
+    // Re-saving the graph clears node state like every other backup (spec §10.3).
+    h.inject_signal("g", "d", "input");
+    assert!(deadline_row(&mut h, "d").is_some());
+    start_persisted(&mut h, vec![delay(1000)]);
+    assert_eq!(deadline_row(&mut h, "d"), None);
+}
+
+#[test]
+fn delay_due_during_the_restart_fires_once_within_the_grace_and_is_dropped_after_it() {
+    let grace = super::RESTORE_GRACE_MS as u64;
+    // Due 1 s into the downtime, back within the grace: fires once, right after startup.
+    let mut h = Harness::new();
+    start_persisted(&mut h, vec![delay(1000)]);
+    h.inject_signal("g", "d", "input");
+    h.take_log();
+    h.clock.advance(1000 + grace);
+    h.restart();
+    h.expect_log(&[&pulse("d")]);
+    assert_eq!(deadline_row(&mut h, "d"), None);
+    h.advance(10_000);
+    h.expect_log(&[]);
+
+    // One millisecond past the grace: dropped, nothing fires, the row is cleaned up.
+    let mut h = Harness::new();
+    start_persisted(&mut h, vec![delay(1000)]);
+    h.inject_signal("g", "d", "input");
+    h.take_log();
+    h.clock.advance(1000 + grace + 1);
+    h.restart();
+    h.expect_log(&[]);
+    assert_eq!(deadline_row(&mut h, "d"), None);
+    assert_eq!(h.engine.timer_count(), 0);
 }
 
 // ------------------------------------------------------------------ loop
@@ -781,16 +890,87 @@ fn loop_emits_at_once_then_every_interval_until_stopped() {
     h.expect_log(&[&pulse("p")]);
 }
 
+fn loop_rows(h: &mut Harness) -> (Option<String>, Option<String>) {
+    let b = backup(h);
+    (b.get("g|p|running").cloned(), b.get("g|p|deadline").cloned())
+}
+
 #[test]
-fn loop_is_not_restarted_by_a_reload() {
+fn fast_loop_resumes_after_a_restart_without_an_extra_pulse() {
     let mut h = Harness::new();
     start_persisted(&mut h, vec![looper(1000)]);
     h.inject_signal("g", "p", "start");
+    h.advance(2500);
     h.take_log();
+    // Short intervals persist only the running flag (no write per round).
+    assert_eq!(loop_rows(&mut h), (Some("true".into()), None));
+    h.restart();
+    h.expect_log(&[]);
+    assert_eq!(h.engine.timer_count(), 1);
+    h.advance(999);
+    h.expect_log(&[]);
+    h.advance(1);
+    h.expect_log(&[&pulse("p")]);
+    h.advance(2000);
+    h.expect_log(&[&pulse("p"), &pulse("p")]);
+    // `start` while resumed changes nothing; `stop` ends it for good, also across a restart.
+    h.inject_signal("g", "p", "start");
+    h.expect_log(&[]);
+    h.inject_signal("g", "p", "stop");
+    assert_eq!(loop_rows(&mut h), (None, None));
     h.restart();
     h.take_log();
     h.advance(5000);
     h.expect_log(&[]);
+    assert_eq!(h.engine.timer_count(), 0);
+}
+
+#[test]
+fn long_loop_keeps_its_phase_across_a_restart() {
+    let mut h = Harness::new();
+    start_persisted(&mut h, vec![looper(10 * MIN)]);
+    h.inject_signal("g", "p", "start");
+    h.advance(4 * MIN);
+    h.take_log();
+    assert_eq!(loop_rows(&mut h), (Some("true".into()), Some((T0_MS + 10 * MIN as i64).to_string())));
+    h.restart();
+    h.expect_log(&[]);
+    h.advance(6 * MIN - 1);
+    h.expect_log(&[]);
+    h.advance(1);
+    h.expect_log(&[&pulse("p")]);
+    h.advance(10 * MIN);
+    h.expect_log(&[&pulse("p")]);
+}
+
+#[test]
+fn long_loop_round_missed_during_the_restart_gives_one_catch_up_pulse_or_none() {
+    let grace = super::RESTORE_GRACE_MS as u64;
+    // Next round fell due 1 s into the outage, back within the grace: one pulse, then the cadence.
+    let mut h = Harness::new();
+    start_persisted(&mut h, vec![looper(10 * MIN)]);
+    h.inject_signal("g", "p", "start");
+    h.take_log();
+    h.clock.advance(10 * MIN + grace);
+    h.restart();
+    h.expect_log(&[&pulse("p")]);
+    h.advance(10 * MIN - 1);
+    h.expect_log(&[]);
+    h.advance(1);
+    h.expect_log(&[&pulse("p")]);
+
+    // Missed by more than the grace: no pulse, the loop keeps running on a fresh interval.
+    let mut h = Harness::new();
+    start_persisted(&mut h, vec![looper(10 * MIN)]);
+    h.inject_signal("g", "p", "start");
+    h.take_log();
+    h.clock.advance(10 * MIN + grace + 1);
+    h.restart();
+    h.expect_log(&[]);
+    h.advance(10 * MIN - 1);
+    h.expect_log(&[]);
+    h.advance(1);
+    h.expect_log(&[&pulse("p")]);
 }
 
 // ------------------------------------------------------------------ eventSequence
@@ -834,6 +1014,44 @@ fn event_sequence_needs_input2_within_the_timeout() {
     h.expect_log(&[]);
 }
 
+#[test]
+fn event_sequence_window_survives_a_restart_for_its_remaining_time() {
+    let mut h = Harness::new();
+    start_persisted(&mut h, vec![seq(1000)]);
+    h.inject_signal("g", "e", "input1");
+    h.advance(300);
+    assert_eq!(deadline_row(&mut h, "e"), Some((T0_MS + 1000).to_string()));
+    h.take_log();
+    h.restart();
+    h.take_log();
+    h.advance(600);
+    h.inject_signal("g", "e", "input2");
+    h.expect_log(&[&pulse("e")]);
+    assert_eq!(deadline_row(&mut h, "e"), None, "completing the sequence clears the row");
+    // Window still open after the restart, but it runs out.
+    h.inject_signal("g", "e", "input1");
+    h.restart();
+    h.take_log();
+    h.advance(1000);
+    assert_eq!(deadline_row(&mut h, "e"), None, "expiry clears the row");
+    h.inject_signal("g", "e", "input2");
+    h.expect_log(&[]);
+}
+
+#[test]
+fn event_sequence_window_that_closed_during_the_restart_is_gone() {
+    let mut h = Harness::new();
+    start_persisted(&mut h, vec![seq(1000)]);
+    h.inject_signal("g", "e", "input1");
+    h.take_log();
+    h.clock.advance(1500);
+    h.restart();
+    h.take_log();
+    assert_eq!(deadline_row(&mut h, "e"), None);
+    h.inject_signal("g", "e", "input2");
+    h.expect_log(&[]);
+}
+
 // ------------------------------------------------------------------ statusLast
 
 fn status(timeout: u64) -> Value {
@@ -870,38 +1088,91 @@ fn status_last_emits_true_after_the_hold_time() {
 }
 
 #[test]
-fn status_last_emits_false_on_every_non_true_update() {
+fn status_last_emits_false_only_when_the_output_changes() {
     let mut h = Harness::new();
     start(&mut h, vec![status(1000)]).unwrap();
     h.take_log();
-    // Never was true, still emits (quirk 8), every time; high-Z counts as non-true as well.
+    // The output starts high-Z: the first non-true update is a change, repeats are not
+    // (official emitted `false` every time). High-Z counts as non-true as well.
     h.inject_level("g", "s", "input", false);
     h.inject_level("g", "s", "input", false);
-    h.expect_log(&[&level("s", false), &level("s", false)]);
-    highz(&mut h, "input");
     h.expect_log(&[&level("s", false)]);
-    // A non-true update during the hold cancels it.
+    highz(&mut h, "input");
+    h.expect_log(&[]);
+    // A non-true update that cancels a hold changes nothing while the output is already false.
     h.inject_level("g", "s", "input", true);
     h.advance(500);
     h.inject_level("g", "s", "input", false);
-    h.expect_log(&[&level("s", false)]);
+    h.expect_log(&[]);
     h.advance(5000);
     h.expect_log(&[]);
     assert_eq!(h.engine.timer_count(), 0);
+    // After the output went true, the next non-true update is a real change.
+    h.inject_level("g", "s", "input", true);
+    h.advance(1000);
+    h.expect_log(&[&level("s", true), &pulse("s")]);
+    highz(&mut h, "input");
+    h.expect_log(&[&level("s", false)]);
+    h.inject_level("g", "s", "input", false);
+    h.expect_log(&[]);
     // Signals are ignored.
     h.inject_signal("g", "s", "input");
     h.expect_log(&[]);
 }
 
 #[test]
-fn status_last_is_not_persisted() {
+fn status_last_hold_survives_a_restart() {
+    let mut h = Harness::new();
+    start_persisted(&mut h, vec![status(1000)]);
+    h.inject_level("g", "s", "input", true);
+    h.advance(400);
+    assert_eq!(deadline_row(&mut h, "s"), Some((T0_MS + 1000).to_string()));
+    h.take_log();
+    h.restart();
+    h.take_log();
+    // The upstream node re-reports `true` after startup: the running hold is not restarted.
+    h.inject_level("g", "s", "input", true);
+    h.advance(599);
+    h.expect_log(&[]);
+    h.advance(1);
+    h.expect_log(&[&level("s", true), &pulse("s")]);
+    assert_eq!(deadline_row(&mut h, "s"), None);
+    // A non-true update after the restart cancels a restored hold.
     let mut h = Harness::new();
     start_persisted(&mut h, vec![status(1000)]);
     h.inject_level("g", "s", "input", true);
     h.take_log();
     h.restart();
     h.take_log();
+    h.inject_level("g", "s", "input", false);
+    h.expect_log(&[&level("s", false)]);
+    assert_eq!(deadline_row(&mut h, "s"), None);
     h.advance(5000);
     h.expect_log(&[]);
-    assert!(backup(&mut h).keys().all(|k| !k.starts_with("g|s|")));
+}
+
+#[test]
+fn status_last_hold_due_during_the_restart_fires_within_the_grace_only() {
+    let grace = super::RESTORE_GRACE_MS as u64;
+    let mut h = Harness::new();
+    start_persisted(&mut h, vec![status(1000)]);
+    h.inject_level("g", "s", "input", true);
+    h.take_log();
+    h.clock.advance(1000 + grace);
+    h.restart();
+    h.expect_log(&[&level("s", true), &pulse("s")]);
+    assert_eq!(deadline_row(&mut h, "s"), None);
+
+    let mut h = Harness::new();
+    start_persisted(&mut h, vec![status(1000)]);
+    h.inject_level("g", "s", "input", true);
+    h.take_log();
+    h.clock.advance(1000 + grace + 1);
+    h.restart();
+    h.expect_log(&[]);
+    assert_eq!(deadline_row(&mut h, "s"), None);
+    // The hold was forgotten: a new `true` starts a fresh one.
+    h.inject_level("g", "s", "input", true);
+    h.advance(1000);
+    h.expect_log(&[&level("s", true), &pulse("s")]);
 }

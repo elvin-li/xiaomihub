@@ -7,7 +7,7 @@ change is in `nodes/<family>.rs`; the registry (`nodes/mod.rs`) already points a
 when you keep those names.
 
 Behaviour source of truth: `ENGINE_SPEC.md` §3 (signals), §4.x (the node), §5 (services),
-§10 (quirks to copy). Reimplement behaviour, error strings and log formats in your own code;
+§10 (quirks: the ones listed under "Fixed official bugs" below are deliberately NOT copied). Reimplement behaviour, error strings and log formats in your own code;
 never copy code from the raw pseudo-JS in `re/js/` (read-only detail checks).
 
 ## 1. The three pieces of a node
@@ -99,7 +99,7 @@ h.restart();                                      // new engine over the same fi
 ```
 
 For every node write: one test per validation message, one per behaviour note in the spec
-(including quirks from §10), and one restart test for each backup key. Keep tests small and
+(including the §10 notes), and one restart test for each backup key. Keep tests small and
 single-threaded friendly (the crate runs with `--test-threads=2`).
 
 ## 6. Services still missing (add them in the lane that needs them)
@@ -122,9 +122,34 @@ Expose a service to nodes through `NodeCtx` (add a method plus the field in `Nod
 | `nodes/var.rs` | varChange, varGet, varSetNumber, varSetString | §4.23–§4.26 |
 
 Hints: `deviceInput` / `varChange` are edge-triggered on the compare result (`lastState`,
-backup only for booleans; the varChange backup-key quirk is §4.23); `delay`, `loop`,
-`eventSequence`, `statusLast` and `condition`-style timers are never persisted;
+backup only for booleans); `delay`, `loop`, `eventSequence` and `statusLast` persist an absolute
+`deadline` backup (see `nodes/time.rs`), `condition`'s timer is 0 ms and needs none;
 `alarmClock` / `timeRange` use `set_alarm` plus `on_time_change`; device nodes subscribe in
 `attach` and read the value from `eval_state("value", ..)`; `deviceOutput` always ends with
 `emit()` after the device reply, success or failure. Implemented examples to copy from:
 `nodes/logic.rs` (levels, backups, zero-delay timer), `nodes/flow.rs` (counters, restore).
+
+## 8. Fixed official bugs (not copied)
+
+The official engine's mistakes are fixed where the UI and the file formats stay compatible
+(spec §10 numbering). Wire formats, file formats, API result shapes and the error strings of
+real validation are unchanged.
+
+| §10 | official | here |
+|---|---|---|
+| 1 | `setGraph` writes files, then constructs; an `init` failure stays on disk | an enabled graph is constructed on a throw-away engine first (`Engine::validate_graph`); failure rejects the call, nothing is written. `changeGraphConfig` enabling a graph does the same before storing the config |
+| 4 | `/` etc. in ids accepted by `setGraph` | rejected (`Invalid id`) |
+| 5 | `deviceOutput` ignores `min/max/step` | a `dtype: "number"` variable value is clamped to `[min, max]` and rounded to `min + k*step` when `min < max` and `step > 0` |
+| 6 | `alarmClock` dies on a holiday lookup error; `timeRange` fails the graph load | alarm: `e` line, firing skipped, re-armed. timeRange: one `e` line, no emission, retry every 10 min and on timezone change |
+| 7 | `varChange` full backup writes `lastStatus`, loads `lastState` | one key, `lastState` (`lastStatus` still read as a fallback) |
+| 8 | `statusLast` emits `false` on every non-`true` update | only when the output changes |
+| 9 | `counter` counts past `n` forever | saturates at `n` (same outputs, no growth, no backup write) |
+| 10 | timers of `delay`/`loop`/`eventSequence`/`statusLast` lost on restart | `deadline` backups, see the module docs of `nodes/time.rs` |
+| 11 | `getLog` reads whole files | reads at most `LOG_READ_MAX` bytes (newest lines when larger) |
+| – | `deviceInput` event without `arguments` throws | fires on every event |
+| – | `loop` accepts `interval <= 0` | `Invalid interval` |
+| – | `varSetNumber` of `1/0` stored `Infinity` (persisted as `null`) | `e` line `Math error` |
+| – | `createVar` accepts a string longer than the 512 limit its setter enforces | `String too long (>512)` |
+
+Still copied on purpose: re-saving a graph clears all node state (§10.3), `changeGraphConfig`
+replaces the stored cfg wholesale (§10.2), `counter`'s `zero` always emits `false`.

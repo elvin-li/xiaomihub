@@ -146,13 +146,21 @@ impl Engine {
             }
         }
         let content = json!({"id": id, "nodes": list});
+        let enable = cfg.get("enable") == Some(&Value::Bool(true));
+        // Official writes the files and only then constructs the graph, so a graph that passes
+        // `checkParams` but fails in `init` stays on disk and is retried at every boot
+        // (spec §10.1). Here an enabled graph is constructed on a throw-away engine first: a
+        // failure rejects the call and leaves the files and the running graph alone.
+        if enable {
+            self.validate_graph(&content).map_err(internal)?;
+        }
         let (graph_rel, cfg_rel) = (Storage::graph_rel(id), Storage::cfg_rel(id));
         self.storage().ensure_graph_dir();
         self.storage().delete(&graph_rel);
         self.storage().delete(&cfg_rel);
         self.storage().save(&cfg_rel, cfg);
         self.storage().save(&graph_rel, &content);
-        if cfg.get("enable") == Some(&Value::Bool(true)) {
+        if enable {
             self.add_graph(&content, None).map_err(internal)?;
         } else {
             self.delete_graph(id);
@@ -182,11 +190,19 @@ impl Engine {
         }
         let cfg_rel = Storage::cfg_rel(id);
         self.storage().file_size(&cfg_rel).map_err(internal)?;
+        // Enabling: load and construct the graph before the new config is stored, so a graph
+        // that cannot start is not left marked as enabled (official stores the config first).
+        let content = if enable && !self.has_graph(id) {
+            let content = self.storage().load(&Storage::graph_rel(id)).map_err(internal)?;
+            self.validate_graph(&content).map_err(internal)?;
+            Some(content)
+        } else {
+            None
+        };
         self.storage().delete(&cfg_rel);
         self.storage().save(&cfg_rel, p);
         if enable {
-            if !self.has_graph(id) {
-                let content = self.storage().load(&Storage::graph_rel(id)).map_err(internal)?;
+            if let Some(content) = content {
                 self.add_graph(&content, None).map_err(internal)?;
             }
         } else {
@@ -372,6 +388,58 @@ mod tests {
         // A disabled save does not start the graph.
         e.api_set_graph(&graph("g2", false, vec![])).unwrap();
         assert!(!e.has_graph("g2"));
+    }
+
+    /// Passes `checkParams`, fails in `init` (an empty weekday list never matches).
+    fn init_failing_node() -> Value {
+        let hms = json!({"hour": 8, "minute": 0, "second": 0});
+        let end = json!({"hour": 18, "minute": 0, "second": 0});
+        node("t", "timeRange", json!({"start": hms, "end": end, "filter": {"day": []}}), json!({}), json!({"output": []}))
+    }
+
+    #[test]
+    fn set_graph_rejects_a_graph_that_fails_init_and_writes_nothing() {
+        let mut h = Harness::new();
+        let e = &mut h.engine;
+        // Official: files are written first, `init` throws afterwards, and the broken graph is
+        // retried at every boot. Here nothing is written.
+        assert_eq!(code(e.api_set_graph(&graph("bad", true, vec![init_failing_node()]))), (-10004, "Can not find the next start".into()));
+        assert!(!e.has_graph("bad"));
+        assert_eq!(e.api_get_graph_list().unwrap(), json!([]));
+        assert_eq!(code(e.api_get_graph(&json!({"id": "bad"}))).0, -10004, "no graph file");
+        assert!(e.storage().file_size(&Storage::cfg_rel("bad")).is_err());
+        assert!(e.storage().file_size(&Storage::graph_rel("bad")).is_err());
+        // A running graph with the same id and its files stay untouched by a failing re-save.
+        let good = vec![node("a", "onLoad", json!({}), json!({}), json!({"output": []}))];
+        e.api_set_graph(&graph("g", true, good.clone())).unwrap();
+        assert!(e.has_graph("g"));
+        assert_eq!(code(e.api_set_graph(&graph("g", true, vec![init_failing_node()]))).0, -10004);
+        assert!(e.has_graph("g"));
+        assert_eq!(e.api_get_graph(&json!({"id": "g"})).unwrap(), json!({"id": "g", "nodes": good}));
+        // Disabled graphs are not constructed, so they can still be saved.
+        e.api_set_graph(&graph("off", false, vec![init_failing_node()])).unwrap();
+        assert_eq!(e.api_get_graph_list().unwrap().as_array().unwrap().len(), 2);
+        // Enabling it is refused before the config changes.
+        let on = json!({"id": "off", "enable": true, "uiType": "t"});
+        assert_eq!(code(e.api_change_graph_config(&on)), (-10004, "Can not find the next start".into()));
+        assert!(!e.has_graph("off"));
+        let cfgs = e.api_get_graph_list().unwrap();
+        assert!(cfgs.as_array().unwrap().iter().all(|c| c["enable"] == json!(false) || c["id"] == "g"), "{cfgs}");
+    }
+
+    #[test]
+    fn a_trial_construction_leaves_the_running_engine_alone() {
+        let mut h = Harness::new();
+        let e = &mut h.engine;
+        // `onLoad` emits during `init`; the trial must not log, start timers or touch variables.
+        let nodes = vec![
+            node("a", "onLoad", json!({}), json!({}), json!({"output": ["d.input"]})),
+            node("d", "delay", json!({"timeout": 1000}), json!({"input": null}), json!({"output": []})),
+        ];
+        e.validate_graph(&json!({"id": "t", "nodes": nodes})).unwrap();
+        assert!(!e.has_graph("t"));
+        assert_eq!(e.timer_count(), 0);
+        assert!(h.take_log().is_empty());
     }
 
     #[test]

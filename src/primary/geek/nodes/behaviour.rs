@@ -5,7 +5,7 @@
 
 use super::{check_node, create_node};
 use crate::primary::geek::harness::{node, Harness};
-use crate::primary::geek::hotkv::TABLE_DEFAULT;
+use crate::primary::geek::hotkv::{HotKv, TABLE_DEFAULT};
 use crate::primary::geek::signal::Val;
 use serde_json::{json, Value};
 
@@ -262,7 +262,7 @@ fn only_n_times_and_counter_validation() {
 }
 
 #[test]
-fn counter_levels_and_unbounded_count() {
+fn counter_levels_and_saturates_at_n() {
     let mut h = Harness::new();
     start(
         &mut h,
@@ -276,13 +276,40 @@ fn counter_levels_and_unbounded_count() {
     h.expect_log(&[r#"|i|g|c|{"n":1}"#]);
     h.inject_signal("g", "c", "input");
     h.expect_log(&[r#"|i|g|c|{"n":2}"#, "|l|g|c.output|k.input1|true", "|l|g|c.output|s.input1|null"]);
-    h.inject_signal("g", "c", "input");
-    h.expect_log(&[r#"|i|g|c|{"n":3}"#]); // keeps counting, no output past n
+    // Past n the count stays at n: logged, no output, nothing written.
+    h.engine.flush_backups();
+    let writes = h.kv.writes.load(std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..3 {
+        h.inject_signal("g", "c", "input");
+        h.expect_log(&[r#"|i|g|c|{"n":2}"#]);
+    }
+    assert_eq!(backup(&mut h).get("g|c|counter").map(String::as_str), Some("2"));
+    assert_eq!(h.kv.writes.load(std::sync::atomic::Ordering::Relaxed), writes, "saturated inputs write no backup");
     h.inject_signal("g", "c", "zero");
     h.expect_log(&[r#"|i|g|c|{"n":0}"#, "|l|g|c.output|k.input1|false"]);
     h.inject_signal("g", "c", "zero");
     h.expect_log(&[r#"|i|g|c|{"n":0}"#, "|l|g|c.output|k.input1|false"]);
     assert_eq!(backup(&mut h).get("g|c|counter").map(String::as_str), Some("0"));
+}
+
+#[test]
+fn counter_clamps_an_oversized_stored_count_and_counts_again_after_zero() {
+    let mut h = Harness::new();
+    let c = node("c", "counter", json!({"n": 2}), json!({"input": null, "zero": null}), json!({"output": ["k.input1"]}));
+    h.engine.api_set_graph(&graph_json("g", vec![c, lvl("k")])).unwrap();
+    // A backup written by the unbounded official counter (or before `n` was lowered).
+    h.engine.flush_backups();
+    h.kv.apply(TABLE_DEFAULT, &[("g|c|counter".to_string(), "57".to_string())], &[]).unwrap();
+    h.restart();
+    h.take_log();
+    h.inject_signal("g", "c", "input");
+    h.expect_log(&[r#"|i|g|c|{"n":2}"#]);
+    assert_eq!(backup(&mut h).get("g|c|counter").map(String::as_str), Some("2"));
+    h.inject_signal("g", "c", "zero");
+    h.take_log();
+    h.inject_signal("g", "c", "input");
+    h.inject_signal("g", "c", "input");
+    h.expect_log(&[r#"|i|g|c|{"n":1}"#, r#"|i|g|c|{"n":2}"#, "|l|g|c.output|k.input1|true"]);
 }
 
 #[test]

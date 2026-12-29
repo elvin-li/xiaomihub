@@ -489,14 +489,17 @@ fn device_input_event_arguments_must_all_match() {
 }
 
 #[test]
-fn device_input_event_without_arguments_list_throws() {
+fn device_input_event_without_arguments_list_fires_on_every_event() {
     let mut h = Harness::new();
     let mut n = click(json!([]));
     n["props"].as_object_mut().unwrap().remove("arguments");
     start(&mut h, vec![n, sig("s")]);
-    // Official quirk: `for (e of props.arguments)` on `undefined` throws; setState logs it.
+    // Official: `for (e of props.arguments)` on `undefined` throws and nothing is emitted.
+    // Here a missing list means "no filter": every event fires, whatever it carries.
     h.notify(event(json!([])));
-    h.expect_log(&["|e|g|d|-1|cannot read property 'Symbol(Symbol.iterator)' of undefined"]);
+    h.expect_log(&["|l|g|d.output|s.input1|null"]);
+    h.notify(event(json!([{"piid": 7, "value": "x"}])));
+    h.expect_log(&["|l|g|d.output|s.input1|null"]);
 }
 
 // ------------------------------------------------------------------ deviceOutput
@@ -563,6 +566,81 @@ fn device_output_value_from_a_variable() {
     h.inject_signal("g", "o3", "trigger");
     h.expect_log(&["|e|g|o3|-1|Variable does not exist", "|l|g|o3.output|s.input2|null"]);
     assert!(h.dev.take_calls().is_empty());
+}
+
+#[test]
+fn device_output_number_variables_are_clamped_and_rounded_to_the_ui_range() {
+    let mut h = Harness::new();
+    let src = |id: &str, extra: Value| {
+        p(json!({"did": "lamp", "siid": 2, "piid": 2, "scope": "global", "id": id, "dtype": "number", "max": 100, "min": 0, "step": 5}), extra)
+    };
+    for (id, v) in [("hi", json!(250)), ("lo", json!(-3)), ("mid", json!(47)), ("up", json!(48.7)), ("ok", json!(55)), ("frac", json!(0.3))] {
+        mk_var(&mut h, "global", id, "number", Some(v));
+    }
+    let o = |nid: &str, props: Value| node(nid, "deviceOutput", props, json!({"trigger": null}), json!({"output": []}));
+    start(
+        &mut h,
+        vec![
+            o("o1", src("hi", json!({}))),
+            o("o2", src("lo", json!({}))),
+            o("o3", src("mid", json!({}))),
+            o("o4", src("up", json!({}))),
+            o("o5", src("ok", json!({}))),
+            // 0.1 steps over [0, 1]: no float noise.
+            o("o6", src("frac", json!({"max": 1, "min": 0, "step": 0.1}))),
+            // Offset range: steps count from `min`.
+            o("o7", src("mid", json!({"max": 60, "min": 2, "step": 10}))),
+            // Rounding up past `max` is clamped back.
+            o("o8", src("up", json!({"max": 49, "min": 0, "step": 10}))),
+            // Unusable ranges leave the value alone.
+            o("o9", src("hi", json!({"max": 0, "min": 0, "step": 5}))),
+            o("o10", src("hi", json!({"step": 0}))),
+            o("o11", src("hi", json!({"dtype": "string"}))),
+        ],
+    );
+    for n in 1..=11 {
+        h.inject_signal("g", &format!("o{n}"), "trigger");
+    }
+    let sent: Vec<Value> = h
+        .dev
+        .take_calls()
+        .into_iter()
+        .map(|c| match c {
+            DeviceOp::SetProperty { value, .. } => value,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        vec![json!(100), json!(0), json!(45), json!(50), json!(55), json!(0.3), json!(52), json!(49), json!(250), json!(250), json!(250)]
+    );
+    // A literal `value` is never touched, and neither is a string variable.
+    let mut h = Harness::new();
+    mk_var(&mut h, "global", "s", "string", Some(json!("abc")));
+    let lit = json!({"did": "lamp", "siid": 2, "piid": 2, "value": 250, "dtype": "number", "max": 100, "min": 0, "step": 5});
+    let strv = json!({"did": "lamp", "siid": 2, "piid": 2, "scope": "global", "id": "s", "dtype": "number", "max": 100, "min": 0, "step": 5});
+    start(&mut h, vec![fan(lit), node("o2", "deviceOutput", strv, json!({"trigger": null}), json!({"output": []}))]);
+    h.inject_signal("g", "o", "trigger");
+    h.inject_signal("g", "o2", "trigger");
+    let sent: Vec<Value> = h.dev.take_calls().into_iter().map(|c| if let DeviceOp::SetProperty { value, .. } = c { value } else { Value::Null }).collect();
+    assert_eq!(sent, vec![json!(250), json!("abc")]);
+}
+
+#[test]
+fn device_output_action_number_inputs_use_their_range_too() {
+    let mut h = Harness::new();
+    mk_var(&mut h, "global", "vol", "number", Some(json!(133)));
+    let act = json!({"did": "spk", "siid": 5, "aiid": 3, "ins": [
+        {"piid": 1, "scope": "global", "id": "vol", "dtype": "number", "max": 100, "min": 0, "step": 1},
+        {"piid": 2, "value": 133}
+    ]});
+    start(&mut h, vec![fan(act), sig("s")]);
+    h.inject_signal("g", "o", "trigger");
+    h.expect_log(&["|i|g|o|[100,133]", "|i|g|o|success", "|l|g|o.output|s.input1|null"]);
+    assert_eq!(
+        h.dev.take_calls(),
+        vec![DeviceOp::Action { did: "spk".into(), siid: 5, aiid: 3, ins: vec![json!({"piid": 1, "value": 100}), json!({"piid": 2, "value": 133})] }]
+    );
 }
 
 #[test]

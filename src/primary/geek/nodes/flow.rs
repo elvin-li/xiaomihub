@@ -89,7 +89,12 @@ pub fn check_counter(t: &Value) -> Result<(), String> {
     check_n_counter(t, "counter")
 }
 
-/// Count signals; output goes `true` exactly at `n`, `false` on reset. Unbounded.
+/// Count signals; output goes `true` exactly when the count reaches `n`, `false` on reset.
+///
+/// The official counter keeps incrementing past `n` (silently, and the backup grows without
+/// bound); here it saturates at `n`: further `input` signals are logged with `{"n":<n>}` and
+/// change nothing (no emission, no backup write), so the observable behaviour is the same.
+/// A stored count above `n` (older backup, or `n` lowered in the UI) is clamped on load.
 pub struct Counter {
     base: NodeBase,
     n: f64,
@@ -111,6 +116,9 @@ impl Node for Counter {
     }
     fn load_backup(&mut self, b: Option<&Map<String, Value>>) {
         load_counter(b, &mut self.counter);
+        if self.counter > self.n {
+            self.counter = self.n;
+        }
     }
     fn generate_backup(&self) -> Map<String, Value> {
         let mut m = Map::new();
@@ -125,6 +133,11 @@ impl Node for Counter {
             return Ok(());
         }
         if port == "input" {
+            if self.counter >= self.n {
+                // Saturated: the official counter would be at n+1, n+2, ... and emit nothing.
+                ctx.log_info(js::json_stringify(&json!({"n": js::num(self.counter)})));
+                return Ok(());
+            }
             self.counter += 1.0;
         } else if port == "zero" {
             self.counter = 0.0;

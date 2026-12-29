@@ -228,6 +228,14 @@ impl VarDb {
                 if value.is_some() && !matches!(value, Some(Value::String(_))) {
                     return Err("Invalid value".into());
                 }
+                // The official constructor skips the length limit that its setter enforces, so
+                // a variable could be created with a value no later `setValue` would accept.
+                // Rows loaded from the hot store stay lenient (they may predate this check).
+                if let (Some(Value::String(v)), false) = (value, from_backup) {
+                    if v.encode_utf16().count() > MAX_STRING_LEN {
+                        return Err(format!("String too long (>{MAX_STRING_LEN})"));
+                    }
+                }
                 VarType::String
             }
             _ => return Err(format!("Can not create {}", js::to_js_string(e.get("type")))),
@@ -401,9 +409,14 @@ mod tests {
         assert_eq!(set(&mut d, "😀".repeat(257)), Err("String too long (>512)".into()));
         // A rejected write keeps the stored value.
         assert_eq!(d.get_value(&json!({"scope":"g","id":"s"})).unwrap(), json!("😀".repeat(256)));
-        // The official constructor does not apply the limit, only the setter does.
-        d.create(&json!({"scope":"g","id":"t","type":"string","value":"y".repeat(600)})).unwrap();
-        assert_eq!(d.get_value(&json!({"scope":"g","id":"t"})).unwrap(), json!("y".repeat(600)));
+        // The official constructor does not apply the limit (only its setter does); here
+        // `create` enforces it too, so no variable holds a value `setValue` would refuse.
+        assert_eq!(
+            d.create(&json!({"scope":"g","id":"t","type":"string","value":"y".repeat(513)})),
+            Err("String too long (>512)".into())
+        );
+        assert!(d.get_value(&json!({"scope":"g","id":"t"})).is_err(), "nothing was created");
+        d.create(&json!({"scope":"g","id":"t","type":"string","value":"y".repeat(512)})).unwrap();
     }
 
     #[test]
