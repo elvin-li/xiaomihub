@@ -288,6 +288,13 @@ impl UniHomeLinkHub {
         self.table.read().unwrap_or_else(|e| e.into_inner()).devices.len()
     }
 
+    /// Last known value of one property (`siid.piid`) of `did`, as JSON.
+    pub fn prop_json(&self, did: &str, siid: u32, piid: u32) -> Option<serde_json::Value> {
+        let g = self.table.read().unwrap_or_else(|e| e.into_inner());
+        let idx = *g.by_did.get(did)?;
+        g.devices.get(idx)?.props.get(&(siid, piid)).map(LinkVal::to_json)
+    }
+
     /// Live online flag per DID, without building per-property JSON.
     pub fn online_by_did(&self) -> HashMap<String, bool> {
         let g = self.table.read().unwrap_or_else(|e| e.into_inner());

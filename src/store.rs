@@ -313,6 +313,35 @@ impl HubStore {
         Ok(applied)
     }
 
+    /// Create hot table `table` if it does not exist yet (`key CHAR PRIMARY KEY, value CHAR`).
+    pub fn hot_ensure_table(&self, table: &str) -> Result<()> {
+        let tbl = valid_hot_table(table)?;
+        let conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute_batch(&format!(
+            r#"CREATE TABLE IF NOT EXISTS "{tbl}"(key CHAR PRIMARY KEY, value CHAR NOT NULL)"#
+        ))?;
+        Ok(())
+    }
+
+    /// Delete `keys` from hot table `table` in one transaction; returns rows removed.
+    pub fn hot_delete_keys(&self, table: &str, keys: &[String]) -> Result<usize> {
+        let tbl = valid_hot_table(table)?;
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let mut removed = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(&format!(r#"DELETE FROM "{tbl}" WHERE key = ?1"#))?;
+            for k in keys {
+                removed += stmt.execute(params![k])?;
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
     pub fn hot_get(&self, table: &str, key: &str) -> Result<Option<String>> {
         let tbl = valid_hot_table(table)?;
         let conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
