@@ -12,11 +12,13 @@ use super::api::{ApiError, ApiResult};
 use super::clock::{Clock, SystemClock};
 use super::device::{DeviceIo, UnavailableDeviceIo, RPC_TIMEOUT};
 use super::engine::{DeviceRequest, Engine, EngineParts};
+use super::holiday::{run_holiday_sync, HolidayManager, SyncTimings};
 use super::hotkv::HotKv;
 use super::logger::RuleLogger;
 use super::node::NodeError;
 use super::storage::Storage;
 use crate::bus::MipsBus;
+use crate::cloud_ot::rpc::CloudRpc;
 use crate::secondary::{HubRoleState, ROLE_PRIMARY};
 use crate::store::HubStore;
 use anyhow::Result;
@@ -252,6 +254,47 @@ fn device_io() -> Arc<dyn DeviceIo> {
     DEVICE_IO.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| Arc::new(UnavailableDeviceIo))
 }
 
+/// What the hub knows about its home (`local/basegw_state.json`, written by the base gateway
+/// service): the official `BaseGWClient` `did`, `homeId` and `homeLocation`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HomeInfo {
+    /// The hub's own device id (empty when unknown).
+    pub did: String,
+    /// Home id (empty when unknown).
+    pub home_id: String,
+    /// `(longitude, latitude)` of the home.
+    pub location: Option<(f64, f64)>,
+}
+
+impl HomeInfo {
+    /// Read `<data_dir>/local/basegw_state.json`; a missing or unreadable file gives the empty info.
+    pub fn read(data_dir: &std::path::Path) -> Self {
+        let Ok(raw) = std::fs::read_to_string(data_dir.join("local/basegw_state.json")) else {
+            return Self::default();
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else { return Self::default() };
+        let text = |k: &str| match v.get(k) {
+            Some(Value::String(s)) => s.trim().to_string(),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => String::new(),
+        };
+        let location = match (v.get("homeLongitude").and_then(Value::as_f64), v.get("homeLatitude").and_then(Value::as_f64)) {
+            (Some(lon), Some(lat)) => Some((lon, lat)),
+            _ => None,
+        };
+        Self { did: text("did"), home_id: text("homeid"), location }
+    }
+
+    /// Official `getHomeLocation` result `{longitude, latitude}`; `{}` while the hub does not know
+    /// its home location (official throws `Home location is not available`; the UI never asks).
+    pub fn location_json(&self) -> Value {
+        match self.location {
+            Some((longitude, latitude)) => serde_json::json!({"longitude": longitude, "latitude": latitude}),
+            None => serde_json::json!({}),
+        }
+    }
+}
+
 /// Rule log directory below the data dir.
 pub fn log_dir(data_dir: &std::path::Path) -> std::path::PathBuf {
     data_dir.join("local/autoLocal/log")
@@ -286,7 +329,14 @@ pub async fn run_geek_engine_fenced(
         logger,
     });
     let geek = GeekEngine::new(engine, device_io());
-    geek.startup(String::new()).await;
+    // Spec §1.2 step 4: the stored `config.jsonz` homeId must match the hub's home id (a mismatch
+    // clears the autoLocal storage). Unknown home id (no base gateway state) skips the check.
+    let home = tokio::task::spawn_blocking({
+        let d = data_dir.clone();
+        move || HomeInfo::read(&d)
+    })
+    .await?;
+    geek.startup(home.home_id.clone()).await;
     if !is_fenced_primary(&role_fence) {
         return Ok(());
     }
@@ -295,6 +345,20 @@ pub async fn run_geek_engine_fenced(
     let (mut role_rx, _role_drops) = bus.subscribe_tracked("local/central/selfRoleChange", 64);
     let driver_tok = cancel.child_token();
     let driver = tokio::spawn(Arc::clone(&geek).run_driver(driver_tok.clone()));
+    // Cloud holiday sync (spec §5.5): needs the cloud session flag of the role state.
+    let holiday_task = role_fence.as_ref().map(|(rs, _)| {
+        let rs = Arc::clone(rs);
+        let mgr = Arc::new(HolidayManager::new(Storage::for_data_dir(&data_dir).root().join("holiday/settings.jsonz")));
+        tokio::spawn(run_holiday_sync(
+            mgr,
+            CloudRpc::new(Arc::clone(&bus)),
+            Arc::clone(&bus),
+            move || rs.cloud_connected.load(std::sync::atomic::Ordering::Relaxed),
+            SystemClock::shared() as Arc<dyn Clock>,
+            SyncTimings::default(),
+            driver_tok.child_token(),
+        ))
+    });
     tracing::info!(graphs = geek.with(|e| e.graph_ids().len()), "geek graph engine armed");
 
     let mut fence_tick = tokio::time::interval(FENCE_CHECK);
@@ -327,6 +391,9 @@ pub async fn run_geek_engine_fenced(
     set_current(None);
     driver_tok.cancel();
     let _ = driver.await;
+    if let Some(t) = holiday_task {
+        let _ = t.await;
+    }
     geek.with(|e| e.cancel_all());
     Ok(())
 }
@@ -339,6 +406,9 @@ mod tests {
     use super::super::harness::{node, T0_MS, UTC8_MS};
     use super::*;
     use serde_json::json;
+
+    /// The published engine slot is process-wide, so tests that run the daemon take turns.
+    static DAEMON_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn make() -> (Arc<GeekEngine>, Arc<FixedClock>, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("geek-rt-{}-{:?}", std::process::id(), std::thread::current().id()));
@@ -399,6 +469,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn daemon_runs_only_while_fenced_primary() {
+        let _g = DAEMON_LOCK.lock().await;
         let dir = std::env::temp_dir().join(format!("geek-daemon-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = Arc::new(HubStore::open(&dir).unwrap());
@@ -438,6 +509,102 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), task).await.expect("daemon ends").unwrap().unwrap();
         assert!(current().is_none());
         assert_eq!(engine.with(|e| e.timer_count()), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn seed_home(dir: &std::path::Path, basegw: &str) {
+        std::fs::create_dir_all(dir.join("local")).unwrap();
+        std::fs::write(dir.join("local/basegw_state.json"), basegw).unwrap();
+        let root = dir.join("share/custom/autoLocal");
+        std::fs::create_dir_all(root.join("graphs")).unwrap();
+        super::super::jsonz::save(&root.join("config.jsonz"), &json!({"homeId": "782"})).unwrap();
+        super::super::jsonz::save(&root.join("graphs/g1.cfg"), &json!({"id":"g1","enable":false,"uiType":"t"})).unwrap();
+        super::super::jsonz::save(&root.join("graphs/g1.jsonz"), &json!({"id":"g1","nodes":[]})).unwrap();
+    }
+
+    async fn run_daemon(dir: &std::path::Path, role: &Arc<HubRoleState>) -> (tokio::task::JoinHandle<Result<()>>, CancellationToken, Arc<MipsBus>) {
+        let store = Arc::new(HubStore::open(dir).unwrap());
+        let bus = Arc::new(MipsBus::new());
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_geek_engine_fenced(store, Arc::clone(&bus), Some((Arc::clone(role), role.epoch())), cancel.clone()));
+        for _ in 0..100 {
+            if current().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        (task, cancel, bus)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_checks_the_home_id_of_the_base_gateway_state_and_syncs_holidays_when_connected() {
+        // The engine slot is process-wide: serialise with the other daemon test.
+        let _g = DAEMON_LOCK.lock().await;
+        let base = std::env::temp_dir().join(format!("geek-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Same home id: the stored graph files stay.
+        let same = base.join("same");
+        seed_home(&same, r#"{"did":"1","homeid":"782"}"#);
+        let role = Arc::new(HubRoleState::new(ROLE_PRIMARY));
+        let (task, cancel, bus) = run_daemon(&same, &role).await;
+        assert!(same.join("share/custom/autoLocal/graphs/g1.cfg").exists());
+        // Cloud connected: the holiday table is fetched through the bus and saved below the autoLocal root.
+        let cloud = crate::cloud_ot::rpc::testing::fake_cloud(&bus, |req| {
+            Some(json!({"id": req["id"], "result": {"freeday": ["20260101"], "workday": []}}))
+        });
+        role.cloud_connected.store(true, std::sync::atomic::Ordering::Relaxed);
+        let file = same.join("share/custom/autoLocal/holiday/settings.jsonz");
+        for _ in 0..400 {
+            if file.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(file.exists(), "holiday table synced");
+        assert!(super::super::jsonz::load(&file, "x").unwrap().as_object().is_some_and(|o| !o.is_empty()));
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+        cloud.abort();
+
+        // Different home id: official clears the storage and writes the new config.
+        let other = base.join("other");
+        seed_home(&other, r#"{"did":"1","homeid":"999"}"#);
+        let role = Arc::new(HubRoleState::new(ROLE_PRIMARY));
+        let (task, cancel, _bus) = run_daemon(&other, &role).await;
+        assert!(!other.join("share/custom/autoLocal/graphs/g1.cfg").exists());
+        assert_eq!(
+            super::super::jsonz::load(&other.join("share/custom/autoLocal/config.jsonz"), "x").unwrap(),
+            json!({"homeId": "999"})
+        );
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+
+        // Unknown home id (no base gateway state): nothing is touched.
+        let none = base.join("none");
+        seed_home(&none, "{}");
+        let role = Arc::new(HubRoleState::new(ROLE_PRIMARY));
+        let (task, cancel, _bus) = run_daemon(&none, &role).await;
+        assert!(none.join("share/custom/autoLocal/graphs/g1.cfg").exists());
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn home_info_reads_the_base_gateway_state() {
+        let dir = std::env::temp_dir().join(format!("geek-homeinfo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(HomeInfo::read(&dir), HomeInfo::default());
+        assert_eq!(HomeInfo::default().location_json(), json!({}));
+        std::fs::create_dir_all(dir.join("local")).unwrap();
+        std::fs::write(dir.join("local/basegw_state.json"), r#"{"did":" 5 ","homeid":782,"homeLongitude":1.5}"#).unwrap();
+        let h = HomeInfo::read(&dir);
+        assert_eq!((h.did.as_str(), h.home_id.as_str(), h.location), ("5", "782", None));
+        std::fs::write(dir.join("local/basegw_state.json"), r#"{"homeLongitude":1.5,"homeLatitude":2.5}"#).unwrap();
+        assert_eq!(HomeInfo::read(&dir).location_json(), json!({"longitude": 1.5, "latitude": 2.5}));
+        std::fs::write(dir.join("local/basegw_state.json"), "not json").unwrap();
+        assert_eq!(HomeInfo::read(&dir), HomeInfo::default());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

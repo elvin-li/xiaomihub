@@ -13,12 +13,14 @@
 //! | `api` | `setGraph`/`getGraph`/… and variable APIs with official errors |
 //! | `migrate` | one-time import of the previous central link's graphs and `geek_vars.json` |
 //! | `runtime` | async wrapper, timer driver, primary-only bus daemon |
-//! | `holiday`, `sun` | holiday table (`isInHoliday`), sunrise/sunset (SunCalc) |
+//! | `holiday`, `sun` | holiday table (`isInHoliday`) with cloud sync, sunrise/sunset (SunCalc) |
+//! | `backup` | local backup store behind the UI's 恢复与备份 page (replaces the FDS service) |
 //! | `storage`, `logger`, `vardb`, `hotkv`, `params`, `timers`, `clock`, `device` | services |
 //!
 //! Extending: see `EXTENDING.md` in this directory. Node status: see `nodes/mod.rs`.
 
 pub mod api;
+pub mod backup;
 pub mod calculator;
 pub mod clock;
 pub mod device;
@@ -44,4 +46,4 @@ pub mod vardb;
 
 pub use api::{ApiError, ApiResult};
 pub use engine::Engine;
-pub use runtime::{current, install_device_io, run_geek_engine_fenced, GeekEngine};
+pub use runtime::{current, install_device_io, run_geek_engine_fenced, GeekEngine, HomeInfo};

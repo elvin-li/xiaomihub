@@ -23,6 +23,7 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio_util::sync::CancellationToken;
 
 mod replay;
+pub mod rpc;
 use self::replay::{
     bind_udp_for_peer, build_miio_rpc_response, replay_key_for_payload, UdpReplayGuard,
     MAX_REPLAY_ENTRIES, MAX_UDP_STAMP_SKEW_SECS,
