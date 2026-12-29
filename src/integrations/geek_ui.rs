@@ -1536,3 +1536,5 @@ mod tests;
 mod fuzz_tests;
 #[cfg(test)]
 mod central_link_tests;
+#[cfg(test)]
+mod central_link_bench;

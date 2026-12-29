@@ -4,18 +4,18 @@ use super::*;
 use crate::secondary::ROLE_SECONDARY;
 use crate::store::DeviceRecord;
 
-struct Harness {
-    root: PathBuf,
-    port: u16,
-    bus: Arc<MipsBus>,
-    store: Arc<HubStore>,
-    role: Arc<HubRoleState>,
-    geek: Arc<GeekUiState>,
+pub(super) struct Harness {
+    pub(super) root: PathBuf,
+    pub(super) port: u16,
+    pub(super) bus: Arc<MipsBus>,
+    pub(super) store: Arc<HubStore>,
+    pub(super) role: Arc<HubRoleState>,
+    pub(super) geek: Arc<GeekUiState>,
     tok: CancellationToken,
     task: tokio::task::JoinHandle<()>,
 }
 
-async fn start(tag: &str) -> Harness {
+pub(super) async fn start(tag: &str) -> Harness {
     let root = std::env::temp_dir().join(format!("xh_geek_cl_{tag}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -44,7 +44,7 @@ async fn start(tag: &str) -> Harness {
 }
 
 impl Harness {
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         self.tok.cancel();
         let _ = self.task.await;
         let _ = std::fs::remove_dir_all(&self.root);
@@ -68,7 +68,7 @@ fn masked_binary(payload: &[u8]) -> Vec<u8> {
     f
 }
 
-async fn ws_open(port: u16) -> TcpStream {
+pub(super) async fn ws_open(port: u16) -> TcpStream {
     let mut ws = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     ws.write_all(
         format!(
@@ -88,27 +88,27 @@ async fn ws_open(port: u16) -> TcpStream {
     ws
 }
 
-async fn send_msg(ws: &mut TcpStream, kind: u8, body: &[u8]) {
+pub(super) async fn send_msg(ws: &mut TcpStream, kind: u8, body: &[u8]) {
     let mut m = vec![kind];
     m.extend_from_slice(body);
     ws.write_all(&masked_binary(&m)).await.unwrap();
 }
 
-async fn recv_msg(ws: &mut TcpStream) -> Vec<u8> {
+pub(super) async fn recv_msg(ws: &mut TcpStream) -> Vec<u8> {
     let (op, pl) = tokio::time::timeout(Duration::from_secs(5), ws_read_frame(ws)).await.unwrap().unwrap().unwrap();
     assert_eq!(op, 0x2, "official client throws on text frames");
     pl
 }
 
-struct Session {
-    ws: TcpStream,
+pub(super) struct Session {
+    pub(super) ws: TcpStream,
     send: LinkCipher,
     recv: LinkCipher,
     next_id: u64,
 }
 
 impl Session {
-    async fn call(&mut self, method: &str, params: Value) -> Value {
+    pub(super) async fn call(&mut self, method: &str, params: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
         let req = json!({"jsonrpc": "2.0", "id": id, "method": format!("/api/{method}"), "params": params});
@@ -123,12 +123,12 @@ impl Session {
 }
 
 /// Drive the exact message order of `gateway.js` (`Rr`) up to an established session.
-async fn handshake(port: u16, passcode: &str) -> std::result::Result<Session, u8> {
+pub(super) async fn handshake(port: u16, passcode: &str) -> std::result::Result<Session, u8> {
     handshake_staged(port, passcode).await.map_err(|(_, kind)| kind)
 }
 
 /// Like [`handshake`] but also reports the step (1 = protocol, 2 = round one, 3 = round two, 4 = key exchange) that failed.
-async fn handshake_staged(port: u16, passcode: &str) -> std::result::Result<Session, (u8, u8)> {
+pub(super) async fn handshake_staged(port: u16, passcode: &str) -> std::result::Result<Session, (u8, u8)> {
     let mut ws = ws_open(port).await;
     send_msg(&mut ws, T_PROTOCOL_LIST, br#"["passcode"]"#).await;
     let m = recv_msg(&mut ws).await;
