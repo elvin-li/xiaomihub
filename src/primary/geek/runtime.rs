@@ -18,6 +18,7 @@ use super::logger::RuleLogger;
 use super::node::NodeError;
 use super::storage::Storage;
 use crate::bus::MipsBus;
+use crate::primary::appmsg::poll::{run_lan_poller, PollConfig};
 use crate::cloud_ot::rpc::CloudRpc;
 use crate::secondary::{HubRoleState, ROLE_PRIMARY};
 use crate::store::HubStore;
@@ -181,6 +182,12 @@ impl GeekEngine {
     /// `getVarValue`.
     pub async fn get_var_value(self: &Arc<Self>, params: Value) -> ApiResult {
         self.api(move |e| e.api_get_var_value(&params)).await
+    }
+
+    /// `(did, siid, piid)` the loaded graphs listen to (the LAN poller's work list). Does not
+    /// wake the timer driver.
+    pub fn listened_properties(&self) -> Vec<(String, u32, u32)> {
+        self.core.lock().unwrap_or_else(|e| e.into_inner()).params().property_keys()
     }
 
     /// Route an appMsg notification payload (`{did,siid,piid,value}` or an event) to listeners.
@@ -359,6 +366,22 @@ pub async fn run_geek_engine_fenced(
             driver_tok.child_token(),
         ))
     });
+    // Wi-Fi / Ethernet devices do not push their state to the native hub; poll the properties
+    // the graphs listen to so they can trigger (`appmsg::poll`, `XH_LAN_POLL_SECS=0` turns it off).
+    let poll_task = match (crate::primary::appmsg::router(), PollConfig::from_env()) {
+        (Some(router), Some(cfg)) => {
+            let g = Arc::clone(&geek);
+            Some(tokio::spawn(run_lan_poller(
+                router,
+                Arc::clone(&bus),
+                move || g.listened_properties(),
+                role_fence.clone(),
+                cfg,
+                driver_tok.child_token(),
+            )))
+        }
+        _ => None,
+    };
     tracing::info!(graphs = geek.with(|e| e.graph_ids().len()), "geek graph engine armed");
 
     let mut fence_tick = tokio::time::interval(FENCE_CHECK);
@@ -392,6 +415,9 @@ pub async fn run_geek_engine_fenced(
     driver_tok.cancel();
     let _ = driver.await;
     if let Some(t) = holiday_task {
+        let _ = t.await;
+    }
+    if let Some(t) = poll_task {
         let _ = t.await;
     }
     geek.with(|e| e.cancel_all());

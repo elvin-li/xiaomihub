@@ -19,7 +19,7 @@ use std::future::Future;
 use std::net::Ipv4Addr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::Semaphore;
@@ -28,6 +28,10 @@ use tokio::sync::Semaphore;
 pub const MIIO_PORT: u16 = 54321;
 /// Code for a device that does not answer (the official `device offline`).
 pub const CODE_OFFLINE: i64 = -704_002_023;
+/// Code for a method the device does not implement: the JSON-RPC / miIO `Method not found`
+/// error that current miIO firmware returns. Legacy firmware answers the same case with the
+/// *result* `"unknown_method"` (or `["unknown_method"]`), which is mapped to this code.
+pub const CODE_METHOD_NOT_FOUND: i64 = -32_601;
 const HELLO_ATTEMPTS: u32 = 3;
 const HELLO_WAIT: Duration = Duration::from_millis(900);
 const MAX_PARALLEL_CALLS: usize = 8;
@@ -106,15 +110,20 @@ fn offline(msg: &str) -> NodeError {
     NodeError::with_code(CODE_OFFLINE, msg)
 }
 
-static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+static NEXT_ID: OnceLock<AtomicU32> = OnceLock::new();
+/// Ids stay in `1..=MAX_ID` (the range python-miio and the vendor apps use).
+const MAX_ID: u32 = 9999;
 
+/// Request id. Devices drop a request whose id they answered a short while ago (seen on a real
+/// `roborock.vacuum.s5`: right after a restart the ids 1, 2, ... went unanswered), so the counter
+/// starts at a clock-derived point instead of 1 and a restarted process does not reuse the ids
+/// it sent just before.
 fn next_id() -> u32 {
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed) & 0x7fff_ffff;
-    if id == 0 {
-        1
-    } else {
-        id
-    }
+    let ctr = NEXT_ID.get_or_init(|| {
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        AtomicU32::new((secs.wrapping_mul(8) % u64::from(MAX_ID)) as u32)
+    });
+    ctr.fetch_add(1, Ordering::Relaxed) % MAX_ID + 1
 }
 
 async fn recv_until(sock: &UdpSocket, buf: &mut [u8], until: tokio::time::Instant) -> Option<usize> {
@@ -182,8 +191,32 @@ async fn miio_call(
                 let msg = err.get("message").and_then(Value::as_str).unwrap_or("device error");
                 return Err(NodeError::with_code(code, msg));
             }
-            return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+            let result = v.get("result").cloned().unwrap_or(Value::Null);
+            if is_unknown_method(&result) {
+                return Err(NodeError::with_code(CODE_METHOD_NOT_FOUND, "unknown_method"));
+            }
+            return Ok(result);
         }
     }
     Err(offline("device offline (no miio reply)"))
+}
+
+/// Legacy miIO firmware reports an unsupported method as a successful `"unknown_method"` result.
+pub fn is_unknown_method(result: &Value) -> bool {
+    match result {
+        Value::String(s) => s == "unknown_method",
+        Value::Array(a) => a.len() == 1 && a[0].as_str() == Some("unknown_method"),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod id_tests {
+    #[test]
+    fn request_ids_stay_in_range_and_advance() {
+        let a = super::next_id();
+        let b = super::next_id();
+        assert!((1..=super::MAX_ID).contains(&a) && (1..=super::MAX_ID).contains(&b));
+        assert_ne!(a, b);
+    }
 }

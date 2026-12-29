@@ -23,6 +23,10 @@
 //!   native hub has no signed HTTP client for, so `skipCloudGet` makes no difference here:
 //!   reads never go to the cloud.
 //!
+//! Device state of LAN (miIO) devices: the official central is pushed `properties_changed` by
+//! devices it subscribed with `miIO.sub`; the native hub polls the properties the geek graphs
+//! listen to instead ([`poll`], `appmsg/WIFI_REPORTS.md`).
+//!
 //! Replies follow the official shapes. `rpcReq`: `{"result":[{did,siid,piid,code}]}` for
 //! `set_properties`, `{"result":[{did,siid,piid,code,value}]}` for `get_properties` and
 //! `{"result":{"code":0,"out":[]}}` for `action`. A device failure (offline `-704002023`, property
@@ -49,6 +53,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 pub mod miio;
+pub mod poll;
 #[cfg(test)]
 mod tests;
 
@@ -178,7 +183,7 @@ fn u8_of(v: u32, what: &str) -> Result<u8, RouteErr> {
 }
 
 /// `(did, siid, piid)`.
-type PropKey = (String, u32, u32);
+pub type PropKey = (String, u32, u32);
 
 /// The routing table: one place that knows how each kind of device is reached.
 pub struct AppMsgRouter {
@@ -321,6 +326,40 @@ impl AppMsgRouter {
                 }
             }
         }
+    }
+
+    /// miIO target of `did` when the device table routes it over the LAN (`None` otherwise).
+    pub(crate) async fn lan_target(&self, did: &str) -> Option<LanTarget> {
+        match self.route_of(did).await {
+            Ok(Route::Lan(t)) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// One batched `get_properties` of `props` on `did` (the LAN poller). Returns the device's
+    /// result items; the values that read fine also refresh the short read cache.
+    pub(crate) async fn lan_read(
+        &self,
+        t: &LanTarget,
+        did: &str,
+        props: &[(u32, u32)],
+        timeout: Duration,
+    ) -> Result<Vec<Value>, NodeError> {
+        let params: Vec<Value> = props.iter().map(|(s, p)| json!({"did": did, "siid": s, "piid": p})).collect();
+        let res = self.lan.call(t.clone(), "get_properties", Value::Array(params), timeout).await?;
+        let items = match res {
+            Value::Array(a) => a,
+            other => {
+                return Err(NodeError::with_code(CODE_PROP_UNAVAILABLE, format!("unexpected get_properties result {other}")))
+            }
+        };
+        for it in &items {
+            let ok = it.get("code").and_then(Value::as_i64).unwrap_or(0) == 0;
+            if let (true, Some(v), Some(s), Some(p)) = (ok, it.get("value"), uint(it, "siid").ok(), uint(it, "piid").ok()) {
+                self.lan_store((did.to_string(), s, p), v.clone());
+            }
+        }
+        Ok(items)
     }
 
     fn lan_cached(&self, key: &PropKey) -> Option<Value> {
