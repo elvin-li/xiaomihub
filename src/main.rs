@@ -384,6 +384,10 @@ async fn run_daemon(config_path: PathBuf, haos_options: Option<PathBuf>) -> Resu
     let qr_store = integrations::offline_qr::OfflineQrStore::new();
 
     link_hub.attach_mesh_bus(Arc::clone(&mesh_cmd_bus));
+    primary::geek::install_device_io(primary::geek::device::NativeDeviceIo::new(
+        Arc::clone(&mesh_cmd_bus),
+        Arc::clone(&link_hub),
+    ));
     link_hub.seed_from_store(&store, &role_state);
 
     let root_cancel = CancellationToken::new();

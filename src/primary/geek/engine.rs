@@ -209,8 +209,20 @@ impl Engine {
             self.log(LogEntry::Rule { graph: id.clone(), info: r#"{"enable":true}"#.into() });
         }
         self.next_gen += 1;
-        let gen = self.next_gen;
-        let graph = Graph::build(content, gen)?;
+        let graph = Graph::build(content, self.next_gen)?;
+        self.install_graph(graph, backup)
+    }
+
+    /// Next graph instance generation (for [`Graph::from_nodes`]).
+    pub fn next_generation(&mut self) -> u64 {
+        self.next_gen += 1;
+        self.next_gen
+    }
+
+    /// Register an already built graph and run the construction phases (attach, load
+    /// backups, init). Replaces nothing: call [`Engine::delete_graph`] first when needed.
+    pub fn install_graph(&mut self, graph: Graph, backup: Option<&GraphBackup>) -> Result<(), String> {
+        let id = graph.id.clone();
         let ids = graph.node_ids();
         self.graphs.push(graph);
         match self.construct(&id, &ids, backup) {
@@ -225,7 +237,7 @@ impl Engine {
     fn construct(&mut self, gid: &str, ids: &[String], backup: Option<&GraphBackup>) -> Result<(), String> {
         // Constructor phase (parameter subscriptions).
         for nid in ids {
-            self.call_node(gid, nid, |n, ctx| n.attach(ctx), 0)?;
+            self.call_node(gid, nid, |n, ctx| n.attach(ctx), 0).map_err(NodeError::into_message)?;
         }
         for nid in ids {
             let rows = backup.and_then(|b| b.get(nid.as_str()));
@@ -236,7 +248,7 @@ impl Engine {
             }
         }
         for nid in ids {
-            self.call_node(gid, nid, |n, ctx| n.init(ctx), 0)?;
+            self.call_node(gid, nid, |n, ctx| n.init(ctx), 0).map_err(NodeError::into_message)?;
         }
         Ok(())
     }
@@ -248,7 +260,7 @@ impl Engine {
         nid: &str,
         f: impl FnOnce(&mut dyn super::node::Node, &mut NodeCtx) -> super::node::NodeResult,
         depth: usize,
-    ) -> Result<(), String> {
+    ) -> Result<(), NodeError> {
         let Some(gi) = self.find(gid) else { return Ok(()) };
         let Some(ni) = self.graphs[gi].node_index(nid) else { return Ok(()) };
         let node = &mut self.graphs[gi].nodes[ni];
@@ -256,7 +268,7 @@ impl Engine {
         let res = f(&mut **node, &mut ctx);
         let effects = ctx.into_effects();
         self.run_effects(gid, nid, effects, depth);
-        res.map_err(|e| e.message.unwrap_or_else(|| "error".into()))
+        res
     }
 
     fn drop_instance(&mut self, gid: &str) {
@@ -594,7 +606,7 @@ impl Engine {
                 continue;
             }
             if let Err(e) = self.call_node(&k.graph, &k.node, |node, ctx| node.on_timer(k.key, ctx), 0) {
-                tracing::debug!(graph = %k.graph, node = %k.node, error = %e, "geek timer callback failed");
+                tracing::debug!(graph = %k.graph, node = %k.node, error = ?e, "geek timer callback failed");
             }
         }
         n
@@ -619,7 +631,7 @@ impl Engine {
             let live = self.find(&g).is_some_and(|gi| self.graphs[gi].gen == gen);
             if live {
                 if let Err(e) = self.call_node(&g, &n, |node, ctx| node.on_time_change(ctx), 0) {
-                    tracing::debug!(graph = %g, node = %n, error = %e, "geek time-change callback failed");
+                    tracing::debug!(graph = %g, node = %n, error = ?e, "geek time-change callback failed");
                 }
             }
         }
@@ -642,20 +654,282 @@ impl Engine {
         }
         let token = req.token;
         let r = self.call_node(&req.graph, &req.node, move |n, ctx| n.on_device_result(token, result, ctx), 0);
-        if let Err(msg) = r {
+        if let Err(err) = r {
             // Continuation of an async `evalState`: failures become `e` lines.
-            self.log(LogEntry::Error { graph: req.graph.clone(), node: req.node.clone(), code: -1, msg: Some(msg) });
+            self.log(LogEntry::Error { graph: req.graph.clone(), node: req.node.clone(), code: err.code, msg: err.message });
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::harness::Harness;
+    use super::super::device::DeviceOp;
+    use super::super::graph::Graph;
+    use super::super::harness::{node, Harness, UTC8_MS};
+    use super::super::node::{Node, NodeBase, NodeCtx, NodeError, NodeResult};
+    use super::super::signal::{PortKind, Val};
+    use super::super::storage::Storage;
+    use super::*;
     use serde_json::json;
 
-    fn node(id: &str, ty: &str, props: serde_json::Value, inputs: serde_json::Value, outputs: serde_json::Value) -> serde_json::Value {
-        json!({"id":id,"type":ty,"props":props,"inputs":inputs,"outputs":outputs,"cfg":{"version":1}})
+    /// Test node: subscribes to the params in `props.sub`, logs what it sees, and runs
+    /// scripted actions on the `go` / `timers` / `setvar` / `alarm` ports.
+    struct Probe {
+        base: NodeBase,
+    }
+
+    fn probe(id: &str, sub: &[&str], outputs: Value) -> Box<dyn Node> {
+        let j = node(id, "probe", json!({"sub": sub}), json!({"go": null, "timers": null, "setvar": null, "alarm": null}), outputs);
+        let mut base = NodeBase::from_json(&j).with_input_types(&[("go", PortKind::Signal)]);
+        base.declare_extra_state("value");
+        Box::new(Probe { base })
+    }
+
+    impl Node for Probe {
+        fn base(&self) -> &NodeBase {
+            &self.base
+        }
+        fn base_mut(&mut self) -> &mut NodeBase {
+            &mut self.base
+        }
+        fn attach(&mut self, ctx: &mut NodeCtx) -> NodeResult {
+            for s in self.base.prop("sub").and_then(Value::as_array).cloned().unwrap_or_default() {
+                ctx.subscribe(s.as_str().unwrap_or_default());
+            }
+            Ok(())
+        }
+        fn eval_state(&mut self, port: &str, is_signal: bool, ctx: &mut NodeCtx) -> NodeResult {
+            match port {
+                "value" => {
+                    let v = if is_signal { "signal".to_string() } else { js::json_stringify(self.base.extra("value").unwrap_or(&Value::Null)) };
+                    ctx.log_info(format!("value={v}"));
+                }
+                "go" => ctx.device_op(7, DeviceOp::SetProperty { did: "d".into(), siid: 2, piid: 1, value: json!(true) }),
+                "timers" => {
+                    ctx.set_timeout(1, 1000);
+                    ctx.set_alarm(2, ctx.now_ms() + 500);
+                }
+                "setvar" => {
+                    ctx.var_set("global", "x", json!(3))?;
+                    ctx.log_info("after set");
+                }
+                "alarm" => ctx.set_alarm(3, ctx.now_ms() + 3_600_000),
+                _ => {}
+            }
+            Ok(())
+        }
+        fn on_timer(&mut self, key: u32, ctx: &mut NodeCtx) -> NodeResult {
+            ctx.log_info(format!("timer {key}"));
+            Ok(())
+        }
+        fn on_time_change(&mut self, ctx: &mut NodeCtx) -> NodeResult {
+            ctx.log_info("tz");
+            Ok(())
+        }
+        fn on_device_result(&mut self, token: u64, r: Result<Value, NodeError>, ctx: &mut NodeCtx) -> NodeResult {
+            let v = r?;
+            ctx.log_info(format!("dev {token} {}", js::json_stringify(&v)));
+            ctx.emit_signal();
+            Ok(())
+        }
+    }
+
+    fn install(h: &mut Harness, gid: &str, nodes: Vec<Box<dyn Node>>) {
+        let gen = h.engine.next_generation();
+        h.engine.install_graph(Graph::from_nodes(gid, gen, nodes), None).unwrap();
+        h.settle();
+    }
+
+    #[test]
+    fn property_and_event_notifications_reach_listeners() {
+        let mut h = Harness::new();
+        install(&mut h, "g", vec![probe("p", &["d-2-1", "d-2-3-e"], json!({"output": []})), probe("q", &["d-2-1"], json!({"output": []}))]);
+        assert!(h.notify(json!({"did":"d","siid":2,"piid":1,"value":5})));
+        h.expect_log(&["|i|g|p|value=5", "|i|g|q|value=5"]);
+        assert!(h.notify(json!({"did":"d","siid":2,"eiid":3,"arguments":[{"piid":1,"value":7},{"piid":2,"value":"x"}]})));
+        h.expect_log(&[r#"|i|g|p|value={"1":7,"2":"x"}"#]);
+        assert!(h.notify(json!({"did":"d","siid":2,"eiid":3})));
+        h.expect_log(&["|i|g|p|value={}"]);
+        assert!(h.notify(json!({"did":"d","siid":2,"piid":1,"value":null})));
+        h.expect_log(&["|i|g|p|value=signal", "|i|g|q|value=signal"]);
+        assert!(!h.notify(json!({"did":"d","siid":9,"piid":1,"value":5})), "nobody listens");
+        assert!(!h.notify(json!({"nonsense": true})));
+        h.engine.delete_graph("g");
+        h.take_log();
+        assert!(!h.notify(json!({"did":"d","siid":2,"piid":1,"value":5})), "listeners die with the graph");
+    }
+
+    #[test]
+    fn device_operations_complete_asynchronously() {
+        let mut h = Harness::new();
+        install(&mut h, "g", vec![probe("p", &[], json!({"output": []}))]);
+        h.inject_signal("g", "p", "go");
+        assert_eq!(h.dev.take_calls(), vec![DeviceOp::SetProperty { did: "d".into(), siid: 2, piid: 1, value: json!(true) }]);
+        h.expect_log(&[r#"|i|g|p|dev 7 {"result":[{"code":0,"did":"d","piid":1,"siid":2}]}"#]);
+        // Failures keep their code in the `e` line.
+        h.dev.fail_device("d", Some(NodeError::with_code(-704002023, "device offline")));
+        h.inject_signal("g", "p", "go");
+        h.expect_log(&["|e|g|p|-704002023|device offline"]);
+        // A result for a replaced or deleted graph is dropped.
+        h.dev.fail_device("d", None);
+        h.engine.set_state("g", "p", "go", Val::SIGNAL, 0);
+        let reqs = h.engine.take_device_requests();
+        assert_eq!(reqs.len(), 1);
+        h.engine.delete_graph("g");
+        h.take_log();
+        h.engine.complete_device(&reqs[0], Ok(json!(1)));
+        h.expect_log(&[]);
+    }
+
+    #[test]
+    fn variable_writes_notify_listeners_once_per_change() {
+        let mut h = Harness::new();
+        h.engine.api_create_var(&json!({"scope":"global","id":"x","type":"number","value":1})).unwrap();
+        install(&mut h, "g", vec![probe("p", &[], json!({"output": []})), probe("w", &["[var][global][x]"], json!({"output": []}))]);
+        h.inject_signal("g", "p", "setvar");
+        h.expect_log(&["|i|g|w|value=3", "|i|g|p|after set"]);
+        h.inject_signal("g", "p", "setvar");
+        h.expect_log(&["|i|g|p|after set"]); // unchanged value: nobody is notified
+        h.engine.api_set_var_value(&json!({"scope":"global","id":"x","value":9})).unwrap();
+        h.expect_log(&["|i|g|w|value=9"]);
+        assert_eq!(h.engine.api_get_var_value(&json!({"scope":"global","id":"x"})).unwrap(), json!({"value":9}));
+    }
+
+    #[test]
+    fn relative_and_absolute_timers_fire_in_due_order() {
+        let mut h = Harness::new();
+        install(&mut h, "g", vec![probe("p", &[], json!({"output": []}))]);
+        h.inject_signal("g", "p", "timers");
+        assert_eq!(h.engine.timer_count(), 2);
+        h.advance(499);
+        h.expect_log(&[]);
+        h.advance(1);
+        h.expect_log(&["|i|g|p|timer 2"]);
+        h.advance(500);
+        h.expect_log(&["|i|g|p|timer 1"]);
+        // A wall-clock jump fires absolute alarms but not relative timers.
+        h.inject_signal("g", "p", "timers");
+        h.set_wall(h.clock.now_ms() + 10_000);
+        h.expect_log(&["|i|g|p|timer 2"]);
+        assert_eq!(h.engine.timer_count(), 1);
+        h.advance(1000);
+        h.expect_log(&["|i|g|p|timer 1"]);
+        // Replacing the graph drops its timers.
+        h.inject_signal("g", "p", "timers");
+        h.engine.delete_graph("g");
+        assert_eq!(h.engine.timer_count(), 0);
+    }
+
+    #[test]
+    fn timezone_change_notifies_wall_alarm_owners() {
+        let mut h = Harness::new();
+        install(&mut h, "g", vec![probe("p", &[], json!({"output": []})), probe("q", &[], json!({"output": []}))]);
+        h.inject_signal("g", "p", "alarm");
+        assert!(!h.engine.check_time_change());
+        h.clock.set_offset(UTC8_MS + 3_600_000);
+        assert!(h.engine.check_time_change());
+        h.expect_log(&["|i|g|p|tz"]);
+        assert!(!h.engine.check_time_change(), "reported once per change");
+    }
+
+    #[test]
+    fn backups_are_batched_until_flushed() {
+        let mut h = Harness::new();
+        h.add_graph("g", vec![node("o", "onlyNTimes", json!({"n": 5}), json!({"input":null,"zero":null}), json!({"output":[]}))]).unwrap();
+        let writes = || h.kv.writes.load(std::sync::atomic::Ordering::Relaxed);
+        let before = writes();
+        for _ in 0..3 {
+            h.engine.set_state("g", "o", "input", Val::SIGNAL, 0);
+        }
+        assert_eq!(h.kv.writes.load(std::sync::atomic::Ordering::Relaxed), before, "no write per change");
+        assert_eq!(h.engine.backup_due_in_ms(), Some(1000));
+        h.clock.advance(1000);
+        assert_eq!(h.engine.backup_due_in_ms(), Some(0));
+        h.engine.flush_backups();
+        assert_eq!(h.kv.writes.load(std::sync::atomic::Ordering::Relaxed), before + 1, "one batch");
+        assert_eq!(h.engine.backup_due_in_ms(), None);
+        assert_eq!(h.kv.table(super::TABLE_DEFAULT).get("g|o|counter").map(String::as_str), Some("3"));
+    }
+
+    // -------------------------------------------------------------- startup (spec §1.2)
+
+    fn put(h: &Harness, id: &str, cfg: Value, content: Value) {
+        let s = h.engine.storage();
+        s.ensure_graph_dir();
+        s.save(&Storage::cfg_rel(id), &cfg);
+        s.save(&Storage::graph_rel(id), &content);
+    }
+
+    fn cfg(id: &str, enable: bool) -> Value {
+        json!({"id": id, "enable": enable, "uiType": "t"})
+    }
+
+    fn on_load(id: &str) -> Value {
+        json!({"id": id, "nodes": [node("a", "onLoad", json!({}), json!({}), json!({"output": []}))]})
+    }
+
+    #[test]
+    fn startup_loads_enabled_graphs_and_cleans_inconsistent_files() {
+        let mut h = Harness::new();
+        put(&h, "1", cfg("1", true), on_load("1"));
+        put(&h, "2", cfg("2", false), on_load("2"));
+        put(&h, "3", cfg("other", true), on_load("3")); // cfg id mismatch: both files deleted
+        put(&h, "4", cfg("4", true), on_load("zzz")); // content id mismatch: both files deleted
+        put(&h, "5", cfg("5", true), json!({"id":"5","nodes":[node("a","counter",json!({"n":0}),json!({}),json!({}))]}));
+        std::fs::write(h.engine.storage().root().join("graphs/6.jsonz"), b"garbage-garbage").unwrap(); // no cfg: skipped
+        h.engine.startup("");
+        assert_eq!(h.engine.graph_ids(), vec!["1"]);
+        let s = h.engine.storage();
+        for gone in ["3", "4"] {
+            assert!(s.load(&Storage::graph_rel(gone)).is_err() && s.load(&Storage::cfg_rel(gone)).is_err(), "{gone}");
+        }
+        assert!(s.load(&Storage::graph_rel("2")).is_ok(), "disabled graphs stay on disk");
+        assert!(s.load(&Storage::graph_rel("5")).is_ok(), "a graph that fails to construct stays on disk");
+        // The `r` line is written before construction (no backup existed); the failed graph 5
+        // never gets an `enable:false` line because it was never registered.
+        assert_eq!(h.log_lines(), vec![r#"|r|1|{"enable":true}"#.to_string(), r#"|r|5|{"enable":true}"#.to_string()]);
+    }
+
+    #[test]
+    fn startup_reconciles_home_id_and_rewrites_backups() {
+        let mut h = Harness::new();
+        put(&h, "1", cfg("1", true), on_load("1"));
+        h.engine.startup("home-a");
+        assert_eq!(h.engine.storage().load("config.jsonz").unwrap(), json!({"homeId":"home-a"}));
+        assert!(h.engine.has_graph("1"), "a missing config is written, not wiped");
+        // Stale backup rows of graphs that do not run are dropped by the startup rewrite.
+        h.kv.apply(super::TABLE_DEFAULT, &[("gone|n|counter".into(), "4".into())], &[]).unwrap();
+        h.engine.startup("home-a");
+        assert!(!h.kv.table(super::TABLE_DEFAULT).contains_key("gone|n|counter"));
+        // A different home id wipes the storage (spec §1.2 step 4).
+        h.engine.startup("home-b");
+        assert_eq!(h.engine.storage().load("config.jsonz").unwrap(), json!({"homeId":"home-b"}));
+        assert!(h.engine.storage().load(&Storage::graph_rel("1")).is_err());
+    }
+
+    #[test]
+    fn on_load_error_aborts_graph_and_leaves_nothing_registered() {
+        struct Boom {
+            base: NodeBase,
+        }
+        impl Node for Boom {
+            fn base(&self) -> &NodeBase {
+                &self.base
+            }
+            fn base_mut(&mut self) -> &mut NodeBase {
+                &mut self.base
+            }
+            fn init(&mut self, _ctx: &mut NodeCtx) -> NodeResult {
+                Err("boom".into())
+            }
+        }
+        let mut h = Harness::new();
+        let gen = h.engine.next_generation();
+        let boom = Box::new(Boom { base: NodeBase::from_json(&node("b", "boom", json!({}), json!({}), json!({}))) });
+        let r = h.engine.install_graph(Graph::from_nodes("g", gen, vec![probe("p", &["d-1-1"], json!({"output": []})), boom]), None);
+        assert_eq!(r, Err("boom".to_string()));
+        assert!(!h.engine.has_graph("g"));
+        assert!(h.engine.params().is_empty(), "listeners of the failed graph are gone");
     }
 
     #[test]

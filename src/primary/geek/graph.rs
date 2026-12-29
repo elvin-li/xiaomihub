@@ -34,9 +34,17 @@ impl Graph {
             .get("nodes")
             .and_then(Value::as_array)
             .ok_or_else(|| "t.nodes.forEach is not a function".to_string())?;
-        let mut g = Graph { id, gen, nodes: Vec::with_capacity(list.len()), index: HashMap::new() };
+        let mut built = Vec::with_capacity(list.len());
         for t in list {
-            let node = nodes::create_node(t)?;
+            built.push(nodes::create_node(t)?);
+        }
+        Ok(Graph::from_nodes(&id, gen, built))
+    }
+
+    /// Graph from already built nodes (tests and embedders with custom node types).
+    pub fn from_nodes(id: &str, gen: u64, list: Vec<Box<dyn Node>>) -> Graph {
+        let mut g = Graph { id: id.to_string(), gen, nodes: Vec::with_capacity(list.len()), index: HashMap::new() };
+        for node in list {
             let nid = node.base().id.clone();
             match g.index.get(&nid) {
                 Some(&i) => g.nodes[i] = node,
@@ -46,7 +54,7 @@ impl Graph {
                 }
             }
         }
-        Ok(g)
+        g
     }
 
     /// Position of node `id` in array order.

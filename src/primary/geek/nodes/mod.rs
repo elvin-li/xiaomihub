@@ -11,6 +11,8 @@
 //!
 //! See `../EXTENDING.md` for how to implement a node.
 
+#[cfg(test)]
+mod behaviour;
 pub mod device;
 pub mod flow;
 pub mod logic;

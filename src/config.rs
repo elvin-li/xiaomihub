@@ -184,6 +184,9 @@ pub struct FeatureFlags {
     pub secondary: bool,
     pub primary_failover: bool,
     pub primary_automation: bool,
+    /// Native geek-graph engine (`primary::geek`). Off by default: it reads the same
+    /// `autoLocal/graphs` files as `primary_automation`, so enable only one of them.
+    pub geek_engine: bool,
     pub ble_gateway: bool,
     pub ble_mesh: bool,
     pub esphome_proxies: bool,
@@ -201,6 +204,7 @@ impl Default for FeatureFlags {
             secondary: true,
             primary_failover: true,
             primary_automation: true,
+            geek_engine: false,
             ble_gateway: true,
             ble_mesh: false,
             esphome_proxies: true,
@@ -221,6 +225,7 @@ impl FeatureFlags {
             secondary: false,
             primary_failover: false,
             primary_automation: false,
+            geek_engine: false,
             ble_gateway: false,
             ble_mesh: false,
             esphome_proxies: false,
@@ -588,6 +593,9 @@ impl NativeConfig {
         }
         if let Some(b) = obj.get("enable_primary_automation").and_then(|v| v.as_bool()) {
             self.features.primary_automation = b;
+        }
+        if let Some(b) = obj.get("enable_geek_engine").and_then(|v| v.as_bool()) {
+            self.features.geek_engine = b;
         }
         if let Some(b) = obj.get("enable_ble_gateway").and_then(|v| v.as_bool()) {
             self.features.ble_gateway = b;

@@ -34,6 +34,13 @@ impl NodeError {
     }
 }
 
+impl NodeError {
+    /// The message JS would print (`error` when the thrown value has none).
+    pub fn into_message(self) -> String {
+        self.message.unwrap_or_else(|| "error".into())
+    }
+}
+
 impl From<String> for NodeError {
     fn from(m: String) -> Self {
         Self { code: -1, message: Some(m) }
