@@ -41,6 +41,11 @@ use unihome_link::UniHomeLinkHub;
 const MAX_HTTP_BODY: usize = 256 * 1024;
 const MAX_LOGIN_BODY: usize = 4 * 1024;
 const THROTTLE_FAIL_WINDOW: Duration = Duration::from_secs(120);
+/// After a 413, keep reading (and discarding) the rest of the request body for at most this
+/// long / this many bytes, so the socket is closed with no unread data and the kernel sends
+/// FIN instead of RST (an RST can make the client lose the 413 response).
+const OVERSIZE_DRAIN_MAX_TIME: Duration = Duration::from_secs(2);
+const OVERSIZE_DRAIN_MAX_BYTES: u64 = 1024 * 1024;
 const IDENTITY_HTML_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/console.html.gz"));
 
 /// Run UniHome Link v1 (`link-tcp` `:18089` & `link.sock`).
@@ -188,6 +193,29 @@ pub(crate) fn check_admin_auth(
 }
 
 const MAX_WEB_CONNS: usize = 64;
+
+/// Discard the remainder of an over-limit request body in a separate task, bounded by
+/// `OVERSIZE_DRAIN_MAX_TIME` and roughly `OVERSIZE_DRAIN_MAX_BYTES` (plus at most one
+/// in-flight frame). hyper writes the 413 as soon as the handler returns; while this task
+/// still holds the body, hyper keeps reading it instead of closing with unread data. When the
+/// task finishes or gives up, the body is dropped and hyper closes as before.
+fn spawn_drain_oversized_body(mut body: Incoming) {
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(OVERSIZE_DRAIN_MAX_TIME, async {
+            let mut left = OVERSIZE_DRAIN_MAX_BYTES;
+            while let Some(Ok(frame)) = body.frame().await {
+                if let Ok(data) = frame.into_data() {
+                    let n = data.len() as u64;
+                    if n >= left {
+                        break;
+                    }
+                    left -= n;
+                }
+            }
+        })
+        .await;
+    });
+}
 
 /// Web Management Console (:18088 `/identity`, LuCI `init_info`, `/api/status`, `/api/devices`, `/api/features`).
 #[allow(clippy::too_many_arguments)]
@@ -507,14 +535,16 @@ async fn handle_http(
             drop(thr);
         }
 
+        let mut body = req.into_body();
         let body_bytes = match tokio::time::timeout(
             Duration::from_secs(15),
-            Limited::new(req.into_body(), MAX_HTTP_BODY).collect(),
+            Limited::new(&mut body, MAX_HTTP_BODY).collect(),
         )
         .await
         {
             Ok(Ok(c)) => c.to_bytes(),
             Ok(Err(e)) if e.is::<LengthLimitError>() => {
+                spawn_drain_oversized_body(body);
                 return Ok(json_resp(StatusCode::PAYLOAD_TOO_LARGE, &json!({"error": "too large"})));
             }
             Ok(Err(_)) => return Ok(json_resp(StatusCode::BAD_REQUEST, &json!({"error": "bad body"}))),
@@ -578,14 +608,16 @@ async fn handle_http(
             }
             luci_api::MAX_LUCI_BODY
         };
+        let mut body = req.into_body();
         match tokio::time::timeout(
             Duration::from_secs(15),
-            Limited::new(req.into_body(), max_body).collect(),
+            Limited::new(&mut body, max_body).collect(),
         )
         .await
         {
             Ok(Ok(c)) => c.to_bytes(),
             Ok(Err(e)) if e.is::<LengthLimitError>() => {
+                spawn_drain_oversized_body(body);
                 return Ok(luci_api::json_resp_val(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     &json!({"code": 413, "error": "request body too large"}),

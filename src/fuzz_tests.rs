@@ -20,6 +20,7 @@ use crate::primary::automation::{
     decode_jsonz, eval_in_time_range, eval_number_logic, load_graphs_from_dir_report,
     AutomationEngine, AutomationGraph, MAX_JSONZ_BYTES,
 };
+use crate::test_rng::XorShift64;
 use flate2::{write::DeflateEncoder, Compression};
 use serde_json::Value;
 use std::io::Write;
@@ -31,107 +32,6 @@ const EDGE_BYTES: [u8; 20] = [
     0x00, 0x01, 0x02, 0x04, 0x08, 0x0D, 0x10, 0x11, 0x16, 0x20, 0x3E, 0x3F, 0x40, 0x7E, 0x7F,
     0x80, 0x95, 0xC0, 0xFE, 0xFF,
 ];
-
-struct XorShift64(u64);
-
-impl XorShift64 {
-    fn new(seed: u64) -> Self {
-        Self(if seed == 0 {
-            0x9E37_79B9_7F4A_7C15
-        } else {
-            seed
-        })
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.0 = x;
-        x
-    }
-
-    fn next_usize(&mut self, max: usize) -> usize {
-        if max == 0 {
-            return 0;
-        }
-        (self.next_u64() as usize) % max
-    }
-
-    fn fill_bytes(&mut self, out: &mut [u8]) {
-        for chunk in out.chunks_mut(8) {
-            let v = self.next_u64().to_le_bytes();
-            let n = chunk.len();
-            chunk.copy_from_slice(&v[..n]);
-        }
-    }
-
-    fn mutate(&mut self, seeds: &[&[u8]], max_len: usize) -> Vec<u8> {
-        let mode = self.next_usize(10);
-        if mode < 2 {
-            let len = self.next_usize(max_len + 1);
-            let mut buf = vec![0u8; len];
-            self.fill_bytes(&mut buf);
-            return buf;
-        }
-        let seed = seeds[self.next_usize(seeds.len())];
-        let mut buf = seed.to_vec();
-        match mode {
-            2 | 3 => {
-                let cut = self.next_usize(buf.len() + 1);
-                buf.truncate(cut);
-            }
-            4 | 5 => {
-                if !buf.is_empty() {
-                    let flips = 1 + self.next_usize(4);
-                    for _ in 0..flips {
-                        let idx = self.next_usize(buf.len());
-                        let bit = 1u8 << self.next_usize(8);
-                        buf[idx] ^= bit;
-                    }
-                }
-            }
-            6 | 7 => {
-                if !buf.is_empty() {
-                    let count = 1 + self.next_usize(3);
-                    for _ in 0..count {
-                        let idx = self.next_usize(buf.len());
-                        buf[idx] = EDGE_BYTES[self.next_usize(EDGE_BYTES.len())];
-                    }
-                }
-            }
-            8 => {
-                if buf.is_empty() {
-                    let n = 1 + self.next_usize(16);
-                    buf.resize(n, 0);
-                    self.fill_bytes(&mut buf);
-                } else {
-                    let start = self.next_usize(buf.len());
-                    let avail = buf.len() - start;
-                    let take = 1 + self.next_usize(avail.min(16));
-                    let chunk = buf[start..start + take].to_vec();
-                    if buf.len() + chunk.len() <= max_len {
-                        let pos = self.next_usize(buf.len() + 1);
-                        buf.splice(pos..pos, chunk);
-                    }
-                }
-            }
-            _ => {
-                if !buf.is_empty() {
-                    let start = self.next_usize(buf.len());
-                    let avail = buf.len() - start;
-                    let drop_len = 1 + self.next_usize(avail);
-                    buf.drain(start..start + drop_len);
-                }
-            }
-        }
-        if buf.len() > max_len {
-            buf.truncate(max_len);
-        }
-        buf
-    }
-}
 
 fn pack_jsonz(plain: &[u8]) -> Vec<u8> {
     let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
@@ -183,7 +83,7 @@ fn fuzz_automation_jsonz_decoder_and_graph_loader() {
 
     let mut rng = XorShift64::new(0xA070_2026_0001_0001);
     for i in 0..ITERS {
-        let mut raw = rng.mutate(&jsonz_seeds, 512);
+        let mut raw = rng.mutate(&jsonz_seeds, 512, &EDGE_BYTES);
         if i % 64 == 0 && raw.len() >= 4 {
             let claimed = match (i / 64) % 4 {
                 0 => 0u32,
@@ -202,7 +102,7 @@ fn fuzz_automation_jsonz_decoder_and_graph_loader() {
     }
 
     for i in 0..ITERS {
-        let raw = rng.mutate(&graph_seeds, 512);
+        let raw = rng.mutate(&graph_seeds, 512, &EDGE_BYTES);
         if let Ok(g) = serde_json::from_slice::<AutomationGraph>(&raw) {
             let eng = AutomationEngine::new(vec![g]);
             let now = match i % 4 {
@@ -308,7 +208,7 @@ fn fuzz_unihome_link_frame_decode_and_auth_unwrap() {
 
     let mut rng = XorShift64::new(0x1145_1419_1981_0002);
     for i in 0..ITERS {
-        let buf = rng.mutate(&frame_seeds, 512);
+        let buf = rng.mutate(&frame_seeds, 512, &EDGE_BYTES);
         let max_len = if i % 2 == 0 {
             PRE_AUTH_MAX_FRAME
         } else {
@@ -320,10 +220,10 @@ fn fuzz_unihome_link_frame_decode_and_auth_unwrap() {
         let _ = dec_uvarint(&buf, 0, buf.len());
         let _ = decode_value(&buf, 0, 0, buf.len());
 
-        let inner = rng.mutate(&inner_seeds, 256);
+        let inner = rng.mutate(&inner_seeds, 256, &EDGE_BYTES);
         let _ = decode_frame_inner(&inner);
 
-        let ap = rng.mutate(&auth_seeds, 256);
+        let ap = rng.mutate(&auth_seeds, 256, &EDGE_BYTES);
         let (k, dir, last_seq) = match i % 3 {
             0 => (&c2s_key, MAC_DIR_C2S, 0u64),
             1 => (&s2c_key, MAC_DIR_S2C, 1u64),
@@ -396,17 +296,17 @@ fn fuzz_mdns_packet_and_beacon_parsers() {
 
     let mut rng = XorShift64::new(0x0D05_5353_5353_0003);
     for _ in 0..ITERS {
-        let pkt = rng.mutate(&mdns_seeds, 512);
+        let pkt = rng.mutate(&mdns_seeds, 512, &EDGE_BYTES);
         let _ = parse_mdns_packet(&pkt);
 
-        let bcn = rng.mutate(&beacon_seeds, 128);
+        let bcn = rng.mutate(&beacon_seeds, 128, &EDGE_BYTES);
         let _ = parse_ot_beacon(&bcn);
         let _ = CentralProfile::unpack(&bcn);
 
-        let t = rng.mutate(&txt_seeds, 256);
+        let t = rng.mutate(&txt_seeds, 256, &EDGE_BYTES);
         let _ = parse_txt_records(&t);
 
-        let s = rng.mutate(&b64_seeds, 160);
+        let s = rng.mutate(&b64_seeds, 160, &EDGE_BYTES);
         let lossy = String::from_utf8_lossy(&s);
         let _ = CentralProfile::from_b64(&lossy);
     }
@@ -460,13 +360,13 @@ fn fuzz_cloud_ot_miio_udp_and_ots_decoders() {
 
     let mut rng = XorShift64::new(0x2131_0750_0000_0004);
     for _ in 0..ITERS {
-        let miio_raw = rng.mutate(&miio_seeds, 256);
+        let miio_raw = rng.mutate(&miio_seeds, 256, &EDGE_BYTES);
         let _ = decode_miio_udp_packet(&miio_raw, &token);
 
-        let ots_raw = rng.mutate(&ots_seeds, 256);
+        let ots_raw = rng.mutate(&ots_seeds, 256, &EDGE_BYTES);
         let _ = decode_ots_frame(&ots_raw);
 
-        let key_raw = rng.mutate(&key_seeds, 64);
+        let key_raw = rng.mutate(&key_seeds, 64, &EDGE_BYTES);
         let lossy = String::from_utf8_lossy(&key_raw);
         let _ = parse_key16(&lossy);
     }
@@ -536,7 +436,7 @@ fn fuzz_ble_linux_hci_adv_parser() {
 
     let mut rng = XorShift64::new(0x043E_B1E0_0000_0005);
     for _ in 0..ITERS {
-        let pkt = rng.mutate(&seeds, 280);
+        let pkt = rng.mutate(&seeds, 280, &EDGE_BYTES);
         let _ = parse_hci_le_adv_packet(&pkt);
     }
 }

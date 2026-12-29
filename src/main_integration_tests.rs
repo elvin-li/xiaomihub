@@ -39,12 +39,16 @@ fn free_tcp_port() -> u16 {
 }
 
 async fn wait_tcp_ready(port: u16) {
-    for _ in 0..40 {
+    // Under parallel `cargo test` the listener can start late (cert generation
+    // shares the blocking pool), so allow up to 10 s and fail loudly instead of
+    // returning silently and letting the caller hit `Connection refused`.
+    for _ in 0..200 {
         if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
             return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    panic!("127.0.0.1:{port} not accepting connections after 10 s");
 }
 
 fn make_test_jsonz(id: &str) -> Vec<u8> {
@@ -686,6 +690,97 @@ async fn unihome_link_v1_binary_protocol_and_python_interop() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Oversized POST bodies must reliably yield a readable 413 (no RST that drops the response),
+/// on both the `/api/features` path and the LuCI path, and the post-413 drain must be bounded.
+#[tokio::test]
+async fn web_console_oversized_body_always_returns_413() {
+    let root = temp_test_dir("web413");
+    let cfg_path = root.join("config.toml");
+    let http_port = free_tcp_port();
+
+    let mut cfg = NativeConfig::default();
+    cfg.core.data_dir = root.join("data");
+    cfg.core.identity_dir = root.join("identity");
+    cfg.identity.admin_password = "TestStrongPassword!42".into();
+    cfg.ports.luci_http = http_port;
+    cfg.features = FeatureFlags {
+        web_console: true,
+        ..FeatureFlags::minimal()
+    };
+    cfg.save_atomic(&cfg_path).unwrap();
+
+    let tok = CancellationToken::new();
+    let task = tokio::spawn({
+        let store = Arc::new(HubStore::open(&cfg.core.data_dir).unwrap());
+        let geek_state = crate::integrations::geek_ui::GeekUiState::new(&cfg.core.data_dir);
+        let fut = run_web_console(
+            Arc::new(RwLock::new(cfg.clone())),
+            cfg_path.clone(),
+            Arc::new(Supervisor::new(tok.clone())),
+            Arc::new(MipsBus::new()),
+            Arc::new(HubRoleState::new(ROLE_SECONDARY)),
+            store,
+            UniHomeLinkHub::new(),
+            BleStats::new(),
+            crate::integrations::ha_mqtt::HaMqttStats::new(),
+            geek_state,
+            crate::ble::mesh_proxy::MeshCommandBus::new(),
+            crate::integrations::offline_qr::OfflineQrStore::new(),
+            tok.clone(),
+        );
+        async move { let _ = fut.await; }
+    });
+    wait_tcp_ready(http_port).await;
+
+    let too_big = "x".repeat(300 * 1024);
+    for path in ["/api/features", "/cgi-bin/luci/api/xqsystem/login"] {
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            too_big.len(),
+            too_big
+        );
+        for i in 0..20 {
+            let (code, body) = http_exchange(http_port, req.as_bytes()).await;
+            assert_eq!(code, 413, "{path} attempt {i}: expected 413, body={body}");
+            assert!(body.contains("too large"), "{path} attempt {i}: body={body}");
+        }
+    }
+
+    // A client that declares a huge body and then stalls still gets the 413, and the server
+    // gives up draining within its time bound instead of holding the connection open.
+    {
+        let mut s = TcpStream::connect(("127.0.0.1", http_port)).await.unwrap();
+        let head = format!(
+            "POST /api/features HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            64 * 1024 * 1024
+        );
+        s.write_all(head.as_bytes()).await.unwrap();
+        s.write_all(too_big.as_bytes()).await.unwrap();
+        let t0 = std::time::Instant::now();
+        let mut buf = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut buf)).await;
+        assert!(read.is_ok(), "server kept a stalled oversized upload open past the drain bound");
+        assert!(t0.elapsed() < Duration::from_secs(8));
+        assert!(
+            String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 413"),
+            "stalled upload: {}",
+            String::from_utf8_lossy(&buf)
+        );
+    }
+
+    // Under-limit requests are unaffected.
+    let (c_ok, _) = http_exchange(
+        http_port,
+        b"GET /identity HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(c_ok, 200);
+
+    tok.cancel();
+    let _ = task.await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[tokio::test]
 async fn unihome_link_role_switch_preserves_metadata_and_updates_writable() {
     let root = temp_test_dir("link_role");
@@ -1170,6 +1265,9 @@ async fn hotdatasync_single_write_failed_commit_rejected_and_empty_bootstrap_cle
     assert!(sec_store.hot_get("automation", "stale_k").unwrap().is_none());
 
     while sec_hds_rx.try_recv().is_ok() {}
+    // Bootstrap is done. Clear last_sync_ts so step 1 can wait for its own write: the secondary
+    // stores it only after the batch's SQLite commit returns, so data can be visible first.
+    sec_role.last_sync_ts.store(0, std::sync::atomic::Ordering::Relaxed);
 
     // 1. Valid commit: exactly 1 SQLite change on Primary and 1 SQLite change on Secondary (NOT 2)!
     let pri_before = pri_store.hot_total_changes();
@@ -1196,8 +1294,16 @@ async fn hotdatasync_single_write_failed_commit_rejected_and_empty_bootstrap_cle
     assert_eq!(pri_store.hot_total_changes() - pri_before, 1);
     assert_eq!(sec_store.hot_total_changes() - sec_before, 1);
 
+    let mut ts_before = 0;
+    for _ in 0..50 {
+        ts_before = sec_role.last_sync_ts.load(std::sync::atomic::Ordering::Relaxed);
+        if ts_before > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(ts_before > 0, "step 1 batch never updated last_sync_ts");
     while sec_hds_rx.try_recv().is_ok() {}
-    let ts_before = sec_role.last_sync_ts.load(std::sync::atomic::Ordering::Relaxed);
 
     // 2. Rejected payload: Primary must return error AND NOT forward anything to Secondary!
     let err_rep = pri_bus
@@ -1384,7 +1490,7 @@ async fn filesync_r1_crash_recovery_all_stages_and_mixed_versions() {
         let t = pri_tok.clone();
         async move { let _ = run_primary_failover(c, b, s, r, t).await; }
     });
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    wait_tcp_ready(p_fs).await;
 
     let sec_cloud = sec_data.join("share/custom/automation/cloudGraphs");
     {

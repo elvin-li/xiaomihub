@@ -661,6 +661,7 @@ async fn publish_decoded_mesh_event(
             link_hub.set_device_availability(&did, true);
         }
         link_hub.publish_mesh_props(&did, &link_props);
+        let notify_topic = format!("local/appMsg/notify/iot/{did}");
         for (siid, piid, val) in &link_props {
             let payload = json!({
                 "did": did,
@@ -668,10 +669,7 @@ async fn publish_decoded_mesh_event(
                 "piid": piid,
                 "value": val.to_json(),
             });
-            bus.publish(
-                &format!("local/appMsg/notify/iot/{did}"),
-                payload.to_string().into_bytes(),
-            );
+            bus.publish(&notify_topic, payload.to_string().into_bytes());
         }
     }
     if ind_ack_failed {

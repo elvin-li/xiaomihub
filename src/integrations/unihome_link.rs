@@ -144,6 +144,14 @@ impl UniHomeLinkHub {
         })
     }
 
+    /// Encode one live frame and fan it out to subscribed link clients.
+    fn broadcast_frame(&self, ftype: u8, body: &LinkVal) {
+        if let Ok(frame) = encode_frame(ftype, 0, Some(body)) {
+            self.tx_frames.fetch_add(1, Ordering::Relaxed);
+            let _ = self.broadcast_tx.send(Bytes::from(frame));
+        }
+    }
+
     pub fn set_hub_identity(&self, identity: HubSelfIdentity) {
         *self.hub_identity.write().unwrap_or_else(|e| e.into_inner()) = identity;
     }
@@ -174,10 +182,7 @@ impl UniHomeLinkHub {
             }
         };
         if let Some(recs) = recs_opt {
-            if let Ok(frame) = encode_frame(FT_DEVICES, 0, Some(&LinkVal::List(recs))) {
-                self.tx_frames.fetch_add(1, Ordering::Relaxed);
-                let _ = self.broadcast_tx.send(Bytes::from(frame));
-            }
+            self.broadcast_frame(FT_DEVICES, &LinkVal::List(recs));
         }
     }
 
@@ -206,10 +211,7 @@ impl UniHomeLinkHub {
             }
         };
         if let Some(av) = avail_recs {
-            if let Ok(frame) = encode_frame(FT_AVAIL, 0, Some(&av)) {
-                self.tx_frames.fetch_add(1, Ordering::Relaxed);
-                let _ = self.broadcast_tx.send(Bytes::from(frame));
-            }
+            self.broadcast_frame(FT_AVAIL, &av);
         }
     }
 
@@ -273,21 +275,12 @@ impl UniHomeLinkHub {
             }
         }
         if let Some(recs) = dev_recs {
-            if let Ok(frame) = encode_frame(FT_DEVICES, 0, Some(&LinkVal::List(recs))) {
-                self.tx_frames.fetch_add(1, Ordering::Relaxed);
-                let _ = self.broadcast_tx.send(Bytes::from(frame));
-            }
+            self.broadcast_frame(FT_DEVICES, &LinkVal::List(recs));
         } else if let Some(av) = avail_recs {
-            if let Ok(frame) = encode_frame(FT_AVAIL, 0, Some(&av)) {
-                self.tx_frames.fetch_add(1, Ordering::Relaxed);
-                let _ = self.broadcast_tx.send(Bytes::from(frame));
-            }
+            self.broadcast_frame(FT_AVAIL, &av);
         }
         if !updates.is_empty() {
-            if let Ok(frame) = encode_frame(FT_PROPS, 0, Some(&LinkVal::List(updates))) {
-                self.tx_frames.fetch_add(1, Ordering::Relaxed);
-                let _ = self.broadcast_tx.send(Bytes::from(frame));
-            }
+            self.broadcast_frame(FT_PROPS, &LinkVal::List(updates));
         }
     }
 
@@ -568,22 +561,13 @@ impl UniHomeLinkHub {
         }
 
         if let Some(recs) = dev_rec_to_bcast {
-            if let Ok(frame) = encode_frame(FT_DEVICES, 0, Some(&LinkVal::List(recs))) {
-                self.tx_frames.fetch_add(1, Ordering::Relaxed);
-                let _ = self.broadcast_tx.send(Bytes::from(frame));
-            }
+            self.broadcast_frame(FT_DEVICES, &LinkVal::List(recs));
         } else if let Some(av) = avail_to_bcast {
-            if let Ok(frame) = encode_frame(FT_AVAIL, 0, Some(&av)) {
-                self.tx_frames.fetch_add(1, Ordering::Relaxed);
-                let _ = self.broadcast_tx.send(Bytes::from(frame));
-            }
+            self.broadcast_frame(FT_AVAIL, &av);
         }
 
         if !updates.is_empty() {
-            if let Ok(frame) = encode_frame(FT_PROPS, 0, Some(&LinkVal::List(updates))) {
-                self.tx_frames.fetch_add(1, Ordering::Relaxed);
-                let _ = self.broadcast_tx.send(Bytes::from(frame));
-            }
+            self.broadcast_frame(FT_PROPS, &LinkVal::List(updates));
         }
     }
 

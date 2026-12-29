@@ -611,3 +611,5 @@ mod integration_tests;
 
 #[cfg(test)]
 mod fuzz_tests;
+#[cfg(test)]
+mod test_rng;
