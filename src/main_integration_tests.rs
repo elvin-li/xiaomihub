@@ -39,12 +39,16 @@ fn free_tcp_port() -> u16 {
 }
 
 async fn wait_tcp_ready(port: u16) {
-    for _ in 0..40 {
+    // Under parallel `cargo test` the listener can start late (cert generation
+    // shares the blocking pool), so allow up to 10 s and fail loudly instead of
+    // returning silently and letting the caller hit `Connection refused`.
+    for _ in 0..200 {
         if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
             return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    panic!("127.0.0.1:{port} not accepting connections after 10 s");
 }
 
 fn make_test_jsonz(id: &str) -> Vec<u8> {
