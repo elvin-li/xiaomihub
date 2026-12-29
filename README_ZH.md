@@ -103,7 +103,7 @@
 - **原生小米云 OT 与硬离线屏障**：原生 `ots` TLS-PSK（`:443`）+ `otu` UDP（`:8053`）回退 + 本地 miIO UDP（`:54321`），支持 `core.offline_floor` 与 `XH_OFFLINE=1` 全局硬离线外连阻断。
 - **备中枢实时同步、惰性升主与 11 节点 `.jsonz` DAG 引擎**：macOS Bonjour / Linux 原生 UDP mDNS 监听 `_miot-central._tcp.local.`；常态下同步 `hotDataSync v3.4`（mTLS `:18883`）与 `fileSync`（TLS-PSK `:18873`），升主栈保持零任务待命；主中枢失联自动升主接管 mTLS Broker（最多 64 客户端）、`devInfo`、`appMsg`、`lightGroup` 与 **11 节点 `.jsonz` 本地自动化 DAG 引擎**，主恢复后平滑让权。
 - **MiBeacon v2–v5、BLE Mesh 1.0/2.0、16 台 ESP32 代理与 Lifeguard 三态健康监测**：支持 macOS CoreBluetooth / Linux 原生 BlueZ HCI 及最多 **16 台 ESPHome `:6053` 节点**（明文与 Noise `NNpsk0`），内置 2048 槽预解密去重、Xiaomi `0x038F` 与 SIG Mesh + HSL、`0xFE95` RDT 配网、`256-SEQ` 块预留、备机 `ERR_READONLY` 防冲突保护以及 **Phase-2 Lifeguard 三态健康监测**（`src/ble/mesh_health.rs`：供电分类 `Mains`/`Battery`/`Sleepy`/`EventOnly`、`Online`/`Suspect`/`Offline` 状态机、EMA/p75 静默超时与 p90 RTT 探测超时、熔断隔离、金丝雀检测及硬接线/灵动开关供电绑定）。
-- **HA 联动与本地管理控制台**：内置 **UniHome Link v1**（`:18089` / `link.sock`，`PIID_ACTION (90,10)` 仅实时推送不回放、离线启动状态保真与恢复补发 `avail`、可选 HMAC-SHA256）、**HA MQTT 自动发现**（`2026.12` Schema、TCP/TLS 双向控制）、**极客版**（`:18086` `/centrallinkws/` 代理、资产离线缓存、取码与自动登录）及预压缩 **Web 管理台**（`:18088/identity`，一键扫码取密与 JSON/YAML 导入）。
+- **HA 联动与本地管理控制台**：内置 **UniHome Link v1**（`:18089` / `link.sock`，`PIID_ACTION (90,10)` 仅实时推送不回放、离线启动状态保真与恢复补发 `avail`、可选 HMAC-SHA256）、**HA MQTT 自动发现**（`2026.12` Schema、TCP/TLS 双向控制）、**极客版**（`:18086` `/centrallinkws/` 官方 EC-JPAKE 登录码会话、规则与变量存本地 `autoLocal/`、资产离线缓存、取码与自动登录）及预压缩 **Web 管理台**（`:18088/identity`，一键扫码取密与 JSON/YAML 导入）。
 - **Tokio 结构化监督与服务生成**：每任务独立 panic 隔离、抖动指数退避重启、全局有界队列、`SIGTERM`/`SIGINT` 优雅退出、自动迁移旧容器版 `identity/` 与 `data/` 目录（`hydrate_from_legacy_dirs`），以及一键输出 `launchd` / `systemd` 服务文件。
 
 ---

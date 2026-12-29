@@ -1,5 +1,6 @@
 //! Geek Web UI (:18086) Secondary notice, Primary FDS CDN proxy + RAM/Disk cache,
-//! auto-login passcode injection (`/__xh_geek_passcode`), and `/centrallinkws/` WebSocket bridge.
+//! auto-login passcode injection (`/__xh_geek_passcode`), and `/centrallinkws/` WebSocket bridge
+//! (official ECJPAKE central-link protocol in [`central_link`], legacy JSON protocol inline).
 #![allow(unused_imports)]
 
 use crate::ble::mesh_proxy::{MeshCommandBus, MeshOp};
@@ -43,6 +44,8 @@ const MAX_RAM_CACHE_ENTRIES: usize = 256;
 const MAX_DISK_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SINGLE_ASSET_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
+/// How long a new `/centrallinkws/` socket waits for the official client's first binary frame.
+const CENTRAL_LINK_SNIFF: Duration = Duration::from_millis(1500);
 const FDS_ASSET_TTL: Duration = Duration::from_secs(300);
 const UPSTREAM_HOST: &str = "cnbj1.fds.api.xiaomi.com";
 const UPSTREAM_PREFIX: &str = "/mijia-tob/prod/ai-config/ai-config-v5";
@@ -78,7 +81,7 @@ const PRIMARY_OFFLINE_HTML: &str = r#"<!DOCTYPE html>
 <a href="/identity" id="con">前往控制台 (:18088/identity)</a>
 </main><script>(function(){var c=document.getElementById("con");if(c){c.href=location.protocol+"//"+location.hostname+":18088/identity";}})();</script></body></html>"#;
 
-const AUTO_LOGIN_SNIPPET: &str = r#"<script>(function(){if(window.__xhGeekAutoLogin)return;window.__xhGeekAutoLogin=1;var htok="";try{var sp=new URLSearchParams(location.search);htok=sp.get("xh_handoff")||"";if(htok&&history.replaceState){sp.delete("xh_handoff");var q=sp.toString();history.replaceState(null,"",location.pathname+(q?"?"+q:"")+location.hash);}}catch(_){}function mountBar(){if(document.getElementById("xh-geek-pill")||!document.body)return;var bar=document.createElement("div");bar.id="xh-geek-pill";bar.style.cssText="position:fixed;right:12px;bottom:12px;z-index:99999;display:inline-flex;align-items:center;gap:8px;padding:5px 11px;border-radius:999px;background:rgba(15,23,42,.82);color:#f8fafc;font:600 12px/1.3 -apple-system,BlinkMacSystemFont,sans-serif;backdrop-filter:blur(8px);box-shadow:0 4px 14px rgba(0,0,0,.22);border:1px solid rgba(148,163,184,.28)";var dot=document.createElement("span");dot.style.cssText="width:7px;height:7px;border-radius:50%;background:#34d399;flex:none";var lbl=document.createElement("span");lbl.textContent="XiaomiHub 主中枢本地代理";var lnk=document.createElement("a");lnk.href=location.protocol+"//"+location.hostname+":18088/identity";lnk.target="_blank";lnk.rel="noopener";lnk.textContent="管理台";lnk.style.cssText="color:#93c5fd;text-decoration:none;padding-left:6px;border-left:1px solid rgba(148,163,184,.3)";var cls=document.createElement("button");cls.type="button";cls.textContent="×";cls.setAttribute("aria-label","隐藏状态栏");cls.style.cssText="border:0;background:none;color:#94a3b8;cursor:pointer;padding:0 0 0 4px;font:700 14px/1 sans-serif";cls.onclick=function(){bar.remove();};bar.appendChild(dot);bar.appendChild(lbl);bar.appendChild(lnk);bar.appendChild(cls);document.body.appendChild(bar);}if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",mountBar,{once:true});}else{mountBar();}var busy=0,tries=0,obs=null;function fill(){if(busy||tries>=5)return;var pw=document.querySelector('input[type="password"],input[maxlength="6"],input[name*="pass" i]');if(!pw&&location.pathname==="/"){}busy=1;tries++;var hdrs={};if(htok){hdrs["X-XH-Geek-Handoff"]=htok;htok="";}fetch("/__xh_geek_passcode",{cache:"no-store",headers:hdrs}).then(function(r){return r.json();}).then(function(d){if(!d||d.code!==0||!d.passcode)return;var c=d.passcode;for(var i=0;i<6;i++){var n=48+c.charCodeAt(i)-48;document.dispatchEvent(new KeyboardEvent("keydown",{keyCode:n,which:n,key:c[i],bubbles:true}));}if(obs){obs.disconnect();obs=null;}}).catch(function(){}).finally(function(){busy=0;});}if(typeof MutationObserver!=="undefined"){obs=new MutationObserver(fill);obs.observe(document.documentElement||document,{childList:true,subtree:true});}fill();})();</script>"#;
+const AUTO_LOGIN_SNIPPET: &str = r#"<script>(function(){if(window.__xhGeekAutoLogin)return;window.__xhGeekAutoLogin=1;var htok="";try{var sp=new URLSearchParams(location.search);htok=sp.get("xh_handoff")||"";if(htok&&history.replaceState){sp.delete("xh_handoff");var q=sp.toString();history.replaceState(null,"",location.pathname+(q?"?"+q:"")+location.hash);}}catch(_){}function mountBar(){if(document.getElementById("xh-geek-pill")||!document.body)return;var bar=document.createElement("div");bar.id="xh-geek-pill";bar.style.cssText="position:fixed;right:12px;bottom:12px;z-index:99999;display:inline-flex;align-items:center;gap:8px;padding:5px 11px;border-radius:999px;background:rgba(15,23,42,.82);color:#f8fafc;font:600 12px/1.3 -apple-system,BlinkMacSystemFont,sans-serif;backdrop-filter:blur(8px);box-shadow:0 4px 14px rgba(0,0,0,.22);border:1px solid rgba(148,163,184,.28)";var dot=document.createElement("span");dot.style.cssText="width:7px;height:7px;border-radius:50%;background:#34d399;flex:none";var lbl=document.createElement("span");lbl.textContent="XiaomiHub 主中枢本地代理";var lnk=document.createElement("a");lnk.href=location.protocol+"//"+location.hostname+":18088/identity";lnk.target="_blank";lnk.rel="noopener";lnk.textContent="管理台";lnk.style.cssText="color:#93c5fd;text-decoration:none;padding-left:6px;border-left:1px solid rgba(148,163,184,.3)";var cls=document.createElement("button");cls.type="button";cls.textContent="×";cls.setAttribute("aria-label","隐藏状态栏");cls.style.cssText="border:0;background:none;color:#94a3b8;cursor:pointer;padding:0 0 0 4px;font:700 14px/1 sans-serif";cls.onclick=function(){bar.remove();};bar.appendChild(dot);bar.appendChild(lbl);bar.appendChild(lnk);bar.appendChild(cls);document.body.appendChild(bar);}if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",mountBar,{once:true});}else{mountBar();}var busy=0,tries=0,done=0,obs=null;function pad(){return document.querySelector('.pin-code-with-keyboard,input.pin-code-input');}function put(el,v){var d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value");if(d&&d.set){d.set.call(el,v);}else{el.value=v;}el.dispatchEvent(new Event("input",{bubbles:true}));}function type(c){var el=pad();if(el&&el.tagName==="INPUT"){try{el.focus();}catch(_){}put(el,c);return;}for(var i=0;i<c.length;i++){var k=c.charCodeAt(i);document.dispatchEvent(new KeyboardEvent("keydown",{keyCode:k,which:k,key:c[i],code:"Digit"+c[i],bubbles:true}));}}function fill(){if(busy||done||tries>=5)return;var el=pad();if(!el||el.disabled)return;busy=1;tries++;var hdrs={};if(htok){hdrs["X-XH-Geek-Handoff"]=htok;}fetch("/__xh_geek_passcode",{cache:"no-store",headers:hdrs}).then(function(r){return r.json();}).then(function(d){if(!d||d.code!==0||!/^[0-9]{6}$/.test(String(d.passcode)))return;htok="";done=1;if(obs){obs.disconnect();obs=null;}setTimeout(function(){type(String(d.passcode));},60);}).catch(function(){}).finally(function(){busy=0;});}if(typeof MutationObserver!=="undefined"){obs=new MutationObserver(fill);obs.observe(document.documentElement||document,{childList:true,subtree:true,attributes:true,attributeFilter:["disabled"]});}fill();})();</script>"#;
 
 #[derive(Clone)]
 pub(crate) struct CachedAsset {
@@ -1229,6 +1232,49 @@ async fn handle_ws_connection(
     );
     tokio::time::timeout(Duration::from_secs(5), tcp.write_all(resp.as_bytes())).await??;
 
+    let mut rx_buf = BytesMut::with_capacity(4096);
+    if head_end < hdr_buf.len() {
+        rx_buf.extend_from_slice(&hdr_buf[head_end..]);
+    }
+
+    // The official Geek UI speaks first with a binary PROTOCOL_LIST frame and rejects any text
+    // frame, so hold the legacy JSON welcome until the client has had a chance to identify itself.
+    let mut pending: Option<(u8, Vec<u8>)> = None;
+    let sniff_until = tokio::time::Instant::now() + CENTRAL_LINK_SNIFF;
+    loop {
+        if let Some(f) = try_parse_ws_frame(&mut rx_buf)? {
+            pending = Some(f);
+            break;
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            _ = tokio::time::sleep_until(sniff_until) => break,
+            r = tcp.read_buf(&mut rx_buf) => {
+                if r? == 0 {
+                    return Ok(());
+                }
+                if rx_buf.len() > MAX_WS_FRAME_BYTES + 16 {
+                    anyhow::bail!("WebSocket rx buffer exceeded 1 MiB bound");
+                }
+            }
+        }
+    }
+    if let Some((op, payload)) = pending.take() {
+        if central_link::is_protocol_list(op, &payload) {
+            let ctx = central_link::LinkCtx {
+                data_dir,
+                peer,
+                store,
+                bus,
+                role_state,
+                link_hub,
+                geek_state,
+            };
+            return central_link::serve(&mut tcp, rx_buf, payload, ctx, &cancel).await;
+        }
+        pending = Some((op, payload));
+    }
+
     let expected_code = geek_state.passcode();
     let mut bus_rx = authed.then(|| bus.subscribe("local/appMsg/#"));
 
@@ -1241,15 +1287,18 @@ async fn handle_ws_connection(
     .to_string();
     ws_write_frame(&mut tcp, 0x1, hello_msg.as_bytes()).await?;
 
-    let mut rx_buf = BytesMut::with_capacity(4096);
-    if head_end < hdr_buf.len() {
-        rx_buf.extend_from_slice(&hdr_buf[head_end..]);
-    }
     let auth_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let mut last_rx = tokio::time::Instant::now();
 
     loop {
-        while let Some((opcode, payload)) = try_parse_ws_frame(&mut rx_buf)? {
+        loop {
+            let frame = match pending.take() {
+                Some(f) => Some(f),
+                None => try_parse_ws_frame(&mut rx_buf)?,
+            };
+            let Some((opcode, payload)) = frame else {
+                break;
+            };
             match opcode {
                 0x8 => {
                     let _ = ws_write_frame(&mut tcp, 0x8, &[]).await;
@@ -1478,7 +1527,12 @@ async fn ws_read_frame(tcp: &mut TcpStream) -> Result<Option<(u8, Vec<u8>)>> {
     }
 }
 
+mod central_link;
+mod ecjpake;
+
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod fuzz_tests;
+#[cfg(test)]
+mod central_link_tests;

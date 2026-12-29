@@ -23,6 +23,16 @@ pub struct AutomationGraph {
     pub id: String,
     #[serde(default)]
     pub nodes: Vec<GraphNode>,
+    /// Geek UI rule config (`{id, enable, userData}`) saved alongside local graphs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cfg: Option<Value>,
+}
+
+impl AutomationGraph {
+    /// A rule switched off in the Geek UI (`cfg.enable == false`) must not run.
+    pub fn is_disabled(&self) -> bool {
+        self.cfg.as_ref().and_then(|c| c.get("enable")).and_then(Value::as_bool) == Some(false)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -170,6 +180,7 @@ pub fn load_graphs_from_dir_report(dir: &Path) -> GraphLoadReport {
             Ok(serde_json::from_slice::<AutomationGraph>(&plain)?)
         })();
         match res {
+            Ok(g) if g.is_disabled() => {}
             Ok(g) => report.graphs.push(g),
             Err(e) => {
                 report.error_count += 1;
