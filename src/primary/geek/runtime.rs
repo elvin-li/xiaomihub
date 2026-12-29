@@ -1,0 +1,399 @@
+//! Async runtime around the synchronous [`Engine`]: device operation tasks, the timer driver,
+//! the async API surface and the primary-only daemon fed from the local bus.
+//!
+//! One `std::sync::Mutex<Engine>` serialises everything, like the single QuickJS thread of the
+//! official service. The lock is never held across an `.await`; device I/O runs in spawned
+//! tasks that re-enter the engine through [`GeekEngine::with`] when the reply arrives.
+//!
+//! Not wired to the central link yet: [`current`] returns the running engine for a future
+//! caller (the geek UI central link handlers), whose methods are the async API below.
+
+use super::api::{ApiError, ApiResult};
+use super::clock::{Clock, SystemClock};
+use super::device::{DeviceIo, UnavailableDeviceIo, RPC_TIMEOUT};
+use super::engine::{DeviceRequest, Engine, EngineParts};
+use super::hotkv::HotKv;
+use super::logger::RuleLogger;
+use super::node::NodeError;
+use super::storage::Storage;
+use crate::bus::MipsBus;
+use crate::secondary::{HubRoleState, ROLE_PRIMARY};
+use crate::store::HubStore;
+use anyhow::Result;
+use serde_json::Value;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+/// Topic filter of device property reports on the native bus.
+pub const NOTIFY_FILTER: &str = "local/appMsg/notify/iot/#";
+/// Longest sleep of the driver (also the timezone/DST check period, official 10 s).
+pub const MAX_IDLE: Duration = Duration::from_secs(10);
+/// Role fence re-check period.
+const FENCE_CHECK: Duration = Duration::from_secs(5);
+
+/// Engine plus its device backend and timer wake-up.
+pub struct GeekEngine {
+    core: Mutex<Engine>,
+    dev: Arc<dyn DeviceIo>,
+    wake: Notify,
+}
+
+impl GeekEngine {
+    /// Wrap an engine. Call [`GeekEngine::startup`] before serving requests.
+    pub fn new(engine: Engine, dev: Arc<dyn DeviceIo>) -> Arc<Self> {
+        Arc::new(Self { core: Mutex::new(engine), dev, wake: Notify::new() })
+    }
+
+    /// Run `f` on the engine under the lock, then start the device operations it queued and
+    /// wake the timer driver.
+    pub fn with<R>(self: &Arc<Self>, f: impl FnOnce(&mut Engine) -> R) -> R {
+        self.with_wake(f, true)
+    }
+
+    /// [`GeekEngine::with`] for the driver itself, which must not wake itself up again.
+    fn with_wake<R>(self: &Arc<Self>, f: impl FnOnce(&mut Engine) -> R, wake: bool) -> R {
+        let (r, reqs) = {
+            let mut g = self.core.lock().unwrap_or_else(|e| e.into_inner());
+            let r = f(&mut g);
+            (r, g.take_device_requests())
+        };
+        for req in reqs {
+            self.spawn_device(req);
+        }
+        if wake {
+            self.wake.notify_one();
+        }
+        r
+    }
+
+    fn spawn_device(self: &Arc<Self>, req: DeviceRequest) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            let r = Err(NodeError::with_code(-10001, "No async runtime for device I/O"));
+            let me = Arc::clone(self);
+            me.with(|e| e.complete_device(&req, r));
+            return;
+        };
+        let me = Arc::clone(self);
+        handle.spawn(async move {
+            let call = me.dev.call(req.op.clone());
+            let res = match tokio::time::timeout(RPC_TIMEOUT + Duration::from_secs(1), call).await {
+                Ok(r) => r,
+                Err(_) => Err(NodeError::with_code(-10006, "Timeout: api call")),
+            };
+            me.with(|e| e.complete_device(&req, res));
+        });
+    }
+
+    /// Official startup sequence (blocking file I/O runs off the async workers).
+    pub async fn startup(self: &Arc<Self>, home_id: String) {
+        let me = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || me.with(|e| e.startup(&home_id))).await;
+    }
+
+    async fn api(self: &Arc<Self>, f: impl FnOnce(&mut Engine) -> ApiResult + Send + 'static) -> ApiResult {
+        let me = Arc::clone(self);
+        tokio::task::spawn_blocking(move || me.with(f))
+            .await
+            .unwrap_or_else(|_| Err(ApiError::internal("engine task failed")))
+    }
+
+    // ------------------------------------------------------------------ async API
+
+    /// `setGraph`.
+    pub async fn set_graph(self: &Arc<Self>, params: Value) -> ApiResult {
+        self.api(move |e| e.api_set_graph(&params)).await
+    }
+
+    /// `getGraph`.
+    pub async fn get_graph(self: &Arc<Self>, params: Value) -> ApiResult {
+        self.api(move |e| e.api_get_graph(&params)).await
+    }
+
+    /// `deleteGraph`.
+    pub async fn delete_graph(self: &Arc<Self>, params: Value) -> ApiResult {
+        self.api(move |e| e.api_delete_graph(&params)).await
+    }
+
+    /// `changeGraphConfig`.
+    pub async fn change_graph_config(self: &Arc<Self>, params: Value) -> ApiResult {
+        self.api(move |e| e.api_change_graph_config(&params)).await
+    }
+
+    /// `getGraphList`.
+    pub async fn get_graph_list(self: &Arc<Self>) -> ApiResult {
+        self.api(|e| e.api_get_graph_list()).await
+    }
+
+    /// `getNodeVersion`.
+    pub async fn get_node_version(self: &Arc<Self>) -> ApiResult {
+        self.api(|e| e.api_get_node_version()).await
+    }
+
+    /// `getLogPath`.
+    pub async fn get_log_path(self: &Arc<Self>) -> ApiResult {
+        self.api(|e| e.api_get_log_path()).await
+    }
+
+    /// `getLog {num}`.
+    pub async fn get_log(self: &Arc<Self>, params: Value) -> ApiResult {
+        self.api(move |e| e.api_get_log(&params)).await
+    }
+
+    /// `getVarScopeList`.
+    pub async fn get_var_scope_list(self: &Arc<Self>) -> ApiResult {
+        self.api(|e| e.api_get_var_scope_list()).await
+    }
+
+    /// `getVarList`.
+    pub async fn get_var_list(self: &Arc<Self>, params: Value) -> ApiResult {
+        self.api(move |e| e.api_get_var_list(&params)).await
+    }
+
+    /// `createVar`.
+    pub async fn create_var(self: &Arc<Self>, params: Value) -> ApiResult {
+        self.api(move |e| e.api_create_var(&params)).await
+    }
+
+    /// `deleteVar`.
+    pub async fn delete_var(self: &Arc<Self>, params: Value) -> ApiResult {
+        self.api(move |e| e.api_delete_var(&params)).await
+    }
+
+    /// `setVarConfig`.
+    pub async fn set_var_config(self: &Arc<Self>, params: Value) -> ApiResult {
+        self.api(move |e| e.api_set_var_config(&params)).await
+    }
+
+    /// `getVarConfig`.
+    pub async fn get_var_config(self: &Arc<Self>, params: Value) -> ApiResult {
+        self.api(move |e| e.api_get_var_config(&params)).await
+    }
+
+    /// `setVarValue`.
+    pub async fn set_var_value(self: &Arc<Self>, params: Value) -> ApiResult {
+        self.api(move |e| e.api_set_var_value(&params)).await
+    }
+
+    /// `getVarValue`.
+    pub async fn get_var_value(self: &Arc<Self>, params: Value) -> ApiResult {
+        self.api(move |e| e.api_get_var_value(&params)).await
+    }
+
+    /// Route an appMsg notification payload (`{did,siid,piid,value}` or an event) to listeners.
+    pub fn notify(self: &Arc<Self>, payload: &Value) -> bool {
+        self.with(|e| e.on_device_notification(payload))
+    }
+
+    // ------------------------------------------------------------------ timer driver
+
+    /// Timer / backup / timezone driver. Returns when `cancel` fires (after a final flush).
+    pub async fn run_driver(self: Arc<Self>, cancel: CancellationToken) {
+        let mut last_tz_check = std::time::Instant::now();
+        loop {
+            let wait = {
+                let g = self.core.lock().unwrap_or_else(|e| e.into_inner());
+                g.next_wake_ms().map_or(MAX_IDLE, Duration::from_millis).min(MAX_IDLE)
+            };
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = self.wake.notified() => {}
+                _ = tokio::time::sleep(wait) => {}
+            }
+            let check_tz = last_tz_check.elapsed() >= MAX_IDLE;
+            if check_tz {
+                last_tz_check = std::time::Instant::now();
+            }
+            let pending = self.with_wake(
+                |e| {
+                    e.fire_due();
+                    if check_tz {
+                        e.check_time_change();
+                    }
+                    if e.backup_due_in_ms() == Some(0) {
+                        Some((e.take_pending_backup(), e.kv.clone()))
+                    } else {
+                        None
+                    }
+                },
+                false,
+            );
+            if let Some((p, Some(kv))) = pending {
+                let _ = tokio::task::spawn_blocking(move || p.write(&*kv)).await;
+            }
+        }
+        let me = Arc::clone(&self);
+        let _ = tokio::task::spawn_blocking(move || me.with(|e| e.flush_backups())).await;
+    }
+}
+
+// ---------------------------------------------------------------------- process-wide slots
+
+static CURRENT: RwLock<Option<Arc<GeekEngine>>> = RwLock::new(None);
+static DEVICE_IO: RwLock<Option<Arc<dyn DeviceIo>>> = RwLock::new(None);
+
+/// The engine of this process while it is primary (for the central-link handlers).
+pub fn current() -> Option<Arc<GeekEngine>> {
+    CURRENT.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn set_current(e: Option<Arc<GeekEngine>>) {
+    *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = e;
+}
+
+/// Install the device backend the daemon uses (called once from `main`, before the primary
+/// role can start). Without it device nodes fail with `Device IO unavailable`.
+pub fn install_device_io(io: Arc<dyn DeviceIo>) {
+    *DEVICE_IO.write().unwrap_or_else(|e| e.into_inner()) = Some(io);
+}
+
+fn device_io() -> Arc<dyn DeviceIo> {
+    DEVICE_IO.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| Arc::new(UnavailableDeviceIo))
+}
+
+/// Rule log directory below the data dir.
+pub fn log_dir(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("local/autoLocal/log")
+}
+
+fn is_fenced_primary(fence: &Option<(Arc<HubRoleState>, u64)>) -> bool {
+    match fence {
+        Some((rs, ep)) => rs.get() == ROLE_PRIMARY && rs.epoch() == *ep,
+        None => true,
+    }
+}
+
+/// Primary-only geek engine daemon. Started next to `run_automation_daemon_fenced` with the same
+/// role/epoch fence: it loads graphs, consumes `local/appMsg/notify/iot/#` and drives timers,
+/// and ends (cancelling every timer) as soon as the fence is lost.
+pub async fn run_geek_engine_fenced(
+    store: Arc<HubStore>,
+    bus: Arc<MipsBus>,
+    role_fence: Option<(Arc<HubRoleState>, u64)>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let data_dir = store.data_dir.clone();
+    let logger = tokio::task::spawn_blocking({
+        let d = log_dir(&data_dir);
+        move || RuleLogger::open(&d)
+    })
+    .await?;
+    let engine = Engine::new(EngineParts {
+        clock: SystemClock::shared() as Arc<dyn Clock>,
+        storage: Storage::for_data_dir(&data_dir),
+        kv: Some(Arc::clone(&store) as Arc<dyn HotKv>),
+        logger,
+    });
+    let geek = GeekEngine::new(engine, device_io());
+    geek.startup(String::new()).await;
+    if !is_fenced_primary(&role_fence) {
+        return Ok(());
+    }
+    set_current(Some(Arc::clone(&geek)));
+    let (mut iot_rx, iot_drops) = bus.subscribe_tracked(NOTIFY_FILTER, 1024);
+    let (mut role_rx, _role_drops) = bus.subscribe_tracked("local/central/selfRoleChange", 64);
+    let driver_tok = cancel.child_token();
+    let driver = tokio::spawn(Arc::clone(&geek).run_driver(driver_tok.clone()));
+    tracing::info!(graphs = geek.with(|e| e.graph_ids().len()), "geek graph engine armed");
+
+    let mut fence_tick = tokio::time::interval(FENCE_CHECK);
+    let mut last_drops = 0u64;
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = fence_tick.tick() => {
+                if !is_fenced_primary(&role_fence) {
+                    break;
+                }
+            }
+            Some(_) = role_rx.recv() => {
+                if !is_fenced_primary(&role_fence) {
+                    break;
+                }
+            }
+            Some(msg) = iot_rx.recv() => {
+                let d = iot_drops.load(std::sync::atomic::Ordering::Relaxed);
+                if d > last_drops {
+                    tracing::warn!(dropped = d - last_drops, "geek engine lagged on IoT notifications; triggers lost");
+                    last_drops = d;
+                }
+                if let Ok(v) = serde_json::from_slice::<Value>(&msg.payload) {
+                    geek.notify(&v);
+                }
+            }
+        }
+    }
+    set_current(None);
+    driver_tok.cancel();
+    let _ = driver.await;
+    geek.with(|e| e.cancel_all());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::clock::FixedClock;
+    use super::super::device::MockDeviceIo;
+    use super::super::hotkv::MemKv;
+    use super::super::harness::{node, T0_MS, UTC8_MS};
+    use super::*;
+    use serde_json::json;
+
+    fn make() -> (Arc<GeekEngine>, Arc<FixedClock>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("geek-rt-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let clock = FixedClock::new(T0_MS, UTC8_MS);
+        let engine = Engine::new(EngineParts {
+            clock: Arc::clone(&clock) as Arc<dyn Clock>,
+            storage: Storage::new(dir.join("al")),
+            kv: Some(MemKv::shared() as Arc<dyn HotKv>),
+            logger: RuleLogger::open(&dir.join("log")),
+        });
+        (GeekEngine::new(engine, MockDeviceIo::shared()), clock, dir)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn async_api_round_trip_and_error_codes() {
+        let (g, _c, dir) = make();
+        g.startup(String::new()).await;
+        let graph = json!({"id":"g1","cfg":{"id":"g1","enable":true,"uiType":"t"},"nodes":[
+            node("a","onLoad",json!({}),json!({}),json!({"output":["b.input"]})),
+            node("b","nop",json!({}),json!({"input":null}),json!({}))]});
+        assert_eq!(g.set_graph(graph.clone()).await.unwrap(), json!({}));
+        assert_eq!(g.get_graph(json!({"id":"g1"})).await.unwrap()["nodes"].as_array().unwrap().len(), 2);
+        assert_eq!(g.get_graph_list().await.unwrap().as_array().unwrap().len(), 1);
+        assert_eq!(g.get_node_version().await.unwrap()["version"], "2.0.4");
+        let e = g.set_graph(json!({"id": 5})).await.unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), (-10002, "Invalid id"));
+        assert_eq!(e.to_json()["error"]["code"], -10002);
+        let e = g.get_graph(json!({"id":"zz"})).await.unwrap_err();
+        assert_eq!(e.code, -10004);
+        g.create_var(json!({"scope":"global","id":"x","type":"number","value":1})).await.unwrap();
+        assert_eq!(g.get_var_value(json!({"scope":"global","id":"x"})).await.unwrap(), json!({"value":1}));
+        assert_eq!(g.get_var_scope_list().await.unwrap(), json!({"scopes":["global"]}));
+        assert!(g.get_log(json!({"num":0})).await.unwrap().as_str().unwrap().contains("|r|g1|"));
+        g.delete_graph(json!({"id":"g1"})).await.unwrap();
+        assert_eq!(g.get_graph_list().await.unwrap(), json!([]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn driver_fires_zero_delay_timers_and_stops() {
+        let (g, _c, dir) = make();
+        g.startup(String::new()).await;
+        let tok = CancellationToken::new();
+        let drv = tokio::spawn(Arc::clone(&g).run_driver(tok.clone()));
+        g.set_graph(json!({"id":"g1","cfg":{"id":"g1","enable":true,"uiType":"t"},"nodes":[
+            node("c","condition",json!({}),json!({"trigger":null,"condition":null}),json!({"met":["x.input"],"unmet":["x.input"]})),
+            node("x","nop",json!({}),json!({"input":null}),json!({}))]}))
+        .await
+        .unwrap();
+        g.with(|e| e.set_state("g1", "c", "trigger", super::super::signal::Val::SIGNAL, 0));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(g.with(|e| e.timer_count()), 0, "the zero-delay timer fired");
+        tok.cancel();
+        let _ = drv.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -137,6 +137,10 @@ impl Storage {
     /// `getGraphList`: every readable `graphs/*.cfg`, in readdir order.
     pub fn graph_list(&self) -> Result<Vec<Value>, String> {
         let mut out = Vec::new();
+        if !self.full(GRAPH_PATH).is_dir() {
+            // Official startup creates the directory; before that there is simply no graph.
+            return Ok(out);
+        }
         for f in self.ls_graph_files(".cfg")? {
             if let Ok(v) = self.load(&format!("{GRAPH_PATH}/{f}")) {
                 out.push(v);

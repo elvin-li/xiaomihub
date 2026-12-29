@@ -270,8 +270,11 @@ impl NodeBase {
 
     /// Resolve an emit output name (`""` = first key) to its targets.
     pub fn output_targets(&self, name: &str) -> Option<(&str, &[String])> {
+        // Official `emit()` uses the first key of `outputs`. `serde_json` (without
+        // `preserve_order`) keeps keys sorted, and UI graphs always declare `output` as the
+        // first key of nodes that use the default emit, so prefer it, then fall back.
         let entry = if name.is_empty() {
-            self.outputs.first()
+            self.outputs.iter().find(|(k, _)| k == "output").or_else(|| self.outputs.first())
         } else {
             self.outputs.iter().find(|(k, _)| k == name)
         };

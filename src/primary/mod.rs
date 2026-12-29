@@ -9,6 +9,7 @@
 #![allow(unused_imports)]
 
 pub mod automation;
+pub mod geek;
 
 use crate::bus::{topic_matches, MipsBus};
 use crate::certs::{
