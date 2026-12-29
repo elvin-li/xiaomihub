@@ -67,6 +67,22 @@ struct IotNotifyMsg<'a> {
     piid: u64,
     #[serde(default)]
     value: Value,
+    /// Set by spec-native BLE messages (`ble::spec_map`): the same reading is already here as
+    /// the `siid 90` property, so these are not state. Events carry no `piid` and fall out of
+    /// the `piid > 0` check below.
+    #[serde(default)]
+    origin: Option<std::borrow::Cow<'a, str>>,
+}
+
+impl IotNotifyMsg<'_> {
+    /// A property report that belongs in the HA state: it names a device and a property, and is
+    /// not a spec-native duplicate of a reading already reported as `siid 90`.
+    fn is_state_report(&self) -> bool {
+        !self.did.is_empty()
+            && self.siid > 0
+            && self.piid > 0
+            && self.origin.as_deref() != Some(crate::ble::spec_map::SPEC_ORIGIN)
+    }
 }
 
 const MAX_HA_CACHED_DEVICES: usize = 4096;
@@ -839,7 +855,7 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 if let Ok(ev) = serde_json::from_slice::<IotNotifyMsg<'_>>(&msg.payload) {
                     let did_str = ev.did.as_ref();
-                    if !did_str.is_empty() && ev.siid > 0 && ev.piid > 0 {
+                    if ev.is_state_report() {
                         let should_emit = should_publish_ha_telemetry(
                             &mut telemetry_gate,
                             did_str,

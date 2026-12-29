@@ -1059,12 +1059,7 @@ pub(crate) async fn run_automation_daemon_fenced(
                     continue;
                 }
                 if let Ok(v) = serde_json::from_slice::<Value>(&msg.payload) {
-                    if let (Some(did), Some(siid), Some(piid), Some(val)) = (
-                        v.get("did").and_then(|x| x.as_str()).map(str::to_string),
-                        v.get("siid").and_then(|x| x.as_u64()),
-                        v.get("piid").and_then(|x| x.as_u64()),
-                        v.get("value").cloned(),
-                    ) {
+                    if let Some((did, siid, piid, val)) = iot_property_report(&v) {
                         let now = unix_now_secs() as i64;
                         let eng = Arc::clone(&engine);
                         let actions = tokio::task::spawn_blocking(move || eng.on_property_change(&did, siid, piid, &val, now))
@@ -1110,6 +1105,18 @@ pub(crate) async fn run_automation_daemon_fenced(
     let _ = tokio::task::spawn_blocking(move || eng.cancel_all_timers()).await;
     bus.unregister_rpc("local/automation/execMijiaActionGroup");
     Ok(())
+}
+
+/// `(did, siid, piid, value)` of a `notify/iot` property report. Spec-native BLE messages
+/// (`type: "property"`) are reports like any other and match DAG rules by their real ids; event
+/// messages (`eiid`, `arguments`) have no `piid` or `value` and are not DAG triggers.
+fn iot_property_report(v: &Value) -> Option<(String, u64, u64, Value)> {
+    Some((
+        v.get("did").and_then(|x| x.as_str())?.to_string(),
+        v.get("siid").and_then(|x| x.as_u64())?,
+        v.get("piid").and_then(|x| x.as_u64())?,
+        v.get("value").cloned()?,
+    ))
 }
 
 fn take_drop_delta(counter: &std::sync::atomic::AtomicU64, last: &mut u64) -> u64 {
