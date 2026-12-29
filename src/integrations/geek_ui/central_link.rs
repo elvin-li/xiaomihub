@@ -6,7 +6,7 @@
 //! AES-128-GCM sealed, raw-DEFLATE compressed JSON-RPC 2.0 (`/api/<name>`).
 
 use super::ecjpake::EcjpakeServer;
-use super::{try_parse_ws_frame, ws_write_frame, GeekUiState, MAX_WS_FRAME_BYTES};
+use super::{ws_write_frame, GeekUiState, WsAssembler, MAX_WS_FRAME_BYTES};
 use crate::bus::MipsBus;
 use crate::integrations::unihome_link::UniHomeLinkHub;
 use crate::primary::automation::{decode_jsonz, MAX_JSONZ_BYTES};
@@ -49,6 +49,12 @@ const MAX_VARS_PER_SCOPE: usize = 1024;
 const MAX_SCOPES: usize = 1024;
 const MAX_ID_LEN: usize = 128;
 const GLOBAL_SCOPE: &str = "global";
+/// Whole variable store on disk; every change rewrites it, so keep it small.
+const MAX_VARS_FILE_BYTES: usize = 1024 * 1024;
+/// One variable's string value or `userData`, serialized.
+const MAX_VAR_FIELD_BYTES: usize = 4096;
+/// Unauthenticated central-link handshakes allowed at once from one IP.
+const MAX_PREAUTH_PER_IP: usize = 4;
 
 const RPC_INVALID_PARAMS: i64 = -32602;
 const RPC_METHOD_NOT_FOUND: i64 = -32601;
@@ -75,6 +81,11 @@ impl LinkCipher {
         let mut salt = [0u8; 8];
         salt.copy_from_slice(&material[16..24]);
         Ok(Self { key: LessSafeKey::new(key), salt, send_ctr: 1, recv_last: 0 })
+    }
+
+    /// Start sending at `ctr` (the peer accepts any counter above the last one it saw).
+    pub(super) fn skip_send_counter_to(&mut self, ctr: u64) {
+        self.send_ctr = self.send_ctr.max(ctr);
     }
 
     fn nonce(&self, ctr: u32) -> Nonce {
@@ -152,6 +163,33 @@ pub(super) fn is_protocol_list(opcode: u8, payload: &[u8]) -> bool {
     opcode == 0x2 && payload.first() == Some(&T_PROTOCOL_LIST)
 }
 
+/// Counts one unauthenticated handshake for an IP; released on drop or once the session is up.
+struct PreauthSlot(Arc<GeekUiState>, std::net::IpAddr);
+
+impl PreauthSlot {
+    fn take(state: &Arc<GeekUiState>, ip: std::net::IpAddr) -> Option<Self> {
+        let mut g = state.preauth.lock().unwrap_or_else(|e| e.into_inner());
+        let n = g.entry(ip).or_insert(0);
+        if *n >= MAX_PREAUTH_PER_IP {
+            return None;
+        }
+        *n += 1;
+        Some(Self(Arc::clone(state), ip))
+    }
+}
+
+impl Drop for PreauthSlot {
+    fn drop(&mut self) {
+        let mut g = self.0.preauth.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = g.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                g.remove(&self.1);
+            }
+        }
+    }
+}
+
 async fn send(tcp: &mut TcpStream, kind: u8, body: &[u8]) -> Result<()> {
     let mut f = Vec::with_capacity(1 + body.len());
     f.push(kind);
@@ -163,12 +201,13 @@ async fn send(tcp: &mut TcpStream, kind: u8, body: &[u8]) -> Result<()> {
 async fn next_msg(
     tcp: &mut TcpStream,
     rx: &mut BytesMut,
+    asm: &mut WsAssembler,
     wait: Duration,
     cancel: &CancellationToken,
 ) -> Result<Option<Vec<u8>>> {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
-        while let Some((op, payload)) = try_parse_ws_frame(rx)? {
+        while let Some((op, payload)) = asm.next(rx)? {
             match op {
                 0x8 => {
                     let _ = ws_write_frame(tcp, 0x8, &[]).await;
@@ -220,11 +259,15 @@ fn offered_protocols(body: &[u8]) -> Vec<String> {
 pub(super) async fn serve(
     tcp: &mut TcpStream,
     mut rx: BytesMut,
+    mut asm: WsAssembler,
     first: Vec<u8>,
     ctx: LinkCtx,
     cancel: &CancellationToken,
 ) -> Result<()> {
     let peer_ip = ctx.peer.ip().to_canonical();
+    let Some(_preauth) = PreauthSlot::take(&ctx.geek_state, peer_ip) else {
+        return fail(tcp).await;
+    };
     if ctx.role_state.get() != ROLE_PRIMARY || !offered_protocols(&first[1..]).iter().any(|p| p == "passcode") {
         return fail(tcp).await;
     }
@@ -235,7 +278,7 @@ pub(super) async fn serve(
     send(tcp, T_SELECTED_PROTOCOL, br#"{"protocol":"passcode"}"#).await?;
 
     let mut pake = EcjpakeServer::new(&passcode)?;
-    let Some(m) = next_msg(tcp, &mut rx, PASSCODE_STEP_TIMEOUT, cancel).await? else {
+    let Some(m) = next_msg(tcp, &mut rx, &mut asm, PASSCODE_STEP_TIMEOUT, cancel).await? else {
         return Ok(());
     };
     if m[0] != T_ECJPAKE_ROUND_ONE {
@@ -256,7 +299,7 @@ pub(super) async fn serve(
     };
     send(tcp, T_ECJPAKE_ROUND_ONE, &r1).await?;
 
-    let Some(m) = next_msg(tcp, &mut rx, HANDSHAKE_STEP_TIMEOUT, cancel).await? else {
+    let Some(m) = next_msg(tcp, &mut rx, &mut asm, HANDSHAKE_STEP_TIMEOUT, cancel).await? else {
         return Ok(());
     };
     if m[0] != T_ECJPAKE_ROUND_TWO {
@@ -270,7 +313,7 @@ pub(super) async fn serve(
     };
     send(tcp, T_ECJPAKE_ROUND_TWO, &r2).await?;
 
-    let Some(m) = next_msg(tcp, &mut rx, HANDSHAKE_STEP_TIMEOUT, cancel).await? else {
+    let Some(m) = next_msg(tcp, &mut rx, &mut asm, HANDSHAKE_STEP_TIMEOUT, cancel).await? else {
         return Ok(());
     };
     if m[0] != T_SESSION_KEY_EXCHANGE {
@@ -290,12 +333,15 @@ pub(super) async fn serve(
     let mut own = [0u8; 24];
     SystemRandom::new().fill(&mut own).map_err(|_| anyhow!("system RNG failure"))?;
     let mut send_c = LinkCipher::new(&own)?;
+    // The client sealed its keys under this key with counter 1; never reuse that nonce.
+    kex.skip_send_counter_to(2);
     let sealed = kex.encrypt(&own)?;
     send(tcp, T_SESSION_KEY_EXCHANGE, &sealed).await?;
+    drop(_preauth);
     tracing::info!(peer = %peer_ip, "Geek central link: secure session established");
 
     loop {
-        let Some(m) = next_msg(tcp, &mut rx, SESSION_IDLE_TIMEOUT, cancel).await? else {
+        let Some(m) = next_msg(tcp, &mut rx, &mut asm, SESSION_IDLE_TIMEOUT, cancel).await? else {
             return Ok(());
         };
         if m[0] != T_DATA {
@@ -426,13 +472,18 @@ pub(super) async fn dispatch(ctx: &LinkCtx, name: &str, p: &Value) -> Result<Val
             if !nodes.is_array() {
                 return Err(bad("Invalid params.nodes"));
             }
+            // A graph the engine cannot parse would make every later reload fail.
+            let graph = json!({"id": id, "nodes": nodes, "cfg": cfg});
+            if let Err(e) = serde_json::from_value::<crate::primary::automation::AutomationGraph>(graph.clone()) {
+                return Err(bad(&format!("Invalid nodes: {e}")));
+            }
             let _g = WRITE_LOCK.lock().await;
             blocking(move || {
                 let dir = graphs_dir(&dd);
                 if read_graph(&dir, &id)?.is_none() && count_graphs(&dir) >= MAX_GRAPHS {
                     return Err(bad("too many graphs"));
                 }
-                write_graph(&dir, &id, &json!({"id": id, "nodes": nodes, "cfg": cfg}))
+                write_graph(&dir, &id, &graph)
             })
             .await?;
             ctx.bus.publish("local/automation/reload", b"{}".to_vec());
@@ -566,11 +617,22 @@ fn read_graph(dir: &Path, id: &str) -> Result<Option<Value>, ApiError> {
         if !meta.file_type().is_file() || meta.len() > MAX_JSONZ_BYTES as u64 {
             return Err(internal("graph file is not a regular file within 4 MiB"));
         }
-        let raw = std::fs::read(&path).map_err(internal)?;
+        let raw = read_nofollow(&path)?;
         let plain = if ext == "jsonz" { decode_jsonz(&raw).map_err(internal)? } else { raw };
         return serde_json::from_slice(&plain).map(Some).map_err(internal);
     }
     Ok(None)
+}
+
+/// Read a regular file without following symlinks, bounded to the 4 MiB graph limit.
+fn read_nofollow(path: &Path) -> Result<Vec<u8>, ApiError> {
+    let (file, meta) = crate::secondary::open_nofollow_read(path).map_err(internal)?;
+    let mut raw = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    file.take(MAX_JSONZ_BYTES as u64 + 1).read_to_end(&mut raw).map_err(internal)?;
+    if raw.len() > MAX_JSONZ_BYTES {
+        return Err(internal("file exceeds 4 MiB"));
+    }
+    Ok(raw)
 }
 
 pub(super) fn write_graph(dir: &Path, id: &str, graph: &Value) -> Result<(), ApiError> {
@@ -723,11 +785,7 @@ pub(super) fn load_vars(dd: &Path) -> Result<VarStore, ApiError> {
             return Ok(vars.clone());
         }
     }
-    let raw = match std::fs::read(&path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(VarStore::new()),
-        Err(e) => return Err(internal(e)),
-    };
+    let raw = read_nofollow(&path)?;
     let vars: VarStore = serde_json::from_slice(&raw).map_err(internal)?;
     if sig.settled() {
         cache_vars(path, sig, &vars);
@@ -750,6 +808,9 @@ pub(super) fn save_vars(dd: &Path, vars: &VarStore) -> Result<(), ApiError> {
         std::fs::create_dir_all(parent).map_err(internal)?;
     }
     let raw = serde_json::to_vec(vars).map_err(internal)?;
+    if raw.len() > MAX_VARS_FILE_BYTES {
+        return Err(bad("variable store exceeds 1 MiB"));
+    }
     crate::config::atomic_write_bytes(&path, &raw, 0o600).map_err(internal)?;
     // The rename put a fresh inode in place, so the new signature is unambiguous.
     match std::fs::metadata(&path) {
@@ -759,6 +820,13 @@ pub(super) fn save_vars(dd: &Path, vars: &VarStore) -> Result<(), ApiError> {
                 map.remove(&path);
             }
         }
+    }
+    Ok(())
+}
+
+fn check_field_size(v: &Value) -> Result<(), ApiError> {
+    if serde_json::to_vec(v).map_err(internal)?.len() > MAX_VAR_FIELD_BYTES {
+        return Err(bad("variable value or userData exceeds 4 KiB"));
     }
     Ok(())
 }
@@ -799,15 +867,19 @@ pub(super) fn mutate_vars(vars: &mut VarStore, op: &str, scope: &str, p: &Value)
                 return Err(bad("too many variables"));
             }
             let user = p.get("userData").cloned().unwrap_or_else(|| json!({}));
+            check_field_size(&value)?;
+            check_field_size(&user)?;
             s.insert(id.to_string(), json!({"type": ty, "value": value, "userData": user}));
         }
         "setVarConfig" => {
             let user = p.get("userData").cloned().ok_or_else(|| bad("No change provided"))?;
+            check_field_size(&user)?;
             let v = vars.get_mut(scope).and_then(|s| s.get_mut(id)).ok_or_else(|| bad("variable not found"))?;
             v["userData"] = user;
         }
         "setVarValue" => {
             let value = p.get("value").cloned().ok_or_else(|| bad("Invalid value type"))?;
+            check_field_size(&value)?;
             let v = vars.get_mut(scope).and_then(|s| s.get_mut(id)).ok_or_else(|| bad("variable not found"))?;
             let ty = v.get("type").and_then(Value::as_str).unwrap_or("").to_string();
             if !value_matches(&ty, &value) {

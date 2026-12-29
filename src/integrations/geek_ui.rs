@@ -44,6 +44,8 @@ const MAX_RAM_CACHE_ENTRIES: usize = 256;
 const MAX_DISK_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SINGLE_ASSET_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
+/// Largest reassembled message: a 4 MiB compressed graph plus cipher/compression framing.
+const MAX_WS_MESSAGE_BYTES: usize = crate::primary::automation::MAX_JSONZ_BYTES + 1024;
 /// How long a new `/centrallinkws/` socket waits for the official client's first binary frame.
 const CENTRAL_LINK_SNIFF: Duration = Duration::from_millis(1500);
 const FDS_ASSET_TTL: Duration = Duration::from_secs(300);
@@ -114,6 +116,8 @@ pub struct GeekUiState {
     ram_cache: tokio::sync::Mutex<RamAssetCache>,
     fds_sem: Arc<tokio::sync::Semaphore>,
     ws_throttle: tokio::sync::Mutex<crate::integrations::LoginThrottle>,
+    /// Unauthenticated `/centrallinkws/` handshakes in flight per IP.
+    preauth: std::sync::Mutex<HashMap<std::net::IpAddr, usize>>,
     pub cached_count: AtomicUsize,
 }
 
@@ -207,6 +211,7 @@ impl GeekUiState {
             ram_cache: tokio::sync::Mutex::new(RamAssetCache::default()),
             fds_sem: Arc::new(tokio::sync::Semaphore::new(MAX_FDS_FETCHES)),
             ws_throttle: tokio::sync::Mutex::new(crate::integrations::LoginThrottle::new()),
+            preauth: std::sync::Mutex::new(HashMap::new()),
             cached_count: AtomicUsize::new(init_cnt),
         })
     }
@@ -1244,9 +1249,14 @@ async fn handle_ws_connection(
     // wait and send the welcome at once. Only frames already buffered are still inspected.
     let mut pending: Option<(u8, Vec<u8>)> = None;
     let may_be_official = ws_headers.contains_key(hyper::header::ORIGIN);
+    let mut asm = WsAssembler::default();
     let sniff_until = tokio::time::Instant::now() + CENTRAL_LINK_SNIFF;
     loop {
-        if let Some(f) = try_parse_ws_frame(&mut rx_buf)? {
+        if let Some(f) = asm.next(&mut rx_buf)? {
+            if f.0 == 0x9 {
+                ws_write_frame(&mut tcp, 0xA, &f.1).await?;
+                continue;
+            }
             pending = Some(f);
             break;
         }
@@ -1277,7 +1287,7 @@ async fn handle_ws_connection(
                 link_hub,
                 geek_state,
             };
-            return central_link::serve(&mut tcp, rx_buf, payload, ctx, &cancel).await;
+            return central_link::serve(&mut tcp, rx_buf, asm, payload, ctx, &cancel).await;
         }
         pending = Some((op, payload));
     }
@@ -1301,7 +1311,7 @@ async fn handle_ws_connection(
         loop {
             let frame = match pending.take() {
                 Some(f) => Some(f),
-                None => try_parse_ws_frame(&mut rx_buf)?,
+                None => asm.next(&mut rx_buf)?,
             };
             let Some((opcode, payload)) = frame else {
                 break;
@@ -1312,6 +1322,21 @@ async fn handle_ws_connection(
                     return Ok(());
                 }
                 0x9 => ws_write_frame(&mut tcp, 0xA, &payload).await?,
+                // An official client whose PROTOCOL_LIST arrived after the sniff window: its
+                // `message` handler threw on our welcome but the socket is still usable.
+                0x2 if !authed && central_link::is_protocol_list(0x2, &payload) => {
+                    let ctx = central_link::LinkCtx {
+                        data_dir: data_dir.clone(),
+                        peer,
+                        store: Arc::clone(&store),
+                        bus: Arc::clone(&bus),
+                        role_state: Arc::clone(&role_state),
+                        link_hub: Arc::clone(&link_hub),
+                        geek_state: Arc::clone(&geek_state),
+                    };
+                    let rx = std::mem::take(&mut rx_buf);
+                    return central_link::serve(&mut tcp, rx, std::mem::take(&mut asm), payload, ctx, &cancel).await;
+                }
                 0x1 | 0x2 => {
                     if let Ok(req_v) = serde_json::from_slice::<Value>(&payload) {
                         let cmd = req_v.get("type").or_else(|| req_v.get("method")).and_then(|x| x.as_str()).unwrap_or("");
@@ -1457,7 +1482,67 @@ async fn ws_write_frame(tcp: &mut TcpStream, opcode: u8, payload: &[u8]) -> Resu
     Ok(())
 }
 
+#[cfg(test)]
 fn try_parse_ws_frame(buf: &mut BytesMut) -> Result<Option<(u8, Vec<u8>)>> {
+    Ok(try_parse_ws_frame_fin(buf)?.map(|(op, _, p)| (op, p)))
+}
+
+/// Reassembles fragmented data messages (RFC 6455 §5.4). Browsers split large `send()` calls
+/// into a FIN=0 binary/text frame followed by continuation frames; control frames may interleave.
+#[derive(Default)]
+struct WsAssembler {
+    op: Option<u8>,
+    buf: Vec<u8>,
+}
+
+impl WsAssembler {
+    /// Feed one frame; returns a complete `(opcode, payload)` for control frames and finished
+    /// data messages, `None` while a fragmented message is still incomplete.
+    fn push(&mut self, op: u8, fin: bool, payload: Vec<u8>) -> Result<Option<(u8, Vec<u8>)>> {
+        match op {
+            0x8..=0xF => {
+                anyhow::ensure!(fin, "fragmented WebSocket control frame");
+                Ok(Some((op, payload)))
+            }
+            0x0 => {
+                let Some(first) = self.op else {
+                    anyhow::bail!("WebSocket continuation without a started message");
+                };
+                anyhow::ensure!(
+                    self.buf.len() + payload.len() <= MAX_WS_MESSAGE_BYTES,
+                    "fragmented WebSocket message exceeds {MAX_WS_MESSAGE_BYTES}"
+                );
+                self.buf.extend_from_slice(&payload);
+                if fin {
+                    self.op = None;
+                    return Ok(Some((first, std::mem::take(&mut self.buf))));
+                }
+                Ok(None)
+            }
+            _ => {
+                anyhow::ensure!(self.op.is_none(), "new WebSocket message before previous one finished");
+                if fin {
+                    return Ok(Some((op, payload)));
+                }
+                self.op = Some(op);
+                self.buf = payload;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Next complete message from `rx`, or `None` when more bytes are needed.
+    fn next(&mut self, rx: &mut BytesMut) -> Result<Option<(u8, Vec<u8>)>> {
+        while let Some((op, fin, payload)) = try_parse_ws_frame_fin(rx)? {
+            if let Some(m) = self.push(op, fin, payload)? {
+                return Ok(Some(m));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn try_parse_ws_frame_fin(buf: &mut BytesMut) -> Result<Option<(u8, bool, Vec<u8>)>> {
     if buf.len() < 2 {
         return Ok(None);
     }
@@ -1518,7 +1603,7 @@ fn try_parse_ws_frame(buf: &mut BytesMut) -> Result<Option<(u8, Vec<u8>)>> {
         }
     }
     let _ = buf.split_to(total);
-    Ok(Some((opcode, payload)))
+    Ok(Some((opcode, b0 & 0x80 != 0, payload)))
 }
 
 #[cfg(test)]

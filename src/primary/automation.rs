@@ -62,6 +62,7 @@ const MAX_PENDING_TIMERS: usize = 4096;
 const MAX_BOOL_GRAPHS: usize = 1024;
 const MAX_BOOL_PORTS_PER_GRAPH: usize = 256;
 const MAX_ACTIONS_PER_EVAL: usize = 1024;
+const RELOAD_DEBOUNCE: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PendingTimer {
@@ -1040,6 +1041,10 @@ pub(crate) async fn run_automation_daemon_fenced(
                 }
             }
             Some(_) = reload_rx.recv() => {
+                // Bulk edits (Geek UI backup restore deletes and re-saves every rule) send a burst
+                // of reload events; coalesce them into one reload.
+                tokio::time::sleep(RELOAD_DEBOUNCE).await;
+                while reload_rx.try_recv().is_ok() {}
                 reload_automation_graphs(&engine, &cloud_dir, &local_dir).await;
             }
             Some(msg) = iot_rx.recv() => {

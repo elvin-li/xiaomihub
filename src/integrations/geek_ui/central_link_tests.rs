@@ -161,6 +161,7 @@ async fn handshake_staged(port: u16, passcode: &str) -> std::result::Result<Sess
     if m[0] != T_SESSION_KEY_EXCHANGE {
         return Err((4, m[0]));
     }
+    assert_eq!(&m[1..5], &2u32.to_le_bytes(), "server reused the client's key-exchange nonce");
     let server_keys = kex.decrypt(&m[1..]).unwrap();
     assert_eq!(server_keys.len(), 24);
     Ok(Session { ws, send, recv: LinkCipher::new(&server_keys).unwrap(), next_id: 0 })
@@ -314,6 +315,10 @@ async fn parallel_wrong_guesses_cannot_exceed_lockout_budget() {
         }
     }
     assert!(guessed <= 5, "{guessed} parallel guesses were checked, lockout budget is 5");
+    // Finish spending the budget one at a time; then even the right code is refused.
+    for _ in guessed..5 {
+        assert_eq!(handshake(h.port, wrong).await.err(), Some(T_ERROR));
+    }
     assert_eq!(handshake(h.port, &real).await.err(), Some(T_ERROR), "IP not locked after parallel guesses");
     h.stop().await;
 }
@@ -512,4 +517,127 @@ fn bench_graph_list_and_vars_cache() {
     }
     eprintln!("vars: warm {:.4} ms/call over 100 calls (500 vars)", t.elapsed().as_secs_f64() * 1e3 / 100.0);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+fn masked_frame(fin: bool, op: u8, payload: &[u8]) -> Vec<u8> {
+    let mut f = masked_binary(payload);
+    f[0] = if fin { 0x80 } else { 0 } | op;
+    f
+}
+
+impl Session {
+    /// Send one JSON-RPC request split into `parts` WebSocket fragments, as Chromium does for big sends.
+    async fn call_fragmented(&mut self, method: &str, params: Value, parts: usize) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let req = json!({"jsonrpc": "2.0", "id": id, "method": format!("/api/{method}"), "params": params});
+        let mut msg = vec![T_DATA];
+        msg.extend(self.send.encrypt(&compress(&serde_json::to_vec(&req).unwrap()).unwrap()).unwrap());
+        let chunk = msg.len().div_ceil(parts);
+        for (i, c) in msg.chunks(chunk).enumerate() {
+            let last = (i + 1) * chunk >= msg.len();
+            self.ws.write_all(&masked_frame(last, if i == 0 { 0x2 } else { 0x0 }, c)).await.unwrap();
+            if i == 0 {
+                // A ping between fragments is legal and must not break reassembly.
+                self.ws.write_all(&masked_frame(true, 0x9, b"hi")).await.unwrap();
+            }
+        }
+        loop {
+            let (op, pl) = tokio::time::timeout(Duration::from_secs(5), ws_read_frame(&mut self.ws)).await.unwrap().unwrap().unwrap();
+            if op == 0xA {
+                continue;
+            }
+            assert_eq!(pl[0], T_DATA);
+            let resp: Value = serde_json::from_slice(&decompress(&self.recv.decrypt(&pl[1..]).unwrap()).unwrap()).unwrap();
+            assert_eq!(resp["id"], id);
+            return resp;
+        }
+    }
+}
+
+#[test]
+fn ws_assembler_joins_fragments_and_rejects_protocol_errors() {
+    let mut a = WsAssembler::default();
+    assert_eq!(a.push(0x2, false, b"ab".to_vec()).unwrap(), None);
+    assert_eq!(a.push(0x9, true, b"p".to_vec()).unwrap(), Some((0x9, b"p".to_vec())));
+    assert_eq!(a.push(0x0, false, b"cd".to_vec()).unwrap(), None);
+    assert_eq!(a.push(0x0, true, b"e".to_vec()).unwrap(), Some((0x2, b"abcde".to_vec())));
+    assert!(WsAssembler::default().push(0x0, true, vec![1]).is_err(), "orphan continuation accepted");
+    let mut b = WsAssembler::default();
+    b.push(0x2, false, vec![1]).unwrap();
+    assert!(b.push(0x2, true, vec![2]).is_err(), "interleaved data message accepted");
+    assert!(WsAssembler::default().push(0x9, false, vec![]).is_err(), "fragmented control frame accepted");
+    let mut c = WsAssembler::default();
+    c.push(0x2, false, vec![0; 1024]).unwrap();
+    let mut over = false;
+    for _ in 0..5000 {
+        if c.push(0x0, false, vec![0; 1024]).is_err() {
+            over = true;
+            break;
+        }
+    }
+    assert!(over, "reassembly not bounded");
+}
+
+#[tokio::test]
+async fn fragmented_large_setgraph_and_invalid_inputs() {
+    let h = start("frag").await;
+    let mut s = handshake(h.port, &h.geek.passcode()).await.expect("handshake");
+    let mut rng = crate::test_rng::XorShift64::new(11);
+    let nodes: Vec<Value> = (0..1200)
+        .map(|i| {
+            let mut blob = [0u8; 128];
+            rng.fill_bytes(&mut blob);
+            json!({"id": format!("n{i}"), "type": "deviceInput", "props": {"blob": hex::encode(blob)}})
+        })
+        .collect();
+    let cfg = json!({"id": "fr", "enable": true, "userData": {"name": "fr"}});
+    let r = s.call_fragmented("setGraph", json!({"id": "fr", "nodes": nodes, "cfg": cfg}), 3).await;
+    assert_eq!(r["result"], json!({}), "{}", r["error"]);
+    assert_eq!(s.call("getGraph", json!({"id": "fr"})).await["result"]["nodes"].as_array().map(Vec::len), Some(1200));
+
+    let bad = s.call("setGraph", json!({"id": "bad", "nodes": [1], "cfg": {"id": "bad", "enable": true}})).await;
+    assert!(bad["error"]["message"].as_str().unwrap().contains("Invalid nodes"), "{bad}");
+    let no_type = s.call("setGraph", json!({"id": "bad", "nodes": [{"id": "x"}], "cfg": {"id": "bad", "enable": true}})).await;
+    assert!(no_type["error"].is_object());
+    assert!(!h.root.join("share/custom/autoLocal/graphs/bad.jsonz").exists());
+
+    let big = "x".repeat(5000);
+    let r = s.call("createVar", json!({"scope": "global", "id": "v1", "type": "string", "value": big})).await;
+    assert!(r["error"].is_object(), "oversized var value accepted");
+    let r = s.call("createVar", json!({"scope": "global", "id": "v1", "type": "string", "value": "ok", "userData": {"name": big}})).await;
+    assert!(r["error"].is_object(), "oversized userData accepted");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn preauth_handshakes_are_capped_per_ip() {
+    let h = start("preauth").await;
+    let mut idle = Vec::new();
+    for _ in 0..4 {
+        let mut ws = ws_open(h.port).await;
+        send_msg(&mut ws, T_PROTOCOL_LIST, br#"["passcode"]"#).await;
+        assert_eq!(recv_msg(&mut ws).await[0], T_SELECTED_PROTOCOL);
+        idle.push(ws);
+    }
+    let mut fifth = ws_open(h.port).await;
+    send_msg(&mut fifth, T_PROTOCOL_LIST, br#"["passcode"]"#).await;
+    assert_eq!(recv_msg(&mut fifth).await[0], T_ERROR, "fifth idle handshake from one IP allowed");
+    drop(idle);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(handshake(h.port, &h.geek.passcode()).await.is_ok(), "slots not released after close");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn late_protocol_list_after_sniff_window_still_connects() {
+    let h = start("late").await;
+    let mut ws = ws_open(h.port).await;
+    // Browser (Origin present) that is slower than the sniff window: it gets the legacy welcome
+    // text frame first, which the official client ignores after throwing.
+    let (op, _) = tokio::time::timeout(Duration::from_secs(3), ws_read_frame(&mut ws)).await.unwrap().unwrap().unwrap();
+    assert_eq!(op, 0x1);
+    send_msg(&mut ws, T_PROTOCOL_LIST, br#"["passcode"]"#).await;
+    assert_eq!(recv_msg(&mut ws).await[0], T_SELECTED_PROTOCOL);
+    h.stop().await;
 }
