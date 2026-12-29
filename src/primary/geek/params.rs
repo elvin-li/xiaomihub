@@ -1,9 +1,12 @@
 //! ParameterManager (spec §5.2): parameter id → graph id → node ids, in insertion order.
 
+/// Node ids of one graph listening to a parameter.
+type GraphListeners = Vec<(String, Vec<String>)>;
+
 /// Listener table.
 #[derive(Debug, Default)]
 pub struct ParameterManager {
-    params: Vec<(String, Vec<(String, Vec<String>)>)>,
+    params: Vec<(String, GraphListeners)>,
 }
 
 impl ParameterManager {

@@ -192,4 +192,21 @@ mod tests {
         assert_eq!(l.get_log("../x"), "");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn reopen_appends_and_get_log_reads_current_file() {
+        let dir = std::env::temp_dir().join(format!("geek-log2-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let mut l = RuleLogger::open(&dir);
+            l.log(&LogEntry::Rule { graph: "g".into(), info: r#"{"enable":true}"#.into() }, 5);
+        }
+        let mut l = RuleLogger::open(&dir);
+        l.enable_capture();
+        l.log(&LogEntry::Info { graph: "g".into(), node: "n".into(), info: "x".into() }, 6);
+        assert_eq!(l.get_log("0"), "3|5|r|g|{\"enable\":true}\n3|6|i|g|n|x\n");
+        assert_eq!(l.take_captured(), vec!["3|6|i|g|n|x".to_string()]);
+        assert_eq!(l.dir(), dir.as_path());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

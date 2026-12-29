@@ -396,4 +396,48 @@ mod tests {
         let _ = drv.await;
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_runs_only_while_fenced_primary() {
+        let dir = std::env::temp_dir().join(format!("geek-daemon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(HubStore::open(&dir).unwrap());
+        let bus = Arc::new(MipsBus::new());
+        let role = Arc::new(HubRoleState::new(ROLE_PRIMARY));
+        let epoch = role.epoch();
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_geek_engine_fenced(
+            Arc::clone(&store),
+            Arc::clone(&bus),
+            Some((Arc::clone(&role), epoch)),
+            cancel.clone(),
+        ));
+        let mut engine = None;
+        for _ in 0..100 {
+            engine = current();
+            if engine.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let engine = engine.expect("engine armed while primary");
+        // Graph files land below `<data_dir>/share/custom/autoLocal`, the same tree fileSync mirrors.
+        engine
+            .set_graph(json!({"id":"g1","cfg":{"id":"g1","enable":true,"uiType":"t"},"nodes":[
+                node("o","onlyNTimes",json!({"n":1}),json!({"input":null,"zero":null}),json!({"output":[]}))]}))
+            .await
+            .unwrap();
+        assert!(dir.join("share/custom/autoLocal/graphs/g1.jsonz").exists());
+        // Bus traffic is consumed without complaint (nobody listens to this parameter).
+        bus.publish("local/appMsg/notify/iot/d1", br#"{"did":"d1","siid":2,"piid":1,"value":true}"#.to_vec());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(engine.get_log(json!({"num":0})).await.unwrap().as_str().unwrap().contains("|r|g1|"));
+        // Losing the role stops the daemon and unpublishes the engine.
+        role.set(crate::secondary::ROLE_SECONDARY);
+        bus.publish("local/central/selfRoleChange", b"{}".to_vec());
+        tokio::time::timeout(Duration::from_secs(5), task).await.expect("daemon ends").unwrap().unwrap();
+        assert!(current().is_none());
+        assert_eq!(engine.with(|e| e.timer_count()), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
