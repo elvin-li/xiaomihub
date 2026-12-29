@@ -5,6 +5,21 @@
 //! ([`NativeDeviceIo`]) drives BLE Mesh through `MeshCommandBus` and answers reads from the
 //! UniHome Link cache. Replies are shaped like the official ones so node code can read
 //! `result[0].code` / `result.code` the same way.
+//!
+//! Error codes written to `e` log lines: `-704002023` the mesh command failed or timed out
+//! (the official `device offline` code), `-704002000` the property is unknown to the link
+//! cache (and a mesh read did not fill it), `-10002` an id that does not fit the mesh wire
+//! format (`siid`/`piid`/`aiid` above 255), `-10001` no executor installed.
+//!
+//! Device reports and events: the native bus has exactly one input for the engine, property
+//! reports on `local/appMsg/notify/iot/<did>` shaped `{did,siid,piid,value}` (BLE Mesh in
+//! `ble/mesh_proxy.rs`, MiBeacon in `ble/mod.rs`). MiBeacon button/door events are published as
+//! properties of `siid` 90 (for example the `PIID_ACTION` value), not as `{eiid,arguments}`
+//! payloads, and mesh has no event notification at all, so a `deviceInput` event node only
+//! fires when something publishes the official event shape
+//! `{did,siid,eiid,arguments:[{piid,value}]}` on that topic; the engine already routes it
+//! (`Engine::notification_param`). Mapping a vendor event to an `eiid` needs the device's
+//! MIoT spec, which the native stack does not carry.
 
 use super::node::NodeError;
 use crate::ble::mesh_proxy::{MeshCommandBus, MeshOp};
@@ -183,6 +198,9 @@ impl DeviceIo for NativeDeviceIo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ble::mesh_proxy::MeshCmdEnvelope;
+    use crate::integrations::unihome_link::LinkVal;
+    use tokio::sync::mpsc;
 
     #[test]
     fn mock_set_then_get() {
@@ -194,5 +212,97 @@ mod tests {
         m.fail_device("d", Some(NodeError::with_code(-5, "off")));
         assert_eq!(m.resolve(&DeviceOp::Action { did: "d".into(), siid: 1, aiid: 1, ins: vec![] }).unwrap_err().code, -5);
         assert_eq!(m.take_calls().len(), 3);
+    }
+
+    /// Mesh bus whose single consumer answers every command with `reply` and reports the ops.
+    fn mesh_with_responder(reply: Result<(), &'static str>) -> (Arc<MeshCommandBus>, tokio::task::JoinHandle<Vec<MeshOp>>) {
+        let bus = MeshCommandBus::new();
+        let (tx, mut rx) = mpsc::channel::<MeshCmdEnvelope>(8);
+        bus.attach(Some(tx));
+        let task = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(env) = rx.recv().await {
+                seen.push(env.op.clone());
+                if let Some(r) = env.reply {
+                    let _ = r.send(reply.map_err(|m| anyhow::anyhow!(m)));
+                }
+            }
+            seen
+        });
+        (bus, task)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn native_set_dispatches_an_acked_mesh_set() {
+        let (bus, task) = mesh_with_responder(Ok(()));
+        let io = NativeDeviceIo::new(bus.clone(), UniHomeLinkHub::new());
+        let r = io.call(DeviceOp::SetProperty { did: "lamp".into(), siid: 2, piid: 1, value: json!(true) }).await.unwrap();
+        assert_eq!(r, json!({"result":[{"did":"lamp","siid":2,"piid":1,"code":0}]}));
+        bus.attach(None);
+        let seen = task.await.unwrap();
+        assert!(matches!(&seen[..], [MeshOp::Set { did, siid: 2, piid: 1, value, ack: true }] if did == "lamp" && *value == json!(true)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn native_ids_above_255_never_reach_the_mesh() {
+        let (bus, task) = mesh_with_responder(Ok(()));
+        let io = NativeDeviceIo::new(bus.clone(), UniHomeLinkHub::new());
+        let e = io.call(DeviceOp::SetProperty { did: "d".into(), siid: 256, piid: 1, value: json!(1) }).await.unwrap_err();
+        assert_eq!((e.code, e.message.as_deref()), (-10002, Some("siid out of range")));
+        let e = io.call(DeviceOp::SetProperty { did: "d".into(), siid: 2, piid: 300, value: json!(1) }).await.unwrap_err();
+        assert_eq!((e.code, e.message.as_deref()), (-10002, Some("piid out of range")));
+        let e = io.call(DeviceOp::Action { did: "d".into(), siid: 2, aiid: 256, ins: vec![] }).await.unwrap_err();
+        assert_eq!((e.code, e.message.as_deref()), (-10002, Some("aiid out of range")));
+        bus.attach(None);
+        assert!(task.await.unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn native_mesh_failures_become_coded_errors() {
+        let (bus, _task) = mesh_with_responder(Err("device offline"));
+        let io = NativeDeviceIo::new(bus, UniHomeLinkHub::new());
+        let e = io.call(DeviceOp::SetProperty { did: "d".into(), siid: 2, piid: 1, value: json!(1) }).await.unwrap_err();
+        assert_eq!((e.code, e.message.as_deref()), (-704_002_023, Some("device offline")));
+        // No mesh task attached at all.
+        let io = NativeDeviceIo::new(MeshCommandBus::new(), UniHomeLinkHub::new());
+        let e = io.call(DeviceOp::Action { did: "d".into(), siid: 2, aiid: 1, ins: vec![] }).await.unwrap_err();
+        assert_eq!(e.code, -704_002_023);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn native_action_sends_the_input_values_in_order() {
+        let (bus, task) = mesh_with_responder(Ok(()));
+        let io = NativeDeviceIo::new(bus.clone(), UniHomeLinkHub::new());
+        let ins = vec![json!({"piid": 1, "value": 7}), json!({"piid": 2, "value": true})];
+        let r = io.call(DeviceOp::Action { did: "d".into(), siid: 3, aiid: 4, ins }).await.unwrap();
+        assert_eq!(r, json!({"result":{"code":0}}));
+        bus.attach(None);
+        let seen = task.await.unwrap();
+        assert!(matches!(&seen[..], [MeshOp::Action { siid: 3, aiid: 4, in_params, .. }] if *in_params == vec![json!(7), json!(true)]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn native_get_answers_from_the_link_cache_or_fails() {
+        let link = UniHomeLinkHub::new();
+        link.publish_mesh_props("lamp", &[(2, 1, LinkVal::Bool(true)), (2, 2, LinkVal::Int(80))]);
+        let io = NativeDeviceIo::new(MeshCommandBus::new(), link);
+        let get = |siid, piid| DeviceOp::GetProperty { did: "lamp".into(), siid, piid, skip_cloud: true };
+        assert_eq!(io.call(get(2, 1)).await.unwrap(), json!(true));
+        assert_eq!(io.call(get(2, 2)).await.unwrap(), json!(80));
+        let e = io.call(get(2, 9)).await.unwrap_err();
+        assert_eq!((e.code, e.message.as_deref()), (-704_002_000, Some("property not available")));
+        let e = io.call(DeviceOp::GetProperty { did: "ghost".into(), siid: 2, piid: 1, skip_cloud: false }).await.unwrap_err();
+        assert_eq!(e.code, -704_002_000);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn native_get_asks_the_mesh_when_the_cache_is_cold() {
+        let (bus, task) = mesh_with_responder(Ok(()));
+        let io = NativeDeviceIo::new(bus.clone(), UniHomeLinkHub::new());
+        let e = io.call(DeviceOp::GetProperty { did: "d".into(), siid: 2, piid: 1, skip_cloud: true }).await.unwrap_err();
+        assert_eq!(e.code, -704_002_000);
+        bus.attach(None);
+        let seen = task.await.unwrap();
+        assert!(matches!(&seen[..], [MeshOp::Get { did, siid: 2, piid: 1 }] if did == "d"));
     }
 }
