@@ -406,35 +406,6 @@ fn on_load_fires_during_construction_and_after_restart() {
 }
 
 #[test]
-<<<<<<< HEAD
-=======
-fn stub_types_validate_through_node_base_and_do_nothing() {
-    let stubs = [
-        "alarmClock", "timeRange", "delay",
-        "loop", "eventSequence", "statusLast", "varChange", "varGet", "varSetNumber", "varSetString",
-    ];
-    assert_eq!(stubs.len(), 10);
-    for ty in stubs {
-        let ok = node("n", ty, json!({"anything": 1}), json!({"input": null, "trigger": null}), json!({"output": ["s.input1"]}));
-        assert_eq!(check_node(&ok), Ok(()), "{ty}");
-        assert!(create_node(&ok).is_ok(), "{ty}");
-        let mut bad = ok.clone();
-        bad["cfg"] = json!({"version": "1"});
-        assert_eq!(check_node(&bad), Err("Invalid cfg.version".into()), "{ty}");
-        let mut h = Harness::new();
-        start(&mut h, vec![ok, sig("s")]);
-        h.inject_signal("g", "n", "input");
-        h.inject_signal("g", "n", "trigger");
-        h.inject_level("g", "n", "input", true);
-        h.inject_value("g", "n", json!(1));
-        h.advance(10_000);
-        h.expect_log(&[]);
-        assert_eq!(h.engine.timer_count(), 0, "{ty}");
-    }
-}
-
-#[test]
->>>>>>> swarm/geek-n-dev
 fn deleting_a_graph_clears_its_backups() {
     let mut h = Harness::new();
     start(&mut h, vec![only_n(3), sig("s")]);

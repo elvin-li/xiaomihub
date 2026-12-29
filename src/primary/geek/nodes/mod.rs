@@ -5,9 +5,9 @@
 //! | `logic.rs` | signalOr, logicOr, logicAnd, logicNot, condition | implemented |
 //! | `flow.rs` | onlyNTimes, counter, modeSwitch, register | implemented |
 //! | `misc.rs` | onLoad, nop | implemented |
-//! | `device.rs` | deviceInput, deviceOutput, deviceGet, deviceInputSetVar, deviceGetSetVar | stubs (validate only) |
+//! | `device.rs` | deviceInput, deviceOutput, deviceGet, deviceInputSetVar, deviceGetSetVar | implemented |
 //! | `time.rs` | alarmClock, timeRange, delay, loop, eventSequence, statusLast | implemented |
-//! | `var.rs` | varChange, varGet, varSetNumber, varSetString | stubs (validate only) |
+//! | `var.rs` | varChange, varGet, varSetNumber, varSetString | implemented |
 //!
 //! See `../EXTENDING.md` for how to implement a node.
 
