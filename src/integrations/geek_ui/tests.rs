@@ -515,3 +515,86 @@ fn extract_query_param_strips_fragment_and_handles_missing() {
     assert_eq!(extract_query_param("xh_handoff=#frag", "xh_handoff"), None);
     assert_eq!(extract_query_param("other=1#xh_handoff=bad", "xh_handoff"), None);
 }
+
+async fn start_ws_test_server(tag: &str) -> (std::path::PathBuf, u16, CancellationToken, tokio::task::JoinHandle<()>) {
+    let root = std::env::temp_dir().join(format!("xh_geek_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    drop(l);
+    let mut cfg = NativeConfig::default();
+    cfg.core.data_dir = root.clone();
+    cfg.core.offline_floor = true;
+    cfg.ports.geek_ui = port;
+    let cfg_rw = Arc::new(RwLock::new(cfg));
+    let bus = Arc::new(MipsBus::new());
+    let store = Arc::new(HubStore::open(&root).unwrap());
+    let role = Arc::new(HubRoleState::new(ROLE_PRIMARY));
+    let geek_state = GeekUiState::new(&root);
+    let tok = CancellationToken::new();
+    let task = tokio::spawn({
+        let (t, lh, mb) = (tok.clone(), UniHomeLinkHub::new(), MeshCommandBus::new());
+        async move {
+            let _ = run_geek_ui_server(cfg_rw, bus, store, role, lh, mb, geek_state, t).await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    (root, port, tok, task)
+}
+
+async fn ws_upgrade(port: u16, origin: Option<&str>) -> TcpStream {
+    let mut ws = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let origin_hdr = origin.map(|o| format!("Origin: {o}\r\n")).unwrap_or_default();
+    ws.write_all(
+        format!("GET /centrallinkws/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{origin_hdr}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut hdr = Vec::new();
+    let mut b = [0u8; 1];
+    while !hdr.ends_with(b"\r\n\r\n") {
+        assert!(ws.read(&mut b).await.unwrap() > 0, "unexpected EOF reading WS 101 headers");
+        hdr.push(b[0]);
+    }
+    assert!(String::from_utf8_lossy(&hdr).contains("101 Switching Protocols"));
+    ws
+}
+
+#[tokio::test]
+async fn ws_without_origin_gets_welcome_immediately() {
+    let (root, port, tok, task) = start_ws_test_server("welcome_fast").await;
+    let mut ws = ws_upgrade(port, None).await;
+    let started = tokio::time::Instant::now();
+    let (op, pl) = tokio::time::timeout(Duration::from_millis(600), ws_read_frame(&mut ws))
+        .await
+        .expect("welcome must arrive without the central-link sniff delay")
+        .unwrap()
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_millis(600));
+    assert_eq!(op, 0x1);
+    assert_eq!(serde_json::from_slice::<Value>(&pl).unwrap()["type"], "welcome");
+    tok.cancel();
+    let _ = task.await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn ws_with_origin_and_protocol_list_never_receives_text_frame() {
+    let (root, port, tok, task) = start_ws_test_server("official_no_text").await;
+    let mut ws = ws_upgrade(port, Some(&format!("http://127.0.0.1:{port}"))).await;
+    // Binary PROTOCOL_LIST (type 1) with a JSON list of protocols, masked client frame.
+    let mut msg = vec![central_link::T_PROTOCOL_LIST];
+    msg.extend_from_slice(br#"["passcode"]"#);
+    let mask = [0x5au8, 0xa5, 0x3c, 0xc3];
+    let mut frame = vec![0x82, 0x80 | msg.len() as u8];
+    frame.extend_from_slice(&mask);
+    frame.extend(msg.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+    ws.write_all(&frame).await.unwrap();
+    // The very first frame the server sends must be binary SELECTED_PROTOCOL, never text.
+    let (op, pl) = tokio::time::timeout(Duration::from_secs(5), ws_read_frame(&mut ws)).await.unwrap().unwrap().unwrap();
+    assert_eq!(op, 0x2, "official client throws on text frames");
+    assert_eq!(pl.first(), Some(&central_link::T_SELECTED_PROTOCOL));
+    tok.cancel();
+    let _ = task.await;
+    let _ = std::fs::remove_dir_all(&root);
+}

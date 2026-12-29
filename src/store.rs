@@ -279,6 +279,19 @@ impl HubStore {
         Ok(out)
     }
 
+    /// Display-only columns the Geek UI device list needs: `did -> (icon, model_name)`.
+    pub fn device_display_fields(&self) -> Result<BTreeMap<String, (String, String)>> {
+        let conn = self.devinfo_db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare_cached("SELECT did, COALESCE(icon,''), COALESCE(model_name,'') FROM device_v4")?;
+        let rows = stmt.query_map([], |r| Ok((trim_q(r.get(0)?), (trim_q(r.get(1)?), trim_q(r.get(2)?)))))?;
+        let mut out = BTreeMap::new();
+        for item in rows {
+            let (did, v) = item?;
+            out.insert(did, v);
+        }
+        Ok(out)
+    }
+
     pub fn hot_set(&self, table: &str, key: &str, value: &str) -> Result<()> {
         let tbl = valid_hot_table(table)?;
         let conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
@@ -311,6 +324,35 @@ impl HubStore {
         }
         tx.commit()?;
         Ok(applied)
+    }
+
+    /// Create hot table `table` if it does not exist yet (`key CHAR PRIMARY KEY, value CHAR`).
+    pub fn hot_ensure_table(&self, table: &str) -> Result<()> {
+        let tbl = valid_hot_table(table)?;
+        let conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute_batch(&format!(
+            r#"CREATE TABLE IF NOT EXISTS "{tbl}"(key CHAR PRIMARY KEY, value CHAR NOT NULL)"#
+        ))?;
+        Ok(())
+    }
+
+    /// Delete `keys` from hot table `table` in one transaction; returns rows removed.
+    pub fn hot_delete_keys(&self, table: &str, keys: &[String]) -> Result<usize> {
+        let tbl = valid_hot_table(table)?;
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let mut removed = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(&format!(r#"DELETE FROM "{tbl}" WHERE key = ?1"#))?;
+            for k in keys {
+                removed += stmt.execute(params![k])?;
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
     }
 
     pub fn hot_get(&self, table: &str, key: &str) -> Result<Option<String>> {

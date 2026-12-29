@@ -4,6 +4,14 @@ Starting with **`0.9.14`**, the canonical `xiaomihub` HAOS App and Docker image 
 
 自 **`0.9.14`** 起，主线 `xiaomihub` HAOS 应用与 Docker 镜像已统一切换为 **`native` 默认主分支的单文件 Rust 原生版**；下方 `0.6.4`–`0.2.0` 为历史 Python 容器版记录（归档于 `main` 分支）。
 
+## 0.9.28 - 2026-12-30
+
+- **Native Geek UI automation engine (`src/primary/geek/`)**: clean-room reimplementation of the official `autoLocal` engine with all 26 node types, official storage (`autoLocal/graphs/<id>.jsonz` + `<id>.cfg`, JSONZ with XXH3 trailer), v3 rule log, variables, holidays (cloud sync via `_sync.get_weekday_info`), sunrise/sunset and calculator. Runs on the primary only; `features.geek_engine` defaults on and the old DAG engine then loads `cloudGraphs` only. Official engine bugs are fixed rather than copied (holiday table gaps, varChange restore, timers survive restart, validate before write, events without arguments, statusLast, counter cap, loop interval, number clamping).
+- **Geek UI API**: graphs, variables, getLog, getNodeVersion, kv, getDevList, backup/restore (local store, auto backup, 25 kept) and home info served by the engine with official error codes; old-format rules and `geek_vars.json` are migrated on start.
+- **Devices**: new `appMsg` `rpcReq`/`get` service controls BLE Mesh and LAN miIO devices; BLE MiBeacon readings and button events are also published with real MIoT spec ids (from `appMsgDictionary.db` / `bt_service_rpc.db`); fileSync carries `.cfg` files.
+- **Central link hardening**: fragmented WebSocket messages, per-IP pre-auth cap, atomic passcode guess counting, no GCM nonce reuse, size caps.
+- **原生极客版自动化引擎**：26 种卡片全部实现，存储和日志与官方一致，修掉官方毛病；恢复与备份可用；可控制蓝牙 Mesh 和局域网设备；蓝牙传感器和按钮按官方编号上报。
+
 ## 0.9.27 - 2026-12-29
 
 - **Geek UI passcode login now works (`#2`)**: `/centrallinkws/` speaks the official binary central-link protocol (`PROTOCOL_LIST` → `SELECTED_PROTOCOL` → secp256k1 EC J-PAKE → `SESSION_KEY_EXCHANGE` → AES-128-GCM `DATA` with raw-DEFLATE JSON-RPC) instead of a private JSON protocol, so the 6-digit passcode no longer always fails with 「登录码错误」. Serves `getDevList`, rule CRUD (`share/custom/autoLocal/graphs/*.jsonz`, `cfg.enable=false` rules are skipped by the engine), global/rule variables and `getLog`; cloud backup APIs return an explicit error. Wrong passcodes get an `ERROR` frame with per-IP lockout; legacy JSON clients still work. Auto-login waits for the keypad before spending the one-shot handoff token.

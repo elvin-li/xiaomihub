@@ -8,7 +8,9 @@
 //! - Native 11-node `.jsonz` DAG automation engine (`features.primary_automation`)
 #![allow(unused_imports)]
 
+pub mod appmsg;
 pub mod automation;
+pub mod geek;
 
 use crate::bus::{topic_matches, MipsBus};
 use crate::certs::{
@@ -310,7 +312,7 @@ async fn run_primary_services(
     expected_epoch: u64,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let (did, uid, mqtt_port, fs_port, data_dir, identity_dir, enable_auto, miot_key) = {
+    let (did, uid, mqtt_port, fs_port, data_dir, identity_dir, enable_auto, enable_geek, miot_key) = {
         let g = cfg.read().unwrap_or_else(|e| e.into_inner());
         (
             g.identity.did.clone(),
@@ -320,6 +322,7 @@ async fn run_primary_services(
             g.core.data_dir.clone(),
             g.core.identity_dir.clone(),
             g.features.primary_automation,
+            g.features.geek_engine,
             g.identity.miot_key.clone(),
         )
     };
@@ -473,13 +476,42 @@ async fn run_primary_services(
         let rs = Arc::clone(&role_state);
         let tok = auto_tok.clone();
         Some(tokio::spawn(async move {
-            if let Err(e) = automation::run_automation_daemon_fenced(st, b, Some((rs, expected_epoch)), tok).await {
+            if let Err(e) = automation::run_automation_daemon_fenced(st, b, Some((rs, expected_epoch)), enable_geek, tok).await {
                 tracing::error!(error = %e, "primary automation daemon exited with error");
             }
         }))
     } else {
         None
     };
+
+    // Native geek-graph engine: primary only, same role/epoch fence as the DAG daemon.
+    let geek_tok = cancel.child_token();
+    let geek_handle = if enable_geek {
+        let st = Arc::clone(&store);
+        let b = Arc::clone(&bus);
+        let rs = Arc::clone(&role_state);
+        let tok = geek_tok.clone();
+        Some(tokio::spawn(async move {
+            if let Err(e) = geek::run_geek_engine_fenced(st, b, Some((rs, expected_epoch)), tok).await {
+                tracing::error!(error = %e, "primary geek engine exited with error");
+            }
+        }))
+    } else {
+        None
+    };
+
+    // appMsg device RPC (`local/appMsg/rpcReq`, `local/appMsg/get`): primary only, same fence.
+    let appmsg_tok = cancel.child_token();
+    let appmsg_handle = appmsg::router().map(|router| {
+        let b = Arc::clone(&bus);
+        let rs = Arc::clone(&role_state);
+        let tok = appmsg_tok.clone();
+        tokio::spawn(async move {
+            if let Err(e) = appmsg::run_appmsg_service_fenced(b, router, Some((rs, expected_epoch)), tok).await {
+                tracing::error!(error = %e, "primary appMsg service exited with error");
+            }
+        })
+    });
 
     let fs_store = Arc::clone(&store);
     let fs_tok = cancel.child_token();
@@ -541,6 +573,12 @@ async fn run_primary_services(
     stop_task_grace(rpc_tok, rpc_handle, Duration::from_millis(500)).await;
     if let Some(h) = auto_handle {
         stop_task_grace(auto_tok, h, Duration::from_millis(500)).await;
+    }
+    if let Some(h) = appmsg_handle {
+        stop_task_grace(appmsg_tok, h, Duration::from_millis(500)).await;
+    }
+    if let Some(h) = geek_handle {
+        stop_task_grace(geek_tok, h, Duration::from_millis(1500)).await;
     }
     if let Some(h) = fs_handle {
         stop_task_grace(fs_tok, h, Duration::from_millis(500)).await;
@@ -902,7 +940,7 @@ pub fn collect_filesync_snapshot_filtered(
             if name.starts_with('.') {
                 continue;
             }
-            if !(name.ends_with(".jsonz") || name.ends_with(".json")) {
+            if !(name.ends_with(".jsonz") || name.ends_with(".json") || name.ends_with(".cfg")) {
                 continue;
             }
             if !crate::secondary::safe_sync_filename(name) {

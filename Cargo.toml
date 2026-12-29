@@ -1,6 +1,6 @@
 [package]
 name = "xiaomihub"
-version = "0.9.27-native"
+version = "0.9.28-native"
 edition = "2021"
 license = "LicenseRef-XiaomiHub-NonCommercial-NoModification"
 description = "Ultra-lean single-binary native Xiaomi Central Hub standby, primary failover, Cloud OT & local BLE/Mesh 2.0 gateway"
@@ -11,6 +11,7 @@ base64 = "0.22"
 bytes = "1.11"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 hex = "0.4"
+xxhash-rust = { version = "0.8", default-features = false, features = ["xxh3"] }
 k256 = { version = "0.13", default-features = false, features = ["arithmetic"] }
 http-body-util = "0.1"
 hyper = { version = "1.9", features = ["http1", "server"] }
