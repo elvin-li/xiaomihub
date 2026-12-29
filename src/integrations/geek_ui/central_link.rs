@@ -24,8 +24,9 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
@@ -43,7 +44,7 @@ const PASSCODE_STEP_TIMEOUT: Duration = Duration::from_secs(65);
 const HANDSHAKE_STEP_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-const MAX_GRAPHS: usize = 512;
+pub(super) const MAX_GRAPHS: usize = 512;
 const MAX_VARS_PER_SCOPE: usize = 1024;
 const MAX_SCOPES: usize = 1024;
 const MAX_ID_LEN: usize = 128;
@@ -364,7 +365,7 @@ pub(super) fn graphs_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("share/custom/autoLocal/graphs")
 }
 
-fn vars_path(data_dir: &Path) -> PathBuf {
+pub(super) fn vars_path(data_dir: &Path) -> PathBuf {
     data_dir.join("share/custom/autoLocal/geek_vars.json")
 }
 
@@ -572,7 +573,7 @@ fn read_graph(dir: &Path, id: &str) -> Result<Option<Value>, ApiError> {
     Ok(None)
 }
 
-fn write_graph(dir: &Path, id: &str, graph: &Value) -> Result<(), ApiError> {
+pub(super) fn write_graph(dir: &Path, id: &str, graph: &Value) -> Result<(), ApiError> {
     let plain = serde_json::to_vec(graph).map_err(internal)?;
     if plain.len() > MAX_JSONZ_BYTES {
         return Err(bad("graph exceeds 4 MiB"));
@@ -585,7 +586,92 @@ fn write_graph(dir: &Path, id: &str, graph: &Value) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn list_graph_cfgs(dir: &Path) -> Result<Vec<Value>, ApiError> {
+/// Identity of a file's content as far as `stat` can tell: length, mtime and (unix) inode.
+/// Atomic writes rename a new inode into place, so they always change the signature.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileSig {
+    len: u64,
+    mtime: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileSig {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: meta.len(),
+            mtime: meta.modified().ok(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+        }
+    }
+
+    /// A same-length in-place edit inside the filesystem's mtime tick is invisible to the
+    /// signature, so a file touched within the last second is never trusted for caching.
+    fn settled(&self) -> bool {
+        self.mtime
+            .and_then(|m| SystemTime::now().duration_since(m).ok())
+            .is_some_and(|age| age >= Duration::from_secs(1))
+    }
+}
+
+/// Parsed `cfg` per graph file path, validated by [`FileSig`].
+static GRAPH_CFG_CACHE: Mutex<Option<HashMap<PathBuf, (FileSig, Value)>>> = Mutex::new(None);
+/// Parsed variable store per `geek_vars.json` path, validated by [`FileSig`].
+static VARS_CACHE: Mutex<Option<HashMap<PathBuf, (FileSig, VarStore)>>> = Mutex::new(None);
+const MAX_VARS_CACHE_FILES: usize = 8;
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(super) fn graph_cache_paths(dir: &Path) -> Vec<PathBuf> {
+    lock(&GRAPH_CFG_CACHE).as_ref().map_or_else(Vec::new, |m| m.keys().filter(|p| p.parent() == Some(dir)).cloned().collect())
+}
+
+#[cfg(test)]
+pub(super) fn vars_cached(path: &Path) -> bool {
+    lock(&VARS_CACHE).as_ref().is_some_and(|m| m.contains_key(path))
+}
+
+/// Cached equivalent of `read_graph(dir, id)` + cfg extraction. `None` = missing or unreadable.
+fn graph_cfg_cached(dir: &Path, id: &str) -> Option<Value> {
+    for ext in ["jsonz", "json"] {
+        let path = dir.join(format!("{id}.{ext}"));
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        let sig = FileSig::of(&meta);
+        if let Some((s, cfg)) = lock(&GRAPH_CFG_CACHE).as_ref().and_then(|m| m.get(&path)) {
+            if *s == sig {
+                return Some(cfg.clone());
+            }
+        }
+        // Parse outside the lock. A jsonz file that fails to load hides its .json twin, as in read_graph.
+        let g = read_graph(dir, id).ok().flatten()?;
+        let cfg = match g.get("cfg") {
+            Some(c) if c.is_object() => c.clone(),
+            _ => json!({"id": id, "enable": true, "userData": {"name": id}}),
+        };
+        if sig.settled() {
+            let mut guard = lock(&GRAPH_CFG_CACHE);
+            let map = guard.get_or_insert_with(HashMap::new);
+            if map.len() >= MAX_GRAPHS && !map.contains_key(&path) {
+                map.clear();
+            }
+            map.insert(path, (sig, cfg.clone()));
+        }
+        return Some(cfg);
+    }
+    None
+}
+
+pub(super) fn list_graph_cfgs(dir: &Path) -> Result<Vec<Value>, ApiError> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Ok(Vec::new());
     };
@@ -604,36 +690,77 @@ fn list_graph_cfgs(dir: &Path) -> Result<Vec<Value>, ApiError> {
     ids.sort();
     ids.dedup();
     let mut out = Vec::with_capacity(ids.len());
-    for id in ids.into_iter().take(MAX_GRAPHS) {
-        let Ok(Some(g)) = read_graph(dir, &id) else {
-            continue;
-        };
-        let cfg = match g.get("cfg") {
-            Some(c) if c.is_object() => c.clone(),
-            _ => json!({"id": id, "enable": true, "userData": {"name": id}}),
-        };
-        out.push(cfg);
+    for id in ids.iter().take(MAX_GRAPHS) {
+        if let Some(cfg) = graph_cfg_cached(dir, id) {
+            out.push(cfg);
+        }
+    }
+    // Drop entries of this directory whose file vanished or fell outside the listing.
+    let live: std::collections::HashSet<&str> = ids.iter().take(MAX_GRAPHS).map(String::as_str).collect();
+    if let Some(map) = lock(&GRAPH_CFG_CACHE).as_mut() {
+        map.retain(|path, _| path.parent() != Some(dir) || path.file_stem().and_then(|s| s.to_str()).is_some_and(|stem| live.contains(stem)));
     }
     Ok(out)
 }
 
-type VarStore = BTreeMap<String, Map<String, Value>>;
+pub(super) type VarStore = BTreeMap<String, Map<String, Value>>;
 
-fn load_vars(dd: &Path) -> Result<VarStore, ApiError> {
-    match std::fs::read(vars_path(dd)) {
-        Ok(raw) => serde_json::from_slice(&raw).map_err(internal),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(VarStore::new()),
-        Err(e) => Err(internal(e)),
+pub(super) fn load_vars(dd: &Path) -> Result<VarStore, ApiError> {
+    let path = vars_path(dd);
+    let meta = match std::fs::metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(map) = lock(&VARS_CACHE).as_mut() {
+                map.remove(&path);
+            }
+            return Ok(VarStore::new());
+        }
+        Err(e) => return Err(internal(e)),
+    };
+    let sig = FileSig::of(&meta);
+    if let Some((s, vars)) = lock(&VARS_CACHE).as_ref().and_then(|m| m.get(&path)) {
+        if *s == sig {
+            return Ok(vars.clone());
+        }
     }
+    let raw = match std::fs::read(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(VarStore::new()),
+        Err(e) => return Err(internal(e)),
+    };
+    let vars: VarStore = serde_json::from_slice(&raw).map_err(internal)?;
+    if sig.settled() {
+        cache_vars(path, sig, &vars);
+    }
+    Ok(vars)
 }
 
-fn save_vars(dd: &Path, vars: &VarStore) -> Result<(), ApiError> {
+fn cache_vars(path: PathBuf, sig: FileSig, vars: &VarStore) {
+    let mut guard = lock(&VARS_CACHE);
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() >= MAX_VARS_CACHE_FILES && !map.contains_key(&path) {
+        map.clear();
+    }
+    map.insert(path, (sig, vars.clone()));
+}
+
+pub(super) fn save_vars(dd: &Path, vars: &VarStore) -> Result<(), ApiError> {
     let path = vars_path(dd);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(internal)?;
     }
     let raw = serde_json::to_vec(vars).map_err(internal)?;
-    crate::config::atomic_write_bytes(&path, &raw, 0o600).map_err(internal)
+    crate::config::atomic_write_bytes(&path, &raw, 0o600).map_err(internal)?;
+    // The rename put a fresh inode in place, so the new signature is unambiguous.
+    match std::fs::metadata(&path) {
+        Ok(meta) => cache_vars(path, FileSig::of(&meta), vars),
+        Err(_) => {
+            if let Some(map) = lock(&VARS_CACHE).as_mut() {
+                map.remove(&path);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn value_matches(ty: &str, v: &Value) -> bool {

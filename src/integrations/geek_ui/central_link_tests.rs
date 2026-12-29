@@ -342,3 +342,174 @@ async fn large_graph_and_parallel_sessions_roundtrip() {
     assert_eq!(a.call("getGraphList", json!({})).await["result"][0]["id"], "big");
     h.stop().await;
 }
+
+// ---------------------------------------------------------------------------
+// Graph cfg / vars cache
+// ---------------------------------------------------------------------------
+
+fn cache_test_dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("xh_geek_cache_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn graph_with_name(id: &str, name: &str) -> Value {
+    json!({"nodes": [], "cfg": {"id": id, "enable": true, "userData": {"name": name}}})
+}
+
+/// Wait until freshly written files count as "settled" (cacheable).
+fn settle() {
+    std::thread::sleep(Duration::from_millis(1100));
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    list_graph_cfgs(dir)
+        .unwrap()
+        .iter()
+        .map(|c| c["userData"]["name"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+#[test]
+fn graph_cache_picks_up_external_edit_and_delete() {
+    let root = cache_test_dir("graphs");
+    let dir = graphs_dir(&root);
+    write_graph(&dir, "a", &graph_with_name("a", "first")).unwrap();
+    write_graph(&dir, "b", &graph_with_name("b", "other")).unwrap();
+    settle();
+    assert_eq!(names(&dir), ["first", "other"]);
+    assert_eq!(names(&dir), ["first", "other"], "second call is served from the cache");
+
+    // Proof of a cache hit: same inode, same mtime, same length but different bytes stays hidden.
+    let pb = dir.join("c.json");
+    let plain = serde_json::to_vec(&graph_with_name("c", "AAAA")).unwrap();
+    std::fs::write(&pb, &plain).unwrap();
+    let mtime = std::fs::metadata(&pb).unwrap().modified().unwrap() - Duration::from_secs(5);
+    let set_mtime = |t: std::time::SystemTime| std::fs::File::options().write(true).open(&pb).unwrap().set_modified(t).unwrap();
+    set_mtime(mtime);
+    assert_eq!(names(&dir), ["first", "other", "AAAA"]);
+    std::fs::write(&pb, serde_json::to_vec(&graph_with_name("c", "BBBB")).unwrap()).unwrap();
+    set_mtime(mtime);
+    assert_eq!(names(&dir)[2], "AAAA", "unchanged signature keeps the cached cfg");
+    // A real edit (new mtime, same length) is picked up.
+    set_mtime(mtime + Duration::from_secs(2));
+    assert_eq!(names(&dir)[2], "BBBB");
+    // A fresh same-length in-place edit within the mtime tick is never trusted from the cache.
+    std::fs::write(&pb, serde_json::to_vec(&graph_with_name("c", "CCCC")).unwrap()).unwrap();
+    assert_eq!(names(&dir)[2], "CCCC");
+    std::fs::write(&pb, serde_json::to_vec(&graph_with_name("c", "DDDD")).unwrap()).unwrap();
+    assert_eq!(names(&dir)[2], "DDDD");
+
+    // External edit of a compressed graph via the atomic write path.
+    write_graph(&dir, "a", &graph_with_name("a", "second-edit")).unwrap();
+    assert_eq!(names(&dir)[0], "second-edit");
+
+    // Deleted graphs vanish and their cache entries are dropped.
+    std::fs::remove_file(dir.join("a.jsonz")).unwrap();
+    std::fs::remove_file(&pb).unwrap();
+    assert_eq!(names(&dir), ["other"]);
+    assert_eq!(graph_cache_paths(&dir), [dir.join("b.jsonz")]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn graph_cache_is_bounded() {
+    let root = cache_test_dir("bound");
+    let dir = graphs_dir(&root);
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..(MAX_GRAPHS + 20) {
+        write_graph(&dir, &format!("g{i:04}"), &graph_with_name("x", "n")).unwrap();
+    }
+    settle();
+    assert_eq!(list_graph_cfgs(&dir).unwrap().len(), MAX_GRAPHS);
+    assert_eq!(list_graph_cfgs(&dir).unwrap().len(), MAX_GRAPHS);
+    let n = graph_cache_paths(&dir).len();
+    assert!(n <= MAX_GRAPHS, "cache holds {n} entries");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn var_store(n: usize, tag: &str) -> VarStore {
+    let mut scope = serde_json::Map::new();
+    for i in 0..n {
+        scope.insert(format!("v{i}"), json!({"type": "string", "value": format!("{tag}-{i}"), "userData": {"name": format!("var {i}")}}));
+    }
+    let mut vs = VarStore::new();
+    vs.insert("global".into(), scope);
+    vs
+}
+
+#[test]
+fn vars_cache_follows_external_edits_and_saves() {
+    let root = cache_test_dir("vars");
+    assert!(load_vars(&root).unwrap().is_empty());
+    save_vars(&root, &var_store(3, "one")).unwrap();
+    assert_eq!(load_vars(&root).unwrap()["global"]["v1"]["value"], "one-1");
+    // save_vars primes the cache, so the first load right after a write already matches.
+    let path = vars_path(&root);
+    assert!(vars_cached(&path));
+
+    // External atomic replace and external in-place edit are both seen.
+    let ext = path.with_extension("tmp");
+    std::fs::write(&ext, serde_json::to_vec(&var_store(3, "two")).unwrap()).unwrap();
+    std::fs::rename(&ext, &path).unwrap();
+    assert_eq!(load_vars(&root).unwrap()["global"]["v1"]["value"], "two-1");
+    settle();
+    assert_eq!(load_vars(&root).unwrap()["global"]["v1"]["value"], "two-1");
+    std::fs::write(&path, serde_json::to_vec(&var_store(3, "six")).unwrap()).unwrap();
+    assert_eq!(load_vars(&root).unwrap()["global"]["v1"]["value"], "six-1");
+    save_vars(&root, &var_store(4, "sav")).unwrap();
+    assert_eq!(load_vars(&root).unwrap()["global"].len(), 4);
+
+    // Removal and corrupt content behave as before the cache.
+    std::fs::remove_file(&path).unwrap();
+    assert!(load_vars(&root).unwrap().is_empty());
+    std::fs::write(&path, b"{not json").unwrap();
+    assert!(load_vars(&root).is_err());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+#[ignore = "benchmark; run with --release --ignored --nocapture"]
+fn bench_graph_list_and_vars_cache() {
+    let root = cache_test_dir("bench");
+    let dir = graphs_dir(&root);
+    let mut rng = crate::test_rng::XorShift64::new(11);
+    for i in 0..200 {
+        let nodes: Vec<Value> = (0..25)
+            .map(|n| {
+                let mut blob = [0u8; 96];
+                rng.fill_bytes(&mut blob);
+                json!({"id": format!("n{n}"), "props": {"blob": hex::encode(blob)}})
+            })
+            .collect();
+        let id = format!("g{i:03}");
+        write_graph(&dir, &id, &json!({"nodes": nodes, "cfg": {"id": id, "enable": true, "userData": {"name": id}}})).unwrap();
+    }
+    let size = std::fs::metadata(dir.join("g000.jsonz")).unwrap().len();
+    settle();
+    let t = std::time::Instant::now();
+    assert_eq!(list_graph_cfgs(&dir).unwrap().len(), 200);
+    eprintln!("graphs: first (cold) call {:.3} ms, file ~{size} B compressed", t.elapsed().as_secs_f64() * 1e3);
+    let t = std::time::Instant::now();
+    for _ in 0..50 {
+        assert_eq!(list_graph_cfgs(&dir).unwrap().len(), 200);
+    }
+    eprintln!("graphs: warm {:.3} ms/call over 50 calls", t.elapsed().as_secs_f64() * 1e3 / 50.0);
+
+    save_vars(&root, &var_store(500, "bench")).unwrap();
+    settle();
+    let raw = std::fs::read(vars_path(&root)).unwrap();
+    let t = std::time::Instant::now();
+    for _ in 0..100 {
+        let v: VarStore = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(v["global"].len(), 500);
+    }
+    eprintln!("vars: uncached read+parse equivalent {:.4} ms/call over 100 calls", t.elapsed().as_secs_f64() * 1e3 / 100.0);
+    let t = std::time::Instant::now();
+    for _ in 0..100 {
+        assert_eq!(load_vars(&root).unwrap()["global"].len(), 500);
+    }
+    eprintln!("vars: warm {:.4} ms/call over 100 calls (500 vars)", t.elapsed().as_secs_f64() * 1e3 / 100.0);
+    let _ = std::fs::remove_dir_all(&root);
+}
