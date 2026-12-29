@@ -342,3 +342,4 @@ fn geek_device_input_matches_event_arguments_from_spec_payload() {
     h.notify(event(3, 1012, vec![(1, json!(2))]).to_payload("r1"));
     h.expect_log(&["|l|g|btn.output|s.input1|null"]);
 }
+

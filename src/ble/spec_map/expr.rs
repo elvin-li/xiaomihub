@@ -575,7 +575,7 @@ fn parse_int(v: &V, base: f64, bits: f64) -> f64 {
     }
 }
 
-fn arg<'a>(args: &'a [V], i: usize) -> &'a V {
+fn arg(args: &[V], i: usize) -> &V {
     args.get(i).unwrap_or(&V::Undef)
 }
 
