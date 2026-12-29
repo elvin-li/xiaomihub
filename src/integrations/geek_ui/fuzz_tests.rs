@@ -2,6 +2,7 @@
 //! for Geek Web UI WebSocket frame, header, and same-origin parsers.
 
 use super::{geek_same_origin_ok, parse_ws_headers, try_parse_ws_frame, MAX_WS_FRAME_BYTES};
+use crate::test_rng::XorShift64;
 use bytes::BytesMut;
 use hyper::header::{HeaderValue, HOST, ORIGIN, REFERER};
 use hyper::HeaderMap;
@@ -11,107 +12,6 @@ const ITERS: usize = 10_000;
 const EDGE_BYTES: [u8; 16] = [
     0x00, 0x01, 0x08, 0x09, 0x0A, 0x0D, 0x3A, 0x7D, 0x7E, 0x7F, 0x80, 0x81, 0x88, 0x89, 0xFE, 0xFF,
 ];
-
-struct XorShift64(u64);
-
-impl XorShift64 {
-    fn new(seed: u64) -> Self {
-        Self(if seed == 0 {
-            0x9E37_79B9_7F4A_7C15
-        } else {
-            seed
-        })
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.0 = x;
-        x
-    }
-
-    fn next_usize(&mut self, max: usize) -> usize {
-        if max == 0 {
-            return 0;
-        }
-        (self.next_u64() as usize) % max
-    }
-
-    fn fill_bytes(&mut self, out: &mut [u8]) {
-        for chunk in out.chunks_mut(8) {
-            let v = self.next_u64().to_le_bytes();
-            let n = chunk.len();
-            chunk.copy_from_slice(&v[..n]);
-        }
-    }
-
-    fn mutate(&mut self, seeds: &[&[u8]], max_len: usize) -> Vec<u8> {
-        let mode = self.next_usize(10);
-        if mode < 2 {
-            let len = self.next_usize(max_len + 1);
-            let mut buf = vec![0u8; len];
-            self.fill_bytes(&mut buf);
-            return buf;
-        }
-        let seed = seeds[self.next_usize(seeds.len())];
-        let mut buf = seed.to_vec();
-        match mode {
-            2 | 3 => {
-                let cut = self.next_usize(buf.len() + 1);
-                buf.truncate(cut);
-            }
-            4 | 5 => {
-                if !buf.is_empty() {
-                    let flips = 1 + self.next_usize(4);
-                    for _ in 0..flips {
-                        let idx = self.next_usize(buf.len());
-                        let bit = 1u8 << self.next_usize(8);
-                        buf[idx] ^= bit;
-                    }
-                }
-            }
-            6 | 7 => {
-                if !buf.is_empty() {
-                    let count = 1 + self.next_usize(3);
-                    for _ in 0..count {
-                        let idx = self.next_usize(buf.len());
-                        buf[idx] = EDGE_BYTES[self.next_usize(EDGE_BYTES.len())];
-                    }
-                }
-            }
-            8 => {
-                if buf.is_empty() {
-                    let n = 1 + self.next_usize(16);
-                    buf.resize(n, 0);
-                    self.fill_bytes(&mut buf);
-                } else {
-                    let start = self.next_usize(buf.len());
-                    let avail = buf.len() - start;
-                    let take = 1 + self.next_usize(avail.min(16));
-                    let chunk = buf[start..start + take].to_vec();
-                    if buf.len() + chunk.len() <= max_len {
-                        let pos = self.next_usize(buf.len() + 1);
-                        buf.splice(pos..pos, chunk);
-                    }
-                }
-            }
-            _ => {
-                if !buf.is_empty() {
-                    let start = self.next_usize(buf.len());
-                    let avail = buf.len() - start;
-                    let drop_len = 1 + self.next_usize(avail);
-                    buf.drain(start..start + drop_len);
-                }
-            }
-        }
-        if buf.len() > max_len {
-            buf.truncate(max_len);
-        }
-        buf
-    }
-}
 
 #[test]
 fn fuzz_geek_ui_ws_frame_parser() {
@@ -144,7 +44,7 @@ fn fuzz_geek_ui_ws_frame_parser() {
 
     let mut rng = XorShift64::new(0x6EEF_0001_6455_0001);
     for _ in 0..ITERS {
-        let raw = rng.mutate(&seeds, 512);
+        let raw = rng.mutate(&seeds, 512, &EDGE_BYTES);
         let mut bm = BytesMut::from(raw.as_slice());
         for _ in 0..16 {
             let prev_len = bm.len();
@@ -190,13 +90,13 @@ fn fuzz_geek_ui_ws_headers_and_same_origin() {
 
     let mut rng = XorShift64::new(0x6EEF_0002_1808_6002);
     for i in 0..ITERS {
-        let hraw = rng.mutate(&hdr_seeds, 320);
+        let hraw = rng.mutate(&hdr_seeds, 320, &EDGE_BYTES);
         let hstr = String::from_utf8_lossy(&hraw);
         let _ = parse_ws_headers(hstr.lines());
 
         let mut map = HeaderMap::new();
-        let o_raw = rng.mutate(&origin_seeds, 128);
-        let h_raw = rng.mutate(&host_seeds, 96);
+        let o_raw = rng.mutate(&origin_seeds, 128, &EDGE_BYTES);
+        let h_raw = rng.mutate(&host_seeds, 96, &EDGE_BYTES);
         let hv_opt = if i % 8 == 0 {
             HeaderValue::from_bytes(&o_raw).ok()
         } else {
