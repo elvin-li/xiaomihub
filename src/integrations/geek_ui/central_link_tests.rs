@@ -752,3 +752,4 @@ async fn late_protocol_list_after_sniff_window_still_connects() {
     assert_eq!(recv_msg(&mut ws).await[0], T_SELECTED_PROTOCOL);
     h.stop().await;
 }
+

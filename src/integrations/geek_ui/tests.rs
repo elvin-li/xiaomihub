@@ -565,12 +565,12 @@ async fn ws_without_origin_gets_welcome_immediately() {
     let (root, port, tok, task) = start_ws_test_server("welcome_fast").await;
     let mut ws = ws_upgrade(port, None).await;
     let started = tokio::time::Instant::now();
-    let (op, pl) = tokio::time::timeout(Duration::from_millis(200), ws_read_frame(&mut ws))
+    let (op, pl) = tokio::time::timeout(Duration::from_millis(600), ws_read_frame(&mut ws))
         .await
         .expect("welcome must arrive without the central-link sniff delay")
         .unwrap()
         .unwrap();
-    assert!(started.elapsed() < Duration::from_millis(200));
+    assert!(started.elapsed() < Duration::from_millis(600));
     assert_eq!(op, 0x1);
     assert_eq!(serde_json::from_slice::<Value>(&pl).unwrap()["type"], "welcome");
     tok.cancel();

@@ -48,6 +48,8 @@ const MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_WS_MESSAGE_BYTES: usize = crate::primary::automation::MAX_JSONZ_BYTES + 1024;
 /// How long a new `/centrallinkws/` socket waits for the official client's first binary frame.
 const CENTRAL_LINK_SNIFF: Duration = Duration::from_millis(1500);
+/// Sniff window for upgrades without `Origin` (non-browser clients).
+const CENTRAL_LINK_SNIFF_NO_ORIGIN: Duration = Duration::from_millis(300);
 const FDS_ASSET_TTL: Duration = Duration::from_secs(300);
 const UPSTREAM_HOST: &str = "cnbj1.fds.api.xiaomi.com";
 const UPSTREAM_PREFIX: &str = "/mijia-tob/prod/ai-config/ai-config-v5";
@@ -1244,13 +1246,18 @@ async fn handle_ws_connection(
 
     // The official Geek UI speaks first with a binary PROTOCOL_LIST frame and rejects any text
     // frame, so hold the legacy JSON welcome until the client has had a chance to identify itself.
-    // The official client is a browser page, and browsers always send `Origin` on a WebSocket
-    // upgrade. A request without `Origin` is therefore a legacy (non-browser) client: skip the
-    // wait and send the welcome at once. Only frames already buffered are still inspected.
+    // Browsers always send `Origin`, so they get the full window. Non-browser clients (scripts,
+    // Node's WebSocket) may speak either protocol and send no `Origin`: they get a short window,
+    // which the official client's immediate PROTOCOL_LIST easily meets on a LAN. A PROTOCOL_LIST
+    // that still arrives late is rerouted from the legacy loop below.
     let mut pending: Option<(u8, Vec<u8>)> = None;
-    let may_be_official = ws_headers.contains_key(hyper::header::ORIGIN);
+    let sniff = if ws_headers.contains_key(hyper::header::ORIGIN) {
+        CENTRAL_LINK_SNIFF
+    } else {
+        CENTRAL_LINK_SNIFF_NO_ORIGIN
+    };
     let mut asm = WsAssembler::default();
-    let sniff_until = tokio::time::Instant::now() + CENTRAL_LINK_SNIFF;
+    let sniff_until = tokio::time::Instant::now() + sniff;
     loop {
         if let Some(f) = asm.next(&mut rx_buf)? {
             if f.0 == 0x9 {
@@ -1258,9 +1265,6 @@ async fn handle_ws_connection(
                 continue;
             }
             pending = Some(f);
-            break;
-        }
-        if !may_be_official {
             break;
         }
         tokio::select! {
