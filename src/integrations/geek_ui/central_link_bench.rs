@@ -370,9 +370,10 @@ async fn central_link_bench_soak() {
     }
     println!("[bench] C 200 aborts took {:.2} s", c.elapsed().as_secs_f64());
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let ok = probe_permits(h.port, &code, 60).await;
-    println!("[info] after aborts: {ok}/60 concurrent half-open sessions admitted (cap is 64; fewer means leaked permits)");
-    assert_eq!(ok, 60, "connection permits leaked after aborted handshakes");
+    // One IP may hold 4 unauthenticated handshakes; fewer than 4 here means leaked slots.
+    let ok = probe_permits(h.port, &code, 8).await;
+    println!("[info] after aborts: {ok}/8 concurrent half-open sessions admitted (per-IP cap is 4)");
+    assert_eq!(ok, 4, "pre-auth slots leaked after aborted handshakes");
 
     // End: the original session must still work, fresh login must work, no hang.
     let mut tail = Vec::new();
@@ -416,24 +417,23 @@ async fn abort_after_round_one(port: u16, wait_reply: bool) {
 async fn central_link_bench_conn_cap_exhaustion() {
     let h = start("bench_cap").await;
     let code = h.geek.passcode();
-    // 64 unauthenticated sockets that send PROTOCOL_LIST and go quiet (server waits 65 s each).
+    // Unauthenticated sockets that send PROTOCOL_LIST and go quiet: one IP gets 4, then ERROR,
+    // so a single peer can no longer hold all 64 connection slots.
     let mut held = Vec::new();
-    for _ in 0..64 {
+    for _ in 0..4 {
         let mut ws = ws_open(h.port).await;
         send_msg(&mut ws, T_PROTOCOL_LIST, br#"["passcode"]"#).await;
         assert_eq!(recv_msg(&mut ws).await[0], T_SELECTED_PROTOCOL);
         held.push(ws);
     }
-    // 65th client, as a legitimate user would connect.
-    let mut ws = TcpStream::connect(("127.0.0.1", h.port)).await.unwrap();
-    let req = ("GET /centrallinkws/ HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").to_string();
-    let _ = ws.write_all(req.as_bytes()).await;
-    let mut buf = [0u8; 64];
-    let r = tokio::time::timeout(Duration::from_secs(3), ws.read(&mut buf)).await;
-    println!("[finding] 65th connection while 64 idle PROTOCOL_LIST holders exist: {:?} (EOF or ConnectionReset = dropped by the 64-connection cap)", r.map(|x| x.map_err(|e| e.kind())));
-    drop(ws);
+    for _ in 0..60 {
+        let mut ws = ws_open(h.port).await;
+        send_msg(&mut ws, T_PROTOCOL_LIST, br#"["passcode"]"#).await;
+        assert_eq!(recv_msg(&mut ws).await[0], T_ERROR, "pre-auth cap not enforced");
+    }
+    println!("[info] 4 idle pre-auth holders admitted, 60 more refused at once");
     drop(held);
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     handshake(h.port, &code).await.expect("must recover once holders close");
     println!("[info] recovered after holders closed");
     h.stop().await;
