@@ -686,6 +686,97 @@ async fn unihome_link_v1_binary_protocol_and_python_interop() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Oversized POST bodies must reliably yield a readable 413 (no RST that drops the response),
+/// on both the `/api/features` path and the LuCI path, and the post-413 drain must be bounded.
+#[tokio::test]
+async fn web_console_oversized_body_always_returns_413() {
+    let root = temp_test_dir("web413");
+    let cfg_path = root.join("config.toml");
+    let http_port = free_tcp_port();
+
+    let mut cfg = NativeConfig::default();
+    cfg.core.data_dir = root.join("data");
+    cfg.core.identity_dir = root.join("identity");
+    cfg.identity.admin_password = "TestStrongPassword!42".into();
+    cfg.ports.luci_http = http_port;
+    cfg.features = FeatureFlags {
+        web_console: true,
+        ..FeatureFlags::minimal()
+    };
+    cfg.save_atomic(&cfg_path).unwrap();
+
+    let tok = CancellationToken::new();
+    let task = tokio::spawn({
+        let store = Arc::new(HubStore::open(&cfg.core.data_dir).unwrap());
+        let geek_state = crate::integrations::geek_ui::GeekUiState::new(&cfg.core.data_dir);
+        let fut = run_web_console(
+            Arc::new(RwLock::new(cfg.clone())),
+            cfg_path.clone(),
+            Arc::new(Supervisor::new(tok.clone())),
+            Arc::new(MipsBus::new()),
+            Arc::new(HubRoleState::new(ROLE_SECONDARY)),
+            store,
+            UniHomeLinkHub::new(),
+            BleStats::new(),
+            crate::integrations::ha_mqtt::HaMqttStats::new(),
+            geek_state,
+            crate::ble::mesh_proxy::MeshCommandBus::new(),
+            crate::integrations::offline_qr::OfflineQrStore::new(),
+            tok.clone(),
+        );
+        async move { let _ = fut.await; }
+    });
+    wait_tcp_ready(http_port).await;
+
+    let too_big = "x".repeat(300 * 1024);
+    for path in ["/api/features", "/cgi-bin/luci/api/xqsystem/login"] {
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            too_big.len(),
+            too_big
+        );
+        for i in 0..20 {
+            let (code, body) = http_exchange(http_port, req.as_bytes()).await;
+            assert_eq!(code, 413, "{path} attempt {i}: expected 413, body={body}");
+            assert!(body.contains("too large"), "{path} attempt {i}: body={body}");
+        }
+    }
+
+    // A client that declares a huge body and then stalls still gets the 413, and the server
+    // gives up draining within its time bound instead of holding the connection open.
+    {
+        let mut s = TcpStream::connect(("127.0.0.1", http_port)).await.unwrap();
+        let head = format!(
+            "POST /api/features HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            64 * 1024 * 1024
+        );
+        s.write_all(head.as_bytes()).await.unwrap();
+        s.write_all(too_big.as_bytes()).await.unwrap();
+        let t0 = std::time::Instant::now();
+        let mut buf = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut buf)).await;
+        assert!(read.is_ok(), "server kept a stalled oversized upload open past the drain bound");
+        assert!(t0.elapsed() < Duration::from_secs(8));
+        assert!(
+            String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 413"),
+            "stalled upload: {}",
+            String::from_utf8_lossy(&buf)
+        );
+    }
+
+    // Under-limit requests are unaffected.
+    let (c_ok, _) = http_exchange(
+        http_port,
+        b"GET /identity HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(c_ok, 200);
+
+    tok.cancel();
+    let _ = task.await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[tokio::test]
 async fn unihome_link_role_switch_preserves_metadata_and_updates_writable() {
     let root = temp_test_dir("link_role");
