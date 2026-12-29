@@ -4,6 +4,11 @@ Starting with **`0.9.14`**, the canonical `xiaomihub` HAOS App and Docker image 
 
 自 **`0.9.14`** 起，主线 `xiaomihub` HAOS 应用与 Docker 镜像已统一切换为 **`native` 默认主分支的单文件 Rust 原生版**；下方 `0.6.4`–`0.2.0` 为历史 Python 容器版记录（归档于 `main` 分支）。
 
+## 0.9.27 - 2026-12-29
+
+- **Geek UI passcode login now works (`#2`)**: `/centrallinkws/` speaks the official binary central-link protocol (`PROTOCOL_LIST` → `SELECTED_PROTOCOL` → secp256k1 EC J-PAKE → `SESSION_KEY_EXCHANGE` → AES-128-GCM `DATA` with raw-DEFLATE JSON-RPC) instead of a private JSON protocol, so the 6-digit passcode no longer always fails with 「登录码错误」. Serves `getDevList`, rule CRUD (`share/custom/autoLocal/graphs/*.jsonz`, `cfg.enable=false` rules are skipped by the engine), global/rule variables and `getLog`; cloud backup APIs return an explicit error. Wrong passcodes get an `ERROR` frame with per-IP lockout; legacy JSON clients still work. Auto-login waits for the keypad before spending the one-shot handoff token.
+- **极客版 6 位登录码登录修复（`#2`）**：`/centrallinkws/` 实现官方 EC J-PAKE 二进制协议；支持设备列表、规则增删改查、变量与日志；云备份接口明确报错；错误登录码回 ERROR 帧并按 IP 锁定；免输码自动登录等键盘出现后再取码。
+
 ## 0.9.26 - 2026-12-26
 
 - **Zero-Length MiBeacon Button Events, Local Automation Bus & Dynamic HA MQTT Action (`smarthome-core@45264d1e`, `UniHome #140`)**: Synced `mesh-core` / `protocols-core` so zero-length MiBeacon v2–v5 button/event TLVs (`0x560C`–`0x560E` on `linp.sensor_ht.ks2bb`, `0x4A0C`–`0x4A0E`, `0x4E0C`–`0x4E0E`, `0x4A13`, `0x4A1C`/`0x561C`/`0x5661`, etc.) decrypt and map into `(SENSOR_SIID=90, PIID_ACTION=10, "single"|"double"|"long")` on `local/appMsg/notify/iot/<did>` (unlocking local `.jsonz` DAG automation triggers and dynamic HA MQTT `action` sensor discovery) while preserving raw `(0, eid, "00" | hex)` passthrough on UniHome Link and truncating trailing `00 00 00` padding.
