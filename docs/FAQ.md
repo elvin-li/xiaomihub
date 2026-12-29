@@ -100,7 +100,7 @@ HAOS 应用配置页提供原生**简体中文**与**英文**翻译；`:18088/id
 默认为 **`XiaomiHub`**（`config.local.toml` 中 `identity.admin_password`，或自动继承 `identity/current/luci_password`）。非回环写入与 `POST /api/features` 均需鉴权并受 `LoginThrottle` 保护，局域网部署请立即在「身份与容灾」页修改。
 
 #### 8. 极客版（`:18086`）反复弹窗要 6 位连接码怎么办？
-确认 `features.geek_ui = true` 且 `ports.geek_ui` 不为 `0`。前往 `:18088/identity` →「离线模式与密钥」点击 **「获取极客版本地连接码」** 或开启 **「极客版免输 6 位连接码自动登录」**。
+确认 `features.geek_ui = true` 且 `ports.geek_ui` 不为 `0`。前往 `:18088/identity` →「离线模式与密钥」点击 **「获取极客版本地连接码」** 或开启 **「极客版免输 6 位连接码自动登录」**。每个连接码可反复使用；连续输错 5 次会暂时锁定该 IP。云端「恢复与备份」需要小米云，本机版不提供。
 
 ---
 
