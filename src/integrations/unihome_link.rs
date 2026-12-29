@@ -288,6 +288,12 @@ impl UniHomeLinkHub {
         self.table.read().unwrap_or_else(|e| e.into_inner()).devices.len()
     }
 
+    /// Live online flag per DID, without building per-property JSON.
+    pub fn online_by_did(&self) -> HashMap<String, bool> {
+        let g = self.table.read().unwrap_or_else(|e| e.into_inner());
+        g.devices.iter().map(|d| (d.did.clone(), d.online)).collect()
+    }
+
     pub fn snapshot_devices_json(&self) -> Vec<serde_json::Value> {
         let g = self.table.read().unwrap_or_else(|e| e.into_inner());
         g.devices

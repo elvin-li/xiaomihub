@@ -240,6 +240,16 @@ pub(super) async fn serve(
     if m[0] != T_ECJPAKE_ROUND_ONE {
         return fail(tcp).await;
     }
+    // Count the guess before any key material is exchanged, atomically with the lockout check,
+    // so parallel connections cannot each get a free try; success clears it below.
+    {
+        let mut thr = ctx.geek_state.ws_throttle.lock().await;
+        if thr.check(peer_ip) {
+            drop(thr);
+            return fail(tcp).await;
+        }
+        thr.record_fail(peer_ip);
+    }
     let Ok(r1) = pake.read_client_round_one(&m[1..]) else {
         return fail(tcp).await;
     };
@@ -270,7 +280,6 @@ pub(super) async fn serve(
     let client_keys = match kex.decrypt(&m[1..]) {
         Ok(k) if k.len() == 24 => k,
         _ => {
-            ctx.geek_state.ws_throttle.lock().await.record_fail(peer_ip);
             tracing::info!(peer = %peer_ip, "Geek central link: passcode rejected");
             return fail(tcp).await;
         }
@@ -368,12 +377,7 @@ pub(super) async fn dispatch(ctx: &LinkCtx, name: &str, p: &Value) -> Result<Val
     match name {
         "getDevList" => {
             let store = Arc::clone(&ctx.store);
-            let live: BTreeMap<String, bool> = ctx
-                .link_hub
-                .snapshot_devices_json()
-                .iter()
-                .filter_map(|d| Some((d.get("did")?.as_str()?.to_string(), d.get("online")?.as_bool()?)))
-                .collect();
+            let live = ctx.link_hub.online_by_did();
             blocking(move || {
                 let mut list = Map::new();
                 for d in store.list_devices().map_err(internal)? {
