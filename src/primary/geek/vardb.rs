@@ -390,4 +390,92 @@ mod tests {
         assert_eq!(d.get_config(&json!({"scope":"global","id":"c"})).unwrap(), json!({"type":"number","userData":{"x":1}}));
         assert_eq!(d.set_config(&json!({"scope":"global","id":"zz"})), Err("Variable does not exist".into()));
     }
+    #[test]
+    fn string_limit_counts_utf16_units() {
+        let (mut d, _) = db();
+        d.create(&json!({"scope":"g","id":"s","type":"string"})).unwrap();
+        let set = |d: &mut VarDb, v: String| d.set_value(&json!({"scope":"g","id":"s","value":v}));
+        assert!(set(&mut d, "x".repeat(512)).is_ok(), "512 is allowed");
+        assert_eq!(set(&mut d, "x".repeat(513)), Err("String too long (>512)".into()));
+        assert!(set(&mut d, "😀".repeat(256)).is_ok(), "256 emoji are 512 UTF-16 units");
+        assert_eq!(set(&mut d, "😀".repeat(257)), Err("String too long (>512)".into()));
+        // A rejected write keeps the stored value.
+        assert_eq!(d.get_value(&json!({"scope":"g","id":"s"})).unwrap(), json!("😀".repeat(256)));
+        // The official constructor does not apply the limit, only the setter does.
+        d.create(&json!({"scope":"g","id":"t","type":"string","value":"y".repeat(600)})).unwrap();
+        assert_eq!(d.get_value(&json!({"scope":"g","id":"t"})).unwrap(), json!("y".repeat(600)));
+    }
+
+    #[test]
+    fn set_value_returns_the_stored_value_and_only_changes_notify() {
+        let (mut d, kv) = db();
+        d.create(&json!({"scope":"g","id":"n","type":"number"})).unwrap();
+        d.create(&json!({"scope":"g","id":"s","type":"string"})).unwrap();
+        let n = |d: &mut VarDb, v: Value| d.set_value(&json!({"scope":"g","id":"n","value":v}));
+        let first = n(&mut d, json!(0)).unwrap();
+        assert_eq!(first, SetOutcome { value: json!(0), notify: Some("[var][g][n]".into()) }, "unset -> 0 is a change");
+        assert_eq!(n(&mut d, json!(0)).unwrap().notify, None);
+        assert_eq!(n(&mut d, json!(-0.0)).unwrap().notify, None, "0 === -0");
+        assert_eq!(n(&mut d, json!(0.5)).unwrap().value, json!(0.5));
+        let writes = kv.writes.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(n(&mut d, json!(0.5)).unwrap().notify, None);
+        assert_eq!(kv.writes.load(std::sync::atomic::Ordering::Relaxed), writes, "an unchanged value is not persisted either");
+        // Failed writes notify nobody and change nothing.
+        assert_eq!(d.set_value(&json!({"scope":"g","id":"n"})), Err("Invalid value type".into()));
+        assert_eq!(d.set_value(&json!({"scope":"g","id":"n","value":null})), Err("Invalid value type".into()));
+        assert_eq!(d.get_value(&json!({"scope":"g","id":"n"})).unwrap(), json!(0.5));
+        let empty = d.set_value(&json!({"scope":"g","id":"s","value":""})).unwrap();
+        assert_eq!(empty.notify.as_deref(), Some("[var][g][s]"), "unset -> empty string is a change");
+        assert_eq!(d.set_value(&json!({"scope":"g","id":"zz","value":1})), Err("Variable does not exist".into()));
+    }
+
+    #[test]
+    fn empty_scopes_disappear_and_rows_are_deleted() {
+        let (mut d, kv) = db();
+        d.create(&json!({"scope":"R1","id":"a","type":"number","value":1})).unwrap();
+        d.create(&json!({"scope":"R1","id":"b","type":"number"})).unwrap();
+        d.remove(&json!({"scope":"R1","id":"a"}));
+        assert_eq!(d.list_scope(), vec!["R1"], "one variable left");
+        assert_eq!(d.list("R1").unwrap(), json!({"b":{"type":"number"}}));
+        d.remove(&json!({"scope":"R1","id":"b"}));
+        assert!(d.list_scope().is_empty(), "last variable removed: the scope is gone");
+        assert_eq!(d.list("R1"), Err("Scope R1 does not exist".into()));
+        assert!(kv.table(TABLE_VARIABLE).is_empty());
+        // The scope can be created again afterwards, and ids repeat across scopes.
+        d.create(&json!({"scope":"R1","id":"a","type":"string"})).unwrap();
+        d.create(&json!({"scope":"R2","id":"a","type":"string"})).unwrap();
+        assert_eq!(d.list_scope(), vec!["R1", "R2"]);
+    }
+
+    #[test]
+    fn load_skips_bad_rows_and_rebuilds_the_rest() {
+        let kv = MemKv::shared();
+        let rows = [
+            ("config|g|a", r#"{"type":"number","userData":{"k":1}}"#),
+            ("value|g|a", "4"),
+            ("config|g|b", r#"{"type":"string"}"#),
+            ("value|g|b", "7"),
+            ("config|g|c", r#"{"type":"bool"}"#),
+            ("config|g|d", "not json"),
+            ("value|g|orphan", "1"),
+            ("config|g", "{}"),
+            ("other|g|e|f", "1"),
+        ];
+        let set: Vec<(String, String)> = rows.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        kv.apply(TABLE_VARIABLE, &set, &[]).unwrap();
+        let mut d = VarDb::new(Some(kv as Arc<dyn HotKv>));
+        d.load();
+        assert_eq!(d.list_scope(), vec!["g"]);
+        assert_eq!(d.list("g").unwrap(), json!({"a":{"type":"number","value":4,"userData":{"k":1}}}));
+    }
+
+    #[test]
+    fn unset_values_stay_unset_across_a_reload() {
+        let (mut d, kv) = db();
+        d.create(&json!({"scope":"g","id":"n","type":"number"})).unwrap();
+        let mut d2 = VarDb::new(Some(kv as Arc<dyn HotKv>));
+        d2.load();
+        assert_eq!(d2.get_value(&json!({"scope":"g","id":"n"})), Err("No valid value".into()));
+        assert_eq!(d2.var_type(&json!({"scope":"g","id":"n"})), Some(VarType::Number));
+    }
 }
