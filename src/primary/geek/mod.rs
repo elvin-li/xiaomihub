@@ -12,6 +12,7 @@
 //! | `engine` | synchronous core: construction, delivery, timers, backups, startup |
 //! | `api` | `setGraph`/`getGraph`/… and variable APIs with official errors |
 //! | `runtime` | async wrapper, timer driver, primary-only bus daemon |
+//! | `holiday`, `sun` | holiday table (`isInHoliday`), sunrise/sunset (SunCalc) |
 //! | `storage`, `logger`, `vardb`, `hotkv`, `params`, `timers`, `clock`, `device` | services |
 //!
 //! Extending: see `EXTENDING.md` in this directory. Node status: see `nodes/mod.rs`.
@@ -23,6 +24,7 @@ pub mod engine;
 pub mod graph;
 #[cfg(test)]
 pub mod harness;
+pub mod holiday;
 pub mod hotkv;
 pub mod js;
 pub mod jsonz;
@@ -33,6 +35,7 @@ pub mod params;
 pub mod runtime;
 pub mod signal;
 pub mod storage;
+pub mod sun;
 pub mod timers;
 pub mod vardb;
 

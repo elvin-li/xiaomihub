@@ -11,6 +11,7 @@
 use super::clock::Clock;
 use super::device::DeviceOp;
 use super::graph::{Graph, GraphBackup};
+use super::holiday::HolidayManager;
 use super::hotkv::{HotKv, TABLE_DEFAULT};
 use super::js;
 use super::logger::{LogEntry, RuleLogger};
@@ -92,6 +93,7 @@ pub struct Engine {
     pub(crate) kv: Option<Arc<dyn HotKv>>,
     pub(crate) logger: RuleLogger,
     pub(crate) vars: VarDb,
+    holiday: HolidayManager,
     params: ParameterManager,
     timers: TimerQueue,
     graphs: Vec<Graph>,
@@ -120,12 +122,14 @@ impl Engine {
         let now = parts.clock.now_ms();
         let last_offset_ms = parts.clock.utc_offset_ms(now);
         let vars = VarDb::new(parts.kv.clone());
+        let holiday = HolidayManager::new(parts.storage.root().join("holiday").join("settings.jsonz"));
         Self {
             clock: parts.clock,
             storage: parts.storage,
             kv: parts.kv,
             logger: parts.logger,
             vars,
+            holiday,
             params: ParameterManager::default(),
             timers: TimerQueue::default(),
             graphs: Vec::new(),
@@ -264,7 +268,7 @@ impl Engine {
         let Some(gi) = self.find(gid) else { return Ok(()) };
         let Some(ni) = self.graphs[gi].node_index(nid) else { return Ok(()) };
         let node = &mut self.graphs[gi].nodes[ni];
-        let mut ctx = NodeCtx::new(gid, nid, &*self.clock, &mut self.vars);
+        let mut ctx = NodeCtx::new(gid, nid, &*self.clock, &mut self.vars).with_holiday(&self.holiday);
         let res = f(&mut **node, &mut ctx);
         let effects = ctx.into_effects();
         self.run_effects(gid, nid, effects, depth);
@@ -285,7 +289,7 @@ impl Engine {
         for nid in &ids {
             let Some(ni) = self.graphs[gi].node_index(nid) else { continue };
             let node = &mut self.graphs[gi].nodes[ni];
-            let mut ctx = NodeCtx::new(id, nid, &*self.clock, &mut self.vars);
+            let mut ctx = NodeCtx::new(id, nid, &*self.clock, &mut self.vars).with_holiday(&self.holiday);
             node.on_delete(&mut ctx);
             for e in ctx.into_effects() {
                 if let Effect::Backup { key, value } = e {
@@ -515,7 +519,7 @@ impl Engine {
         if !node.base_mut().store_state(port, &v) {
             return;
         }
-        let mut ctx = NodeCtx::new(gid, nid, &*self.clock, &mut self.vars);
+        let mut ctx = NodeCtx::new(gid, nid, &*self.clock, &mut self.vars).with_holiday(&self.holiday);
         let res = node.eval_state(port, v.is_signal(), &mut ctx);
         let mut effects = ctx.into_effects();
         if let Err(e) = res {

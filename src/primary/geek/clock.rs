@@ -23,6 +23,43 @@ pub trait Clock: Send + Sync {
     }
 }
 
+/// Calendar fields of a local wall time (what `new Date(ts)` getters report).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Civil {
+    /// Full year (`getFullYear`).
+    pub year: i64,
+    /// Month 1–12 (`getMonth() + 1`).
+    pub month: u32,
+    /// Day of month 1–31 (`getDate`).
+    pub day: u32,
+    /// Day of week, 0 = Sunday (`getDay`).
+    pub weekday: u32,
+    /// `3600 * getHours() + 60 * getMinutes() + getSeconds()`.
+    pub sec_of_day: i64,
+}
+
+/// Calendar fields of local time `local_ms` (milliseconds since the epoch, already offset).
+pub fn civil_from_local_ms(local_ms: i64) -> Civil {
+    let days = local_ms.div_euclid(DAY_MS);
+    let sec_of_day = local_ms.rem_euclid(DAY_MS) / 1000;
+    // Howard Hinnant's civil-from-days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    Civil { year, month, day, weekday: (days + 4).rem_euclid(7) as u32, sec_of_day }
+}
+
+/// Calendar fields of wall time `at_ms` in the clock's local zone.
+pub fn local_civil(clock: &dyn Clock, at_ms: i64) -> Civil {
+    civil_from_local_ms(clock.local_ms(at_ms))
+}
+
 /// Real system clock.
 pub struct SystemClock {
     base: Instant,
@@ -171,6 +208,18 @@ mod tests {
         c.set_wall(10);
         assert_eq!(c.now_ms(), 10);
         assert_eq!(c.mono_ms(), 1_000_500);
+    }
+
+    #[test]
+    fn civil_fields() {
+        // 2026-01-01 00:00 UTC+8 is a Thursday.
+        let c = civil_from_local_ms(1_767_196_800_000 + 8 * 3_600_000);
+        assert_eq!((c.year, c.month, c.day, c.weekday, c.sec_of_day), (2026, 1, 1, 4, 0));
+        let c = civil_from_local_ms(-1);
+        assert_eq!((c.year, c.month, c.day, c.weekday, c.sec_of_day), (1969, 12, 31, 3, 86_399));
+        let c = civil_from_local_ms(951_782_400_000 + 86_399_000); // 2000-02-29 23:59:59
+        assert_eq!((c.year, c.month, c.day, c.weekday), (2000, 2, 29, 2));
+        assert_eq!(c.sec_of_day, 86_399);
     }
 
     #[test]

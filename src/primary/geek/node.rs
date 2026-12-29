@@ -10,6 +10,7 @@
 
 use super::clock::Clock;
 use super::device::DeviceOp;
+use super::holiday::{HolidayManager, ERR_NOT_SYNCED};
 use super::js;
 use super::signal::{PortKind, Tri, Val};
 use super::vardb::{VarDb, VarType};
@@ -378,13 +379,29 @@ pub struct NodeCtx<'a> {
     node_id: &'a str,
     clock: &'a dyn Clock,
     vars: &'a mut VarDb,
+    holiday: Option<&'a HolidayManager>,
     effects: Vec<Effect>,
 }
 
 impl<'a> NodeCtx<'a> {
     /// Context for one callback of node `node_id` in graph `graph_id`.
     pub fn new(graph_id: &'a str, node_id: &'a str, clock: &'a dyn Clock, vars: &'a mut VarDb) -> Self {
-        Self { graph_id, node_id, clock, vars, effects: Vec::new() }
+        Self { graph_id, node_id, clock, vars, holiday: None, effects: Vec::new() }
+    }
+
+    /// Attach the holiday table (`HolidayManager.isInHoliday`) for time nodes.
+    pub fn with_holiday(mut self, holiday: &'a HolidayManager) -> Self {
+        self.holiday = Some(holiday);
+        self
+    }
+
+    /// `HolidayManager.isInHoliday(ts)`; errors carry the official messages
+    /// (`Holiday setting not synced`, `Does not have setting for year <y>`).
+    pub fn is_in_holiday(&self, ts_ms: i64) -> Result<bool, NodeError> {
+        match self.holiday {
+            Some(h) => h.is_in_holiday(ts_ms, self.clock).map_err(NodeError::from),
+            None => Err(NodeError::from(ERR_NOT_SYNCED)),
+        }
     }
 
     /// Recorded effects.
