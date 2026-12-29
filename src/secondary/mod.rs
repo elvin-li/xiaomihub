@@ -291,7 +291,7 @@ pub(crate) fn safe_sync_filename(name: &str) -> bool {
         && !name.contains('\0')
         && name != "."
         && name != ".."
-        && (name.ends_with(".jsonz") || name.ends_with(".json"))
+        && (name.ends_with(".jsonz") || name.ends_with(".json") || name.ends_with(".cfg"))
 }
 
 impl FileSyncOutcome {
@@ -832,11 +832,19 @@ fn apply_filesync_payload(
             if !actual_sha.eq_ignore_ascii_case(want_sha) {
                 bail!("fileSync SHA-256 mismatch for {name}");
             }
-            let _: AutomationGraph = if name.ends_with(".jsonz") {
-                serde_json::from_slice(&decode_jsonz(&bytes)?)?
+            if name.ends_with(".cfg") {
+                // Official geek rule config (`<id>.cfg`, JSONZ of `{id, enable, uiType, userData}`).
+                let cfg: Value = serde_json::from_slice(&decode_jsonz(&bytes)?)?;
+                if cfg.get("id").and_then(|v| v.as_str()).is_none() {
+                    bail!("fileSync rule config {name} has no id");
+                }
             } else {
-                serde_json::from_slice(&bytes)?
-            };
+                let _: AutomationGraph = if name.ends_with(".jsonz") {
+                    serde_json::from_slice(&decode_jsonz(&bytes)?)?
+                } else {
+                    serde_json::from_slice(&bytes)?
+                };
+            }
             if dir_tag == "cloudGraphs" {
                 expected_cloud.insert(name.to_string());
             } else {

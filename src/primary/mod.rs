@@ -923,7 +923,7 @@ pub fn collect_filesync_snapshot_filtered(
             if name.starts_with('.') {
                 continue;
             }
-            if !(name.ends_with(".jsonz") || name.ends_with(".json")) {
+            if !(name.ends_with(".jsonz") || name.ends_with(".json") || name.ends_with(".cfg")) {
                 continue;
             }
             if !crate::secondary::safe_sync_filename(name) {
