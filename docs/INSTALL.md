@@ -52,6 +52,7 @@ Passed via `--haos-options /data/options.json`, overlaying `/data/config.local.t
 | `enable_secondary` | `true` | Standby mTLS `hotDataSync v3.4` + `fileSync :18873` receiver |
 | `enable_primary_failover` | `true` | Lazy Primary promotion on primary loss & clean abdication on recovery |
 | `enable_primary_automation` | `true` | Native 11-node `.jsonz` reactive DAG engine when Primary |
+| `enable_geek_engine` | `true` | Native Geek UI graph engine; owns `autoLocal/graphs` (the DAG engine then loads only `cloudGraphs`). Off: Geek UI graph/variable APIs answer `autoLocal service not ready` |
 | `enable_ble_gateway` | `true` | Local `0xFE95` MiBeacon v2–v5 AES-128-CCM passive decryption |
 | `enable_ble_mesh` | `false` | BLE Mesh 1.0/2.0 GATT Proxy (`0x1828`), `0x038F` & RDT provisioning |
 | `enable_esphome_proxies` | `true` | Connect up to 16 ESPHome `:6053` Bluetooth Proxy ESP32 nodes |

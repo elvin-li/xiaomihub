@@ -206,6 +206,7 @@ docker run -d \
 | `secondary` | `true` | Standby mTLS (`:18883`), `hotDataSync v3.4`, `fileSync` (`:18873`) receiver |
 | `primary_failover` | `true` | Lazy Primary hub (0 tasks until promoted or standalone offline primary) |
 | `primary_automation` | `true` | Native 11-node reactive `.jsonz` DAG automation engine |
+| `geek_engine` | `true` | Native Geek UI graph engine (26 node types, official `autoLocal` API). Owns `autoLocal/graphs`; while on, the DAG engine above loads only `cloudGraphs` |
 | `ble_gateway` | `true` | MiBeacon `0xFE95` v2–v5 AES-128-CCM passive decryption & gateway |
 | `ble_mesh` | `false` | BLE Mesh 1.0/2.0 GATT Proxy (`0x1828`), `0x038F` & SIG HSL, RDT provisioning |
 | `esphome_proxies` | `true` | Up to 16 ESPHome Bluetooth Proxy (`:6053`) distributed ESP32 nodes |

@@ -279,6 +279,19 @@ impl HubStore {
         Ok(out)
     }
 
+    /// Display-only columns the Geek UI device list needs: `did -> (icon, model_name)`.
+    pub fn device_display_fields(&self) -> Result<BTreeMap<String, (String, String)>> {
+        let conn = self.devinfo_db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare_cached("SELECT did, COALESCE(icon,''), COALESCE(model_name,'') FROM device_v4")?;
+        let rows = stmt.query_map([], |r| Ok((trim_q(r.get(0)?), (trim_q(r.get(1)?), trim_q(r.get(2)?)))))?;
+        let mut out = BTreeMap::new();
+        for item in rows {
+            let (did, v) = item?;
+            out.insert(did, v);
+        }
+        Ok(out)
+    }
+
     pub fn hot_set(&self, table: &str, key: &str, value: &str) -> Result<()> {
         let tbl = valid_hot_table(table)?;
         let conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());

@@ -475,7 +475,7 @@ async fn run_primary_services(
         let rs = Arc::clone(&role_state);
         let tok = auto_tok.clone();
         Some(tokio::spawn(async move {
-            if let Err(e) = automation::run_automation_daemon_fenced(st, b, Some((rs, expected_epoch)), tok).await {
+            if let Err(e) = automation::run_automation_daemon_fenced(st, b, Some((rs, expected_epoch)), enable_geek, tok).await {
                 tracing::error!(error = %e, "primary automation daemon exited with error");
             }
         }))

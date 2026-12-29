@@ -936,27 +936,34 @@ pub async fn run_automation_daemon(
     bus: Arc<MipsBus>,
     cancel: CancellationToken,
 ) -> Result<()> {
-    run_automation_daemon_fenced(store, bus, None, cancel).await
+    run_automation_daemon_fenced(store, bus, None, false, cancel).await
+}
+
+/// Rule directories this DAG daemon executes. `autoLocal/graphs` holds the Geek UI graphs; when
+/// the native geek engine is on it is the only executor of that directory, so the DAG daemon
+/// must not load it (a graph would otherwise run in both engines).
+pub(crate) fn dag_rule_dirs(data_dir: &Path, geek_engine_on: bool) -> Vec<std::path::PathBuf> {
+    let mut dirs = vec![data_dir.join("share/custom/automation/cloudGraphs")];
+    if !geek_engine_on {
+        dirs.push(data_dir.join("share/custom/autoLocal/graphs"));
+    }
+    dirs
 }
 
 pub(crate) async fn run_automation_daemon_fenced(
     store: Arc<HubStore>,
     bus: Arc<MipsBus>,
     role_fence: Option<(Arc<crate::secondary::HubRoleState>, u64)>,
+    geek_engine_on: bool,
     cancel: CancellationToken,
 ) -> Result<()> {
     let is_fenced_primary = || match role_fence {
         Some((ref rs, ep)) => rs.get() == crate::secondary::ROLE_PRIMARY && rs.epoch() == ep,
         None => true,
     };
-    let cloud_dir = store.data_dir.join("share/custom/automation/cloudGraphs");
-    let local_dir = store.data_dir.join("share/custom/autoLocal/graphs");
-    let (cd_init, ld_init) = (cloud_dir.clone(), local_dir.clone());
-    let graphs = tokio::task::spawn_blocking(move || {
-        let mut g = load_graphs_from_dir(&cd_init);
-        g.extend(load_graphs_from_dir(&ld_init));
-        g
-    })
+    let rule_dirs = dag_rule_dirs(&store.data_dir, geek_engine_on);
+    let dirs_init = rule_dirs.clone();
+    let graphs = tokio::task::spawn_blocking(move || dirs_init.iter().flat_map(|d| load_graphs_from_dir(d)).collect::<Vec<_>>())
     .await
     .unwrap_or_default();
     let st_timers = Arc::clone(&store);
@@ -986,7 +993,7 @@ pub(crate) async fn run_automation_daemon_fenced(
         }
         if let d @ 1.. = take_drop_delta(&reload_drops, &mut last_reload_drops) {
             tracing::warn!(dropped = d, "automation daemon missed reload event(s); reloading DAG rules");
-            reload_automation_graphs(&engine, &cloud_dir, &local_dir).await;
+            reload_automation_graphs(&engine, &rule_dirs).await;
         }
         let iot_d = take_drop_delta(&iot_drops, &mut last_iot_drops);
         if let Some(total_w) = should_warn_iot_lag(iot_d, &mut last_iot_warn, &mut pending_iot_drops, std::time::Instant::now()) {
@@ -1045,7 +1052,7 @@ pub(crate) async fn run_automation_daemon_fenced(
                 // of reload events; coalesce them into one reload.
                 tokio::time::sleep(RELOAD_DEBOUNCE).await;
                 while reload_rx.try_recv().is_ok() {}
-                reload_automation_graphs(&engine, &cloud_dir, &local_dir).await;
+                reload_automation_graphs(&engine, &rule_dirs).await;
             }
             Some(msg) = iot_rx.recv() => {
                 if !is_fenced_primary() {
@@ -1129,9 +1136,14 @@ fn should_warn_iot_lag(
     None
 }
 
-async fn reload_automation_graphs(engine: &Arc<AutomationEngine>, cloud_dir: &Path, local_dir: &Path) {
-    let (eng, cd, ld) = (Arc::clone(engine), cloud_dir.to_path_buf(), local_dir.to_path_buf());
-    match tokio::task::spawn_blocking(move || eng.reload_from_dirs(&[&cd, &ld])).await {
+async fn reload_automation_graphs(engine: &Arc<AutomationEngine>, dirs: &[std::path::PathBuf]) {
+    let (eng, dirs) = (Arc::clone(engine), dirs.to_vec());
+    match tokio::task::spawn_blocking(move || {
+        let refs: Vec<&Path> = dirs.iter().map(std::path::PathBuf::as_path).collect();
+        eng.reload_from_dirs(&refs)
+    })
+    .await
+    {
         Ok(Ok(cnt)) => tracing::info!(graph_count = cnt, "reloaded automation graphs"),
         Ok(Err(e)) => tracing::warn!(error = %e, "automation reload rejected"),
         Err(e) => tracing::warn!(error = %e, "automation reload task panicked"),
