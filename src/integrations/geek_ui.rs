@@ -1239,11 +1239,18 @@ async fn handle_ws_connection(
 
     // The official Geek UI speaks first with a binary PROTOCOL_LIST frame and rejects any text
     // frame, so hold the legacy JSON welcome until the client has had a chance to identify itself.
+    // The official client is a browser page, and browsers always send `Origin` on a WebSocket
+    // upgrade. A request without `Origin` is therefore a legacy (non-browser) client: skip the
+    // wait and send the welcome at once. Only frames already buffered are still inspected.
     let mut pending: Option<(u8, Vec<u8>)> = None;
+    let may_be_official = ws_headers.contains_key(hyper::header::ORIGIN);
     let sniff_until = tokio::time::Instant::now() + CENTRAL_LINK_SNIFF;
     loop {
         if let Some(f) = try_parse_ws_frame(&mut rx_buf)? {
             pending = Some(f);
+            break;
+        }
+        if !may_be_official {
             break;
         }
         tokio::select! {
