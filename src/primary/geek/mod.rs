@@ -17,6 +17,7 @@
 //! Extending: see `EXTENDING.md` in this directory. Node status: see `nodes/mod.rs`.
 
 pub mod api;
+pub mod calculator;
 pub mod clock;
 pub mod device;
 pub mod engine;

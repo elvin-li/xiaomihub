@@ -409,9 +409,9 @@ fn on_load_fires_during_construction_and_after_restart() {
 fn stub_types_validate_through_node_base_and_do_nothing() {
     let stubs = [
         "deviceInput", "deviceOutput", "deviceGet", "deviceInputSetVar", "deviceGetSetVar", "alarmClock", "timeRange", "delay",
-        "loop", "eventSequence", "statusLast", "varChange", "varGet", "varSetNumber", "varSetString",
+        "loop", "eventSequence", "statusLast",
     ];
-    assert_eq!(stubs.len(), 15);
+    assert_eq!(stubs.len(), 11); // the var family is implemented in `nodes/var.rs`
     for ty in stubs {
         let ok = node("n", ty, json!({"anything": 1}), json!({"input": null, "trigger": null}), json!({"output": ["s.input1"]}));
         assert_eq!(check_node(&ok), Ok(()), "{ty}");
