@@ -8,6 +8,7 @@
 //! - Native 11-node `.jsonz` DAG automation engine (`features.primary_automation`)
 #![allow(unused_imports)]
 
+pub mod appmsg;
 pub mod automation;
 pub mod geek;
 
@@ -499,6 +500,19 @@ async fn run_primary_services(
         None
     };
 
+    // appMsg device RPC (`local/appMsg/rpcReq`, `local/appMsg/get`): primary only, same fence.
+    let appmsg_tok = cancel.child_token();
+    let appmsg_handle = appmsg::router().map(|router| {
+        let b = Arc::clone(&bus);
+        let rs = Arc::clone(&role_state);
+        let tok = appmsg_tok.clone();
+        tokio::spawn(async move {
+            if let Err(e) = appmsg::run_appmsg_service_fenced(b, router, Some((rs, expected_epoch)), tok).await {
+                tracing::error!(error = %e, "primary appMsg service exited with error");
+            }
+        })
+    });
+
     let fs_store = Arc::clone(&store);
     let fs_tok = cancel.child_token();
     let fs_tok_c = fs_tok.clone();
@@ -559,6 +573,9 @@ async fn run_primary_services(
     stop_task_grace(rpc_tok, rpc_handle, Duration::from_millis(500)).await;
     if let Some(h) = auto_handle {
         stop_task_grace(auto_tok, h, Duration::from_millis(500)).await;
+    }
+    if let Some(h) = appmsg_handle {
+        stop_task_grace(appmsg_tok, h, Duration::from_millis(500)).await;
     }
     if let Some(h) = geek_handle {
         stop_task_grace(geek_tok, h, Duration::from_millis(1500)).await;

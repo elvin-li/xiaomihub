@@ -384,10 +384,15 @@ async fn run_daemon(config_path: PathBuf, haos_options: Option<PathBuf>) -> Resu
     let qr_store = integrations::offline_qr::OfflineQrStore::new();
 
     link_hub.attach_mesh_bus(Arc::clone(&mesh_cmd_bus));
-    primary::geek::install_device_io(primary::geek::device::NativeDeviceIo::new(
+    // One routing place for device RPC: the geek engine calls it directly, the primary role also
+    // serves it on `local/appMsg/rpcReq` / `local/appMsg/get`.
+    let appmsg_router = primary::appmsg::AppMsgRouter::for_store(
+        Arc::clone(&store),
         Arc::clone(&mesh_cmd_bus),
         Arc::clone(&link_hub),
-    ));
+    );
+    primary::appmsg::install_router(Arc::clone(&appmsg_router));
+    primary::geek::install_device_io(primary::geek::device::NativeDeviceIo::new(appmsg_router));
     link_hub.seed_from_store(&store, &role_state);
 
     let root_cancel = CancellationToken::new();
