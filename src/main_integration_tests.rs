@@ -1170,6 +1170,9 @@ async fn hotdatasync_single_write_failed_commit_rejected_and_empty_bootstrap_cle
     assert!(sec_store.hot_get("automation", "stale_k").unwrap().is_none());
 
     while sec_hds_rx.try_recv().is_ok() {}
+    // Bootstrap is done. Clear last_sync_ts so step 1 can wait for its own write: the secondary
+    // stores it only after the batch's SQLite commit returns, so data can be visible first.
+    sec_role.last_sync_ts.store(0, std::sync::atomic::Ordering::Relaxed);
 
     // 1. Valid commit: exactly 1 SQLite change on Primary and 1 SQLite change on Secondary (NOT 2)!
     let pri_before = pri_store.hot_total_changes();
@@ -1196,8 +1199,16 @@ async fn hotdatasync_single_write_failed_commit_rejected_and_empty_bootstrap_cle
     assert_eq!(pri_store.hot_total_changes() - pri_before, 1);
     assert_eq!(sec_store.hot_total_changes() - sec_before, 1);
 
+    let mut ts_before = 0;
+    for _ in 0..50 {
+        ts_before = sec_role.last_sync_ts.load(std::sync::atomic::Ordering::Relaxed);
+        if ts_before > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(ts_before > 0, "step 1 batch never updated last_sync_ts");
     while sec_hds_rx.try_recv().is_ok() {}
-    let ts_before = sec_role.last_sync_ts.load(std::sync::atomic::Ordering::Relaxed);
 
     // 2. Rejected payload: Primary must return error AND NOT forward anything to Secondary!
     let err_rep = pri_bus
@@ -1384,7 +1395,7 @@ async fn filesync_r1_crash_recovery_all_stages_and_mixed_versions() {
         let t = pri_tok.clone();
         async move { let _ = run_primary_failover(c, b, s, r, t).await; }
     });
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    wait_tcp_ready(p_fs).await;
 
     let sec_cloud = sec_data.join("share/custom/automation/cloudGraphs");
     {
