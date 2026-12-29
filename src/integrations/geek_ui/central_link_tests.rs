@@ -330,17 +330,20 @@ async fn official_error_codes_and_wrapper_checks() {
     assert_eq!(code_of(&s.call("getVarValue", json!({"scope": "global", "id": "nope"})).await), (-10004, "Variable does not exist".into()));
     assert_eq!(code_of(&s.call("getVarList", json!({"scope": "nope"})).await), (-10004, "Scope nope does not exist".into()));
     assert!(!h.root.join("share/custom/autoLocal/graphs/g2.jsonz").exists(), "rejected graph left no file");
-    // Backups: same wrapper order as the official service, no FDS behind it.
+    // Backups: same wrapper order as the official service, local store behind it.
     assert_eq!(code_of(&s.call("getBackupList", json!({"from": "usb"})).await), (-32603, "Not supported from".into()));
-    assert_eq!(code_of(&s.call("getBackupList", json!({"from": "fds"})).await).0, -32603);
+    assert_eq!(s.call("getBackupList", json!({"from": "fds"})).await["result"], json!([]));
     assert_eq!(code_of(&s.call("createBackup", json!({"from": "fds", "params": {}})).await), (-32602, "Invalid fileName".into()));
     assert_eq!(code_of(&s.call("createBackup", json!({"from": "fds"})).await), (-32602, "Invalid params".into()));
     assert_eq!(code_of(&s.call("loadBackup", json!({"from": "fds", "params": {"did": "1"}})).await), (-32602, "Invalid params item".into()));
     assert_eq!(code_of(&s.call("getBackupProgress", json!({"from": "fds", "params": {"progress_id": "1"}})).await), (-32602, "Invalid params item".into()));
     assert_eq!(code_of(&s.call("getBackupConfig", json!({})).await), (-32603, "Not supported from".into()));
-    let unavailable = code_of(&s.call("deleteBackup", json!({"from": "fds", "params": {"did": "d", "fileName": "f", "ts": "1"}})).await);
-    assert_eq!(unavailable.0, -32603);
-    assert!(unavailable.1.contains("not available"), "{unavailable:?}");
+    // Unknown backups: delete is a no-op, the others report a missing file.
+    assert_eq!(s.call("deleteBackup", json!({"from": "fds", "params": {"did": "d", "fileName": "f", "ts": "1"}})).await["result"], json!(true));
+    let missing = code_of(&s.call("loadBackup", json!({"from": "fds", "params": {"did": "d", "fileName": "f", "ts": "1"}})).await);
+    assert_eq!(missing.0, -32603);
+    assert!(missing.1.contains("backup file not exist"), "{missing:?}");
+    assert_eq!(code_of(&s.call("getBackupProgress", json!({"from": "fds", "params": {"progress_id": 77}})).await).0, -32603);
     h.stop().await;
 }
 
@@ -753,3 +756,192 @@ async fn late_protocol_list_after_sniff_window_still_connects() {
     h.stop().await;
 }
 
+
+fn backup_files(root: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(root.join("share/custom/autoLocal/backups"))
+        .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".bak")).collect())
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+async fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[tokio::test]
+async fn backup_page_round_trip_through_the_ui_flow() {
+    let h = start("backup").await;
+    let mut s = handshake(h.port, &h.geek.passcode()).await.expect("handshake");
+    let nodes = json!([nop_node("n1", json!({}))]);
+    assert_eq!(s.call("setGraph", json!({"id": "g1", "nodes": nodes, "cfg": gcfg("g1", true, "一号")})).await["result"], json!({}));
+    let v = json!({"scope": "global", "id": "v1", "type": "number", "value": 3, "userData": {"name": "计数"}});
+    assert_eq!(s.call("createVar", v).await["result"], json!({"result": true}));
+
+    // Config defaults (what the page reads to show the "建议开启自动备份" hint).
+    let cfg = s.call("getBackupConfig", json!({"from": "fds"})).await["result"].clone();
+    assert_eq!(cfg, json!({"autoBackup": false, "autoBackupLimit": 25}));
+    assert_eq!(s.call("getBackupList", json!({"from": "fds"})).await["result"], json!([]));
+
+    // 备份至云端: createBackup -> poll progress -> list.
+    let id = s.call("createBackup", json!({"from": "fds", "params": {"fileName": "我的备份"}})).await["result"].clone();
+    assert!(id.is_number(), "{id}");
+    let p = s.call("getBackupProgress", json!({"from": "fds", "params": {"progress_id": id}})).await["result"].clone();
+    assert_eq!(p["progress"], 100);
+    assert_eq!(p["speed"], 0);
+    assert!(p["fileSize"].as_u64().unwrap() > 0);
+    let list = s.call("getBackupList", json!({"from": "fds"})).await["result"].clone();
+    let e = list[0].clone();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(e["fileName"], "我的备份.bak");
+    assert_eq!(e["self"], true);
+    for k in ["ts", "did", "deviceName", "modelName"] {
+        assert!(e[k].is_string(), "{k}: {e}");
+    }
+    assert!(e["ts"].as_str().unwrap().parse::<i64>().unwrap() > 1_700_000_000_000, "ts is ms");
+    let item = json!({"did": e["did"], "ts": e["ts"], "fileName": e["fileName"]});
+    assert_eq!(backup_files(&h.root).len(), 1);
+
+    // 导出: downloadBackup says "already here" (0), generateBackup returns the stored content.
+    assert_eq!(s.call("downloadBackup", json!({"from": "fds", "params": item})).await["result"], json!(0));
+    let content = s.call("generateBackup", json!({"from": "fds", "params": item})).await["result"].clone();
+    assert_eq!(content["version"], 2);
+    assert_eq!(content["rules"][0]["id"], "g1");
+    assert_eq!(content["rules"][0]["cfg"], gcfg("g1", true, "一号"));
+    assert_eq!(content["rules"][0]["nodes"], nodes);
+    assert_eq!(content["variables"]["global"]["v1"], json!({"type": "number", "value": 3, "userData": {"name": "计数"}}));
+
+    // 恢复: change everything, loadBackup brings the backed-up state back.
+    assert_eq!(s.call("deleteGraph", json!({"id": "g1"})).await["result"], json!({}));
+    assert_eq!(s.call("setGraph", json!({"id": "g9", "nodes": nodes, "cfg": gcfg("g9", true, "九号")})).await["result"], json!({}));
+    assert_eq!(s.call("setVarValue", json!({"scope": "global", "id": "v1", "value": 8})).await["result"], json!({"value": 8}));
+    assert_eq!(s.call("loadBackup", json!({"from": "fds", "params": item})).await["result"], json!({}));
+    assert_eq!(s.call("getGraphList", json!({})).await["result"], json!([gcfg("g1", true, "一号")]));
+    assert_eq!(s.call("getGraph", json!({"id": "g1"})).await["result"], json!({"id": "g1", "nodes": nodes}));
+    assert_eq!(s.call("getVarValue", json!({"scope": "global", "id": "v1"})).await["result"], json!({"value": 3}));
+    assert!(h.engine.as_ref().unwrap().with(|e| e.has_graph("g1") && !e.has_graph("g9")));
+
+    // Config round trip.
+    assert_eq!(s.call("setBackupConfig", json!({"from": "fds", "params": {"autoBackup": true, "autoBackupLimit": 5}})).await["result"], json!({}));
+    assert_eq!(s.call("getBackupConfig", json!({"from": "fds"})).await["result"], json!({"autoBackup": true, "autoBackupLimit": 5}));
+
+    // 删除: gone from the list and from disk.
+    assert_eq!(s.call("deleteBackup", json!({"from": "fds", "params": item})).await["result"], json!(true));
+    assert_eq!(s.call("getBackupList", json!({"from": "fds"})).await["result"], json!([]));
+    assert!(backup_files(&h.root).is_empty());
+    let gone = code_of(&s.call("generateBackup", json!({"from": "fds", "params": item})).await);
+    assert_eq!(gone.0, -32603);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn manual_backups_keep_25_and_hostile_names_stay_inside_the_store() {
+    let h = start("backup_limit").await;
+    let mut s = handshake(h.port, &h.geek.passcode()).await.expect("handshake");
+    for i in 0..27 {
+        let r = s.call("createBackup", json!({"from": "fds", "params": {"fileName": format!("b{i:02}")}})).await;
+        assert!(r["result"].is_number(), "{r}");
+    }
+    let list = s.call("getBackupList", json!({"from": "fds"})).await["result"].clone();
+    let names: Vec<&str> = list.as_array().unwrap().iter().map(|e| e["fileName"].as_str().unwrap()).collect();
+    assert_eq!(names.len(), 25);
+    assert!(names.contains(&"b26.bak") && names.contains(&"b02.bak") && !names.contains(&"b01.bak"), "{names:?}");
+    assert_eq!(backup_files(&h.root).len(), 25);
+
+    // Names that look like paths are data: stored hex-encoded, never joined into a path.
+    let r = s.call("createBackup", json!({"from": "fds", "params": {"fileName": "../../../evil"}})).await;
+    assert!(r["result"].is_number(), "{r}");
+    assert!(!h.root.parent().unwrap().join("evil.bak").exists());
+    assert!(backup_files(&h.root).iter().all(|n| !n.contains('/') && !n.contains("evil")));
+    let missing = json!({"did": "../..", "ts": "1", "fileName": "../x"});
+    assert_eq!(code_of(&s.call("generateBackup", json!({"from": "fds", "params": missing})).await).0, -32603);
+    let long = "x".repeat(200);
+    assert_eq!(code_of(&s.call("createBackup", json!({"from": "fds", "params": {"fileName": long}})).await), (-32602, "Invalid fileName".into()));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn auto_backup_runs_when_a_session_that_changed_rules_closes() {
+    let h = start("backup_auto").await;
+    let nodes = json!([nop_node("n1", json!({}))]);
+    let change = |n: u32| json!({"id": format!("g{n}"), "nodes": nodes, "cfg": gcfg(&format!("g{n}"), true, "x")});
+    // Auto backup is off by default: a changing session leaves nothing behind (the change stays pending).
+    {
+        let mut s = handshake(h.port, &h.geek.passcode()).await.expect("handshake");
+        s.call("setGraph", change(1)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(backup_files(&h.root).is_empty());
+
+    // Switch it on (limit 2). Like official, the pending change is flagged process-wide, so the
+    // session that merely switches it on already ends with a backup.
+    {
+        let mut s = handshake(h.port, &h.geek.passcode()).await.expect("handshake");
+        s.call("setBackupConfig", json!({"from": "fds", "params": {"autoBackup": true, "autoBackupLimit": 2}})).await;
+    }
+    wait_until("first auto backup", || backup_files(&h.root).len() == 1).await;
+
+    // A read-only session changes nothing: no new backup.
+    {
+        let mut s = handshake(h.port, &h.geek.passcode()).await.expect("handshake");
+        s.call("getGraphList", json!({})).await;
+        s.call("getVarScopeList", json!({})).await;
+        s.call("setVarValue", json!({"scope": "x", "id": "y", "value": 1})).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(backup_files(&h.root).len(), 1);
+
+    // Two more changing sessions: the limit of 2 keeps only the newest autos.
+    for n in 2..4 {
+        let mut s = handshake(h.port, &h.geek.passcode()).await.expect("handshake");
+        s.call("setGraph", change(n)).await;
+        drop(s);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut s = handshake(h.port, &h.geek.passcode()).await.expect("handshake");
+    // The backup is written after the session closed: wait until the newest one holds all three graphs.
+    let mut rules = 0;
+    for _ in 0..100 {
+        let list = s.call("getBackupList", json!({"from": "fds"})).await["result"].clone();
+        let list = list.as_array().unwrap();
+        assert!(list.len() <= 2, "limit 2: {list:?}");
+        assert!(list.iter().all(|e| e["fileName"].as_str().unwrap().starts_with("📄自动备份_")), "{list:?}");
+        let newest = list.iter().max_by_key(|e| e["ts"].as_str().unwrap().parse::<i64>().unwrap()).unwrap();
+        let item = json!({"did": newest["did"], "ts": newest["ts"], "fileName": newest["fileName"]});
+        let content = s.call("generateBackup", json!({"from": "fds", "params": item})).await["result"].clone();
+        rules = content["rules"].as_array().unwrap().len();
+        if rules == 3 && list.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(rules, 3);
+    assert_eq!(backup_files(&h.root).len(), 2);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn home_location_comes_from_the_base_gateway_state() {
+    let h = start_opts("home_loc", true, |root| {
+        std::fs::create_dir_all(root.join("local")).unwrap();
+        std::fs::write(
+            root.join("local/basegw_state.json"),
+            r#"{"did":"1","homeid":"782","homeLongitude":118.5,"homeLatitude":24.25}"#,
+        )
+        .unwrap();
+    })
+    .await;
+    let mut s = handshake(h.port, &h.geek.passcode()).await.expect("handshake");
+    assert_eq!(s.call("getHomeLocation", json!({})).await["result"], json!({"longitude": 118.5, "latitude": 24.25}));
+    h.stop().await;
+    let h = start("home_none").await;
+    let mut s = handshake(h.port, &h.geek.passcode()).await.expect("handshake");
+    assert_eq!(s.call("getHomeLocation", json!({})).await["result"], json!({}));
+    h.stop().await;
+}

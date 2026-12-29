@@ -10,7 +10,7 @@ use super::{ws_write_frame, GeekUiState, WsAssembler, MAX_WS_FRAME_BYTES};
 use crate::bus::MipsBus;
 use crate::integrations::unihome_link::UniHomeLinkHub;
 use crate::primary::automation::MAX_JSONZ_BYTES;
-use crate::primary::geek::{self, GeekEngine};
+use crate::primary::geek::{self, backup, GeekEngine, HomeInfo};
 use crate::secondary::{HubRoleState, ROLE_PRIMARY};
 use crate::store::HubStore;
 use anyhow::{anyhow, bail, ensure, Result};
@@ -321,10 +321,10 @@ pub(super) async fn serve(
         }
     };
     ctx.geek_state.ws_throttle.lock().await.reset(peer_ip);
-    let mut recv = LinkCipher::new(&client_keys)?;
+    let recv = LinkCipher::new(&client_keys)?;
     let mut own = [0u8; 24];
     SystemRandom::new().fill(&mut own).map_err(|_| anyhow!("system RNG failure"))?;
-    let mut send_c = LinkCipher::new(&own)?;
+    let send_c = LinkCipher::new(&own)?;
     // The client sealed its keys under this key with counter 1; never reuse that nonce.
     kex.skip_send_counter_to(2);
     let sealed = kex.encrypt(&own)?;
@@ -332,6 +332,23 @@ pub(super) async fn serve(
     drop(_preauth);
     tracing::info!(peer = %peer_ip, "Geek central link: secure session established");
 
+    let res = data_loop(tcp, rx, asm, &ctx, recv, send_c, cancel).await;
+    // Official `onSecureSessionClosed`: auto backup when the UI changed rules or variables.
+    let (store, engine) = (backup::store_for(&ctx.data_dir), engine_for(&ctx));
+    tokio::spawn(async move { backup::auto_backup_on_session_close(&store, engine).await });
+    res
+}
+
+/// The encrypted request/response loop of an established session.
+async fn data_loop(
+    tcp: &mut TcpStream,
+    mut rx: BytesMut,
+    mut asm: WsAssembler,
+    ctx: &LinkCtx,
+    mut recv: LinkCipher,
+    mut send_c: LinkCipher,
+    cancel: &CancellationToken,
+) -> Result<()> {
     loop {
         let Some(m) = next_msg(tcp, &mut rx, &mut asm, SESSION_IDLE_TIMEOUT, cancel).await? else {
             return Ok(());
@@ -355,7 +372,7 @@ pub(super) async fn serve(
         };
         let params = req.get("params").cloned().unwrap_or(Value::Null);
         let mut resp = json!({"jsonrpc": "2.0", "id": id});
-        match dispatch(&ctx, name, &params).await {
+        match dispatch(ctx, name, &params).await {
             // Official `result = handlerReturn ?? {}`.
             Ok(result) => resp["result"] = if result.is_null() { json!({}) } else { result },
             Err(ApiError(code, message)) => resp["error"] = json!({"code": code, "message": message}),
@@ -459,7 +476,10 @@ pub(super) async fn dispatch(ctx: &LinkCtx, name: &str, p: &Value) -> Result<Val
     let engine = engine_for(ctx);
     match name {
         "getDevList" => dev_list(ctx).await,
-        "getHomeLocation" => Ok(json!({})),
+        "getHomeLocation" => {
+            let dir = ctx.data_dir.clone();
+            blocking(move || Ok(HomeInfo::read(&dir).location_json())).await
+        }
         // ---- autoLocal graph APIs
         "getGraphList" => Ok(ready(engine)?.get_graph_list().await?),
         "getNodeVersion" => Ok(ready(engine)?.get_node_version().await?),
@@ -469,14 +489,17 @@ pub(super) async fn dispatch(ctx: &LinkCtx, name: &str, p: &Value) -> Result<Val
         }
         "deleteGraph" => {
             need_graph_id(p)?;
+            mark_dirty(ctx);
             Ok(ready(engine)?.delete_graph(p.clone()).await?)
         }
         "setGraph" => {
             need_msg(p)?;
+            mark_dirty(ctx);
             Ok(ready(engine)?.set_graph(p.clone()).await?)
         }
         "changeGraphConfig" => {
             need_msg(p)?;
+            mark_dirty(ctx);
             Ok(ready(engine)?.change_graph_config(p.clone()).await?)
         }
         "getLog" => {
@@ -490,6 +513,9 @@ pub(super) async fn dispatch(ctx: &LinkCtx, name: &str, p: &Value) -> Result<Val
         "getVarScopeList" | "getVarList" | "createVar" | "deleteVar" | "setVarConfig" | "getVarConfig"
         | "setVarValue" | "getVarValue" => {
             need_msg(p)?;
+            if matches!(name, "createVar" | "deleteVar") {
+                mark_dirty(ctx);
+            }
             let g = ready(engine)?;
             let p = p.clone();
             Ok(match name {
@@ -516,15 +542,20 @@ pub(super) async fn dispatch(ctx: &LinkCtx, name: &str, p: &Value) -> Result<Val
             }
             Ok(json!({}))
         }
-        // ---- cloud backup (FDS): not available on a self-hosted hub
+        // ---- backup page: local store behind the FDS-shaped API (see `geek::backup`)
         "getBackupList" | "createBackup" | "downloadBackup" | "generateBackup" | "loadBackup" | "deleteBackup"
-        | "getBackupProgress" | "setBackupConfig" | "getBackupConfig" => backup_unavailable(name, p),
+        | "getBackupProgress" | "setBackupConfig" | "getBackupConfig" => backup_api(ctx, engine, name, p).await,
         _ => Err(ApiError(RPC_METHOD_NOT_FOUND, format!("/api/{name} not found"))),
     }
 }
 
-/// Official parameter checks of the backup wrappers, then the provider check; no FDS here.
-fn backup_unavailable(name: &str, p: &Value) -> Result<Value, ApiError> {
+/// Official `#e = true`: the UI changed rules or variables (arms the auto backup).
+fn mark_dirty(ctx: &LinkCtx) {
+    backup::store_for(&ctx.data_dir).mark_dirty();
+}
+
+/// Official parameter checks of the backup wrappers, then the provider check, then the local store.
+async fn backup_api(ctx: &LinkCtx, engine: Option<Arc<GeekEngine>>, name: &str, p: &Value) -> Result<Value, ApiError> {
     let obj = |v: Option<&Value>| v.is_some_and(Value::is_object);
     let strs = |keys: &[&str]| keys.iter().all(|k| p.get("params").and_then(|x| x.get(k)).is_some_and(Value::is_string));
     if matches!(name, "setBackupConfig" | "getBackupConfig") {
@@ -562,7 +593,26 @@ fn backup_unavailable(name: &str, p: &Value) -> Result<Value, ApiError> {
     if p.get("from").and_then(Value::as_str) != Some(BACKUP_FROM) {
         return Err(internal("Not supported from"));
     }
-    Err(internal("FDS cloud backup is not available on XiaomiHub; use local export"))
+    let store = backup::store_for(&ctx.data_dir);
+    let field = |k: &str| params.and_then(|x| x.get(k)).and_then(Value::as_str).unwrap_or_default();
+    Ok(match name {
+        "getBackupList" => backup::api_list(&store).await?,
+        "createBackup" => backup::api_create(&store, &ready(engine)?, field("fileName")).await?,
+        "downloadBackup" => backup::api_download(&store, field("did"), field("ts"), field("fileName")).await?,
+        "generateBackup" => backup::api_generate(&store, field("did"), field("ts"), field("fileName")).await?,
+        "loadBackup" => backup::api_load(&store, &ready(engine)?, field("did"), field("ts"), field("fileName")).await?,
+        "deleteBackup" => backup::api_delete(&store, params.unwrap_or(&Value::Null)).await?,
+        "getBackupProgress" => {
+            let id = params.and_then(|x| x.get("progress_id")).and_then(Value::as_f64).unwrap_or(f64::NAN);
+            backup::api_progress(&store, id as i64)?
+        }
+        "setBackupConfig" => {
+            let (s, cfg) = (Arc::clone(&store), params.cloned().unwrap_or(Value::Null));
+            blocking(move || s.set_config(&cfg).map_err(ApiError::from)).await?;
+            Value::Null
+        }
+        _ => store.config(),
+    })
 }
 
 async fn dev_list(ctx: &LinkCtx) -> Result<Value, ApiError> {
