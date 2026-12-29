@@ -312,7 +312,7 @@ impl Engine {
         for name in files {
             let id = name.trim_end_matches(".jsonz").to_string();
             if let Err(e) = self.load_disk_graph(&id, backups.get(&id)) {
-                tracing::warn!(graph = %id, error = %e, "Error in loading graph {id}");
+                tracing::warn!(graph = %id, error = %e, "Error in loading graph");
             }
         }
         if let Some(kv) = &self.kv {
