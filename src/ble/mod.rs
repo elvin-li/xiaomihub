@@ -8,6 +8,7 @@ pub mod macos_cb;
 pub mod mesh_health;
 pub mod mesh_proxy;
 pub mod mibeacon;
+pub mod spec_map;
 
 use crate::bus::MipsBus;
 use crate::config::{atomic_write_bytes, FeatureFlags, NativeConfig};
@@ -74,6 +75,7 @@ pub struct BleStats {
 struct AuthedBle {
     did: String,
     pdid: u32,
+    model: String,
     key: Vec<u8>,
     cipher: Option<Aes128Enc>,
     notify_topic: String,
@@ -658,6 +660,43 @@ async fn reconcile_mesh_proxy(
     slot.settings = want_settings;
 }
 
+/// Publish one decrypted MiBeacon frame on the device's `notify/iot` bus topic.
+///
+/// Per object this emits the legacy synthetic `siid 90` properties (UniHome / HA view) and then
+/// the spec-native messages (`type: "property"` / `type: "event"`, real MIoT ids) that Geek
+/// `deviceInput` nodes and spec-id DAG rules consume. Nothing is built without a subscriber.
+fn publish_mibeacon_notify(
+    bus: &MipsBus,
+    dev: &AuthedBle,
+    pdid: u32,
+    objs: &[(u16, &[u8])],
+    catalog: &spec_map::SpecCatalog,
+) {
+    if !bus.has_subscribers(&dev.notify_topic) {
+        return;
+    }
+    let mut bus_props = Vec::new();
+    let mut spec_msgs = Vec::new();
+    for (eid, edata) in objs {
+        if *eid == 0 {
+            continue;
+        }
+        bus_props.extend(decode_mibeacon_eid_to_props(*eid, edata).into_iter().filter(|(siid, _, _)| *siid > 0));
+        spec_msgs.extend(catalog.translate(&dev.model, pdid, *eid, edata));
+    }
+    for (siid, piid, val) in &bus_props {
+        if let Ok(ev_bytes) = serde_json::to_vec(&json!({
+            "did": dev.did,
+            "siid": siid,
+            "piid": piid,
+            "value": val.to_json(),
+        })) {
+            bus.publish(&dev.notify_topic, ev_bytes);
+        }
+    }
+    spec_map::publish_spec_msgs(bus, &dev.notify_topic, &dev.did, &spec_msgs);
+}
+
 /// Unified BLE Gateway + macOS CoreBluetooth + BLE Mesh + ESPHome Proxy pool engine.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_ble_engine(
@@ -685,7 +724,7 @@ pub async fn run_ble_engine(
     let dd_c = data_dir.clone();
     let st_c = Arc::clone(&store);
     let nodes_c = nodes.clone();
-    let (mesh_settings, esphome_specs, (authed_by_mac, mut replay_window)) =
+    let (mesh_settings, esphome_specs, (authed_by_mac, mut replay_window), spec_catalog) =
         tokio::task::spawn_blocking(move || {
             let ms = load_ble_gateway_mesh_settings(&dd_c);
             let specs = if esphome_enabled {
@@ -710,6 +749,7 @@ pub async fn run_ble_engine(
                                     AuthedBle {
                                         did: b.did.clone(),
                                         pdid: b.pdid,
+                                        model: b.model.clone(),
                                         key,
                                         cipher,
                                         notify_topic,
@@ -721,10 +761,19 @@ pub async fn run_ble_engine(
                     }
                 }
             }
-            (ms, specs, (authed, rw))
+            let models: std::collections::HashSet<String> = authed.values().map(|a| a.model.clone()).collect();
+            let catalog = spec_map::SpecCatalog::load(&dd_c, &models);
+            (ms, specs, (authed, rw), catalog)
         })
         .await
-        .unwrap_or_else(|_| (MeshGatewaySettings::default(), Vec::new(), (HashMap::new(), MiBeaconReplayWindow::new())));
+        .unwrap_or_else(|_| {
+            (
+                MeshGatewaySettings::default(),
+                Vec::new(),
+                (HashMap::new(), MiBeaconReplayWindow::new()),
+                spec_map::SpecCatalog::empty(),
+            )
+        });
     ble_stats.authed_devices.store(authed_by_mac.len(), Ordering::Relaxed);
     tracing::info!(authed_ble = authed_by_mac.len(), esphome_nodes = nodes.len(), ble_mesh = ble_mesh_enabled, "BLE engine armed");
 
@@ -1008,29 +1057,7 @@ pub async fn run_ble_engine(
                                     ble_stats.frames_decrypted.fetch_add(1, Ordering::Relaxed);
                                     let pdid = if dev.pdid > 0 { dev.pdid } else { frame.product_id as u32 };
                                     link_hub.publish_mibeacon(&dev.did, pdid, rssi, &link_props);
-                                    if bus.has_subscribers(&dev.notify_topic) {
-                                        let mut bus_props = Vec::new();
-                                        for (eid, edata) in &objs {
-                                            if *eid == 0 {
-                                                continue;
-                                            }
-                                            bus_props.extend(
-                                                decode_mibeacon_eid_to_props(*eid, edata)
-                                                    .into_iter()
-                                                    .filter(|(siid, _, _)| *siid > 0),
-                                            );
-                                        }
-                                        for (siid, piid, val) in &bus_props {
-                                            if let Ok(ev_bytes) = serde_json::to_vec(&json!({
-                                                "did": dev.did,
-                                                "siid": siid,
-                                                "piid": piid,
-                                                "value": val.to_json(),
-                                            })) {
-                                                bus.publish(&dev.notify_topic, ev_bytes);
-                                            }
-                                        }
-                                    }
+                                    publish_mibeacon_notify(&bus, dev, pdid, &objs, &spec_catalog);
                                 }
                             }
                         }
