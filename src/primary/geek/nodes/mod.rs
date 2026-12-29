@@ -6,7 +6,7 @@
 //! | `flow.rs` | onlyNTimes, counter, modeSwitch, register | implemented |
 //! | `misc.rs` | onLoad, nop | implemented |
 //! | `device.rs` | deviceInput, deviceOutput, deviceGet, deviceInputSetVar, deviceGetSetVar | stubs (validate only) |
-//! | `time.rs` | alarmClock, timeRange, delay, loop, eventSequence, statusLast | stubs (validate only) |
+//! | `time.rs` | alarmClock, timeRange, delay, loop, eventSequence, statusLast | implemented |
 //! | `var.rs` | varChange, varGet, varSetNumber, varSetString | stubs (validate only) |
 //!
 //! See `../EXTENDING.md` for how to implement a node.

@@ -1,6 +1,6 @@
 # Implementing a geek node
 
-The 15 node types listed under "Stubs" at the end of this file are registered, pass the common
+The node types listed under "Stubs" at the end of this file are registered, pass the common
 `NodeBase` validation and do nothing. Each lane replaces one family. Everything you need to
 change is in `nodes/<family>.rs`; the registry (`nodes/mod.rs`) already points at the
 `check_<type>` / `create_<type>` function pair of every type, so **do not touch the registry**
@@ -106,8 +106,8 @@ single-threaded friendly (the crate runs with `--test-threads=2`).
 
 | need | spec | suggested file |
 |---|---|---|
-| holiday table (`isInHoliday`, `holiday/settings.jsonz` is readable with `jsonz::load`; `testdata/holiday_settings.jsonz` is a real copy) | §5.5 | `holiday.rs` |
-| sunrise/sunset | §5.6 | `sun.rs` |
+| holiday table: done (`holiday.rs`, read-only, reached through `NodeCtx::is_in_holiday`; `testdata/holiday_settings.jsonz` is a real copy) | §5.5 | `holiday.rs` |
+| sunrise/sunset: done (`sun.rs`) | §5.6 | `sun.rs` |
 | `Calculator.eval` for `varSetNumber` | §5.7 | `calculator.rs` |
 | telemetry counters (`stats` on `Engine` only counts errors/links) | §5.9 | later |
 
@@ -119,7 +119,6 @@ Expose a service to nodes through `NodeCtx` (add a method plus the field in `Nod
 | file | types | spec |
 |---|---|---|
 | `nodes/device.rs` | deviceInput, deviceOutput, deviceGet, deviceInputSetVar, deviceGetSetVar | §4.1–§4.3, §4.21, §4.22 |
-| `nodes/time.rs` | alarmClock, timeRange, delay, loop, eventSequence, statusLast | §4.4–§4.6, §4.12, §4.17, §4.18 |
 | `nodes/var.rs` | varChange, varGet, varSetNumber, varSetString | §4.23–§4.26 |
 
 Hints: `deviceInput` / `varChange` are edge-triggered on the compare result (`lastState`,
