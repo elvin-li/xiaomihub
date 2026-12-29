@@ -5,8 +5,8 @@
 //! official service. The lock is never held across an `.await`; device I/O runs in spawned
 //! tasks that re-enter the engine through [`GeekEngine::with`] when the reply arrives.
 //!
-//! Not wired to the central link yet: [`current`] returns the running engine for a future
-//! caller (the geek UI central link handlers), whose methods are the async API below.
+//! [`current`] returns the running engine to the Geek UI central link, which routes its graph,
+//! variable and log APIs to the async methods below.
 
 use super::api::{ApiError, ApiResult};
 use super::clock::{Clock, SystemClock};

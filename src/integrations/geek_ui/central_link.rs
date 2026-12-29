@@ -9,7 +9,8 @@ use super::ecjpake::EcjpakeServer;
 use super::{ws_write_frame, GeekUiState, WsAssembler, MAX_WS_FRAME_BYTES};
 use crate::bus::MipsBus;
 use crate::integrations::unihome_link::UniHomeLinkHub;
-use crate::primary::automation::{decode_jsonz, MAX_JSONZ_BYTES};
+use crate::primary::automation::MAX_JSONZ_BYTES;
+use crate::primary::geek::{self, GeekEngine};
 use crate::secondary::{HubRoleState, ROLE_PRIMARY};
 use crate::store::HubStore;
 use anyhow::{anyhow, bail, ensure, Result};
@@ -20,13 +21,11 @@ use flate2::Compression;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
@@ -44,23 +43,12 @@ const PASSCODE_STEP_TIMEOUT: Duration = Duration::from_secs(65);
 const HANDSHAKE_STEP_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-pub(super) const MAX_GRAPHS: usize = 512;
-const MAX_VARS_PER_SCOPE: usize = 1024;
-const MAX_SCOPES: usize = 1024;
-const MAX_ID_LEN: usize = 128;
-const GLOBAL_SCOPE: &str = "global";
-/// Whole variable store on disk; every change rewrites it, so keep it small.
-const MAX_VARS_FILE_BYTES: usize = 1024 * 1024;
-/// One variable's string value or `userData`, serialized.
-const MAX_VAR_FIELD_BYTES: usize = 4096;
 /// Unauthenticated central-link handshakes allowed at once from one IP.
 const MAX_PREAUTH_PER_IP: usize = 4;
 
 const RPC_INVALID_PARAMS: i64 = -32602;
 const RPC_METHOD_NOT_FOUND: i64 = -32601;
 const RPC_INTERNAL: i64 = -32603;
-
-static WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 // ---------------------------------------------------------------------------
 // Cipher (`gateway.js` class `p`) and compression (`Nr`)
@@ -149,9 +137,13 @@ pub(super) fn decompress(raw: &[u8]) -> Result<Vec<u8>> {
 // ---------------------------------------------------------------------------
 
 pub(super) struct LinkCtx {
+    /// Keys the per-test engine pin; production resolves the engine through `geek::current()`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub data_dir: PathBuf,
     pub peer: SocketAddr,
     pub store: Arc<HubStore>,
+    /// Unused since graphs moved into the engine (they used to publish `local/automation/reload`).
+    #[allow(dead_code)]
     pub bus: Arc<MipsBus>,
     pub role_state: Arc<HubRoleState>,
     pub link_hub: Arc<UniHomeLinkHub>,
@@ -364,7 +356,8 @@ pub(super) async fn serve(
         let params = req.get("params").cloned().unwrap_or(Value::Null);
         let mut resp = json!({"jsonrpc": "2.0", "id": id});
         match dispatch(&ctx, name, &params).await {
-            Ok(result) => resp["result"] = result,
+            // Official `result = handlerReturn ?? {}`.
+            Ok(result) => resp["result"] = if result.is_null() { json!({}) } else { result },
             Err(ApiError(code, message)) => resp["error"] = json!({"code": code, "message": message}),
         }
         let out = compress(&serde_json::to_vec(&resp)?)?;
@@ -374,528 +367,295 @@ pub(super) async fn serve(
 }
 
 // ---------------------------------------------------------------------------
-// JSON-RPC API backed by native data
+// JSON-RPC API: the autoWebConfig front end over the native geek engine
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
-pub(super) struct ApiError(i64, String);
+pub(super) struct ApiError(pub(super) i64, pub(super) String);
 
+/// autoWebConfig `jsonrpcError(msg, INVALID_PARAMS)`.
 fn bad(msg: &str) -> ApiError {
     ApiError(RPC_INVALID_PARAMS, msg.to_string())
 }
 
+/// A plain `Error` inside autoWebConfig (`code ?? -32603`).
 fn internal(e: impl std::fmt::Display) -> ApiError {
     ApiError(RPC_INTERNAL, e.to_string())
 }
 
-fn valid_id(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= MAX_ID_LEN
-        && !s.starts_with('.')
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-}
-
-fn str_param<'a>(p: &'a Value, key: &str) -> Result<&'a str, ApiError> {
-    p.get(key).and_then(|v| v.as_str()).ok_or_else(|| bad(&format!("Invalid params.{key}")))
-}
-
-fn require_primary(ctx: &LinkCtx) -> Result<(), ApiError> {
-    if ctx.role_state.get() == ROLE_PRIMARY {
-        Ok(())
-    } else {
-        Err(ApiError(-4003, "secondary role".into()))
+impl From<geek::ApiError> for ApiError {
+    fn from(e: geek::ApiError) -> Self {
+        Self(e.code, e.message)
     }
 }
 
-pub(super) fn graphs_dir(data_dir: &Path) -> PathBuf {
-    data_dir.join("share/custom/autoLocal/graphs")
-}
+/// Official kvstore limits (autoWebConfig `kvWrite`).
+const KV_LIMIT: usize = 1000;
+/// Hot-data table holding the UI key/value store (official sub-table `kvstore`).
+pub(super) const KV_TABLE: &str = "autoWebConfig_kvstore";
+/// `console.log` chunk size of the `log` API.
+const LOG_CHUNK: usize = 1900;
+/// The only backup provider the official UI uses.
+const BACKUP_FROM: &str = "fds";
 
-pub(super) fn vars_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("share/custom/autoLocal/geek_vars.json")
+/// JS `string.length` (UTF-16 code units).
+fn js_len(s: &str) -> usize {
+    s.encode_utf16().count()
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, ApiError> + Send + 'static) -> Result<T, ApiError> {
     tokio::task::spawn_blocking(f).await.map_err(internal)?
 }
 
+/// `typeof p !== "object" || p === null` -> `Invalid msg` (a JS array passes, as it does there).
+fn need_msg(p: &Value) -> Result<(), ApiError> {
+    if p.is_object() || p.is_array() {
+        Ok(())
+    } else {
+        Err(bad("Invalid msg"))
+    }
+}
+
+/// `getGraph`/`deleteGraph` wrapper: `id` must be a string without `/`.
+fn need_graph_id(p: &Value) -> Result<(), ApiError> {
+    need_msg(p)?;
+    match p.get("id").and_then(Value::as_str) {
+        Some(id) if !id.contains('/') => Ok(()),
+        _ => Err(bad("Invalid id")),
+    }
+}
+
+fn need_key(p: &Value) -> Result<String, ApiError> {
+    need_msg(p)?;
+    p.get("key").and_then(Value::as_str).map(str::to_string).ok_or_else(|| bad("Invalid key"))
+}
+
+/// The engine, or the error a caller sees while autoLocal is not serving.
+fn ready(engine: Option<Arc<GeekEngine>>) -> Result<Arc<GeekEngine>, ApiError> {
+    engine.ok_or_else(|| internal("autoLocal service not ready"))
+}
+
+/// Known-issue table of the official `AllowAndBlockList` (models with a documented quirk).
+fn known_issue(model: &str) -> Option<Value> {
+    matches!(model, "chuangmi.plug.m3" | "viomi.vacuum.v6" | "dmaker.airfresh.t2017")
+        .then(|| json!([{"code": 1, "info": "离线时功能异常"}]))
+}
+
+/// Engines tests pin per data dir (`Some(None)` = "autoLocal not running"), so parallel tests
+/// never share the process-wide slot.
+#[cfg(test)]
+pub(super) static TEST_ENGINES: std::sync::Mutex<Vec<(PathBuf, Option<Arc<GeekEngine>>)>> = std::sync::Mutex::new(Vec::new());
+
+/// The engine serving this hub, if the geek engine is running (primary with the feature on).
+fn engine_for(#[cfg_attr(not(test), allow(unused_variables))] ctx: &LinkCtx) -> Option<Arc<GeekEngine>> {
+    #[cfg(test)]
+    if let Some((_, e)) = TEST_ENGINES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(d, _)| *d == ctx.data_dir) {
+        return e.clone();
+    }
+    geek::current()
+}
+
 pub(super) async fn dispatch(ctx: &LinkCtx, name: &str, p: &Value) -> Result<Value, ApiError> {
-    let dd = ctx.data_dir.clone();
+    let engine = engine_for(ctx);
     match name {
-        "getDevList" => {
-            let store = Arc::clone(&ctx.store);
-            let live = ctx.link_hub.online_by_did();
-            blocking(move || {
-                let mut list = Map::new();
-                for d in store.list_devices().map_err(internal)? {
-                    if d.did.is_empty() || d.urn.is_empty() {
-                        continue;
-                    }
-                    let online = live.get(&d.did).copied().unwrap_or(matches!(d.online.as_str(), "1" | "true"));
-                    list.insert(
-                        d.did.clone(),
-                        json!({
-                            "online": online,
-                            "pushAvailable": true,
-                            "specV2Access": true,
-                            "model": d.model,
-                            "modelName": d.model,
-                            "urn": d.urn,
-                            "roomId": d.roomid,
-                            "roomName": d.room_name,
-                            "name": d.dev_name,
-                        }),
-                    );
-                }
-                Ok(json!({"devList": list}))
-            })
-            .await
-        }
-        "getGraphList" => blocking(move || Ok(Value::Array(list_graph_cfgs(&graphs_dir(&dd))?))).await,
+        "getDevList" => dev_list(ctx).await,
+        "getHomeLocation" => Ok(json!({})),
+        // ---- autoLocal graph APIs
+        "getGraphList" => Ok(ready(engine)?.get_graph_list().await?),
+        "getNodeVersion" => Ok(ready(engine)?.get_node_version().await?),
         "getGraph" => {
-            let id = str_param(p, "id")?.to_string();
-            if !valid_id(&id) {
-                return Err(bad("Invalid params.id"));
-            }
-            blocking(move || {
-                let g = read_graph(&graphs_dir(&dd), &id)?.ok_or_else(|| bad("graph not found"))?;
-                Ok(json!({"nodes": g.get("nodes").cloned().unwrap_or_else(|| json!([]))}))
-            })
-            .await
-        }
-        "setGraph" => {
-            require_primary(ctx)?;
-            let id = str_param(p, "id")?.to_string();
-            let cfg = p.get("cfg").cloned().ok_or_else(|| bad("Invalid params.cfg"))?;
-            let nodes = p.get("nodes").cloned().ok_or_else(|| bad("Invalid params.nodes"))?;
-            check_cfg(&id, &cfg)?;
-            if !nodes.is_array() {
-                return Err(bad("Invalid params.nodes"));
-            }
-            // A graph the engine cannot parse would make every later reload fail.
-            let graph = json!({"id": id, "nodes": nodes, "cfg": cfg});
-            if let Err(e) = serde_json::from_value::<crate::primary::automation::AutomationGraph>(graph.clone()) {
-                return Err(bad(&format!("Invalid nodes: {e}")));
-            }
-            let _g = WRITE_LOCK.lock().await;
-            blocking(move || {
-                let dir = graphs_dir(&dd);
-                if read_graph(&dir, &id)?.is_none() && count_graphs(&dir) >= MAX_GRAPHS {
-                    return Err(bad("too many graphs"));
-                }
-                write_graph(&dir, &id, &graph)
-            })
-            .await?;
-            ctx.bus.publish("local/automation/reload", b"{}".to_vec());
-            Ok(json!({}))
-        }
-        "changeGraphConfig" => {
-            require_primary(ctx)?;
-            let id = str_param(p, "id")?.to_string();
-            check_cfg(&id, p)?;
-            let cfg = p.clone();
-            let _g = WRITE_LOCK.lock().await;
-            blocking(move || {
-                let dir = graphs_dir(&dd);
-                let mut g = read_graph(&dir, &id)?.ok_or_else(|| bad("graph not found"))?;
-                g["cfg"] = cfg;
-                write_graph(&dir, &id, &g)
-            })
-            .await?;
-            ctx.bus.publish("local/automation/reload", b"{}".to_vec());
-            Ok(json!({}))
+            need_graph_id(p)?;
+            Ok(ready(engine)?.get_graph(p.clone()).await?)
         }
         "deleteGraph" => {
-            require_primary(ctx)?;
-            let id = str_param(p, "id")?.to_string();
-            if !valid_id(&id) {
-                return Err(bad("Invalid params.id"));
+            need_graph_id(p)?;
+            Ok(ready(engine)?.delete_graph(p.clone()).await?)
+        }
+        "setGraph" => {
+            need_msg(p)?;
+            Ok(ready(engine)?.set_graph(p.clone()).await?)
+        }
+        "changeGraphConfig" => {
+            need_msg(p)?;
+            Ok(ready(engine)?.change_graph_config(p.clone()).await?)
+        }
+        "getLog" => {
+            need_msg(p)?;
+            if !p.get("num").is_some_and(Value::is_number) {
+                return Err(bad("Invalid num"));
             }
-            let _g = WRITE_LOCK.lock().await;
-            blocking(move || {
-                let dir = graphs_dir(&dd);
-                for ext in ["jsonz", "json"] {
-                    match std::fs::remove_file(dir.join(format!("{id}.{ext}"))) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(internal(e)),
-                    }
-                }
-                let mut vars = load_vars(&dd)?;
-                if vars.remove(&format!("R{id}")).is_some() {
-                    save_vars(&dd, &vars)?;
-                }
-                Ok(())
-            })
-            .await?;
-            ctx.bus.publish("local/automation/reload", b"{}".to_vec());
-            Ok(json!({}))
+            Ok(ready(engine)?.get_log(p.clone()).await?)
         }
-        "getVarScopeList" => blocking(move || {
-            let vars = load_vars(&dd)?;
-            let mut scopes = vec![GLOBAL_SCOPE.to_string()];
-            scopes.extend(vars.keys().filter(|k| k.as_str() != GLOBAL_SCOPE).cloned());
-            Ok(json!({"scopes": scopes}))
-        })
-        .await,
-        "getVarList" => {
-            let scope = str_param(p, "scope")?.to_string();
-            blocking(move || Ok(Value::Object(load_vars(&dd)?.remove(&scope).unwrap_or_default()))).await
-        }
-        "getVarConfig" | "getVarValue" => {
-            let scope = str_param(p, "scope")?.to_string();
-            let id = str_param(p, "id")?.to_string();
-            let want_value = name == "getVarValue";
-            blocking(move || {
-                let vars = load_vars(&dd)?;
-                let v = vars.get(&scope).and_then(|s| s.get(&id)).ok_or_else(|| bad("variable not found"))?;
-                Ok(if want_value {
-                    json!({"value": v.get("value").cloned().unwrap_or(Value::Null)})
-                } else {
-                    json!({"type": v.get("type"), "userData": v.get("userData").cloned().unwrap_or(Value::Null)})
-                })
-            })
-            .await
-        }
-        "createVar" | "setVarConfig" | "setVarValue" | "deleteVar" => {
-            require_primary(ctx)?;
-            let scope = str_param(p, "scope")?.to_string();
-            if !(scope == GLOBAL_SCOPE || scope.strip_prefix('R').is_some_and(valid_id)) {
-                return Err(bad("Invalid params.scope"));
-            }
+        // ---- autoLocal variable APIs (every one needs an object, even getVarScopeList)
+        "getVarScopeList" | "getVarList" | "createVar" | "deleteVar" | "setVarConfig" | "getVarConfig"
+        | "setVarValue" | "getVarValue" => {
+            need_msg(p)?;
+            let g = ready(engine)?;
             let p = p.clone();
-            let op = name.to_string();
-            let _g = WRITE_LOCK.lock().await;
-            blocking(move || {
-                let mut vars = load_vars(&dd)?;
-                mutate_vars(&mut vars, &op, &scope, &p)?;
-                save_vars(&dd, &vars)
+            Ok(match name {
+                "getVarScopeList" => g.get_var_scope_list().await?,
+                "getVarList" => g.get_var_list(p).await?,
+                "createVar" => g.create_var(p).await?,
+                "deleteVar" => g.delete_var(p).await?,
+                "setVarConfig" => g.set_var_config(p).await?,
+                "getVarConfig" => g.get_var_config(p).await?,
+                "setVarValue" => g.set_var_value(p).await?,
+                _ => g.get_var_value(p).await?,
             })
-            .await?;
+        }
+        // ---- autoWebConfig key/value store and logging
+        "kvList" | "kvRead" | "kvWrite" | "kvDelete" => kv_api(ctx, name, p).await,
+        "log" => {
+            need_msg(p)?;
+            let Some(info) = p.get("info").and_then(Value::as_str) else {
+                return Err(bad("Invalid key"));
+            };
+            let chars: Vec<char> = info.chars().collect();
+            for chunk in chars.chunks(LOG_CHUNK) {
+                tracing::info!(target: "geek_ui_log", "{}", chunk.iter().collect::<String>());
+            }
             Ok(json!({}))
         }
-        "getLog" => Ok(json!("")),
+        // ---- cloud backup (FDS): not available on a self-hosted hub
         "getBackupList" | "createBackup" | "downloadBackup" | "generateBackup" | "loadBackup" | "deleteBackup"
-        | "getBackupProgress" | "setBackupConfig" | "getBackupConfig" => {
-            Err(ApiError(RPC_INTERNAL, "cloud backup is not available on XiaomiHub; use local export".into()))
-        }
+        | "getBackupProgress" | "setBackupConfig" | "getBackupConfig" => backup_unavailable(name, p),
         _ => Err(ApiError(RPC_METHOD_NOT_FOUND, format!("/api/{name} not found"))),
     }
 }
 
-fn check_cfg(id: &str, cfg: &Value) -> Result<(), ApiError> {
-    if !valid_id(id) {
-        return Err(bad("Invalid params.id"));
+/// Official parameter checks of the backup wrappers, then the provider check; no FDS here.
+fn backup_unavailable(name: &str, p: &Value) -> Result<Value, ApiError> {
+    let obj = |v: Option<&Value>| v.is_some_and(Value::is_object);
+    let strs = |keys: &[&str]| keys.iter().all(|k| p.get("params").and_then(|x| x.get(k)).is_some_and(Value::is_string));
+    if matches!(name, "setBackupConfig" | "getBackupConfig") {
+        need_msg(p)?;
     }
-    if cfg.get("id").and_then(|v| v.as_str()) != Some(id) {
-        return Err(bad("cfg.id and id not matching"));
+    let params = p.get("params");
+    match name {
+        "createBackup" => {
+            if !obj(params) {
+                return Err(bad("Invalid params"));
+            }
+            if !strs(&["fileName"]) {
+                return Err(bad("Invalid fileName"));
+            }
+        }
+        "downloadBackup" | "generateBackup" | "loadBackup" | "deleteBackup" => {
+            if !obj(params) {
+                return Err(bad("Invalid params"));
+            }
+            if !strs(&["did", "fileName", "ts"]) {
+                return Err(bad("Invalid params item"));
+            }
+        }
+        "getBackupProgress" => {
+            if !obj(params) {
+                return Err(bad("Invalid params"));
+            }
+            if !params.and_then(|x| x.get("progress_id")).is_some_and(Value::is_number) {
+                return Err(bad("Invalid params item"));
+            }
+        }
+        "setBackupConfig" if !obj(params) => return Err(bad("Invalid params")),
+        _ => {}
     }
-    if !cfg.get("enable").is_some_and(Value::is_boolean) {
-        return Err(bad("Invalid cfg.enable"));
+    if p.get("from").and_then(Value::as_str) != Some(BACKUP_FROM) {
+        return Err(internal("Not supported from"));
     }
-    Ok(())
+    Err(internal("FDS cloud backup is not available on XiaomiHub; use local export"))
 }
 
-fn count_graphs(dir: &Path) -> usize {
-    std::fs::read_dir(dir)
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| e.path().extension().is_some_and(|x| x == "jsonz" || x == "json"))
-                .count()
+async fn dev_list(ctx: &LinkCtx) -> Result<Value, ApiError> {
+    let store = Arc::clone(&ctx.store);
+    let live = ctx.link_hub.online_by_did();
+    blocking(move || {
+        let display = store.device_display_fields().map_err(internal)?;
+        let mut list = Map::new();
+        for d in store.list_devices().map_err(internal)? {
+            if d.did.is_empty() {
+                continue;
+            }
+            let online = live.get(&d.did).copied().unwrap_or(matches!(d.online.as_str(), "1" | "true"));
+            let (icon, model_name) = display.get(&d.did).cloned().unwrap_or_default();
+            let spec = d.urn.split(':').nth(1).unwrap_or("");
+            let mut o = json!({
+                "specV2Access": spec == "miot-spec-v2",
+                "specV3Access": spec == "aiot-spec-v3",
+                "online": online,
+                "pushAvailable": true,
+                "name": d.dev_name,
+                "model": d.model,
+                "modelName": if model_name.is_empty() { d.model.clone() } else { model_name },
+                "urn": d.urn,
+                "roomId": d.roomid,
+                "roomName": d.room_name,
+                "icon": icon,
+            });
+            if let Some(k) = known_issue(&d.model) {
+                o["knownIssue"] = k;
+            }
+            list.insert(d.did.clone(), o);
+        }
+        Ok(json!({"devList": list}))
+    })
+    .await
+}
+
+fn kv_decode(raw: &str) -> Value {
+    serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()))
+}
+
+/// `KVStore` (hot table [`KV_TABLE`]; the value column holds the JSON text).
+async fn kv_api(ctx: &LinkCtx, name: &str, p: &Value) -> Result<Value, ApiError> {
+    let store = Arc::clone(&ctx.store);
+    match name {
+        "kvList" => blocking(move || {
+            store.hot_ensure_table(KV_TABLE).map_err(internal)?;
+            Ok(Value::Array(store.hot_dump(KV_TABLE).map_err(internal)?.into_keys().map(Value::String).collect()))
         })
-        .unwrap_or(0)
-}
-
-fn read_graph(dir: &Path, id: &str) -> Result<Option<Value>, ApiError> {
-    for ext in ["jsonz", "json"] {
-        let path = dir.join(format!("{id}.{ext}"));
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(internal(e)),
-        };
-        if !meta.file_type().is_file() || meta.len() > MAX_JSONZ_BYTES as u64 {
-            return Err(internal("graph file is not a regular file within 4 MiB"));
-        }
-        let raw = read_nofollow(&path)?;
-        let plain = if ext == "jsonz" { decode_jsonz(&raw).map_err(internal)? } else { raw };
-        return serde_json::from_slice(&plain).map(Some).map_err(internal);
-    }
-    Ok(None)
-}
-
-/// Read a regular file without following symlinks, bounded to the 4 MiB graph limit.
-fn read_nofollow(path: &Path) -> Result<Vec<u8>, ApiError> {
-    let (file, meta) = crate::secondary::open_nofollow_read(path).map_err(internal)?;
-    let mut raw = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
-    file.take(MAX_JSONZ_BYTES as u64 + 1).read_to_end(&mut raw).map_err(internal)?;
-    if raw.len() > MAX_JSONZ_BYTES {
-        return Err(internal("file exceeds 4 MiB"));
-    }
-    Ok(raw)
-}
-
-pub(super) fn write_graph(dir: &Path, id: &str, graph: &Value) -> Result<(), ApiError> {
-    let plain = serde_json::to_vec(graph).map_err(internal)?;
-    if plain.len() > MAX_JSONZ_BYTES {
-        return Err(bad("graph exceeds 4 MiB"));
-    }
-    std::fs::create_dir_all(dir).map_err(internal)?;
-    let z = compress(&plain).map_err(internal)?;
-    crate::config::atomic_write_bytes(&dir.join(format!("{id}.jsonz")), &z, 0o600).map_err(internal)?;
-    // A stale plain-JSON twin would load as a duplicate rule.
-    let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
-    Ok(())
-}
-
-/// Identity of a file's content as far as `stat` can tell: length, mtime and (unix) inode.
-/// Atomic writes rename a new inode into place, so they always change the signature.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FileSig {
-    len: u64,
-    mtime: Option<SystemTime>,
-    #[cfg(unix)]
-    ino: u64,
-}
-
-impl FileSig {
-    fn of(meta: &std::fs::Metadata) -> Self {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        Self {
-            len: meta.len(),
-            mtime: meta.modified().ok(),
-            #[cfg(unix)]
-            ino: meta.ino(),
-        }
-    }
-
-    /// A same-length in-place edit inside the filesystem's mtime tick is invisible to the
-    /// signature, so a file touched within the last second is never trusted for caching.
-    fn settled(&self) -> bool {
-        self.mtime
-            .and_then(|m| SystemTime::now().duration_since(m).ok())
-            .is_some_and(|age| age >= Duration::from_secs(1))
-    }
-}
-
-/// Parsed `cfg` per graph file path, validated by [`FileSig`].
-static GRAPH_CFG_CACHE: Mutex<Option<HashMap<PathBuf, (FileSig, Value)>>> = Mutex::new(None);
-/// Parsed variable store per `geek_vars.json` path, validated by [`FileSig`].
-static VARS_CACHE: Mutex<Option<HashMap<PathBuf, (FileSig, VarStore)>>> = Mutex::new(None);
-const MAX_VARS_CACHE_FILES: usize = 8;
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-#[cfg(test)]
-pub(super) fn graph_cache_paths(dir: &Path) -> Vec<PathBuf> {
-    lock(&GRAPH_CFG_CACHE).as_ref().map_or_else(Vec::new, |m| m.keys().filter(|p| p.parent() == Some(dir)).cloned().collect())
-}
-
-#[cfg(test)]
-pub(super) fn vars_cached(path: &Path) -> bool {
-    lock(&VARS_CACHE).as_ref().is_some_and(|m| m.contains_key(path))
-}
-
-/// Cached equivalent of `read_graph(dir, id)` + cfg extraction. `None` = missing or unreadable.
-fn graph_cfg_cached(dir: &Path, id: &str) -> Option<Value> {
-    for ext in ["jsonz", "json"] {
-        let path = dir.join(format!("{id}.{ext}"));
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return None,
-        };
-        let sig = FileSig::of(&meta);
-        if let Some((s, cfg)) = lock(&GRAPH_CFG_CACHE).as_ref().and_then(|m| m.get(&path)) {
-            if *s == sig {
-                return Some(cfg.clone());
-            }
-        }
-        // Parse outside the lock. A jsonz file that fails to load hides its .json twin, as in read_graph.
-        let g = read_graph(dir, id).ok().flatten()?;
-        let cfg = match g.get("cfg") {
-            Some(c) if c.is_object() => c.clone(),
-            _ => json!({"id": id, "enable": true, "userData": {"name": id}}),
-        };
-        if sig.settled() {
-            let mut guard = lock(&GRAPH_CFG_CACHE);
-            let map = guard.get_or_insert_with(HashMap::new);
-            if map.len() >= MAX_GRAPHS && !map.contains_key(&path) {
-                map.clear();
-            }
-            map.insert(path, (sig, cfg.clone()));
-        }
-        return Some(cfg);
-    }
-    None
-}
-
-pub(super) fn list_graph_cfgs(dir: &Path) -> Result<Vec<Value>, ApiError> {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return Ok(Vec::new());
-    };
-    let mut ids: Vec<String> = rd
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            let ext = p.extension()?.to_str()?;
-            if !matches!(ext, "jsonz" | "json") {
-                return None;
-            }
-            let stem = p.file_stem()?.to_str()?.to_string();
-            valid_id(&stem).then_some(stem)
-        })
-        .collect();
-    ids.sort();
-    ids.dedup();
-    let mut out = Vec::with_capacity(ids.len());
-    for id in ids.iter().take(MAX_GRAPHS) {
-        if let Some(cfg) = graph_cfg_cached(dir, id) {
-            out.push(cfg);
-        }
-    }
-    // Drop entries of this directory whose file vanished or fell outside the listing.
-    let live: std::collections::HashSet<&str> = ids.iter().take(MAX_GRAPHS).map(String::as_str).collect();
-    if let Some(map) = lock(&GRAPH_CFG_CACHE).as_mut() {
-        map.retain(|path, _| path.parent() != Some(dir) || path.file_stem().and_then(|s| s.to_str()).is_some_and(|stem| live.contains(stem)));
-    }
-    Ok(out)
-}
-
-pub(super) type VarStore = BTreeMap<String, Map<String, Value>>;
-
-pub(super) fn load_vars(dd: &Path) -> Result<VarStore, ApiError> {
-    let path = vars_path(dd);
-    let meta = match std::fs::metadata(&path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(map) = lock(&VARS_CACHE).as_mut() {
-                map.remove(&path);
-            }
-            return Ok(VarStore::new());
-        }
-        Err(e) => return Err(internal(e)),
-    };
-    let sig = FileSig::of(&meta);
-    if let Some((s, vars)) = lock(&VARS_CACHE).as_ref().and_then(|m| m.get(&path)) {
-        if *s == sig {
-            return Ok(vars.clone());
-        }
-    }
-    let raw = read_nofollow(&path)?;
-    let vars: VarStore = serde_json::from_slice(&raw).map_err(internal)?;
-    if sig.settled() {
-        cache_vars(path, sig, &vars);
-    }
-    Ok(vars)
-}
-
-fn cache_vars(path: PathBuf, sig: FileSig, vars: &VarStore) {
-    let mut guard = lock(&VARS_CACHE);
-    let map = guard.get_or_insert_with(HashMap::new);
-    if map.len() >= MAX_VARS_CACHE_FILES && !map.contains_key(&path) {
-        map.clear();
-    }
-    map.insert(path, (sig, vars.clone()));
-}
-
-pub(super) fn save_vars(dd: &Path, vars: &VarStore) -> Result<(), ApiError> {
-    let path = vars_path(dd);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(internal)?;
-    }
-    let raw = serde_json::to_vec(vars).map_err(internal)?;
-    if raw.len() > MAX_VARS_FILE_BYTES {
-        return Err(bad("variable store exceeds 1 MiB"));
-    }
-    crate::config::atomic_write_bytes(&path, &raw, 0o600).map_err(internal)?;
-    // The rename put a fresh inode in place, so the new signature is unambiguous.
-    match std::fs::metadata(&path) {
-        Ok(meta) => cache_vars(path, FileSig::of(&meta), vars),
-        Err(_) => {
-            if let Some(map) = lock(&VARS_CACHE).as_mut() {
-                map.remove(&path);
-            }
-        }
-    }
-    Ok(())
-}
-
-fn check_field_size(v: &Value) -> Result<(), ApiError> {
-    if serde_json::to_vec(v).map_err(internal)?.len() > MAX_VAR_FIELD_BYTES {
-        return Err(bad("variable value or userData exceeds 4 KiB"));
-    }
-    Ok(())
-}
-
-fn value_matches(ty: &str, v: &Value) -> bool {
-    match ty {
-        "number" => v.as_f64().is_some_and(f64::is_finite),
-        "string" => v.is_string(),
-        _ => false,
-    }
-}
-
-pub(super) fn mutate_vars(vars: &mut VarStore, op: &str, scope: &str, p: &Value) -> Result<(), ApiError> {
-    if op == "deleteVar" && p.get("all").and_then(Value::as_bool) == Some(true) {
-        vars.remove(scope);
-        return Ok(());
-    }
-    let id = str_param(p, "id")?;
-    if !valid_id(id) {
-        return Err(bad("Invalid params.id"));
-    }
-    match op {
-        "createVar" => {
-            let ty = str_param(p, "type")?;
-            if !matches!(ty, "number" | "string") {
-                return Err(bad("Invalid params.type"));
-            }
-            let value = match p.get("value") {
-                None | Some(Value::Null) => if ty == "number" { json!(0) } else { json!("") },
-                Some(v) if value_matches(ty, v) => v.clone(),
-                Some(_) => return Err(bad("Invalid params.value")),
-            };
-            if !vars.contains_key(scope) && vars.len() >= MAX_SCOPES {
-                return Err(bad("too many variable scopes"));
-            }
-            let s = vars.entry(scope.to_string()).or_default();
-            if !s.contains_key(id) && s.len() >= MAX_VARS_PER_SCOPE {
-                return Err(bad("too many variables"));
-            }
-            let user = p.get("userData").cloned().unwrap_or_else(|| json!({}));
-            check_field_size(&value)?;
-            check_field_size(&user)?;
-            s.insert(id.to_string(), json!({"type": ty, "value": value, "userData": user}));
-        }
-        "setVarConfig" => {
-            let user = p.get("userData").cloned().ok_or_else(|| bad("No change provided"))?;
-            check_field_size(&user)?;
-            let v = vars.get_mut(scope).and_then(|s| s.get_mut(id)).ok_or_else(|| bad("variable not found"))?;
-            v["userData"] = user;
-        }
-        "setVarValue" => {
-            let value = p.get("value").cloned().ok_or_else(|| bad("Invalid value type"))?;
-            check_field_size(&value)?;
-            let v = vars.get_mut(scope).and_then(|s| s.get_mut(id)).ok_or_else(|| bad("variable not found"))?;
-            let ty = v.get("type").and_then(Value::as_str).unwrap_or("").to_string();
-            if !value_matches(&ty, &value) {
-                return Err(bad("Invalid value type"));
-            }
-            v["value"] = value;
-        }
-        "deleteVar" => {
-            if let Some(s) = vars.get_mut(scope) {
-                s.remove(id);
-                if s.is_empty() {
-                    vars.remove(scope);
+        .await,
+        "kvRead" => {
+            let key = need_key(p)?;
+            blocking(move || {
+                store.hot_ensure_table(KV_TABLE).map_err(internal)?;
+                match store.hot_get(KV_TABLE, &key).map_err(internal)? {
+                    Some(raw) => Ok(kv_decode(&raw)),
+                    None => Err(internal("Key not found")),
                 }
-            }
+            })
+            .await
         }
-        _ => return Err(ApiError(RPC_METHOD_NOT_FOUND, op.to_string())),
+        "kvWrite" => {
+            let key = need_key(p)?;
+            let Some(value) = p.get("value").cloned() else {
+                return Err(bad("Invalid value"));
+            };
+            if js_len(&key) > KV_LIMIT {
+                return Err(bad("Key too long (>1000)"));
+            }
+            let text = geek::js::json_stringify(&value);
+            blocking(move || {
+                store.hot_ensure_table(KV_TABLE).map_err(internal)?;
+                // Official order: key length, key count (before the new key counts), value length.
+                if store.hot_dump(KV_TABLE).map_err(internal)?.len() > KV_LIMIT {
+                    return Err(bad("Too many keys (>1000)"));
+                }
+                if js_len(&text) > KV_LIMIT {
+                    return Err(bad("Value too long (>1000)"));
+                }
+                store.hot_set(KV_TABLE, &key, &text).map_err(internal)?;
+                Ok(json!({}))
+            })
+            .await
+        }
+        _ => {
+            let key = need_key(p)?;
+            blocking(move || {
+                store.hot_ensure_table(KV_TABLE).map_err(internal)?;
+                store.hot_delete_keys(KV_TABLE, &[key]).map_err(internal)?;
+                Ok(json!({}))
+            })
+            .await
+        }
     }
-    Ok(())
 }

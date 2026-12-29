@@ -1,23 +1,42 @@
 use super::central_link::*;
 use super::ecjpake::test_client::EcjpakeClient;
 use super::*;
+use crate::primary::geek::clock::{Clock, SystemClock};
+use crate::primary::geek::device::UnavailableDeviceIo;
+use crate::primary::geek::engine::{Engine, EngineParts};
+use crate::primary::geek::hotkv::HotKv;
+use crate::primary::geek::logger::RuleLogger;
+use crate::primary::geek::storage::Storage;
+use crate::primary::geek::GeekEngine;
 use crate::secondary::ROLE_SECONDARY;
 use crate::store::DeviceRecord;
 
 pub(super) struct Harness {
     pub(super) root: PathBuf,
     pub(super) port: u16,
+    #[allow(dead_code)]
     pub(super) bus: Arc<MipsBus>,
     pub(super) store: Arc<HubStore>,
     pub(super) role: Arc<HubRoleState>,
     pub(super) geek: Arc<GeekUiState>,
+    /// The engine serving this hub (`None` = geek engine off / not primary).
+    pub(super) engine: Option<Arc<GeekEngine>>,
     tok: CancellationToken,
     task: tokio::task::JoinHandle<()>,
 }
 
+/// Hub with the geek engine running over the same storage layout as production.
 pub(super) async fn start(tag: &str) -> Harness {
+    start_opts(tag, true, |_| {}).await
+}
+
+/// `engine = false` pins "autoLocal not running"; `seed` runs on the empty data dir before the
+/// engine starts (to plant files of the previous central link).
+pub(super) async fn start_opts(tag: &str, engine: bool, seed: impl FnOnce(&Path)) -> Harness {
     let root = std::env::temp_dir().join(format!("xh_geek_cl_{tag}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    seed(&root);
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     drop(l);
@@ -32,6 +51,24 @@ pub(super) async fn start(tag: &str) -> Harness {
     let link_hub = UniHomeLinkHub::new();
     let mesh_bus = MeshCommandBus::new();
     let geek = GeekUiState::new(&root);
+    let engine = if engine {
+        // Small log files so rotation (and `getLog` paging) is reachable with a few rule events.
+        let logger = RuleLogger::with_limits(&crate::primary::geek::runtime::log_dir(&root), 300, 5);
+        let e = GeekEngine::new(
+            Engine::new(EngineParts {
+                clock: SystemClock::shared() as Arc<dyn Clock>,
+                storage: Storage::for_data_dir(&root),
+                kv: Some(Arc::clone(&store) as Arc<dyn HotKv>),
+                logger,
+            }),
+            Arc::new(UnavailableDeviceIo),
+        );
+        e.startup(String::new()).await;
+        Some(e)
+    } else {
+        None
+    };
+    TEST_ENGINES.lock().unwrap().push((root.clone(), engine.clone()));
     let tok = CancellationToken::new();
     let task = tokio::spawn({
         let (c, b, s, r, g, t) = (cfg_rw, Arc::clone(&bus), Arc::clone(&store), Arc::clone(&role), Arc::clone(&geek), tok.clone());
@@ -40,11 +77,12 @@ pub(super) async fn start(tag: &str) -> Harness {
         }
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
-    Harness { root, port, bus, store, role, geek, tok, task }
+    Harness { root, port, bus, store, role, geek, engine, tok, task }
 }
 
 impl Harness {
     pub(super) async fn stop(self) {
+        TEST_ENGINES.lock().unwrap().retain(|(d, _)| *d != self.root);
         self.tok.cancel();
         let _ = self.task.await;
         let _ = std::fs::remove_dir_all(&self.root);
@@ -186,6 +224,18 @@ fn cipher_rejects_replay_and_tamper_and_compress_roundtrips() {
     assert_eq!(crate::primary::automation::decode_jsonz(&z).unwrap(), plain);
 }
 
+fn nop_node(id: &str, props: Value) -> Value {
+    json!({"id": id, "type": "nop", "props": props, "inputs": {}, "outputs": {}, "cfg": {"version": 1}})
+}
+
+fn gcfg(id: &str, enable: bool, name: &str) -> Value {
+    json!({"id": id, "enable": enable, "uiType": "test", "userData": {"name": name}})
+}
+
+fn code_of(r: &Value) -> (i64, String) {
+    (r["error"]["code"].as_i64().unwrap_or(0), r["error"]["message"].as_str().unwrap_or("").to_string())
+}
+
 #[tokio::test]
 async fn official_passcode_handshake_and_api_roundtrip() {
     let h = start("ok").await;
@@ -203,51 +253,282 @@ async fn official_passcode_handshake_and_api_roundtrip() {
         .unwrap();
     let mut s = handshake(h.port, &h.geek.passcode()).await.expect("handshake");
 
-    let devs = s.call("getDevList", json!({})).await;
-    let d = &devs["result"]["devList"]["lumi.1"];
+    let d = s.call("getDevList", json!({})).await["result"]["devList"]["lumi.1"].clone();
     assert_eq!(d["online"], true);
     assert_eq!(d["roomName"], "Living");
+    assert_eq!(d["roomId"], "r1");
     assert_eq!(d["name"], "Lamp");
-    for k in ["pushAvailable", "specV2Access"] {
-        assert!(d[k].is_boolean());
+    assert_eq!(d["specV2Access"], true);
+    assert_eq!(d["specV3Access"], false);
+    for k in ["pushAvailable", "online"] {
+        assert!(d[k].is_boolean(), "{k}");
+    }
+    for k in ["model", "modelName", "urn", "icon"] {
+        assert!(d[k].is_string(), "{k}");
     }
 
     assert_eq!(s.call("getGraphList", json!({})).await["result"], json!([]));
-    let mut reload = h.bus.subscribe("local/automation/reload");
-    let cfg = json!({"id": "g1", "enable": true, "userData": {"name": "测试"}});
-    let nodes = json!([{"id": "n1", "type": "deviceInput", "props": {}, "inputs": {}, "outputs": {}}]);
+    let cfg = gcfg("g1", true, "测试");
+    let nodes = json!([nop_node("n1", json!({}))]);
     let r = s.call("setGraph", json!({"id": "g1", "nodes": nodes, "cfg": cfg})).await;
     assert_eq!(r["result"], json!({}), "{r}");
-    assert!(reload.try_recv().is_ok(), "engine reload not requested");
     assert_eq!(s.call("getGraphList", json!({})).await["result"], json!([cfg]));
-    assert_eq!(s.call("getGraph", json!({"id": "g1"})).await["result"]["nodes"], nodes);
+    // getGraph returns the official `{id, nodes}` (no cfg).
+    assert_eq!(s.call("getGraph", json!({"id": "g1"})).await["result"], json!({"id": "g1", "nodes": nodes}));
     let dir = h.root.join("share/custom/autoLocal/graphs");
-    assert_eq!(crate::primary::automation::load_graphs_from_dir(&dir).len(), 1);
+    assert!(dir.join("g1.jsonz").is_file() && dir.join("g1.cfg").is_file(), "official layout: <id>.jsonz + <id>.cfg");
+    assert!(h.engine.as_ref().unwrap().with(|e| e.has_graph("g1")), "enabled graph runs in the engine");
 
-    let off = json!({"id": "g1", "enable": false, "userData": {"name": "测试"}});
+    let off = gcfg("g1", false, "测试");
     assert_eq!(s.call("changeGraphConfig", off.clone()).await["result"], json!({}));
     assert_eq!(s.call("getGraphList", json!({})).await["result"], json!([off]));
-    assert!(crate::primary::automation::load_graphs_from_dir(&dir).is_empty(), "disabled rule still loaded");
+    assert!(!h.engine.as_ref().unwrap().with(|e| e.has_graph("g1")), "disabled graph stopped");
 
-    assert!(s.call("setGraph", json!({"id": "../x", "nodes": [], "cfg": {"id": "../x", "enable": true}})).await["error"].is_object());
-    assert!(s.call("setGraph", json!({"id": "g2", "nodes": [], "cfg": {"id": "g3", "enable": true}})).await["error"].is_object());
-
-    let v = json!({"scope": "Rg1", "id": "v1", "type": "number", "value": 3, "userData": {"name": "计数"}});
-    assert_eq!(s.call("createVar", v).await["result"], json!({}));
-    assert_eq!(s.call("getVarScopeList", json!({})).await["result"]["scopes"], json!(["global", "Rg1"]));
-    assert_eq!(s.call("getVarList", json!({"scope": "Rg1"})).await["result"]["v1"]["value"], 3);
-    assert!(s.call("setVarValue", json!({"scope": "Rg1", "id": "v1", "value": "x"})).await["error"].is_object());
-    assert_eq!(s.call("setVarValue", json!({"scope": "Rg1", "id": "v1", "value": 9})).await["result"], json!({}));
-    assert_eq!(s.call("getVarValue", json!({"scope": "Rg1", "id": "v1"})).await["result"]["value"], 9);
-    assert_eq!(s.call("getVarConfig", json!({"scope": "Rg1", "id": "v1"})).await["result"]["type"], "number");
+    let v = json!({"scope": "global", "id": "v1", "type": "number", "value": 3, "userData": {"name": "计数"}});
+    assert_eq!(s.call("createVar", v).await["result"], json!({"result": true}));
+    assert_eq!(s.call("getVarScopeList", json!({})).await["result"], json!({"scopes": ["global"]}));
+    assert_eq!(s.call("getVarList", json!({"scope": "global"})).await["result"]["v1"]["value"], 3);
+    assert_eq!(code_of(&s.call("setVarValue", json!({"scope": "global", "id": "v1", "value": "x"})).await), (-10004, "Invalid value type".into()));
+    assert_eq!(s.call("setVarValue", json!({"scope": "global", "id": "v1", "value": 9})).await["result"], json!({"value": 9}));
+    assert_eq!(s.call("getVarValue", json!({"scope": "global", "id": "v1"})).await["result"], json!({"value": 9}));
+    assert_eq!(s.call("getVarConfig", json!({"scope": "global", "id": "v1"})).await["result"], json!({"type": "number", "userData": {"name": "计数"}}));
+    assert_eq!(s.call("setVarConfig", json!({"scope": "global", "id": "v1", "userData": {"name": "n2"}})).await["result"], json!({"result": true}));
+    assert_eq!(s.call("deleteVar", json!({"scope": "global", "id": "v1"})).await["result"], json!({"result": true}));
+    assert_eq!(s.call("getVarScopeList", json!({})).await["result"], json!({"scopes": []}));
 
     assert_eq!(s.call("deleteGraph", json!({"id": "g1"})).await["result"], json!({}));
     assert_eq!(s.call("getGraphList", json!({})).await["result"], json!([]));
-    assert_eq!(s.call("getVarScopeList", json!({})).await["result"]["scopes"], json!(["global"]));
-    assert_eq!(s.call("getLog", json!({"num": 0})).await["result"], "");
-    assert!(s.call("getBackupList", json!({"from": "fds"})).await["error"]["message"].is_string());
+    assert!(!dir.join("g1.jsonz").exists() && !dir.join("g1.cfg").exists());
+    let nv = s.call("getNodeVersion", json!({})).await["result"].clone();
+    assert_eq!((nv["version"].as_str(), nv["nodes"].as_array().map(Vec::len)), (Some("2.0.4"), Some(26)));
     assert_eq!(s.call("noSuchApi", json!({})).await["error"]["code"], -32601);
     h.stop().await;
+}
+
+#[tokio::test]
+async fn official_error_codes_and_wrapper_checks() {
+    let h = start("errs").await;
+    let mut s = handshake(h.port, &h.geek.passcode()).await.expect("handshake");
+    // autoWebConfig wrappers (-32602), before anything reaches the engine.
+    for m in ["getGraph", "setGraph", "deleteGraph", "changeGraphConfig", "getLog", "getVarScopeList", "getVarList", "createVar", "deleteVar", "setVarConfig", "getVarConfig", "setVarValue", "getVarValue", "kvRead", "kvWrite", "kvDelete", "log"] {
+        assert_eq!(code_of(&s.call(m, json!(null)).await), (-32602, "Invalid msg".into()), "{m}");
+    }
+    assert_eq!(code_of(&s.call("getGraph", json!({"id": "a/b"})).await), (-32602, "Invalid id".into()));
+    assert_eq!(code_of(&s.call("getGraph", json!({"id": 5})).await), (-32602, "Invalid id".into()));
+    assert_eq!(code_of(&s.call("deleteGraph", json!({})).await), (-32602, "Invalid id".into()));
+    assert_eq!(code_of(&s.call("getLog", json!({"num": "0"})).await), (-32602, "Invalid num".into()));
+    assert_eq!(code_of(&s.call("getLog", json!({})).await), (-32602, "Invalid num".into()));
+    // autoLocal validation (-10002 invalid params, -10004 plain errors) passes through unchanged.
+    assert_eq!(code_of(&s.call("setGraph", json!({"id": 1})).await), (-10002, "Invalid id".into()));
+    assert_eq!(code_of(&s.call("setGraph", json!({"id": "../x", "nodes": [], "cfg": gcfg("../x", true, "x")})).await), (-10002, "Invalid id".into()));
+    assert_eq!(code_of(&s.call("setGraph", json!({"id": "g2", "nodes": [], "cfg": gcfg("g3", true, "x")})).await), (-10002, "id and config do not match".into()));
+    assert_eq!(code_of(&s.call("setGraph", json!({"id": "g2", "nodes": [{"id": "x"}], "cfg": gcfg("g2", true, "x")})).await), (-10002, "Unsupported node:undefined".into()));
+    assert_eq!(code_of(&s.call("getGraph", json!({"id": "zz"})).await), (-10004, "Load file /data/share/custom/autoLocal/graphs/zz.jsonz error: -2".into()));
+    assert_eq!(code_of(&s.call("changeGraphConfig", json!({"id": "zz", "enable": true})).await).0, -10004);
+    assert_eq!(code_of(&s.call("changeGraphConfig", json!({"id": "zz"})).await), (-10002, "Invalid params".into()));
+    assert_eq!(code_of(&s.call("createVar", json!({"scope": "global"})).await), (-10004, "Invalid id".into()));
+    assert_eq!(code_of(&s.call("getVarValue", json!({"scope": "global", "id": "nope"})).await), (-10004, "Variable does not exist".into()));
+    assert_eq!(code_of(&s.call("getVarList", json!({"scope": "nope"})).await), (-10004, "Scope nope does not exist".into()));
+    assert!(!h.root.join("share/custom/autoLocal/graphs/g2.jsonz").exists(), "rejected graph left no file");
+    // Backups: same wrapper order as the official service, no FDS behind it.
+    assert_eq!(code_of(&s.call("getBackupList", json!({"from": "usb"})).await), (-32603, "Not supported from".into()));
+    assert_eq!(code_of(&s.call("getBackupList", json!({"from": "fds"})).await).0, -32603);
+    assert_eq!(code_of(&s.call("createBackup", json!({"from": "fds", "params": {}})).await), (-32602, "Invalid fileName".into()));
+    assert_eq!(code_of(&s.call("createBackup", json!({"from": "fds"})).await), (-32602, "Invalid params".into()));
+    assert_eq!(code_of(&s.call("loadBackup", json!({"from": "fds", "params": {"did": "1"}})).await), (-32602, "Invalid params item".into()));
+    assert_eq!(code_of(&s.call("getBackupProgress", json!({"from": "fds", "params": {"progress_id": "1"}})).await), (-32602, "Invalid params item".into()));
+    assert_eq!(code_of(&s.call("getBackupConfig", json!({})).await), (-32603, "Not supported from".into()));
+    let unavailable = code_of(&s.call("deleteBackup", json!({"from": "fds", "params": {"did": "d", "fileName": "f", "ts": "1"}})).await);
+    assert_eq!(unavailable.0, -32603);
+    assert!(unavailable.1.contains("not available"), "{unavailable:?}");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn graph_and_var_apis_report_not_ready_without_an_engine_and_write_nothing() {
+    let h = start_opts("noeng", false, |_| {}).await;
+    let mut s = handshake(h.port, &h.geek.passcode()).await.expect("handshake");
+    let ready = (-32603, "autoLocal service not ready".to_string());
+    let calls: [(&str, Value); 14] = [
+        ("getGraphList", json!({})),
+        ("getNodeVersion", json!({})),
+        ("getGraph", json!({"id": "g1"})),
+        ("setGraph", json!({"id": "g1", "nodes": [], "cfg": gcfg("g1", true, "x")})),
+        ("deleteGraph", json!({"id": "g1"})),
+        ("changeGraphConfig", gcfg("g1", false, "x")),
+        ("getLog", json!({"num": 0})),
+        ("getVarScopeList", json!({})),
+        ("getVarList", json!({"scope": "global"})),
+        ("createVar", json!({"scope": "global", "id": "v", "type": "number"})),
+        ("deleteVar", json!({"scope": "global", "id": "v"})),
+        ("setVarConfig", json!({"scope": "global", "id": "v", "userData": {}})),
+        ("getVarConfig", json!({"scope": "global", "id": "v"})),
+        ("setVarValue", json!({"scope": "global", "id": "v", "value": 1})),
+    ];
+    for (m, p) in calls {
+        assert_eq!(code_of(&s.call(m, p).await), ready, "{m}");
+    }
+    assert_eq!(code_of(&s.call("getVarValue", json!({"scope": "global", "id": "v"})).await), ready);
+    // Wrapper checks still come first; APIs that do not need the engine keep working.
+    assert_eq!(code_of(&s.call("getGraph", json!({"id": "a/b"})).await), (-32602, "Invalid id".into()));
+    assert!(s.call("getDevList", json!({})).await["result"]["devList"].is_object());
+    assert_eq!(s.call("kvList", json!({})).await["result"], json!([]));
+    assert!(!h.root.join("share/custom/autoLocal").exists(), "nothing written while the engine is off");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn ui_type_is_required_and_change_graph_config_replaces_cfg_wholesale() {
+    let h = start("cfg").await;
+    let mut s = handshake(h.port, &h.geek.passcode()).await.expect("handshake");
+    let mut no_ui = gcfg("g1", true, "a");
+    no_ui.as_object_mut().unwrap().remove("uiType");
+    let r = s.call("setGraph", json!({"id": "g1", "nodes": [], "cfg": no_ui})).await;
+    assert_eq!(code_of(&r), (-10002, "Invalid config.uiType".into()));
+    assert_eq!(code_of(&s.call("setGraph", json!({"id": "g1", "nodes": [], "cfg": {"id": "g1", "enable": true, "uiType": 3}})).await).1, "Invalid config.uiType");
+    assert_eq!(s.call("getGraphList", json!({})).await["result"], json!([]));
+
+    let cfg = json!({"id": "g1", "enable": true, "uiType": "test", "userData": {"name": "a", "note": "keep?"}, "extra": 1});
+    assert_eq!(s.call("setGraph", json!({"id": "g1", "nodes": [], "cfg": cfg})).await["result"], json!({}));
+    assert_eq!(s.call("getGraphList", json!({})).await["result"], json!([cfg]));
+    // Only `id` and `enable` are sent: nothing else of the old cfg survives, uiType included.
+    let bare = json!({"id": "g1", "enable": false});
+    assert_eq!(s.call("changeGraphConfig", bare.clone()).await["result"], json!({}));
+    assert_eq!(s.call("getGraphList", json!({})).await["result"], json!([bare]));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn get_log_pages_by_file_index() {
+    let h = start("log").await;
+    let mut s = handshake(h.port, &h.geek.passcode()).await.expect("handshake");
+    // Each enable/disable writes one `r` line; the harness rotates files at 300 bytes.
+    for i in 0..60 {
+        let id = format!("g{i}");
+        let r = s.call("setGraph", json!({"id": id, "nodes": [], "cfg": gcfg(&id, true, "x")})).await;
+        assert_eq!(r["result"], json!({}), "{r}");
+    }
+    let cur = s.call("getLog", json!({"num": 0})).await["result"].as_str().unwrap().to_string();
+    let older = s.call("getLog", json!({"num": 1})).await["result"].as_str().unwrap().to_string();
+    let oldest = s.call("getLog", json!({"num": 4})).await["result"].as_str().unwrap().to_string();
+    assert!(cur.contains("|r|g59|{\"enable\":true}\n"), "newest rule event is in file 0: {cur:?}");
+    assert!(!older.is_empty() && older != cur && !older.contains("|g59|"), "file 1 holds the previous chunk");
+    assert!(oldest.lines().all(|l| l.starts_with("3|") && l.contains("|r|g")), "raw rule lines only: {oldest:?}");
+    assert_eq!(s.call("getLog", json!({"num": 5})).await["result"], "", "max_num files are kept, the rest is empty");
+    assert_eq!(s.call("getLog", json!({"num": 99})).await["result"], "");
+    assert_eq!(s.call("getLog", json!({"num": -1})).await["result"], "");
+    assert_eq!(s.call("getLog", json!({"num": 1.5})).await["result"], "");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn kv_store_limits_and_front_end_apis() {
+    let h = start("kv").await;
+    let mut s = handshake(h.port, &h.geek.passcode()).await.expect("handshake");
+    assert_eq!(s.call("kvList", json!({})).await["result"], json!([]));
+    assert_eq!(code_of(&s.call("kvRead", json!({"key": "a"})).await), (-32603, "Key not found".into()));
+    assert_eq!(s.call("kvWrite", json!({"key": "a", "value": {"x": [1, "二"]}})).await["result"], json!({}));
+    assert_eq!(s.call("kvWrite", json!({"key": "b", "value": null})).await["result"], json!({}));
+    assert_eq!(s.call("kvRead", json!({"key": "a"})).await["result"], json!({"x": [1, "二"]}));
+    assert_eq!(s.call("kvRead", json!({"key": "b"})).await["result"], json!({}), "null result is `{{}}` on the wire");
+    assert_eq!(s.call("kvList", json!({})).await["result"], json!(["a", "b"]));
+    assert_eq!(s.call("kvDelete", json!({"key": "a"})).await["result"], json!({}));
+    assert_eq!(s.call("kvDelete", json!({"key": "a"})).await["result"], json!({}), "deleting a missing key is fine");
+    assert_eq!(s.call("kvList", json!({})).await["result"], json!(["b"]));
+    // Validation (-32602) and its order: key type, value present, key length, key count, value length.
+    assert_eq!(code_of(&s.call("kvRead", json!({"key": 1})).await), (-32602, "Invalid key".into()));
+    assert_eq!(code_of(&s.call("kvWrite", json!({"key": "k"})).await), (-32602, "Invalid value".into()));
+    assert_eq!(code_of(&s.call("kvWrite", json!({"key": "k".repeat(1001), "value": 1})).await), (-32602, "Key too long (>1000)".into()));
+    assert_eq!(s.call("kvWrite", json!({"key": "k".repeat(1000), "value": 1})).await["result"], json!({}));
+    assert_eq!(code_of(&s.call("kvWrite", json!({"key": "v", "value": "x".repeat(1000)})).await), (-32602, "Value too long (>1000)".into()), "JSON text is 1002 chars with quotes");
+    assert_eq!(s.call("kvWrite", json!({"key": "v", "value": "x".repeat(998)})).await["result"], json!({}), "exactly 1000 chars is allowed");
+    let rows: std::collections::BTreeMap<String, String> = (0..1000).map(|i| (format!("bulk{i}"), "1".to_string())).collect();
+    h.store.hot_replace_all("autoWebConfig_kvstore", &rows).unwrap();
+    assert_eq!(s.call("kvWrite", json!({"key": "n1", "value": 1})).await["result"], json!({}), "1000 keys: one more write passes");
+    assert_eq!(code_of(&s.call("kvWrite", json!({"key": "n2", "value": 1})).await), (-32602, "Too many keys (>1000)".into()));
+    assert_eq!(s.call("kvDelete", json!({"key": "n1"})).await["result"], json!({}));
+    // log / home location
+    assert_eq!(s.call("log", json!({"info": "x".repeat(4000)})).await["result"], json!({}));
+    assert_eq!(code_of(&s.call("log", json!({"info": 1})).await), (-32602, "Invalid key".into()));
+    assert_eq!(s.call("getHomeLocation", json!({})).await["result"], json!({}));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn dev_list_carries_icon_model_name_known_issue_and_spec_flags() {
+    let h = start("dev").await;
+    let base = DeviceRecord { roomid: "r".into(), room_name: "Room".into(), online: "0".into(), ..Default::default() };
+    h.store
+        .upsert_device(&DeviceRecord { did: "a".into(), dev_name: "A".into(), urn: "urn:miot-spec-v2:device:plug:0000A002:chuangmi-m3:1".into(), model: "chuangmi.plug.m3".into(), ..base.clone() })
+        .unwrap();
+    h.store
+        .upsert_device(&DeviceRecord { did: "b".into(), dev_name: "B".into(), urn: "urn:aiot-spec-v3:device:light:0000A001:x-y:1".into(), model: "x.y.z".into(), online: "true".into(), ..base.clone() })
+        .unwrap();
+    h.store.upsert_device(&DeviceRecord { did: "c".into(), dev_name: "C".into(), model: "no.urn".into(), ..base }).unwrap();
+    let db = rusqlite::Connection::open(h.root.join("share/custom/devInfo/devInfo.db")).unwrap();
+    db.execute("UPDATE device_v4 SET icon='https://i/a.png', model_name='智能插座' WHERE did='a'", []).unwrap();
+    drop(db);
+    let mut s = handshake(h.port, &h.geek.passcode()).await.expect("handshake");
+    let l = s.call("getDevList", json!({})).await["result"]["devList"].clone();
+    assert_eq!(l["a"]["icon"], "https://i/a.png");
+    assert_eq!(l["a"]["modelName"], "智能插座");
+    assert_eq!(l["a"]["knownIssue"], json!([{"code": 1, "info": "离线时功能异常"}]));
+    assert_eq!((l["a"]["online"].as_bool(), l["a"]["specV2Access"].as_bool(), l["a"]["specV3Access"].as_bool()), (Some(false), Some(true), Some(false)));
+    assert_eq!((l["b"]["online"].as_bool(), l["b"]["specV2Access"].as_bool(), l["b"]["specV3Access"].as_bool()), (Some(true), Some(false), Some(true)));
+    assert_eq!(l["b"]["modelName"], "x.y.z", "falls back to the model when the hub has no display name");
+    assert!(l["b"].get("knownIssue").is_none(), "knownIssue is omitted for models without one");
+    assert_eq!(l["b"]["icon"], "");
+    assert_eq!((l["c"]["specV2Access"].as_bool(), l["c"]["pushAvailable"].as_bool()), (Some(false), Some(true)), "devices without urn are listed but not usable");
+    h.stop().await;
+}
+
+/// Bytes the previous central link wrote: `u32le(len) || rawDEFLATE(json)`, no XXH3 trailer.
+fn legacy_jsonz(v: &Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    let plain = serde_json::to_vec(v).unwrap();
+    out.extend_from_slice(&(plain.len() as u32).to_le_bytes());
+    let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(&plain).unwrap();
+    out.extend_from_slice(&enc.finish().unwrap());
+    out
+}
+
+#[tokio::test]
+async fn previous_build_data_is_migrated_once_at_engine_start() {
+    let h = start_opts("migr", true, |root| {
+        let gd = root.join("share/custom/autoLocal/graphs");
+        std::fs::create_dir_all(&gd).unwrap();
+        let g = json!({"id": "old1", "nodes": [nop_node("n1", json!({}))], "cfg": {"id": "old1", "enable": true, "userData": {"name": "旧"}}});
+        std::fs::write(gd.join("old1.jsonz"), legacy_jsonz(&g)).unwrap();
+        let vars = json!({"global": {"c": {"type": "number", "value": 4, "userData": {"name": "c"}}}});
+        std::fs::write(root.join("share/custom/autoLocal/geek_vars.json"), serde_json::to_vec(&vars).unwrap()).unwrap();
+    })
+    .await;
+    let al = h.root.join("share/custom/autoLocal");
+    assert!(!al.join("geek_vars.json").exists(), "old variable store removed");
+    assert!(al.join("graphs/old1.cfg").is_file());
+    let mut s = handshake(h.port, &h.geek.passcode()).await.expect("handshake");
+    let list = s.call("getGraphList", json!({})).await["result"].clone();
+    assert_eq!(list[0]["id"], "old1");
+    assert_eq!(list[0]["userData"]["name"], "旧");
+    assert_eq!(list[0]["uiType"], "", "migrated cfg satisfies the official schema");
+    assert_eq!(s.call("getGraph", json!({"id": "old1"})).await["result"]["nodes"][0]["id"], "n1");
+    assert!(h.engine.as_ref().unwrap().with(|e| e.has_graph("old1")), "migrated enabled graph is running");
+    assert_eq!(s.call("getVarValue", json!({"scope": "global", "id": "c"})).await["result"], json!({"value": 4}));
+    assert_eq!(s.call("getVarConfig", json!({"scope": "global", "id": "c"})).await["result"]["userData"]["name"], "c");
+    h.stop().await;
+}
+
+#[test]
+fn dag_daemon_never_loads_the_geek_graph_directory_while_the_engine_is_on() {
+    let root = std::path::Path::new("/data");
+    let on = crate::primary::automation::dag_rule_dirs(root, true);
+    assert_eq!(on, vec![root.join("share/custom/automation/cloudGraphs")]);
+    let off = crate::primary::automation::dag_rule_dirs(root, false);
+    assert_eq!(off.len(), 2);
+    assert!(off[1].ends_with("share/custom/autoLocal/graphs"));
+    assert!(crate::config::FeatureFlags::default().geek_engine);
+    assert!(!crate::config::FeatureFlags::minimal().geek_engine);
 }
 
 #[tokio::test]
@@ -335,10 +616,10 @@ async fn large_graph_and_parallel_sessions_roundtrip() {
         .map(|i| {
             let mut blob = [0u8; 96];
             rng.fill_bytes(&mut blob);
-            json!({"id": format!("n{i}"), "type": "deviceInput", "props": {"blob": hex::encode(blob)}})
+            nop_node(&format!("n{i}"), json!({"blob": hex::encode(blob)}))
         })
         .collect();
-    let cfg = json!({"id": "big", "enable": true, "userData": {"name": "big"}});
+    let cfg = gcfg("big", true, "big");
     let r = a.call("setGraph", json!({"id": "big", "nodes": nodes, "cfg": cfg})).await;
     assert_eq!(r["result"], json!({}), "{}", r["error"]);
     let got = b.call("getGraph", json!({"id": "big"})).await;
@@ -346,177 +627,6 @@ async fn large_graph_and_parallel_sessions_roundtrip() {
     assert_eq!(got["result"]["nodes"][1499]["id"], "n1499");
     assert_eq!(a.call("getGraphList", json!({})).await["result"][0]["id"], "big");
     h.stop().await;
-}
-
-// ---------------------------------------------------------------------------
-// Graph cfg / vars cache
-// ---------------------------------------------------------------------------
-
-fn cache_test_dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("xh_geek_cache_{tag}_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
-
-fn graph_with_name(id: &str, name: &str) -> Value {
-    json!({"nodes": [], "cfg": {"id": id, "enable": true, "userData": {"name": name}}})
-}
-
-/// Wait until freshly written files count as "settled" (cacheable).
-fn settle() {
-    std::thread::sleep(Duration::from_millis(1100));
-}
-
-fn names(dir: &Path) -> Vec<String> {
-    list_graph_cfgs(dir)
-        .unwrap()
-        .iter()
-        .map(|c| c["userData"]["name"].as_str().unwrap_or_default().to_string())
-        .collect()
-}
-
-#[test]
-fn graph_cache_picks_up_external_edit_and_delete() {
-    let root = cache_test_dir("graphs");
-    let dir = graphs_dir(&root);
-    write_graph(&dir, "a", &graph_with_name("a", "first")).unwrap();
-    write_graph(&dir, "b", &graph_with_name("b", "other")).unwrap();
-    settle();
-    assert_eq!(names(&dir), ["first", "other"]);
-    assert_eq!(names(&dir), ["first", "other"], "second call is served from the cache");
-
-    // Proof of a cache hit: same inode, same mtime, same length but different bytes stays hidden.
-    let pb = dir.join("c.json");
-    let plain = serde_json::to_vec(&graph_with_name("c", "AAAA")).unwrap();
-    std::fs::write(&pb, &plain).unwrap();
-    let mtime = std::fs::metadata(&pb).unwrap().modified().unwrap() - Duration::from_secs(5);
-    let set_mtime = |t: std::time::SystemTime| std::fs::File::options().write(true).open(&pb).unwrap().set_modified(t).unwrap();
-    set_mtime(mtime);
-    assert_eq!(names(&dir), ["first", "other", "AAAA"]);
-    std::fs::write(&pb, serde_json::to_vec(&graph_with_name("c", "BBBB")).unwrap()).unwrap();
-    set_mtime(mtime);
-    assert_eq!(names(&dir)[2], "AAAA", "unchanged signature keeps the cached cfg");
-    // A real edit (new mtime, same length) is picked up.
-    set_mtime(mtime + Duration::from_secs(2));
-    assert_eq!(names(&dir)[2], "BBBB");
-    // A fresh same-length in-place edit within the mtime tick is never trusted from the cache.
-    std::fs::write(&pb, serde_json::to_vec(&graph_with_name("c", "CCCC")).unwrap()).unwrap();
-    assert_eq!(names(&dir)[2], "CCCC");
-    std::fs::write(&pb, serde_json::to_vec(&graph_with_name("c", "DDDD")).unwrap()).unwrap();
-    assert_eq!(names(&dir)[2], "DDDD");
-
-    // External edit of a compressed graph via the atomic write path.
-    write_graph(&dir, "a", &graph_with_name("a", "second-edit")).unwrap();
-    assert_eq!(names(&dir)[0], "second-edit");
-
-    // Deleted graphs vanish and their cache entries are dropped.
-    std::fs::remove_file(dir.join("a.jsonz")).unwrap();
-    std::fs::remove_file(&pb).unwrap();
-    assert_eq!(names(&dir), ["other"]);
-    assert_eq!(graph_cache_paths(&dir), [dir.join("b.jsonz")]);
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[test]
-fn graph_cache_is_bounded() {
-    let root = cache_test_dir("bound");
-    let dir = graphs_dir(&root);
-    std::fs::create_dir_all(&dir).unwrap();
-    for i in 0..(MAX_GRAPHS + 20) {
-        write_graph(&dir, &format!("g{i:04}"), &graph_with_name("x", "n")).unwrap();
-    }
-    settle();
-    assert_eq!(list_graph_cfgs(&dir).unwrap().len(), MAX_GRAPHS);
-    assert_eq!(list_graph_cfgs(&dir).unwrap().len(), MAX_GRAPHS);
-    let n = graph_cache_paths(&dir).len();
-    assert!(n <= MAX_GRAPHS, "cache holds {n} entries");
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-fn var_store(n: usize, tag: &str) -> VarStore {
-    let mut scope = serde_json::Map::new();
-    for i in 0..n {
-        scope.insert(format!("v{i}"), json!({"type": "string", "value": format!("{tag}-{i}"), "userData": {"name": format!("var {i}")}}));
-    }
-    let mut vs = VarStore::new();
-    vs.insert("global".into(), scope);
-    vs
-}
-
-#[test]
-fn vars_cache_follows_external_edits_and_saves() {
-    let root = cache_test_dir("vars");
-    assert!(load_vars(&root).unwrap().is_empty());
-    save_vars(&root, &var_store(3, "one")).unwrap();
-    assert_eq!(load_vars(&root).unwrap()["global"]["v1"]["value"], "one-1");
-    // save_vars primes the cache, so the first load right after a write already matches.
-    let path = vars_path(&root);
-    assert!(vars_cached(&path));
-
-    // External atomic replace and external in-place edit are both seen.
-    let ext = path.with_extension("tmp");
-    std::fs::write(&ext, serde_json::to_vec(&var_store(3, "two")).unwrap()).unwrap();
-    std::fs::rename(&ext, &path).unwrap();
-    assert_eq!(load_vars(&root).unwrap()["global"]["v1"]["value"], "two-1");
-    settle();
-    assert_eq!(load_vars(&root).unwrap()["global"]["v1"]["value"], "two-1");
-    std::fs::write(&path, serde_json::to_vec(&var_store(3, "six")).unwrap()).unwrap();
-    assert_eq!(load_vars(&root).unwrap()["global"]["v1"]["value"], "six-1");
-    save_vars(&root, &var_store(4, "sav")).unwrap();
-    assert_eq!(load_vars(&root).unwrap()["global"].len(), 4);
-
-    // Removal and corrupt content behave as before the cache.
-    std::fs::remove_file(&path).unwrap();
-    assert!(load_vars(&root).unwrap().is_empty());
-    std::fs::write(&path, b"{not json").unwrap();
-    assert!(load_vars(&root).is_err());
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[test]
-#[ignore = "benchmark; run with --release --ignored --nocapture"]
-fn bench_graph_list_and_vars_cache() {
-    let root = cache_test_dir("bench");
-    let dir = graphs_dir(&root);
-    let mut rng = crate::test_rng::XorShift64::new(11);
-    for i in 0..200 {
-        let nodes: Vec<Value> = (0..25)
-            .map(|n| {
-                let mut blob = [0u8; 96];
-                rng.fill_bytes(&mut blob);
-                json!({"id": format!("n{n}"), "props": {"blob": hex::encode(blob)}})
-            })
-            .collect();
-        let id = format!("g{i:03}");
-        write_graph(&dir, &id, &json!({"nodes": nodes, "cfg": {"id": id, "enable": true, "userData": {"name": id}}})).unwrap();
-    }
-    let size = std::fs::metadata(dir.join("g000.jsonz")).unwrap().len();
-    settle();
-    let t = std::time::Instant::now();
-    assert_eq!(list_graph_cfgs(&dir).unwrap().len(), 200);
-    eprintln!("graphs: first (cold) call {:.3} ms, file ~{size} B compressed", t.elapsed().as_secs_f64() * 1e3);
-    let t = std::time::Instant::now();
-    for _ in 0..50 {
-        assert_eq!(list_graph_cfgs(&dir).unwrap().len(), 200);
-    }
-    eprintln!("graphs: warm {:.3} ms/call over 50 calls", t.elapsed().as_secs_f64() * 1e3 / 50.0);
-
-    save_vars(&root, &var_store(500, "bench")).unwrap();
-    settle();
-    let raw = std::fs::read(vars_path(&root)).unwrap();
-    let t = std::time::Instant::now();
-    for _ in 0..100 {
-        let v: VarStore = serde_json::from_slice(&raw).unwrap();
-        assert_eq!(v["global"].len(), 500);
-    }
-    eprintln!("vars: uncached read+parse equivalent {:.4} ms/call over 100 calls", t.elapsed().as_secs_f64() * 1e3 / 100.0);
-    let t = std::time::Instant::now();
-    for _ in 0..100 {
-        assert_eq!(load_vars(&root).unwrap()["global"].len(), 500);
-    }
-    eprintln!("vars: warm {:.4} ms/call over 100 calls (500 vars)", t.elapsed().as_secs_f64() * 1e3 / 100.0);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 fn masked_frame(fin: bool, op: u8, payload: &[u8]) -> Vec<u8> {
@@ -588,25 +698,26 @@ async fn fragmented_large_setgraph_and_invalid_inputs() {
         .map(|i| {
             let mut blob = [0u8; 128];
             rng.fill_bytes(&mut blob);
-            json!({"id": format!("n{i}"), "type": "deviceInput", "props": {"blob": hex::encode(blob)}})
+            nop_node(&format!("n{i}"), json!({"blob": hex::encode(blob)}))
         })
         .collect();
-    let cfg = json!({"id": "fr", "enable": true, "userData": {"name": "fr"}});
+    let cfg = gcfg("fr", true, "fr");
     let r = s.call_fragmented("setGraph", json!({"id": "fr", "nodes": nodes, "cfg": cfg}), 3).await;
     assert_eq!(r["result"], json!({}), "{}", r["error"]);
     assert_eq!(s.call("getGraph", json!({"id": "fr"})).await["result"]["nodes"].as_array().map(Vec::len), Some(1200));
 
-    let bad = s.call("setGraph", json!({"id": "bad", "nodes": [1], "cfg": {"id": "bad", "enable": true}})).await;
-    assert!(bad["error"]["message"].as_str().unwrap().contains("Invalid nodes"), "{bad}");
-    let no_type = s.call("setGraph", json!({"id": "bad", "nodes": [{"id": "x"}], "cfg": {"id": "bad", "enable": true}})).await;
+    let bad = s.call("setGraph", json!({"id": "bad", "nodes": [1], "cfg": gcfg("bad", true, "x")})).await;
+    assert_eq!(bad["error"]["code"], -10002, "{bad}");
+    let no_type = s.call("setGraph", json!({"id": "bad", "nodes": [{"id": "x"}], "cfg": gcfg("bad", true, "x")})).await;
     assert!(no_type["error"].is_object());
     assert!(!h.root.join("share/custom/autoLocal/graphs/bad.jsonz").exists());
 
     let big = "x".repeat(5000);
-    let r = s.call("createVar", json!({"scope": "global", "id": "v1", "type": "string", "value": big})).await;
-    assert!(r["error"].is_object(), "oversized var value accepted");
-    let r = s.call("createVar", json!({"scope": "global", "id": "v1", "type": "string", "value": "ok", "userData": {"name": big}})).await;
-    assert!(r["error"].is_object(), "oversized userData accepted");
+    let r = s.call("createVar", json!({"scope": "global", "id": "v1", "type": "string", "value": "ok"})).await;
+    assert_eq!(r["result"], json!({"result": true}), "{r}");
+    let r = s.call("setVarValue", json!({"scope": "global", "id": "v1", "value": big})).await;
+    assert_eq!(code_of(&r), (-10004, "String too long (>512)".into()), "oversized var value accepted");
+    assert_eq!(s.call("getVarValue", json!({"scope": "global", "id": "v1"})).await["result"], json!({"value": "ok"}));
     h.stop().await;
 }
 

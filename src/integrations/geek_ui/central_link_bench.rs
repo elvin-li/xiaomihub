@@ -115,9 +115,9 @@ async fn seed_graphs(s: &mut Session, n: usize) {
     for i in 0..n {
         let id = format!("g{i}");
         let nodes: Vec<Value> = (0..8)
-            .map(|k| json!({"id": format!("n{k}"), "type": "deviceInput", "props": {"did": format!("lumi.{k}"), "siid": 2, "piid": 1}}))
+            .map(|k| json!({"id": format!("n{k}"), "type": "nop", "props": {"did": format!("lumi.{k}")}, "inputs": {}, "outputs": {}, "cfg": {"version": 1}}))
             .collect();
-        let cfg = json!({"id": id, "enable": true, "userData": {"name": format!("rule {i}")}});
+        let cfg = json!({"id": id, "enable": true, "uiType": "test", "userData": {"name": format!("rule {i}")}});
         let r = s.call("setGraph", json!({"id": id, "nodes": nodes, "cfg": cfg})).await;
         assert_eq!(r["result"], json!({}), "{r}");
     }
@@ -126,7 +126,7 @@ async fn seed_graphs(s: &mut Session, n: usize) {
 async fn seed_vars(s: &mut Session, n: usize) {
     for i in 0..n {
         let r = s.call("createVar", json!({"scope": "global", "id": format!("v{i}"), "type": "number", "value": i})).await;
-        assert_eq!(r["result"], json!({}), "{r}");
+        assert_eq!(r["result"], json!({"result": true}), "{r}");
     }
 }
 

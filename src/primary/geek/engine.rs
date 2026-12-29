@@ -309,6 +309,7 @@ impl Engine {
     pub fn startup(&mut self, home_id: &str) {
         self.storage.reconcile_home_id(home_id);
         self.vars.load();
+        self.migrate_legacy();
         let backups = self.pull_backups();
         self.storage.ensure_graph_dir();
         let mut files = self.storage.ls_graph_files(".jsonz").unwrap_or_default();

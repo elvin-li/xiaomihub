@@ -11,6 +11,7 @@
 //! | `graph` | a running graph (nodes in array order) |
 //! | `engine` | synchronous core: construction, delivery, timers, backups, startup |
 //! | `api` | `setGraph`/`getGraph`/… and variable APIs with official errors |
+//! | `migrate` | one-time import of the previous central link's graphs and `geek_vars.json` |
 //! | `runtime` | async wrapper, timer driver, primary-only bus daemon |
 //! | `holiday`, `sun` | holiday table (`isInHoliday`), sunrise/sunset (SunCalc) |
 //! | `storage`, `logger`, `vardb`, `hotkv`, `params`, `timers`, `clock`, `device` | services |
@@ -30,6 +31,7 @@ pub mod hotkv;
 pub mod js;
 pub mod jsonz;
 pub mod logger;
+pub mod migrate;
 pub mod node;
 pub mod nodes;
 pub mod params;

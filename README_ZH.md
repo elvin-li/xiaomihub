@@ -198,6 +198,7 @@ docker run -d \
 | `secondary` | `true` | 备中枢 mTLS（`:18883`）、`hotDataSync v3.4`、`fileSync`（`:18873`）接收 |
 | `primary_failover` | `true` | 惰性升主中枢（备机态零任务，升主或离线独立模式时拉起） |
 | `primary_automation` | `true` | 原生 11 节点 `.jsonz` DAG 自动化引擎 |
+| `geek_engine` | `true` | 原生极客版图引擎（26 种节点，官方 `autoLocal` API）。接管 `autoLocal/graphs`；开启时上面的 DAG 引擎只加载 `cloudGraphs` |
 | `ble_gateway` | `true` | MiBeacon `0xFE95` v2–v5 AES-128-CCM 被动解密网关 |
 | `ble_mesh` | `false` | BLE Mesh 1.0/2.0 GATT Proxy（`0x1828`）、`0x038F` 与 SIG HSL、RDT 配网 |
 | `esphome_proxies` | `true` | 最多 16 台 ESPHome Bluetooth Proxy（`:6053`）节点池 |
