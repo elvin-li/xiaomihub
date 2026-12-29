@@ -4,6 +4,12 @@ Release history for **XiaomiHub Native (`native` default branch, single-binary R
 
 **XiaomiHub Native（`native` 默认主分支，单文件 Rust 原生版）**更新日志。
 
+## 0.9.29 - 2026-12-30
+
+- **LAN Wi-Fi devices as Geek triggers**: a primary-only poller reads the properties loaded rules listen to (batched `get_properties`, 10 s ± 20 %, up to 16 devices, `XH_LAN_POLL_SECS` / `XH_LAN_POLL_MAX_DEVICES`) and publishes a notify only on change; offline backoff up to 300 s; legacy non-MIoT devices skipped. The official central uses `miIO.sub` push instead; native does not subscribe so it never competes with the production hub.
+- **miIO fixes**: `unknown_method` replies are errors (`-32601`), and request ids no longer restart at 1 (a real Roborock dropped repeated ids after a restart).
+- **局域网 Wi-Fi 设备可作触发**：只读轮询规则用到的属性，变化才上报；修复 miIO 未知方法被当成功、重启后请求编号重复。
+
 ## 0.9.28 - 2026-12-30
 
 - **Native Geek UI automation engine (`src/primary/geek/`)**: clean-room reimplementation of the official `autoLocal` engine with all 26 node types, official storage (`autoLocal/graphs/<id>.jsonz` + `<id>.cfg`, JSONZ with XXH3 trailer), v3 rule log, variables, holidays (cloud sync via `_sync.get_weekday_info`), sunrise/sunset and calculator. Runs on the primary only; `features.geek_engine` defaults on and the old DAG engine then loads `cloudGraphs` only. Official engine bugs are fixed rather than copied (holiday table gaps, varChange restore, timers survive restart, validate before write, events without arguments, statusLast, counter cap, loop interval, number clamping).

@@ -60,6 +60,12 @@ impl ParameterManager {
         self.params.iter().any(|(p, _)| p == param)
     }
 
+    /// `(did, siid, piid)` of every device property somebody listens to (events and variables
+    /// are left out).
+    pub fn property_keys(&self) -> Vec<(String, u32, u32)> {
+        self.params.iter().filter_map(|(p, _)| parse_property_id(p)).collect()
+    }
+
     /// Number of distinct parameters.
     pub fn len(&self) -> usize {
         self.params.len()
@@ -69,6 +75,15 @@ impl ParameterManager {
     pub fn is_empty(&self) -> bool {
         self.params.is_empty()
     }
+}
+
+/// `(did, siid, piid)` of a `<did>-<siid>-<piid>` property parameter id.
+fn parse_property_id(id: &str) -> Option<(String, u32, u32)> {
+    let mut it = id.rsplitn(3, '-');
+    let piid = it.next()?.parse().ok()?;
+    let siid = it.next()?.parse().ok()?;
+    let did = it.next().filter(|d| !d.is_empty())?;
+    Some((did.to_string(), siid, piid))
 }
 
 #[cfg(test)]
@@ -88,6 +103,10 @@ mod tests {
         );
         p.delete_listener("g1");
         assert_eq!(p.listeners("d-2-1"), vec![("g2".into(), "b".into())]);
+        p.add_listener("d-3-1-e", "g2", "e");
+        p.add_listener("[var][global][x]", "g2", "v");
+        p.add_listener("blt.3.x-y-5-12", "g2", "w");
+        assert_eq!(p.property_keys(), vec![("d".into(), 2, 1), ("blt.3.x-y".into(), 5, 12)]);
         p.delete_listener("g2");
         assert!(!p.has("d-2-1"));
         assert!(p.is_empty());

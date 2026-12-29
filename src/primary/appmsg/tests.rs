@@ -602,3 +602,316 @@ async fn geek_device_get_reads_through_the_lan_route() {
     assert!(log.contains(&"|i|g|g|25".to_string()), "{log:?}");
     assert_eq!(lan.calls()[0].1, "get_properties");
 }
+
+// ---------------------------------------------------------------------- unknown_method
+
+#[tokio::test(flavor = "current_thread")]
+async fn legacy_unknown_method_results_are_method_not_found_errors() {
+    use super::miio::{is_unknown_method, CODE_METHOD_NOT_FOUND};
+    assert!(is_unknown_method(&json!("unknown_method")));
+    assert!(is_unknown_method(&json!(["unknown_method"])));
+    assert!(!is_unknown_method(&json!(["ok"])));
+    assert!(!is_unknown_method(&json!([{"code": 0}])));
+    let (port, dev) = fake_miio_device(TOKEN, |req| match req["method"].as_str()? {
+        "get_properties" => Some(json!({"result": "unknown_method"})),
+        "set_properties" => Some(json!({"result": ["unknown_method"]})),
+        "get_status" => Some(json!({"result": [{"state": 8}]})),
+        _ => None,
+    })
+    .await;
+    let lan = MiioLan::with_port(port);
+    let t = Duration::from_secs(3);
+    let e = lan.call(target(TOKEN), "get_properties", json!([{"did":"v","siid":2,"piid":1}]), t).await.unwrap_err();
+    assert_eq!((e.code, e.message.as_deref()), (CODE_METHOD_NOT_FOUND, Some("unknown_method")));
+    let e = lan.call(target(TOKEN), "set_properties", json!([]), t).await.unwrap_err();
+    assert_eq!(e.code, CODE_METHOD_NOT_FOUND);
+    assert_eq!(lan.call(target(TOKEN), "get_status", json!([]), t).await.unwrap(), json!([{"state": 8}]));
+    // Through the router it is a per-property device code, never a success.
+    let dir = FakeDir::with(&[("vac", "0", "127.0.0.1", TOKEN)]);
+    let r = AppMsgRouter::new(MeshCommandBus::new(), UniHomeLinkHub::new(), Some(dir), lan);
+    let reply = rpc(&r, req("vac", "get_properties", json!([{"did":"vac","siid":2,"piid":1}]))).await;
+    assert_eq!(reply["result"][0]["code"], CODE_METHOD_NOT_FOUND, "{reply}");
+    dev.abort();
+}
+
+// ---------------------------------------------------------------------- LAN poller
+
+mod poller {
+    use super::super::miio::CODE_METHOD_NOT_FOUND;
+    use super::super::poll::{run_lan_poller, LanPoller, PollConfig, TOPIC_NOTIFY_PREFIX};
+    use super::*;
+    use tokio::time::Instant as TInstant;
+
+    fn cfg() -> PollConfig {
+        PollConfig { timeout: Duration::from_millis(500), ..PollConfig::default() }
+    }
+
+    fn keys(k: &[(&str, u32, u32)]) -> Vec<PropKey> {
+        k.iter().map(|(d, s, p)| (d.to_string(), *s, *p)).collect()
+    }
+
+    fn val(v: Value) -> Result<Value, NodeError> {
+        Ok(json!([{"did":"wifi1","siid":2,"piid":1,"code":0,"value": v}]))
+    }
+
+    /// Long enough that any jittered period (interval ± 20 %) has passed.
+    fn later(t: TInstant, n: u32) -> TInstant {
+        t + Duration::from_secs(13) * n
+    }
+
+    #[test]
+    fn config_defaults_and_env_overrides() {
+        let d = PollConfig::default();
+        assert_eq!((d.interval, d.max_devices, d.jitter_pct), (Duration::from_secs(10), 16, 20));
+        assert_eq!(PollConfig::from_vars(None, None), Some(d.clone()));
+        assert_eq!(PollConfig::from_vars(Some("0"), None), None, "0 turns polling off");
+        assert_eq!(PollConfig::from_vars(Some("1"), Some("0")).unwrap().interval, Duration::from_secs(2));
+        assert_eq!(PollConfig::from_vars(Some("30"), Some("4")).unwrap().max_devices, 4);
+        assert_eq!(PollConfig::from_vars(Some("x"), Some("9999")).unwrap().max_devices, 256);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn first_read_is_a_baseline_and_only_changes_are_published() {
+        let lan = FakeLan::new(val(json!(20)));
+        let mut p = LanPoller::new(router(MeshCommandBus::new(), UniHomeLinkHub::new(), dir(), lan.clone()), cfg());
+        let k = keys(&[("wifi1", 2, 1)]);
+        let t0 = TInstant::now();
+        assert!(p.poll_due(&k, t0).await.is_empty(), "baseline");
+        assert_eq!(lan.calls()[0].1, "get_properties");
+        assert_eq!(lan.calls()[0].2, json!([{"did":"wifi1","siid":2,"piid":1}]));
+        // Not due yet: no device traffic.
+        assert!(p.poll_due(&k, t0 + Duration::from_secs(1)).await.is_empty());
+        assert_eq!(lan.calls().len(), 1);
+        // Unchanged value: read, nothing published.
+        assert!(p.poll_due(&k, later(t0, 1)).await.is_empty());
+        assert_eq!(lan.calls().len(), 2);
+        // Changed: the official notify payload.
+        lan.set_reply(val(json!(25)));
+        let out = p.poll_due(&k, later(t0, 2)).await;
+        assert_eq!(out, vec![json!({"did":"wifi1","siid":2,"piid":1,"value":25,"type":"property","origin":"lanPoll"})]);
+        // A per-property failure keeps the last value and publishes nothing.
+        lan.set_reply(Ok(json!([{"did":"wifi1","siid":2,"piid":1,"code":-704_030_013}])));
+        assert!(p.poll_due(&k, later(t0, 3)).await.is_empty());
+        lan.set_reply(val(json!(25)));
+        assert!(p.poll_due(&k, later(t0, 4)).await.is_empty(), "same value as before the failed read");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn properties_of_one_device_are_read_in_one_batch() {
+        let lan = FakeLan::new(Ok(json!([
+            {"did":"wifi1","siid":2,"piid":1,"code":0,"value":true},
+            {"did":"wifi1","siid":3,"piid":4,"code":0,"value":7},
+        ])));
+        let mut p = LanPoller::new(router(MeshCommandBus::new(), UniHomeLinkHub::new(), dir(), lan.clone()), cfg());
+        let k = keys(&[("wifi1", 3, 4), ("wifi1", 2, 1), ("wifi1", 2, 1)]);
+        p.poll_due(&k, TInstant::now()).await;
+        let calls = lan.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].2, json!([{"did":"wifi1","siid":2,"piid":1},{"did":"wifi1","siid":3,"piid":4}]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn offline_devices_back_off_and_recover() {
+        let lan = FakeLan::new(Err(NodeError::with_code(CODE_OFFLINE, "offline")));
+        let mut p = LanPoller::new(router(MeshCommandBus::new(), UniHomeLinkHub::new(), dir(), lan.clone()), cfg());
+        let k = keys(&[("wifi1", 2, 1)]);
+        let t0 = TInstant::now();
+        p.poll_due(&k, t0).await;
+        // 1st failure: 20 s ± 20 %, so 13 s later it is still backed off.
+        let due1 = p.next_due().unwrap() - t0;
+        assert!(due1 >= Duration::from_secs(16) && due1 <= Duration::from_secs(24), "{due1:?}");
+        p.poll_due(&k, later(t0, 1)).await;
+        assert_eq!(lan.calls().len(), 1);
+        // 2nd and later failures double the wait, capped by max_backoff.
+        let mut now = t0 + due1;
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            p.poll_due(&k, now).await;
+            let next = p.next_due().unwrap();
+            waits.push((next - now).as_secs());
+            now = next;
+        }
+        assert_eq!(lan.calls().len(), 9, "one read per due time");
+        assert!((32..=48).contains(&waits[0]), "2nd failure: 40 s ± 20 %: {waits:?}");
+        assert!((64..=96).contains(&waits[1]), "3rd failure: 80 s ± 20 %: {waits:?}");
+        assert!(waits[4..].iter().all(|w| (240..=360).contains(w)), "capped at 300 s ± 20 %: {waits:?}");
+        // Back online: normal period again, and the first value is a fresh baseline.
+        lan.set_reply(val(json!(1)));
+        let t = p.next_due().unwrap();
+        assert!(p.poll_due(&k, t).await.is_empty());
+        let w = p.next_due().unwrap() - t;
+        assert!(w <= Duration::from_secs(12), "{w:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn legacy_devices_are_skipped_until_recheck() {
+        let lan = FakeLan::new(Err(NodeError::with_code(CODE_METHOD_NOT_FOUND, "unknown_method")));
+        let c = cfg();
+        let mut p = LanPoller::new(router(MeshCommandBus::new(), UniHomeLinkHub::new(), dir(), lan.clone()), c.clone());
+        let k = keys(&[("wifi1", 2, 1)]);
+        let t0 = TInstant::now();
+        p.poll_due(&k, t0).await;
+        for n in 1..10 {
+            p.poll_due(&k, later(t0, n)).await;
+        }
+        assert_eq!(lan.calls().len(), 1, "a legacy device is not read every period");
+        assert_eq!(p.next_due().unwrap(), t0 + c.recheck);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn only_lan_routed_listened_devices_are_polled() {
+        let (mesh, _task) = mesh_with_responder(Ok(()));
+        let lan = FakeLan::new(val(json!(1)));
+        let mut p = LanPoller::new(router(mesh, UniHomeLinkHub::new(), dir(), lan.clone()), cfg());
+        let t0 = TInstant::now();
+        // Nobody listens: nothing tracked, no traffic.
+        assert!(p.poll_due(&[], t0).await.is_empty());
+        assert_eq!((p.tracked(), p.next_due()), (0, None));
+        // Mesh, unknown, token-less and public-IP devices are never read over miIO.
+        let k = keys(&[("mesh1", 2, 1), ("no-record", 2, 1), ("notoken", 2, 1), ("public", 2, 1), ("zb1", 2, 1)]);
+        p.poll_due(&k, t0).await;
+        p.poll_due(&k, later(t0, 5)).await;
+        assert!(lan.calls().is_empty());
+        // The listener goes away: its state is dropped.
+        p.poll_due(&[], later(t0, 6)).await;
+        assert_eq!(p.tracked(), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn device_count_is_capped() {
+        let lan = FakeLan::new(Ok(json!([])));
+        let c = PollConfig { max_devices: 2, ..cfg() };
+        let mut p = LanPoller::new(router(MeshCommandBus::new(), UniHomeLinkHub::new(), dir(), lan.clone()), c);
+        let k = keys(&[("wire2", 2, 1), ("wifi1", 2, 1), ("wire1", 2, 1), ("wifi2", 2, 1)]);
+        p.poll_due(&k, TInstant::now()).await;
+        let mut ips: Vec<_> = lan.calls().into_iter().map(|c| c.0).collect();
+        ips.sort();
+        assert_eq!(ips, ["10.0.0.5", "192.168.1.20"], "the first two dids in order: wifi1, wifi2");
+    }
+
+    /// Real miIO on loopback -> poller -> bus -> engine: a `deviceInput` fires on a change only.
+    #[tokio::test(flavor = "current_thread")]
+    async fn polled_change_fires_a_geek_device_input() {
+        let value = Arc::new(Mutex::new(json!(false)));
+        let v2 = Arc::clone(&value);
+        let (port, dev) = fake_miio_device(TOKEN, move |req| match req["method"].as_str()? {
+            "get_properties" => {
+                let p = &req["params"][0];
+                Some(json!({"result":[{"did":p["did"],"siid":p["siid"],"piid":p["piid"],"code":0,"value": *v2.lock().unwrap()}]}))
+            }
+            _ => None,
+        })
+        .await;
+        let dir = FakeDir::with(&[("plug", "0", "127.0.0.1", TOKEN)]);
+        let r = AppMsgRouter::new(MeshCommandBus::new(), UniHomeLinkHub::new(), Some(dir), MiioLan::with_port(port));
+        let mut h = Harness::new();
+        let graph = json!({"id": "g", "nodes": [
+            node("d", "deviceInput", json!({"did":"plug","siid":2,"piid":1,"dtype":"boolean","operator":"=","v1":true}), json!({}), json!({"output": ["o.trigger"]})),
+            node("o", "deviceOutput", json!({"did":"lamp","siid":2,"piid":1,"value":true}), json!({"trigger": null}), json!({"output": []})),
+        ]});
+        h.engine.add_graph(&graph, None).unwrap();
+        h.take_log();
+        let listened = h.engine.params().property_keys();
+        assert_eq!(listened, vec![("plug".to_string(), 2, 1)]);
+        let mut p = LanPoller::new(r, cfg());
+        let t0 = TInstant::now();
+        assert!(p.poll_due(&listened, t0).await.is_empty(), "baseline");
+        assert!(p.poll_due(&listened, later(t0, 1)).await.is_empty(), "unchanged");
+        *value.lock().unwrap() = json!(true);
+        let out = p.poll_due(&listened, later(t0, 2)).await;
+        assert_eq!(out.len(), 1);
+        assert!(h.engine.on_device_notification(&out[0]));
+        let log = h.log_lines();
+        assert!(log.iter().any(|l| l.starts_with("|l|g|d.output|o.trigger")), "{log:?}");
+        assert_eq!(h.engine.take_device_requests().len(), 1, "the triggered deviceOutput runs");
+        dev.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_publishes_changes_on_the_notify_topic_and_honours_the_fence() {
+        let bus = Arc::new(MipsBus::new());
+        let mut rx = bus.subscribe(format!("{TOPIC_NOTIFY_PREFIX}#"));
+        let lan = FakeLan::new(val(json!(1)));
+        let r = router(MeshCommandBus::new(), UniHomeLinkHub::new(), dir(), lan.clone());
+        let c = PollConfig { interval: Duration::from_millis(60), jitter_pct: 0, idle: Duration::from_millis(20), ..cfg() };
+        let role = Arc::new(HubRoleState::new(ROLE_PRIMARY));
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_lan_poller(
+            r.clone(),
+            Arc::clone(&bus),
+            || vec![("wifi1".to_string(), 2, 1)],
+            Some((Arc::clone(&role), role.epoch())),
+            c.clone(),
+            cancel.clone(),
+        ));
+        for _ in 0..100 {
+            if !lan.calls().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        lan.set_reply(val(json!(2)));
+        let msg = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.expect("published").unwrap();
+        assert_eq!(&*msg.topic, "local/appMsg/notify/iot/wifi1");
+        let v: Value = serde_json::from_slice(&msg.payload).unwrap();
+        assert_eq!((v["value"].clone(), v["type"].clone()), (json!(2), json!("property")));
+        // Losing the role stops polling.
+        role.set(crate::secondary::ROLE_SECONDARY);
+        tokio::time::timeout(Duration::from_secs(3), task).await.expect("poller ends").unwrap();
+        let n = lan.calls().len();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(lan.calls().len(), n);
+        // Outside the fence it never starts.
+        let task = tokio::spawn(run_lan_poller(
+            r,
+            Arc::clone(&bus),
+            || vec![("wifi1".to_string(), 2, 1)],
+            Some((Arc::clone(&role), role.epoch())),
+            c,
+            cancel.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(3), task).await.expect("returns at once").unwrap();
+        assert_eq!(lan.calls().len(), n);
+    }
+}
+
+/// Read-only check against one real legacy miIO device. Run by hand with `XH_REAL_MIIO_IP` and
+/// `XH_REAL_MIIO_TOKEN` set; only `miIO.info`, `get_status` and `get_properties` are sent, and
+/// the token is never printed.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "talks to a real device on the LAN"]
+async fn real_device_read_only_probe() {
+    use super::miio::CODE_METHOD_NOT_FOUND;
+    use super::poll::{LanPoller, PollConfig};
+    let (Ok(ip), Ok(token)) = (std::env::var("XH_REAL_MIIO_IP"), std::env::var("XH_REAL_MIIO_TOKEN")) else {
+        panic!("set XH_REAL_MIIO_IP and XH_REAL_MIIO_TOKEN");
+    };
+    let t = parse_target(ip.trim_matches('"'), token.trim_matches('"')).expect("LAN ip + 32 hex token");
+    let lan = MiioLan::new();
+    let to = Duration::from_secs(5);
+    let info = lan.call(t.clone(), "miIO.info", json!([]), to).await;
+    match &info {
+        Ok(v) => println!("miIO.info: model={} fw_ver={} hw_ver={}", v["model"], v["fw_ver"], v["hw_ver"]),
+        Err(e) => println!("miIO.info: error {} {:?}", e.code, e.message),
+    }
+    let status = lan.call(t.clone(), "get_status", json!([]), to).await;
+    match &status {
+        Ok(v) => {
+            let s = &v[0];
+            println!("get_status: state={} battery={} fan_power={} in_cleaning={}", s["state"], s["battery"], s["fan_power"], s["in_cleaning"]);
+        }
+        Err(e) => println!("get_status: error {} {:?}", e.code, e.message),
+    }
+    let props = lan.call(t.clone(), "get_properties", json!([{"did":"real","siid":2,"piid":1}]), to).await;
+    println!("get_properties: {:?}", props.as_ref().map_err(|e| (e.code, e.message.clone())));
+    assert_eq!(props.unwrap_err().code, CODE_METHOD_NOT_FOUND, "legacy firmware: unknown_method -> error");
+    // The poller classifies it as legacy and stops reading it every period.
+    let dir = FakeDir::with(&[("real", "0", ip.trim_matches('"'), token.trim_matches('"'))]);
+    let r = AppMsgRouter::new(MeshCommandBus::new(), UniHomeLinkHub::new(), Some(dir), lan);
+    let mut p = LanPoller::new(r, PollConfig::default());
+    let now = tokio::time::Instant::now();
+    assert!(p.poll_due(&[("real".into(), 2, 1)], now).await.is_empty());
+    let wait = p.next_due().unwrap() - now;
+    println!("poller: next read of the legacy device in {} s", wait.as_secs());
+    assert_eq!(wait, PollConfig::default().recheck);
+}
