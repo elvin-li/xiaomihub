@@ -3,8 +3,8 @@
 //! The official central learns LAN device changes by push: its `lan_service` subscribes each
 //! device with the miIO `miIO.sub` command and the device then sends `properties_changed` /
 //! `event_occured` to the central over UDP (see `WIFI_REPORTS.md` next to this file). The native
-//! hub does not subscribe: a subscription changes device state and would compete with the
-//! production central that already holds it. So this module polls instead:
+//! hub subscribes only when no other central holds a device (`lansub.rs`); otherwise, and for the
+//! first minutes of a primary term, this module polls:
 //!
 //! * the property set comes from the listeners of the loaded graphs (`(did, siid, piid)`),
 //!   re-read every [`PollConfig::idle`]; with no listener nothing is polled;
@@ -23,6 +23,7 @@
 //! The poller runs inside the primary geek engine daemon, so it has the same role/epoch fence and
 //! ends with it; it also re-checks the fence before every round.
 
+use super::lansub::LanPushState;
 use super::miio::{LanTarget, CODE_METHOD_NOT_FOUND};
 use super::{is_fenced_primary, AppMsgRouter, PropKey, MAX_BATCH};
 use crate::bus::MipsBus;
@@ -59,12 +60,16 @@ pub struct PollConfig {
     pub not_lan_recheck: Duration,
     /// Longest sleep between two rounds (also how fast a new listener is picked up).
     pub idle: Duration,
+    /// Read period of a device that pushes its state (a watchdog for missed pushes).
+    pub watchdog: Duration,
+    /// First back-off after a failed read (doubles per failure up to `max_backoff`).
+    pub backoff_base: Duration,
 }
 
 impl Default for PollConfig {
     fn default() -> Self {
         Self {
-            interval: Duration::from_secs(10),
+            interval: Duration::from_secs(2),
             jitter_pct: 20,
             max_devices: 16,
             timeout: Duration::from_secs(3),
@@ -72,6 +77,8 @@ impl Default for PollConfig {
             recheck: Duration::from_secs(1800),
             not_lan_recheck: Duration::from_secs(60),
             idle: Duration::from_secs(2),
+            watchdog: Duration::from_secs(60),
+            backoff_base: Duration::from_secs(10),
         }
     }
 }
@@ -146,12 +153,20 @@ pub struct LanPoller {
     cfg: PollConfig,
     devs: HashMap<String, DevState>,
     capped: bool,
+    shared: Option<Arc<LanPushState>>,
 }
 
 impl LanPoller {
     /// Poller over `router` (its device table and miIO client).
     pub fn new(router: Arc<AppMsgRouter>, cfg: PollConfig) -> Self {
-        Self { router, cfg, devs: HashMap::new(), capped: false }
+        Self { router, cfg, devs: HashMap::new(), capped: false, shared: None }
+    }
+
+    /// Share push state with the LAN subscriber: devices that push are read only every
+    /// [`PollConfig::watchdog`].
+    pub fn with_push_state(mut self, shared: Arc<LanPushState>) -> Self {
+        self.shared = Some(shared);
+        self
     }
 
     /// Settings in use.
@@ -240,7 +255,7 @@ impl LanPoller {
                     if st.failures == 1 {
                         tracing::info!(did = %did, code = e.code, "LAN poller: device read failed; backing off");
                     }
-                    let back = self.cfg.interval.saturating_mul(1u32 << st.failures.min(10)).min(self.cfg.max_backoff);
+                    let back = self.cfg.backoff_base.saturating_mul(1u32 << st.failures.min(10)).min(self.cfg.max_backoff);
                     st.next_due = now + self.cfg.jittered(back, &did, st.seq);
                 }
                 Outcome::Read(Ok(items)) => {
@@ -264,7 +279,9 @@ impl LanPoller {
                             _ => {}
                         }
                     }
-                    st.next_due = now + self.cfg.jittered(self.cfg.interval, &did, st.seq);
+                    let pushing = self.shared.as_ref().is_some_and(|s| s.is_pushing(&did));
+                    let base = if pushing { self.cfg.watchdog } else { self.cfg.interval };
+                    st.next_due = now + self.cfg.jittered(base, &did, st.seq);
                 }
             }
         }
@@ -302,8 +319,28 @@ pub async fn run_lan_poller<F>(
 ) where
     F: Fn() -> Vec<PropKey> + Send,
 {
+    run_lan_poller_shared(router, bus, listened, fence, cfg, None, cancel).await
+}
+
+/// [`run_lan_poller`] sharing push state with the LAN subscriber: a polled change already
+/// published by a push is not published again, and a change a pushing device did not push makes
+/// it a polled device again.
+pub async fn run_lan_poller_shared<F>(
+    router: Arc<AppMsgRouter>,
+    bus: Arc<MipsBus>,
+    listened: F,
+    fence: Option<(Arc<HubRoleState>, u64)>,
+    cfg: PollConfig,
+    shared: Option<Arc<LanPushState>>,
+    cancel: CancellationToken,
+) where
+    F: Fn() -> Vec<PropKey> + Send,
+{
     let idle = cfg.idle;
     let mut poller = LanPoller::new(router, cfg);
+    if let Some(s) = &shared {
+        poller = poller.with_push_state(Arc::clone(s));
+    }
     tracing::info!(interval_s = poller.config().interval.as_secs(), max_devices = poller.config().max_devices, "LAN property poller armed");
     loop {
         if cancel.is_cancelled() || !is_fenced_primary(&fence) {
@@ -320,6 +357,15 @@ pub async fn run_lan_poller<F>(
         }
         for p in changed {
             let did = p["did"].as_str().unwrap_or_default().to_string();
+            if let Some(s) = &shared {
+                let (si, pi) = (p["siid"].as_u64().unwrap_or(0) as u32, p["piid"].as_u64().unwrap_or(0) as u32);
+                if !s.record(&did, si, pi, &p["value"], true) {
+                    continue;
+                }
+                if s.is_pushing(&did) {
+                    s.demote(&did);
+                }
+            }
             bus.publish(&format!("{TOPIC_NOTIFY_PREFIX}{did}"), p.to_string().into_bytes());
         }
         let wait = poller

@@ -4,6 +4,11 @@ Starting with **`0.9.14`**, the canonical `xiaomihub` HAOS App and Docker image 
 
 自 **`0.9.14`** 起，主线 `xiaomihub` HAOS 应用与 Docker 镜像已统一切换为 **`native` 默认主分支的单文件 Rust 原生版**；下方 `0.6.4`–`0.2.0` 为历史 Python 容器版记录（归档于 `main` 分支）。
 
+## 0.9.30 - 2026-12-30
+
+- **Wi-Fi device pushes without competing**: when this hub has been primary for 90 s (`XH_LAN_SUB_HOLD_SECS`), it subscribes LAN devices a rule listens to with `miIO.sub` like the official central, but only devices whose subscription is stale; a device subscribed by another central during our primary term is left alone, a device taken back is released for good, and nothing is unsubscribed on demotion (as official). Pushed `properties_changed` / `event_occured` become notify payloads at once, so Wi-Fi events work as triggers too. Until then, and for the rest, listened properties are polled every 2 s (pushing devices: 60 s watchdog).
+- **Wi-Fi 设备推送且不抢**：当主中枢满 90 秒后，只订阅没人在用的设备；别的中枢在用就不碰，被收回就放手，让位时不退订；之前每 2 秒读一次。
+
 ## 0.9.29 - 2026-12-30
 
 - **LAN Wi-Fi devices as Geek triggers**: a primary-only poller reads the properties loaded rules listen to (batched `get_properties`, 10 s ± 20 %, up to 16 devices, `XH_LAN_POLL_SECS` / `XH_LAN_POLL_MAX_DEVICES`) and publishes a notify only on change; offline backoff up to 300 s; legacy non-MIoT devices skipped. The official central uses `miIO.sub` push instead; native does not subscribe so it never competes with the production hub.

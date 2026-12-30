@@ -392,6 +392,7 @@ async fn run_daemon(config_path: PathBuf, haos_options: Option<PathBuf>) -> Resu
         Arc::clone(&link_hub),
     );
     primary::appmsg::install_router(Arc::clone(&appmsg_router));
+    primary::appmsg::set_self_did(loaded.identity.did.trim().parse().unwrap_or(0));
     primary::geek::install_device_io(primary::geek::device::NativeDeviceIo::new(appmsg_router));
     link_hub.seed_from_store(&store, &role_state);
 

@@ -48,11 +48,7 @@ devices do not publish to it.
 * **Nothing to translate.** The native process receives no device push for Wi-Fi devices.
   `cloud_ot` publishes `local/ot/rpcDown/<method>` for hub-addressed RPCs only, and no native
   component listens for miIO pushes from devices.
-* **No `miIO.sub`.** Subscribing would change device state, and the device would push to the
-  native hub instead of (or as well as) the production central that holds the subscription now.
-  Each `miIO.sub` carries the subscriber's did and `update_ts`, and the device reports a single
-  `subTs` in its HELLO, so two centrals would keep re-subscribing over each other. This stays out
-  until the native hub replaces the official central on the LAN.
+* **Subscribing without competing** (`lansub.rs`). See the next section.
 * **Polling fallback** (`poll.rs`, runs inside the primary geek engine daemon):
   * Work list: the `(did, siid, piid)` property listeners of the loaded graphs
     (`ParameterManager::property_keys`), re-read every 2 s. With no listeners nothing is polled.
@@ -94,3 +90,38 @@ missed, events are not covered, and legacy devices are not covered.
   client counter used to start at 1 in every process, so the first requests after a restart went
   unanswered and looked like "device offline". Ids now start from a clock-derived point in
   1..=9999. Two runs a few seconds apart then answered every request.
+
+## Subscribing without competing
+
+Evidence from `lan_service` v2.1.3 (`Lan.js`, `LanClass.rawMsgHandler`, `LanDevice.subscribe`,
+`LanDevice.onDelete`, class constants):
+
+* `PUB_TYPE = {SUBSCRIBED_AVAILABLE: 0, NOT_SUBSCRIBED_AVAILABLE: 1, SUBSCRIBED_UNAVAILABLE: 4,
+  NOT_SUBSCRIBED_UNAVAILABLE: 5}`, `SUPPORT_WILDCARD_SUB = 254`, HELLO reply length 32.
+* The device holds ONE subscription: the HELLO reply carries a single `update_ts` (bytes 20..24).
+* The official central calls `subscribe()` whenever the device supports wildcard subscription,
+  the state is 0, 1 or 4, and the device's `update_ts` differs from its own `subTs`. It sets
+  `update_ts = Date.now()/1000` (its own wall clock).
+* A wildcard `miIO.unsub` exists (`LanDevice.#m`) but nothing calls it; on demotion the official
+  central only stops (`deinit` -> `onDelete` clears timers). A returning primary takes the device
+  back on its next HELLO (every 10-50 s) because the `update_ts` differs.
+* Pushes are acknowledged with `{id, result:{code:0}}` (`properties_changed_v3`: one
+  `{did, iid, code:0}` per item) and de-duplicated by id.
+
+So two centrals that both followed the official rule would take the device from each other on
+every HELLO. The native hub follows a stricter rule:
+
+| state | native hub |
+|---|---|
+| secondary (normal) | never subscribes (the geek engine does not run) |
+| primary < hold-off (90 s, `XH_LAN_SUB_HOLD_SECS`) | HELLO only; listened properties polled every 2 s |
+| device `update_ts` newer than the start of our primary term | another central is alive: never take it, keep polling |
+| device `update_ts` older (stale) or none | subscribe once (`did` = hub did, `update_ts` = now) |
+| our subscription replaced by someone | let go for the rest of the term, back to polling |
+| pushing device changed without a push (60 s watchdog read) | let go, back to polling |
+| role/epoch lost, engine stop | stop at once, no `miIO.unsub` (as official) |
+
+Devices without `MSUB` in their HELLO (Gen 1 / legacy firmware such as the `roborock.vacuum.s5`
+checked read-only on 2026-12-30: no `MSUB`) are never subscribed and stay polled.
+`properties_changed_v3` / `event_occurred_v3` are acknowledged but not translated yet (their
+`iid` items need the spec mapping).

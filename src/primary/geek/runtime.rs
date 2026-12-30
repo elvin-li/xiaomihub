@@ -18,7 +18,8 @@ use super::logger::RuleLogger;
 use super::node::NodeError;
 use super::storage::Storage;
 use crate::bus::MipsBus;
-use crate::primary::appmsg::poll::{run_lan_poller, PollConfig};
+use crate::primary::appmsg::lansub::{run_lan_subscriber, LanPushState, LanSubscriber, SubConfig};
+use crate::primary::appmsg::poll::{run_lan_poller_shared, PollConfig};
 use crate::cloud_ot::rpc::CloudRpc;
 use crate::secondary::{HubRoleState, ROLE_PRIMARY};
 use crate::store::HubStore;
@@ -188,6 +189,11 @@ impl GeekEngine {
     /// wake the timer driver.
     pub fn listened_properties(&self) -> Vec<(String, u32, u32)> {
         self.core.lock().unwrap_or_else(|e| e.into_inner()).params().property_keys()
+    }
+
+    /// Devices the loaded graphs listen to (properties or events): the LAN subscriber's work list.
+    pub fn listened_devices(&self) -> Vec<String> {
+        self.core.lock().unwrap_or_else(|e| e.into_inner()).params().device_ids()
     }
 
     /// Route an appMsg notification payload (`{did,siid,piid,value}` or an event) to listeners.
@@ -368,15 +374,35 @@ pub async fn run_geek_engine_fenced(
     });
     // Wi-Fi / Ethernet devices do not push their state to the native hub; poll the properties
     // the graphs listen to so they can trigger (`appmsg::poll`, `XH_LAN_POLL_SECS=0` turns it off).
+    // When this hub has held the primary role long enough, it also takes the LAN push
+    // subscription of devices nobody else holds (`appmsg::lansub`, `XH_LAN_SUB_HOLD_SECS=0` off),
+    // so their changes arrive at once; until then and for the rest, polling.
+    let push_state = LanPushState::new();
+    let sub_task = match (crate::primary::appmsg::router(), SubConfig::from_env(), crate::primary::appmsg::self_did()) {
+        (Some(router), Some(cfg), Some(did)) => {
+            match LanSubscriber::new(router, Arc::clone(&bus), Arc::clone(&push_state), cfg, did, std::net::Ipv4Addr::UNSPECIFIED).await {
+                Ok(sub) => {
+                    let g = Arc::clone(&geek);
+                    Some(tokio::spawn(run_lan_subscriber(sub, move || g.listened_devices(), role_fence.clone(), driver_tok.child_token())))
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "LAN push subscriber not started");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
     let poll_task = match (crate::primary::appmsg::router(), PollConfig::from_env()) {
         (Some(router), Some(cfg)) => {
             let g = Arc::clone(&geek);
-            Some(tokio::spawn(run_lan_poller(
+            Some(tokio::spawn(run_lan_poller_shared(
                 router,
                 Arc::clone(&bus),
                 move || g.listened_properties(),
                 role_fence.clone(),
                 cfg,
+                Some(Arc::clone(&push_state)),
                 driver_tok.child_token(),
             )))
         }
@@ -415,6 +441,9 @@ pub async fn run_geek_engine_fenced(
     driver_tok.cancel();
     let _ = driver.await;
     if let Some(t) = holiday_task {
+        let _ = t.await;
+    }
+    if let Some(t) = sub_task {
         let _ = t.await;
     }
     if let Some(t) = poll_task {
