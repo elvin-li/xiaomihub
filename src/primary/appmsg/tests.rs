@@ -662,7 +662,8 @@ mod poller {
     #[test]
     fn config_defaults_and_env_overrides() {
         let d = PollConfig::default();
-        assert_eq!((d.interval, d.max_devices, d.jitter_pct), (Duration::from_secs(10), 16, 20));
+        assert_eq!((d.interval, d.max_devices, d.jitter_pct), (Duration::from_secs(2), 16, 20));
+        assert_eq!((d.watchdog, d.backoff_base), (Duration::from_secs(60), Duration::from_secs(10)));
         assert_eq!(PollConfig::from_vars(None, None), Some(d.clone()));
         assert_eq!(PollConfig::from_vars(Some("0"), None), None, "0 turns polling off");
         assert_eq!(PollConfig::from_vars(Some("1"), Some("0")).unwrap().interval, Duration::from_secs(2));
@@ -914,4 +915,187 @@ async fn real_device_read_only_probe() {
     let wait = p.next_due().unwrap() - now;
     println!("poller: next read of the legacy device in {} s", wait.as_secs());
     assert_eq!(wait, PollConfig::default().recheck);
+}
+
+// ---------------------------------------------------------------------- LAN push subscriptions
+
+mod lan_push {
+    use super::*;
+    use crate::primary::appmsg::lansub::{run_lan_subscriber, LanPushState, LanSubscriber, SubConfig};
+    use std::net::SocketAddr;
+
+    /// What the fake device knows about its single subscription.
+    #[derive(Default)]
+    struct SubBook {
+        update_ts: u32,
+        subscriber: Option<SocketAddr>,
+        subs: Vec<Value>,
+        acks: usize,
+    }
+
+    /// Fake subscribable miIO device: HELLO replies carry `MSUB/PUB` status, `miIO.sub` is
+    /// accepted, `push` sends a message to the subscriber.
+    async fn fake_sub_device(book: Arc<Mutex<SubBook>>) -> (u16, Arc<UdpSocket>, MiioCrypto, tokio::task::JoinHandle<()>) {
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let port = sock.local_addr().unwrap().port();
+        let crypto = MiioCrypto::new(&hex::decode(TOKEN).unwrap()).unwrap();
+        let (s2, c2) = (Arc::clone(&sock), MiioCrypto::new(&hex::decode(TOKEN).unwrap()).unwrap());
+        let h = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, from)) = s2.recv_from(&mut buf).await else { return };
+                if n == 32 {
+                    let ts = book.lock().unwrap().update_ts;
+                    let mut hello = [0xFFu8; 32];
+                    hello[..4].copy_from_slice(&[0x21, 0x31, 0x00, 0x20]);
+                    hello[4..12].copy_from_slice(&0x1234_5678u64.to_be_bytes());
+                    hello[12..16].copy_from_slice(&1000u32.to_be_bytes());
+                    hello[16..20].copy_from_slice(b"MSUB");
+                    hello[20..24].copy_from_slice(&ts.to_be_bytes());
+                    hello[24..27].copy_from_slice(b"PUB");
+                    hello[27] = if ts == 0 { 1 } else { 0 };
+                    hello[28] = 0xFE;
+                    let _ = s2.send_to(&hello, from).await;
+                    continue;
+                }
+                let Ok((_, _, plain)) = c2.unpack(&buf[..n]) else { continue };
+                let msg: Value = serde_json::from_slice(&plain).unwrap();
+                if msg["method"] == "miIO.sub" {
+                    {
+                        let mut b = book.lock().unwrap();
+                        b.update_ts = msg["params"]["update_ts"].as_u64().unwrap() as u32;
+                        b.subscriber = Some(from);
+                        b.subs.push(msg["params"].clone());
+                    }
+                    let r = json!({"id": msg["id"], "result": {"code": 0}});
+                    let _ = s2.send_to(&c2.pack(0x1234_5678, 1001, r.to_string().as_bytes()).unwrap(), from).await;
+                } else if msg.get("result").is_some() {
+                    book.lock().unwrap().acks += 1;
+                }
+            }
+        });
+        (port, sock, crypto, h)
+    }
+
+    async fn push(sock: &UdpSocket, crypto: &MiioCrypto, to: SocketAddr, msg: Value) {
+        let _ = sock.send_to(&crypto.pack(0x1234_5678, 1002, msg.to_string().as_bytes()).unwrap(), to).await;
+    }
+
+    fn now_unix() -> u32 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as u32
+    }
+
+    struct Rig {
+        book: Arc<Mutex<SubBook>>,
+        dev_sock: Arc<UdpSocket>,
+        crypto: MiioCrypto,
+        dev: tokio::task::JoinHandle<()>,
+        bus: Arc<MipsBus>,
+        state: Arc<LanPushState>,
+        role: Arc<HubRoleState>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    async fn rig(initial_ts: u32, hold_off: Duration) -> Rig {
+        let book = Arc::new(Mutex::new(SubBook { update_ts: initial_ts, ..Default::default() }));
+        let (port, dev_sock, crypto, dev) = fake_sub_device(Arc::clone(&book)).await;
+        let dir = FakeDir::with(&[("plug", "0", "127.0.0.1", TOKEN)]);
+        let r = AppMsgRouter::new(MeshCommandBus::new(), UniHomeLinkHub::new(), Some(dir), MiioLan::with_port(port));
+        let bus = Arc::new(MipsBus::new());
+        let state = LanPushState::new();
+        let cfg = SubConfig { hold_off, keepalive: Duration::from_millis(100), device_port: port, ..SubConfig::default() };
+        let sub = LanSubscriber::new(r, Arc::clone(&bus), Arc::clone(&state), cfg, 729_061_043, std::net::Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
+        let role = Arc::new(HubRoleState::new(ROLE_PRIMARY));
+        let task = tokio::spawn(run_lan_subscriber(
+            sub,
+            || vec!["plug".to_string()],
+            Some((Arc::clone(&role), role.epoch())),
+            CancellationToken::new(),
+        ));
+        Rig { book, dev_sock, crypto, dev, bus, state, role, task }
+    }
+
+    async fn wait_for(mut f: impl FnMut() -> bool, ms: u64) -> bool {
+        for _ in 0..ms / 20 {
+            if f() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        f()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn subscribes_only_after_the_hold_off_and_publishes_pushes_once() {
+        let r = rig(0, Duration::from_millis(1200)).await;
+        let mut rx = r.bus.subscribe(format!("{}#", super::super::poll::TOPIC_NOTIFY_PREFIX));
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(r.book.lock().unwrap().subs.is_empty(), "subscribed inside the hold-off");
+        assert!(wait_for(|| !r.book.lock().unwrap().subs.is_empty(), 3000).await, "never subscribed");
+        let p = r.book.lock().unwrap().subs[0].clone();
+        assert_eq!((p["version"].clone(), p["did"].clone(), p["sub_method"].clone()), (json!("2.0"), json!("729061043"), json!(".")));
+        assert!(wait_for(|| r.state.is_pushing("plug"), 2000).await);
+        let to = r.book.lock().unwrap().subscriber.unwrap();
+        let msg = json!({"id": 7, "method": "properties_changed", "params": [{"did":"plug","siid":2,"piid":1,"value":true}]});
+        push(&r.dev_sock, &r.crypto, to, msg.clone()).await;
+        push(&r.dev_sock, &r.crypto, to, msg).await;
+        let got = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.expect("push published").unwrap();
+        let v: Value = serde_json::from_slice(&got.payload).unwrap();
+        assert_eq!((v["siid"].clone(), v["value"].clone(), v["origin"].clone()), (json!(2), json!(true), json!("lanPush")));
+        push(&r.dev_sock, &r.crypto, to, json!({"id": 8, "method": "event_occured", "params": {"did":"plug","siid":5,"eiid":1,"arguments":[]}})).await;
+        let got = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.expect("event published").unwrap();
+        let v: Value = serde_json::from_slice(&got.payload).unwrap();
+        assert_eq!(v["type"], "event", "the duplicate push was published twice");
+        assert!(wait_for(|| r.book.lock().unwrap().acks >= 3, 2000).await, "every push is acknowledged");
+        assert_eq!(r.book.lock().unwrap().subs.len(), 1, "re-subscribed although the device is ours");
+        r.dev.abort();
+        r.task.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn leaves_a_device_of_a_live_central_alone() {
+        // Subscribed 2 s ago by someone else: that central is alive.
+        let r = rig(now_unix() - 2, Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(r.book.lock().unwrap().subs.is_empty(), "took a live central's device");
+        assert!(!r.state.is_pushing("plug"));
+        r.dev.abort();
+        r.task.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stale_subscription_is_taken_and_given_back_without_a_fight() {
+        let r = rig(now_unix() - 3600, Duration::from_millis(200)).await;
+        assert!(wait_for(|| r.state.is_pushing("plug"), 3000).await, "stale owner's device not taken");
+        // The real central returns and subscribes again.
+        r.book.lock().unwrap().update_ts = now_unix() + 7;
+        assert!(wait_for(|| !r.state.is_pushing("plug"), 2000).await, "did not let go");
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(r.book.lock().unwrap().subs.len(), 1, "fought the returning central");
+        r.dev.abort();
+        r.task.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn losing_the_role_stops_and_clears_push_state() {
+        let r = rig(0, Duration::from_millis(200)).await;
+        assert!(wait_for(|| r.state.is_pushing("plug"), 3000).await);
+        r.role.set(crate::secondary::ROLE_SECONDARY);
+        tokio::time::timeout(Duration::from_secs(3), r.task).await.expect("subscriber ends").unwrap();
+        assert!(!r.state.is_pushing("plug"));
+        assert_eq!(r.book.lock().unwrap().subs.len(), 1);
+        r.dev.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn poll_of_a_pushing_device_publishes_only_missed_changes_and_demotes() {
+        let state = LanPushState::new();
+        assert!(state.record("plug", 2, 1, &json!(true), true), "first push");
+        // The poller sees the same value: already published by the push.
+        assert!(!state.record("plug", 2, 1, &json!(true), true));
+        state.demote("plug");
+        assert!(!state.is_pushing("plug"));
+    }
 }

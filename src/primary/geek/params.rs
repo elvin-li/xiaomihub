@@ -66,6 +66,24 @@ impl ParameterManager {
         self.params.iter().filter_map(|(p, _)| parse_property_id(p)).collect()
     }
 
+    /// Devices with at least one listened property or event (the LAN subscriber's work list).
+    pub fn device_ids(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .params
+            .iter()
+            .filter_map(|(p, _)| {
+                let core = p.strip_suffix("-e").unwrap_or(p);
+                let mut it = core.rsplitn(3, '-');
+                it.next()?.parse::<u32>().ok()?;
+                it.next()?.parse::<u32>().ok()?;
+                it.next().filter(|d| !d.is_empty()).map(str::to_string)
+            })
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
     /// Number of distinct parameters.
     pub fn len(&self) -> usize {
         self.params.len()

@@ -53,6 +53,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 pub mod miio;
+pub mod lansub;
 pub mod poll;
 #[cfg(test)]
 mod tests;
@@ -548,6 +549,20 @@ pub fn install_router(r: Arc<AppMsgRouter>) {
 }
 
 /// The installed router.
+static SELF_DID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// Record this hub's device id (the `did` it subscribes LAN devices with). `0` is ignored.
+pub fn set_self_did(did: u64) {
+    if did != 0 {
+        let _ = SELF_DID.set(did);
+    }
+}
+
+/// This hub's device id, once known.
+pub fn self_did() -> Option<u64> {
+    SELF_DID.get().copied()
+}
+
 pub fn router() -> Option<Arc<AppMsgRouter>> {
     ROUTER.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
