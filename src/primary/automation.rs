@@ -1050,8 +1050,7 @@ pub(crate) async fn run_automation_daemon_fenced(
             Some(_) = reload_rx.recv() => {
                 // Bulk edits (Geek UI backup restore deletes and re-saves every rule) send a burst
                 // of reload events; coalesce them into one reload.
-                tokio::time::sleep(RELOAD_DEBOUNCE).await;
-                while reload_rx.try_recv().is_ok() {}
+                coalesce_reload_burst(&mut reload_rx).await;
                 reload_automation_graphs(&engine, &rule_dirs).await;
             }
             Some(msg) = iot_rx.recv() => {
@@ -1141,6 +1140,11 @@ fn should_warn_iot_lag(
         return Some(std::mem::take(pending));
     }
     None
+}
+
+async fn coalesce_reload_burst(rx: &mut tokio::sync::mpsc::Receiver<crate::bus::BusMessage>) {
+    tokio::time::sleep(RELOAD_DEBOUNCE).await;
+    while rx.try_recv().is_ok() {}
 }
 
 async fn reload_automation_graphs(engine: &Arc<AutomationEngine>, dirs: &[std::path::PathBuf]) {
