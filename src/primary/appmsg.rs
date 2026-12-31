@@ -24,8 +24,9 @@
 //!   reads never go to the cloud.
 //!
 //! Device state of LAN (miIO) devices: the official central is pushed `properties_changed` by
-//! devices it subscribed with `miIO.sub`; the native hub polls the properties the geek graphs
-//! listen to instead ([`poll`], `appmsg/WIFI_REPORTS.md`).
+//! devices it subscribed with `miIO.sub`. The native hub subscribes only when no other central
+//! holds the device ([`lansub`]) and polls the listened properties otherwise ([`poll`],
+//! `appmsg/WIFI_REPORTS.md`).
 //!
 //! Replies follow the official shapes. `rpcReq`: `{"result":[{did,siid,piid,code}]}` for
 //! `set_properties`, `{"result":[{did,siid,piid,code,value}]}` for `get_properties` and

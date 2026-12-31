@@ -47,6 +47,7 @@ options:
   enable_unihome_link: true
   enable_ha_mqtt: false
   enable_geek_ui: true
+  enable_geek_engine: true
   ble_mode: "auto"
   luci_password: ""
 schema:
@@ -70,5 +71,6 @@ schema:
   enable_unihome_link: bool
   enable_ha_mqtt: bool
   enable_geek_ui: bool
+  enable_geek_engine: bool
   ble_mode: list(auto|central_slave|parallel)
   luci_password: password?

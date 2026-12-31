@@ -9,13 +9,13 @@
 ### A. Native Rust vs. Container Edition & Architecture
 
 #### 1. Which branch is the primary branch now — `native` or `main`?
-**`native` is now the default and canonical branch (`v0.9.14-native`).** It ships a single ~4.6 MB Rust binary (~14 MB RAM) with zero Python, zero `qemu-arm`, and zero proprietary Xiaomi files. Both HAOS App Store packages (`xiaomihub` and `xiaomihub_native`) and `ghcr.io/elvin-li/xiaomihub:latest` now point to Native Rust. The legacy Python container edition (`v0.6.6`) stays archived on `main`.
+**`native` is now the default and canonical branch (`v0.9.30-native`).** It ships a single ~4.6 MB Rust binary (~14 MB RAM) with zero Python, zero `qemu-arm`, and zero proprietary Xiaomi files. Both HAOS App Store packages (`xiaomihub` and `xiaomihub_native`) and `ghcr.io/elvin-li/xiaomihub:latest` now point to Native Rust. The legacy Python container edition (`v0.6.6`) stays archived on `main`.
 
 #### 2. Do I still need `miio_client` or `armv7_image.tar`?
 **No.** Native Rust implements Cloud OT (`ots` TLS-PSK / `otu` UDP), `hotDataSync v3.4`, `fileSync`, lazy Primary mTLS Broker, and the 11-node `.jsonz` DAG automation engine completely from scratch in Rust. Zero proprietary binaries are required for Path A or Path B.
 
 #### 3. What is the difference between `xiaomihub` and `xiaomihub_native` in HAOS?
-Both run the **identical `0.9.14` Native Rust image** with the exact same 21 options. `xiaomihub` lets legacy container users upgrade in place without losing their App Store slug; `xiaomihub_native` is the dedicated native slug.
+Both run the **identical `0.9.30` Native Rust image** with the exact same 23 options. `xiaomihub` lets legacy container users upgrade in place without losing their App Store slug; `xiaomihub_native` is the dedicated native slug.
 
 #### 4. Why can't I build from source without extra access?
 Core wire codecs and cryptography (`mesh-core` and `protocols-core`) live in the private companion repo `elvin-li/smarthome-core`. Public users should install via the prebuilt Release binaries (6 platforms + `SHA256SUMS.txt`), GHCR Docker images, or HAOS App Store.
@@ -57,7 +57,7 @@ In default `auto` mode while a healthy primary hub is online, XiaomiHub acts as 
 ### D. Networking, Security, CLI & Troubleshooting
 
 #### 13. How do I disable unused modules completely to minimize RAM and open ports?
-Set any of the 12 flags under `[features]` in `config.local.toml` to `false` (or call `POST /api/features`). Disabled subsystems spawn **zero Tokio tasks, zero sockets, and zero buffers**.
+Set any of the 13 flags under `[features]` in `config.local.toml` to `false` (or call `POST /api/features`). Disabled subsystems spawn **zero Tokio tasks, zero sockets, and zero buffers**.
 
 #### 14. How do I upgrade from the legacy Python container edition?
 `NativeConfig::hydrate_from_legacy_dirs()` automatically imports unset fields from `identity/current/{dinfo.json,secrets.json,luci_password}`, `data/local/basegw_state.json`, and `data/local/unihome-link.json`. On HAOS, simply update the `xiaomihub` app in place.
@@ -75,13 +75,13 @@ Run with `RUST_LOG=xiaomihub=debug ./xiaomihub run --config config.local.toml` f
 ### 一、Native Rust 与旧版容器及架构选型
 
 #### 1. 现在默认主分支是 `native` 还是 `main`？
-**`native` 现已成为默认主分支（`v0.9.14-native`）。** 交付约 4.6 MB 单文件 Rust 二进制（常驻约 14 MB 内存），零 Python、零 `qemu-arm`、零小米私有文件。HAOS 商店双入口（`xiaomihub`、`xiaomihub_native`）及 `ghcr.io/elvin-li/xiaomihub:latest` 均已指向 Native Rust。旧版 Python 容器版（`v0.6.6`）归档在 `main` 分支。
+**`native` 现已成为默认主分支（`v0.9.30-native`）。** 交付约 4.6 MB 单文件 Rust 二进制（常驻约 14 MB 内存），零 Python、零 `qemu-arm`、零小米私有文件。HAOS 商店双入口（`xiaomihub`、`xiaomihub_native`）及 `ghcr.io/elvin-li/xiaomihub:latest` 均已指向 Native Rust。旧版 Python 容器版（`v0.6.6`）归档在 `main` 分支。
 
 #### 2. 还需要自备 `miio_client` 或 `armv7_image.tar` 吗？
 **完全不需要。** 原生 Rust 已实现云 OT（`ots`/`otu`）、`hotDataSync v3.4`、`fileSync`、惰性升主 mTLS Broker 与 11 节点 `.jsonz` DAG 自动化引擎，路径 A/B 均无需任何私有二进制。
 
 #### 3. HAOS 应用商店里 `xiaomihub` 和 `xiaomihub_native` 有什么区别？
-两者运行**完全相同的 `0.9.14` Native Rust 镜像**且共享全部 21 项配置。`xiaomihub` 用于老用户原地平滑升级；`xiaomihub_native` 为独立原生标识。
+两者运行**完全相同的 `0.9.30` Native Rust 镜像**且共享全部 23 项配置。`xiaomihub` 用于老用户原地平滑升级；`xiaomihub_native` 为独立原生标识。
 
 #### 4. 为什么普通用户无法直接 `cargo build`？
 底层协议编解码与密码学库（`mesh-core`、`protocols-core`）位于私有伴生仓库 `elvin-li/smarthome-core`。公开用户请直接使用 Releases 预编译二进制（6 平台 + `SHA256SUMS.txt`）、GHCR 镜像或 HAOS 应用商店。

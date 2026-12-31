@@ -35,7 +35,7 @@
 | `18873/tcp` | TLS-PSK `fileSync` receiver / server |
 | `54321/udp` / `5353/udp` | Local miIO discovery & `_miot-central._tcp.local.` mDNS election |
 
-### App Configuration Options (21 Options — `options.json`)
+### App Configuration Options (23 Options — `options.json`)
 
 | Option | Default | Description |
 | --- | --- | --- |
@@ -59,13 +59,16 @@
 | `enable_unihome_link` | `true` | UniHome Link v1 telemetry & control stream |
 | `enable_ha_mqtt` | `false` | Home Assistant `2026.12` MQTT Auto-Discovery |
 | `enable_geek_ui` | `true` | Native Geek UI proxy, cache & passcode lookup |
+| `enable_geek_engine` | `true` | Native Geek UI rule engine (all 26 card types) while Primary |
 | `ble_mode` | `"auto"` | `auto` (read-only while standby) \| `central_slave` \| `parallel` |
+| `luci_password` | `""` | Optional direct-LAN Web Console password; blank generates one automatically |
 
 ### Key Highlights & Troubleshooting
 
 - **Phase-2 Lifeguard 3-State Mesh Health Monitor**: Power-aware `Mains`/`Battery`/`Sleepy`/`EventOnly` classification, `Online`/`Suspect`/`Offline`, adaptive EMA/p90 timeouts & circuit breaker.
 - **Admin Password**: Default is **`XiaomiHub`** — change it immediately on the Identity tab for LAN deployments.
 - **Mesh `ERR_READONLY`**: Expected in `auto` mode while a primary hub is online; switch to `parallel` if independent control is desired.
+- **Geek engine limits**: Wi-Fi rule inputs poll every 2 seconds until the 90-second safe subscription hold ends (16 devices by default); lock events without `operationMethod` are ignored; holiday refresh needs a cloud session; restart after replacing the BLE specification catalog.
 - **Full Guides**: [Install Guide](https://github.com/elvin-li/xiaomihub/blob/native/docs/INSTALL.md) · [Tutorials](https://github.com/elvin-li/xiaomihub/blob/native/docs/TUTORIAL.md) · [FAQ](https://github.com/elvin-li/xiaomihub/blob/native/docs/FAQ.md) · [CHANGELOG.md](CHANGELOG.md)
 - **License**: Copyright (c) 2026 elvin-li. **Source-Available for Personal Non-Commercial Use Only (No-Modification)** — commercial use, any modification, derivative works, and redistribution are strictly prohibited; see [LICENSE](LICENSE).
 
