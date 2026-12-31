@@ -290,7 +290,8 @@ pub struct LanSubscriber {
 }
 
 impl LanSubscriber {
-    /// Bind the socket. `self_did` is this hub's device id (the `did` of `miIO.sub`).
+    /// Bind the socket. `self_did` is this hub's device id (the `did` of `miIO.sub`); `0` means
+    /// "use [`super::self_did`] when it is known".
     pub async fn new(
         router: Arc<AppMsgRouter>,
         bus: Arc<MipsBus>,
@@ -404,11 +405,15 @@ impl LanSubscriber {
                 self.shared.set_pushing(did, false);
             }
             Verdict::Subscribe if !d.hands_off && d.pending.is_none() => {
+                // The hub DID may be imported after start; without one there is nothing to send.
+                let Some(self_did) = Some(self.self_did).filter(|d| *d != 0).or_else(super::self_did) else {
+                    return;
+                };
                 let ts = u32::try_from(now_unix).unwrap_or(u32::MAX);
                 self.next_id = if self.next_id >= 9999 { 1 } else { self.next_id + 1 };
                 let id = self.next_id;
                 let plain = json!({"id": id, "method": "miIO.sub", "params": {
-                    "version": "2.0", "did": self.self_did.to_string(), "update_ts": ts, "sub_method": "."
+                    "version": "2.0", "did": self_did.to_string(), "update_ts": ts, "sub_method": "."
                 }})
                 .to_string();
                 if let Some(pkt) = d.send_packet(plain.as_bytes()) {

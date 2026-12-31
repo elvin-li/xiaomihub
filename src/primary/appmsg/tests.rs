@@ -977,6 +977,23 @@ mod lan_push {
         Rig { book, dev_sock, crypto, dev, bus, state, role, task }
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_hub_did_set_after_start_is_used() {
+        let book = Arc::new(Mutex::new(SubBook::default()));
+        let (port, _s, _c, dev) = fake_sub_device(Arc::clone(&book)).await;
+        let dir = FakeDir::with(&[("plug", "0", "127.0.0.1", TOKEN)]);
+        let r = AppMsgRouter::new(MeshCommandBus::new(), UniHomeLinkHub::new(), Some(dir), MiioLan::with_port(port));
+        let cfg = SubConfig { hold_off: Duration::from_millis(100), keepalive: Duration::from_millis(100), device_port: port, ..SubConfig::default() };
+        let sub = LanSubscriber::new(r, Arc::new(MipsBus::new()), LanPushState::new(), cfg, 0, std::net::Ipv4Addr::LOCALHOST).await.unwrap();
+        let role = Arc::new(HubRoleState::new(ROLE_PRIMARY));
+        let task = tokio::spawn(run_lan_subscriber(sub, || vec!["plug".to_string()], Some((Arc::clone(&role), role.epoch())), CancellationToken::new()));
+        crate::primary::appmsg::set_self_did(987_654_321);
+        assert!(wait_for(|| !book.lock().unwrap().subs.is_empty(), 3000).await, "no subscription after the DID arrived");
+        assert_eq!(book.lock().unwrap().subs[0]["did"], json!("987654321"));
+        dev.abort();
+        task.abort();
+    }
+
     async fn wait_for(mut f: impl FnMut() -> bool, ms: u64) -> bool {
         for _ in 0..ms / 20 {
             if f() {

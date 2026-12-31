@@ -549,18 +549,19 @@ pub fn install_router(r: Arc<AppMsgRouter>) {
 }
 
 /// The installed router.
-static SELF_DID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+static SELF_DID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Record this hub's device id (the `did` it subscribes LAN devices with). `0` is ignored.
+/// Record this hub's device id (the `did` it subscribes LAN devices with). `0` is ignored. Called
+/// at start and again when the identity is imported or changed at run time.
 pub fn set_self_did(did: u64) {
     if did != 0 {
-        let _ = SELF_DID.set(did);
+        SELF_DID.store(did, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
 /// This hub's device id, once known.
 pub fn self_did() -> Option<u64> {
-    SELF_DID.get().copied()
+    Some(SELF_DID.load(std::sync::atomic::Ordering::Relaxed)).filter(|d| *d != 0)
 }
 
 pub fn router() -> Option<Arc<AppMsgRouter>> {

@@ -378,8 +378,9 @@ pub async fn run_geek_engine_fenced(
     // subscription of devices nobody else holds (`appmsg::lansub`, `XH_LAN_SUB_HOLD_SECS=0` off),
     // so their changes arrive at once; until then and for the rest, polling.
     let push_state = LanPushState::new();
-    let sub_task = match (crate::primary::appmsg::router(), SubConfig::from_env(), crate::primary::appmsg::self_did()) {
-        (Some(router), Some(cfg), Some(did)) => {
+    let sub_task = match (crate::primary::appmsg::router(), SubConfig::from_env()) {
+        (Some(router), Some(cfg)) => {
+            let did = crate::primary::appmsg::self_did().unwrap_or(0);
             match LanSubscriber::new(router, Arc::clone(&bus), Arc::clone(&push_state), cfg, did, std::net::Ipv4Addr::UNSPECIFIED).await {
                 Ok(sub) => {
                     let g = Arc::clone(&geek);
