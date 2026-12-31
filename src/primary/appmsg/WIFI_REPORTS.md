@@ -79,7 +79,7 @@ missed, events are not covered, and legacy devices are not covered.
 ## Real-device check (read-only)
 
 `roborock.vacuum.s5` (fw `3.5.8_002034`, `connect_type` 0). Only `miIO.info`, `get_status` and
-`get_properties` were sent (`tests.rs::real_device_read_only_probe`, ignored by default):
+`get_properties` were sent (a one-off read-only probe, not kept in the tree):
 
 * `miIO.info` answered (`model`, `fw_ver`, `hw_ver`) and `get_status` answered
   (`state=8` charging, `battery=100`, `fan_power=103`, `in_cleaning=0`).

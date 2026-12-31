@@ -152,47 +152,47 @@ async fn cloud_otu_unconfirmed_probe_does_not_mark_connected() {
 
 #[test]
 fn miio_rpc_response_handles_get_set_action_and_unknown_methods() {
-    let ip = Ipv4Addr::new(192, 168, 1, 206);
+    let ip = Ipv4Addr::new(192, 168, 1, 10);
     let get_req = json!({
         "id": 11,
         "method": "get_properties",
         "params": [
-            { "did": "729061043", "siid": 2, "piid": 1 },
+            { "did": "123456789", "siid": 2, "piid": 1 },
             { "siid": 5, "piid": 1 }
         ]
     });
-    let get_resp = build_miio_rpc_response(&get_req, "get_properties", json!(1), 729061043, "xiaomi.router.rd08", "", "", "", ip, None, true);
+    let get_resp = build_miio_rpc_response(&get_req, "get_properties", json!(1), 123456789, "xiaomi.router.rd08", "", "", "", ip, None, true);
     assert_eq!(get_resp["id"], 11);
-    assert_eq!(get_resp["result"][0], json!({ "did": "729061043", "siid": 2, "piid": 1, "code": -4001 }));
-    assert_eq!(get_resp["result"][1], json!({ "did": "729061043", "siid": 5, "piid": 1, "code": -4001 }));
+    assert_eq!(get_resp["result"][0], json!({ "did": "123456789", "siid": 2, "piid": 1, "code": -4001 }));
+    assert_eq!(get_resp["result"][1], json!({ "did": "123456789", "siid": 5, "piid": 1, "code": -4001 }));
 
     let set_req = json!({
         "id": 12,
         "method": "set_properties",
-        "params": [{ "did": "729061043", "siid": 5, "piid": 1, "value": true }]
+        "params": [{ "did": "123456789", "siid": 5, "piid": 1, "value": true }]
     });
-    let set_resp = build_miio_rpc_response(&set_req, "set_properties", json!(1), 729061043, "xiaomi.router.rd08", "", "", "", ip, None, true);
+    let set_resp = build_miio_rpc_response(&set_req, "set_properties", json!(1), 123456789, "xiaomi.router.rd08", "", "", "", ip, None, true);
     assert_eq!(set_resp["id"], 12);
     assert_eq!(set_resp["result"][0]["code"], -4001);
 
     let act_req = json!({
         "id": 13,
         "method": "action",
-        "params": { "did": "729061043", "siid": 7, "aiid": 1, "in": [] }
+        "params": { "did": "123456789", "siid": 7, "aiid": 1, "in": [] }
     });
-    let act_resp = build_miio_rpc_response(&act_req, "action", json!(1), 729061043, "xiaomi.router.rd08", "", "", "", ip, None, true);
-    assert_eq!(act_resp["result"], json!({ "did": "729061043", "siid": 7, "aiid": 1, "code": -4001, "out": [] }));
+    let act_resp = build_miio_rpc_response(&act_req, "action", json!(1), 123456789, "xiaomi.router.rd08", "", "", "", ip, None, true);
+    assert_eq!(act_resp["result"], json!({ "did": "123456789", "siid": 7, "aiid": 1, "code": -4001, "out": [] }));
 
     let info_req = json!({ "id": 14, "method": "miIO.info", "params": [] });
-    let info_resp = build_miio_rpc_response(&info_req, "miIO.info", json!(1), 729061043, "xiaomi.router.rd08", "abc", "aa:bb", "RD08", ip, None, true);
+    let info_resp = build_miio_rpc_response(&info_req, "miIO.info", json!(1), 123456789, "xiaomi.router.rd08", "abc", "aa:bb", "RD08", ip, None, true);
     assert_eq!(info_resp["result"]["model"], "xiaomi.router.rd08");
     assert_eq!(info_resp["result"]["token"], "abc");
-    assert_eq!(info_resp["result"]["netif"]["localIp"], "192.168.1.206");
+    assert_eq!(info_resp["result"]["netif"]["localIp"], "192.168.1.10");
 
     let unk_req = json!({ "id": 15, "method": "unknown.cmd", "params": [] });
-    let unk_lan = build_miio_rpc_response(&unk_req, "unknown.cmd", json!(1), 729061043, "xiaomi.router.rd08", "", "", "", ip, None, true);
+    let unk_lan = build_miio_rpc_response(&unk_req, "unknown.cmd", json!(1), 123456789, "xiaomi.router.rd08", "", "", "", ip, None, true);
     assert_eq!(unk_lan["error"]["code"], -32601);
-    let unk_ot = build_miio_rpc_response(&unk_req, "unknown.cmd", json!(1), 729061043, "xiaomi.router.rd08", "", "", "", ip, None, false);
+    let unk_ot = build_miio_rpc_response(&unk_req, "unknown.cmd", json!(1), 123456789, "xiaomi.router.rd08", "", "", "", ip, None, false);
     assert_eq!(unk_ot["result"], json!(["ok"]));
 }
 
@@ -205,11 +205,11 @@ async fn miio_lan_udp_replies_to_get_properties() {
     let cancel = CancellationToken::new();
     let srv_task = tokio::spawn(serve_lan_miio_sock(
         srv_sock,
-        729061043,
+        123456789,
         tok,
         tok_hex,
         "xiaomi.router.rd08".into(),
-        Ipv4Addr::new(192, 168, 1, 206),
+        Ipv4Addr::new(192, 168, 1, 10),
         cancel.clone(),
     ));
 
@@ -217,10 +217,10 @@ async fn miio_lan_udp_replies_to_get_properties() {
     let req = serde_json::to_vec(&json!({
         "id": 42,
         "method": "get_properties",
-        "params": [{ "did": "729061043", "siid": 2, "piid": 1 }]
+        "params": [{ "did": "123456789", "siid": 2, "piid": 1 }]
     }))
     .unwrap();
-    let pkt = encode_miio_udp_packet(729061043, unix_now_secs() as u32, &tok, &req).unwrap();
+    let pkt = encode_miio_udp_packet(123456789, unix_now_secs() as u32, &tok, &req).unwrap();
     cli.send_to(&pkt, srv_addr).await.unwrap();
 
     let mut buf = [0u8; 2048];
@@ -231,7 +231,7 @@ async fn miio_lan_udp_replies_to_get_properties() {
     let (_, _, pt) = decode_miio_udp_packet(&buf[..n], &tok).unwrap();
     let resp: Value = serde_json::from_slice(&pt.unwrap()).unwrap();
     assert_eq!(resp["id"], 42);
-    assert_eq!(resp["result"][0]["did"], "729061043");
+    assert_eq!(resp["result"][0]["did"], "123456789");
     assert_eq!(resp["result"][0]["code"], -4001);
 
     cancel.cancel();
@@ -243,7 +243,7 @@ async fn run_lan_miio_udp_fails_closed_on_empty_or_invalid_token() {
     for bad in ["", "   ", "not-a-valid-hex-token", "001122"] {
         let res = run_lan_miio_udp(
             0,
-            "729061043".into(),
+            "123456789".into(),
             bad.into(),
             "xiaomi.router.rd08".into(),
             Ipv4Addr::new(127, 0, 0, 1),
@@ -278,11 +278,11 @@ async fn lan_udp_rejects_stale_and_replayed_packets() {
     let cancel = CancellationToken::new();
     let srv_task = tokio::spawn(serve_lan_miio_sock(
         srv_sock,
-        729061043,
+        123456789,
         tok,
         tok_hex,
         "xiaomi.router.rd08".into(),
-        Ipv4Addr::new(192, 168, 1, 206),
+        Ipv4Addr::new(192, 168, 1, 10),
         cancel.clone(),
     ));
 
@@ -292,13 +292,13 @@ async fn lan_udp_rejects_stale_and_replayed_packets() {
 
     // 1. Stale packet (> 120s old) must receive NO reply.
     let req_stale = serde_json::to_vec(&json!({ "id": 1, "method": "miIO.info", "params": [] })).unwrap();
-    let pkt_stale = encode_miio_udp_packet(729061043, now.wrapping_sub(600), &tok, &req_stale).unwrap();
+    let pkt_stale = encode_miio_udp_packet(123456789, now.wrapping_sub(600), &tok, &req_stale).unwrap();
     cli.send_to(&pkt_stale, srv_addr).await.unwrap();
     assert!(tokio::time::timeout(Duration::from_millis(120), cli.recv_from(&mut buf)).await.is_err());
 
     // 2. Fresh packet receives reply; exact replay receives NO reply.
     let req_ok = serde_json::to_vec(&json!({ "id": 2, "method": "miIO.info", "params": [] })).unwrap();
-    let pkt_ok = encode_miio_udp_packet(729061043, now, &tok, &req_ok).unwrap();
+    let pkt_ok = encode_miio_udp_packet(123456789, now, &tok, &req_ok).unwrap();
     cli.send_to(&pkt_ok, srv_addr).await.unwrap();
     let (n, _) = tokio::time::timeout(Duration::from_secs(2), cli.recv_from(&mut buf))
         .await
