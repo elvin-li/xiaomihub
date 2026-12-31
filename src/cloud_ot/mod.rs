@@ -653,8 +653,7 @@ pub async fn run_otu_session(
                             );
                             tracing::info!(addr = %addr, did, "cloud otu UDP :8053 fallback online");
                         }
-                        if let Some(method) = v.get("method").and_then(|x| x.as_str()) {
-                            bus.publish(&format!("local/ot/rpcDown/{method}"), pt.clone());
+                        if let Some(method) = otu_route_rx(bus, &v, &pt) {
                             let resp = build_miio_rpc_response(
                                 &v,
                                 method,
@@ -676,6 +675,22 @@ pub async fn run_otu_session(
                     }
                 }
             }
+        }
+    }
+}
+
+/// Route one decoded OTU payload onto the bus, like the OTS path: a cloud request (`method`)
+/// goes to `local/ot/rpcDown/<method>` and its name is returned so the caller can ack it; a
+/// reply to our own request (no `method`) goes to `local/ot/rpcAck` for [`rpc::CloudRpc`].
+fn otu_route_rx<'a>(bus: &MipsBus, v: &'a Value, pt: &[u8]) -> Option<&'a str> {
+    match v.get("method").and_then(|x| x.as_str()) {
+        Some(method) => {
+            bus.publish(&format!("local/ot/rpcDown/{method}"), pt.to_vec());
+            Some(method)
+        }
+        None => {
+            bus.publish("local/ot/rpcAck", pt.to_vec());
+            None
         }
     }
 }

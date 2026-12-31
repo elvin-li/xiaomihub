@@ -4,6 +4,14 @@ Release history for **XiaomiHub Native (`native` default branch, single-binary R
 
 **XiaomiHub Native（`native` 默认主分支，单文件 Rust 原生版）**更新日志。
 
+## 0.9.31 - 2026-12-31
+
+- **Full 0.9.30 audit and hardening**: fixes a crashable BLE dictionary expression, isolates bad dictionary rows, restores built-in sensor mappings, validates event arguments, negotiates Geek `.cfg` fileSync support across mixed versions, forwards OTU CloudRpc replies, and removes private test fixtures.
+- **LAN trigger reliability**: rule actions queue instead of disappearing above 32 in flight; push ownership survives lost replies and graph edits; watchdog demotion stays demoted; late pushes no longer cause false demotion; equal-value pushes are forwarded; request ids are shared with miIO; unsafe clocks cannot subscribe.
+- **Primary-role safety and Geek UI limits**: an established session closes before a secondary write; late device replies cannot continue a rule chain after demotion; global and per-IP pre-auth caps preserve connection headroom; UI logs are bounded per call and session.
+- **HAOS and docs**: adds the missing `enable_geek_engine` option to both Apps, updates all versions and option counts, documents LAN tuning and limits, and warns against same-host loopback proxies for Geek UI.
+- **全面审核修复**：修复蓝牙公式崩溃、主备混版规则配置丢失、Wi-Fi 推送误降级与动作丢失、让位后旧规则继续控制设备等问题；补齐 HAOS 极客引擎开关、测试与说明。
+
 ## 0.9.30 - 2026-12-30
 
 - **Wi-Fi device pushes without competing**: when this hub has been primary for 90 s (`XH_LAN_SUB_HOLD_SECS`), it subscribes LAN devices a rule listens to with `miIO.sub` like the official central, but only devices whose subscription is stale; a device subscribed by another central during our primary term is left alone, a device taken back is released for good, and nothing is unsubscribed on demotion (as official). Pushed `properties_changed` / `event_occured` become notify payloads at once, so Wi-Fi events work as triggers too. Until then, and for the rest, listened properties are polled every 2 s (pushing devices: 60 s watchdog).

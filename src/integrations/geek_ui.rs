@@ -118,8 +118,10 @@ pub struct GeekUiState {
     ram_cache: tokio::sync::Mutex<RamAssetCache>,
     fds_sem: Arc<tokio::sync::Semaphore>,
     ws_throttle: tokio::sync::Mutex<crate::integrations::LoginThrottle>,
-    /// Unauthenticated `/centrallinkws/` handshakes in flight per IP.
+    /// Unauthenticated `/centrallinkws/` central-link handshakes in flight per IP.
     preauth: std::sync::Mutex<HashMap<std::net::IpAddr, usize>>,
+    /// All unauthenticated Geek WebSocket handshakes in flight.
+    preauth_total: AtomicUsize,
     pub cached_count: AtomicUsize,
 }
 
@@ -214,6 +216,7 @@ impl GeekUiState {
             fds_sem: Arc::new(tokio::sync::Semaphore::new(MAX_FDS_FETCHES)),
             ws_throttle: tokio::sync::Mutex::new(crate::integrations::LoginThrottle::new()),
             preauth: std::sync::Mutex::new(HashMap::new()),
+            preauth_total: AtomicUsize::new(0),
             cached_count: AtomicUsize::new(init_cnt),
         })
     }
@@ -1201,6 +1204,18 @@ async fn handle_ws_connection(
         false
     };
     let mut authed = role_state.get() == ROLE_PRIMARY && (valid_handoff || (is_loopback && auto_on));
+    let mut preauth = if authed {
+        None
+    } else if let Some(slot) = central_link::GlobalPreauthSlot::take(&geek_state) {
+        Some(slot)
+    } else {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            tcp.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        return Ok(());
+    };
 
     // Proxy to local UNIX socket ONLY when Primary and authenticated, verifying socket type & ownership.
     if authed {
@@ -1291,7 +1306,7 @@ async fn handle_ws_connection(
                 link_hub,
                 geek_state,
             };
-            return central_link::serve(&mut tcp, rx_buf, asm, payload, ctx, &cancel).await;
+            return central_link::serve(&mut tcp, rx_buf, asm, payload, ctx, preauth.take(), &cancel).await;
         }
         pending = Some((op, payload));
     }
@@ -1339,7 +1354,7 @@ async fn handle_ws_connection(
                         geek_state: Arc::clone(&geek_state),
                     };
                     let rx = std::mem::take(&mut rx_buf);
-                    return central_link::serve(&mut tcp, rx, std::mem::take(&mut asm), payload, ctx, &cancel).await;
+                    return central_link::serve(&mut tcp, rx, std::mem::take(&mut asm), payload, ctx, preauth.take(), &cancel).await;
                 }
                 0x1 | 0x2 => {
                     if let Ok(req_v) = serde_json::from_slice::<Value>(&payload) {
@@ -1359,6 +1374,7 @@ async fn handle_ws_connection(
                                 thr.reset(peer_ip);
                                 drop(thr);
                                 authed = true;
+                                drop(preauth.take());
                                 if bus_rx.is_none() {
                                     bus_rx = Some(bus.subscribe("local/appMsg/#"));
                                 }

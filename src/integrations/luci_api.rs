@@ -1013,6 +1013,10 @@ async fn handle_save_identity(
             || g.identity.model != before.model
             || g.identity.miot_key != before.miot_key
             || g.identity.token != before.token;
+        if g.identity.did != before.did {
+            // The LAN push subscriber reads the hub DID when it subscribes.
+            crate::primary::appmsg::set_self_did(g.identity.did.trim().parse().unwrap_or(0));
+        }
         (id_chg, pw_chg)
     };
     if pw_changed {

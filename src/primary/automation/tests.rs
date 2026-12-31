@@ -351,3 +351,27 @@ fn automation_drop_delta_and_rate_limited_iot_warn() {
     assert_eq!(should_warn_iot_lag(4, &mut last_warn, &mut pending, t0 + Duration::from_secs(1)), None);
     assert_eq!(should_warn_iot_lag(5, &mut last_warn, &mut pending, t0 + Duration::from_secs(6)), Some(9));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn reload_debounce_waits_and_drains_the_whole_burst() {
+    let bus = MipsBus::new();
+    let mut rx = bus.subscribe("local/automation/reload");
+    bus.publish("local/automation/reload", b"1".to_vec());
+    assert!(rx.recv().await.is_some());
+    bus.publish("local/automation/reload", b"2".to_vec());
+    bus.publish("local/automation/reload", b"3".to_vec());
+    let task = tokio::spawn(async move {
+        super::coalesce_reload_burst(&mut rx).await;
+        rx.try_recv().is_err()
+    });
+    tokio::time::sleep(super::RELOAD_DEBOUNCE + Duration::from_millis(50)).await;
+    assert!(task.await.unwrap(), "reload burst was not drained");
+}
+
+#[test]
+fn dag_reads_property_reports_and_ignores_events() {
+    let p = serde_json::json!({"did":"d1","siid":2,"piid":1,"value":true,"type":"property"});
+    assert_eq!(super::iot_property_report(&p), Some(("d1".to_string(), 2, 1, serde_json::json!(true))));
+    let e = serde_json::json!({"did":"d1","siid":5,"eiid":1,"arguments":[],"type":"event"});
+    assert_eq!(super::iot_property_report(&e), None);
+}

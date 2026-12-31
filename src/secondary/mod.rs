@@ -655,7 +655,8 @@ async fn sync_filesync_psk_internal(
     )
     .await??;
     let resp = tokio::time::timeout(Duration::from_secs(30), async {
-        sess.write_all_app(br#"{"cmd":"list"}"#).await?;
+        // `caps:["cfg"]`: we accept geek rule `.cfg` files (a primary ignores unknown keys).
+        sess.write_all_app(br#"{"cmd":"list","caps":["cfg"]}"#).await?;
 
         let mut resp = Vec::new();
         loop {
@@ -733,6 +734,12 @@ fn apply_filesync_payload(
     }
 
     let version = root_obj.get("version").and_then(|x| x.as_u64()).unwrap_or(1);
+    // Only a primary that declares the `cfg` capability lists every `.cfg`; a payload without
+    // it (0.9.27 and older never send `.cfg`) must not prune local `.cfg` files.
+    let payload_has_cfg = root_obj
+        .get("caps")
+        .and_then(|c| c.as_array())
+        .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("cfg")));
     let has_v2_complete = version >= 2
         && root_obj.get("ok").and_then(|x| x.as_bool()) == Some(true)
         && root_obj.get("complete").and_then(|x| x.as_bool()) == Some(true);
@@ -832,11 +839,15 @@ fn apply_filesync_payload(
             if !actual_sha.eq_ignore_ascii_case(want_sha) {
                 bail!("fileSync SHA-256 mismatch for {name}");
             }
-            if name.ends_with(".cfg") {
+            let is_cfg = name.ends_with(".cfg");
+            if is_cfg {
                 // Official geek rule config (`<id>.cfg`, JSONZ of `{id, enable, uiType, userData}`).
                 let cfg: Value = serde_json::from_slice(&decode_jsonz(&bytes)?)?;
-                if cfg.get("id").and_then(|v| v.as_str()).is_none() {
+                let Some(id) = cfg.get("id").and_then(|v| v.as_str()) else {
                     bail!("fileSync rule config {name} has no id");
+                };
+                if name.strip_suffix(".cfg") != Some(id) {
+                    bail!("fileSync rule config {name} has mismatched id {id:?}");
                 }
             } else {
                 let _: AutomationGraph = if name.ends_with(".jsonz") {
@@ -849,6 +860,11 @@ fn apply_filesync_payload(
                 expected_cloud.insert(name.to_string());
             } else {
                 expected_local.insert(name.to_string());
+            }
+            if is_cfg && dir_tag == "cloudGraphs" {
+                // Counted (0.9.28-0.9.30 primaries list them) but never written: nothing reads
+                // `.cfg` under cloudGraphs.
+                continue;
             }
             staged_incoming.push((dir_tag, name.to_string(), actual_sha, bytes));
         }
@@ -990,9 +1006,13 @@ fn apply_filesync_payload(
             let Some(name) = raw_name.to_str() else {
                 continue;
             };
-            if safe_sync_filename(name) && !keep_set.contains(name) {
-                names_to_delete.push(name.to_string());
+            if !safe_sync_filename(name) || keep_set.contains(name) {
+                continue;
             }
+            if name.ends_with(".cfg") && !payload_has_cfg {
+                continue;
+            }
+            names_to_delete.push(name.to_string());
         }
         names_to_delete.sort();
         for name in names_to_delete {
@@ -2027,3 +2047,7 @@ async fn connect_and_sync_once(
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests_filesync_cfg.rs"]
+mod tests_filesync_cfg;

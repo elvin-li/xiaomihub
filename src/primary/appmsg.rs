@@ -24,8 +24,9 @@
 //!   reads never go to the cloud.
 //!
 //! Device state of LAN (miIO) devices: the official central is pushed `properties_changed` by
-//! devices it subscribed with `miIO.sub`; the native hub polls the properties the geek graphs
-//! listen to instead ([`poll`], `appmsg/WIFI_REPORTS.md`).
+//! devices it subscribed with `miIO.sub`. The native hub subscribes only when no other central
+//! holds the device ([`lansub`]) and polls the listened properties otherwise ([`poll`],
+//! `appmsg/WIFI_REPORTS.md`).
 //!
 //! Replies follow the official shapes. `rpcReq`: `{"result":[{did,siid,piid,code}]}` for
 //! `set_properties`, `{"result":[{did,siid,piid,code,value}]}` for `get_properties` and
@@ -549,18 +550,19 @@ pub fn install_router(r: Arc<AppMsgRouter>) {
 }
 
 /// The installed router.
-static SELF_DID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+static SELF_DID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Record this hub's device id (the `did` it subscribes LAN devices with). `0` is ignored.
+/// Record this hub's device id (the `did` it subscribes LAN devices with). `0` is ignored. Called
+/// at start and again when the identity is imported or changed at run time.
 pub fn set_self_did(did: u64) {
     if did != 0 {
-        let _ = SELF_DID.set(did);
+        SELF_DID.store(did, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
 /// This hub's device id, once known.
 pub fn self_did() -> Option<u64> {
-    SELF_DID.get().copied()
+    Some(SELF_DID.load(std::sync::atomic::Ordering::Relaxed)).filter(|d| *d != 0)
 }
 
 pub fn router() -> Option<Arc<AppMsgRouter>> {
@@ -641,24 +643,33 @@ fn spawn_request(
         send(rep, error_json(&NodeError::with_code(CODE_UNAVAILABLE, "stale primary role")));
         return;
     }
+    let router = Arc::clone(router);
+    if rep.is_none() {
+        // Plain publishes are rule actions. The tracked bus queue already bounds them, so wait
+        // for a worker instead of silently dropping every action beyond MAX_INFLIGHT.
+        let (gate, fence) = (Arc::clone(gate), fence.clone());
+        tasks.spawn(async move {
+            let Ok(_permit) = gate.acquire_owned().await else { return };
+            if !is_fenced_primary(&fence) {
+                return;
+            }
+            let out = if is_get { router.handle_get(&req).await } else { router.handle_rpc_req(&req).await };
+            if let Some(e) = out.get("error") {
+                tracing::debug!(error = %e, "published appMsg rpcReq failed");
+            }
+        });
+        return;
+    }
     let Ok(permit) = Arc::clone(gate).try_acquire_owned() else {
         tracing::warn!("appMsg service saturated; request refused");
         send(rep, error_json(&NodeError::with_code(CODE_BUSY, "appMsg busy")));
         return;
     };
-    let router = Arc::clone(router);
     tasks.spawn(async move {
         let _permit = permit;
         let out = if is_get { router.handle_get(&req).await } else { router.handle_rpc_req(&req).await };
-        match rep {
-            Some(r) => {
-                let _ = r.send(out.to_string().into_bytes());
-            }
-            None => {
-                if let Some(e) = out.get("error") {
-                    tracing::debug!(error = %e, "published appMsg rpcReq failed");
-                }
-            }
+        if let Some(r) = rep {
+            let _ = r.send(out.to_string().into_bytes());
         }
     });
 }

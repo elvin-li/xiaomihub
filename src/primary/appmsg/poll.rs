@@ -359,10 +359,20 @@ pub async fn run_lan_poller_shared<F>(
             let did = p["did"].as_str().unwrap_or_default().to_string();
             if let Some(s) = &shared {
                 let (si, pi) = (p["siid"].as_u64().unwrap_or(0) as u32, p["piid"].as_u64().unwrap_or(0) as u32);
+                let push_seq = s.push_seq(&did);
                 if !s.record(&did, si, pi, &p["value"], true) {
                     continue;
                 }
                 if s.is_pushing(&did) {
+                    // A correct push can arrive just after this watchdog read. Give it one second;
+                    // its generation changes even when the reported value is identical.
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    }
+                    if s.push_seq(&did) != push_seq {
+                        continue;
+                    }
                     s.demote(&did);
                 }
             }

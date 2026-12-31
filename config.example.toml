@@ -37,6 +37,7 @@ cloud_ot = true                  # Native ots (:443 TLS-PSK) + otu (:8053) + loc
 secondary = true                 # Standby mTLS central sync + hotDataSync v3.4 + fileSync receiver
 primary_failover = true          # Lazy Primary hub (0 resources until promoted or offline primary)
 primary_automation = true        # Native 11-node reactive DAG automation engine (*.jsonz)
+geek_engine = true               # Native Geek UI engine (26 card types); owns autoLocal/graphs
 ble_gateway = true               # MiBeacon 0xFE95 AES-128-CCM passive decryption & gateway
 ble_mesh = false                 # BLE Mesh 1.0/2.0 GATT Proxy (0x1828) & 0x038F control
 esphome_proxies = true           # Up to 16 ESPHome Bluetooth Proxy (:6053) distributed nodes

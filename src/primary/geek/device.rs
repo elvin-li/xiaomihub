@@ -22,8 +22,9 @@
 //! fires when something publishes the official event shape
 //! `{did,siid,eiid,arguments:[{piid,value}]}` on that topic; the engine already routes it
 //! (`Engine::notification_param`). Mapping a vendor event to an `eiid` needs the device's
-//! MIoT spec, which the native stack does not carry. LAN devices publish no reports on native
-//! (no miIO subscription), so a `deviceInput` on a Wi-Fi device never fires.
+//! MIoT spec, which the native stack does not carry. LAN (Wi-Fi) devices report through the
+//! appMsg poller (`origin:"lanPoll"`) and, when the hub may subscribe, through device pushes
+//! (`origin:"lanPush"`, events included); see `appmsg/WIFI_REPORTS.md`.
 
 use super::node::NodeError;
 use crate::primary::appmsg::AppMsgRouter;

@@ -514,6 +514,28 @@ async fn service_answers_rpc_get_and_published_requests() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn published_actions_wait_for_capacity_but_rpc_callers_get_busy() {
+    let lan = FakeLan::new(Ok(json!([{ "code": 0 }])));
+    let r = router(MeshCommandBus::new(), UniHomeLinkHub::new(), dir(), lan.clone());
+    let gate = Arc::new(Semaphore::new(0));
+    let mut tasks = JoinSet::new();
+    let set = req("wifi1", "set_properties", json!([{"did":"wifi1","siid":2,"piid":1,"value":1}]));
+
+    spawn_request(&mut tasks, &gate, &r, &None, set.clone(), None, false);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(lan.calls().is_empty(), "queued publish ran without capacity");
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    spawn_request(&mut tasks, &gate, &r, &None, set, Some(tx), false);
+    let busy: Value = serde_json::from_slice(&rx.await.unwrap()).unwrap();
+    assert_eq!(busy["error"]["code"], CODE_BUSY, "RPC caller did not get busy");
+
+    gate.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(1), tasks.join_next()).await.expect("queued action finishes");
+    assert_eq!(lan.calls().len(), 1, "queued publish was dropped");
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn service_refuses_requests_outside_the_primary_fence() {
     let bus = Arc::new(MipsBus::new());
     let lan = FakeLan::new(Ok(json!([])));
@@ -876,46 +898,6 @@ mod poller {
     }
 }
 
-/// Read-only check against one real legacy miIO device. Run by hand with `XH_REAL_MIIO_IP` and
-/// `XH_REAL_MIIO_TOKEN` set; only `miIO.info`, `get_status` and `get_properties` are sent, and
-/// the token is never printed.
-#[tokio::test(flavor = "current_thread")]
-#[ignore = "talks to a real device on the LAN"]
-async fn real_device_read_only_probe() {
-    use super::miio::CODE_METHOD_NOT_FOUND;
-    use super::poll::{LanPoller, PollConfig};
-    let (Ok(ip), Ok(token)) = (std::env::var("XH_REAL_MIIO_IP"), std::env::var("XH_REAL_MIIO_TOKEN")) else {
-        panic!("set XH_REAL_MIIO_IP and XH_REAL_MIIO_TOKEN");
-    };
-    let t = parse_target(ip.trim_matches('"'), token.trim_matches('"')).expect("LAN ip + 32 hex token");
-    let lan = MiioLan::new();
-    let to = Duration::from_secs(5);
-    let info = lan.call(t.clone(), "miIO.info", json!([]), to).await;
-    match &info {
-        Ok(v) => println!("miIO.info: model={} fw_ver={} hw_ver={}", v["model"], v["fw_ver"], v["hw_ver"]),
-        Err(e) => println!("miIO.info: error {} {:?}", e.code, e.message),
-    }
-    let status = lan.call(t.clone(), "get_status", json!([]), to).await;
-    match &status {
-        Ok(v) => {
-            let s = &v[0];
-            println!("get_status: state={} battery={} fan_power={} in_cleaning={}", s["state"], s["battery"], s["fan_power"], s["in_cleaning"]);
-        }
-        Err(e) => println!("get_status: error {} {:?}", e.code, e.message),
-    }
-    let props = lan.call(t.clone(), "get_properties", json!([{"did":"real","siid":2,"piid":1}]), to).await;
-    println!("get_properties: {:?}", props.as_ref().map_err(|e| (e.code, e.message.clone())));
-    assert_eq!(props.unwrap_err().code, CODE_METHOD_NOT_FOUND, "legacy firmware: unknown_method -> error");
-    // The poller classifies it as legacy and stops reading it every period.
-    let dir = FakeDir::with(&[("real", "0", ip.trim_matches('"'), token.trim_matches('"'))]);
-    let r = AppMsgRouter::new(MeshCommandBus::new(), UniHomeLinkHub::new(), Some(dir), lan);
-    let mut p = LanPoller::new(r, PollConfig::default());
-    let now = tokio::time::Instant::now();
-    assert!(p.poll_due(&[("real".into(), 2, 1)], now).await.is_empty());
-    let wait = p.next_due().unwrap() - now;
-    println!("poller: next read of the legacy device in {} s", wait.as_secs());
-    assert_eq!(wait, PollConfig::default().recheck);
-}
 
 // ---------------------------------------------------------------------- LAN push subscriptions
 
@@ -931,6 +913,7 @@ mod lan_push {
         subscriber: Option<SocketAddr>,
         subs: Vec<Value>,
         acks: usize,
+        drop_sub_replies: bool,
     }
 
     /// Fake subscribable miIO device: HELLO replies carry `MSUB/PUB` status, `miIO.sub` is
@@ -967,8 +950,11 @@ mod lan_push {
                         b.subscriber = Some(from);
                         b.subs.push(msg["params"].clone());
                     }
-                    let r = json!({"id": msg["id"], "result": {"code": 0}});
-                    let _ = s2.send_to(&c2.pack(0x1234_5678, 1001, r.to_string().as_bytes()).unwrap(), from).await;
+                    let drop_reply = book.lock().unwrap().drop_sub_replies;
+                    if !drop_reply {
+                        let r = json!({"id": msg["id"], "result": {"code": 0}});
+                        let _ = s2.send_to(&c2.pack(0x1234_5678, 1001, r.to_string().as_bytes()).unwrap(), from).await;
+                    }
                 } else if msg.get("result").is_some() {
                     book.lock().unwrap().acks += 1;
                 }
@@ -992,29 +978,55 @@ mod lan_push {
         dev: tokio::task::JoinHandle<()>,
         bus: Arc<MipsBus>,
         state: Arc<LanPushState>,
+        listen: Arc<std::sync::atomic::AtomicBool>,
         role: Arc<HubRoleState>,
         task: tokio::task::JoinHandle<()>,
     }
 
     async fn rig(initial_ts: u32, hold_off: Duration) -> Rig {
-        let book = Arc::new(Mutex::new(SubBook { update_ts: initial_ts, ..Default::default() }));
+        rig_with_drop(initial_ts, hold_off, false).await
+    }
+
+    async fn rig_with_drop(initial_ts: u32, hold_off: Duration, drop_sub_replies: bool) -> Rig {
+        let book = Arc::new(Mutex::new(SubBook { update_ts: initial_ts, drop_sub_replies, ..Default::default() }));
         let (port, dev_sock, crypto, dev) = fake_sub_device(Arc::clone(&book)).await;
         let dir = FakeDir::with(&[("plug", "0", "127.0.0.1", TOKEN)]);
         let r = AppMsgRouter::new(MeshCommandBus::new(), UniHomeLinkHub::new(), Some(dir), MiioLan::with_port(port));
         let bus = Arc::new(MipsBus::new());
         let state = LanPushState::new();
         let cfg = SubConfig { hold_off, keepalive: Duration::from_millis(100), device_port: port, ..SubConfig::default() };
-        let sub = LanSubscriber::new(r, Arc::clone(&bus), Arc::clone(&state), cfg, 729_061_043, std::net::Ipv4Addr::LOCALHOST)
+        let sub = LanSubscriber::new(r, Arc::clone(&bus), Arc::clone(&state), cfg, 123_456_789, std::net::Ipv4Addr::LOCALHOST)
             .await
             .unwrap();
         let role = Arc::new(HubRoleState::new(ROLE_PRIMARY));
+        let listen = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let listen_for_task = Arc::clone(&listen);
         let task = tokio::spawn(run_lan_subscriber(
             sub,
-            || vec!["plug".to_string()],
+            move || {
+                if listen_for_task.load(Ordering::Relaxed) { vec!["plug".to_string()] } else { Vec::new() }
+            },
             Some((Arc::clone(&role), role.epoch())),
             CancellationToken::new(),
         ));
-        Rig { book, dev_sock, crypto, dev, bus, state, role, task }
+        Rig { book, dev_sock, crypto, dev, bus, state, listen, role, task }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_hub_did_set_after_start_is_used() {
+        let book = Arc::new(Mutex::new(SubBook::default()));
+        let (port, _s, _c, dev) = fake_sub_device(Arc::clone(&book)).await;
+        let dir = FakeDir::with(&[("plug", "0", "127.0.0.1", TOKEN)]);
+        let r = AppMsgRouter::new(MeshCommandBus::new(), UniHomeLinkHub::new(), Some(dir), MiioLan::with_port(port));
+        let cfg = SubConfig { hold_off: Duration::from_millis(100), keepalive: Duration::from_millis(100), device_port: port, ..SubConfig::default() };
+        let sub = LanSubscriber::new(r, Arc::new(MipsBus::new()), LanPushState::new(), cfg, 0, std::net::Ipv4Addr::LOCALHOST).await.unwrap();
+        let role = Arc::new(HubRoleState::new(ROLE_PRIMARY));
+        let task = tokio::spawn(run_lan_subscriber(sub, || vec!["plug".to_string()], Some((Arc::clone(&role), role.epoch())), CancellationToken::new()));
+        crate::primary::appmsg::set_self_did(987_654_321);
+        assert!(wait_for(|| !book.lock().unwrap().subs.is_empty(), 3000).await, "no subscription after the DID arrived");
+        assert_eq!(book.lock().unwrap().subs[0]["did"], json!("987654321"));
+        dev.abort();
+        task.abort();
     }
 
     async fn wait_for(mut f: impl FnMut() -> bool, ms: u64) -> bool {
@@ -1035,7 +1047,7 @@ mod lan_push {
         assert!(r.book.lock().unwrap().subs.is_empty(), "subscribed inside the hold-off");
         assert!(wait_for(|| !r.book.lock().unwrap().subs.is_empty(), 3000).await, "never subscribed");
         let p = r.book.lock().unwrap().subs[0].clone();
-        assert_eq!((p["version"].clone(), p["did"].clone(), p["sub_method"].clone()), (json!("2.0"), json!("729061043"), json!(".")));
+        assert_eq!((p["version"].clone(), p["did"].clone(), p["sub_method"].clone()), (json!("2.0"), json!("123456789"), json!(".")));
         assert!(wait_for(|| r.state.is_pushing("plug"), 2000).await);
         let to = r.book.lock().unwrap().subscriber.unwrap();
         let msg = json!({"id": 7, "method": "properties_changed", "params": [{"did":"plug","siid":2,"piid":1,"value":true}]});
@@ -1044,12 +1056,27 @@ mod lan_push {
         let got = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.expect("push published").unwrap();
         let v: Value = serde_json::from_slice(&got.payload).unwrap();
         assert_eq!((v["siid"].clone(), v["value"].clone(), v["origin"].clone()), (json!(2), json!(true), json!("lanPush")));
+        // A new push id is a new device report even when its value is unchanged.
+        push(&r.dev_sock, &r.crypto, to, json!({"id": 9, "method": "properties_changed", "params": [{"did":"plug","siid":2,"piid":1,"value":true}]})).await;
+        let got = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.expect("equal push published").unwrap();
+        let v: Value = serde_json::from_slice(&got.payload).unwrap();
+        assert_eq!((v["type"].clone(), v["value"].clone()), (json!("property"), json!(true)));
         push(&r.dev_sock, &r.crypto, to, json!({"id": 8, "method": "event_occured", "params": {"did":"plug","siid":5,"eiid":1,"arguments":[]}})).await;
         let got = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.expect("event published").unwrap();
         let v: Value = serde_json::from_slice(&got.payload).unwrap();
-        assert_eq!(v["type"], "event", "the duplicate push was published twice");
-        assert!(wait_for(|| r.book.lock().unwrap().acks >= 3, 2000).await, "every push is acknowledged");
+        assert_eq!(v["type"], "event", "the same-id duplicate was published");
+        assert!(wait_for(|| r.book.lock().unwrap().acks >= 4, 2000).await, "every push is acknowledged");
         assert_eq!(r.book.lock().unwrap().subs.len(), 1, "re-subscribed although the device is ours");
+        r.dev.abort();
+        r.task.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_lost_subscription_reply_is_recovered_from_the_next_hello() {
+        let r = rig_with_drop(0, Duration::from_millis(200), true).await;
+        assert!(wait_for(|| !r.book.lock().unwrap().subs.is_empty(), 3000).await, "subscription not sent");
+        assert!(wait_for(|| r.state.is_pushing("plug"), 3000).await, "HELLO did not recover ownership");
+        assert_eq!(r.book.lock().unwrap().subs.len(), 1, "lost reply caused a duplicate subscription");
         r.dev.abort();
         r.task.abort();
     }
@@ -1087,6 +1114,70 @@ mod lan_push {
         assert!(!r.state.is_pushing("plug"));
         assert_eq!(r.book.lock().unwrap().subs.len(), 1);
         r.dev.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confirmed_subscription_survives_graph_remove_and_readd() {
+        let r = rig(0, Duration::from_millis(200)).await;
+        assert!(wait_for(|| r.state.is_pushing("plug"), 3000).await);
+        r.listen.store(false, Ordering::Relaxed);
+        assert!(wait_for(|| !r.state.is_pushing("plug"), 3000).await, "removed graph stayed active");
+        r.listen.store(true, Ordering::Relaxed);
+        assert!(wait_for(|| r.state.is_pushing("plug"), 3000).await, "ownership was forgotten");
+        assert_eq!(r.book.lock().unwrap().subs.len(), 1, "graph edit re-subscribed");
+        r.dev.abort();
+        r.task.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn watchdog_demotion_survives_later_hello_replies() {
+        let r = rig(0, Duration::from_millis(200)).await;
+        assert!(wait_for(|| r.state.is_pushing("plug"), 3000).await);
+        r.state.demote("plug");
+        assert!(!r.state.is_pushing("plug"));
+        // The fake sends a HELLO every 100 ms and still reports our update_ts.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!r.state.is_pushing("plug"), "HELLO undid watchdog demotion");
+        assert_eq!(r.book.lock().unwrap().subs.len(), 1, "demotion re-subscribed");
+        r.dev.abort();
+        r.task.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_late_push_during_watchdog_read_does_not_demote() {
+        let bus = Arc::new(MipsBus::new());
+        let lan = FakeLan::new(Ok(json!([{"did":"wifi1","siid":2,"piid":1,"code":0,"value":1}])));
+        let router = router(MeshCommandBus::new(), UniHomeLinkHub::new(), dir(), lan.clone());
+        let state = LanPushState::new();
+        state.record("wifi1", 2, 1, &json!(1), true);
+        state.set_pushing("wifi1", true);
+        let cfg = super::super::poll::PollConfig {
+            interval: Duration::from_millis(40),
+            watchdog: Duration::from_millis(40),
+            jitter_pct: 0,
+            idle: Duration::from_millis(10),
+            ..Default::default()
+        };
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(super::super::poll::run_lan_poller_shared(
+            router,
+            bus,
+            || vec![("wifi1".to_string(), 2, 1)],
+            None,
+            cfg,
+            Some(Arc::clone(&state)),
+            cancel.clone(),
+        ));
+        assert!(wait_for(|| !lan.calls().is_empty(), 1000).await, "baseline read missing");
+        lan.set_reply(Ok(json!([{"did":"wifi1","siid":2,"piid":1,"code":0,"value":2}])));
+        let before = lan.calls().len();
+        assert!(wait_for(|| lan.calls().len() > before, 1000).await, "watchdog read missing");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        state.record_push("wifi1", 2, 1, &json!(2));
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(state.is_pushing("wifi1"), "late push caused a false demotion");
+        cancel.cancel();
+        task.await.unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]

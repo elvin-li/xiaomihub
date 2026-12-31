@@ -780,7 +780,7 @@ async fn link01_unkeyed_unix_socket_stays_compatible() {
 fn sub_snapshot_exports_local_hub_self_identity_and_role() {
     let hub = UniHomeLinkHub::new();
     hub.set_hub_identity(HubSelfIdentity {
-        did: "729061043".into(),
+        did: "123456789".into(),
         model: "xiaomi.router.rd08".into(),
         mac: "64:c9:01:ed:bd:18".into(),
         name: "rd08_minet_bd18".into(),
@@ -789,7 +789,7 @@ fn sub_snapshot_exports_local_hub_self_identity_and_role() {
     let rs = HubRoleState::new(crate::secondary::ROLE_SECONDARY);
     let snap = hub.build_sub_snapshot(&rs).to_json();
     assert_eq!(snap["bridge_online"], serde_json::json!(true));
-    assert_eq!(snap["hub_did"], serde_json::json!("729061043"));
+    assert_eq!(snap["hub_did"], serde_json::json!("123456789"));
     assert_eq!(snap["hub_model"], serde_json::json!("xiaomi.router.rd08"));
     assert_eq!(snap["hub_mac"], serde_json::json!("64:c9:01:ed:bd:18"));
     assert_eq!(snap["hub_name"], serde_json::json!("rd08_minet_bd18"));

@@ -118,7 +118,7 @@ const MAX_ID: u32 = 9999;
 /// `roborock.vacuum.s5`: right after a restart the ids 1, 2, ... went unanswered), so the counter
 /// starts at a clock-derived point instead of 1 and a restarted process does not reuse the ids
 /// it sent just before.
-fn next_id() -> u32 {
+pub(super) fn next_id() -> u32 {
     let ctr = NEXT_ID.get_or_init(|| {
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         AtomicU32::new((secs.wrapping_mul(8) % u64::from(MAX_ID)) as u32)

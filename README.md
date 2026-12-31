@@ -24,7 +24,7 @@
 > **License Notice / 许可声明**: This repository is **Source-Available, Personal Non-Commercial, No-Modification**, **NOT open-source software**. Without prior written permission from `elvin-li`, any commercial use, modification (including private patches, rebranding, or running modified versions), copying, derivative works, or redistribution is strictly prohibited. See [LICENSE](LICENSE).
 > 本项目为**源码公开・仅限个人非商用原样自用（严禁商用、严禁修改）**，**并非开源软件**，未经著作权人书面许可严禁任何商用、修改或再分发。详见 [LICENSE](LICENSE)。
 
-**XiaomiHub Native (`v0.9.30-native`) is now the default and canonical branch of this repository.** Both the Home Assistant OS App Store packages (`xiaomihub` and `xiaomihub_native`) and the multi-arch Docker images (`ghcr.io/elvin-li/xiaomihub:latest` & `xiaomihub-native:latest`) ship the compiled **single-binary Rust** runtime (`~14 MB RAM`, `~4.6 MB` stripped binary) — with **zero Python, zero Docker requirement, zero `qemu-arm` / `mosquitto` / `stunnel` / `nginx`, and zero proprietary Xiaomi binaries ever required**.
+**XiaomiHub Native (`v0.9.31-native`) is now the default and canonical branch of this repository.** Both the Home Assistant OS App Store packages (`xiaomihub` and `xiaomihub_native`) and the multi-arch Docker images (`ghcr.io/elvin-li/xiaomihub:latest` & `xiaomihub-native:latest`) ship the compiled **single-binary Rust** runtime (`~14 MB RAM`, `~4.6 MB` stripped binary) — with **zero Python, zero Docker requirement, zero `qemu-arm` / `mosquitto` / `stunnel` / `nginx`, and zero proprietary Xiaomi binaries ever required**.
 
 > **Notice**: The previous Python container branch ([`main`](https://github.com/elvin-li/xiaomihub/tree/main), frozen at `v0.6.7`) is **discontinued** and receives no further feature updates, bug fixes, or releases. It is retained solely to track official Xiaomi central-hub update libraries/firmware changes as a reference for updating the Rust `native` edition.
 
@@ -64,9 +64,9 @@
 | **Proprietary Xiaomi files** | **Never required** (even for Cloud OT & failover) | Optional BYO `armv7_image.tar` / `miio_client` for Path B |
 | **Local automation engine** | Built-in **11-node `.jsonz` DAG** engine in Rust | Via official `central_software_pack` |
 | **Mesh health monitoring** | **Phase-2 Lifeguard 3-state monitor** (`Online`/`Suspect`/`Offline`) | Basic timeout & proxy reconnect |
-| **Subsystem overhead** | **12 zero-cost `[features]`** hot toggles (0 tasks/sockets when off) | Multi-service container config |
+| **Subsystem overhead** | **13 zero-cost `[features]`** hot toggles (0 tasks/sockets when off) | Multi-service container config |
 | **Config file & CLI** | `config.local.toml` (`xiaomihub run` / `check` / `service-unit`) | `hub.yaml` / `docker-compose.linux.yml` / `apple-up.sh` |
-| **HAOS App Store & GHCR** | Canonical `xiaomihub` & `xiaomihub_native` (`0.9.30`), `ghcr.io/...:latest` | Archived on `main` branch (`v0.6.6`) |
+| **HAOS App Store & GHCR** | Canonical `xiaomihub` & `xiaomihub_native` (`0.9.31`), `ghcr.io/...:latest` | Archived on `main` branch (`v0.6.6`) |
 | **Upgrades** | GitHub Release binary, Docker pull, or HAOS App Store | Container image / `ota_package.tar.xz` |
 
 ---
@@ -101,7 +101,7 @@
 ## Key Features
 
 - **Single-Binary Pure-Rust Executable (~14 MB RAM / ~4.6 MB Binary)**: Bundled SQLite WAL, pure-Rust `rustls` mTLS, TLS 1.2 PSK / ECDHE-PSK, AES-128-CCM / CMAC / RC4 / HKDF, Noise `NNpsk0`, and `zlib-rs` — plus ARMv8 hardware AES acceleration (`aes_armv8` / `polyval_armv8`). Zero Python, zero `qemu-arm`, zero external `mosquitto` / `stunnel` / `nginx`, and zero proprietary Xiaomi files.
-- **12 Zero-Cost `[features]` Hot Toggles**: Every subsystem (`cloud_ot`, `secondary`, `primary_failover`, `primary_automation`, `ble_gateway`, `ble_mesh`, `esphome_proxies`, `host_ble`, `unihome_link`, `ha_mqtt`, `geek_ui`, `web_console`) can be turned off in `config.local.toml` or toggled live via `POST /api/features` — **disabled modules allocate 0 Tokio tasks, 0 sockets, and 0 memory buffers**.
+- **13 Zero-Cost `[features]` Hot Toggles**: Every subsystem (`cloud_ot`, `secondary`, `primary_failover`, `primary_automation`, `geek_engine`, `ble_gateway`, `ble_mesh`, `esphome_proxies`, `host_ble`, `unihome_link`, `ha_mqtt`, `geek_ui`, `web_console`) can be turned off in `config.local.toml` or toggled live via `POST /api/features` — **disabled modules allocate 0 Tokio tasks, 0 sockets, and 0 memory buffers**.
 - **Native Cloud OT & Hard Offline Barrier**: Built-in `ots` TLS-PSK (`:443`) + `otu` UDP (`:8053`) fallback + LAN miIO UDP (`:54321`), guarded by `core.offline_floor` and `XH_OFFLINE=1` process-wide egress blocking.
 - **Standby Sync, Lazy Primary Failover & 11-Node `.jsonz` DAG Engine**: Tracks `_miot-central._tcp.local.` via native macOS Bonjour or Linux raw UDP mDNS; syncs `hotDataSync v3.4` (`:18883` mTLS) and `fileSync` (`:18873` TLS-PSK) silently while standby (Primary stack stays idle at zero tasks). Promotes automatically on primary loss — activating mTLS Broker (up to 64 clients), `devInfo`, `appMsg`, `lightGroup`, and the native **11-node `.jsonz` reactive DAG engine** — and abdicates cleanly when the primary returns.
 - **MiBeacon v2–v5, BLE Mesh 1.0/2.0, 16 ESPHome Proxies & Lifeguard 3-State Health Monitor**: Host scanning via macOS CoreBluetooth / Linux raw BlueZ HCI plus up to **16 ESPHome `:6053` nodes** (plaintext & Noise `NNpsk0`, staggered co-TX). Includes 2048-slot pre-decrypt dedup, Xiaomi `0x038F` & SIG Mesh + HSL, `0xFE95` RDT provisioning, `256-SEQ` block allocation, `ERR_READONLY` standby protection, and the **Phase-2 Lifeguard 3-State Mesh Health Monitor** (`src/ble/mesh_health.rs`: power-aware `Mains`/`Battery`/`Sleepy`/`EventOnly` classification, `Online`/`Suspect`/`Offline`, adaptive EMA/p75 silence & p90 RTT timeouts, circuit breaker, canary checks, and Hardwired vs. Flex switch bindings).
@@ -118,13 +118,13 @@
 
 ## Quick Start
 
-> Full installation guides, 21 HAOS options, full `config.local.toml` schema & legacy migration: **[docs/INSTALL.md](docs/INSTALL.md)** · Step-by-step walkthroughs: **[docs/TUTORIAL.md](docs/TUTORIAL.md)**
+> Full installation guides, 23 HAOS options, full `config.local.toml` schema & legacy migration: **[docs/INSTALL.md](docs/INSTALL.md)** · Step-by-step walkthroughs: **[docs/TUTORIAL.md](docs/TUTORIAL.md)**
 
 ### 1. Home Assistant OS (HAOS `2026.9+`) App Store (Recommended)
 
-Both App Store entries now run the **identical Native Rust `0.9.30` image** (`aarch64`, `amd64`, `armv7`):
-- **XiaomiHub (`xiaomihub`)** — canonical app (`ghcr.io/elvin-li/xiaomihub-addon-{arch}:0.9.30`)
-- **XiaomiHub Native (`xiaomihub_native`)** — dedicated native slug (`ghcr.io/elvin-li/xiaomihub-native-addon-{arch}:0.9.30`)
+Both App Store entries now run the **identical Native Rust `0.9.31` image** (`aarch64`, `amd64`, `armv7`):
+- **XiaomiHub (`xiaomihub`)** — canonical app (`ghcr.io/elvin-li/xiaomihub-addon-{arch}:0.9.31`)
+- **XiaomiHub Native (`xiaomihub_native`)** — dedicated native slug (`ghcr.io/elvin-li/xiaomihub-native-addon-{arch}:0.9.31`)
 
 1. Click the badge below (or add `https://github.com/elvin-li/xiaomihub` under **Settings → Apps → App Store → ⋮ → Repositories**):
 
@@ -132,11 +132,11 @@ Both App Store entries now run the **identical Native Rust `0.9.30` image** (`aa
 2. Install **XiaomiHub** (or **XiaomiHub Native**), start it, and click **Open Web UI** (`http://<HAOS-IP>:18088/identity`).
 3. Choose **Path A** (QR key sync / JSON import + offline mode) or **Path B** (import a **spare** router identity alongside your production router).
 
-See [xiaomihub/DOCS.md](xiaomihub/DOCS.md) and [xiaomihub-native/DOCS.md](xiaomihub-native/DOCS.md) for all 21 options.
+See [xiaomihub/DOCS.md](xiaomihub/DOCS.md) and [xiaomihub-native/DOCS.md](xiaomihub-native/DOCS.md) for all 23 options.
 
 ### 2. Prebuilt Standalone Binary (macOS & Linux — Zero Docker / Rust Required)
 
-Download your platform archive from [Releases (`native-v0.9.30` / latest)](https://github.com/elvin-li/xiaomihub/releases/latest) and verify `SHA256SUMS.txt`:
+Download your platform archive from [Releases (`native-v0.9.31` / latest)](https://github.com/elvin-li/xiaomihub/releases/latest) and verify `SHA256SUMS.txt`:
 
 | Platform | Archive | Notes |
 | --- | --- | --- |
@@ -149,7 +149,7 @@ Download your platform archive from [Releases (`native-v0.9.30` / latest)](https
 
 ```sh
 # 1. Download & extract (example: Linux arm64; swap archive name for your platform)
-curl -fLO https://github.com/elvin-li/xiaomihub/releases/download/native-v0.9.30/xiaomihub-linux-arm64.tar.gz
+curl -fLO https://github.com/elvin-li/xiaomihub/releases/download/native-v0.9.31/xiaomihub-linux-arm64.tar.gz
 tar -xzf xiaomihub-linux-arm64.tar.gz
 
 # 2. Copy config, validate, and run
@@ -196,7 +196,7 @@ docker run -d \
 | `xiaomihub run --config <path> [--haos-options <options.json>]` | Run the supervised XiaomiHub native daemon |
 | `xiaomihub check --config <path> [--haos-options <options.json>]` | Validate TOML config, guardrails, and print active features |
 | `xiaomihub service-unit --platform <macos\|linux> --config <path>` | Print a `launchd` plist or `systemd` unit file to stdout |
-| `xiaomihub -h \| --help` · `xiaomihub -V \| --version` | Print usage help or version (`0.9.30-native`) |
+| `xiaomihub -h \| --help` · `xiaomihub -V \| --version` | Print usage help or version (`0.9.31-native`) |
 
 ### `[features]` Hot Toggles (Zero Overhead When `false`)
 
@@ -224,6 +224,16 @@ docker run -d \
 | `XH_OFFLINE` | Unset | `1`/`true`/`TRUE`/`yes` enforces a process-wide hard offline egress barrier |
 | `XH_HAOS_OPTIONS` | Unset | Default path fallback for `--haos-options` |
 | `XH_WORKER_THREADS` | `2` | Tokio multi-thread runtime worker count (512 KiB stack, max 8 blocking threads) |
+| `XH_LAN_POLL_SECS` | `2` | Wi-Fi fallback polling interval in seconds (`2..=3600`; `0` disables polling) |
+| `XH_LAN_POLL_MAX_DEVICES` | `16` | Most Wi-Fi devices polled for Geek rules (`1..=256`) |
+| `XH_LAN_SUB_HOLD_SECS` | `90` | Primary hold time before safe Wi-Fi push subscription (`30..=3600`; `0` disables subscription) |
+
+### Geek Engine Operational Limits
+
+- Wi-Fi rule inputs poll every 2 seconds until the 90-second safe subscription hold ends; at most 16 Wi-Fi devices are tracked by default.
+- Lock events without the required `operationMethod` are ignored.
+- Holiday rules need a live Xiaomi Cloud session to refresh the holiday table.
+- The BLE specification catalog is loaded at process start; restart after replacing it.
 
 ---
 
@@ -257,7 +267,7 @@ docker run -d \
 <details>
 <summary><strong>1. Which branch should new users pick — <code>native</code> or <code>main</code>?</strong></summary>
 
-**`native` (default branch).** It is a ~14 MB single Rust binary with zero Python, zero `qemu-arm`, zero proprietary Xiaomi files, built-in 11-node `.jsonz` DAG automation, and Phase-2 Lifeguard 3-state Mesh health monitoring. Both HAOS App Store entries and `ghcr.io/elvin-li/xiaomihub:latest` now point to Native Rust `0.9.30`. The `main` branch preserves the legacy Python container edition (`v0.6.6`).
+**`native` (default branch).** It is a ~14 MB single Rust binary with zero Python, zero `qemu-arm`, zero proprietary Xiaomi files, built-in 11-node `.jsonz` DAG automation, and Phase-2 Lifeguard 3-state Mesh health monitoring. Both HAOS App Store entries and `ghcr.io/elvin-li/xiaomihub:latest` now point to Native Rust `0.9.31`. The `main` branch preserves the legacy Python container edition (`v0.6.6`).
 </details>
 
 <details>
@@ -269,7 +279,7 @@ docker run -d \
 <details>
 <summary><strong>3. What is the difference between <code>xiaomihub</code> and <code>xiaomihub_native</code> in HAOS?</strong></summary>
 
-Both run the **exact same `0.9.30` Native Rust single binary** and expose the exact same 21 configuration options. `xiaomihub` exists so existing HAOS users seamlessly upgrade from the legacy container edition without losing their App slug; `xiaomihub_native` is the dedicated native slug.
+Both run the **exact same `0.9.31` Native Rust single binary** and expose the exact same 23 configuration options. `xiaomihub` exists so existing HAOS users seamlessly upgrade from the legacy container edition without losing their App slug; `xiaomihub_native` is the dedicated native slug.
 </details>
 
 <details>
@@ -304,6 +314,7 @@ In default `auto` mode while a healthy primary hub is online, XiaomiHub acts as 
 - **Hard Offline Barrier**: `core.offline_floor = true` or `XH_OFFLINE=1` blocks all non-loopback cloud egress.
 - **Credential Hygiene**: `config.local.toml` and key files are written atomically with `0600` permissions on Unix. One-shot Xiaomi Cloud QR login strictly allowlists Xiaomi HTTPS `:443` hosts and **never** persists `ssecurity`, `serviceToken`, or account credentials to disk.
 - **Admin Rate Limiting**: Non-loopback console writes and `POST /api/features` require authentication guarded by `LoginThrottle`.
+- **Do Not Loopback-Proxy Geek UI**: Do not expose `:18086` through a same-host reverse proxy, SSH tunnel, or port forward. Loopback is trusted for local auto-login; use the direct LAN port and the authenticated LuCI handoff link.
 - **Zero-Cost Exposure Reduction**: Disabling unused `[features]` closes their listeners completely.
 
 ---
@@ -312,10 +323,10 @@ In default `auto` mode while a healthy primary hub is online, XiaomiHub acts as 
 
 | Path | Description |
 | --- | --- |
-| **[docs/INSTALL.md](docs/INSTALL.md)** | HAOS (21 options), standalone binary + `launchd`/`systemd`, Docker, legacy migration & full TOML schema |
+| **[docs/INSTALL.md](docs/INSTALL.md)** | HAOS (23 options), standalone binary + `launchd`/`systemd`, Docker, legacy migration & full TOML schema |
 | **[docs/TUTORIAL.md](docs/TUTORIAL.md)** | Path A/B setup, EN ↔ ZH Web Console cheat sheet, JSON APIs, Lifeguard 3-state monitor, UniHome Link & HA MQTT |
 | **[docs/FAQ.md](docs/FAQ.md)** | 16 Q&As covering Native vs Container, security, ESP32 proxies, Lifeguard & troubleshooting |
-| **[xiaomihub/DOCS.md](xiaomihub/DOCS.md)** · **[xiaomihub-native/DOCS.md](xiaomihub-native/DOCS.md)** | HAOS App Store docs (both `0.9.30` Native Rust) |
+| **[xiaomihub/DOCS.md](xiaomihub/DOCS.md)** · **[xiaomihub-native/DOCS.md](xiaomihub-native/DOCS.md)** | HAOS App Store docs (both `0.9.31` Native Rust) |
 | **[xiaomihub-native/CHANGELOG.md](xiaomihub-native/CHANGELOG.md)** · **[xiaomihub/CHANGELOG.md](xiaomihub/CHANGELOG.md)** | Native Rust release history & historical container changelog |
 | `src/main.rs` · `src/supervisor.rs` · `src/config.rs` · `src/bus.rs` · `src/store.rs` | CLI entrypoint, Tokio supervisor, TOML/HAOS config, bounded bus & SQLite WAL store |
 | `src/cloud_ot/` · `src/mdns.rs` · `src/secondary/` · `src/primary/` | Cloud OT (`ots`/`otu`), mDNS election, standby sync, lazy Primary & 11-node `.jsonz` DAG engine |

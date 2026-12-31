@@ -23,7 +23,7 @@
 > [!IMPORTANT]
 > **许可声明 / License**：本项目为 **源码公开・仅限个人非商用原样自用（严禁商用、严禁修改）**（Source-Available, Personal Non-Commercial, No-Modification），**并非开源软件**。未经 `elvin-li` 书面许可，禁止任何商业用途、禁止任何形式的代码修改或制作/运行修改版、禁止复制移植、禁止再分发或发布第三方镜像。详见 [LICENSE](LICENSE)。
 
-**XiaomiHub Native（`v0.9.22-native`）现已成为本仓库默认主分支。** HAOS 应用商店双入口（`xiaomihub` 与 `xiaomihub_native`）以及多架构 Docker 镜像（`ghcr.io/elvin-li/xiaomihub:latest` 与 `xiaomihub-native:latest`）均已统一切换为**单文件编译型 Rust 原生运行时**（常驻仅约 **14 MB 内存**、发布二进制约 **4.6 MB**）：**无需 Python、无需 Docker/容器、无需 `qemu-arm` / `mosquitto` / `stunnel` / `nginx`，且无需任何自备小米私有二进制文件。**
+**XiaomiHub Native（`v0.9.31-native`）现已成为本仓库默认主分支。** HAOS 应用商店双入口（`xiaomihub` 与 `xiaomihub_native`）以及多架构 Docker 镜像（`ghcr.io/elvin-li/xiaomihub:latest` 与 `xiaomihub-native:latest`）均已统一切换为**单文件编译型 Rust 原生运行时**（常驻仅约 **14 MB 内存**、发布二进制约 **4.6 MB**）：**无需 Python、无需 Docker/容器、无需 `qemu-arm` / `mosquitto` / `stunnel` / `nginx`，且无需任何自备小米私有二进制文件。**
 
 > **停更说明**：旧版 Python 容器分支（[`main`](https://github.com/elvin-li/xiaomihub/tree/main)，止步于 `v0.6.7`）**已停更**，不再接收新功能、修复或新版本发布；未来仅用于跟踪获取小米官方中枢更新库，辅助 Rust 原生版（`native`）持续更新。
 
@@ -62,9 +62,9 @@
 | **自备小米私有文件** | **完全不需要**（含云 OT 与容灾接管） | 路径 B 需自备 `armv7_image.tar` / `miio_client` |
 | **本地自动化引擎** | 内置纯 Rust **11 节点 `.jsonz` DAG** 引擎 | 依赖自备官方 `central_software_pack` |
 | **Mesh 健康监测** | **Phase-2 Lifeguard 三态健康监测**（`Online`/`Suspect`/`Offline`） | 基础超时与重连 |
-| **子系统按需开关** | **12 项零开销 `[features]`** 热开关（关闭即 0 任务/0 句柄） | 多服务容器配置 |
+| **子系统按需开关** | **13 项零开销 `[features]`** 热开关（关闭即 0 任务/0 句柄） | 多服务容器配置 |
 | **配置文件与 CLI** | `config.local.toml`（`xiaomihub run` / `check` / `service-unit`） | `hub.yaml` / `docker-compose.linux.yml` / `apple-up.sh` |
-| **HAOS 与 GHCR** | 主线 `xiaomihub` 与 `xiaomihub_native`（`0.9.22`）及 `:latest` | 归档于 `main` 分支（`v0.6.6`） |
+| **HAOS 与 GHCR** | 主线 `xiaomihub` 与 `xiaomihub_native`（`0.9.31`）及 `:latest` | 归档于 `main` 分支（`v0.6.6`） |
 | **升级方式** | GitHub Release 二进制 / Docker Pull / HAOS 更新 | 容器镜像 / `ota_package.tar.xz` |
 
 ---
@@ -99,7 +99,7 @@
 ## 核心特性
 
 - **单文件纯 Rust 零运行时可执行程序（约 14 MB 内存 / 约 4.6 MB 二进制）**：静态内嵌 SQLite WAL、纯 Rust `rustls` mTLS、TLS 1.2 PSK / ECDHE-PSK、AES-128-CCM / CMAC / RC4 / HKDF、Noise `NNpsk0`、`zlib-rs` 与 ARMv8 硬件 AES 加速（`aes_armv8` / `polyval_armv8`）。无需 Python、Docker、`qemu-arm`、`mosquitto`、`stunnel`、`nginx` 或任何私有二进制。
-- **12 项零开销 `[features]` 热开关**：关闭任一子系统即 **0 Tokio 任务、0 Socket、0 内存缓冲**，并支持通过 `POST /api/features` 运行期热切换。
+- **13 项零开销 `[features]` 热开关**：关闭任一子系统即 **0 Tokio 任务、0 Socket、0 内存缓冲**，并支持通过 `POST /api/features` 运行期热切换。
 - **原生小米云 OT 与硬离线屏障**：原生 `ots` TLS-PSK（`:443`）+ `otu` UDP（`:8053`）回退 + 本地 miIO UDP（`:54321`），支持 `core.offline_floor` 与 `XH_OFFLINE=1` 全局硬离线外连阻断。
 - **备中枢实时同步、惰性升主与 11 节点 `.jsonz` DAG 引擎**：macOS Bonjour / Linux 原生 UDP mDNS 监听 `_miot-central._tcp.local.`；常态下同步 `hotDataSync v3.4`（mTLS `:18883`）与 `fileSync`（TLS-PSK `:18873`），升主栈保持零任务待命；主中枢失联自动升主接管 mTLS Broker（最多 64 客户端）、`devInfo`、`appMsg`、`lightGroup` 与 **11 节点 `.jsonz` 本地自动化 DAG 引擎**，主恢复后平滑让权。
 - **MiBeacon v2–v5、BLE Mesh 1.0/2.0、16 台 ESP32 代理与 Lifeguard 三态健康监测**：支持 macOS CoreBluetooth / Linux 原生 BlueZ HCI 及最多 **16 台 ESPHome `:6053` 节点**（明文与 Noise `NNpsk0`），内置 2048 槽预解密去重、Xiaomi `0x038F` 与 SIG Mesh + HSL、`0xFE95` RDT 配网、`256-SEQ` 块预留、备机 `ERR_READONLY` 防冲突保护以及 **Phase-2 Lifeguard 三态健康监测**（`src/ble/mesh_health.rs`：供电分类 `Mains`/`Battery`/`Sleepy`/`EventOnly`、`Online`/`Suspect`/`Offline` 状态机、EMA/p75 静默超时与 p90 RTT 探测超时、熔断隔离、金丝雀检测及硬接线/灵动开关供电绑定）。
@@ -116,13 +116,13 @@
 
 ## 快速部署
 
-> 完整 21 项 HAOS 配置、`config.local.toml` 全字段与旧版迁移步骤见 **[安装手册 docs/INSTALL.md](docs/INSTALL.md#简体中文)** · 实操教程见 **[实战教程 docs/TUTORIAL.md](docs/TUTORIAL.md#简体中文)**
+> 完整 23 项 HAOS 配置、`config.local.toml` 全字段与旧版迁移步骤见 **[安装手册 docs/INSTALL.md](docs/INSTALL.md#简体中文)** · 实操教程见 **[实战教程 docs/TUTORIAL.md](docs/TUTORIAL.md#简体中文)**
 
 ### 1. Home Assistant OS（HAOS `2026.9+`）应用商店（推荐）
 
-两个商店入口现已统一运行**相同的 Native Rust `0.9.22` 镜像**（`aarch64`、`amd64`、`armv7`）：
-- **XiaomiHub（`xiaomihub`）**：主入口（`ghcr.io/elvin-li/xiaomihub-addon-{arch}:0.9.22`）
-- **XiaomiHub Native（`xiaomihub_native`）**：原生独立标识（`ghcr.io/elvin-li/xiaomihub-native-addon-{arch}:0.9.22`）
+两个商店入口现已统一运行**相同的 Native Rust `0.9.31` 镜像**（`aarch64`、`amd64`、`armv7`）：
+- **XiaomiHub（`xiaomihub`）**：主入口（`ghcr.io/elvin-li/xiaomihub-addon-{arch}:0.9.31`）
+- **XiaomiHub Native（`xiaomihub_native`）**：原生独立标识（`ghcr.io/elvin-li/xiaomihub-native-addon-{arch}:0.9.31`）
 
 1. 点击下方按钮一键添加仓库（或前往 **设置 → 应用 → 应用商店 → `⋮` → 仓库** 添加 `https://github.com/elvin-li/xiaomihub`）：
 
@@ -133,7 +133,7 @@
 
 ### 2. 直接下载预编译二进制（macOS / Linux，零 Docker / 零 Rust 环境）
 
-前往 [Releases (`native-v0.9.22` / latest)](https://github.com/elvin-li/xiaomihub/releases/latest) 下载并校验 `SHA256SUMS.txt`：
+前往 [Releases (`native-v0.9.31` / latest)](https://github.com/elvin-li/xiaomihub/releases/latest) 下载并校验 `SHA256SUMS.txt`：
 
 | 平台架构 | 压缩包文件名 | 说明 |
 | --- | --- | --- |
@@ -146,7 +146,7 @@
 
 ```sh
 # 1. 下载解压（以 Linux arm64 为例）
-curl -fLO https://github.com/elvin-li/xiaomihub/releases/download/native-v0.9.22/xiaomihub-linux-arm64.tar.gz
+curl -fLO https://github.com/elvin-li/xiaomihub/releases/download/native-v0.9.31/xiaomihub-linux-arm64.tar.gz
 tar -xzf xiaomihub-linux-arm64.tar.gz
 
 # 2. 复制配置、校验并运行
@@ -188,7 +188,7 @@ docker run -d \
 | `xiaomihub run --config <path> [--haos-options <options.json>]` | 启动受监督的 XiaomiHub 原生守护进程 |
 | `xiaomihub check --config <path> [--haos-options <options.json>]` | 校验 TOML 配置、防冲突护栏并打印启用特性 |
 | `xiaomihub service-unit --platform <macos\|linux> --config <path>` | 输出 macOS `launchd` plist 或 Linux `systemd` 单元文件 |
-| `xiaomihub -h \| --help` · `xiaomihub -V \| --version` | 输出帮助或版本号（`0.9.22-native`） |
+| `xiaomihub -h \| --help` · `xiaomihub -V \| --version` | 输出帮助或版本号（`0.9.31-native`） |
 
 ### `[features]` 零开销开关
 
@@ -216,6 +216,16 @@ docker run -d \
 | `XH_OFFLINE` | 未设置 | `1`/`true`/`TRUE`/`yes` 强制开启进程级硬离线外连屏障 |
 | `XH_HAOS_OPTIONS` | 未设置 | `--haos-options` 的环境变量回退路径 |
 | `XH_WORKER_THREADS` | `2` | Tokio 多线程工作线程数（每线程 512 KiB 栈，最多 8 个阻塞线程） |
+| `XH_LAN_POLL_SECS` | `2` | Wi-Fi 兜底轮询间隔秒数（`2..=3600`；`0` 关闭轮询） |
+| `XH_LAN_POLL_MAX_DEVICES` | `16` | 极客规则最多轮询的 Wi-Fi 设备数（`1..=256`） |
+| `XH_LAN_SUB_HOLD_SECS` | `90` | 升主后安全订阅 Wi-Fi 推送的等待秒数（`30..=3600`；`0` 关闭订阅） |
+
+### 极客规则引擎的已知限制
+
+- 升主后的前 90 秒，Wi-Fi 规则输入每 2 秒轮询一次；默认最多跟踪 16 台 Wi-Fi 设备。
+- 缺少 `operationMethod` 的门锁事件会被忽略。
+- 节假日表刷新需要有效的小米云连接。
+- 蓝牙规格对照表只在程序启动时加载；替换后需要重启。
 
 ---
 
@@ -237,7 +247,7 @@ docker run -d \
 
 - **界面语言**：HAOS 应用商店配置页已提供原生**简体中文**与**英文**翻译；`:18088/identity` 控制台与极客版（`:18086`）当前为**简体中文（`zh-CN`）**。
 - **管理密码**：非回环保存修改与 `POST /api/features` 需使用管理密码（默认 **`XiaomiHub`**，位于 `identity.admin_password`，**局域网使用请立即修改**）。
-- **常用 JSON 接口**：`GET /api/status`（实时统计、角色与开关状态）、`GET /api/devices`（设备快照）、`POST /api/features`（携带 `x-xiaomihub-pass` 请求头热切换 12 项开关）。
+- **常用 JSON 接口**：`GET /api/status`（实时统计、角色与开关状态）、`GET /api/devices`（设备快照）、`POST /api/features`（携带 `x-xiaomihub-pass` 请求头热切换 13 项开关）。
 - **5 大侧栏视图**：`总览与向导`、`身份与容灾`、`蓝牙与 Mesh 网关`、`本地联动桥接`、`离线模式与密钥`。
 
 ---
@@ -249,7 +259,7 @@ docker run -d \
 <details>
 <summary><strong>1. 新用户应该用 <code>native</code> 分支还是 <code>main</code> 分支？</strong></summary>
 
-**直接用默认的 <code>native</code> 分支。** 常驻仅约 14 MB 内存，单文件零依赖、零 `qemu-arm`、零私有二进制需求，并内置 11 节点 `.jsonz` DAG 引擎与 Phase-2 Lifeguard 三态健康监测。HAOS 应用商店与 `ghcr.io/elvin-li/xiaomihub:latest` 均已指向 Native Rust `0.9.22`。`main` 分支保留旧版 Python 容器版（`v0.6.6`）。
+**直接用默认的 <code>native</code> 分支。** 常驻仅约 14 MB 内存，单文件零依赖、零 `qemu-arm`、零私有二进制需求，并内置 11 节点 `.jsonz` DAG 引擎与 Phase-2 Lifeguard 三态健康监测。HAOS 应用商店与 `ghcr.io/elvin-li/xiaomihub:latest` 均已指向 Native Rust `0.9.31`。`main` 分支保留旧版 Python 容器版（`v0.6.6`）。
 </details>
 
 <details>
@@ -261,7 +271,7 @@ docker run -d \
 <details>
 <summary><strong>3. HAOS 商店里的 <code>xiaomihub</code> 和 <code>xiaomihub_native</code> 有什么区别？</strong></summary>
 
-两者运行**完全相同的 Native Rust `0.9.22` 镜像**且共享全部 21 项配置选项。`xiaomihub` 便于旧版容器用户无痛原地升级；`xiaomihub_native` 为独立原生标识。
+两者运行**完全相同的 Native Rust `0.9.31` 镜像**且共享全部 23 项配置选项。`xiaomihub` 便于旧版容器用户无痛原地升级；`xiaomihub_native` 为独立原生标识。
 </details>
 
 <details>
@@ -290,6 +300,7 @@ docker run -d \
 - **硬离线外连屏障**：`core.offline_floor = true` 或 `XH_OFFLINE=1` 阻止一切非回环云端外连。
 - **凭据安全**：`config.local.toml` 与密钥文件以 `0600` 原子写入。米家扫码登录仅允许访问小米官方 HTTPS `:443` 域名，且**绝不**将 `ssecurity`、`serviceToken` 或账号凭据落盘。
 - **限速鉴权与最小暴露面**：非回环控制台写入及 `POST /api/features` 均受 `LoginThrottle` 保护；关闭未用的 `[features]` 即彻底关闭对应监听端口。
+- **不要把极客版转成回环代理**：不要用同机反向代理、SSH 隧道或端口转发对外暴露 `:18086`。回环地址受本机自动登录信任；请直连局域网端口，并使用管理台生成的登录链接。
 
 ---
 
@@ -297,10 +308,10 @@ docker run -d \
 
 | 路径 | 说明 |
 | --- | --- |
-| **[docs/INSTALL.md](docs/INSTALL.md#简体中文)** | HAOS 21 项配置、独立二进制与 `launchd`/`systemd`、Docker、旧版迁移与完整 TOML 字段参考 |
+| **[docs/INSTALL.md](docs/INSTALL.md#简体中文)** | HAOS 23 项配置、独立二进制与 `launchd`/`systemd`、Docker、旧版迁移与完整 TOML 字段参考 |
 | **[docs/TUTORIAL.md](docs/TUTORIAL.md#简体中文)** | 路径 A/B 上手、控制台英中对照、JSON API、Lifeguard 三态监测、UniHome Link 与 HA MQTT |
 | **[docs/FAQ.md](docs/FAQ.md#简体中文)** | 16 项高频问答（Native vs 容器、安全、ESP32 代理、Lifeguard 与排障） |
-| **[xiaomihub/DOCS.md](xiaomihub/DOCS.md#简体中文)** · **[xiaomihub-native/DOCS.md](xiaomihub-native/DOCS.md#简体中文)** | HAOS 应用商店说明页（均为 `0.9.22` 原生 Rust） |
+| **[xiaomihub/DOCS.md](xiaomihub/DOCS.md#简体中文)** · **[xiaomihub-native/DOCS.md](xiaomihub-native/DOCS.md#简体中文)** | HAOS 应用商店说明页（均为 `0.9.31` 原生 Rust） |
 | **[xiaomihub-native/CHANGELOG.md](xiaomihub-native/CHANGELOG.md)** · **[xiaomihub/CHANGELOG.md](xiaomihub/CHANGELOG.md)** | 原生 Rust 版本迭代与历史容器版更新记录 |
 | `src/main.rs` · `src/supervisor.rs` · `src/config.rs` · `src/bus.rs` · `src/store.rs` | CLI 入口、Tokio 监督器、TOML/HAOS 配置、有界总线与 SQLite WAL 存储 |
 | `src/cloud_ot/` · `src/mdns.rs` · `src/secondary/` · `src/primary/` | 云 OT（`ots`/`otu`）、mDNS 选举、备机同步、惰性升主与 11 节点 `.jsonz` DAG 引擎 |

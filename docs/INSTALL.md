@@ -21,9 +21,9 @@
 
 ### 2. Option 1: Home Assistant OS (HAOS `2026.9+`) App Store (Recommended)
 
-Both App Store entries in this repository deploy the **exact same `0.9.14` Native Rust single-binary image**:
-- **`xiaomihub`** — canonical app (`ghcr.io/elvin-li/xiaomihub-addon-{arch}:0.9.14`) so existing container users upgrade seamlessly.
-- **`xiaomihub_native`** — dedicated native app slug (`ghcr.io/elvin-li/xiaomihub-native-addon-{arch}:0.9.14`).
+Both App Store entries in this repository deploy the **exact same `0.9.31` Native Rust single-binary image**:
+- **`xiaomihub`** — canonical app (`ghcr.io/elvin-li/xiaomihub-addon-{arch}:0.9.31`) so existing container users upgrade seamlessly.
+- **`xiaomihub_native`** — dedicated native app slug (`ghcr.io/elvin-li/xiaomihub-native-addon-{arch}:0.9.31`).
 
 1. **Add the repository**:
 
@@ -33,7 +33,7 @@ Both App Store entries in this repository deploy the **exact same `0.9.14` Nativ
 2. Install **XiaomiHub** (or **XiaomiHub Native**), start it, and click **Open Web UI** (`http://<HAOS-IP>:18088/identity`).
 3. No files need to be copied into `/share/xiaomihub/` — Native Rust is 100% self-contained.
 
-#### All 21 HAOS Configuration Options (`options.json`)
+#### All 23 HAOS Configuration Options (`options.json`)
 
 Passed via `--haos-options /data/options.json`, overlaying `/data/config.local.toml` while **preserving all saved identity credentials** (both `en.yaml` and `zh-Hans.yaml` translations are included):
 
@@ -61,12 +61,13 @@ Passed via `--haos-options /data/options.json`, overlaying `/data/config.local.t
 | `enable_ha_mqtt` | `false` | Home Assistant `2026.12` MQTT Auto-Discovery & Mesh control bridge |
 | `enable_geek_ui` | `true` | Native Geek Web UI proxy, disk cache & passcode auto-login |
 | `ble_mode` | `"auto"` | `auto` (read-only while standby) \| `central_slave` \| `parallel` |
+| `luci_password` | `""` | Optional Web Console password for direct LAN login (blank: auto-generated in `identity/current/luci_password`; Ingress does not need it) |
 
 ---
 
 ### 3. Option 2: Standalone Binary (macOS & Linux — Zero Docker Required)
 
-Download the archive for your platform from [Releases (`native-v0.9.14` / latest)](https://github.com/elvin-li/xiaomihub/releases/latest):
+Download the archive for your platform from [Releases (`native-v0.9.31` / latest)](https://github.com/elvin-li/xiaomihub/releases/latest):
 
 | Platform | Archive | Notes |
 | --- | --- | --- |
@@ -79,7 +80,7 @@ Download the archive for your platform from [Releases (`native-v0.9.14` / latest
 
 ```sh
 # 1. Download & verify SHA256
-VER="native-v0.9.14"
+VER="native-v0.9.31"
 ASSET="xiaomihub-linux-arm64.tar.gz"
 curl -fLO "https://github.com/elvin-li/xiaomihub/releases/download/${VER}/${ASSET}"
 curl -fLO "https://github.com/elvin-li/xiaomihub/releases/download/${VER}/SHA256SUMS.txt"
@@ -113,7 +114,7 @@ cp config.example.toml config.local.toml
 
 ### 4. Option 3: Multi-Arch Docker (`amd64` / `arm64` / `armv7`)
 
-Both `ghcr.io/elvin-li/xiaomihub:latest` and `ghcr.io/elvin-li/xiaomihub-native:latest` serve the `0.9.14` Native Rust image (`debian:bookworm-slim` + static binary + `ca-certificates` + `tzdata`):
+Both `ghcr.io/elvin-li/xiaomihub:latest` and `ghcr.io/elvin-li/xiaomihub-native:latest` serve the `0.9.31` Native Rust image (`debian:bookworm-slim` + static binary + `ca-certificates` + `tzdata`):
 
 ```sh
 docker run -d \
@@ -185,7 +186,7 @@ Simply point `core.data_dir` and `core.identity_dir` at your existing directorie
 | `[unihome_link]` | `host` / `key` | `"0.0.0.0"` / `""` | Bind IP & optional HMAC-SHA256 shared key (recommended on LAN) |
 | | `require_auth_on_unix` / `server_name` | `false` / `"xiaomihub"` | Unix socket auth toggle & advertised name |
 
-*(All 12 `[features]` flags are listed in [README.md](../README.md#features-hot-toggles-zero-overhead-when-false).)*
+*(All 13 `[features]` flags are listed in [README.md](../README.md#features-hot-toggles-zero-overhead-when-false).)*
 
 #### Environment Variables
 
@@ -195,6 +196,16 @@ Simply point `core.data_dir` and `core.identity_dir` at your existing directorie
 | `XH_OFFLINE` | Unset | `1` / `true` / `TRUE` / `yes` forces global offline barrier |
 | `XH_HAOS_OPTIONS` | Unset | Fallback path for `--haos-options` |
 | `XH_WORKER_THREADS` | `2` | Tokio worker thread count (512 KiB stack, max 8 blocking threads) |
+| `XH_LAN_POLL_SECS` | `2` | Wi-Fi fallback polling interval in seconds (`2..=3600`; `0` disables polling) |
+| `XH_LAN_POLL_MAX_DEVICES` | `16` | Most Wi-Fi devices polled for Geek rules (`1..=256`) |
+| `XH_LAN_SUB_HOLD_SECS` | `90` | Primary hold time before safe Wi-Fi push subscription (`30..=3600`; `0` disables subscription) |
+
+#### Geek Engine Operational Limits
+
+- Wi-Fi rule inputs poll every 2 seconds until the 90-second safe subscription hold ends; at most 16 Wi-Fi devices are tracked by default.
+- Lock events without `operationMethod` are ignored.
+- Holiday rules need a live Xiaomi Cloud session to refresh the holiday table.
+- The BLE specification catalog is loaded at process start; restart after replacing it.
 
 ---
 
@@ -229,9 +240,9 @@ Simply point `core.data_dir` and `core.identity_dir` at your existing directorie
 
 ### 2. 方式一：Home Assistant OS（HAOS `2026.9+`）应用商店（推荐）
 
-仓库内两个商店条目均运行**完全相同的 Native Rust `0.9.14` 镜像**：
-- **`xiaomihub`**：主入口（`ghcr.io/elvin-li/xiaomihub-addon-{arch}:0.9.14`），供老用户原地无痛升级。
-- **`xiaomihub_native`**：独立原生标识（`ghcr.io/elvin-li/xiaomihub-native-addon-{arch}:0.9.14`）。
+仓库内两个商店条目均运行**完全相同的 Native Rust `0.9.31` 镜像**：
+- **`xiaomihub`**：主入口（`ghcr.io/elvin-li/xiaomihub-addon-{arch}:0.9.31`），供老用户原地无痛升级。
+- **`xiaomihub_native`**：独立原生标识（`ghcr.io/elvin-li/xiaomihub-native-addon-{arch}:0.9.31`）。
 
 1. **一键添加仓库**：
 
@@ -240,7 +251,7 @@ Simply point `core.data_dir` and `core.identity_dir` at your existing directorie
    也可在 **设置 → 应用 → 应用商店 → `⋮` → 仓库** 手动添加 `https://github.com/elvin-li/xiaomihub`。
 2. 安装并启动，点击 **打开 Web UI**（`http://<HAOS-IP>:18088/identity`）。无需向 `/share/xiaomihub/` 复制任何私有文件。
 
-#### 全部 21 项 HAOS 配置选项（`options.json`）
+#### 全部 23 项 HAOS 配置选项（`options.json`）
 
 通过 `--haos-options /data/options.json` 叠加到 `/data/config.local.toml`，**保留已有身份与密钥凭据**（中英文翻译已完整同步）：
 
@@ -259,6 +270,7 @@ Simply point `core.data_dir` and `core.identity_dir` at your existing directorie
 | `enable_secondary` | `true` | 备中枢 mTLS `hotDataSync v3.4` 与 `fileSync :18873` 接收 |
 | `enable_primary_failover` | `true` | 主失联惰性升主接管，回归平滑让权 |
 | `enable_primary_automation` | `true` | 升主后本地执行 11 节点 `.jsonz` DAG 自动化规则 |
+| `enable_geek_engine` | `true` | 原生极客版规则引擎（26 种卡片），负责 `autoLocal/graphs`（此时 DAG 引擎只读 `cloudGraphs`）。关闭后极客版规则/变量接口返回 `autoLocal service not ready` |
 | `enable_ble_gateway` | `true` | 本地解密 `0xFE95` MiBeacon v2–v5 广播 |
 | `enable_ble_mesh` | `false` | BLE Mesh 1.0/2.0 GATT 代理（`0x1828`）、`0x038F` 与 RDT 配网 |
 | `enable_esphome_proxies` | `true` | 接入最多 16 台 ESPHome `:6053` 蓝牙代理节点 |
@@ -267,12 +279,13 @@ Simply point `core.data_dir` and `core.identity_dir` at your existing directorie
 | `enable_ha_mqtt` | `false` | Home Assistant `2026.12` MQTT 自动发现与双向控制 |
 | `enable_geek_ui` | `true` | 极客版代理、磁盘离线缓存与连接码自动登录 |
 | `ble_mode` | `"auto"` | `auto`（备机只读防冲突）\| `central_slave` \| `parallel` |
+| `luci_password` | `""` | 局域网直连管理台的密码（留空自动生成到 `identity/current/luci_password`；Ingress 不需要） |
 
 ---
 
 ### 3. 方式二：直接下载独立二进制（macOS / Linux，零 Docker 依赖）
 
-前往 [Releases (`native-v0.9.14` / latest)](https://github.com/elvin-li/xiaomihub/releases/latest) 下载：
+前往 [Releases (`native-v0.9.31` / latest)](https://github.com/elvin-li/xiaomihub/releases/latest) 下载：
 
 | 平台架构 | 压缩包文件名 | 说明 |
 | --- | --- | --- |
@@ -285,7 +298,7 @@ Simply point `core.data_dir` and `core.identity_dir` at your existing directorie
 
 ```sh
 # 1. 下载并校验 SHA256（以 Linux arm64 为例）
-VER="native-v0.9.14"
+VER="native-v0.9.31"
 ASSET="xiaomihub-linux-arm64.tar.gz"
 curl -fLO "https://github.com/elvin-li/xiaomihub/releases/download/${VER}/${ASSET}"
 curl -fLO "https://github.com/elvin-li/xiaomihub/releases/download/${VER}/SHA256SUMS.txt"
@@ -319,7 +332,7 @@ cp config.example.toml config.local.toml
 
 ### 4. 方式三：多架构 Docker 部署（`amd64` / `arm64` / `armv7`）
 
-`ghcr.io/elvin-li/xiaomihub:latest` 与 `ghcr.io/elvin-li/xiaomihub-native:latest` 均已运行 `0.9.14` Native Rust 镜像：
+`ghcr.io/elvin-li/xiaomihub:latest` 与 `ghcr.io/elvin-li/xiaomihub-native:latest` 均已运行 `0.9.31` Native Rust 镜像：
 
 ```sh
 docker run -d \
@@ -401,6 +414,16 @@ Native Rust 启动时自动通过 `NativeConfig::hydrate_from_legacy_dirs()` 回
 | `XH_OFFLINE` | 未设置 | `1` / `true` / `TRUE` / `yes` 开启进程级硬离线屏障 |
 | `XH_HAOS_OPTIONS` | 未设置 | `--haos-options` 环境变量回退路径 |
 | `XH_WORKER_THREADS` | `2` | Tokio 工作线程数（512 KiB 栈，最多 8 个阻塞线程） |
+| `XH_LAN_POLL_SECS` | `2` | Wi-Fi 兜底轮询间隔秒数（`2..=3600`；`0` 关闭轮询） |
+| `XH_LAN_POLL_MAX_DEVICES` | `16` | 极客规则最多轮询的 Wi-Fi 设备数（`1..=256`） |
+| `XH_LAN_SUB_HOLD_SECS` | `90` | 升主后安全订阅 Wi-Fi 推送的等待秒数（`30..=3600`；`0` 关闭订阅） |
+
+#### 极客规则引擎的已知限制
+
+- 升主后的前 90 秒，Wi-Fi 规则输入每 2 秒轮询一次；默认最多跟踪 16 台 Wi-Fi 设备。
+- 缺少 `operationMethod` 的门锁事件会被忽略。
+- 节假日表刷新需要有效的小米云连接。
+- 蓝牙规格对照表只在程序启动时加载；替换后需要重启。
 
 ---
 

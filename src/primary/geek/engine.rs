@@ -632,10 +632,12 @@ impl Engine {
         n
     }
 
-    /// Stop everything this engine scheduled (role lost): timers and queued device operations.
+    /// Stop everything this engine scheduled (role lost): timers, requests, and loaded graphs.
     pub fn cancel_all(&mut self) {
         self.timers.clear();
         self.pending_dev.clear();
+        self.params = ParameterManager::default();
+        self.graphs.clear();
     }
 
     /// Timezone / DST watcher (official: every 10 s). When the UTC offset changed, every node
