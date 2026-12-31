@@ -27,7 +27,7 @@
 //! `local/appMsg/notify/iot/<did>` (`origin:"lanPush"`). Only devices a loaded graph listens to
 //! are probed.
 
-use super::miio::{LanTarget, MIIO_PORT};
+use super::miio::{next_id, LanTarget, MIIO_PORT};
 use super::poll::TOPIC_NOTIFY_PREFIX;
 use super::{is_fenced_primary, AppMsgRouter};
 use crate::bus::MipsBus;
@@ -49,6 +49,8 @@ pub const ORIGIN: &str = "lanPush";
 const SUBSCRIBABLE: [u8; 3] = [0, 1, 4];
 const MAX_DEDUPE: usize = 64;
 const MAX_PACKET: usize = 4096;
+/// Do not subscribe before the host clock has reached a sane post-2023 value.
+const MIN_SANE_UNIX: u64 = 1_700_000_000;
 
 /// Subscriber settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,7 +78,7 @@ impl Default for SubConfig {
             sub_timeout: Duration::from_secs(5),
             max_devices: 32,
             device_port: MIIO_PORT,
-            clock_slack: Duration::from_secs(5),
+            clock_slack: Duration::from_secs(120),
         }
     }
 }
@@ -113,6 +115,12 @@ struct PushInner {
     pushing: HashSet<String>,
     demoted: HashSet<String>,
     values: HashMap<(String, u32, u32), Value>,
+    /// Last subscription timestamp this hub sent, retained to recover a lost reply.
+    sent_ts: HashMap<String, u32>,
+    /// Confirmed subscription timestamps, retained across graph edits.
+    owned_ts: HashMap<String, u32>,
+    /// Monotonic count of property pushes per device, used to close the poll/push race.
+    push_seq: HashMap<String, u64>,
 }
 
 impl LanPushState {
@@ -141,6 +149,56 @@ impl LanPushState {
         }
     }
 
+    /// Record a property push and advance its generation. Pushes are forwarded even when the
+    /// value is unchanged; the generation only lets a watchdog read wait for a late push.
+    pub fn record_push(&self, did: &str, siid: u32, piid: u32, v: &Value) {
+        let mut g = self.lock();
+        g.values.insert((did.to_string(), siid, piid), v.clone());
+        let seq = g.push_seq.entry(did.to_string()).or_default();
+        *seq = seq.wrapping_add(1);
+    }
+
+    /// Number of property pushes observed for `did` in this primary term.
+    pub fn push_seq(&self, did: &str) -> u64 {
+        self.lock().push_seq.get(did).copied().unwrap_or(0)
+    }
+
+    fn sent_ts(&self, did: &str) -> Option<u32> {
+        self.lock().sent_ts.get(did).copied()
+    }
+
+    fn remember_sent_ts(&self, did: &str, ts: u32) {
+        const MAX_SENT_TS: usize = 256;
+        let mut g = self.lock();
+        if !g.sent_ts.contains_key(did) && g.sent_ts.len() >= MAX_SENT_TS {
+            if let Some(old) = g.sent_ts.keys().next().cloned() {
+                g.sent_ts.remove(&old);
+            }
+        }
+        g.sent_ts.insert(did.to_string(), ts);
+    }
+
+    fn owned_ts(&self, did: &str) -> Option<u32> {
+        self.lock().owned_ts.get(did).copied()
+    }
+
+    fn remember_owned_ts(&self, did: &str, ts: u32) {
+        const MAX_OWNED_TS: usize = 256;
+        let mut g = self.lock();
+        if !g.owned_ts.contains_key(did) && g.owned_ts.len() >= MAX_OWNED_TS {
+            if let Some(old) = g.owned_ts.keys().next().cloned() {
+                g.owned_ts.remove(&old);
+            }
+        }
+        g.owned_ts.insert(did.to_string(), ts);
+    }
+
+    fn forget_sent_ts(&self, did: &str) {
+        let mut g = self.lock();
+        g.sent_ts.remove(did);
+        g.owned_ts.remove(did);
+    }
+
     /// Stop treating `did` as a pushing device for the rest of this primary term.
     pub fn demote(&self, did: &str) {
         let mut g = self.lock();
@@ -154,7 +212,7 @@ impl LanPushState {
         self.lock().demoted.contains(did)
     }
 
-    fn set_pushing(&self, did: &str, on: bool) {
+    pub(super) fn set_pushing(&self, did: &str, on: bool) {
         let mut g = self.lock();
         if on {
             g.pushing.insert(did.to_string());
@@ -231,6 +289,9 @@ fn verdict(
     if !wildcard || !SUBSCRIBABLE.contains(&state) {
         return Verdict::Wait;
     }
+    if now_unix < MIN_SANE_UNIX {
+        return Verdict::Wait;
+    }
     if let Some(o) = ours {
         return if o == status_ts { Verdict::Ours } else { Verdict::HandsOff };
     }
@@ -286,7 +347,6 @@ pub struct LanSubscriber {
     term_start: Instant,
     devs: HashMap<String, Dev>,
     by_ip: HashMap<IpAddr, String>,
-    next_id: u32,
 }
 
 impl LanSubscriber {
@@ -301,7 +361,6 @@ impl LanSubscriber {
         bind: Ipv4Addr,
     ) -> std::io::Result<Self> {
         let sock = UdpSocket::bind((bind, 0)).await?;
-        let seed = u32::try_from(unix_now() % 4000).unwrap_or(0);
         Ok(Self {
             router,
             bus,
@@ -312,7 +371,6 @@ impl LanSubscriber {
             term_start: Instant::now(),
             devs: HashMap::new(),
             by_ip: HashMap::new(),
-            next_id: 5000 + seed,
         })
     }
 
@@ -329,6 +387,7 @@ impl LanSubscriber {
             }
             let Some(target) = self.router.lan_target(&did).await else { continue };
             let Ok(crypto) = MiioCrypto::new(&target.token) else { continue };
+            let ours = self.shared.owned_ts(&did);
             self.devs.insert(
                 did.clone(),
                 Dev {
@@ -337,7 +396,7 @@ impl LanSubscriber {
                     crypto,
                     dev_id: None,
                     stamp: None,
-                    ours: None,
+                    ours,
                     pending: None,
                     hands_off: false,
                     next_hello: Instant::now(),
@@ -393,8 +452,16 @@ impl LanSubscriber {
         if hands_off_prior {
             d.hands_off = true;
         }
+        // A lost `miIO.sub` reply is recovered from the next HELLO carrying the timestamp we sent.
+        if d.ours.is_none() && self.shared.sent_ts(did) == Some(st.update_ts) {
+            d.ours = Some(st.update_ts);
+            self.shared.remember_owned_ts(did, st.update_ts);
+        }
         match verdict(st.update_ts, st.state, st.wildcard, d.ours, held_for, &cfg, now_unix) {
-            Verdict::Ours => self.shared.set_pushing(did, true),
+            // A device the poll watchdog demoted stays polled for the rest of the term, even
+            // though it still carries our subscription.
+            Verdict::Ours if !d.hands_off => self.shared.set_pushing(did, true),
+            Verdict::Ours => {}
             Verdict::Wait => {}
             Verdict::HandsOff => {
                 if !d.hands_off {
@@ -402,6 +469,7 @@ impl LanSubscriber {
                 }
                 d.hands_off = true;
                 d.ours = None;
+                self.shared.forget_sent_ts(did);
                 self.shared.set_pushing(did, false);
             }
             Verdict::Subscribe if !d.hands_off && d.pending.is_none() => {
@@ -410,14 +478,14 @@ impl LanSubscriber {
                     return;
                 };
                 let ts = u32::try_from(now_unix).unwrap_or(u32::MAX);
-                self.next_id = if self.next_id >= 9999 { 1 } else { self.next_id + 1 };
-                let id = self.next_id;
+                let id = next_id();
                 let plain = json!({"id": id, "method": "miIO.sub", "params": {
                     "version": "2.0", "did": self_did.to_string(), "update_ts": ts, "sub_method": "."
                 }})
                 .to_string();
                 if let Some(pkt) = d.send_packet(plain.as_bytes()) {
                     let _ = self.sock.send_to(&pkt, (d.target.ip, cfg.device_port)).await;
+                    self.shared.remember_sent_ts(did, ts);
                     d.pending = Some((id, ts, Instant::now()));
                 }
             }
@@ -438,6 +506,7 @@ impl LanSubscriber {
                     d.pending = None;
                     if msg.pointer("/result/code").and_then(Value::as_i64) == Some(0) {
                         d.ours = Some(ts);
+                        self.shared.remember_owned_ts(did, ts);
                         self.shared.set_pushing(did, true);
                         tracing::info!(did, "LAN push: subscribed");
                     }
@@ -461,9 +530,7 @@ impl LanSubscriber {
         for p in push_payloads(did, &msg) {
             if p["type"] == "property" {
                 let (s, pi) = (p["siid"].as_u64().unwrap_or(0) as u32, p["piid"].as_u64().unwrap_or(0) as u32);
-                if !self.shared.record(did, s, pi, &p["value"], true) {
-                    continue;
-                }
+                self.shared.record_push(did, s, pi, &p["value"]);
             }
             self.bus.publish(&format!("{TOPIC_NOTIFY_PREFIX}{did}"), p.to_string().into_bytes());
         }
@@ -548,6 +615,7 @@ mod tests {
         let c = cfg();
         let now = 1_800_000_000u64;
         assert_eq!(verdict(0, 1, true, None, Duration::from_secs(30), &c, now), Verdict::Wait);
+        assert_eq!(verdict(0, 1, true, None, Duration::from_secs(300), &c, MIN_SANE_UNIX - 1), Verdict::Wait, "unsynchronised clock");
         assert_eq!(verdict(0, 1, false, None, Duration::from_secs(300), &c, now), Verdict::Wait, "Gen 1");
         assert_eq!(verdict(0, 5, true, None, Duration::from_secs(300), &c, now), Verdict::Wait, "unavailable");
         // A subscription made inside the hold-off is also another central's.
@@ -585,5 +653,13 @@ mod tests {
         s.demote("d");
         assert!(!s.is_pushing("d"));
         assert!(s.was_demoted("d"));
+        s.remember_sent_ts("d", 123);
+        assert_eq!(s.sent_ts("d"), Some(123), "lost reply timestamp is retained");
+        s.remember_owned_ts("d", 123);
+        assert_eq!(s.owned_ts("d"), Some(123), "confirmed subscription survives a graph refresh");
+        s.record_push("d", 2, 1, &json!(2));
+        let seq = s.push_seq("d");
+        s.record_push("d", 2, 1, &json!(2));
+        assert_eq!(s.push_seq("d"), seq + 1, "equal pushes still advance the generation");
     }
 }

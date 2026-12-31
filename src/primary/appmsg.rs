@@ -643,24 +643,33 @@ fn spawn_request(
         send(rep, error_json(&NodeError::with_code(CODE_UNAVAILABLE, "stale primary role")));
         return;
     }
+    let router = Arc::clone(router);
+    if rep.is_none() {
+        // Plain publishes are rule actions. The tracked bus queue already bounds them, so wait
+        // for a worker instead of silently dropping every action beyond MAX_INFLIGHT.
+        let (gate, fence) = (Arc::clone(gate), fence.clone());
+        tasks.spawn(async move {
+            let Ok(_permit) = gate.acquire_owned().await else { return };
+            if !is_fenced_primary(&fence) {
+                return;
+            }
+            let out = if is_get { router.handle_get(&req).await } else { router.handle_rpc_req(&req).await };
+            if let Some(e) = out.get("error") {
+                tracing::debug!(error = %e, "published appMsg rpcReq failed");
+            }
+        });
+        return;
+    }
     let Ok(permit) = Arc::clone(gate).try_acquire_owned() else {
         tracing::warn!("appMsg service saturated; request refused");
         send(rep, error_json(&NodeError::with_code(CODE_BUSY, "appMsg busy")));
         return;
     };
-    let router = Arc::clone(router);
     tasks.spawn(async move {
         let _permit = permit;
         let out = if is_get { router.handle_get(&req).await } else { router.handle_rpc_req(&req).await };
-        match rep {
-            Some(r) => {
-                let _ = r.send(out.to_string().into_bytes());
-            }
-            None => {
-                if let Some(e) = out.get("error") {
-                    tracing::debug!(error = %e, "published appMsg rpcReq failed");
-                }
-            }
+        if let Some(r) = rep {
+            let _ = r.send(out.to_string().into_bytes());
         }
     });
 }
