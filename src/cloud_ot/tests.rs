@@ -412,3 +412,16 @@ fn jitter_ot_backoff_stays_within_20_percent_and_spreads_seeds() {
     assert!(distinct.len() > 4, "expected jitter spread across seeds");
     assert_eq!(jitter_ot_backoff(Duration::ZERO, 42), Duration::ZERO);
 }
+
+#[tokio::test]
+async fn otu_replies_reach_cloud_rpc_and_requests_reach_rpc_down() {
+    let bus = crate::bus::MipsBus::new();
+    let mut ack = bus.subscribe("local/ot/rpcAck");
+    let mut down = bus.subscribe("local/ot/rpcDown/#");
+    let reply = serde_json::json!({"id": 7, "result": {"ok": true}});
+    assert_eq!(super::otu_route_rx(&bus, &reply, reply.to_string().as_bytes()), None);
+    let req = serde_json::json!({"id": 8, "method": "miIO.info"});
+    assert_eq!(super::otu_route_rx(&bus, &req, req.to_string().as_bytes()), Some("miIO.info"));
+    assert!(ack.try_recv().is_ok(), "reply not forwarded to rpcAck");
+    assert_eq!(&*down.try_recv().unwrap().topic, "local/ot/rpcDown/miIO.info");
+}
