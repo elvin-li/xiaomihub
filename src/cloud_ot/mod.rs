@@ -653,7 +653,7 @@ pub async fn run_otu_session(
                             );
                             tracing::info!(addr = %addr, did, "cloud otu UDP :8053 fallback online");
                         }
-                        if let Some(method) = otu_route_rx(&bus, &v, &pt) {
+                        if let Some(method) = otu_route_rx(bus, &v, &pt) {
                             let resp = build_miio_rpc_response(
                                 &v,
                                 method,
