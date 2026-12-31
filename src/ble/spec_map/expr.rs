@@ -121,11 +121,17 @@ enum Ex {
 }
 
 const MAX_DEPTH: usize = 48;
+/// Longest rule expression accepted (real rules are well under 300 bytes).
+const MAX_SRC_BYTES: usize = 1024;
+/// Most tree nodes. Operator chains (`a+b+c…`, `x[0][0]…`) are parsed in a loop, so the depth
+/// limit alone does not bound the tree that the recursive evaluator walks; this does.
+const MAX_NODES: usize = 256;
 
 struct Parser {
     t: Vec<Tok>,
     i: usize,
     depth: usize,
+    nodes: usize,
 }
 
 impl Parser {
@@ -156,6 +162,15 @@ impl Parser {
             Ok(())
         } else {
             Err(EvalError)
+        }
+    }
+
+    fn node(&mut self) -> Result<(), EvalError> {
+        self.nodes += 1;
+        if self.nodes > MAX_NODES {
+            Err(EvalError)
+        } else {
+            Ok(())
         }
     }
 
@@ -212,6 +227,7 @@ impl Parser {
             for (p, op) in ops {
                 if self.eat_p(p) {
                     let r = next(self)?;
+                    self.node()?;
                     l = Ex::Bin(*op, Box::new(l), Box::new(r));
                     continue 'outer;
                 }
@@ -265,6 +281,7 @@ impl Parser {
         while self.eat_p("[") {
             let ix = self.expr()?;
             self.expect_p("]")?;
+            self.node()?;
             e = Ex::Index(Box::new(e), Box::new(ix));
         }
         Ok(e)
@@ -286,6 +303,7 @@ impl Parser {
     }
 
     fn primary(&mut self) -> Result<Ex, EvalError> {
+        self.node()?;
         match self.t.get(self.i).cloned() {
             Some(Tok::Num(n)) => {
                 self.i += 1;
@@ -325,7 +343,10 @@ pub struct Expr(Ex);
 impl Expr {
     /// Parse `src`; fails on syntax outside the supported subset.
     pub fn parse(src: &str) -> Result<Expr, EvalError> {
-        let mut p = Parser { t: lex(src)?, i: 0, depth: 0 };
+        if src.len() > MAX_SRC_BYTES {
+            return Err(EvalError);
+        }
+        let mut p = Parser { t: lex(src)?, i: 0, depth: 0, nodes: 0 };
         let e = p.expr()?;
         if p.i != p.t.len() {
             return Err(EvalError);

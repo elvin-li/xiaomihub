@@ -343,3 +343,21 @@ fn geek_device_input_matches_event_arguments_from_spec_payload() {
     h.expect_log(&["|l|g|btn.output|s.input1|null"]);
 }
 
+
+#[test]
+fn huge_operator_chains_are_rejected_not_overflowing_the_stack() {
+    // A long `1+1+…` chain once built a tree deep enough to overflow a 2 MiB stack in `eval`.
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let chain = vec!["1"; 5000].join("+");
+            assert!(super::expr::Expr::parse(&chain).is_err());
+            let idx = format!("srcValue{}", "[0]".repeat(400));
+            assert!(super::expr::Expr::parse(&idx).is_err());
+            let ok = vec!["1"; 60].join("+");
+            assert!(super::expr::Expr::parse(&ok).is_ok());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
