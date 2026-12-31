@@ -151,10 +151,11 @@ fn legacy_objects_map_through_the_model_rules() {
     assert_eq!(cat.translate(sht, 0, 0x1004, &[0xF6, 0xFF]), vec![prop(2, 1, json!(-1))]);
     assert_eq!(cat.translate(sht, 0, 0x1006, &[0x36, 0x02]), vec![prop(2, 2, json!(56.6))]);
     assert_eq!(cat.translate(sht, 0, 0x100A, &[0x5A]), vec![prop(3, 1, json!(90))]);
-    // No rule for the model/object, an unknown model and an unparsable payload translate to nothing.
+    // No rule for the object or an unparsable payload translates to nothing; a model without
+    // dictionary rows falls back to the built-in sensor table.
     assert!(cat.translate(sht, 0, 0x1007, &[1, 2, 3]).is_empty());
-    assert!(cat.translate("no.rules.model", 0, 0x100A, &[0x5A]).is_empty());
-    assert!(cat.translate("not.in.the.db", 0, 0x100A, &[0x5A]).is_empty());
+    assert!(cat.translate("no.rules.model", 0, 0x100A, &[0x5A]) == vec![prop(3, 1, json!(90))]);
+    assert_eq!(cat.translate("not.in.the.db", 0, 0x100A, &[0x5A]), vec![prop(3, 1, json!(90))], "built-in table fallback");
     assert!(cat.translate(sht, 0, 0x1004, &[]).is_empty());
 
     // Button: the third payload byte picks the event.
@@ -360,4 +361,24 @@ fn huge_operator_chains_are_rejected_not_overflowing_the_stack() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+#[test]
+fn bad_rows_are_skipped_and_unknown_models_use_the_built_in_table() {
+    let root = tmp_dir("badrows");
+    write_rpc_db(&root);
+    write_dict_db(&root, &[["m.a", "prop.4100", "prop.2.1", "", "parseInt(subStr(srcValue, 0, 2), 16, 64)"]], &[]);
+    let dict = Connection::open(root.join("share/custom/appMsg/appMsgDictionary.db")).unwrap();
+    dict.execute("INSERT INTO spec_event_arguments VALUES ('m.a', 'event.2.1', NULL)", []).unwrap();
+    dict.execute("INSERT INTO rules (model, srcKey) VALUES ('m.a', NULL)", []).unwrap();
+    let rpc = Connection::open(root.join("share/custom/bt_service/bt_service_rpc.db")).unwrap();
+    rpc.execute_batch("CREATE TABLE t2 AS SELECT * FROM _sync_ble_spec_query_prod; DROP TABLE _sync_ble_spec_query_prod;
+        CREATE TABLE _sync_ble_spec_query_prod(req TEXT, offset INTEGER, ack TEXT, timeout INTEGER);
+        INSERT INTO _sync_ble_spec_query_prod SELECT * FROM t2; INSERT INTO _sync_ble_spec_query_prod VALUES ('999', 0, NULL, 0);").unwrap();
+    let cat = SpecCatalog::load(&root, &models(&["m.a", "m.other"]));
+    assert_eq!(cat.translate("m.a", 0, 0x1004, &[0x05, 0x00]), vec![prop(2, 1, json!(5))], "a NULL row dropped the model");
+    assert!(!cat.translate("x", 21003, 0x4C01, &[0, 0, 0xB8, 0x41]).is_empty(), "a NULL ack row dropped every product");
+    // A model with no dictionary rows falls back to temperature/humidity/battery.
+    assert_eq!(cat.translate("m.other", 0, 0x100A, &[0x50]), vec![prop(3, 1, json!(80))]);
+    let _ = std::fs::remove_dir_all(&root);
 }

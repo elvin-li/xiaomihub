@@ -210,6 +210,13 @@ fn parse_product_rules(ack: &str) -> Option<ProductRules> {
             };
             args.push((piid as u32, t));
         }
+        let declared = r.get("piids").and_then(Value::as_array).map_or(0, Vec::len);
+        if args.len() != declared {
+            // A malformed argument list: an event without its arguments would silently miss
+            // every argument filter, so the rule is dropped.
+            tracing::debug!(siid, eiid, "BLE spec event rule with malformed arguments skipped");
+            continue;
+        }
         out.events.insert((siid as u32, eiid as u32), args);
     }
     Some(out)
@@ -265,15 +272,16 @@ fn load_model_rules(conn: &Connection, model: &str) -> rusqlite::Result<ModelRul
     )?;
     let rows = st.query_map([model], |r| {
         Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, Option<String>>(1)?,
-            r.get::<_, Option<String>>(2)?,
-            r.get::<_, Option<String>>(3)?,
-            r.get::<_, Option<i64>>(4)?,
+            r.get::<_, Option<String>>(0).ok().flatten(),
+            r.get::<_, Option<String>>(1).ok().flatten(),
+            r.get::<_, Option<String>>(2).ok().flatten(),
+            r.get::<_, Option<String>>(3).ok().flatten(),
+            r.get::<_, Option<i64>>(4).ok().flatten(),
         ))
     })?;
+    // One bad row is skipped instead of dropping the whole model.
     for row in rows {
-        let (src, target, target_expr, value_expr, kind) = row?;
+        let Ok((Some(src), target, target_expr, value_expr, kind)) = row else { continue };
         if !is_legacy_src(&src) {
             continue;
         }
@@ -299,9 +307,9 @@ fn load_model_rules(conn: &Connection, model: &str) -> rusqlite::Result<ModelRul
         out.rules.insert(src, LegacyRule { target, target_expr, value });
     }
     let mut st = conn.prepare("SELECT topic, arguments FROM spec_event_arguments WHERE model = ?1")?;
-    let rows = st.query_map([model], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let rows = st.query_map([model], |r| Ok((r.get::<_, Option<String>>(0).ok().flatten(), r.get::<_, Option<String>>(1).ok().flatten())))?;
     for row in rows {
-        let (topic, args) = row?;
+        let Ok((Some(topic), Some(args))) = row else { continue };
         if let Ok(p) = serde_json::from_str::<Vec<u32>>(&args) {
             out.event_args.insert(topic, p);
         }
@@ -457,11 +465,12 @@ impl SpecCatalog {
         if eid >= SPEC_EID_END {
             return Vec::new();
         }
+        // A model the dictionary has no rules for still gets the built-in sensor table.
         let rules = match &self.legacy {
-            Some(map) => map.get(model),
-            None => Some(default_rules()),
+            Some(map) => map.get(model).filter(|r| !r.rules.is_empty()).unwrap_or_else(|| default_rules()),
+            None => default_rules(),
         };
-        rules.map(|r| r.translate_eid(eid, edata)).unwrap_or_default()
+        rules.translate_eid(eid, edata)
     }
 
     fn translate_spec_object(&self, pdid: u32, id: SpecId, edata: &[u8]) -> Option<SpecMsg> {
@@ -478,7 +487,12 @@ impl SpecCatalog {
             Some(piids) => {
                 let mut rest = edata;
                 for (piid, t) in piids {
-                    let Some(v) = decode_ty(*t, rest) else { break };
+                    // Zero-length objects (button presses) carry no arguments and still fire;
+                    // a payload that stops part-way through the declared arguments is dropped.
+                    if edata.is_empty() {
+                        break;
+                    }
+                    let v = decode_ty(*t, rest)?;
                     rest = &rest[ty_len(*t)..];
                     args.push((*piid, v));
                 }
@@ -496,9 +510,10 @@ impl SpecCatalog {
 fn load_products(c: &Connection) -> rusqlite::Result<HashMap<u32, ProductRules>> {
     let mut out = HashMap::new();
     let mut st = c.prepare("SELECT req, ack FROM _sync_ble_spec_query_prod")?;
-    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    // A NULL / BLOB cell in one row must not drop every product: read cells as optional text.
+    let rows = st.query_map([], |r| Ok((r.get::<_, Option<String>>(0).ok().flatten(), r.get::<_, Option<String>>(1).ok().flatten())))?;
     for row in rows {
-        let (req, ack) = row?;
+        let Ok((Some(req), Some(ack))) = row else { continue };
         if let (Ok(pdid), Some(rules)) = (req.trim().parse::<u32>(), parse_product_rules(&ack)) {
             out.insert(pdid, rules);
         }
