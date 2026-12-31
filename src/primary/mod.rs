@@ -804,13 +804,37 @@ async fn handle_primary_mqtt_peer(
 /// mid-scan I/O error marks the snapshot incomplete (`ok=false`, `complete=false`, `files=null`)
 /// so receivers never mistake a partial listing for an authoritative deletion manifest.
 pub fn collect_filesync_snapshot(store: &HubStore) -> Value {
-    collect_filesync_snapshot_filtered(store, None)
+    collect_filesync_snapshot_filtered(store, None, true)
 }
 
+/// fileSync capability: the receiver understands geek rule `<id>.cfg` files.
+/// A receiver advertises it in its request (`{"cmd":"list","caps":["cfg"]}`); only then are
+/// `autoLocal/*.cfg` files sent and the payload marked with the same `caps`, which tells the
+/// receiver it may prune `.cfg` files missing from the manifest. Receivers from 0.9.27 and
+/// older reject `.cfg` names, so they never get one.
+pub const FILESYNC_CAP_CFG: &str = "cfg";
+
+/// Parse a fileSync request: requested dirs (None = all) and whether the receiver takes `.cfg`.
+pub(crate) fn parse_filesync_request(chunk: &[u8]) -> (Option<Vec<String>>, bool) {
+    let Ok(v) = serde_json::from_slice::<Value>(chunk) else {
+        return (None, false);
+    };
+    let dirs = v
+        .get("dirs")
+        .and_then(|d| d.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect::<Vec<_>>())
+        .filter(|v| !v.is_empty());
+    let with_cfg = v
+        .get("caps")
+        .and_then(|c| c.as_array())
+        .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some(FILESYNC_CAP_CFG)));
+    (dirs, with_cfg)
+}
 
 pub fn collect_filesync_snapshot_filtered(
     store: &HubStore,
     only_dirs: Option<&[String]>,
+    with_cfg: bool,
 ) -> Value {
     let cfg_dump = match store.hot_dump("config") {
         Ok(c) => c,
@@ -928,7 +952,7 @@ pub fn collect_filesync_snapshot_filtered(
                 Some(s) => s,
                 None => {
                     let lossy = raw_name.to_string_lossy();
-                    if lossy.ends_with(".json") || lossy.ends_with(".jsonz") {
+                    if lossy.ends_with(".json") || lossy.ends_with(".jsonz") || lossy.ends_with(".cfg") {
                         let msg = format!("non-UTF-8 rule filename in {dir_tag}");
                         dirs_meta.insert(dir_tag.to_string(), json!({"status": "error", "error": &msg}));
                         overall_err = Some(msg);
@@ -940,7 +964,13 @@ pub fn collect_filesync_snapshot_filtered(
             if name.starts_with('.') {
                 continue;
             }
-            if !(name.ends_with(".jsonz") || name.ends_with(".json") || name.ends_with(".cfg")) {
+            let is_cfg = name.ends_with(".cfg");
+            if !(name.ends_with(".jsonz") || name.ends_with(".json") || is_cfg) {
+                continue;
+            }
+            // `.cfg` belongs to the geek engine (`autoLocal`) only, and goes only to receivers
+            // that advertised support for it.
+            if is_cfg && (!with_cfg || dir_tag != "autoLocal") {
                 continue;
             }
             if !crate::secondary::safe_sync_filename(name) {
@@ -1047,7 +1077,7 @@ pub fn collect_filesync_snapshot_filtered(
         });
     }
 
-    let snap = json!({
+    let mut snap = json!({
         "version": 2,
         "ok": true,
         "complete": true,
@@ -1057,6 +1087,9 @@ pub fn collect_filesync_snapshot_filtered(
         "dirs": Value::Object(dirs_meta.clone()),
         "files": entries,
     });
+    if with_cfg {
+        snap["caps"] = json!([FILESYNC_CAP_CFG]);
+    }
     match serde_json::to_vec(&snap) {
         Ok(wire) if wire.len() <= MAX_FILESYNC_WIRE_BYTES => snap,
         Ok(wire) => json!({
@@ -1118,22 +1151,14 @@ async fn run_primary_filesync_server(
                         ) => r,
                     };
                     if let Ok(Ok((mut sess, _id))) = accept_res {
-                        let req_dirs: Option<Vec<String>> = tokio::select! {
+                        let (req_dirs, with_cfg): (Option<Vec<String>>, bool) = tokio::select! {
                             _ = conn_tok.cancelled() => {
                                 let _ = tokio::time::timeout(Duration::from_secs(1), sess.close()).await;
                                 return;
                             }
                             r = tokio::time::timeout(Duration::from_secs(5), sess.read_app_chunk(1024)) => match r {
-                                Ok(Ok(chunk)) if !chunk.is_empty() => serde_json::from_slice::<Value>(&chunk)
-                                    .ok()
-                                    .and_then(|v| v.get("dirs")?.as_array().cloned())
-                                    .map(|arr| {
-                                        arr.into_iter()
-                                            .filter_map(|x| x.as_str().map(str::to_string))
-                                            .collect::<Vec<_>>()
-                                    })
-                                    .filter(|v| !v.is_empty()),
-                                _ => None,
+                                Ok(Ok(chunk)) if !chunk.is_empty() => parse_filesync_request(&chunk),
+                                _ => (None, false),
                             }
                         };
                         let body = tokio::select! {
@@ -1142,7 +1167,7 @@ async fn run_primary_filesync_server(
                                 return;
                             }
                             r = tokio::task::spawn_blocking(move || {
-                                serde_json::to_vec(&collect_filesync_snapshot_filtered(&st_c, req_dirs.as_deref()))
+                                serde_json::to_vec(&collect_filesync_snapshot_filtered(&st_c, req_dirs.as_deref(), with_cfg))
                                     .unwrap_or_default()
                             }) => r.unwrap_or_default(),
                         };
