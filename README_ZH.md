@@ -300,6 +300,7 @@ docker run -d \
 - **硬离线外连屏障**：`core.offline_floor = true` 或 `XH_OFFLINE=1` 阻止一切非回环云端外连。
 - **凭据安全**：`config.local.toml` 与密钥文件以 `0600` 原子写入。米家扫码登录仅允许访问小米官方 HTTPS `:443` 域名，且**绝不**将 `ssecurity`、`serviceToken` 或账号凭据落盘。
 - **限速鉴权与最小暴露面**：非回环控制台写入及 `POST /api/features` 均受 `LoginThrottle` 保护；关闭未用的 `[features]` 即彻底关闭对应监听端口。
+- **不要把极客版转成回环代理**：不要用同机反向代理、SSH 隧道或端口转发对外暴露 `:18086`。回环地址受本机自动登录信任；请直连局域网端口，并使用管理台生成的登录链接。
 
 ---
 

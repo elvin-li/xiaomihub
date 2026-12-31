@@ -45,6 +45,12 @@ const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// Unauthenticated central-link handshakes allowed at once from one IP.
 const MAX_PREAUTH_PER_IP: usize = 4;
+/// Unauthenticated Geek WebSocket handshakes allowed across every IP.
+pub(super) const MAX_PREAUTH_TOTAL: usize = 32;
+
+const LOG_CHUNK: usize = 1900;
+pub(super) const LOG_CALL_CHARS: usize = 8 * 1024;
+pub(super) const LOG_SESSION_CHARS: usize = 64 * 1024;
 
 const RPC_INVALID_PARAMS: i64 = -32602;
 const RPC_METHOD_NOT_FOUND: i64 = -32601;
@@ -156,10 +162,10 @@ pub(super) fn is_protocol_list(opcode: u8, payload: &[u8]) -> bool {
 }
 
 /// Counts one unauthenticated handshake for an IP; released on drop or once the session is up.
-struct PreauthSlot(Arc<GeekUiState>, std::net::IpAddr);
+pub(super) struct PreauthSlot(Arc<GeekUiState>, std::net::IpAddr);
 
 impl PreauthSlot {
-    fn take(state: &Arc<GeekUiState>, ip: std::net::IpAddr) -> Option<Self> {
+    pub(super) fn take(state: &Arc<GeekUiState>, ip: std::net::IpAddr) -> Option<Self> {
         let mut g = state.preauth.lock().unwrap_or_else(|e| e.into_inner());
         let n = g.entry(ip).or_insert(0);
         if *n >= MAX_PREAUTH_PER_IP {
@@ -179,6 +185,27 @@ impl Drop for PreauthSlot {
                 g.remove(&self.1);
             }
         }
+    }
+}
+
+/// Keeps authenticated sessions and normal HTTP work outside the WebSocket pre-auth cap.
+pub(super) struct GlobalPreauthSlot(Arc<GeekUiState>);
+
+impl GlobalPreauthSlot {
+    pub(super) fn take(state: &Arc<GeekUiState>) -> Option<Self> {
+        state
+            .preauth_total
+            .try_update(std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire, |n| {
+                (n < MAX_PREAUTH_TOTAL).then_some(n + 1)
+            })
+            .ok()?;
+        Some(Self(Arc::clone(state)))
+    }
+}
+
+impl Drop for GlobalPreauthSlot {
+    fn drop(&mut self) {
+        self.0.preauth_total.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -254,10 +281,11 @@ pub(super) async fn serve(
     mut asm: WsAssembler,
     first: Vec<u8>,
     ctx: LinkCtx,
+    mut global_preauth: Option<GlobalPreauthSlot>,
     cancel: &CancellationToken,
 ) -> Result<()> {
     let peer_ip = ctx.peer.ip().to_canonical();
-    let Some(_preauth) = PreauthSlot::take(&ctx.geek_state, peer_ip) else {
+    let Some(preauth) = PreauthSlot::take(&ctx.geek_state, peer_ip) else {
         return fail(tcp).await;
     };
     if ctx.role_state.get() != ROLE_PRIMARY || !offered_protocols(&first[1..]).iter().any(|p| p == "passcode") {
@@ -329,13 +357,16 @@ pub(super) async fn serve(
     kex.skip_send_counter_to(2);
     let sealed = kex.encrypt(&own)?;
     send(tcp, T_SESSION_KEY_EXCHANGE, &sealed).await?;
-    drop(_preauth);
+    drop(preauth);
+    drop(global_preauth.take());
     tracing::info!(peer = %peer_ip, "Geek central link: secure session established");
 
     let res = data_loop(tcp, rx, asm, &ctx, recv, send_c, cancel).await;
-    // Official `onSecureSessionClosed`: auto backup when the UI changed rules or variables.
-    let (store, engine) = (backup::store_for(&ctx.data_dir), engine_for(&ctx));
-    tokio::spawn(async move { backup::auto_backup_on_session_close(&store, engine).await });
+    // Official `onSecureSessionClosed`: auto backup only while this hub still owns the role.
+    if ctx.role_state.get() == ROLE_PRIMARY {
+        let (store, engine) = (backup::store_for(&ctx.data_dir), engine_for(&ctx));
+        tokio::spawn(async move { backup::auto_backup_on_session_close(&store, engine).await });
+    }
     res
 }
 
@@ -349,6 +380,7 @@ async fn data_loop(
     mut send_c: LinkCipher,
     cancel: &CancellationToken,
 ) -> Result<()> {
+    let mut log_budget = LOG_SESSION_CHARS;
     loop {
         let Some(m) = next_msg(tcp, &mut rx, &mut asm, SESSION_IDLE_TIMEOUT, cancel).await? else {
             return Ok(());
@@ -371,8 +403,11 @@ async fn data_loop(
             continue;
         };
         let params = req.get("params").cloned().unwrap_or(Value::Null);
+        if ctx.role_state.get() != ROLE_PRIMARY {
+            return fail(tcp).await;
+        }
         let mut resp = json!({"jsonrpc": "2.0", "id": id});
-        match dispatch(ctx, name, &params).await {
+        match dispatch(ctx, name, &params, &mut log_budget).await {
             // Official `result = handlerReturn ?? {}`.
             Ok(result) => resp["result"] = if result.is_null() { json!({}) } else { result },
             Err(ApiError(code, message)) => resp["error"] = json!({"code": code, "message": message}),
@@ -410,8 +445,6 @@ impl From<geek::ApiError> for ApiError {
 const KV_LIMIT: usize = 1000;
 /// Hot-data table holding the UI key/value store (official sub-table `kvstore`).
 pub(super) const KV_TABLE: &str = "autoWebConfig_kvstore";
-/// `console.log` chunk size of the `log` API.
-const LOG_CHUNK: usize = 1900;
 /// The only backup provider the official UI uses.
 const BACKUP_FROM: &str = "fds";
 
@@ -472,7 +505,19 @@ fn engine_for(#[cfg_attr(not(test), allow(unused_variables))] ctx: &LinkCtx) -> 
     geek::current()
 }
 
-pub(super) async fn dispatch(ctx: &LinkCtx, name: &str, p: &Value) -> Result<Value, ApiError> {
+pub(super) fn take_log_chars(info: &str, budget: &mut usize) -> Vec<char> {
+    let limit = LOG_CALL_CHARS.min(*budget);
+    let chars: Vec<char> = info.chars().take(limit).collect();
+    *budget = budget.saturating_sub(chars.len());
+    chars
+}
+
+pub(super) async fn dispatch(
+    ctx: &LinkCtx,
+    name: &str,
+    p: &Value,
+    log_budget: &mut usize,
+) -> Result<Value, ApiError> {
     let engine = engine_for(ctx);
     match name {
         "getDevList" => dev_list(ctx).await,
@@ -536,7 +581,7 @@ pub(super) async fn dispatch(ctx: &LinkCtx, name: &str, p: &Value) -> Result<Val
             let Some(info) = p.get("info").and_then(Value::as_str) else {
                 return Err(bad("Invalid key"));
             };
-            let chars: Vec<char> = info.chars().collect();
+            let chars = take_log_chars(info, log_budget);
             for chunk in chars.chunks(LOG_CHUNK) {
                 tracing::info!(target: "geek_ui_log", "{}", chunk.iter().collect::<String>());
             }

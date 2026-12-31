@@ -306,6 +306,20 @@ async fn official_passcode_handshake_and_api_roundtrip() {
 }
 
 #[tokio::test]
+async fn established_session_closes_before_writing_after_demotion() {
+    let h = start("demoted_session").await;
+    h.store.hot_ensure_table(KV_TABLE).unwrap();
+    let mut s = handshake(h.port, &h.geek.passcode()).await.expect("handshake");
+    h.role.set(ROLE_SECONDARY);
+    let req = json!({"jsonrpc":"2.0","id":77,"method":"/api/kvWrite","params":{"key":"late","value":1}});
+    let sealed = s.send.encrypt(&compress(&serde_json::to_vec(&req).unwrap()).unwrap()).unwrap();
+    send_msg(&mut s.ws, T_DATA, &sealed).await;
+    assert_eq!(recv_msg(&mut s.ws).await[0], T_ERROR);
+    assert!(h.store.hot_dump(KV_TABLE).unwrap().is_empty(), "secondary session wrote hot data");
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn official_error_codes_and_wrapper_checks() {
     let h = start("errs").await;
     let mut s = handshake(h.port, &h.geek.passcode()).await.expect("handshake");
@@ -722,6 +736,32 @@ async fn fragmented_large_setgraph_and_invalid_inputs() {
     assert_eq!(code_of(&r), (-10004, "String too long (>512)".into()), "oversized var value accepted");
     assert_eq!(s.call("getVarValue", json!({"scope": "global", "id": "v1"})).await["result"], json!({"value": "ok"}));
     h.stop().await;
+}
+
+#[test]
+fn log_api_has_per_call_and_per_session_bounds() {
+    let mut budget = LOG_SESSION_CHARS;
+    assert_eq!(take_log_chars(&"x".repeat(LOG_CALL_CHARS + 10), &mut budget).len(), LOG_CALL_CHARS);
+    assert_eq!(budget, LOG_SESSION_CHARS - LOG_CALL_CHARS);
+    budget = 3;
+    assert_eq!(take_log_chars("abcdef", &mut budget), vec!['a', 'b', 'c']);
+    assert_eq!(budget, 0);
+    assert!(take_log_chars("more", &mut budget).is_empty());
+}
+
+#[test]
+fn global_preauth_cap_keeps_connection_headroom() {
+    let root = std::env::temp_dir().join(format!("xh_geek_slots_{}", std::process::id()));
+    let state = GeekUiState::new(&root);
+    let mut slots = Vec::new();
+    for _ in 0..MAX_PREAUTH_TOTAL {
+        slots.push(GlobalPreauthSlot::take(&state).expect("slot below global cap"));
+    }
+    assert!(GlobalPreauthSlot::take(&state).is_none());
+    slots.pop();
+    assert!(GlobalPreauthSlot::take(&state).is_some());
+    drop(slots);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[tokio::test]

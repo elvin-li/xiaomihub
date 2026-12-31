@@ -29,6 +29,7 @@ All 23 HAOS options (`lan_ip`, `production_host`, `production_did`, `miwifi_host
 - **Phase-2 Lifeguard 3-State Mesh Health Monitor**: Power-aware `Mains`/`Battery`/`Sleepy`/`EventOnly` classification, `Online`/`Suspect`/`Offline`, adaptive EMA/p90 timeouts & circuit breaker.
 - **Geek engine limits**: Wi-Fi rule inputs poll every 2 seconds until the 90-second safe subscription hold ends (16 devices by default); lock events without `operationMethod` are ignored; holiday refresh needs a cloud session; restart after replacing the BLE specification catalog.
 - **Default Admin Password**: **`XiaomiHub`** — change it immediately on the Identity tab for LAN deployments.
+- **Proxy warning**: Never expose `:18086` through a same-host reverse proxy, SSH tunnel, or port forward. Loopback is trusted for local auto-login; use the direct LAN port and the authenticated Web Console handoff link.
 - **Full Guides**: [Install Guide](https://github.com/elvin-li/xiaomihub/blob/native/docs/INSTALL.md) · [Tutorials](https://github.com/elvin-li/xiaomihub/blob/native/docs/TUTORIAL.md) · [FAQ](https://github.com/elvin-li/xiaomihub/blob/native/docs/FAQ.md) · [CHANGELOG.md](CHANGELOG.md)
 - **License**: Copyright (c) 2026 elvin-li. **Source-Available for Personal Non-Commercial Use Only (No-Modification)** — commercial use, any modification, derivative works, and redistribution are strictly prohibited; see [LICENSE](LICENSE).
 
@@ -56,6 +57,7 @@ All 23 HAOS options (`lan_ip`, `production_host`, `production_did`, `miwifi_host
    - **HA MQTT 自动发现**：开启 `enable_ha_mqtt` 并填入 Mosquitto 地址（对齐 HA `2026.12` Schema）。
 
 - **默认管理密码**：**`XiaomiHub`**，局域网使用请立即在「身份与容灾」页修改。
+- **代理警告**：不要用同机反向代理、SSH 隧道或端口转发对外暴露 `:18086`。回环地址受本机自动登录信任；请直连局域网端口，并使用管理台生成的登录链接。
 - **极客规则限制**：升主后的前 90 秒，Wi-Fi 规则输入每 2 秒轮询一次（默认最多 16 台）；缺少 `operationMethod` 的门锁事件会被忽略；节假日刷新需要云连接；替换蓝牙规格对照表后需要重启。
 - **完整文档**：[安装手册](https://github.com/elvin-li/xiaomihub/blob/native/docs/INSTALL.md#简体中文) · [实战教程](https://github.com/elvin-li/xiaomihub/blob/native/docs/TUTORIAL.md#简体中文) · [常见问题](https://github.com/elvin-li/xiaomihub/blob/native/docs/FAQ.md#简体中文) · [CHANGELOG.md](CHANGELOG.md)
 - **许可协议**：Copyright (c) 2026 elvin-li. 本项目为**源码公开・仅限个人非商用原样自用（严禁商用、严禁修改）**（非开源软件），未经书面许可严禁任何商业用途、严禁修改代码或制作/运行修改版本，亦禁止复制及再分发，完整条款见 [LICENSE](LICENSE)。

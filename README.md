@@ -314,6 +314,7 @@ In default `auto` mode while a healthy primary hub is online, XiaomiHub acts as 
 - **Hard Offline Barrier**: `core.offline_floor = true` or `XH_OFFLINE=1` blocks all non-loopback cloud egress.
 - **Credential Hygiene**: `config.local.toml` and key files are written atomically with `0600` permissions on Unix. One-shot Xiaomi Cloud QR login strictly allowlists Xiaomi HTTPS `:443` hosts and **never** persists `ssecurity`, `serviceToken`, or account credentials to disk.
 - **Admin Rate Limiting**: Non-loopback console writes and `POST /api/features` require authentication guarded by `LoginThrottle`.
+- **Do Not Loopback-Proxy Geek UI**: Do not expose `:18086` through a same-host reverse proxy, SSH tunnel, or port forward. Loopback is trusted for local auto-login; use the direct LAN port and the authenticated LuCI handoff link.
 - **Zero-Cost Exposure Reduction**: Disabling unused `[features]` closes their listeners completely.
 
 ---

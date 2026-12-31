@@ -25,6 +25,7 @@ use crate::secondary::{HubRoleState, ROLE_PRIMARY};
 use crate::store::HubStore;
 use anyhow::Result;
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -42,12 +43,36 @@ pub struct GeekEngine {
     core: Mutex<Engine>,
     dev: Arc<dyn DeviceIo>,
     wake: Notify,
+    stopped: AtomicBool,
+    fence: RwLock<Option<(Arc<HubRoleState>, u64)>>,
 }
 
 impl GeekEngine {
     /// Wrap an engine. Call [`GeekEngine::startup`] before serving requests.
     pub fn new(engine: Engine, dev: Arc<dyn DeviceIo>) -> Arc<Self> {
-        Arc::new(Self { core: Mutex::new(engine), dev, wake: Notify::new() })
+        Arc::new(Self {
+            core: Mutex::new(engine),
+            dev,
+            wake: Notify::new(),
+            stopped: AtomicBool::new(false),
+            fence: RwLock::new(None),
+        })
+    }
+
+    fn set_fence(&self, fence: Option<(Arc<HubRoleState>, u64)>) {
+        *self.fence.write().unwrap_or_else(|e| e.into_inner()) = fence;
+    }
+
+    fn may_run(&self) -> bool {
+        !self.stopped.load(Ordering::Acquire)
+            && is_fenced_primary(&self.fence.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Stop all rule work before the primary role is handed away.
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.core.lock().unwrap_or_else(|e| e.into_inner()).cancel_all();
+        self.wake.notify_waiters();
     }
 
     /// Run `f` on the engine under the lock, then start the device operations it queued and
@@ -63,16 +88,21 @@ impl GeekEngine {
             let r = f(&mut g);
             (r, g.take_device_requests())
         };
-        for req in reqs {
-            self.spawn_device(req);
+        if self.may_run() {
+            for req in reqs {
+                self.spawn_device(req);
+            }
         }
-        if wake {
+        if wake && self.may_run() {
             self.wake.notify_one();
         }
         r
     }
 
     fn spawn_device(self: &Arc<Self>, req: DeviceRequest) {
+        if !self.may_run() {
+            return;
+        }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             let r = Err(NodeError::with_code(-10001, "No async runtime for device I/O"));
             let me = Arc::clone(self);
@@ -81,12 +111,17 @@ impl GeekEngine {
         };
         let me = Arc::clone(self);
         handle.spawn(async move {
+            if !me.may_run() {
+                return;
+            }
             let call = me.dev.call(req.op.clone());
             let res = match tokio::time::timeout(RPC_TIMEOUT + Duration::from_secs(1), call).await {
                 Ok(r) => r,
                 Err(_) => Err(NodeError::with_code(-10006, "Timeout: api call")),
             };
-            me.with(|e| e.complete_device(&req, res));
+            if me.may_run() {
+                me.with(|e| e.complete_device(&req, res));
+            }
         });
     }
 
@@ -329,6 +364,9 @@ pub async fn run_geek_engine_fenced(
     role_fence: Option<(Arc<HubRoleState>, u64)>,
     cancel: CancellationToken,
 ) -> Result<()> {
+    if !is_fenced_primary(&role_fence) {
+        return Ok(());
+    }
     let data_dir = store.data_dir.clone();
     let logger = tokio::task::spawn_blocking({
         let d = log_dir(&data_dir);
@@ -342,6 +380,7 @@ pub async fn run_geek_engine_fenced(
         logger,
     });
     let geek = GeekEngine::new(engine, device_io());
+    geek.set_fence(role_fence.clone());
     // Spec §1.2 step 4: the stored `config.jsonz` homeId must match the hub's home id (a mismatch
     // clears the autoLocal storage). Unknown home id (no base gateway state) skips the check.
     let home = tokio::task::spawn_blocking({
@@ -351,6 +390,7 @@ pub async fn run_geek_engine_fenced(
     .await?;
     geek.startup(home.home_id.clone()).await;
     if !is_fenced_primary(&role_fence) {
+        geek.stop();
         return Ok(());
     }
     set_current(Some(Arc::clone(&geek)));
@@ -438,6 +478,7 @@ pub async fn run_geek_engine_fenced(
             }
         }
     }
+    geek.stop();
     set_current(None);
     driver_tok.cancel();
     let _ = driver.await;
@@ -450,14 +491,14 @@ pub async fn run_geek_engine_fenced(
     if let Some(t) = poll_task {
         let _ = t.await;
     }
-    geek.with(|e| e.cancel_all());
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::clock::FixedClock;
-    use super::super::device::MockDeviceIo;
+    use super::super::device::{DeviceFuture, DeviceOp, MockDeviceIo};
+    use std::sync::atomic::AtomicUsize;
     use super::super::hotkv::MemKv;
     use super::super::harness::{node, T0_MS, UTC8_MS};
     use super::*;
@@ -477,6 +518,53 @@ mod tests {
             logger: RuleLogger::open(&dir.join("log")),
         });
         (GeekEngine::new(engine, MockDeviceIo::shared()), clock, dir)
+    }
+
+    struct DelayedIo {
+        calls: AtomicUsize,
+        release: Arc<Notify>,
+    }
+
+    impl DeviceIo for DelayedIo {
+        fn call(&self, _op: DeviceOp) -> DeviceFuture {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let release = Arc::clone(&self.release);
+            Box::pin(async move {
+                release.notified().await;
+                Ok(json!({"result":[{"code":0}]}))
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stop_drops_a_late_device_reply_and_its_followup_chain() {
+        let dir = std::env::temp_dir().join(format!("geek-stop-{}", std::process::id()));
+        let clock = FixedClock::new(T0_MS, UTC8_MS);
+        let io = Arc::new(DelayedIo { calls: AtomicUsize::new(0), release: Arc::new(Notify::new()) });
+        let engine = Engine::new(EngineParts {
+            clock: clock as Arc<dyn Clock>,
+            storage: Storage::new(dir.join("al")),
+            kv: Some(MemKv::shared() as Arc<dyn HotKv>),
+            logger: RuleLogger::open(&dir.join("log")),
+        });
+        let g = GeekEngine::new(engine, Arc::clone(&io) as Arc<dyn DeviceIo>);
+        g.startup(String::new()).await;
+        g.set_graph(json!({"id":"g","cfg":{"id":"g","enable":true,"uiType":"t"},"nodes":[
+            node("load","onLoad",json!({}),json!({}),json!({"output":["o1.trigger"]})),
+            node("o1","deviceOutput",json!({"did":"d1","siid":2,"piid":1,"value":true}),json!({"trigger":null}),json!({"output":["o2.trigger"]})),
+            node("o2","deviceOutput",json!({"did":"d2","siid":2,"piid":1,"value":true}),json!({"trigger":null}),json!({"output":[]}))
+        ]})).await.unwrap();
+        for _ in 0..100 {
+            if io.calls.load(Ordering::SeqCst) == 1 { break; }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(io.calls.load(Ordering::SeqCst), 1, "first device call never started");
+        g.stop();
+        io.release.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(io.calls.load(Ordering::SeqCst), 1, "late reply started a second device call");
+        assert!(g.with(|e| e.graph_ids().is_empty()), "stopped engine kept live graphs");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(flavor = "current_thread")]
