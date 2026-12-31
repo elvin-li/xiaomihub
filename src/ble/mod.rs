@@ -18,7 +18,10 @@ use crate::secondary::{HubRoleState, ROLE_PRIMARY};
 use crate::store::HubStore;
 use crate::util::stop_task_grace;
 use anyhow::{bail, Result};
-use esphome::{load_esphome_specs, run_esphome_proxy, EsphomeProxyPool, AD_UUID_MESH_BEACON, AD_UUID_MESH_MESSAGE};
+use esphome::{
+    load_esphome_specs, run_esphome_proxy, EsphomeProxyPool, AD_UUID_MESH_BEACON,
+    AD_UUID_MESH_MESSAGE,
+};
 use mesh_core::crypto::{Aes128Enc, AesKeyInit};
 use mesh_core::{format_mac_le, u64_to_mac_le};
 use mesh_proxy::{run_mesh_proxy_manager, MeshAdvCandidate, MeshCommandBus, MeshOp};
@@ -307,7 +310,10 @@ impl SeqAllocator {
         let cur = self.next_seq;
         self.next_seq += 1;
         let persist_block = if self.next_seq >= self.block_end {
-            self.block_end = self.block_end.saturating_add(MESH_SEQ_BLOCK).min(MESH_SEQ_MAX + 1);
+            self.block_end = self
+                .block_end
+                .saturating_add(MESH_SEQ_BLOCK)
+                .min(MESH_SEQ_MAX + 1);
             Some(self.block_end)
         } else {
             None
@@ -472,7 +478,9 @@ impl MeshSeqStore {
 
     pub async fn ensure_headroom_async(&mut self, count: u32) -> Result<()> {
         if let Some(ref reason) = self.corrupted {
-            bail!("mesh_seq store corrupted ({reason}); allocation paused pending trusted recovery");
+            bail!(
+                "mesh_seq store corrupted ({reason}); allocation paused pending trusted recovery"
+            );
         }
         if count == 0 {
             return Ok(());
@@ -501,7 +509,9 @@ impl MeshSeqStore {
 
     pub fn reserve(&mut self, count: u32) -> Result<u32> {
         if let Some(ref reason) = self.corrupted {
-            bail!("mesh_seq store corrupted ({reason}); allocation paused pending trusted recovery");
+            bail!(
+                "mesh_seq store corrupted ({reason}); allocation paused pending trusted recovery"
+            );
         }
         if count == 0 {
             bail!("cannot reserve 0 mesh SEQs");
@@ -563,11 +573,18 @@ pub(crate) fn should_reset_esphome_backoff(saw_frame: bool, session_elapsed: Dur
     saw_frame || session_elapsed >= Duration::from_secs(30)
 }
 
-pub(crate) fn esphome_reconnect_delay(attempts: u32, is_auth_error: bool, jitter_seed: u64) -> Duration {
+pub(crate) fn esphome_reconnect_delay(
+    attempts: u32,
+    is_auth_error: bool,
+    jitter_seed: u64,
+) -> Duration {
     let base_s = if is_auth_error { 30u64 } else { 5u64 };
     let cap_s = if is_auth_error { 300u64 } else { 60u64 };
     let shift = attempts.saturating_sub(1).min(5);
-    let raw_ms = base_s.saturating_mul(1u64 << shift).min(cap_s).saturating_mul(1000);
+    let raw_ms = base_s
+        .saturating_mul(1u64 << shift)
+        .min(cap_s)
+        .saturating_mul(1000);
     // SplitMix64 mixing for deterministic ±20% jitter without extra RNG dependencies.
     let mut z = jitter_seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -600,7 +617,6 @@ fn load_ble_gateway_mesh_settings(data_dir: &std::path::Path) -> MeshGatewaySett
     s
 }
 
-
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_mesh_proxy(
     slot: &mut MeshProxySlot,
@@ -617,7 +633,10 @@ async fn reconcile_mesh_proxy(
     mesh_cmd_bus: &Arc<MeshCommandBus>,
     engine_tok: &CancellationToken,
 ) {
-    let needs_restart = slot.enabled && want_enabled && (slot.mode != want_mode || slot.settings != want_settings);
+    let task_dead = slot.handle.as_ref().is_some_and(|h| h.is_finished());
+    let needs_restart = slot.enabled
+        && want_enabled
+        && (slot.mode != want_mode || slot.settings != want_settings || task_dead);
     if (slot.enabled && !want_enabled) || needs_restart {
         slot.adv_tx = None;
         if let (Some(t), Some(h)) = (slot.tok.take(), slot.handle.take()) {
@@ -626,7 +645,9 @@ async fn reconcile_mesh_proxy(
             t.cancel();
         }
         mesh_cmd_bus.attach(None);
-        ble_stats.mesh_proxy_connected.store(false, Ordering::Relaxed);
+        ble_stats
+            .mesh_proxy_connected
+            .store(false, Ordering::Relaxed);
         ble_stats.mesh_keys_ready.store(false, Ordering::Relaxed);
         slot.enabled = false;
     }
@@ -681,7 +702,11 @@ fn publish_mibeacon_notify(
         if *eid == 0 {
             continue;
         }
-        bus_props.extend(decode_mibeacon_eid_to_props(*eid, edata).into_iter().filter(|(siid, _, _)| *siid > 0));
+        bus_props.extend(
+            decode_mibeacon_eid_to_props(*eid, edata)
+                .into_iter()
+                .filter(|(siid, _, _)| *siid > 0),
+        );
         spec_msgs.extend(catalog.translate(&dev.model, pdid, *eid, edata));
     }
     for (siid, piid, val) in &bus_props {
@@ -709,11 +734,24 @@ pub async fn run_ble_engine(
     mesh_cmd_bus: Arc<MeshCommandBus>,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let (data_dir, nodes, esphome_enabled, ble_mesh_enabled, host_ble_enabled, ble_gw_enabled, ble_mode) = {
+    let (
+        data_dir,
+        nodes,
+        esphome_enabled,
+        ble_mesh_enabled,
+        host_ble_enabled,
+        ble_gw_enabled,
+        ble_mode,
+    ) = {
         let g = cfg.read().unwrap_or_else(|e| e.into_inner());
         (
             g.core.data_dir.clone(),
-            g.ble.esphome_nodes.iter().take(16).cloned().collect::<Vec<_>>(),
+            g.ble
+                .esphome_nodes
+                .iter()
+                .take(16)
+                .cloned()
+                .collect::<Vec<_>>(),
             g.features.esphome_proxies,
             g.features.ble_mesh,
             g.features.host_ble,
@@ -739,7 +777,8 @@ pub async fn run_ble_engine(
                     if let Some(key) = parse_beaconkey_hex(&b.beaconkey) {
                         if let Some(mac_u64) = parse_mac_u64(&b.mac) {
                             if !b.did.is_empty() {
-                                let expanded = expand_legacy_beaconkey(&key, false).unwrap_or_else(|_| key.clone());
+                                let expanded = expand_legacy_beaconkey(&key, false)
+                                    .unwrap_or_else(|_| key.clone());
                                 let cipher = <[u8; 16]>::try_from(expanded.as_slice())
                                     .ok()
                                     .map(|k| Aes128Enc::new((&k).into()));
@@ -761,7 +800,8 @@ pub async fn run_ble_engine(
                     }
                 }
             }
-            let models: std::collections::HashSet<String> = authed.values().map(|a| a.model.clone()).collect();
+            let models: std::collections::HashSet<String> =
+                authed.values().map(|a| a.model.clone()).collect();
             let catalog = spec_map::SpecCatalog::load(&dd_c, &models);
             (ms, specs, (authed, rw), catalog)
         })
@@ -774,8 +814,15 @@ pub async fn run_ble_engine(
                 spec_map::SpecCatalog::empty(),
             )
         });
-    ble_stats.authed_devices.store(authed_by_mac.len(), Ordering::Relaxed);
-    tracing::info!(authed_ble = authed_by_mac.len(), esphome_nodes = nodes.len(), ble_mesh = ble_mesh_enabled, "BLE engine armed");
+    ble_stats
+        .authed_devices
+        .store(authed_by_mac.len(), Ordering::Relaxed);
+    tracing::info!(
+        authed_ble = authed_by_mac.len(),
+        esphome_nodes = nodes.len(),
+        ble_mesh = ble_mesh_enabled,
+        "BLE engine armed"
+    );
 
     let engine_tok = cancel.child_token();
     let (adv_tx, mut adv_rx) = tokio::sync::mpsc::channel::<BleAdvMsg>(512);
@@ -808,7 +855,9 @@ pub async fn run_ble_engine(
         .await;
     } else {
         ble_stats.mesh_keys_ready.store(false, Ordering::Relaxed);
-        ble_stats.mesh_proxy_connected.store(false, Ordering::Relaxed);
+        ble_stats
+            .mesh_proxy_connected
+            .store(false, Ordering::Relaxed);
         mesh_cmd_bus.attach(None);
     }
 
@@ -892,7 +941,10 @@ pub async fn run_ble_engine(
                         fail_attempts = 0;
                     }
                     fail_attempts = fail_attempts.saturating_add(1);
-                    let is_auth_err = r.as_ref().err().is_some_and(|e| is_esphome_auth_error(&e.to_string()));
+                    let is_auth_err = r
+                        .as_ref()
+                        .err()
+                        .is_some_and(|e| is_esphome_auth_error(&e.to_string()));
                     let time_seed = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_nanos() as u64)
@@ -1155,7 +1207,9 @@ pub async fn run_ble_engine(
     if let Some(jh) = hci_handle.take() {
         let _ = tokio::time::timeout(
             Duration::from_secs(1),
-            tokio::task::spawn_blocking(move || { let _ = jh.join(); }),
+            tokio::task::spawn_blocking(move || {
+                let _ = jh.join();
+            }),
         )
         .await;
     }
@@ -1169,7 +1223,10 @@ pub async fn run_ble_engine(
     mesh_cmd_bus.attach(None);
     bus.unregister_rpc("local/ble/meshWrite");
     for mut h in proxy_handles {
-        if tokio::time::timeout(Duration::from_millis(500), &mut h).await.is_err() {
+        if tokio::time::timeout(Duration::from_millis(500), &mut h)
+            .await
+            .is_err()
+        {
             h.abort();
             let _ = h.await;
         }

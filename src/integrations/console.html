@@ -813,6 +813,7 @@ function applyLink(l){
 function renderOff(j){
   _snap.off=j;
   $('#off-mode').checked=!!j.offline_mode;$('#off-promote').checked=!!j.offline_standalone_primary;$('#off-geek-auto').checked=!!j.geek_auto_login;
+  if(typeof j.uni_address==='number'&&j.uni_address>=1&&j.uni_address<=32767&&document.activeElement!==$('#off-uni'))$('#off-uni').value=String(j.uni_address);
   syncSwitchAria();
   $('#off-status').textContent='离线:'+(j.offline_mode?'开':'关')+' · 升主:'+(j.offline_standalone_primary?'开':'关')+' · 免码:'+(j.geek_auto_login?'开':'关')+' · Mesh密:'+(j.has_mesh_keys?(j.mesh_keys_source||'local'):'无')+' · BLE'+(j.ble_key_count||0)+' · Mesh'+(j.mesh_dev_count||0)+' · 规则'+(j.mesh_rule_count||0)+' · 目录'+(j.catalog_count||0)+' · db:'+(j.db_present?'有':'无')+' · 缓存:'+(j.geek_cached_count||0)+' · 固件:'+(j.pack_version||'无')+(j.ota_staged?'(待更新)':'');
   renderOverview();

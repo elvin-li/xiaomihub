@@ -20,14 +20,31 @@ fn store_roundtrip_wal() {
         .unwrap();
     let devs = store.list_devices().unwrap();
     assert_eq!(devs.len(), 1);
-    assert_eq!(devs[0].urn, "urn:miot-spec-v2:device:light:0000A001:yeelink-lamp:1");
-    assert!(!dir.join("share/custom/bt_service/bt_service_rpc.db").exists());
+    assert_eq!(
+        devs[0].urn,
+        "urn:miot-spec-v2:device:light:0000A001:yeelink-lamp:1"
+    );
+    assert!(!dir
+        .join("share/custom/bt_service/bt_service_rpc.db")
+        .exists());
     assert_eq!(store.device_count().unwrap(), 1);
-    store.hot_set("appMsg", "1001\u{1f602}2.1", r#"{"value":true,"ts":1}"#).unwrap();
-    assert!(store.hot_get("appMsg", "1001\u{1f602}2.1").unwrap().is_some());
-    assert_eq!(store.hot_set_batch("appMsg", &[("k1", "v1".into()), ("k2", "v2".into())]).unwrap(), 2);
+    store
+        .hot_set("appMsg", "1001\u{1f602}2.1", r#"{"value":true,"ts":1}"#)
+        .unwrap();
+    assert!(store
+        .hot_get("appMsg", "1001\u{1f602}2.1")
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        store
+            .hot_set_batch("appMsg", &[("k1", "v1".into()), ("k2", "v2".into())])
+            .unwrap(),
+        2
+    );
     assert_eq!(store.hot_table_counts().get("appMsg").copied(), Some(3));
-    store.bt_rpc_upsert("miIO.ble", r#"{"a":1}"#, "ok", 5).unwrap();
+    store
+        .bt_rpc_upsert("miIO.ble", r#"{"a":1}"#, "ok", 5)
+        .unwrap();
 
     let sample = serde_json::json!({
         "ble_devices": [{
@@ -53,7 +70,12 @@ fn store_roundtrip_wal() {
 
     // Idempotent updates & row-diff replace must cause 0 SQLite changes.
     let chg_before = store.hot_total_changes();
-    assert_eq!(store.hot_set_batch("appMsg", &[("k1", "v1".into()), ("k2", "v2".into())]).unwrap(), 0);
+    assert_eq!(
+        store
+            .hot_set_batch("appMsg", &[("k1", "v1".into()), ("k2", "v2".into())])
+            .unwrap(),
+        0
+    );
     let mut rep_map = BTreeMap::new();
     rep_map.insert("k1".into(), "v1".into());
     rep_map.insert("k2".into(), "v2".into());
@@ -89,7 +111,10 @@ fn store_enforces_0700_dirs_and_0600_sqlite_files() {
     let store = HubStore::open(&dir).unwrap();
     store.hot_set("config", "k", "v").unwrap();
 
-    for d in [dir.join("share/custom/devInfo"), dir.join("local/hotdatasync")] {
+    for d in [
+        dir.join("share/custom/devInfo"),
+        dir.join("local/hotdatasync"),
+    ] {
         let mode = std::fs::metadata(&d).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "dir {} should be 0700", d.display());
     }
@@ -113,7 +138,10 @@ fn store_enforces_0700_dirs_and_0600_sqlite_files() {
     let db = dir.join("local/hotdatasync/hot_data_v2.db");
     std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
     let _store2 = HubStore::open(&dir).unwrap();
-    assert_eq!(std::fs::metadata(&db).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        std::fs::metadata(&db).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -172,4 +200,23 @@ fn debug_redacts_secret_fields_in_store_structs() {
     }
     assert!(keys_dbg.contains("<redacted>"));
     assert!(!format!("{:?}", DeviceRecord::default()).contains("<redacted>"));
+}
+
+#[test]
+fn offline_keys_uni_address_alias_and_default_bounds() {
+    let from_alias: OfflineKeys = serde_json::from_str(r#"{"uni_address": 32767}"#).unwrap();
+    assert_eq!(from_alias.mesh_uni_address, 32767);
+    assert_eq!(from_alias.effective_mesh_uni_address(), 0x7FFF);
+
+    let from_canonical: OfflineKeys = serde_json::from_str(r#"{"mesh_uni_address": 42}"#).unwrap();
+    assert_eq!(from_canonical.effective_mesh_uni_address(), 42);
+
+    let def = OfflineKeys::default();
+    assert_eq!(def.effective_mesh_uni_address(), 0x0001);
+
+    let out_of_range = OfflineKeys {
+        mesh_uni_address: 0x8000,
+        ..Default::default()
+    };
+    assert_eq!(out_of_range.effective_mesh_uni_address(), 0x0001);
 }

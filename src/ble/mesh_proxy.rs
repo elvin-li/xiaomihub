@@ -179,9 +179,12 @@ where
     }
     let total = chunks.len();
     for (idx, pkt) in chunks.iter().enumerate() {
-        write_fn(pkt.clone())
-            .await
-            .map_err(|e| anyhow::anyhow!("partial Mesh SAR write failed at chunk {}/{total}: {e}", idx + 1))?;
+        write_fn(pkt.clone()).await.map_err(|e| {
+            anyhow::anyhow!(
+                "partial Mesh SAR write failed at chunk {}/{total}: {e}",
+                idx + 1
+            )
+        })?;
     }
     Ok(total)
 }
@@ -286,13 +289,25 @@ pub fn encode_mesh_set_for_entry(
                 Value::Number(n) if n.as_i64() == Some(1) => true,
                 other => bail!("unsupported SIG OnOff value: {other}"),
             };
-            let elem_offset = if dst_base >= 0xC000 { 0 } else { u16::from(siid - 2) };
-            return Ok((dst_base.saturating_add(elem_offset), encode_sig_onoff(on, tid, ack)));
+            let elem_offset = if dst_base >= 0xC000 {
+                0
+            } else {
+                u16::from(siid - 2)
+            };
+            return Ok((
+                dst_base.saturating_add(elem_offset),
+                encode_sig_onoff(on, tid, ack),
+            ));
         }
         if siid == 2 && piid == 2 {
             let raw_num = value
                 .as_i64()
-                .or_else(|| value.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i64))
+                .or_else(|| {
+                    value
+                        .as_f64()
+                        .filter(|f| f.is_finite())
+                        .map(|f| f.round() as i64)
+                })
                 .ok_or_else(|| anyhow::anyhow!("unsupported SIG Lightness value: {value}"))?;
             let pct = raw_num.clamp(0, 100) as u8;
             let pct_scale = entry.is_some_and(|d| mesh_core::is_pct_sig_lightness_model(&d.model));
@@ -302,7 +317,12 @@ pub fn encode_mesh_set_for_entry(
         if siid == 2 && piid == 3 {
             let raw_k = value
                 .as_i64()
-                .or_else(|| value.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i64))
+                .or_else(|| {
+                    value
+                        .as_f64()
+                        .filter(|f| f.is_finite())
+                        .map(|f| f.round() as i64)
+                })
                 .ok_or_else(|| anyhow::anyhow!("unsupported SIG CTL temperature value: {value}"))?;
             let temp_k = raw_k.clamp(800, 20_000) as u16;
             let elem_offset = if dst_base >= 0xC000 || ct_elem_idx >= ele_num {
@@ -550,7 +570,9 @@ async fn drop_active_conn(
     if let Some((gatt, _, _)) = active_conn.take() {
         gatt.disconnect().await;
     }
-    ble_stats.mesh_proxy_connected.store(false, Ordering::Relaxed);
+    ble_stats
+        .mesh_proxy_connected
+        .store(false, Ordering::Relaxed);
     lifeguard.proxy_connected = false;
     if let Some((pd, _, gen, tr, pcmd, pver)) = active_probe.take() {
         if let Some(rec) = health_tracker.records.get_mut(&pd) {
@@ -594,11 +616,17 @@ async fn publish_decoded_mesh_event(
         if active_conn.is_some() {
             let _ = seq_store.ensure_headroom_async(8).await;
             ind_ack_failed = if let Some((ref gatt, h_in, _)) = *active_conn {
-                if let Ok(pks) =
-                    build_access_tx_chunks(&decoder.keys, ev.src, &ack_pdu, seq_store, 7, gatt.mtu as usize)
-                {
+                if let Ok(pks) = build_access_tx_chunks(
+                    &decoder.keys,
+                    ev.src,
+                    &ack_pdu,
+                    seq_store,
+                    7,
+                    gatt.mtu as usize,
+                ) {
                     !matches!(
-                        tokio::time::timeout(IND_ACK_TIMEOUT, write_sar_paced(gatt, h_in, &pks)).await,
+                        tokio::time::timeout(IND_ACK_TIMEOUT, write_sar_paced(gatt, h_in, &pks))
+                            .await,
                         Ok(Ok(_))
                     )
                 } else {
@@ -642,7 +670,12 @@ async fn publish_decoded_mesh_event(
                     }
                 }
                 let rtt_ms = now.saturating_duration_since(t0).as_secs_f64() * 1000.0;
-                lifeguard.record_tx_result(true, now, health_tracker.config.tx_fail_breaker_threshold, health_tracker.config.breaker_cooldown_s);
+                lifeguard.record_tx_result(
+                    true,
+                    now,
+                    health_tracker.config.tx_fail_breaker_threshold,
+                    health_tracker.config.breaker_cooldown_s,
+                );
                 if let Some(true) = health_tracker.record_probe_result(
                     &did,
                     ProbeOutcome::Responded,
@@ -657,7 +690,14 @@ async fn publish_decoded_mesh_event(
                     link_hub.set_device_availability(&did, true);
                 }
             }
-        } else if health_tracker.record_seen(&did, TrafficSource::PassivePropEvent, now, None, None, cmd_key) {
+        } else if health_tracker.record_seen(
+            &did,
+            TrafficSource::PassivePropEvent,
+            now,
+            None,
+            None,
+            cmd_key,
+        ) {
             link_hub.set_device_availability(&did, true);
         }
         link_hub.publish_mesh_props(&did, &link_props);
@@ -671,12 +711,24 @@ async fn publish_decoded_mesh_event(
             });
             bus.publish(&notify_topic, payload.to_string().into_bytes());
         }
+    } else {
+        tracing::debug!(
+            src = format_args!("{:#06x}", ev.src),
+            props = ev.props.len(),
+            "decoded BLE Mesh event from unindexed unicast address"
+        );
     }
     if ind_ack_failed {
-        drop_active_conn(active_conn, ble_stats, health_tracker, lifeguard, active_probe).await;
+        drop_active_conn(
+            active_conn,
+            ble_stats,
+            health_tracker,
+            lifeguard,
+            active_probe,
+        )
+        .await;
     }
 }
-
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_mesh_proxy_manager(
@@ -700,11 +752,12 @@ pub async fn run_mesh_proxy_manager(
     let seq_path = data_dir.join("local/mesh_seq.json");
     let Some((okeys, keys, mut seq_store, dev_index)) = tokio::task::spawn_blocking(move || {
         let okeys = st_init.load_offline_keys().unwrap_or_default();
+        let uni_addr = okeys.effective_mesh_uni_address();
         let mut keys = MeshKeySet::from_hex(
             &okeys.mesh_netkey,
             &okeys.mesh_appkey,
             okeys.mesh_iv_index,
-            0x0001,
+            uni_addr,
         )?;
         let seq_store = MeshSeqStore::open(seq_path, keys.iv_index);
         keys.iv_index = keys.iv_index.max(seq_store.iv_index());
@@ -712,17 +765,23 @@ pub async fn run_mesh_proxy_manager(
         Some((okeys, keys, seq_store, dev_index))
     })
     .await
-    .unwrap_or(None)
-    else {
+    .unwrap_or(None) else {
         ble_stats.mesh_keys_ready.store(false, Ordering::Relaxed);
         mesh_cmd_bus.attach(None);
         return;
     };
 
     ble_stats.mesh_keys_ready.store(true, Ordering::Relaxed);
-    ble_stats
-        .mesh_dev_count
-        .store(okeys.mesh_devices.len().max(dev_index.by_did.len()), Ordering::Relaxed);
+    ble_stats.mesh_dev_count.store(
+        okeys.mesh_devices.len().max(dev_index.by_did.len()),
+        Ordering::Relaxed,
+    );
+    tracing::info!(
+        iv_index = keys.iv_index,
+        uni_address = format_args!("{:#06x}", keys.uni_address),
+        mesh_devs = dev_index.by_did.len(),
+        "BLE Mesh proxy manager armed"
+    );
 
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<MeshCmdEnvelope>(64);
     mesh_cmd_bus.attach(Some(cmd_tx));
@@ -735,7 +794,8 @@ pub async fn run_mesh_proxy_manager(
     let mut unprov_cands: HashMap<String, (Instant, u16)> = HashMap::new();
     let mut active_conn: Option<(EsphomeGattConn, u32, mpsc::Receiver<Vec<u8>>)> = None;
     let mut active_conn_mac: Option<String> = None;
-    type PendingGattConnect = tokio::task::JoinHandle<Result<(EsphomeGattConn, u32, mpsc::Receiver<Vec<u8>>, i32)>>;
+    type PendingGattConnect =
+        tokio::task::JoinHandle<Result<(EsphomeGattConn, u32, mpsc::Receiver<Vec<u8>>, i32)>>;
     let mut pending_connect: Option<(CancellationToken, PendingGattConnect)> = None;
     let mut pending_connect_mac: Option<String> = None;
     let reconnect_wait = Duration::from_secs(reconnect_secs.max(10));
@@ -746,6 +806,9 @@ pub async fn run_mesh_proxy_manager(
     let mut last_adv_health: HashMap<String, Instant> = HashMap::new();
     let mut active_probe: Option<ActiveProbe> = None;
     let mut last_probe_sent: Option<Instant> = None;
+    let mut adv_relay_absent_until: Option<Instant> = None;
+    let mut rx_undecrypted_suppressed: u64 = 0;
+    let mut last_rx_diag: Option<Instant> = None;
     let init_now = Instant::now();
     for entry in dev_index.by_did.values() {
         if entry.unicast == 0 || entry.did.starts_with("blt.") || entry.did.starts_with("proxy.") {
@@ -755,7 +818,11 @@ pub async fn run_mesh_proxy_manager(
             mac_to_did.insert(entry.mac.clone(), entry.did.clone());
         }
         if mesh_core::is_pct_sig_lightness_model(&entry.model) {
-            let span = if entry.unicast >= 0xC000 { 1 } else { entry.ele_num.max(1) };
+            let span = if entry.unicast >= 0xC000 {
+                1
+            } else {
+                entry.ele_num.max(1)
+            };
             for eidx in 0..span {
                 pct_addrs.push(entry.unicast.saturating_add(eidx));
             }
@@ -833,7 +900,21 @@ pub async fn run_mesh_proxy_manager(
                     } else if *u16_id == AD_UUID_MESH_MESSAGE {
                         ble_stats.mesh_rx_pdus.fetch_add(1, Ordering::Relaxed);
                         let events = decoder.ingest_network_pdu(data);
-                        if !events.is_empty() && !cand.mac.is_empty() {
+                        if events.is_empty() {
+                            rx_undecrypted_suppressed = rx_undecrypted_suppressed.saturating_add(1);
+                            if last_rx_diag.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(30)) {
+                                tracing::debug!(
+                                    rx_len = data.len(),
+                                    iv_index = decoder.keys.iv_index,
+                                    uni_address = format_args!("{:#06x}", decoder.keys.uni_address),
+                                    mac = %cand.mac,
+                                    suppressed = rx_undecrypted_suppressed,
+                                    "BLE Mesh 0x2A PDU produced no decoded event (wrong IV/key, segmented fragment, or foreign network)"
+                                );
+                                rx_undecrypted_suppressed = 0;
+                                last_rx_diag = Some(now);
+                            }
+                        } else if !cand.mac.is_empty() {
                             unprov_cands.remove(&cand.mac);
                         }
                         for ev in events {
@@ -1127,8 +1208,12 @@ pub async fn run_mesh_proxy_manager(
                         link_hub.set_device_availability(&off_did, false);
                     }
                 }
+                let adv_probe_allowed = !proxy_up
+                    && (ble_mode == "parallel" || role_state.get() == ROLE_PRIMARY)
+                    && ble_stats.esphome_connected.load(Ordering::Relaxed) > 0
+                    && adv_relay_absent_until.is_none_or(|t| now >= t);
                 if active_probe.is_none()
-                    && proxy_up
+                    && (proxy_up || adv_probe_allowed)
                     && !lifeguard.is_breaker_open(now)
                     && last_probe_sent.is_none_or(|t| {
                         now.duration_since(t).as_secs_f64() >= health_tracker.config.probe_min_interval_s
@@ -1152,6 +1237,7 @@ pub async fn run_mesh_proxy_manager(
                                     let pdu = encode_xiaomi_get(siid_u8, piid_u8);
                                     let _ = seq_store.ensure_headroom_async(4).await;
                                     let mut drop_probe_conn = false;
+                                    let mut adv_relay_absent = false;
                                     let sent = if let Some((ref gatt, h_in, _)) = active_conn {
                                         if let Ok(pks) = build_access_tx_chunks(
                                             &decoder.keys,
@@ -1162,7 +1248,10 @@ pub async fn run_mesh_proxy_manager(
                                             gatt.mtu as usize,
                                         ) {
                                             match write_sar_paced_timed(gatt, h_in, &pks, PROXY_WRITE_TIMEOUT).await {
-                                                Ok(_) => true,
+                                                Ok(n) => {
+                                                    ble_stats.mesh_tx_pdus.fetch_add(n as u64, Ordering::Relaxed);
+                                                    true
+                                                }
                                                 Err(e) => {
                                                     tracing::warn!(did = %did, error = %e, "Mesh proxy health probe write failed/timed out; dropping stalled proxy");
                                                     drop_probe_conn = true;
@@ -1173,7 +1262,57 @@ pub async fn run_mesh_proxy_manager(
                                             false
                                         }
                                     } else {
-                                        false
+                                        match seq_store.reserve(1).and_then(|adv_seq| {
+                                            let enc = encrypt_access_payload(
+                                                &decoder.keys.app_key,
+                                                decoder.keys.iv_index,
+                                                adv_seq,
+                                                decoder.keys.uni_address,
+                                                entry.unicast,
+                                                &pdu,
+                                                0,
+                                            )?;
+                                            let mut lt = vec![0x40 | (decoder.keys.aid & 0x3F)];
+                                            lt.extend_from_slice(&enc);
+                                            encrypt_network_pdu(
+                                                &decoder.keys,
+                                                false,
+                                                7,
+                                                adv_seq,
+                                                decoder.keys.uni_address,
+                                                entry.unicast,
+                                                &lt,
+                                                false,
+                                            )
+                                        }) {
+                                            Ok(raw_net) => {
+                                                match tokio::time::timeout(
+                                                    PROXY_WRITE_TIMEOUT,
+                                                    esphome_pool.send_mesh_pdu_adv(&raw_net),
+                                                )
+                                                .await
+                                                {
+                                                    Ok(Ok(true)) => {
+                                                        ble_stats.mesh_tx_pdus.fetch_add(1, Ordering::Relaxed);
+                                                        true
+                                                    }
+                                                    Ok(Ok(false)) => {
+                                                        adv_relay_absent = true;
+                                                        adv_relay_absent_until = Some(now + Duration::from_secs(60));
+                                                        false
+                                                    }
+                                                    Ok(Err(e)) => {
+                                                        tracing::debug!(did = %did, error = %e, "Mesh ADV health probe failed");
+                                                        false
+                                                    }
+                                                    Err(_) => {
+                                                        tracing::debug!(did = %did, "Mesh ADV health probe timed out");
+                                                        false
+                                                    }
+                                                }
+                                            }
+                                            Err(_) => false,
+                                        }
                                     };
                                     if drop_probe_conn {
                                         drop_active_conn(
@@ -1189,12 +1328,14 @@ pub async fn run_mesh_proxy_manager(
                                         }
                                     }
                                     last_probe_sent = Some(now);
-                                    lifeguard.record_tx_result(
-                                        sent,
-                                        now,
-                                        health_tracker.config.tx_fail_breaker_threshold,
-                                        health_tracker.config.breaker_cooldown_s,
-                                    );
+                                    if !adv_relay_absent {
+                                        lifeguard.record_tx_result(
+                                            sent,
+                                            now,
+                                            health_tracker.config.tx_fail_breaker_threshold,
+                                            health_tracker.config.breaker_cooldown_s,
+                                        );
+                                    }
                                     if sent {
                                         if let Some(rec) = health_tracker.records.get_mut(&did) {
                                             rec.probe_inflight = true;
@@ -1377,7 +1518,9 @@ pub async fn run_mesh_proxy_manager(
     if let Some((gatt, _, _)) = active_conn.take() {
         gatt.disconnect().await;
     }
-    ble_stats.mesh_proxy_connected.store(false, Ordering::Relaxed);
+    ble_stats
+        .mesh_proxy_connected
+        .store(false, Ordering::Relaxed);
     mesh_cmd_bus.attach(None);
 }
 

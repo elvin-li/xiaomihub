@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeviceRecord {
@@ -62,6 +61,8 @@ pub struct OfflineKeys {
     pub mesh_netkey: String,
     pub mesh_appkey: String,
     pub mesh_iv_index: u32,
+    #[serde(alias = "uni_address")]
+    pub mesh_uni_address: u16,
 }
 
 impl std::fmt::Debug for OfflineKeys {
@@ -77,6 +78,7 @@ impl std::fmt::Debug for OfflineKeys {
             .field("mesh_netkey", &redact_secret(&self.mesh_netkey))
             .field("mesh_appkey", &redact_secret(&self.mesh_appkey))
             .field("mesh_iv_index", &self.mesh_iv_index)
+            .field("mesh_uni_address", &self.mesh_uni_address)
             .finish()
     }
 }
@@ -84,6 +86,14 @@ impl std::fmt::Debug for OfflineKeys {
 impl OfflineKeys {
     pub fn all_ble_devices(&self) -> impl Iterator<Item = &OfflineBleKey> {
         self.ble_devices.iter().chain(self.legacy_devices.iter())
+    }
+
+    pub fn effective_mesh_uni_address(&self) -> u16 {
+        if (1..=0x7FFF).contains(&self.mesh_uni_address) {
+            self.mesh_uni_address
+        } else {
+            0x0001
+        }
     }
 }
 
@@ -117,7 +127,9 @@ impl std::fmt::Debug for OfflineBleKey {
     }
 }
 
-fn deserialize_bool_or_int<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+fn deserialize_bool_or_int<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<bool, D::Error> {
     let v = serde_json::Value::deserialize(d)?;
     Ok(match v {
         serde_json::Value::Bool(b) => b,
@@ -127,7 +139,9 @@ fn deserialize_bool_or_int<'de, D: serde::Deserializer<'de>>(d: D) -> std::resul
     })
 }
 
-fn deserialize_u32_or_str<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u32, D::Error> {
+fn deserialize_u32_or_str<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<u32, D::Error> {
     let v = serde_json::Value::deserialize(d)?;
     Ok(match v {
         serde_json::Value::Number(n) => n.as_u64().and_then(|v| u32::try_from(v).ok()).unwrap_or(0),
@@ -227,8 +241,19 @@ impl HubStore {
                 OR device_v4.homeid IS NOT excluded.homeid",
         )?;
         stmt.execute(params![
-            dev.did, dev.roomid, dev.dev_name, dev.connect_type, dev.pdid, dev.token,
-            dev.mac, dev.room_name, dev.urn, dev.model, dev.online, dev.ip, dev.homeid
+            dev.did,
+            dev.roomid,
+            dev.dev_name,
+            dev.connect_type,
+            dev.pdid,
+            dev.token,
+            dev.mac,
+            dev.room_name,
+            dev.urn,
+            dev.model,
+            dev.online,
+            dev.ip,
+            dev.homeid
         ])?;
         Ok(())
     }
@@ -282,8 +307,12 @@ impl HubStore {
     /// Display-only columns the Geek UI device list needs: `did -> (icon, model_name)`.
     pub fn device_display_fields(&self) -> Result<BTreeMap<String, (String, String)>> {
         let conn = self.devinfo_db.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn.prepare_cached("SELECT did, COALESCE(icon,''), COALESCE(model_name,'') FROM device_v4")?;
-        let rows = stmt.query_map([], |r| Ok((trim_q(r.get(0)?), (trim_q(r.get(1)?), trim_q(r.get(2)?)))))?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT did, COALESCE(icon,''), COALESCE(model_name,'') FROM device_v4",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((trim_q(r.get(0)?), (trim_q(r.get(1)?), trim_q(r.get(2)?))))
+        })?;
         let mut out = BTreeMap::new();
         for item in rows {
             let (did, v) = item?;
@@ -358,7 +387,8 @@ impl HubStore {
     pub fn hot_get(&self, table: &str, key: &str) -> Result<Option<String>> {
         let tbl = valid_hot_table(table)?;
         let conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn.prepare_cached(&format!(r#"SELECT value FROM "{tbl}" WHERE key = ?1"#))?;
+        let mut stmt =
+            conn.prepare_cached(&format!(r#"SELECT value FROM "{tbl}" WHERE key = ?1"#))?;
         let mut rows = stmt.query(params![key])?;
         if let Some(r) = rows.next()? {
             return Ok(Some(r.get(0)?));
@@ -395,7 +425,8 @@ impl HubStore {
         let mut out = BTreeMap::new();
         for tbl in table_names {
             let mut stmt = conn.prepare_cached(&format!(r#"SELECT key, value FROM "{tbl}""#))?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             let mut map = BTreeMap::new();
             for row in rows {
                 let (k, v) = row?;
@@ -468,7 +499,8 @@ impl HubStore {
                     }
                 }
                 if let Some(ref dels) = patch.delete {
-                    let mut stmt = tx.prepare_cached(&format!(r#"DELETE FROM "{tbl}" WHERE key = ?1"#))?;
+                    let mut stmt =
+                        tx.prepare_cached(&format!(r#"DELETE FROM "{tbl}" WHERE key = ?1"#))?;
                     for k in dels {
                         ops += stmt.execute(params![k])?;
                     }
@@ -584,7 +616,12 @@ impl HubStore {
         }
     }
 
-    pub fn upsert_automation_timer(&self, timer_key: &str, fire_at: i64, payload_json: &str) -> Result<()> {
+    pub fn upsert_automation_timer(
+        &self,
+        timer_key: &str,
+        fire_at: i64,
+        payload_json: &str,
+    ) -> Result<()> {
         let conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare_cached(
             r#"INSERT INTO "_automation_timers"(timer_key, fire_at, payload) VALUES (?1, ?2, ?3)
@@ -603,7 +640,8 @@ impl HubStore {
         let mut conn = self.hotdata_db.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         {
-            let mut stmt = tx.prepare_cached(r#"DELETE FROM "_automation_timers" WHERE timer_key = ?1"#)?;
+            let mut stmt =
+                tx.prepare_cached(r#"DELETE FROM "_automation_timers" WHERE timer_key = ?1"#)?;
             for k in timer_keys {
                 stmt.execute(params![k])?;
             }
@@ -639,13 +677,16 @@ impl HubStore {
             let bt_dir = self.data_dir.join("share/custom/bt_service");
             std::fs::create_dir_all(&bt_dir)?;
             let db = open_wal(&bt_dir.join("bt_service_rpc.db"))?;
-            db.execute_batch("CREATE TABLE IF NOT EXISTS rpc_method(method TEXT PRIMARY KEY NOT NULL);")?;
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS rpc_method(method TEXT PRIMARY KEY NOT NULL);",
+            )?;
             *guard = Some(db);
         }
         let conn = guard.as_mut().unwrap();
         let tx = conn.transaction()?;
         {
-            let mut mstmt = tx.prepare_cached("INSERT OR IGNORE INTO rpc_method(method) VALUES (?1)")?;
+            let mut mstmt =
+                tx.prepare_cached("INSERT OR IGNORE INTO rpc_method(method) VALUES (?1)")?;
             mstmt.execute(params![method])?;
         }
         tx.execute(
@@ -671,8 +712,14 @@ impl HubStore {
         atomic_write_bytes(&self.offline_keys_path, &json, 0o600)
     }
 
-    pub fn update_offline_keys<R>(&self, f: impl FnOnce(&mut OfflineKeys) -> Result<R>) -> Result<R> {
-        let _g = self.offline_keys_lock.lock().unwrap_or_else(|e| e.into_inner());
+    pub fn update_offline_keys<R>(
+        &self,
+        f: impl FnOnce(&mut OfflineKeys) -> Result<R>,
+    ) -> Result<R> {
+        let _g = self
+            .offline_keys_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut keys = self.load_offline_keys().unwrap_or_default();
         let out = f(&mut keys)?;
         self.save_offline_keys(&keys)?;
@@ -717,7 +764,9 @@ fn diff_replace_table(
                 let stmt = match del_stmt {
                     Some(ref mut s) => s,
                     None => {
-                        del_stmt = Some(tx.prepare_cached(&format!(r#"DELETE FROM "{tbl}" WHERE key = ?1"#))?);
+                        del_stmt = Some(
+                            tx.prepare_cached(&format!(r#"DELETE FROM "{tbl}" WHERE key = ?1"#))?,
+                        );
                         del_stmt.as_mut().unwrap()
                     }
                 };
@@ -811,7 +860,8 @@ fn open_wal(path: &Path) -> Result<Connection> {
 }
 
 pub fn valid_sync2_table(name: &str) -> bool {
-    if name.is_empty() || name.starts_with('_') || name.to_ascii_lowercase().starts_with("sqlite_") {
+    if name.is_empty() || name.starts_with('_') || name.to_ascii_lowercase().starts_with("sqlite_")
+    {
         return false;
     }
     let mut chars = name.chars();

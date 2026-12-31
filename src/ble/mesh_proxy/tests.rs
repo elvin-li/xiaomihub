@@ -1,7 +1,7 @@
 use super::*;
-use crate::crypto::aes128_cmac;
-use crate::ble::SeqAllocator;
 use crate::ble::mesh_health::HealthState;
+use crate::ble::SeqAllocator;
+use crate::crypto::aes128_cmac;
 
 #[test]
 fn mesh_network_proxy_config_and_access_roundtrip() {
@@ -16,7 +16,10 @@ fn mesh_network_proxy_config_and_access_roundtrip() {
     let (mtype, raw_cfg) = sar.feed(&proxy_chunks[0]).unwrap();
     assert_eq!(mtype, PROXY_MSG_CONFIG);
     let dec_cfg = decrypt_network_pdu(&keys, &raw_cfg, true).unwrap();
-    assert_eq!(dec_cfg.transport_pdu, &[PROXY_CFG_SET_FILTER_TYPE, PROXY_FILTER_BLACKLIST]);
+    assert_eq!(
+        dec_cfg.transport_pdu,
+        &[PROXY_CFG_SET_FILTER_TYPE, PROXY_FILTER_BLACKLIST]
+    );
 
     // Xiaomi 0x038F Set + Decode (segmented if long + unsegmented)
     let mut dec_state = MeshDecoderState::new(MeshKeySet::new(netkey, appkey, 0x0000_0005, 0x0022));
@@ -30,7 +33,8 @@ fn mesh_network_proxy_config_and_access_roundtrip() {
     let status_access = vec![0xC5, 0x8F, 0x03, 2, 1, 1, 0, 0, 0, 7, 1];
     let mut node_seqs = SeqAllocator::new(10);
     let node_keys = MeshKeySet::new(netkey, appkey, 0x0000_0005, 0x0022);
-    let rx_chunks = build_access_tx_chunks(&node_keys, 0x0001, &status_access, &mut node_seqs, 5, 20).unwrap();
+    let rx_chunks =
+        build_access_tx_chunks(&node_keys, 0x0001, &status_access, &mut node_seqs, 5, 20).unwrap();
     let mut events = Vec::new();
     for c in &rx_chunks {
         events.extend(dec_state.ingest_proxy_chunk(c));
@@ -67,8 +71,11 @@ fn mesh_secure_beacon_iv_update_and_segmentation() {
     let mut rx_state = MeshDecoderState::new(MeshKeySet::new(netkey, appkey, 12, 0x0001));
     let sender_keys = MeshKeySet::new(netkey, appkey, 12, 0x0044);
     let mut seqs = SeqAllocator::new(1);
-    let long_status = vec![0xC5, 0x8F, 0x03, 3, 2, 0x2A, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    let sar_chunks = build_access_tx_chunks(&sender_keys, 0x0001, &long_status, &mut seqs, 7, 23).unwrap();
+    let long_status = vec![
+        0xC5, 0x8F, 0x03, 3, 2, 0x2A, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let sar_chunks =
+        build_access_tx_chunks(&sender_keys, 0x0001, &long_status, &mut seqs, 7, 23).unwrap();
     assert!(sar_chunks.len() >= 2);
     let mut out = Vec::new();
     for c in &sar_chunks {
@@ -114,7 +121,11 @@ async fn expired_mesh_command_dropped_and_non_numeric_set_rejected() {
     tokio::spawn(async move {
         let _ = b1
             .dispatch_with_timeout(
-                MeshOp::Get { did: "d1".into(), siid: 2, piid: 1 },
+                MeshOp::Get {
+                    did: "d1".into(),
+                    siid: 2,
+                    piid: 1,
+                },
                 Duration::from_millis(200),
             )
             .await;
@@ -123,7 +134,11 @@ async fn expired_mesh_command_dropped_and_non_numeric_set_rejected() {
 
     let res = bus
         .dispatch_with_timeout(
-            MeshOp::Get { did: "d2".into(), siid: 2, piid: 1 },
+            MeshOp::Get {
+                did: "d2".into(),
+                siid: 2,
+                piid: 1,
+            },
             Duration::from_millis(25),
         )
         .await;
@@ -240,10 +255,12 @@ async fn mesh_adv_0x2a_and_0x2b_publish_state_and_advance_iv() {
     // 2. Feed AD 0x2A encrypted Mesh Network PDU from node 0x0022 (siid=2, piid=1, val=true)
     let node_keys12 = MeshKeySet::new(netkey, appkey, 12, 0x0022);
     let status_access = vec![0xC5, 0x8F, 0x03, 2, 1, 1, 0, 0, 0, 7, 1];
-    let enc_acc = encrypt_access_payload(&appkey, 12, 55, 0x0022, 0x0001, &status_access, 0).unwrap();
+    let enc_acc =
+        encrypt_access_payload(&appkey, 12, 55, 0x0022, 0x0001, &status_access, 0).unwrap();
     let mut lt = vec![0x40 | (node_keys12.aid & 0x3F)];
     lt.extend_from_slice(&enc_acc);
-    let raw_net = encrypt_network_pdu(&node_keys12, false, 5, 55, 0x0022, 0x0001, &lt, false).unwrap();
+    let raw_net =
+        encrypt_network_pdu(&node_keys12, false, 5, 55, 0x0022, 0x0001, &lt, false).unwrap();
 
     adv_tx
         .send(MeshAdvCandidate {
@@ -316,9 +333,11 @@ fn sig_tx_lightness_ctl_rgb_and_multi_element_routing() {
         category: "switch".into(),
     };
     // Key 1 -> 0x0030, Key 2 -> 0x0031, Key 3 -> 0x0032
-    let (dst1, pdu1) = encode_mesh_set_for_entry(Some(&sw3), 2, 1, &json!(true), 5, true, 0).unwrap();
+    let (dst1, pdu1) =
+        encode_mesh_set_for_entry(Some(&sw3), 2, 1, &json!(true), 5, true, 0).unwrap();
     assert_eq!((dst1, pdu1), (0x0030, vec![0x82, 0x02, 1, 5]));
-    let (dst2, pdu2) = encode_mesh_set_for_entry(Some(&sw3), 3, 1, &json!(false), 6, true, 0).unwrap();
+    let (dst2, pdu2) =
+        encode_mesh_set_for_entry(Some(&sw3), 3, 1, &json!(false), 6, true, 0).unwrap();
     assert_eq!((dst2, pdu2), (0x0031, vec![0x82, 0x02, 0, 6]));
     let (dst3, pdu3) = encode_mesh_set_for_entry(Some(&sw3), 4, 1, &json!(1), 7, false, 0).unwrap();
     assert_eq!((dst3, pdu3), (0x0032, vec![0x82, 0x03, 1, 7]));
@@ -333,12 +352,17 @@ fn sig_tx_lightness_ctl_rgb_and_multi_element_routing() {
         model: "yeelink.light.mbulb3".into(),
         category: "cct_light".into(),
     };
-    let (dst_l, pdu_l) = encode_mesh_set_for_entry(Some(&std_light), 2, 2, &json!(100), 8, true, 0).unwrap();
+    let (dst_l, pdu_l) =
+        encode_mesh_set_for_entry(Some(&std_light), 2, 2, &json!(100), 8, true, 0).unwrap();
     assert_eq!((dst_l, pdu_l), (0x0040, vec![0x82, 0x4C, 0xFF, 0xFF, 8]));
 
     // Learned secondary element (+1) for CTL Temp 0x8264
-    let (dst_ct, pdu_ct) = encode_mesh_set_for_entry(Some(&std_light), 2, 3, &json!(4000), 9, true, 1).unwrap();
-    assert_eq!((dst_ct, pdu_ct), (0x0041, vec![0x82, 0x64, 0xA0, 0x0F, 0, 0, 9]));
+    let (dst_ct, pdu_ct) =
+        encode_mesh_set_for_entry(Some(&std_light), 2, 3, &json!(4000), 9, true, 1).unwrap();
+    assert_eq!(
+        (dst_ct, pdu_ct),
+        (0x0041, vec![0x82, 0x64, 0xA0, 0x0F, 0, 0, 9])
+    );
 
     let wy_light = MeshDeviceEntry {
         did: "lamp_wy".into(),
@@ -349,17 +373,46 @@ fn sig_tx_lightness_ctl_rgb_and_multi_element_routing() {
         model: "lemesh.light.wy0c15".into(),
         category: "light".into(),
     };
-    let (dst_wy, pdu_wy) = encode_mesh_set_for_entry(Some(&wy_light), 2, 2, &json!(42), 10, true, 0).unwrap();
+    let (dst_wy, pdu_wy) =
+        encode_mesh_set_for_entry(Some(&wy_light), 2, 2, &json!(42), 10, true, 0).unwrap();
     assert_eq!((dst_wy, pdu_wy), (0x0050, vec![0x82, 0x4C, 42, 0, 10]));
 }
 
 #[test]
 fn proxy_candidate_rejects_empty_mac_and_applies_backoff_fallback() {
     assert!(!should_accept_proxy_cand("", -40, -85, "", "", ""));
-    assert!(should_accept_proxy_cand("AA:BB:CC:DD:EE:01", -50, -85, "", "", ""));
-    assert!(!should_accept_proxy_cand("AA:BB:CC:DD:EE:01", -90, -85, "", "", ""));
-    assert!(!should_accept_proxy_cand("AA:BB:CC:DD:EE:01", -50, -85, "living", "LIVING", "bedroom"));
-    assert!(should_accept_proxy_cand("AA:BB:CC:DD:EE:01", -50, -85, "EE:01", "EE:01", ""));
+    assert!(should_accept_proxy_cand(
+        "AA:BB:CC:DD:EE:01",
+        -50,
+        -85,
+        "",
+        "",
+        ""
+    ));
+    assert!(!should_accept_proxy_cand(
+        "AA:BB:CC:DD:EE:01",
+        -90,
+        -85,
+        "",
+        "",
+        ""
+    ));
+    assert!(!should_accept_proxy_cand(
+        "AA:BB:CC:DD:EE:01",
+        -50,
+        -85,
+        "living",
+        "LIVING",
+        "bedroom"
+    ));
+    assert!(should_accept_proxy_cand(
+        "AA:BB:CC:DD:EE:01",
+        -50,
+        -85,
+        "EE:01",
+        "EE:01",
+        ""
+    ));
 
     let t0 = Instant::now();
     let mut cands = HashMap::new();
@@ -375,7 +428,12 @@ fn proxy_candidate_rejects_empty_mac_and_applies_backoff_fallback() {
     );
 
     // First failure puts highest-RSSI proxy on cooldown; selection falls back to next-best.
-    let cd1 = record_proxy_connect_failure(&mut backoff, "AA:BB:CC:DD:EE:01", Duration::from_secs(10), t0);
+    let cd1 = record_proxy_connect_failure(
+        &mut backoff,
+        "AA:BB:CC:DD:EE:01",
+        Duration::from_secs(10),
+        t0,
+    );
     assert_eq!(cd1, Duration::from_secs(10));
     assert_eq!(
         select_best_proxy_candidate(&cands, &backoff, t0 + Duration::from_secs(1)),
@@ -383,16 +441,31 @@ fn proxy_candidate_rejects_empty_mac_and_applies_backoff_fallback() {
     );
 
     // Exponential backoff caps at PROXY_MAX_BACKOFF_SECS.
-    let cd2 = record_proxy_connect_failure(&mut backoff, "AA:BB:CC:DD:EE:01", Duration::from_secs(10), t0);
+    let cd2 = record_proxy_connect_failure(
+        &mut backoff,
+        "AA:BB:CC:DD:EE:01",
+        Duration::from_secs(10),
+        t0,
+    );
     assert_eq!(cd2, Duration::from_secs(20));
     let mut cd_last = cd2;
     for _ in 0..8 {
-        cd_last = record_proxy_connect_failure(&mut backoff, "AA:BB:CC:DD:EE:01", Duration::from_secs(10), t0);
+        cd_last = record_proxy_connect_failure(
+            &mut backoff,
+            "AA:BB:CC:DD:EE:01",
+            Duration::from_secs(10),
+            t0,
+        );
     }
     assert_eq!(cd_last, Duration::from_secs(PROXY_MAX_BACKOFF_SECS));
 
     // When both proxies are cooling down, next_proxy_connect_delay waits for soonest cooldown.
-    let _ = record_proxy_connect_failure(&mut backoff, "AA:BB:CC:DD:EE:02", Duration::from_secs(10), t0);
+    let _ = record_proxy_connect_failure(
+        &mut backoff,
+        "AA:BB:CC:DD:EE:02",
+        Duration::from_secs(10),
+        t0,
+    );
     assert_eq!(select_best_proxy_candidate(&cands, &backoff, t0), None);
     let wait = next_proxy_connect_delay(&cands, &backoff, Some(t0), Duration::from_secs(10), t0);
     assert!(
@@ -402,7 +475,11 @@ fn proxy_candidate_rejects_empty_mac_and_applies_backoff_fallback() {
 
     // After cooldown expires, candidate is eligible again.
     assert_eq!(
-        select_best_proxy_candidate(&cands, &backoff, t0 + Duration::from_secs(PROXY_MAX_BACKOFF_SECS)),
+        select_best_proxy_candidate(
+            &cands,
+            &backoff,
+            t0 + Duration::from_secs(PROXY_MAX_BACKOFF_SECS)
+        ),
         Some(("AA:BB:CC:DD:EE:01".to_string(), -45))
     );
 }
@@ -426,13 +503,22 @@ async fn drop_active_conn_clears_probe_inflight_and_records_proxy_disconnected()
     };
 
     let ble_stats = BleStats::new();
-    ble_stats.mesh_proxy_connected.store(true, Ordering::Relaxed);
+    ble_stats
+        .mesh_proxy_connected
+        .store(true, Ordering::Relaxed);
     let mut lifeguard = LifeguardObserver::default();
     lifeguard.proxy_connected = true;
     let mut active_conn = None;
     let mut active_probe = Some(("lamp_p".to_string(), t0, gen, tr, (2, 1), true));
 
-    drop_active_conn(&mut active_conn, &ble_stats, &mut tracker, &mut lifeguard, &mut active_probe).await;
+    drop_active_conn(
+        &mut active_conn,
+        &ble_stats,
+        &mut tracker,
+        &mut lifeguard,
+        &mut active_probe,
+    )
+    .await;
 
     assert!(!ble_stats.mesh_proxy_connected.load(Ordering::Relaxed));
     assert!(!lifeguard.proxy_connected);
@@ -533,4 +619,89 @@ async fn send_sar_chunks_timed_aborts_stalled_gatt_write() {
 
     let ok_res = send_sar_chunks_timed(&pkts, Duration::from_secs(1), |_p| async { Ok(()) }).await;
     assert_eq!(ok_res.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn mesh_proxy_manager_honors_configured_uni_address_for_0x2a_rx() {
+    let dir = std::env::temp_dir().join(format!("xh_mesh_uni_addr_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = Arc::new(HubStore::open(&dir).unwrap());
+    let netkey_hex = "30313233343536373839616263646566";
+    let appkey_hex = "66656463626139383736353433323130";
+    let okeys_json = json!({
+        "mesh_netkey": netkey_hex,
+        "mesh_appkey": appkey_hex,
+        "mesh_iv_index": 0,
+        "uni_address": 32767,
+        "mesh_devices": [{
+            "did": "mesh_lamp_uni",
+            "mac": "AA:BB:CC:DD:EE:33",
+            "pri_address": 35,
+            "sig": false
+        }]
+    });
+    std::fs::create_dir_all(dir.join("local")).unwrap();
+    std::fs::write(dir.join("local/offline-keys.json"), okeys_json.to_string()).unwrap();
+
+    let bus = Arc::new(MipsBus::new());
+    let mut iot_rx = bus.subscribe("local/appMsg/notify/iot/#");
+    let role = Arc::new(HubRoleState::new(ROLE_PRIMARY));
+    let link_hub = UniHomeLinkHub::new();
+    let ble_stats = BleStats::new();
+    let pool = EsphomeProxyPool::new();
+    let mesh_bus = MeshCommandBus::new();
+    let (adv_tx, adv_rx) = mpsc::channel(16);
+    let tok = CancellationToken::new();
+
+    let mgr = tokio::spawn(run_mesh_proxy_manager(
+        dir.clone(),
+        Arc::clone(&bus),
+        Arc::clone(&store),
+        Arc::clone(&role),
+        Arc::clone(&link_hub),
+        Arc::clone(&ble_stats),
+        Arc::clone(&pool),
+        Arc::clone(&mesh_bus),
+        adv_rx,
+        "parallel".into(),
+        -85,
+        30,
+        String::new(),
+        false,
+        tok.clone(),
+    ));
+
+    let netkey = *b"0123456789abcdef";
+    let appkey = *b"fedcba9876543210";
+    let node_keys = MeshKeySet::new(netkey, appkey, 0, 0x0023);
+    let status_access = vec![0xC5, 0x8F, 0x03, 2, 1, 1, 0, 0, 0, 9, 1];
+    // Status addressed specifically to configured uni_address 0x7FFF (32767)
+    let enc_acc =
+        encrypt_access_payload(&appkey, 0, 11, 0x0023, 0x7FFF, &status_access, 0).unwrap();
+    let mut lt = vec![0x40 | (node_keys.aid & 0x3F)];
+    lt.extend_from_slice(&enc_acc);
+    let raw_net =
+        encrypt_network_pdu(&node_keys, false, 5, 11, 0x0023, 0x7FFF, &lt, false).unwrap();
+
+    adv_tx
+        .send(MeshAdvCandidate {
+            mac: String::new(),
+            rssi: -48,
+            local_name: String::new(),
+            svc_data_16: vec![(AD_UUID_MESH_MESSAGE, raw_net)],
+            seen_at: Instant::now(),
+        })
+        .await
+        .unwrap();
+
+    let bus_msg = tokio::time::timeout(Duration::from_secs(2), iot_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&*bus_msg.topic, "local/appMsg/notify/iot/mesh_lamp_uni");
+    assert_eq!(ble_stats.mesh_events_sent.load(Ordering::Relaxed), 1);
+
+    tok.cancel();
+    let _ = mgr.await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
