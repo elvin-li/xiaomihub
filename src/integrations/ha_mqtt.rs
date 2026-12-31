@@ -76,12 +76,17 @@ struct IotNotifyMsg<'a> {
 
 impl IotNotifyMsg<'_> {
     /// A property report that belongs in the HA state: it names a device and a property, and is
-    /// not a spec-native duplicate of a reading already reported as `siid 90`.
+    /// neither a spec-native duplicate of a reading already reported as `siid 90` nor a Wi-Fi
+    /// device report the geek engine polls or receives by push (those devices are not Mesh
+    /// devices and HA reaches them through its own Xiaomi integrations).
     fn is_state_report(&self) -> bool {
         !self.did.is_empty()
             && self.siid > 0
             && self.piid > 0
-            && self.origin.as_deref() != Some(crate::ble::spec_map::SPEC_ORIGIN)
+            && !matches!(
+                self.origin.as_deref(),
+                Some(crate::ble::spec_map::SPEC_ORIGIN | crate::primary::appmsg::poll::ORIGIN | crate::primary::appmsg::lansub::ORIGIN)
+            )
     }
 }
 

@@ -351,3 +351,11 @@ fn automation_drop_delta_and_rate_limited_iot_warn() {
     assert_eq!(should_warn_iot_lag(4, &mut last_warn, &mut pending, t0 + Duration::from_secs(1)), None);
     assert_eq!(should_warn_iot_lag(5, &mut last_warn, &mut pending, t0 + Duration::from_secs(6)), Some(9));
 }
+
+#[test]
+fn dag_reads_property_reports_and_ignores_events() {
+    let p = serde_json::json!({"did":"d1","siid":2,"piid":1,"value":true,"type":"property"});
+    assert_eq!(super::iot_property_report(&p), Some(("d1".to_string(), 2, 1, serde_json::json!(true))));
+    let e = serde_json::json!({"did":"d1","siid":5,"eiid":1,"arguments":[],"type":"event"});
+    assert_eq!(super::iot_property_report(&e), None);
+}

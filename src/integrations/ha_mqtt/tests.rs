@@ -361,3 +361,14 @@ fn wave5_ha_lag_action_and_retained_state_resync() {
     assert_eq!(resync[0].0, "xiaomihub/mesh/xh_1/state");
     assert_eq!(serde_json::from_slice::<Value>(&resync[0].1).unwrap()["p_2_1"], true);
 }
+
+#[test]
+fn state_reports_skip_spec_and_wifi_origins_and_events() {
+    let parse = |s: &str| serde_json::from_str::<IotNotifyMsg<'_>>(s).unwrap().is_state_report();
+    assert!(parse(r#"{"did":"d","siid":90,"piid":1,"value":1}"#));
+    assert!(!parse(r#"{"did":"d","siid":2,"piid":1,"value":1,"origin":"mibeacon"}"#));
+    assert!(!parse(r#"{"did":"d","siid":2,"piid":1,"value":1,"origin":"lanPoll"}"#));
+    assert!(!parse(r#"{"did":"d","siid":2,"piid":1,"value":1,"origin":"lanPush"}"#));
+    assert!(!parse(r#"{"did":"d","siid":2,"eiid":1,"arguments":[],"type":"event"}"#), "events are not state");
+    assert!(!parse(r#"{"siid":2,"piid":1,"value":1}"#));
+}
