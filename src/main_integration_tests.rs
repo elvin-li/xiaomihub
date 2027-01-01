@@ -64,11 +64,13 @@ fn make_test_jsonz(id: &str) -> Vec<u8> {
 }
 
 fn temp_test_dir(tag: &str) -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("xiaomihub_it_{tag}_{ts}_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("xiaomihub_it_{tag}_{ts}_{seq}_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -95,7 +97,15 @@ async fn primary_secondary_mtls_sync2_and_filesync_roundtrip() {
     let pri_data = root.join("pri_data");
     let sec_data = root.join("sec_data");
     let id_dir = root.join("identity");
-    let _ = load_or_generate_central_certs(&pri_data, &id_dir, "1000000001", "123456789");
+    let sec_id_dir = root.join("sec_identity");
+    let _ = load_or_generate_central_certs(&pri_data, &id_dir, "1000000001", "123456789").unwrap();
+    let _ = crate::certs::issue_device_cert_from_ca_dir(
+        &id_dir.join("central_service"),
+        &sec_id_dir.join("central_service"),
+        "1000000001",
+        "987654321",
+    )
+    .unwrap();
 
     let p_mqtt = free_tcp_port();
     let p_fs = free_tcp_port();
@@ -120,7 +130,7 @@ async fn primary_secondary_mtls_sync2_and_filesync_roundtrip() {
     sec_cfg.core.production_did = "123456789".into();
     sec_cfg.core.offline_floor = false;
     sec_cfg.core.data_dir = sec_data.clone();
-    sec_cfg.core.identity_dir = id_dir.clone();
+    sec_cfg.core.identity_dir = sec_id_dir.clone();
     sec_cfg.ports.central_mqtt_tls = p_mqtt;
     sec_cfg.ports.filesync_tls_psk = p_fs;
 
@@ -142,7 +152,8 @@ async fn primary_secondary_mtls_sync2_and_filesync_roundtrip() {
         })
     };
 
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_tcp_ready(p_mqtt).await;
+    wait_tcp_ready(p_fs).await;
 
     let sec_store = Arc::new(HubStore::open(&sec_data).unwrap());
     let sec_bus = Arc::new(MipsBus::new());
@@ -164,7 +175,7 @@ async fn primary_secondary_mtls_sync2_and_filesync_roundtrip() {
     };
 
     let mut connected = false;
-    for _ in 0..30 {
+    for _ in 0..100 {
         if sec_role.connected_to_primary.load(std::sync::atomic::Ordering::Relaxed)
             && sec_store.hot_get("appMsg", "seed_k").unwrap().as_deref() == Some("seed_v")
         {
@@ -186,7 +197,7 @@ async fn primary_secondary_mtls_sync2_and_filesync_roundtrip() {
     assert!(String::from_utf8_lossy(&resp).contains("ok"));
 
     let mut synced = false;
-    for _ in 0..30 {
+    for _ in 0..100 {
         if sec_store.hot_get("appMsg", "k1").unwrap().as_deref() == Some("v1") {
             synced = true;
             break;
@@ -205,7 +216,7 @@ async fn primary_secondary_mtls_sync2_and_filesync_roundtrip() {
     assert!(sec_store.hot_get("appMsg", "seed_k").unwrap().is_none());
 
     // Wait briefly for startup fileSync if still in flight, then verify idempotent 0-change repeat + fresh delta.
-    for _ in 0..20 {
+    for _ in 0..60 {
         if sec_store.hot_get("config", "sync_k").unwrap().as_deref() == Some("sync_v") {
             break;
         }
@@ -327,7 +338,8 @@ async fn web_console_status_hot_toggle_and_auth_guard() {
         .await;
     }
     sup.reconcile(&cfg.features).await;
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    wait_tcp_ready(http_port).await;
+    wait_tcp_ready(geek_port).await;
 
     let (c1, b1) = http_exchange(
         http_port,
@@ -556,7 +568,7 @@ async fn unihome_link_v1_binary_protocol_and_python_interop() {
             let _ = run_unihome_link(cfg_rw, b, s, r, lh, t).await;
         }
     });
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    wait_tcp_ready(port).await;
 
     let mut cli = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let mut rx_buf = Vec::new();
@@ -818,7 +830,7 @@ async fn unihome_link_role_switch_preserves_metadata_and_updates_writable() {
             let _ = run_unihome_link(cfg_rw, b, s, r, lh, t).await;
         }
     });
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    wait_tcp_ready(port).await;
 
     let mut cli = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let mut rx_buf = Vec::new();
@@ -931,7 +943,15 @@ async fn primary_failover_promotion_and_abdication_roundtrip() {
     let pri_data = root.join("pri_data");
     let sec_data = root.join("sec_data");
     let id_dir = root.join("identity");
-    let _ = load_or_generate_central_certs(&pri_data, &id_dir, "1000000001", "123456789");
+    let sec_id_dir = root.join("sec_identity");
+    let _ = load_or_generate_central_certs(&pri_data, &id_dir, "1000000001", "123456789").unwrap();
+    let _ = crate::certs::issue_device_cert_from_ca_dir(
+        &id_dir.join("central_service"),
+        &sec_id_dir.join("central_service"),
+        "1000000001",
+        "987654321",
+    )
+    .unwrap();
 
     let p_mqtt = free_tcp_port();
     let sec_mqtt = free_tcp_port();
@@ -954,7 +974,7 @@ async fn primary_failover_promotion_and_abdication_roundtrip() {
     sec_cfg.core.failover_timeout_secs = 2;
     sec_cfg.core.offline_floor = false;
     sec_cfg.core.data_dir = sec_data.clone();
-    sec_cfg.core.identity_dir = id_dir.clone();
+    sec_cfg.core.identity_dir = sec_id_dir.clone();
     sec_cfg.ports.central_mqtt_tls = sec_mqtt;
     sec_cfg.ports.filesync_tls_psk = 0;
     sec_cfg.features.primary_failover = true;
@@ -973,7 +993,7 @@ async fn primary_failover_promotion_and_abdication_roundtrip() {
         let t = pri_tok.clone();
         async move { let _ = run_primary_failover(c, b, s, r, t).await; }
     });
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    wait_tcp_ready(p_mqtt).await;
 
     // 2. Start Secondary + lazy Primary failover listener
     let sec_store = Arc::new(HubStore::open(&sec_data).unwrap());
@@ -1004,7 +1024,7 @@ async fn primary_failover_promotion_and_abdication_roundtrip() {
     });
 
     let mut is_sec = false;
-    for _ in 0..30 {
+    for _ in 0..100 {
         if sec_role.connected_to_primary.load(std::sync::atomic::Ordering::Relaxed)
             && sec_role.get() == ROLE_SECONDARY
         {
@@ -1019,7 +1039,7 @@ async fn primary_failover_promotion_and_abdication_roundtrip() {
     pri_tok.cancel();
     let _ = pri_task.await;
     let mut promoted = false;
-    for _ in 0..60 {
+    for _ in 0..100 {
         if sec_role.get() == ROLE_PRIMARY {
             promoted = true;
             break;
@@ -1063,7 +1083,7 @@ async fn primary_failover_promotion_and_abdication_roundtrip() {
         async move { let _ = run_primary_failover(c, b, s, r, t).await; }
     });
     let mut abdicated = false;
-    for _ in 0..60 {
+    for _ in 0..100 {
         if sec_role.get() == ROLE_SECONDARY
             && sec_role.connected_to_primary.load(std::sync::atomic::Ordering::Relaxed)
         {
@@ -1192,7 +1212,15 @@ async fn hotdatasync_single_write_failed_commit_rejected_and_empty_bootstrap_cle
     let pri_data = root.join("pri_data");
     let sec_data = root.join("sec_data");
     let id_dir = root.join("identity");
-    let _ = load_or_generate_central_certs(&pri_data, &id_dir, "1000000003", "123456791");
+    let sec_id_dir = root.join("sec_identity");
+    let _ = load_or_generate_central_certs(&pri_data, &id_dir, "1000000003", "123456791").unwrap();
+    let _ = crate::certs::issue_device_cert_from_ca_dir(
+        &id_dir.join("central_service"),
+        &sec_id_dir.join("central_service"),
+        "1000000003",
+        "987654322",
+    )
+    .unwrap();
 
     let p_mqtt = free_tcp_port();
     let mut pri_cfg = NativeConfig::default();
@@ -1212,7 +1240,7 @@ async fn hotdatasync_single_write_failed_commit_rejected_and_empty_bootstrap_cle
     sec_cfg.core.production_port = p_mqtt;
     sec_cfg.core.offline_floor = false;
     sec_cfg.core.data_dir = sec_data.clone();
-    sec_cfg.core.identity_dir = id_dir.clone();
+    sec_cfg.core.identity_dir = sec_id_dir.clone();
     sec_cfg.ports.central_mqtt_tls = free_tcp_port();
     sec_cfg.ports.filesync_tls_psk = 0;
     sec_cfg.features.primary_failover = false;
@@ -1229,7 +1257,7 @@ async fn hotdatasync_single_write_failed_commit_rejected_and_empty_bootstrap_cle
         let t = pri_tok.clone();
         async move { let _ = run_primary_failover(c, b, s, r, t).await; }
     });
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    wait_tcp_ready(p_mqtt).await;
 
     // Pre-seed stale key in Secondary's empty Primary `automation` table!
     let sec_store = Arc::new(HubStore::open(&sec_data).unwrap());
@@ -1251,7 +1279,7 @@ async fn hotdatasync_single_write_failed_commit_rejected_and_empty_bootstrap_cle
     });
 
     let mut synced_bootstrap = false;
-    for _ in 0..30 {
+    for _ in 0..100 {
         if sec_role.connected_to_primary.load(std::sync::atomic::Ordering::Relaxed)
             && sec_role.last_sync_ts.load(std::sync::atomic::Ordering::Relaxed) > 0
         {
@@ -1283,7 +1311,7 @@ async fn hotdatasync_single_write_failed_commit_rejected_and_empty_bootstrap_cle
     assert!(String::from_utf8_lossy(&ok_rep).contains(r#""result":"ok""#));
 
     let mut got_single = false;
-    for _ in 0..50 {
+    for _ in 0..100 {
         if sec_store.hot_get("appMsg", "single_k").unwrap().as_deref() == Some("single_v") {
             got_single = true;
             break;

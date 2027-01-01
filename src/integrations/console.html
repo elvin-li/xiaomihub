@@ -396,13 +396,13 @@ footer.hint{text-align:center;margin:20px 0 0;font-size:12px}
 </div>
 <div class="switch-row"><label for="mesh-enabled">启用 BLE Mesh 1.0 / 2.0 代理通道（GATT Proxy 0x1828，默认关闭）</label></div>
 <p class="warn">默认关闭。按 <code>k3(NetKey)</code> 校验本家网络并长连代理节点控制子设备。已有硬件小米中枢时建议保持关闭。</p>
-<details class="adv" id="mesh-adv"><summary>高级 Mesh 代理与代配网参数（RSSI / 重连 / 过滤 / 0xFE95 入网）</summary>
+<details class="adv" id="mesh-adv"><summary>高级 Mesh 代理与未配网设备检测参数（RSSI / 重连 / 过滤 / 0xFE95）</summary>
 <fieldset><div class="grid-2">
 <div class="field"><label for="mesh-rssi">代理最小信号 RSSI (dBm)</label><input id="mesh-rssi" name="mesh_proxy_rssi_min" type="number" inputmode="numeric" min="-110" max="-30" step="1" value="-85" aria-describedby="mesh-rssi-hint" required><span id="mesh-rssi-hint" class="field-hint">-110 ~ -30，默认 -85</span></div>
 <div class="field"><label for="mesh-reconn">重连间隔 (秒)</label><input id="mesh-reconn" name="mesh_reconnect_s" type="number" inputmode="numeric" min="10" max="300" step="1" value="30" aria-describedby="mesh-reconn-hint" required><span id="mesh-reconn-hint" class="field-hint">10 ~ 300，默认 30</span></div>
 </div>
 <div class="field"><label for="mesh-filter">指定代理节点过滤（可选）</label><input id="mesh-filter" name="mesh_proxy_filter" type="text" maxlength="64" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="mesh-filter-hint" placeholder="留空自动选择最强 0x1828 代理"><span id="mesh-filter-hint" class="field-hint">名称或标识子串，最多 64 字符。</span></div>
-<div class="switch-row"><input id="mesh-prov-enabled" name="mesh_prov_enabled" type="checkbox" switch><label for="mesh-prov-enabled">允许代理新 Mesh 设备入网（0xFE95 GATT 安全配网）</label></div>
+<div class="switch-row"><input id="mesh-prov-enabled" name="mesh_prov_enabled" type="checkbox" switch><label for="mesh-prov-enabled">检测附近未配网 Mesh 设备（0xFE95，仅检测，不执行入网）</label></div>
 </fieldset>
 </details>
 <p class="status" id="mesh-status" role="status" aria-live="polite"></p>
@@ -767,9 +767,9 @@ function renderBleStatus(b){
   let mt='BLE Mesh:已关闭';
   if((st.mesh_unprov_count||0)>0&&!b.mesh_enabled)mt+=' · 待入网'+st.mesh_unprov_count;
   if(b.mesh_enabled){
-    mt='BLE Mesh:开启 · '+(st.mesh_keys_ready?'密钥就绪':(st.offline_mode?'待导密钥':'待云密钥'))+' · '+(st.mesh_proxy_connected?'GATT已连('+(st.mesh_proxy_rssi||0)+'dBm)':'未连(候选'+(st.mesh_proxy_count||0)+')')+' · 设备'+(st.mesh_dev_count||0)+' · 待入网'+(st.mesh_unprov_count||0)+' · 控'+(st.mesh_cmds_sent||0)+'/报'+(st.mesh_events_sent||0)+' · 包'+(st.mesh_rx_pdus||0)+'/'+(st.mesh_tx_pdus||0)+(b.mesh_prov_enabled?' · 代配网('+(st.mesh_prov_count||0)+','+(st.mesh_prov_stage||'idle')+')':'');
+    mt='BLE Mesh:开启 · '+(st.mesh_keys_ready?'密钥就绪':(st.offline_mode?'待导密钥':'待云密钥'))+' · '+(st.mesh_proxy_connected?'GATT已连('+(st.mesh_proxy_rssi||0)+'dBm)':'未连(候选'+(st.mesh_proxy_count||0)+')')+' · 设备'+(st.mesh_dev_count||0)+' · 待入网'+(st.mesh_unprov_count||0)+' · 控'+(st.mesh_cmds_sent||0)+'/报'+(st.mesh_events_sent||0)+' · 包'+(st.mesh_rx_pdus||0)+'/'+(st.mesh_tx_pdus||0)+(b.mesh_prov_enabled?' · 未配网检测('+(st.mesh_prov_count||0)+','+(st.mesh_prov_stage||'idle')+')':'');
     if(st.mesh_error)mt+=' · '+st.mesh_error;
-    if(st.mesh_prov_error)mt+=' · 配网:'+st.mesh_prov_error;
+    if(st.mesh_prov_error)mt+=' · 检测:'+st.mesh_prov_error;
   }
   $('#mesh-status').textContent=mt;
   renderOverview();

@@ -2,7 +2,7 @@
 #![allow(unused_imports)]
 
 use crate::ble::mesh_proxy::{MeshCommandBus, MeshOp};
-use crate::bus::MipsBus;
+use crate::bus::{BusMessage, MipsBus, OverflowSink};
 use crate::config::NativeConfig;
 use crate::crypto::sha256_bytes;
 use crate::http_client::build_tls_client_config;
@@ -18,7 +18,7 @@ use serde_json::{json, Map, Value};
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -33,6 +33,9 @@ pub struct HaMqttStats {
     pub commands_rx: AtomicU64,
     pub commands_ok: AtomicU64,
     pub commands_failed: AtomicU64,
+    /// One-shot IoT events lost before HA could consume them. Property updates
+    /// are recovered separately by the overflow coalescer.
+    pub events_dropped: AtomicU64,
     pub last_error: RwLock<String>,
 }
 
@@ -92,6 +95,88 @@ impl IotNotifyMsg<'_> {
 
 const MAX_HA_CACHED_DEVICES: usize = 4096;
 const MAX_HA_DISCOVERY_HASHES: usize = MAX_HA_CACHED_DEVICES * 12;
+const MAX_HA_OVERFLOW_PROPS: usize = 16_384;
+
+type OverflowPropKey = (String, u64, u64);
+
+/// Bounded latest-value coalescer for messages that could not enter HA's bus
+/// queue. Unlike replaying `state_cache`, this preserves the values HA never
+/// received. One-shot events cannot be reconstructed and are counted.
+struct HaOverflowRecovery {
+    latest: Mutex<HashMap<OverflowPropKey, Value>>,
+    stats: Arc<HaMqttStats>,
+}
+
+impl HaOverflowRecovery {
+    fn new(stats: Arc<HaMqttStats>) -> Arc<Self> {
+        Arc::new(Self {
+            latest: Mutex::new(HashMap::new()),
+            stats,
+        })
+    }
+
+    fn key_and_value(payload: &[u8]) -> Option<(OverflowPropKey, Value)> {
+        let ev = serde_json::from_slice::<IotNotifyMsg<'_>>(payload).ok()?;
+        if !ev.is_state_report() {
+            return None;
+        }
+        Some(((ev.did.into_owned(), ev.siid, ev.piid), ev.value))
+    }
+
+    fn merge_into(&self, state_cache: &mut HashMap<String, Map<String, Value>>) -> usize {
+        let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        let mut merged = 0usize;
+        for ((did, siid, piid), value) in latest.drain() {
+            if !state_cache.contains_key(&did) && state_cache.len() >= MAX_HA_CACHED_DEVICES {
+                self.stats.events_dropped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let props = state_cache.entry(did).or_default();
+            let key = format!("p_{siid}_{piid}");
+            if props.contains_key(&key) || props.len() < 128 {
+                props.insert(key, value);
+                merged += 1;
+            } else {
+                self.stats.events_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        merged
+    }
+}
+
+impl OverflowSink for HaOverflowRecovery {
+    fn on_drop(&self, msg: &BusMessage) {
+        if let Some((key, value)) = Self::key_and_value(&msg.payload) {
+            let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+            if !latest.contains_key(&key) && latest.len() >= MAX_HA_OVERFLOW_PROPS {
+                if let Some(victim) = latest.keys().next().cloned() {
+                    latest.remove(&victim);
+                    self.stats.events_dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            latest.insert(key, value);
+        } else {
+            self.stats.events_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn wants_delivered(&self) -> bool {
+        !self
+            .latest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    fn on_delivered(&self, _topic: &str, payload: &bytes::Bytes) {
+        if let Some((key, _)) = Self::key_and_value(payload) {
+            self.latest
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+        }
+    }
+}
 
 /// Validate MQTT topic/discovery prefixes against wildcards, nulls, whitespace, control chars, and empty/edge slashes.
 pub(crate) fn valid_mqtt_prefix(s: &str) -> bool {
@@ -139,10 +224,18 @@ impl HaBridgeSettings {
         };
         if let Ok(raw) = std::fs::read_to_string(data_dir.join("local/ha-bridge.json")) {
             if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&raw) {
-                if let Some(h) = obj.get("host").and_then(|v| v.as_str()).filter(|v| !v.trim().is_empty()) {
+                if let Some(h) = obj
+                    .get("host")
+                    .and_then(|v| v.as_str())
+                    .filter(|v| !v.trim().is_empty())
+                {
                     s.host = h.trim().to_string();
                 }
-                if let Some(p) = obj.get("port").and_then(|v| v.as_u64()).filter(|p| (1..=65535).contains(p)) {
+                if let Some(p) = obj
+                    .get("port")
+                    .and_then(|v| v.as_u64())
+                    .filter(|p| (1..=65535).contains(p))
+                {
                     s.port = p as u16;
                 }
                 if let Some(u) = obj.get("username").and_then(|v| v.as_str()) {
@@ -158,14 +251,22 @@ impl HaBridgeSettings {
                 if let Some(t) = obj.get("tls").and_then(|v| v.as_bool()) {
                     s.tls = t;
                 }
-                if let Some(d) = obj.get("discovery_prefix").and_then(|v| v.as_str()).map(str::trim) {
+                if let Some(d) = obj
+                    .get("discovery_prefix")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                {
                     s.discovery_prefix = if valid_mqtt_prefix(d) {
                         d.to_string()
                     } else {
                         "homeassistant".to_string()
                     };
                 }
-                if let Some(tp) = obj.get("topic_prefix").and_then(|v| v.as_str()).map(str::trim) {
+                if let Some(tp) = obj
+                    .get("topic_prefix")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                {
                     s.topic_prefix = if valid_mqtt_prefix(tp) {
                         tp.to_string()
                     } else {
@@ -237,7 +338,11 @@ fn collect_ha_devices(store: &HubStore) -> Vec<HaDeviceMeta> {
             });
         }
         for m in &okeys.mesh_devices {
-            if let Some(did) = m.get("did").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            if let Some(did) = m
+                .get("did")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
                 by_did.entry(did.to_string()).or_insert_with(|| {
                     let node_id = anonymize_node_id(did);
                     HaDeviceMeta {
@@ -275,9 +380,11 @@ fn inferred_ble_props(model: &str) -> &'static [&'static str] {
         || m.contains("dw2")
     {
         &["p_90_5", "p_90_3", "p_90_11"]
-    } else if m.contains("motion") || m.contains("pir") || m.contains("rtc") || m.contains("occup") {
+    } else if m.contains("motion") || m.contains("pir") || m.contains("rtc") || m.contains("occup")
+    {
         &["p_90_6", "p_90_4", "p_90_3", "p_90_11"]
-    } else if m.contains("flood") || m.contains("water") || m.contains("leak") || m.contains("sjws") {
+    } else if m.contains("flood") || m.contains("water") || m.contains("leak") || m.contains("sjws")
+    {
         &["p_90_8", "p_90_3", "p_90_11"]
     } else if m.contains("smoke") || m.contains("gas") || m.contains("honeywell") {
         &["p_90_9", "p_90_3", "p_90_11"]
@@ -294,7 +401,10 @@ fn build_discovery_messages(
     observed: Option<&[String]>,
 ) -> Vec<(String, Vec<u8>)> {
     let avail_topic = format!("{}/bridge/availability", settings.topic_prefix);
-    let state_topic = format!("{}/{}/{}/state", settings.topic_prefix, dev.proto, dev.node_id);
+    let state_topic = format!(
+        "{}/{}/{}/state",
+        settings.topic_prefix, dev.proto, dev.node_id
+    );
     let dev_block = json!({
         "identifiers": [dev.node_id],
         "name": dev.name,
@@ -438,7 +548,10 @@ fn build_discovery_messages(
                 "command_template": "{\"siid\":2,\"piid\":3,\"value\":{{ value | int }}}",
                 "device": dev_block,
             });
-            msgs.push((ct_topic, serde_json::to_vec(&ct_payload).unwrap_or_default()));
+            msgs.push((
+                ct_topic,
+                serde_json::to_vec(&ct_payload).unwrap_or_default(),
+            ));
         }
         let mesh_sensors: &[(&str, &str, &str, &str, &str)] = &[
             ("temperature", "Temperature", "°C", "temperature", "p_90_1"),
@@ -481,7 +594,10 @@ fn collect_discovery_updates(
     let mut devices = collect_ha_devices(store);
     let mut pending = Vec::new();
     for mut dev in devices.drain(..) {
-        dev.state_topic = format!("{}/{}/{}/state", settings.topic_prefix, dev.proto, dev.node_id);
+        dev.state_topic = format!(
+            "{}/{}/{}/state",
+            settings.topic_prefix, dev.proto, dev.node_id
+        );
         let obs = observed_by_did.get(&dev.did).map(|v| v.as_slice());
         for (dtopic, dpayload) in build_discovery_messages(settings, &dev, obs) {
             let digest = sha256_bytes(&dpayload);
@@ -505,7 +621,9 @@ fn collect_discovery_updates(
     pending
 }
 
-fn snapshot_observed_keys(state_cache: &HashMap<String, Map<String, Value>>) -> HashMap<String, Vec<String>> {
+fn snapshot_observed_keys(
+    state_cache: &HashMap<String, Map<String, Value>>,
+) -> HashMap<String, Vec<String>> {
     state_cache
         .iter()
         .map(|(did, props)| (did.clone(), props.keys().cloned().collect()))
@@ -551,20 +669,38 @@ pub async fn run_ha_mqtt_bridge(
         let settings = tokio::task::spawn_blocking(move || HaBridgeSettings::load(&cfg_c))
             .await
             .unwrap_or_else(|_| HaBridgeSettings::load(&cfg));
-        let offline = cfg.read().unwrap_or_else(|e| e.into_inner()).offline_barrier();
+        let offline = cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .offline_barrier();
         if offline && settings.host != "127.0.0.1" && settings.host != "localhost" {
-            *ha_stats.last_error.write().unwrap_or_else(|e| e.into_inner()) = "offline barrier active".into();
+            *ha_stats
+                .last_error
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = "offline barrier active".into();
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = tokio::time::sleep(Duration::from_secs(10)) => continue,
             }
         }
         let sess_start = tokio::time::Instant::now();
-        match run_ha_mqtt_session(&settings, &bus, &store, &mesh_cmd_bus, &ha_stats, cancel.clone()).await {
+        match run_ha_mqtt_session(
+            &settings,
+            &bus,
+            &store,
+            &mesh_cmd_bus,
+            &ha_stats,
+            cancel.clone(),
+        )
+        .await
+        {
             Ok(()) => break,
             Err(e) => {
                 ha_stats.connected.store(false, Ordering::Relaxed);
-                *ha_stats.last_error.write().unwrap_or_else(|e| e.into_inner()) = e.to_string();
+                *ha_stats
+                    .last_error
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = e.to_string();
                 tracing::debug!(broker = %settings.host, port = settings.port, error = %e, "HA MQTT session ended");
                 if sess_start.elapsed() >= Duration::from_secs(30) {
                     backoff = Duration::from_secs(3);
@@ -602,7 +738,8 @@ async fn run_ha_mqtt_session(
         let connector = TlsConnector::from(tls_cfg);
         let sname = ServerName::try_from(settings.host.clone())
             .map_err(|_| anyhow::anyhow!("invalid MQTT TLS host {}", settings.host))?;
-        let stream = tokio::time::timeout(Duration::from_secs(6), connector.connect(sname, tcp)).await??;
+        let stream =
+            tokio::time::timeout(Duration::from_secs(6), connector.connect(sname, tcp)).await??;
         serve_mqtt_io(stream, settings, bus, store, mesh_cmd_bus, ha_stats, cancel).await
     } else {
         serve_mqtt_io(tcp, settings, bus, store, mesh_cmd_bus, ha_stats, cancel).await
@@ -612,7 +749,6 @@ async fn run_ha_mqtt_session(
 async fn mqtt_write_timed<S: AsyncWrite + Unpin>(stream: &mut S, buf: &[u8]) -> Result<()> {
     write_all_timed(stream, buf, Duration::from_secs(5), "HA MQTT").await
 }
-
 
 async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
@@ -664,7 +800,10 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
     }
 
     ha_stats.connected.store(true, Ordering::Relaxed);
-    *ha_stats.last_error.write().unwrap_or_else(|e| e.into_inner()) = String::new();
+    *ha_stats
+        .last_error
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = String::new();
 
     // Publish online status & subscribe inbound mesh control topic
     mqtt_write_timed(
@@ -694,7 +833,8 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
         let mut bn = std::mem::take(&mut by_node);
         let empty_obs = HashMap::new();
         tokio::task::spawn_blocking(move || {
-            let upd = collect_discovery_updates(&settings_c, &st_c, &empty_obs, &mut h, &mut bd, &mut bn);
+            let upd =
+                collect_discovery_updates(&settings_c, &st_c, &empty_obs, &mut h, &mut bd, &mut bn);
             (upd, h, bd, bn)
         })
         .await
@@ -709,7 +849,10 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
         .store(discovery_hashes.len(), Ordering::Relaxed);
 
     let mesh_cmd_prefix = format!("{}/mesh/", settings.topic_prefix);
-    let (mut iot_rx, iot_drops) = bus.subscribe_tracked("local/appMsg/notify/iot/#", 1024);
+    let overflow_recovery = HaOverflowRecovery::new(Arc::clone(ha_stats));
+    let overflow_sink: Arc<dyn OverflowSink> = overflow_recovery.clone();
+    let (mut iot_rx, iot_drops) =
+        bus.subscribe_with_overflow("local/appMsg/notify/iot/#", 1024, overflow_sink);
     let mut last_iot_drops = 0u64;
     let mut pending_state_resync = false;
     let mut state_cache: HashMap<String, Map<String, Value>> = HashMap::new();
@@ -738,7 +881,9 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
                 } => {
                     if qos == 1 {
                         if let Some(pid) = packet_id {
-                            if let Ok(ack) = encode_mqtt_packet(&MqttPacket::PubAck { packet_id: pid }) {
+                            if let Ok(ack) =
+                                encode_mqtt_packet(&MqttPacket::PubAck { packet_id: pid })
+                            {
                                 let _ = mqtt_write_timed(&mut stream, &ack).await;
                             }
                         }
@@ -756,8 +901,10 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
                                     }
                                     Err(e) => {
                                         ha_stats.commands_failed.fetch_add(1, Ordering::Relaxed);
-                                        *ha_stats.last_error.write().unwrap_or_else(|e| e.into_inner()) =
-                                            e.to_string();
+                                        *ha_stats
+                                            .last_error
+                                            .write()
+                                            .unwrap_or_else(|e| e.into_inner()) = e.to_string();
                                         tracing::warn!(did = %did, error = %e, "HA MQTT Mesh command failed");
                                     }
                                 }
@@ -766,7 +913,8 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                 }
                 MqttPacket::PingReq => {
-                    mqtt_write_timed(&mut stream, &encode_mqtt_packet(&MqttPacket::PingResp)?).await?;
+                    mqtt_write_timed(&mut stream, &encode_mqtt_packet(&MqttPacket::PingResp)?)
+                        .await?;
                 }
                 MqttPacket::PingResp => {
                     ping_deadline = None;
@@ -779,7 +927,9 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
         }
 
         let rx_deadline = last_rx + Duration::from_secs(75);
-        let watchdog_deadline = ping_deadline.map(|p| p.min(rx_deadline)).unwrap_or(rx_deadline);
+        let watchdog_deadline = ping_deadline
+            .map(|p| p.min(rx_deadline))
+            .unwrap_or(rx_deadline);
 
         tokio::select! {
             _ = cancel.cancelled() => {
@@ -806,10 +956,13 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
             _ = discovery_tick.tick() => {
                 match evaluate_ha_iot_lag(&iot_drops, &mut last_iot_drops) {
                     (HaLagAction::Reconnect, delta) => {
-                        bail!("HA MQTT IoT subscriber severely lagged ({delta} dropped); forcing clean resync reconnect");
+                        let recovered = overflow_recovery.merge_into(&mut state_cache);
+                        tracing::warn!(dropped = delta, recovered, "HA MQTT IoT subscriber severely lagged; coalescing dropped property state");
+                        pending_state_resync = true;
                     }
                     (HaLagAction::Resync, delta) => {
-                        tracing::warn!(dropped = delta, "HA MQTT IoT subscriber lagged; republishing retained state cache");
+                        let recovered = overflow_recovery.merge_into(&mut state_cache);
+                        tracing::warn!(dropped = delta, recovered, "HA MQTT IoT subscriber lagged; rebuilding retained state from dropped updates");
                         pending_state_resync = true;
                     }
                     (HaLagAction::None, _) => {}
@@ -850,10 +1003,13 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
             Some(msg) = iot_rx.recv() => {
                 match evaluate_ha_iot_lag(&iot_drops, &mut last_iot_drops) {
                     (HaLagAction::Reconnect, delta) => {
-                        bail!("HA MQTT IoT subscriber severely lagged ({delta} dropped); forcing clean resync reconnect");
+                        let recovered = overflow_recovery.merge_into(&mut state_cache);
+                        tracing::warn!(dropped = delta, recovered, "HA MQTT IoT subscriber severely lagged; coalescing dropped property state");
+                        pending_state_resync = true;
                     }
                     (HaLagAction::Resync, delta) => {
-                        tracing::warn!(dropped = delta, "HA MQTT IoT subscriber lagged; scheduling retained state resync");
+                        let recovered = overflow_recovery.merge_into(&mut state_cache);
+                        tracing::warn!(dropped = delta, recovered, "HA MQTT IoT subscriber lagged; scheduling recovered retained state");
                         pending_state_resync = true;
                     }
                     (HaLagAction::None, _) => {}
@@ -1056,8 +1212,12 @@ fn parse_ha_set_payload(did: &str, payload: &[u8]) -> Option<MeshOp> {
             ack: true,
         });
     }
-    let siid = u8::try_from(v.get("siid")?.as_u64()?).ok().filter(|&n| n >= 1)?;
-    let piid = u8::try_from(v.get("piid")?.as_u64()?).ok().filter(|&n| n >= 1)?;
+    let siid = u8::try_from(v.get("siid")?.as_u64()?)
+        .ok()
+        .filter(|&n| n >= 1)?;
+    let piid = u8::try_from(v.get("piid")?.as_u64()?)
+        .ok()
+        .filter(|&n| n >= 1)?;
     let value = v.get("value")?.clone();
     Some(MeshOp::Set {
         did: did.to_string(),
@@ -1110,7 +1270,11 @@ fn collect_retained_state_resync(
             .get(did)
             .map(|m| m.state_topic.clone())
             .unwrap_or_else(|| {
-                let proto = if did.starts_with("blt.") { "ble" } else { "mesh" };
+                let proto = if did.starts_with("blt.") {
+                    "ble"
+                } else {
+                    "mesh"
+                };
                 format!("{topic_prefix}/{proto}/{}/state", anonymize_node_id(did))
             });
         out.push((topic, payload));

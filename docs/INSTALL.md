@@ -54,7 +54,7 @@ Passed via `--haos-options /data/options.json`, overlaying `/data/config.local.t
 | `enable_primary_automation` | `true` | Native 11-node `.jsonz` reactive DAG engine when Primary |
 | `enable_geek_engine` | `true` | Native Geek UI graph engine; owns `autoLocal/graphs` (the DAG engine then loads only `cloudGraphs`). Off: Geek UI graph/variable APIs answer `autoLocal service not ready` |
 | `enable_ble_gateway` | `true` | Local `0xFE95` MiBeacon v2–v5 AES-128-CCM passive decryption |
-| `enable_ble_mesh` | `false` | BLE Mesh 1.0/2.0 GATT Proxy (`0x1828`), `0x038F` & RDT provisioning |
+| `enable_ble_mesh` | `false` | BLE Mesh 1.0/2.0 GATT Proxy (`0x1828`), `0x038F` & unprovisioned-device detection |
 | `enable_esphome_proxies` | `true` | Connect up to 16 ESPHome `:6053` Bluetooth Proxy ESP32 nodes |
 | `enable_host_ble` | `false` | Host BlueZ HCI scanner (requires `NET_ADMIN` + `NET_RAW`) |
 | `enable_unihome_link` | `true` | UniHome Link v1 binary telemetry & control stream |
@@ -272,7 +272,7 @@ Simply point `core.data_dir` and `core.identity_dir` at your existing directorie
 | `enable_primary_automation` | `true` | 升主后本地执行 11 节点 `.jsonz` DAG 自动化规则 |
 | `enable_geek_engine` | `true` | 原生极客版规则引擎（26 种卡片），负责 `autoLocal/graphs`（此时 DAG 引擎只读 `cloudGraphs`）。关闭后极客版规则/变量接口返回 `autoLocal service not ready` |
 | `enable_ble_gateway` | `true` | 本地解密 `0xFE95` MiBeacon v2–v5 广播 |
-| `enable_ble_mesh` | `false` | BLE Mesh 1.0/2.0 GATT 代理（`0x1828`）、`0x038F` 与 RDT 配网 |
+| `enable_ble_mesh` | `false` | BLE Mesh 1.0/2.0 GATT 代理（`0x1828`）、`0x038F` 与 未配网设备检测 |
 | `enable_esphome_proxies` | `true` | 接入最多 16 台 ESPHome `:6053` 蓝牙代理节点 |
 | `enable_host_ble` | `false` | 宿主机 BlueZ HCI 监听（需 `NET_ADMIN` + `NET_RAW`） |
 | `enable_unihome_link` | `true` | UniHome Link v1 高速二进制通道 |

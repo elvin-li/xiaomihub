@@ -7,7 +7,7 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct NativeConfig {
     pub core: CoreConfig,
     pub identity: IdentityConfig,
@@ -19,7 +19,7 @@ pub struct NativeConfig {
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct UniHomeLinkConfig {
     pub host: String,
     pub key: String,
@@ -53,7 +53,7 @@ impl Default for UniHomeLinkConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct CoreConfig {
     pub lan_ip: String,
     pub luci_bind: String,
@@ -66,6 +66,8 @@ pub struct CoreConfig {
     pub data_dir: PathBuf,
     pub identity_dir: PathBuf,
     pub offline_floor: bool,
+    /// Permit a public or CGNAT source address for explicitly configured unusual networks.
+    pub allow_non_private_lan_ip: bool,
 }
 
 impl Default for CoreConfig {
@@ -82,12 +84,13 @@ impl Default for CoreConfig {
             data_dir: PathBuf::from("./data"),
             identity_dir: PathBuf::from("./identity"),
             offline_floor: false,
+            allow_non_private_lan_ip: false,
         }
     }
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct IdentityConfig {
     pub did: String,
     pub uid: String,
@@ -151,7 +154,7 @@ impl Default for IdentityConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PortsConfig {
     pub luci_http: u16,
     pub geek_ui: u16,
@@ -178,7 +181,7 @@ impl Default for PortsConfig {
 
 /// Zero-cost feature switches: disabled modules allocate 0 Tokio tasks, 0 sockets, 0 buffers.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct FeatureFlags {
     pub cloud_ot: bool,
     pub secondary: bool,
@@ -242,7 +245,7 @@ impl FeatureFlags {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct BleConfig {
     pub mode: String,
     pub rssi_threshold: i32,
@@ -262,7 +265,7 @@ impl Default for BleConfig {
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct HaMqttConfig {
     pub broker_host: String,
     pub broker_port: u16,
@@ -303,17 +306,24 @@ fn read_bounded_utf8(path: &Path, max_bytes: usize, label: &str) -> Result<Strin
         .metadata()
         .with_context(|| format!("failed to stat {label} {}", path.display()))?;
     if meta.len() > max_bytes as u64 {
-        bail!("{label} {} exceeds {} KiB limit", path.display(), max_bytes / 1024);
+        bail!(
+            "{label} {} exceeds {} KiB limit",
+            path.display(),
+            max_bytes / 1024
+        );
     }
     let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
     file.take((max_bytes as u64) + 1)
         .read_to_end(&mut buf)
         .with_context(|| format!("failed to read {label} {}", path.display()))?;
     if buf.len() > max_bytes {
-        bail!("{label} {} exceeds {} KiB limit", path.display(), max_bytes / 1024);
+        bail!(
+            "{label} {} exceeds {} KiB limit",
+            path.display(),
+            max_bytes / 1024
+        );
     }
-    String::from_utf8(buf)
-        .with_context(|| format!("{label} {} is not valid UTF-8", path.display()))
+    String::from_utf8(buf).with_context(|| format!("{label} {} is not valid UTF-8", path.display()))
 }
 
 impl NativeConfig {
@@ -332,11 +342,23 @@ impl NativeConfig {
         let cur_dir = self.core.identity_dir.join("current");
         if let Ok(raw) = fs::read_to_string(cur_dir.join("dinfo.json")) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                fill_if_empty(&mut self.identity.did, v.get("did").and_then(|x| x.as_str()));
-                fill_if_empty(&mut self.identity.mac, v.get("mac").and_then(|x| x.as_str()));
+                fill_if_empty(
+                    &mut self.identity.did,
+                    v.get("did").and_then(|x| x.as_str()),
+                );
+                fill_if_empty(
+                    &mut self.identity.mac,
+                    v.get("mac").and_then(|x| x.as_str()),
+                );
                 fill_if_empty(&mut self.identity.sn, v.get("sn").and_then(|x| x.as_str()));
-                fill_if_empty(&mut self.identity.hardware, v.get("hardware").and_then(|x| x.as_str()));
-                fill_if_empty(&mut self.identity.display_name, v.get("displayName").and_then(|x| x.as_str()));
+                fill_if_empty(
+                    &mut self.identity.hardware,
+                    v.get("hardware").and_then(|x| x.as_str()),
+                );
+                fill_if_empty(
+                    &mut self.identity.display_name,
+                    v.get("displayName").and_then(|x| x.as_str()),
+                );
                 if self.identity.model == "xiaomi.router.rd08" || self.identity.model.is_empty() {
                     if let Some(m) = v.get("model").and_then(|x| x.as_str()) {
                         if !m.trim().is_empty() {
@@ -348,10 +370,22 @@ impl NativeConfig {
         }
         if let Ok(raw) = fs::read_to_string(cur_dir.join("secrets.json")) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                fill_if_empty(&mut self.identity.token, v.get("token").and_then(|x| x.as_str()));
-                fill_if_empty(&mut self.identity.miot_key, v.get("miot_key").and_then(|x| x.as_str()));
-                fill_if_empty(&mut self.identity.partner_id, v.get("partner_id").and_then(|x| x.as_str()));
-                fill_if_empty(&mut self.identity.bind_key, v.get("bind_key").and_then(|x| x.as_str()));
+                fill_if_empty(
+                    &mut self.identity.token,
+                    v.get("token").and_then(|x| x.as_str()),
+                );
+                fill_if_empty(
+                    &mut self.identity.miot_key,
+                    v.get("miot_key").and_then(|x| x.as_str()),
+                );
+                fill_if_empty(
+                    &mut self.identity.partner_id,
+                    v.get("partner_id").and_then(|x| x.as_str()),
+                );
+                fill_if_empty(
+                    &mut self.identity.bind_key,
+                    v.get("bind_key").and_then(|x| x.as_str()),
+                );
                 if self.identity.country.is_empty() || self.identity.country == "cn" {
                     if let Some(c) = v.get("country").and_then(|x| x.as_str()) {
                         if !c.trim().is_empty() {
@@ -385,19 +419,33 @@ impl NativeConfig {
         }
         if let Ok(raw) = fs::read_to_string(self.core.data_dir.join("local/basegw_state.json")) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                fill_if_empty(&mut self.identity.uid, v.get("uid").and_then(|x| x.as_str()));
-                fill_if_empty(&mut self.identity.homeid, v.get("homeid").and_then(|x| x.as_str()));
-                fill_if_empty(&mut self.identity.did, v.get("did").and_then(|x| x.as_str()));
+                fill_if_empty(
+                    &mut self.identity.uid,
+                    v.get("uid").and_then(|x| x.as_str()),
+                );
+                fill_if_empty(
+                    &mut self.identity.homeid,
+                    v.get("homeid").and_then(|x| x.as_str()),
+                );
+                fill_if_empty(
+                    &mut self.identity.did,
+                    v.get("did").and_then(|x| x.as_str()),
+                );
             }
         }
         if let Ok(raw) = fs::read_to_string(self.core.data_dir.join("local/unihome-link.json")) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
                 if let Some(h) = v.get("host").and_then(|x| x.as_str()) {
-                    if !h.trim().is_empty() && matches!(self.unihome_link.host.as_str(), "127.0.0.1" | "0.0.0.0") {
+                    if !h.trim().is_empty()
+                        && matches!(self.unihome_link.host.as_str(), "127.0.0.1" | "0.0.0.0")
+                    {
                         self.unihome_link.host = h.trim().to_string();
                     }
                 }
-                fill_if_empty(&mut self.unihome_link.key, v.get("key").and_then(|x| x.as_str()));
+                fill_if_empty(
+                    &mut self.unihome_link.key,
+                    v.get("key").and_then(|x| x.as_str()),
+                );
                 if let Some(sn) = v.get("server_name").and_then(|x| x.as_str()) {
                     if !sn.trim().is_empty() && self.unihome_link.server_name == "xiaomihub" {
                         self.unihome_link.server_name = sn.trim().to_string();
@@ -519,114 +567,28 @@ impl NativeConfig {
     /// Overlay Home Assistant OS App `/data/options.json` settings while preserving
     /// any existing identity/credentials in `config.local.toml`.
     pub fn apply_haos_options(&mut self, path: &Path) -> Result<()> {
-        if self.core.data_dir == Path::new("./data") {
-            self.core.data_dir = PathBuf::from("/data");
+        // Apply into a clone so malformed or invalid options never leave a
+        // partially changed live configuration.
+        let mut candidate = self.clone();
+        if candidate.core.data_dir == Path::new("./data") {
+            candidate.core.data_dir = PathBuf::from("/data");
         }
-        if self.core.identity_dir == Path::new("./identity") {
-            self.core.identity_dir = PathBuf::from("/data/identity");
+        if candidate.core.identity_dir == Path::new("./identity") {
+            candidate.core.identity_dir = PathBuf::from("/data/identity");
         }
         if !path.is_file() {
+            *self = candidate;
             return Ok(());
         }
         let raw = read_bounded_utf8(path, 64 * 1024, "HAOS options")?;
-        let val: serde_json::Value = serde_json::from_str(&raw)
-            .with_context(|| format!("failed to parse HAOS options JSON {}", path.display()))?;
-        let Some(obj) = val.as_object() else {
-            bail!("HAOS options {} must be a JSON object", path.display());
-        };
-
-        if let Some(s) = obj.get("lan_ip").and_then(|v| v.as_str()) {
-            self.core.lan_ip = s.trim().to_string();
-        }
-        if let Some(s) = obj.get("luci_bind").and_then(|v| v.as_str()) {
-            self.core.luci_bind = s.trim().to_string();
-        }
-        if let Some(s) = obj.get("luci_password").and_then(|v| v.as_str()) {
-            let t = s.trim();
-            if !t.is_empty() {
-                self.identity.admin_password = t.to_string();
-            }
-        }
-        if let Some(s) = obj.get("production_host").and_then(|v| v.as_str()) {
-            let t = s.trim();
-            if !t.is_empty() {
-                self.core.production_host = t.to_string();
-            }
-        }
-        if let Some(s) = obj.get("production_did").and_then(|v| v.as_str()) {
-            self.core.production_did = s.trim().to_string();
-        }
-        if let Some(s) = obj.get("miwifi_hostname").and_then(|v| v.as_str()) {
-            let t = s.trim();
-            if !t.is_empty() {
-                self.core.miwifi_hostname = t.to_string();
-            }
-        }
-        if let Some(b) = obj.get("offline_floor").and_then(|v| v.as_bool()) {
-            self.core.offline_floor = b;
-        }
-        if let Some(p) = obj.get("luci_port").and_then(|v| v.as_u64()) {
-            if (1..=65535).contains(&p) {
-                self.ports.luci_http = p as u16;
-            }
-        }
-        if let Some(p) = obj.get("geek_ui_port").and_then(|v| v.as_u64()) {
-            if p <= 65535 {
-                self.ports.geek_ui = p as u16;
-            }
-        }
-        if let Some(p) = obj.get("unihome_link_port").and_then(|v| v.as_u64()) {
-            if p <= 65535 {
-                self.ports.unihome_link_tcp = p as u16;
-            }
-        }
-        if let Some(p) = obj.get("mqtt_lan_port").and_then(|v| v.as_u64()) {
-            if (1..=65535).contains(&p) {
-                self.ports.central_mqtt_tls = p as u16;
-            }
-        }
-        if let Some(b) = obj.get("enable_cloud_ot").and_then(|v| v.as_bool()) {
-            self.features.cloud_ot = b;
-        }
-        if let Some(b) = obj.get("enable_secondary").and_then(|v| v.as_bool()) {
-            self.features.secondary = b;
-        }
-        if let Some(b) = obj.get("enable_primary_failover").and_then(|v| v.as_bool()) {
-            self.features.primary_failover = b;
-        }
-        if let Some(b) = obj.get("enable_primary_automation").and_then(|v| v.as_bool()) {
-            self.features.primary_automation = b;
-        }
-        if let Some(b) = obj.get("enable_geek_engine").and_then(|v| v.as_bool()) {
-            self.features.geek_engine = b;
-        }
-        if let Some(b) = obj.get("enable_ble_gateway").and_then(|v| v.as_bool()) {
-            self.features.ble_gateway = b;
-        }
-        if let Some(b) = obj.get("enable_ble_mesh").and_then(|v| v.as_bool()) {
-            self.features.ble_mesh = b;
-        }
-        if let Some(b) = obj.get("enable_esphome_proxies").and_then(|v| v.as_bool()) {
-            self.features.esphome_proxies = b;
-        }
-        if let Some(b) = obj.get("enable_host_ble").and_then(|v| v.as_bool()) {
-            self.features.host_ble = b;
-        }
-        if let Some(b) = obj.get("enable_unihome_link").and_then(|v| v.as_bool()) {
-            self.features.unihome_link = b;
-        }
-        if let Some(b) = obj.get("enable_ha_mqtt").and_then(|v| v.as_bool()) {
-            self.features.ha_mqtt = b;
-        }
-        if let Some(b) = obj.get("enable_geek_ui").and_then(|v| v.as_bool()) {
-            self.features.geek_ui = b;
-        }
-        if let Some(m) = obj.get("ble_mode").and_then(|v| v.as_str()) {
-            let mode = m.trim().to_ascii_lowercase();
-            if matches!(mode.as_str(), "auto" | "central_slave" | "parallel") {
-                self.ble.mode = mode;
-            }
-        }
+        let opts: HaosOptions = serde_json::from_str(&raw).with_context(|| {
+            format!(
+                "failed to parse strict HAOS options JSON {}",
+                path.display()
+            )
+        })?;
+        opts.apply(&mut candidate)?;
+        *self = candidate;
         Ok(())
     }
 
@@ -651,7 +613,10 @@ impl NativeConfig {
         {
             bail!("core.miwifi_hostname must not start with XiaoQiang");
         }
-        if !matches!(self.ble.mode.as_str(), "auto" | "central_slave" | "parallel") {
+        if !matches!(
+            self.ble.mode.as_str(),
+            "auto" | "central_slave" | "parallel"
+        ) {
             bail!("ble.mode must be auto | central_slave | parallel");
         }
         Ok(())
@@ -662,7 +627,11 @@ impl NativeConfig {
         if let Ok(ip) = self.core.lan_ip.trim().parse::<Ipv4Addr>() {
             return ip;
         }
-        detect_primary_lan_ip().unwrap_or(Ipv4Addr::LOCALHOST)
+        detect_primary_lan_ip_for_host(
+            &self.core.production_host,
+            self.core.allow_non_private_lan_ip,
+        )
+        .unwrap_or(Ipv4Addr::LOCALHOST)
     }
 
     /// True when process-wide `XH_OFFLINE` environment barrier disables all cloud requests.
@@ -678,34 +647,301 @@ impl NativeConfig {
     }
 }
 
-/// Detect the host's default outbound LAN IPv4 using multi-subnet connectionless UDP route probes,
-/// filtering loopback, link-local (`169.254.0.0/16`), and TUN/Fake-IP (`198.18.0.0/15`) interfaces.
-pub fn detect_primary_lan_ip() -> Option<Ipv4Addr> {
-    const PROBE_TARGETS: [&str; 5] = [
-        "192.168.31.1:5353",
-        "192.168.1.1:5353",
-        "192.168.0.1:5353",
-        "10.0.0.1:5353",
-        "172.16.0.1:5353",
-    ];
-    for target in PROBE_TARGETS {
-        let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") else {
-            continue;
-        };
-        if sock.connect(target).is_err() {
-            continue;
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct HaosOptions {
+    lan_ip: Option<String>,
+    luci_bind: Option<String>,
+    luci_password: Option<String>,
+    production_host: Option<String>,
+    production_did: Option<String>,
+    miwifi_hostname: Option<String>,
+    offline_floor: Option<bool>,
+    allow_non_private_lan_ip: Option<bool>,
+    luci_port: Option<u16>,
+    geek_ui_port: Option<u16>,
+    unihome_link_port: Option<u16>,
+    mqtt_lan_port: Option<u16>,
+    enable_cloud_ot: Option<bool>,
+    enable_secondary: Option<bool>,
+    enable_primary_failover: Option<bool>,
+    enable_primary_automation: Option<bool>,
+    enable_geek_engine: Option<bool>,
+    enable_ble_gateway: Option<bool>,
+    enable_ble_mesh: Option<bool>,
+    enable_esphome_proxies: Option<bool>,
+    enable_host_ble: Option<bool>,
+    enable_unihome_link: Option<bool>,
+    enable_ha_mqtt: Option<bool>,
+    enable_geek_ui: Option<bool>,
+    ble_mode: Option<String>,
+}
+
+impl HaosOptions {
+    fn apply(self, cfg: &mut NativeConfig) -> Result<()> {
+        if let Some(v) = self.lan_ip {
+            cfg.core.lan_ip = v.trim().to_string();
         }
-        if let Ok(addr) = sock.local_addr() {
-            if let std::net::IpAddr::V4(v4) = addr.ip() {
-                let oct = v4.octets();
-                let is_fake_tun = oct[0] == 198 && (oct[1] == 18 || oct[1] == 19);
-                if !v4.is_loopback() && !v4.is_unspecified() && !v4.is_link_local() && !v4.is_multicast() && !is_fake_tun {
-                    return Some(v4);
-                }
+        if let Some(v) = self.luci_bind {
+            cfg.core.luci_bind = v.trim().to_string();
+        }
+        if let Some(v) = self.luci_password {
+            let v = v.trim();
+            if !v.is_empty() {
+                cfg.identity.admin_password = v.to_string();
             }
         }
+        if let Some(v) = self.production_host {
+            // Schema `str?`: an empty value keeps the built-in default.
+            let v = v.trim();
+            if !v.is_empty() {
+                cfg.core.production_host = v.to_string();
+            }
+        }
+        if let Some(v) = self.production_did {
+            cfg.core.production_did = v.trim().to_string();
+        }
+        if let Some(v) = self.miwifi_hostname {
+            let v = v.trim();
+            if v.is_empty() {
+                bail!("HAOS option miwifi_hostname must not be empty");
+            }
+            cfg.core.miwifi_hostname = v.to_string();
+        }
+        if let Some(v) = self.offline_floor {
+            cfg.core.offline_floor = v;
+        }
+        if let Some(v) = self.allow_non_private_lan_ip {
+            cfg.core.allow_non_private_lan_ip = v;
+        }
+        if let Some(v) = self.luci_port {
+            if v == 0 {
+                bail!("HAOS option luci_port must be in 1..=65535");
+            }
+            cfg.ports.luci_http = v;
+        }
+        if let Some(v) = self.geek_ui_port {
+            cfg.ports.geek_ui = v;
+        }
+        if let Some(v) = self.unihome_link_port {
+            cfg.ports.unihome_link_tcp = v;
+        }
+        if let Some(v) = self.mqtt_lan_port {
+            if v == 0 {
+                bail!("HAOS option mqtt_lan_port must be in 1..=65535");
+            }
+            cfg.ports.central_mqtt_tls = v;
+        }
+        macro_rules! apply_bool {
+            ($field:ident, $target:ident) => {
+                if let Some(v) = self.$field {
+                    cfg.features.$target = v;
+                }
+            };
+        }
+        apply_bool!(enable_cloud_ot, cloud_ot);
+        apply_bool!(enable_secondary, secondary);
+        apply_bool!(enable_primary_failover, primary_failover);
+        apply_bool!(enable_primary_automation, primary_automation);
+        apply_bool!(enable_geek_engine, geek_engine);
+        apply_bool!(enable_ble_gateway, ble_gateway);
+        apply_bool!(enable_ble_mesh, ble_mesh);
+        apply_bool!(enable_esphome_proxies, esphome_proxies);
+        apply_bool!(enable_host_ble, host_ble);
+        apply_bool!(enable_unihome_link, unihome_link);
+        apply_bool!(enable_ha_mqtt, ha_mqtt);
+        apply_bool!(enable_geek_ui, geek_ui);
+        if let Some(v) = self.ble_mode {
+            let mode = v.trim().to_ascii_lowercase();
+            if !matches!(mode.as_str(), "auto" | "central_slave" | "parallel") {
+                bail!("HAOS option ble_mode must be auto | central_slave | parallel");
+            }
+            cfg.ble.mode = mode;
+        }
+        Ok(())
     }
-    None
+}
+
+fn is_private_lan(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168)
+}
+
+fn is_tunnel_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["tun", "tap", "utun", "wg", "vpn", "tailscale", "zt", "ppp"]
+        .iter()
+        .any(|prefix| n.starts_with(prefix))
+}
+
+/// Kernel-selected IPv4 source toward `target`: a connectionless UDP `connect` performs the
+/// route lookup without sending any packet.
+fn route_source(target: Ipv4Addr) -> Option<Ipv4Addr> {
+    let sock = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    sock.connect((target, 9)).ok()?;
+    match sock.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(v4) => Some(v4),
+        std::net::IpAddr::V6(_) => None,
+    }
+}
+
+/// Longest-prefix (then lowest-metric) match of `target` in Linux `/proc/net/route` text.
+/// Pure parser so it is testable and needs no external `ip` binary in the add-on image.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn proc_net_route_iface(text: &str, target: Ipv4Addr) -> Option<String> {
+    const RTF_UP: u32 = 0x1;
+    let t = u32::from(target);
+    let mut best: Option<(u32, u32, String)> = None;
+    for line in text.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 8 {
+            continue;
+        }
+        let hex = |s: &str| u32::from_str_radix(s, 16).ok();
+        let (Some(dest), Some(flags), Some(metric), Some(mask)) =
+            (hex(cols[1]), hex(cols[3]), cols[6].parse::<u32>().ok(), hex(cols[7]))
+        else {
+            continue;
+        };
+        if flags & RTF_UP == 0 {
+            continue;
+        }
+        // /proc/net/route prints the network-order word with `%08X` in host byte order.
+        let dest = u32::from_be_bytes(dest.to_ne_bytes());
+        let mask = u32::from_be_bytes(mask.to_ne_bytes());
+        if t & mask != dest & mask {
+            continue;
+        }
+        let plen = mask.count_ones();
+        let better = match &best {
+            None => true,
+            Some((bp, bm, _)) => plen > *bp || (plen == *bp && metric < *bm),
+        };
+        if better {
+            best = Some((plen, metric, cols[0].to_string()));
+        }
+    }
+    best.map(|(_, _, dev)| dev)
+}
+
+/// Linux `/sys/class/net/<if>/flags`: IFF_UP and IFF_MULTICAST set, IFF_POINTOPOINT and
+/// IFF_LOOPBACK clear.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn linux_iface_flags_ok(flags: u64) -> bool {
+    const IFF_UP: u64 = 0x1;
+    const IFF_LOOPBACK: u64 = 0x8;
+    const IFF_POINTOPOINT: u64 = 0x10;
+    const IFF_MULTICAST: u64 = 0x1000;
+    flags & IFF_UP != 0
+        && flags & IFF_MULTICAST != 0
+        && flags & (IFF_POINTOPOINT | IFF_LOOPBACK) == 0
+}
+
+fn route_interface(target: Ipv4Addr) -> Option<(String, Ipv4Addr)> {
+    let source = route_source(target)?;
+    #[cfg(target_os = "linux")]
+    {
+        let text = fs::read_to_string("/proc/net/route").ok()?;
+        Some((proc_net_route_iface(&text, target)?, source))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("route")
+            .args(["-n", "get", &target.to_string()])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(output.stdout).ok()?;
+        let dev = text.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            (k.trim() == "interface").then(|| v.trim().to_string())
+        })?;
+        Some((dev, source))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = source;
+        None
+    }
+}
+
+fn interface_is_up_multicast(name: &str) -> bool {
+    if name.is_empty() || is_tunnel_name(name) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let flags = fs::read_to_string(Path::new("/sys/class/net").join(name).join("flags"))
+            .ok()
+            .and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok());
+        flags.is_some_and(linux_iface_flags_ok)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("ifconfig")
+            .arg(name)
+            .output()
+            .ok();
+        out.filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .is_some_and(|s| {
+                s.contains("<UP,") && s.contains("MULTICAST") && !s.contains("POINTOPOINT")
+            })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    false
+}
+
+/// Policy applied to the routed (interface, source) pair. Public and CGNAT sources need the
+/// explicit opt-in; loopback, link-local, multicast and 198.18.0.0/15 fake-IP are always refused.
+pub(crate) fn accept_lan_source(
+    iface: &str,
+    source: Ipv4Addr,
+    iface_ok: bool,
+    allow_non_private: bool,
+) -> bool {
+    let o = source.octets();
+    let fake_ip = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+    if source.is_loopback()
+        || source.is_unspecified()
+        || source.is_link_local()
+        || source.is_multicast()
+        || source.is_broadcast()
+        || fake_ip
+    {
+        return false;
+    }
+    if !allow_non_private && !is_private_lan(source) {
+        return false;
+    }
+    iface_ok && !iface.is_empty() && !is_tunnel_name(iface)
+}
+
+/// Select the IPv4 source used to route toward the configured production host. The route's
+/// interface must be up, multicast-capable and non-tunnel. Public and CGNAT sources require an
+/// explicit opt-in; automatic selection otherwise accepts RFC1918 addresses only.
+pub fn detect_primary_lan_ip_for_host(host: &str, allow_non_private: bool) -> Option<Ipv4Addr> {
+    let host = host.trim();
+    let target = match host.parse::<Ipv4Addr>() {
+        Ok(ip) => ip,
+        Err(_) => {
+            use std::net::ToSocketAddrs;
+            (host, 9).to_socket_addrs().ok()?.find_map(|a| match a.ip() {
+                std::net::IpAddr::V4(v4) => Some(v4),
+                std::net::IpAddr::V6(_) => None,
+            })?
+        }
+    };
+    let (iface, source) = route_interface(target)?;
+    let ok = interface_is_up_multicast(&iface);
+    accept_lan_source(&iface, source, ok, allow_non_private).then_some(source)
+}
+
+/// Compatibility wrapper using a private default route target.
+pub fn detect_primary_lan_ip() -> Option<Ipv4Addr> {
+    detect_primary_lan_ip_for_host("192.168.1.1", false)
 }
 
 /// Write `bytes` atomically via sibling temp file + `rename` with restricted mode on Unix,
@@ -725,7 +961,11 @@ fn atomic_write_bytes_inner(path: &Path, bytes: &[u8], mode: u32, sync: bool) ->
 }
 
 pub(crate) fn redact_secret(s: &str) -> &'static str {
-    if s.is_empty() { "" } else { "<redacted>" }
+    if s.is_empty() {
+        ""
+    } else {
+        "<redacted>"
+    }
 }
 
 fn fill_if_empty(slot: &mut String, val: Option<&str>) {

@@ -53,7 +53,7 @@
 | `enable_primary_failover` | `true` | Automatic Primary promotion & abdication on recovery |
 | `enable_primary_automation` | `true` | Native 11-node `.jsonz` DAG automation engine |
 | `enable_ble_gateway` | `true` | Local `0xFE95` MiBeacon v2–v5 AES-CCM decryption |
-| `enable_ble_mesh` | `false` | BLE Mesh 1.0/2.0 GATT Proxy (`0x1828`), `0x038F` & RDT provisioning |
+| `enable_ble_mesh` | `false` | BLE Mesh 1.0/2.0 GATT Proxy (`0x1828`), `0x038F` & unprovisioned-device detection |
 | `enable_esphome_proxies` | `true` | Up to 16 ESPHome `:6053` Bluetooth Proxy nodes |
 | `enable_host_ble` | `false` | Host BlueZ HCI scanner (`NET_ADMIN` + `NET_RAW`) |
 | `enable_unihome_link` | `true` | UniHome Link v1 telemetry & control stream |

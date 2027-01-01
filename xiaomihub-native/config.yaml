@@ -32,6 +32,7 @@ options:
   production_did: ""
   miwifi_hostname: "MiWiFi-RD08-0000"
   offline_floor: false
+  allow_non_private_lan_ip: false
   luci_port: 18088
   geek_ui_port: 18086
   unihome_link_port: 18089
@@ -56,10 +57,11 @@ schema:
   production_did: str?
   miwifi_hostname: str
   offline_floor: bool
+  allow_non_private_lan_ip: bool
   luci_port: int(1,65535)
   geek_ui_port: int(0,65535)
   unihome_link_port: int(0,65535)
-  mqtt_lan_port: int(0,65535)
+  mqtt_lan_port: int(1,65535)
   enable_cloud_ot: bool
   enable_secondary: bool
   enable_primary_failover: bool

@@ -85,7 +85,9 @@ const PRIMARY_OFFLINE_HTML: &str = r#"<!DOCTYPE html>
 <a href="/identity" id="con">前往控制台 (:18088/identity)</a>
 </main><script>(function(){var c=document.getElementById("con");if(c){c.href=location.protocol+"//"+location.hostname+":18088/identity";}})();</script></body></html>"#;
 
-const AUTO_LOGIN_SNIPPET: &str = r#"<script>(function(){if(window.__xhGeekAutoLogin)return;window.__xhGeekAutoLogin=1;var htok="";try{var sp=new URLSearchParams(location.search);htok=sp.get("xh_handoff")||"";if(htok&&history.replaceState){sp.delete("xh_handoff");var q=sp.toString();history.replaceState(null,"",location.pathname+(q?"?"+q:"")+location.hash);}}catch(_){}function mountBar(){if(document.getElementById("xh-geek-pill")||!document.body)return;var bar=document.createElement("div");bar.id="xh-geek-pill";bar.style.cssText="position:fixed;right:12px;bottom:12px;z-index:99999;display:inline-flex;align-items:center;gap:8px;padding:5px 11px;border-radius:999px;background:rgba(15,23,42,.82);color:#f8fafc;font:600 12px/1.3 -apple-system,BlinkMacSystemFont,sans-serif;backdrop-filter:blur(8px);box-shadow:0 4px 14px rgba(0,0,0,.22);border:1px solid rgba(148,163,184,.28)";var dot=document.createElement("span");dot.style.cssText="width:7px;height:7px;border-radius:50%;background:#34d399;flex:none";var lbl=document.createElement("span");lbl.textContent="XiaomiHub 主中枢本地代理";var lnk=document.createElement("a");lnk.href=location.protocol+"//"+location.hostname+":18088/identity";lnk.target="_blank";lnk.rel="noopener";lnk.textContent="管理台";lnk.style.cssText="color:#93c5fd;text-decoration:none;padding-left:6px;border-left:1px solid rgba(148,163,184,.3)";var cls=document.createElement("button");cls.type="button";cls.textContent="×";cls.setAttribute("aria-label","隐藏状态栏");cls.style.cssText="border:0;background:none;color:#94a3b8;cursor:pointer;padding:0 0 0 4px;font:700 14px/1 sans-serif";cls.onclick=function(){bar.remove();};bar.appendChild(dot);bar.appendChild(lbl);bar.appendChild(lnk);bar.appendChild(cls);document.body.appendChild(bar);}if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",mountBar,{once:true});}else{mountBar();}var busy=0,tries=0,done=0,obs=null;function pad(){return document.querySelector('.pin-code-with-keyboard,input.pin-code-input');}function put(el,v){var d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value");if(d&&d.set){d.set.call(el,v);}else{el.value=v;}el.dispatchEvent(new Event("input",{bubbles:true}));}function type(c){var el=pad();if(el&&el.tagName==="INPUT"){try{el.focus();}catch(_){}put(el,c);return;}for(var i=0;i<c.length;i++){var k=c.charCodeAt(i);document.dispatchEvent(new KeyboardEvent("keydown",{keyCode:k,which:k,key:c[i],code:"Digit"+c[i],bubbles:true}));}}function fill(){if(busy||done||tries>=5)return;var el=pad();if(!el||el.disabled)return;busy=1;tries++;var hdrs={};if(htok){hdrs["X-XH-Geek-Handoff"]=htok;}fetch("/__xh_geek_passcode",{cache:"no-store",headers:hdrs}).then(function(r){return r.json();}).then(function(d){if(!d||d.code!==0||!/^[0-9]{6}$/.test(String(d.passcode)))return;htok="";done=1;if(obs){obs.disconnect();obs=null;}setTimeout(function(){type(String(d.passcode));},60);}).catch(function(){}).finally(function(){busy=0;});}if(typeof MutationObserver!=="undefined"){obs=new MutationObserver(fill);obs.observe(document.documentElement||document,{childList:true,subtree:true,attributes:true,attributeFilter:["disabled"]});}fill();})();</script>"#;
+const HANDOFF_STRIP_SNIPPET: &str = r#"<script>(function(){try{var sp=new URLSearchParams(location.search);var t=sp.get("xh_handoff")||"";if(t){window.__xhGeekHandoff=t;if(history.replaceState){sp.delete("xh_handoff");var q=sp.toString();history.replaceState(null,"",location.pathname+(q?"?"+q:"")+location.hash);}}}catch(_){}})();</script>"#;
+
+const AUTO_LOGIN_SNIPPET: &str = r#"<script>(function(){if(window.__xhGeekAutoLogin)return;window.__xhGeekAutoLogin=1;var htok="";try{htok=window.__xhGeekHandoff||"";delete window.__xhGeekHandoff;if(!htok){var sp=new URLSearchParams(location.search);htok=sp.get("xh_handoff")||"";if(htok&&history.replaceState){sp.delete("xh_handoff");var q=sp.toString();history.replaceState(null,"",location.pathname+(q?"?"+q:"")+location.hash);}}}catch(_){}function mountBar(){if(document.getElementById("xh-geek-pill")||!document.body)return;var bar=document.createElement("div");bar.id="xh-geek-pill";bar.style.cssText="position:fixed;right:12px;bottom:12px;z-index:99999;display:inline-flex;align-items:center;gap:8px;padding:5px 11px;border-radius:999px;background:rgba(15,23,42,.82);color:#f8fafc;font:600 12px/1.3 -apple-system,BlinkMacSystemFont,sans-serif;backdrop-filter:blur(8px);box-shadow:0 4px 14px rgba(0,0,0,.22);border:1px solid rgba(148,163,184,.28)";var dot=document.createElement("span");dot.style.cssText="width:7px;height:7px;border-radius:50%;background:#34d399;flex:none";var lbl=document.createElement("span");lbl.textContent="XiaomiHub 主中枢本地代理";var lnk=document.createElement("a");lnk.href=location.protocol+"//"+location.hostname+":18088/identity";lnk.target="_blank";lnk.rel="noopener";lnk.textContent="管理台";lnk.style.cssText="color:#93c5fd;text-decoration:none;padding-left:6px;border-left:1px solid rgba(148,163,184,.3)";var cls=document.createElement("button");cls.type="button";cls.textContent="×";cls.setAttribute("aria-label","隐藏状态栏");cls.style.cssText="border:0;background:none;color:#94a3b8;cursor:pointer;padding:0 0 0 4px;font:700 14px/1 sans-serif";cls.onclick=function(){bar.remove();};bar.appendChild(dot);bar.appendChild(lbl);bar.appendChild(lnk);bar.appendChild(cls);document.body.appendChild(bar);}if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",mountBar,{once:true});}else{mountBar();}var busy=0,tries=0,done=0,obs=null;function pad(){return document.querySelector('.pin-code-with-keyboard,input.pin-code-input');}function put(el,v){var d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value");if(d&&d.set){d.set.call(el,v);}else{el.value=v;}el.dispatchEvent(new Event("input",{bubbles:true}));}function type(c){var el=pad();if(el&&el.tagName==="INPUT"){try{el.focus();}catch(_){}put(el,c);return;}for(var i=0;i<c.length;i++){var k=c.charCodeAt(i);document.dispatchEvent(new KeyboardEvent("keydown",{keyCode:k,which:k,key:c[i],code:"Digit"+c[i],bubbles:true}));}}function fill(){if(busy||done||tries>=5)return;var el=pad();if(!el||el.disabled)return;busy=1;tries++;var hdrs={};if(htok){hdrs["X-XH-Geek-Handoff"]=htok;}fetch("/__xh_geek_passcode",{cache:"no-store",headers:hdrs}).then(function(r){return r.json();}).then(function(d){if(!d||d.code!==0||!/^[0-9]{6}$/.test(String(d.passcode)))return;htok="";done=1;if(obs){obs.disconnect();obs=null;}setTimeout(function(){type(String(d.passcode));},60);}).catch(function(){}).finally(function(){busy=0;});}if(typeof MutationObserver!=="undefined"){obs=new MutationObserver(fill);obs.observe(document.documentElement||document,{childList:true,subtree:true,attributes:true,attributeFilter:["disabled"]});}fill();})();</script>"#;
 
 #[derive(Clone)]
 pub(crate) struct CachedAsset {
@@ -410,21 +412,50 @@ impl GeekUiState {
 }
 
 pub fn inject_auto_login(html: &[u8]) -> Vec<u8> {
-    if let Some(pos) = html
+    // Strip `xh_handoff` from the URL before any `<head>` subresource loads.
+    let with_early = if let Some(hpos) = html.windows(5).position(|w| w.eq_ignore_ascii_case(b"<head")) {
+        if let Some(gt_rel) = html[hpos..].iter().position(|&b| b == b'>') {
+            let insert_at = hpos + gt_rel + 1;
+            let mut tmp = Vec::with_capacity(html.len() + HANDOFF_STRIP_SNIPPET.len());
+            tmp.extend_from_slice(&html[..insert_at]);
+            tmp.extend_from_slice(HANDOFF_STRIP_SNIPPET.as_bytes());
+            tmp.extend_from_slice(&html[insert_at..]);
+            tmp
+        } else {
+            let mut tmp = Vec::with_capacity(html.len() + HANDOFF_STRIP_SNIPPET.len());
+            tmp.extend_from_slice(HANDOFF_STRIP_SNIPPET.as_bytes());
+            tmp.extend_from_slice(html);
+            tmp
+        }
+    } else {
+        let mut tmp = Vec::with_capacity(html.len() + HANDOFF_STRIP_SNIPPET.len());
+        tmp.extend_from_slice(HANDOFF_STRIP_SNIPPET.as_bytes());
+        tmp.extend_from_slice(html);
+        tmp
+    };
+    if let Some(pos) = with_early
         .windows(7)
         .rposition(|w| w.eq_ignore_ascii_case(b"</body>"))
     {
-        let mut out = Vec::with_capacity(html.len() + AUTO_LOGIN_SNIPPET.len());
-        out.extend_from_slice(&html[..pos]);
+        let mut out = Vec::with_capacity(with_early.len() + AUTO_LOGIN_SNIPPET.len());
+        out.extend_from_slice(&with_early[..pos]);
         out.extend_from_slice(AUTO_LOGIN_SNIPPET.as_bytes());
-        out.extend_from_slice(&html[pos..]);
+        out.extend_from_slice(&with_early[pos..]);
         out
     } else {
-        let mut out = Vec::with_capacity(html.len() + AUTO_LOGIN_SNIPPET.len());
-        out.extend_from_slice(html);
+        let mut out = Vec::with_capacity(with_early.len() + AUTO_LOGIN_SNIPPET.len());
+        out.extend_from_slice(&with_early);
         out.extend_from_slice(AUTO_LOGIN_SNIPPET.as_bytes());
         out
     }
+}
+
+fn has_handoff_query(req_query: &str) -> bool {
+    extract_query_param(req_query, "xh_handoff").is_some_and(|token| !token.trim().is_empty())
+}
+
+fn should_inject_auto_login(auto_on: bool, req_query: &str) -> bool {
+    auto_on || has_handoff_query(req_query)
 }
 
 fn geek_auto_login_enabled(data_dir: &Path) -> bool {
@@ -840,6 +871,8 @@ async fn handle_geek_http(
     }
 
     let req_path = req.uri().path();
+    let req_query = req.uri().query().unwrap_or("");
+    let has_handoff = has_handoff_query(req_query);
     let wants_gzip = req
         .headers()
         .get("accept-encoding")
@@ -982,7 +1015,10 @@ async fn handle_geek_http(
         let auto_on = tokio::task::spawn_blocking(move || geek_auto_login_enabled(&dd))
             .await
             .unwrap_or(false);
-        if auto_on {
+        // An authenticated handoff must always get its one-shot consumer, even
+        // when persistent auto-login is disabled. The script removes the token
+        // from history before fetching any subresource.
+        if should_inject_auto_login(auto_on, req_query) {
             Bytes::from(inject_auto_login(&asset.body))
         } else {
             asset.body
@@ -998,6 +1034,9 @@ async fn handle_geek_http(
         .header("content-type", ctype_hdr)
         .header("x-mijia-geek-version", "2.0.0")
         .header("cache-control", "no-store");
+    if has_handoff {
+        builder = builder.header("referrer-policy", "no-referrer");
+    }
 
     let wire_bytes = if *req.method() == Method::HEAD {
         Bytes::new()

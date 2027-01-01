@@ -22,6 +22,24 @@ struct SubscriberEntry {
     filter: String,
     tx: mpsc::Sender<BusMessage>,
     dropped: Arc<AtomicU64>,
+    overflow: Option<Arc<dyn OverflowSink>>,
+}
+
+/// Per-subscriber hook that sees every message the bus had to drop for a full queue, so the
+/// consumer can rebuild state from what it missed instead of only counting the loss.
+///
+/// Both callbacks run on the publisher's thread while the subscriber list is read-locked: keep
+/// them short and never call back into the bus.
+pub trait OverflowSink: Send + Sync {
+    /// Called with each message dropped because the subscriber queue was full.
+    fn on_drop(&self, msg: &BusMessage);
+    /// True while the sink wants to see successfully queued messages (e.g. to retire a recorded
+    /// drop once a newer value for the same key is on its way).
+    fn wants_delivered(&self) -> bool {
+        false
+    }
+    /// Called before a message is queued for the subscriber, only while `wants_delivered()`.
+    fn on_delivered(&self, _topic: &str, _payload: &Bytes) {}
 }
 
 type RpcRequest = (Vec<u8>, oneshot::Sender<Vec<u8>>);
@@ -70,14 +88,35 @@ impl MipsBus {
         filter: impl Into<String>,
         cap: usize,
     ) -> (mpsc::Receiver<BusMessage>, Arc<AtomicU64>) {
+        self.subscribe_inner(filter.into(), cap, None)
+    }
+
+    /// Like [`subscribe_tracked`](Self::subscribe_tracked), and also hands every overflow-dropped
+    /// message to `sink` so the subscriber can recover state it never received.
+    pub fn subscribe_with_overflow(
+        &self,
+        filter: impl Into<String>,
+        cap: usize,
+        sink: Arc<dyn OverflowSink>,
+    ) -> (mpsc::Receiver<BusMessage>, Arc<AtomicU64>) {
+        self.subscribe_inner(filter.into(), cap, Some(sink))
+    }
+
+    fn subscribe_inner(
+        &self,
+        filter: String,
+        cap: usize,
+        overflow: Option<Arc<dyn OverflowSink>>,
+    ) -> (mpsc::Receiver<BusMessage>, Arc<AtomicU64>) {
         let (tx, rx) = mpsc::channel(cap.max(1));
         let dropped = Arc::new(AtomicU64::new(0));
         let mut guard = self.subscribers.write().unwrap_or_else(|e| e.into_inner());
         guard.retain(|sub| !sub.tx.is_closed());
         guard.push(SubscriberEntry {
-            filter: filter.into(),
+            filter,
             tx,
             dropped: Arc::clone(&dropped),
+            overflow,
         });
         (rx, dropped)
     }
@@ -103,9 +142,19 @@ impl MipsBus {
                         topic: Arc::clone(t),
                         payload: payload.clone(),
                     };
+                    let sink = sub.overflow.as_deref();
                     match sub.tx.try_send(msg) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(_)) => {
+                        Ok(()) => {
+                            // Retire an older dropped value only after this newer value is
+                            // definitely queued for the consumer.
+                            if let Some(s) = sink.filter(|s| s.wants_delivered()) {
+                                s.on_delivered(topic, &payload);
+                            }
+                        }
+                        Err(mpsc::error::TrySendError::Full(dropped_msg)) => {
+                            if let Some(s) = sink {
+                                s.on_drop(&dropped_msg);
+                            }
                             let total = self.dropped_messages.fetch_add(1, Ordering::Relaxed) + 1;
                             let sub_total = sub.dropped.fetch_add(1, Ordering::Relaxed) + 1;
                             self.drops_since_warn.fetch_add(1, Ordering::Relaxed);
@@ -114,11 +163,18 @@ impl MipsBus {
                             if now_ms.saturating_sub(last_ms) >= DROP_WARN_INTERVAL_MS
                                 && self
                                     .last_drop_warn_ms
-                                    .compare_exchange(last_ms, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                                    .compare_exchange(
+                                        last_ms,
+                                        now_ms,
+                                        Ordering::Relaxed,
+                                        Ordering::Relaxed,
+                                    )
                                     .is_ok()
                             {
-                                let dropped_in_window = self.drops_since_warn.swap(0, Ordering::Relaxed);
-                                drop_warn = Some((sub.filter.clone(), sub_total, total, dropped_in_window));
+                                let dropped_in_window =
+                                    self.drops_since_warn.swap(0, Ordering::Relaxed);
+                                drop_warn =
+                                    Some((sub.filter.clone(), sub_total, total, dropped_in_window));
                             }
                         }
                         Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -153,10 +209,7 @@ impl MipsBus {
     }
 
     /// Register a request/reply handler for an exact topic (`local/<svc>/<method>`).
-    pub fn register_rpc(
-        &self,
-        topic: impl Into<String>,
-    ) -> mpsc::Receiver<RpcRequest> {
+    pub fn register_rpc(&self, topic: impl Into<String>) -> mpsc::Receiver<RpcRequest> {
         let (tx, rx) = mpsc::channel(128);
         let mut guard = self.rpc_handlers.write().unwrap_or_else(|e| e.into_inner());
         guard.insert(topic.into(), tx);
@@ -340,5 +393,44 @@ mod tests {
         assert!(!bus.has_subscribers("local/other/topic"));
         drop(sub);
         assert!(!bus.has_subscribers("local/appMsg/notify/iot/d1"));
+    }
+
+    #[derive(Default)]
+    struct RecordingSink {
+        dropped: std::sync::Mutex<Vec<Vec<u8>>>,
+        delivered: AtomicU64,
+    }
+
+    impl OverflowSink for RecordingSink {
+        fn on_drop(&self, msg: &BusMessage) {
+            self.dropped.lock().unwrap().push(msg.payload.to_vec());
+        }
+        fn wants_delivered(&self) -> bool {
+            !self.dropped.lock().unwrap().is_empty()
+        }
+        fn on_delivered(&self, _topic: &str, _payload: &Bytes) {
+            self.delivered.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test]
+    async fn overflow_sink_sees_every_dropped_message_and_later_deliveries() {
+        let bus = MipsBus::new();
+        let sink = Arc::new(RecordingSink::default());
+        let (mut rx, drops) = bus.subscribe_with_overflow("iot/#", 2, sink.clone());
+        for i in 0..5u32 {
+            bus.publish("iot/dev1", format!("p{i}").into_bytes());
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            *sink.dropped.lock().unwrap(),
+            vec![b"p2".to_vec(), b"p3".to_vec(), b"p4".to_vec()]
+        );
+        assert_eq!(sink.delivered.load(Ordering::Relaxed), 0);
+        assert_eq!(&rx.recv().await.unwrap().payload[..], b"p0");
+        bus.publish("iot/dev1", b"p5".to_vec());
+        // Once the sink holds drops it is told about every message offered afterwards.
+        assert!(sink.delivered.load(Ordering::Relaxed) >= 1);
+        assert_eq!(drops.load(Ordering::Relaxed), 3);
     }
 }

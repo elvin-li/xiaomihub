@@ -107,9 +107,9 @@
   <text x="604" y="382" class="mono">2048-slot dedup · EID map</text>
 
   <rect x="842" y="330" width="234" height="58" class="box"/>
-  <text x="856" y="351" class="box-title">Mesh Proxy, RDT &amp; Lifeguard</text>
+  <text x="856" y="351" class="box-title">Mesh Proxy &amp; Detection</text>
   <text x="856" y="368" class="mono">0x1828 SAR · 0x038F &amp; SIG HSL</text>
-  <text x="856" y="382" class="mono">256-SEQ · RDT · 3-state health</text>
+  <text x="856" y="382" class="mono">256-SEQ · detect · 3-state health</text>
 
   <rect x="590" y="402" width="486" height="48" class="box"/>
   <text x="606" y="423" class="box-title">Lifeguard 3-State Health &amp; Offline Keys</text>

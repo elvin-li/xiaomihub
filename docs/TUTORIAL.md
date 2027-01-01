@@ -64,7 +64,7 @@ The pre-gzipped Web Console at `http://<IP>:18088/identity` currently renders in
 | `复制脱敏诊断` | Copy Sanitized Diagnostics | Copies a key-redacted runtime summary |
 | `启用普通蓝牙广播网关` | Enable MiBeacon (`0xFE95`) Gateway | Local v2–v5 AES-CCM passive decryption (`ble_gateway`) |
 | `接入 ESPHome ESP32 蓝牙代理池` | Enable ESPHome Proxy Pool | Up to 16 ESP32 `:6053` nodes (`host[:port][,noise_psk[,name]]`) |
-| `启用 BLE Mesh 1.0 / 2.0 代理通道` | Enable BLE Mesh GATT Proxy | `0x1828` Proxy, `0x038F` & SIG HSL, `0xFE95` RDT provisioning |
+| `启用 BLE Mesh 1.0 / 2.0 代理通道` | Enable BLE Mesh GATT Proxy | `0x1828` Proxy, `0x038F` & SIG HSL, `0xFE95` unprovisioned-device detection |
 | `获取极客版本地连接码` | Fetch Geek 6-Digit Passcode | Looks up local Geek UI EC-JPAKE passcode |
 | `扫码获取蓝牙/Mesh密钥` | Start QR Key Extraction | Launches ephemeral Xiaomi Home QR login |
 
@@ -97,7 +97,7 @@ With `features.geek_ui = true`, XiaomiHub proxies `/centrallinkws/` on port `180
 ### 5. BLE Gateway, Mesh 1.0/2.0, 16 ESP32 Proxies & Lifeguard Health Monitor
 
 - **Host & Proxy Scanning**: Uses macOS CoreBluetooth (`src/ble/macos_cb.m`) or Linux raw BlueZ HCI (`src/ble/linux_hci.rs`, requires `NET_ADMIN`/`NET_RAW`) plus up to **16 ESPHome Bluetooth Proxy** nodes (`:6053` plaintext & Noise `NNpsk0`) with staggered co-TX.
-- **MiBeacon & Mesh Core**: v2–v5 `0xFE95` AES-128-CCM decryption with ARMv8 hardware acceleration (~10x speedup on ARM64), 2048-slot pre-decrypt dedup, EID mapping, Xiaomi `0x038F` & SIG Mesh + HSL control, `0xFE95` RDT provisioning, and `256-SEQ` block allocation.
+- **MiBeacon & Mesh Core**: v2–v5 `0xFE95` AES-128-CCM decryption with ARMv8 hardware acceleration (~10x speedup on ARM64), 2048-slot pre-decrypt dedup, EID mapping, Xiaomi `0x038F` & SIG Mesh + HSL control, `0xFE95` unprovisioned-device detection, and `256-SEQ` block allocation.
 - **Arbitration Modes (`ble.mode`)**: `auto` (default — returns `ERR_READONLY` while standby to prevent dual-controller collisions), `central_slave`, or `parallel`.
 - **Phase-2 Lifeguard 3-State Mesh Health Monitor (`src/ble/mesh_health.rs`)**:
   - Classifies power sources (`Mains`, `Battery`, `Sleepy`, `EventOnly`, `Unknown` — battery/sleepy/event-only stay passive-only so probes never drain batteries).
@@ -193,7 +193,7 @@ Native Rust **无需**任何 `armv7_image.tar` 或 `miio_client`：
 ### 5. 蓝牙网关、Mesh 1.0/2.0、16 台 ESP32 代理与 Lifeguard 健康监测
 
 - **扫描通道**：支持 macOS CoreBluetooth（`src/ble/macos_cb.m`）、Linux 原生 BlueZ HCI（`src/ble/linux_hci.rs`，需 `NET_ADMIN`/`NET_RAW`）及最多 **16 台 ESPHome `:6053` 蓝牙代理节点**（明文与 Noise `NNpsk0`，错峰协同发包）。
-- **MiBeacon 与 Mesh 协议**：v2–v5 `0xFE95` AES-128-CCM 解密（ARMv8 硬件加速约 10 倍提速）、2048 槽预解密去重、EID 映射、Xiaomi `0x038F` 与 SIG Mesh + HSL 控制、`0xFE95` RDT 配网、`256-SEQ` 块预留。
+- **MiBeacon 与 Mesh 协议**：v2–v5 `0xFE95` AES-128-CCM 解密（ARMv8 硬件加速约 10 倍提速）、2048 槽预解密去重、EID 映射、Xiaomi `0x038F` 与 SIG Mesh + HSL 控制、`0xFE95` 未配网设备检测、`256-SEQ` 块预留。
 - **仲裁模式（`ble.mode`）**：`auto`（默认，备机态返回 `ERR_READONLY` 防双控冲突）、`central_slave`、`parallel`。
 - **Phase-2 Lifeguard 三态健康监测（`src/ble/mesh_health.rs`）**：
   - 严格供电分类（`Mains`、`Battery`、`Sleepy`、`EventOnly`、`Unknown` —— 电池/休眠/事件设备仅被动监听不主动探测）；

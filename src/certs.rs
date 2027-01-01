@@ -83,12 +83,100 @@ pub fn verify_peer_cert_uid_strict(cert_cn: &str, expected_uid: &str) -> bool {
     !cert_uid.is_empty() && !tail.is_empty() && cert_uid == exp
 }
 
+/// Strict mTLS peer identity check binding the leaf certificate CN (`mips.<uid>.<sha1(did)>.<type>`)
+/// to both `expected_uid` and the MQTT `CONNECT` `claimed_did`. Fails closed on empty or malformed inputs.
+pub fn verify_peer_cert_did_strict(cert_cn: &str, expected_uid: &str, claimed_did: &str) -> bool {
+    let exp_uid = expected_uid.trim();
+    let did = claimed_did.trim();
+    if exp_uid.is_empty() || did.is_empty() {
+        return false;
+    }
+    let mut parts = cert_cn.trim().split('.');
+    let Some(prefix) = parts.next() else {
+        return false;
+    };
+    let Some(cert_uid) = parts.next() else {
+        return false;
+    };
+    let Some(cert_did_hash) = parts.next() else {
+        return false;
+    };
+    let Some(cert_type) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some()
+        || prefix != "mips"
+        || cert_uid != exp_uid
+        || cert_type.is_empty()
+        || !cert_type
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return false;
+    }
+    let mut hasher = Sha1::new();
+    hasher.update(did.as_bytes());
+    let expected_hash = hex::encode(hasher.finalize());
+    cert_did_hash.eq_ignore_ascii_case(&expected_hash)
+}
+
 /// Format Xiaomi central mTLS certificate Common Name (`mips.<uid>.<sha1(did)>.<device_type>`).
 pub fn compute_cert_cn(uid: &str, did: &str, device_type: u32) -> String {
     let mut hasher = Sha1::new();
     hasher.update(did.trim().as_bytes());
     let did_hash = hex::encode(hasher.finalize());
     format!("mips.{}.{did_hash}.{device_type}", uid.trim())
+}
+
+#[cfg(test)]
+pub(crate) fn issue_device_cert_from_ca_dir(
+    ca_dir: &Path,
+    out_dir: &Path,
+    uid: &str,
+    did: &str,
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let ca_pem = std::fs::read(ca_dir.join("ca.crt"))?;
+    let ca_key_pem = std::fs::read_to_string(ca_dir.join("ca.key"))?;
+    let ca_key = KeyPair::from_pem(&ca_key_pem)?;
+    let now = std::time::SystemTime::now();
+    let not_before = now
+        .checked_sub(std::time::Duration::from_secs(86_400))
+        .unwrap_or(now);
+    let ca_not_after = now + std::time::Duration::from_secs(10 * 365 * 86_400);
+    let dev_not_after = now + std::time::Duration::from_secs(3 * 365 * 86_400);
+
+    let mut ca_params = CertificateParams::default();
+    ca_params.not_before = not_before.into();
+    ca_params.not_after = ca_not_after.into();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let mut ca_dn = RcgenDn::new();
+    ca_dn.push(DnType::CommonName, "XiaomiHub-Central-CA");
+    ca_params.distinguished_name = ca_dn;
+    let ca_cert = ca_params.self_signed(&ca_key)?;
+
+    let cn = compute_cert_cn(uid, did, 14);
+    let dev_key = KeyPair::generate()?;
+    let mut dev_params = CertificateParams::new(vec![cn.clone(), "localhost".into()])?;
+    dev_params.not_before = not_before.into();
+    dev_params.not_after = dev_not_after.into();
+    dev_params.is_ca = IsCa::ExplicitNoCa;
+    dev_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    dev_params.extended_key_usages = vec![
+        ExtendedKeyUsagePurpose::ServerAuth,
+        ExtendedKeyUsagePurpose::ClientAuth,
+    ];
+    let mut dev_dn = RcgenDn::new();
+    dev_dn.push(DnType::CommonName, cn);
+    dev_params.distinguished_name = dev_dn;
+    let dev_cert = dev_params.signed_by(&dev_key, &ca_cert, &ca_key)?;
+
+    let dev_pem = dev_cert.pem().into_bytes();
+    let dev_key_pem = dev_key.serialize_pem().into_bytes();
+    atomic_write_bytes(&out_dir.join("device.key"), &dev_key_pem, 0o600)?;
+    atomic_write_bytes(&out_dir.join("ca.crt"), &ca_pem, 0o644)?;
+    atomic_write_bytes(&out_dir.join("device.crt"), &dev_pem, 0o644)?;
+    Ok((ca_pem, dev_pem, dev_key_pem))
 }
 
 /// Prefer existing Xiaomi-provisioned certificates under `<data_dir>/local/central_service`,
@@ -732,6 +820,15 @@ mod tests {
         assert!(!verify_peer_cert_uid_strict("mips.1000000001.deadbeef.14", ""));
         assert!(!verify_peer_cert_uid_strict("", ""));
         assert!(verify_peer_cert_uid_strict("mips.1000000001.deadbeef.14", "1000000001"));
+
+        let cn_a = compute_cert_cn("1000000001", "987654321", 14);
+        assert!(verify_peer_cert_did_strict(&cn_a, "1000000001", "987654321"));
+        assert!(!verify_peer_cert_did_strict(&cn_a, "1000000001", "111111111"));
+        assert!(!verify_peer_cert_did_strict(&cn_a, "9999999999", "987654321"));
+        assert!(!verify_peer_cert_did_strict(&cn_a, "", "987654321"));
+        assert!(!verify_peer_cert_did_strict(&cn_a, "1000000001", ""));
+        assert!(!verify_peer_cert_did_strict("legacy-cn", "1000000001", "987654321"));
+        assert!(!verify_peer_cert_did_strict("mips.1000000001.deadbeef.14.extra", "1000000001", "987654321"));
     }
 
     #[test]

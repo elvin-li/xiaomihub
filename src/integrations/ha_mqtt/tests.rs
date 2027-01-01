@@ -33,7 +33,8 @@ async fn ha_mqtt_discovery_publish_and_inbound_mesh_set() {
         let mut tmp = [0u8; 4096];
         let mut sent_cmd = false;
         for _ in 0..10 {
-            let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(2), s.read(&mut tmp)).await else {
+            let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(2), s.read(&mut tmp)).await
+            else {
                 break;
             };
             if n == 0 {
@@ -64,7 +65,13 @@ async fn ha_mqtt_discovery_publish_and_inbound_mesh_set() {
                             .write()
                             .unwrap()
                             .push((topic, String::from_utf8_lossy(&payload).into_owned()));
-                        if !sent_cmd && seen_c.read().unwrap().iter().any(|(t, _)| t.ends_with("/config")) {
+                        if !sent_cmd
+                            && seen_c
+                                .read()
+                                .unwrap()
+                                .iter()
+                                .any(|(t, _)| t.ends_with("/config"))
+                        {
                             sent_cmd = true;
                             s.write_all(
                                 &encode_mqtt_publish_ex(&cmd_topic, b"ON", 0, None, false).unwrap(),
@@ -109,7 +116,13 @@ async fn ha_mqtt_discovery_publish_and_inbound_mesh_set() {
         .unwrap()
         .unwrap();
     match env.op {
-        MeshOp::Set { did, siid, piid, value, .. } => {
+        MeshOp::Set {
+            did,
+            siid,
+            piid,
+            value,
+            ..
+        } => {
             assert_eq!(did, "mesh.dev.1");
             assert_eq!((siid, piid), (2, 1));
             assert_eq!(value, Value::Bool(true));
@@ -129,9 +142,21 @@ async fn ha_mqtt_discovery_publish_and_inbound_mesh_set() {
 
     assert!(ha_stats.connected.load(Ordering::Relaxed));
     assert_eq!(ha_stats.commands_rx.load(Ordering::Relaxed), 1);
-    assert!(seen_topics.read().unwrap().iter().any(|(t, v)| t.ends_with("/availability") && v == "online"));
-    assert!(seen_topics.read().unwrap().iter().any(|(t, _)| t.contains("/switch/")));
-    assert!(seen_topics.read().unwrap().iter().any(|(t, v)| t.ends_with("/state") && v.contains("p_2_1")));
+    assert!(seen_topics
+        .read()
+        .unwrap()
+        .iter()
+        .any(|(t, v)| t.ends_with("/availability") && v == "online"));
+    assert!(seen_topics
+        .read()
+        .unwrap()
+        .iter()
+        .any(|(t, _)| t.contains("/switch/")));
+    assert!(seen_topics
+        .read()
+        .unwrap()
+        .iter()
+        .any(|(t, v)| t.ends_with("/state") && v.contains("p_2_1")));
 
     tok.cancel();
     let _ = h.await;
@@ -143,19 +168,82 @@ async fn ha_mqtt_discovery_publish_and_inbound_mesh_set() {
 fn ha_mqtt_telemetry_gate_suppresses_ble_jitter_and_passes_discrete_states() {
     let mut gate = mesh_core::telemetry::TelemetryGate::new(64, 60.0);
     // First reading always emits
-    assert!(should_publish_ha_telemetry(&mut gate, "blt.3.ht", 90, 1, &json!(23.4), 0.0));
+    assert!(should_publish_ha_telemetry(
+        &mut gate,
+        "blt.3.ht",
+        90,
+        1,
+        &json!(23.4),
+        0.0
+    ));
     // 0.1 C jitter within 60s suppressed
-    assert!(!should_publish_ha_telemetry(&mut gate, "blt.3.ht", 90, 1, &json!(23.5), 12.0));
+    assert!(!should_publish_ha_telemetry(
+        &mut gate,
+        "blt.3.ht",
+        90,
+        1,
+        &json!(23.5),
+        12.0
+    ));
     // >= 0.15 C change emits immediately
-    assert!(should_publish_ha_telemetry(&mut gate, "blt.3.ht", 90, 1, &json!(23.6), 20.0));
+    assert!(should_publish_ha_telemetry(
+        &mut gate,
+        "blt.3.ht",
+        90,
+        1,
+        &json!(23.6),
+        20.0
+    ));
     // RSSI 2 dBm jitter suppressed; 4 dBm shift emits
-    assert!(should_publish_ha_telemetry(&mut gate, "blt.3.ht", 90, 11, &json!(-65), 1.0));
-    assert!(!should_publish_ha_telemetry(&mut gate, "blt.3.ht", 90, 11, &json!(-67), 8.0));
-    assert!(should_publish_ha_telemetry(&mut gate, "blt.3.ht", 90, 11, &json!(-70), 15.0));
+    assert!(should_publish_ha_telemetry(
+        &mut gate,
+        "blt.3.ht",
+        90,
+        11,
+        &json!(-65),
+        1.0
+    ));
+    assert!(!should_publish_ha_telemetry(
+        &mut gate,
+        "blt.3.ht",
+        90,
+        11,
+        &json!(-67),
+        8.0
+    ));
+    assert!(should_publish_ha_telemetry(
+        &mut gate,
+        "blt.3.ht",
+        90,
+        11,
+        &json!(-70),
+        15.0
+    ));
     // Discrete binary / Mesh switch states never suppressed
-    assert!(should_publish_ha_telemetry(&mut gate, "blt.3.door", 90, 5, &json!(true), 2.0));
-    assert!(should_publish_ha_telemetry(&mut gate, "blt.3.door", 90, 5, &json!(true), 3.0));
-    assert!(should_publish_ha_telemetry(&mut gate, "mesh.lamp", 2, 1, &json!(true), 4.0));
+    assert!(should_publish_ha_telemetry(
+        &mut gate,
+        "blt.3.door",
+        90,
+        5,
+        &json!(true),
+        2.0
+    ));
+    assert!(should_publish_ha_telemetry(
+        &mut gate,
+        "blt.3.door",
+        90,
+        5,
+        &json!(true),
+        3.0
+    ));
+    assert!(should_publish_ha_telemetry(
+        &mut gate,
+        "mesh.lamp",
+        2,
+        1,
+        &json!(true),
+        4.0
+    ));
 }
 
 #[test]
@@ -189,14 +277,28 @@ fn ha_mqtt_discovery_republishes_on_metadata_change() {
         })
         .unwrap();
 
-    let first = collect_discovery_updates(&settings, &store, &empty_obs, &mut hashes, &mut by_did, &mut by_node);
+    let first = collect_discovery_updates(
+        &settings,
+        &store,
+        &empty_obs,
+        &mut hashes,
+        &mut by_did,
+        &mut by_node,
+    );
     assert_eq!(first.len(), 1);
     let p1 = String::from_utf8_lossy(&first[0].1);
     assert!(p1.contains("Old Name"));
     assert!(p1.contains("yeelink.light.old"));
 
     // Unchanged metadata must not re-publish
-    let second = collect_discovery_updates(&settings, &store, &empty_obs, &mut hashes, &mut by_did, &mut by_node);
+    let second = collect_discovery_updates(
+        &settings,
+        &store,
+        &empty_obs,
+        &mut hashes,
+        &mut by_did,
+        &mut by_node,
+    );
     assert!(second.is_empty());
 
     // Updated name/model must re-publish retained discovery with new metadata
@@ -211,7 +313,14 @@ fn ha_mqtt_discovery_republishes_on_metadata_change() {
             ..Default::default()
         })
         .unwrap();
-    let third = collect_discovery_updates(&settings, &store, &empty_obs, &mut hashes, &mut by_did, &mut by_node);
+    let third = collect_discovery_updates(
+        &settings,
+        &store,
+        &empty_obs,
+        &mut hashes,
+        &mut by_did,
+        &mut by_node,
+    );
     assert_eq!(third.len(), 1);
     let p3 = String::from_utf8_lossy(&third[0].1);
     assert!(p3.contains("New Name"));
@@ -242,8 +351,12 @@ fn ha_mqtt_capability_driven_ble_and_mesh_discovery() {
     };
     let door_msgs = build_discovery_messages(&settings, &door_dev, None);
     assert_eq!(door_msgs.len(), 3);
-    assert!(door_msgs.iter().any(|(t, _)| t.ends_with("/opening/config")));
-    assert!(!door_msgs.iter().any(|(t, _)| t.ends_with("/temperature/config")));
+    assert!(door_msgs
+        .iter()
+        .any(|(t, _)| t.ends_with("/opening/config")));
+    assert!(!door_msgs
+        .iter()
+        .any(|(t, _)| t.ends_with("/temperature/config")));
 
     // Mesh dimmer dynamically emits brightness & color_temp once observed
     let mesh_dev = HaDeviceMeta {
@@ -254,11 +367,19 @@ fn ha_mqtt_capability_driven_ble_and_mesh_discovery() {
         proto: "mesh",
         state_topic: "xiaomihub/mesh/xh_2/state".into(),
     };
-    let obs = vec!["p_2_1".to_string(), "p_2_2".to_string(), "p_2_3".to_string()];
+    let obs = vec![
+        "p_2_1".to_string(),
+        "p_2_2".to_string(),
+        "p_2_3".to_string(),
+    ];
     let mesh_msgs = build_discovery_messages(&settings, &mesh_dev, Some(&obs));
     assert_eq!(mesh_msgs.len(), 3);
-    assert!(mesh_msgs.iter().any(|(t, _)| t.ends_with("/brightness/config")));
-    assert!(mesh_msgs.iter().any(|(t, _)| t.ends_with("/color_temp/config")));
+    assert!(mesh_msgs
+        .iter()
+        .any(|(t, _)| t.ends_with("/brightness/config")));
+    assert!(mesh_msgs
+        .iter()
+        .any(|(t, _)| t.ends_with("/color_temp/config")));
 
     // BLE HT+button sensor (linp.sensor_ht.ks2bb) dynamically unlocks Action sensor on p_90_10
     let ks2bb_dev = HaDeviceMeta {
@@ -271,11 +392,15 @@ fn ha_mqtt_capability_driven_ble_and_mesh_discovery() {
     };
     let ks2bb_base = build_discovery_messages(&settings, &ks2bb_dev, None);
     assert_eq!(ks2bb_base.len(), 4);
-    assert!(!ks2bb_base.iter().any(|(t, _)| t.ends_with("/action/config")));
+    assert!(!ks2bb_base
+        .iter()
+        .any(|(t, _)| t.ends_with("/action/config")));
     let ks2bb_obs = vec!["p_90_10".to_string()];
     let ks2bb_with_btn = build_discovery_messages(&settings, &ks2bb_dev, Some(&ks2bb_obs));
     assert_eq!(ks2bb_with_btn.len(), 5);
-    assert!(ks2bb_with_btn.iter().any(|(t, _)| t.ends_with("/action/config")));
+    assert!(ks2bb_with_btn
+        .iter()
+        .any(|(t, _)| t.ends_with("/action/config")));
 }
 
 #[test]
@@ -330,14 +455,23 @@ fn wave5_ha_lag_action_and_retained_state_resync() {
 
     let drops = AtomicU64::new(0);
     let mut last = 0u64;
-    assert_eq!(evaluate_ha_iot_lag(&drops, &mut last), (HaLagAction::None, 0));
+    assert_eq!(
+        evaluate_ha_iot_lag(&drops, &mut last),
+        (HaLagAction::None, 0)
+    );
 
     drops.store(12, Ordering::Relaxed);
-    assert_eq!(evaluate_ha_iot_lag(&drops, &mut last), (HaLagAction::Resync, 12));
+    assert_eq!(
+        evaluate_ha_iot_lag(&drops, &mut last),
+        (HaLagAction::Resync, 12)
+    );
     assert_eq!(last, 12);
 
     drops.fetch_add(4096, Ordering::Relaxed);
-    assert_eq!(evaluate_ha_iot_lag(&drops, &mut last), (HaLagAction::Reconnect, 4096));
+    assert_eq!(
+        evaluate_ha_iot_lag(&drops, &mut last),
+        (HaLagAction::Reconnect, 4096)
+    );
 
     let mut by_did = HashMap::new();
     by_did.insert(
@@ -359,7 +493,51 @@ fn wave5_ha_lag_action_and_retained_state_resync() {
     let resync = collect_retained_state_resync(&by_did, &cache, "xiaomihub");
     assert_eq!(resync.len(), 1);
     assert_eq!(resync[0].0, "xiaomihub/mesh/xh_1/state");
-    assert_eq!(serde_json::from_slice::<Value>(&resync[0].1).unwrap()["p_2_1"], true);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&resync[0].1).unwrap()["p_2_1"],
+        true
+    );
+}
+
+#[test]
+fn overflow_recovery_merges_values_that_never_entered_ha_queue() {
+    let stats = HaMqttStats::new();
+    let recovery = HaOverflowRecovery::new(Arc::clone(&stats));
+    let dropped = BusMessage {
+        topic: Arc::from("local/appMsg/notify/iot/mesh.1"),
+        payload: bytes::Bytes::from_static(br#"{"did":"mesh.1","siid":2,"piid":1,"value":true}"#),
+    };
+    recovery.on_drop(&dropped);
+
+    let mut cache: HashMap<String, Map<String, Value>> = HashMap::new();
+    assert_eq!(recovery.merge_into(&mut cache), 1);
+    assert_eq!(cache["mesh.1"]["p_2_1"], Value::Bool(true));
+    assert_eq!(stats.events_dropped.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn newer_queued_value_retires_older_overflow_and_events_are_counted() {
+    let stats = HaMqttStats::new();
+    let recovery = HaOverflowRecovery::new(Arc::clone(&stats));
+    let old = BusMessage {
+        topic: Arc::from("local/appMsg/notify/iot/mesh.1"),
+        payload: bytes::Bytes::from_static(br#"{"did":"mesh.1","siid":2,"piid":1,"value":false}"#),
+    };
+    recovery.on_drop(&old);
+    recovery.on_delivered(
+        "local/appMsg/notify/iot/mesh.1",
+        &bytes::Bytes::from_static(br#"{"did":"mesh.1","siid":2,"piid":1,"value":true}"#),
+    );
+    let mut cache = HashMap::new();
+    assert_eq!(recovery.merge_into(&mut cache), 0);
+
+    recovery.on_drop(&BusMessage {
+        topic: Arc::from("local/appMsg/notify/iot/button.1"),
+        payload: bytes::Bytes::from_static(
+            br#"{"did":"button.1","siid":2,"eiid":1,"value":"single"}"#,
+        ),
+    });
+    assert_eq!(stats.events_dropped.load(Ordering::Relaxed), 1);
 }
 
 #[test]

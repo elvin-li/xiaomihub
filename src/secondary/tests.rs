@@ -163,3 +163,407 @@ fn filesync_retains_txn_journal_when_rollback_fails() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn secondary_waits_for_suback_before_ready_and_rejects_failed_suback() {
+    use crate::certs::{build_mtls_server_config, load_or_generate_central_certs};
+    use tokio::io::AsyncWriteExt;
+    use tokio_rustls::TlsAcceptor;
+
+    let root = std::env::temp_dir().join(format!("xh_sec_suback_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let id_dir = root.join("identity");
+    let (ca_pem, srv_crt, srv_key) =
+        load_or_generate_central_certs(&root, &id_dir, "1000000001", "123456789").unwrap();
+    let srv_cfg = build_mtls_server_config(&ca_pem, &srv_crt, &srv_key).unwrap();
+    let acceptor = TlsAcceptor::from(srv_cfg);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let srv_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let mut rx = Vec::new();
+        let mut buf = [0u8; 2048];
+        loop {
+            let n = tls.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            rx.extend_from_slice(&buf[..n]);
+            if let Some((MqttPacket::Connect { .. }, used)) = decode_mqtt_packet(&rx).unwrap() {
+                rx.drain(..used);
+                break;
+            }
+        }
+        let connack = encode_mqtt_packet(&MqttPacket::ConnAck { code: 0 }).unwrap();
+        tls.write_all(&connack).await.unwrap();
+        let (pid, count) = loop {
+            if let Some((pkt, used)) = decode_mqtt_packet(&rx).unwrap() {
+                rx.drain(..used);
+                match pkt {
+                    MqttPacket::Subscribe { packet_id, filters } => break (packet_id, filters.len()),
+                    MqttPacket::Publish { topic, .. } => {
+                        panic!("secondary published {topic} before receiving SUBACK");
+                    }
+                    _ => {}
+                }
+            }
+            let n = tls.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            rx.extend_from_slice(&buf[..n]);
+        };
+        assert_eq!(pid, 1);
+        let mut codes = vec![0u8; count];
+        *codes.last_mut().unwrap() = 0x80;
+        let suback = encode_mqtt_packet(&MqttPacket::SubAck { packet_id: pid, codes }).unwrap();
+        tls.write_all(&suback).await.unwrap();
+        let _ = tls.shutdown().await;
+    });
+
+    let cli_cfg = build_mtls_client_config_with_cn(
+        &ca_pem,
+        &srv_crt,
+        &srv_key,
+        &compute_cert_cn("1000000001", "123456789", 14),
+    )
+    .unwrap();
+    let connector = TlsConnector::from(cli_cfg);
+    let bus = Arc::new(MipsBus::new());
+    let props = Arc::new(PropertyStore::new(root.join("persist.json"), &[]));
+    let store = Arc::new(HubStore::open(&root).unwrap());
+    let role_state = Arc::new(HubRoleState::new(ROLE_UNKNOWN));
+
+    let res = connect_and_sync_once(
+        "127.0.0.1",
+        port,
+        0,
+        &[],
+        "987654321",
+        "123456789",
+        "192.0.0",
+        &connector,
+        &root,
+        &bus,
+        &props,
+        &store,
+        &role_state,
+        CancellationToken::new(),
+    )
+    .await;
+
+    assert!(res.is_err(), "failed SUBACK must reject session");
+    assert!(!role_state.connected_to_primary.load(Ordering::Relaxed));
+    assert_ne!(role_state.get(), ROLE_SECONDARY);
+    srv_task.await.unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn filesync_rejects_symlinked_ancestors_without_escaping_data_dir() {
+    let root = std::env::temp_dir().join(format!("xh_fs_sym_anc_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let data_dir = root.join("data");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let store = HubStore::open(&data_dir).unwrap();
+
+    // Symlink an intermediate ancestor (`share/custom/automation` -> outside).
+    let custom_dir = data_dir.join("share/custom");
+    std::fs::create_dir_all(&custom_dir).unwrap();
+    std::os::unix::fs::symlink(&outside, custom_dir.join("automation")).unwrap();
+
+    let rule_raw = br#"{"id":"g1","nodes":[]}"#;
+    let sha = hex::encode(Sha256::digest(rule_raw));
+    let b64 = base64::engine::general_purpose::STANDARD.encode(rule_raw);
+    let payload = serde_json::to_vec(&json!({
+        "version": 2,
+        "ok": true,
+        "complete": true,
+        "config_complete": true,
+        "config": {"k": "v"},
+        "dirs": {
+            "cloudGraphs": {"status": "complete", "count": 1},
+            "autoLocal": {"status": "not_provided", "count": 0}
+        },
+        "files": [{
+            "dir": "cloudGraphs",
+            "name": "escape.json",
+            "sha256": sha,
+            "data_b64": b64
+        }]
+    }))
+    .unwrap();
+
+    let err = apply_filesync_payload(&store, &payload, None).unwrap_err();
+    assert!(
+        err.to_string().contains("symlink"),
+        "expected symlink rejection, got: {err}"
+    );
+    assert!(
+        !outside.join("cloudGraphs").exists(),
+        "fileSync must never create directories or write files outside data_dir via symlinked ancestor"
+    );
+    assert!(store.hot_get("config", "k").unwrap().is_none());
+
+    // Also verify symlinked `local/filesync` ancestor is rejected by recover_filesync_txn.
+    std::fs::remove_file(custom_dir.join("automation")).unwrap();
+    let local_dir = data_dir.join("local");
+    std::fs::create_dir_all(&local_dir).unwrap();
+    std::os::unix::fs::symlink(&outside, local_dir.join("filesync")).unwrap();
+    assert!(recover_filesync_txn(&store).is_err());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn build_primary_candidates_prefers_configured_primary_over_spoofed_high_priority_peer() {
+    use crate::mdns::DiscoveredPeer;
+    use std::net::Ipv4Addr;
+
+    let mid = compute_mid("1000000001", "2000000001");
+    let peers = PeerDiscoveryStore::new();
+    let spoof_ip = Ipv4Addr::new(198, 51, 100, 99);
+    let real_ip = Ipv4Addr::new(198, 51, 100, 10);
+
+    // Spoofed unauthenticated peer claims max priority [255, 255, 255].
+    peers.upsert_beacon(
+        "udp:999999@198.51.100.99".into(),
+        DiscoveredPeer {
+            instance: "spoof".into(),
+            host: spoof_ip.to_string(),
+            ip: spoof_ip,
+            port: 18883,
+            profile: CentralProfile {
+                ver: 1,
+                online: 1,
+                did: 999999,
+                mid,
+                priority: [255, 255, 255],
+                role: ROLE_PRIMARY,
+                ..Default::default()
+            },
+            last_seen: Instant::now(),
+        },
+    );
+
+    // Even when the real Primary is only configured via production_host (not yet in mDNS),
+    // it must be tried BEFORE the unverified spoofed peer, while keeping the spoofed peer as fallback.
+    let cands = build_primary_candidates(
+        &peers,
+        &mid,
+        222222,
+        Ipv4Addr::new(198, 51, 100, 20),
+        &real_ip.to_string(),
+        "111111",
+        18883,
+    );
+    assert_eq!(cands.len(), 2);
+    assert_eq!(cands[0].ip, real_ip.to_string());
+    assert_eq!(cands[0].did, "111111");
+    assert_eq!(cands[1].ip, spoof_ip.to_string());
+    assert_eq!(cands[1].did, "999999");
+
+    // When the real Primary IS discovered in mDNS with matching DID, it stays first and deduped.
+    peers.upsert(
+        "real@198.51.100.10".into(),
+        DiscoveredPeer {
+            instance: "real".into(),
+            host: real_ip.to_string(),
+            ip: real_ip,
+            port: 18883,
+            profile: CentralProfile {
+                ver: 1,
+                online: 1,
+                did: 111111,
+                mid,
+                priority: [192, 0, 0],
+                role: ROLE_PRIMARY,
+                ..Default::default()
+            },
+            last_seen: Instant::now(),
+        },
+    );
+    let cands2 = build_primary_candidates(
+        &peers,
+        &mid,
+        222222,
+        Ipv4Addr::new(198, 51, 100, 20),
+        &real_ip.to_string(),
+        "111111",
+        18883,
+    );
+    assert_eq!(cands2.len(), 2);
+    assert_eq!(cands2[0].ip, real_ip.to_string());
+    assert_eq!(cands2[0].did, "111111");
+    assert_eq!(cands2[1].ip, spoof_ip.to_string());
+}
+
+#[tokio::test]
+async fn spoofed_high_priority_peer_does_not_cause_split_brain_or_block_real_primary() {
+    use crate::certs::{
+        build_mtls_server_config, issue_device_cert_from_ca_dir, load_or_generate_central_certs,
+    };
+    use crate::mdns::DiscoveredPeer;
+    use std::net::Ipv4Addr;
+    use tokio::io::AsyncWriteExt;
+    use tokio_rustls::TlsAcceptor;
+
+    let root = std::env::temp_dir().join(format!("xh_sec_poison_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let p_dir = root.join("primary");
+    let s_dir = root.join("secondary");
+    let p_id = p_dir.join("identity");
+    let s_id = s_dir.join("identity");
+    std::fs::create_dir_all(&p_id).unwrap();
+    std::fs::create_dir_all(&s_id).unwrap();
+
+    let uid = "1000000001";
+    let homeid = "2000000001";
+    let p_did = "111111111";
+    let s_did = "222222222";
+    let (ca_pem, p_crt, p_key) = load_or_generate_central_certs(&p_dir, &p_id, uid, p_did).unwrap();
+    let _ = issue_device_cert_from_ca_dir(
+        &p_id.join("central_service"),
+        &s_id.join("central_service"),
+        uid,
+        s_did,
+    )
+    .unwrap();
+
+    let srv_cfg = build_mtls_server_config(&ca_pem, &p_crt, &p_key).unwrap();
+    let acceptor = TlsAcceptor::from(srv_cfg);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let real_port = listener.local_addr().unwrap().port();
+
+    // Minimal real Primary mTLS MQTT server that accepts CONNECT + SUBSCRIBE.
+    let srv_cancel = CancellationToken::new();
+    let srv_cancel_c = srv_cancel.clone();
+    let srv_task = tokio::spawn(async move {
+        tokio::select! {
+            _ = srv_cancel_c.cancelled() => {}
+            Ok((tcp, _)) = listener.accept() => {
+                if let Ok(mut tls) = acceptor.accept(tcp).await {
+                    let mut rx = Vec::new();
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        tokio::select! {
+                            _ = srv_cancel_c.cancelled() => break,
+                            res = tls.read(&mut buf) => {
+                                let Ok(n) = res else { break };
+                                if n == 0 { break; }
+                                rx.extend_from_slice(&buf[..n]);
+                                while let Ok(Some((pkt, used))) = decode_mqtt_packet(&rx) {
+                                    rx.drain(..used);
+                                    match pkt {
+                                        MqttPacket::Connect { .. } => {
+                                            let ack = encode_mqtt_packet(&MqttPacket::ConnAck { code: 0 }).unwrap();
+                                            let _ = tls.write_all(&ack).await;
+                                        }
+                                        MqttPacket::Subscribe { packet_id, filters } => {
+                                            let ack = encode_mqtt_packet(&MqttPacket::SubAck {
+                                                packet_id,
+                                                codes: vec![0; filters.len()],
+                                            }).unwrap();
+                                            let _ = tls.write_all(&ack).await;
+                                        }
+                                        MqttPacket::PingReq => {
+                                            let resp = encode_mqtt_packet(&MqttPacket::PingResp).unwrap();
+                                            let _ = tls.write_all(&resp).await;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    // Inject a spoofed [255,255,255] peer pointing to an unreachable IP:port.
+    let mid = compute_mid(uid, homeid);
+    let peers = PeerDiscoveryStore::new();
+    peers.upsert_beacon(
+        "udp:999999999@198.51.100.250".into(),
+        DiscoveredPeer {
+            instance: "spoof-high-prio".into(),
+            host: "198.51.100.250".into(),
+            ip: Ipv4Addr::new(198, 51, 100, 250),
+            port: 1,
+            profile: CentralProfile {
+                ver: 1,
+                online: 1,
+                did: 999999999,
+                mid,
+                priority: [255, 255, 255],
+                role: ROLE_PRIMARY,
+                ..Default::default()
+            },
+            last_seen: Instant::now(),
+        },
+    );
+
+    let mut cfg = NativeConfig::default();
+    cfg.core.data_dir = s_dir.clone();
+    cfg.core.identity_dir = s_id.clone();
+    cfg.core.production_host = "127.0.0.1".into();
+    cfg.core.production_did = p_did.into();
+    cfg.core.production_port = real_port;
+    cfg.core.failover_timeout_secs = 2;
+    cfg.core.lan_ip = "198.51.100.20".into();
+    cfg.identity.did = s_did.into();
+    cfg.identity.uid = uid.into();
+    cfg.identity.homeid = homeid.into();
+    cfg.identity.priority = "160.0.0".into();
+    cfg.ports.central_mqtt_tls = 0;
+    cfg.ports.filesync_tls_psk = 0;
+    cfg.features.primary_failover = true;
+
+    let bus = Arc::new(MipsBus::new());
+    let props = Arc::new(PropertyStore::new(s_dir.join("persist.json"), &[]));
+    let store = Arc::new(HubStore::open(&s_dir).unwrap());
+    let role_state = Arc::new(HubRoleState::new(ROLE_UNKNOWN));
+    let cancel = CancellationToken::new();
+
+    let sec_task = tokio::spawn(run_secondary_hub(
+        Arc::new(RwLock::new(cfg)),
+        Arc::clone(&bus),
+        Arc::clone(&props),
+        Arc::clone(&store),
+        Arc::clone(&role_state),
+        Arc::clone(&peers),
+        cancel.clone(),
+    ));
+
+    let mut connected = false;
+    for _ in 0..50 {
+        if role_state.connected_to_primary.load(Ordering::Relaxed)
+            && role_state.get() == ROLE_SECONDARY
+        {
+            connected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert!(
+        connected,
+        "secondary must connect to real Primary despite spoofed [255,255,255] peer (role={})",
+        role_state.get()
+    );
+    assert_eq!(role_state.get(), ROLE_SECONDARY);
+    assert_eq!(
+        *role_state.master_did.read().unwrap(),
+        p_did,
+        "master_did should reflect authenticated real Primary"
+    );
+
+    cancel.cancel();
+    srv_cancel.cancel();
+    let _ = sec_task.await;
+    let _ = srv_task.await;
+    let _ = std::fs::remove_dir_all(&root);
+}

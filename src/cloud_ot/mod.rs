@@ -287,11 +287,51 @@ async fn run_ots_session(
     last_rpc_drops: &mut u64,
     cancel: CancellationToken,
 ) -> Result<bool> {
+    run_ots_session_port(
+        host,
+        443,
+        did,
+        psk_id,
+        psk,
+        model,
+        hw,
+        mac,
+        token,
+        lan_ip,
+        bus,
+        role_state,
+        up_rx,
+        rpc_drops,
+        last_rpc_drops,
+        cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ots_session_port(
+    host: &str,
+    port: u16,
+    did: u64,
+    psk_id: &str,
+    psk: &[u8; 16],
+    model: &str,
+    hw: &str,
+    mac: &str,
+    token: &str,
+    lan_ip: Ipv4Addr,
+    bus: &Arc<MipsBus>,
+    role_state: &Arc<HubRoleState>,
+    up_rx: &mut tokio::sync::mpsc::Receiver<crate::bus::BusMessage>,
+    rpc_drops: &std::sync::atomic::AtomicU64,
+    last_rpc_drops: &mut u64,
+    cancel: CancellationToken,
+) -> Result<bool> {
     take_rpc_drop_delta("ots_enter", rpc_drops, last_rpc_drops, true);
-    tracing::debug!(host, psk_id, "connecting ots TCP :443");
+    tracing::debug!(host, port, psk_id, "connecting ots TCP");
     let tcp = tokio::select! {
         _ = cancel.cancelled() => return Ok(false),
-        r = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((host, 443))) => r??,
+        r = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((host, port))) => r??,
     };
     let _ = tcp.set_nodelay(true);
     {
@@ -388,14 +428,11 @@ async fn run_ots_session(
                     }
                 }
                 OTS_MSG_RPC_UP | OTS_MSG_RPC_ACK => {
-                    let was_logged_in = logged_in;
-                    logged_in = true;
-                    authed_at.get_or_insert_with(tokio::time::Instant::now);
-                    rx_app_frames = rx_app_frames.saturating_add(1);
-                    role_state.cloud_connected.store(true, Ordering::Relaxed);
-                    if !was_logged_in {
-                        bus.publish("local/ot/cloudStatus", br#"{"status":"cloud_connected"}"#.to_vec());
+                    if !logged_in {
+                        tracing::warn!(mtype, pkt_seq, "ignoring OTS RPC before explicit login acknowledgement");
+                        continue;
                     }
+                    rx_app_frames = rx_app_frames.saturating_add(1);
                     if let Ok(v) = serde_json::from_slice::<Value>(&payload) {
                         if let Some(method) = v.get("method").and_then(|x| x.as_str()) {
                             let topic = format!("local/ot/rpcDown/{method}");
@@ -426,13 +463,10 @@ async fn run_ots_session(
                 }
                 OTS_MSG_KPLV | OTS_MSG_KPLV_ACK | OTS_MSG_SYNC | OTS_MSG_SYNC_ACK => {
                     tracing::trace!(mtype, pkt_seq, len = payload.len(), "ots rx kplv/sync");
-                    rx_app_frames = rx_app_frames.saturating_add(1);
-                    if !logged_in {
-                        logged_in = true;
-                        authed_at.get_or_insert_with(tokio::time::Instant::now);
-                        role_state.cloud_connected.store(true, Ordering::Relaxed);
-                        bus.publish("local/ot/cloudStatus", br#"{"status":"cloud_connected"}"#.to_vec());
-                        tracing::info!(host, did, "native ots session authenticated via sync/kplv");
+                    if logged_in {
+                        rx_app_frames = rx_app_frames.saturating_add(1);
+                    } else {
+                        tracing::warn!(mtype, pkt_seq, "ignoring OTS keepalive/sync before explicit login acknowledgement");
                     }
                 }
                 _ => {
