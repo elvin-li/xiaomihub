@@ -252,7 +252,11 @@ fn mibeacon_frame_publishes_legacy_and_spec_messages_on_the_bus() {
     pt.extend_from_slice(&[0x0C, 0x56, 0x00]);
     let objs = parse_live_mibeacon_objects_ref(&pt);
     assert_eq!(objs.len(), 2);
-    publish_mibeacon_notify(&bus, &dev, 21003, &objs, &cat);
+    let bus_props = objs
+        .iter()
+        .flat_map(|(eid, data)| super::super::mibeacon::decode_mibeacon_eid_views(*eid, data, true).bus)
+        .collect::<Vec<_>>();
+    publish_mibeacon_notify(&bus, &dev, 21003, &bus_props, &objs, &cat);
 
     let msgs = drain(&mut rx);
     let legacy: Vec<&Value> = msgs.iter().filter(|m| m.get("type").is_none()).collect();
@@ -284,7 +288,7 @@ fn nothing_is_built_without_a_subscriber() {
     let bus = MipsBus::new();
     let dev = authed("blt.3.t1", "m");
     let objs = [(0x560Cu16, &[][..])];
-    publish_mibeacon_notify(&bus, &dev, 1, &objs, &SpecCatalog::empty());
+    publish_mibeacon_notify(&bus, &dev, 1, &[], &objs, &SpecCatalog::empty());
     let mut rx = bus.subscribe("local/appMsg/notify/iot/#");
     assert!(rx.try_recv().is_err());
 }

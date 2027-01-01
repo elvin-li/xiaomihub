@@ -288,6 +288,67 @@ fn best_primary_filters_online_port_and_zero_mid() {
 }
 
 #[test]
+fn direct_best_primary_matches_full_ranking_with_duplicate_endpoints() {
+    let db = PeerDiscoveryStore::new();
+    let mid = [4u8; 8];
+    let now = Instant::now();
+    for i in 1..=64u8 {
+        let ip = Ipv4Addr::new(198, 51, 100, i);
+        db.upsert(
+            format!("mdns-{i}"),
+            DiscoveredPeer {
+                instance: format!("peer-{i}"),
+                host: "peer.example".into(),
+                ip,
+                port: 18_883,
+                profile: CentralProfile {
+                    did: u64::from(i),
+                    mid,
+                    online: 1,
+                    role: ROLE_PRIMARY,
+                    priority: [i % 8, i, 0],
+                    ..Default::default()
+                },
+                last_seen: now,
+            },
+        );
+    }
+    // A beacon for an existing endpoint must win endpoint deduplication before ranking.
+    db.upsert_beacon(
+        "beacon-duplicate".into(),
+        DiscoveredPeer {
+            instance: "peer-10-beacon".into(),
+            host: "peer.example".into(),
+            ip: Ipv4Addr::new(198, 51, 100, 10),
+            port: 18_883,
+            profile: CentralProfile {
+                did: 10_010,
+                mid,
+                online: 1,
+                role: ROLE_PRIMARY,
+                priority: [255, 0, 0],
+                ..Default::default()
+            },
+            last_seen: now,
+        },
+    );
+
+    let ranked = db.ranked_primaries_for_home(
+        &mid,
+        999_999,
+        Ipv4Addr::new(198, 51, 100, 200),
+        None,
+        None,
+    );
+    let direct = db
+        .best_primary_for_home(&mid, 999_999, Ipv4Addr::new(198, 51, 100, 200))
+        .unwrap();
+    assert_eq!(direct.profile.did, ranked[0].profile.did);
+    assert_eq!((direct.ip, direct.port), (ranked[0].ip, ranked[0].port));
+    assert_eq!(direct.profile.did, 10_010);
+}
+
+#[test]
 fn merge_mdns_service_normalizes_port_zero() {
     let db = PeerDiscoveryStore::new();
     let ip = Ipv4Addr::new(192, 168, 3, 10);
