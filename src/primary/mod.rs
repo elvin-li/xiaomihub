@@ -15,7 +15,7 @@ pub mod geek;
 use crate::bus::{topic_matches, MipsBus};
 use crate::certs::{
     build_mtls_server_config, extract_leaf_cn_der, load_or_generate_central_certs,
-    verify_peer_cert_uid,
+    verify_peer_cert_did_strict, verify_peer_cert_uid_strict,
 };
 use crate::config::NativeConfig;
 use crate::mips_wire::{pack_mips_message, unpack_mips_message};
@@ -618,8 +618,8 @@ async fn handle_primary_mqtt_peer(
         .and_then(|certs| certs.first())
         .and_then(|leaf| extract_leaf_cn_der(leaf.as_ref()))
         .unwrap_or_default();
-    if !verify_peer_cert_uid(&peer_cn, &expected_uid) {
-        tracing::warn!(cid, peer_cn = %peer_cn, expected_uid = %expected_uid, "rejecting mTLS client certificate from foreign UID");
+    if !verify_peer_cert_uid_strict(&peer_cn, &expected_uid) {
+        tracing::warn!(cid, peer_cn = %peer_cn, expected_uid = %expected_uid, "rejecting mTLS client certificate: UID mismatch or unconfigured identity.uid");
         return Ok(());
     }
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(128);
@@ -642,8 +642,16 @@ async fn handle_primary_mqtt_peer(
             } else {
                 rx_buf.drain(..used);
             }
+            if peer_did.is_empty() && !matches!(pkt, MqttPacket::Connect { .. }) {
+                tracing::warn!(cid, peer_cn = %peer_cn, "rejecting MQTT packet before authenticated CONNECT");
+                return Ok(());
+            }
             match pkt {
                 MqttPacket::Connect { client_id, keepalive, .. } => {
+                    if !peer_did.is_empty() {
+                        tracing::warn!(cid, peer_did = %peer_did, "rejecting duplicate MQTT CONNECT");
+                        return Ok(());
+                    }
                     let candidate = client_id.trim();
                     if candidate.is_empty()
                         || candidate.len() > 128
@@ -651,6 +659,16 @@ async fn handle_primary_mqtt_peer(
                         || candidate.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'/' || b == b'+' || b == b'#')
                     {
                         let _ = primary_write_timed(&mut tls, &encode_mqtt_packet(&MqttPacket::ConnAck { code: 2 })?).await;
+                        return Ok(());
+                    }
+                    if !verify_peer_cert_did_strict(&peer_cn, &expected_uid, candidate) {
+                        tracing::warn!(
+                            cid,
+                            peer_cn = %peer_cn,
+                            claimed_did = %candidate,
+                            "rejecting MQTT CONNECT whose client_id does not match mTLS certificate CN"
+                        );
+                        let _ = primary_write_timed(&mut tls, &encode_mqtt_packet(&MqttPacket::ConnAck { code: 5 })?).await;
                         return Ok(());
                     }
                     peer_did = candidate.to_string();

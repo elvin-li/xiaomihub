@@ -2,7 +2,8 @@
 #![allow(unused_imports)]
 
 use crate::ble::esphome::{
-    EsphomeGattConn, EsphomeProxyPool, AD_UUID_MESH_BEACON, AD_UUID_MESH_MESSAGE,
+    EsphomeGattConn, EsphomeProxyPool, ProxyCommandOptions, AD_UUID_MESH_BEACON,
+    AD_UUID_MESH_MESSAGE,
 };
 use crate::ble::mesh_health::{
     classify_power_source, is_wifi_override_model, HealthMonitorConfig, LifeguardObserver,
@@ -10,12 +11,14 @@ use crate::ble::mesh_health::{
 };
 use crate::ble::{BleStats, MeshSeqStore};
 use crate::bus::MipsBus;
+use crate::config::atomic_write_bytes;
 use crate::integrations::unihome_link::{LinkVal, UniHomeLinkHub};
 use crate::secondary::{HubRoleState, ROLE_PRIMARY};
 use crate::store::HubStore;
 use anyhow::{bail, Result};
 pub use mesh_core::crypto::sar_encode;
 pub use mesh_core::mesh_pdu::*;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -88,6 +91,67 @@ const MAX_MESH_CANDS: usize = 64;
 const PROXY_MAX_BACKOFF_SECS: u64 = 180;
 const IND_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const PROXY_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+const MESH_RPL_FILE_MAX: u64 = 512 * 1024;
+const MESH_RPL_VERSION: u8 = 1;
+const MESH_RPL_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedMeshRpl {
+    version: u8,
+    entries: Vec<PersistedMeshRplEntry>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedMeshRplEntry {
+    src: u16,
+    iv_index: u32,
+    seq: u32,
+}
+
+fn load_mesh_rpl(path: &std::path::Path) -> Result<Option<MeshRplSnapshot>> {
+    let Some(raw) = super::read_bounded_state(path, MESH_RPL_FILE_MAX)? else {
+        return Ok(None);
+    };
+    let saved: PersistedMeshRpl = serde_json::from_slice(&raw)
+        .map_err(|e| anyhow::anyhow!("corrupt Mesh RPL state {}: {e}", path.display()))?;
+    if saved.version != MESH_RPL_VERSION || saved.entries.len() > MAX_RPL_ENTRIES {
+        bail!("invalid Mesh RPL state {}", path.display());
+    }
+    Ok(Some(MeshRplSnapshot {
+        entries: saved
+            .entries
+            .into_iter()
+            .map(|e| MeshRplEntry {
+                src: e.src,
+                iv_index: e.iv_index,
+                seq: e.seq,
+            })
+            .collect(),
+    }))
+}
+
+fn persist_mesh_rpl(path: &std::path::Path, snapshot: &MeshRplSnapshot) -> Result<()> {
+    let saved = PersistedMeshRpl {
+        version: MESH_RPL_VERSION,
+        entries: snapshot
+            .entries
+            .iter()
+            .take(MAX_RPL_ENTRIES)
+            .map(|e| PersistedMeshRplEntry {
+                src: e.src,
+                iv_index: e.iv_index,
+                seq: e.seq,
+            })
+            .collect(),
+    };
+    let bytes = serde_json::to_vec(&saved)?;
+    if bytes.len() as u64 > MESH_RPL_FILE_MAX {
+        bail!("Mesh RPL snapshot exceeds bounded file size");
+    }
+    atomic_write_bytes(path, &bytes, 0o600)
+}
 
 type ActiveProbe = (String, Instant, u64, Option<Instant>, (u32, u32), bool);
 
@@ -107,6 +171,10 @@ impl MeshCmdEnvelope {
 
     pub fn remaining(&self) -> Duration {
         self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    fn proxy_options(&self) -> ProxyCommandOptions {
+        ProxyCommandOptions::new(Some(self.deadline), Some(Arc::clone(&self.cancelled)))
     }
 }
 
@@ -204,13 +272,26 @@ where
         .map_err(|_| anyhow::anyhow!("Mesh proxy SAR write timed out after {timeout:?}"))?
 }
 
-async fn write_sar_paced(gatt: &EsphomeGattConn, h_in: u32, chunks: &[Vec<u8>]) -> Result<usize> {
-    send_sar_chunks(chunks, |pkt| async move {
-        gatt.write_char(h_in, &pkt, false).await?;
-        tokio::time::sleep(Duration::from_millis(12)).await;
-        Ok(())
+async fn write_sar_paced_with_options(
+    gatt: &EsphomeGattConn,
+    h_in: u32,
+    chunks: &[Vec<u8>],
+    options: ProxyCommandOptions,
+) -> Result<usize> {
+    send_sar_chunks(chunks, |pkt| {
+        let options = options.clone();
+        async move {
+            gatt.write_char_with_options(h_in, &pkt, false, options)
+                .await?;
+            tokio::time::sleep(Duration::from_millis(12)).await;
+            Ok(())
+        }
     })
     .await
+}
+
+async fn write_sar_paced(gatt: &EsphomeGattConn, h_in: u32, chunks: &[Vec<u8>]) -> Result<usize> {
+    write_sar_paced_with_options(gatt, h_in, chunks, ProxyCommandOptions::default()).await
 }
 
 async fn write_sar_paced_timed(
@@ -225,6 +306,109 @@ async fn write_sar_paced_timed(
         Ok(())
     })
     .await
+}
+
+async fn transmit_network_pdu(
+    active_gatt: Option<(&EsphomeGattConn, u32)>,
+    esphome_pool: &EsphomeProxyPool,
+    raw_pdu: &[u8],
+    options: ProxyCommandOptions,
+    ble_stats: &BleStats,
+) -> Result<bool> {
+    if let Some((gatt, h_in)) = active_gatt {
+        let chunks = sar_encode(PROXY_MSG_NETWORK, raw_pdu, gatt.mtu as usize);
+        let count = write_sar_paced_with_options(gatt, h_in, &chunks, options).await?;
+        ble_stats
+            .mesh_tx_pdus
+            .fetch_add(count as u64, Ordering::Relaxed);
+        Ok(true)
+    } else {
+        let sent = esphome_pool
+            .send_mesh_pdu_adv_with_options(raw_pdu, options)
+            .await?;
+        if sent {
+            ble_stats.mesh_tx_pdus.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(sent)
+    }
+}
+
+async fn transmit_access_network_pdus(
+    active_gatt: Option<(&EsphomeGattConn, u32)>,
+    esphome_pool: &EsphomeProxyPool,
+    tx: &AccessTxNetworkPdus,
+    options: ProxyCommandOptions,
+    ble_stats: &BleStats,
+) -> Result<usize> {
+    let mut sent = 0usize;
+    for pdu in &tx.network_pdus {
+        if !transmit_network_pdu(active_gatt, esphome_pool, pdu, options.clone(), ble_stats).await?
+        {
+            bail!("no connected Mesh GATT proxy or send_mesh_pdu relay");
+        }
+        sent += 1;
+    }
+    Ok(sent)
+}
+
+async fn service_segment_control(
+    decoder: &mut MeshDecoderState,
+    tracker: &mut SegmentTxTracker,
+    seq_store: &mut MeshSeqStore,
+    active_gatt: Option<(&EsphomeGattConn, u32)>,
+    esphome_pool: &EsphomeProxyPool,
+    ble_stats: &BleStats,
+    now_ms: u64,
+) {
+    for ack in decoder.drain_received_segment_acks() {
+        for pdu in tracker.acknowledge(&ack, now_ms) {
+            if let Err(e) = transmit_network_pdu(
+                active_gatt,
+                esphome_pool,
+                &pdu,
+                ProxyCommandOptions::default(),
+                ble_stats,
+            )
+            .await
+            {
+                tracing::debug!(error = %e, seq_zero = ack.seq_zero, "Mesh selective segment retransmit failed");
+                break;
+            }
+        }
+    }
+    tracker.prune(now_ms);
+
+    let pending = decoder.drain_pending_segment_acks();
+    if pending.is_empty() {
+        return;
+    }
+    if let Err(e) = seq_store.ensure_headroom_async(pending.len() as u32).await {
+        tracing::warn!(error = %e, "unable to reserve persisted SEQ headroom for Mesh Segment Ack");
+        return;
+    }
+    for ack in pending {
+        let raw = seq_store
+            .reserve(1)
+            .and_then(|seq| build_segment_ack_network_pdu(&decoder.keys, &ack, seq, 7));
+        match raw {
+            Ok(pdu) => {
+                if let Err(e) = transmit_network_pdu(
+                    active_gatt,
+                    esphome_pool,
+                    &pdu,
+                    ProxyCommandOptions::default(),
+                    ble_stats,
+                )
+                .await
+                {
+                    tracing::debug!(error = %e, seq_zero = ack.seq_zero, "Mesh Segment Ack transmit failed");
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, seq_zero = ack.seq_zero, "Mesh Segment Ack build failed")
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -750,7 +934,9 @@ pub async fn run_mesh_proxy_manager(
 ) {
     let st_init = Arc::clone(&store);
     let seq_path = data_dir.join("local/mesh_seq.json");
-    let Some((okeys, keys, mut seq_store, dev_index)) = tokio::task::spawn_blocking(move || {
+    let rpl_path = data_dir.join("local/mesh_rpl.json");
+    let rpl_load_path = rpl_path.clone();
+    let Some((okeys, keys, mut seq_store, dev_index, restored_rpl)) = tokio::task::spawn_blocking(move || {
         let okeys = st_init.load_offline_keys().unwrap_or_default();
         let uni_addr = okeys.effective_mesh_uni_address();
         let mut keys = MeshKeySet::from_hex(
@@ -759,10 +945,17 @@ pub async fn run_mesh_proxy_manager(
             okeys.mesh_iv_index,
             uni_addr,
         )?;
+        let restored_rpl = match load_mesh_rpl(&rpl_load_path) {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                tracing::error!(error = %e, "Mesh RPL state is corrupt; Mesh proxy manager disabled");
+                return None;
+            }
+        };
         let seq_store = MeshSeqStore::open(seq_path, keys.iv_index);
         keys.iv_index = keys.iv_index.max(seq_store.iv_index());
         let dev_index = MeshDeviceIndex::load(&st_init);
-        Some((okeys, keys, seq_store, dev_index))
+        Some((okeys, keys, seq_store, dev_index, restored_rpl))
     })
     .await
     .unwrap_or(None) else {
@@ -787,6 +980,17 @@ pub async fn run_mesh_proxy_manager(
     mesh_cmd_bus.attach(Some(cmd_tx));
 
     let mut decoder = MeshDecoderState::new(keys.clone());
+    if let Some(snapshot) = restored_rpl.as_ref() {
+        decoder.restore_rpl(snapshot);
+    }
+    let mut last_persisted_rpl = decoder.rpl_snapshot();
+    let mut rpl_flush_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + MESH_RPL_FLUSH_INTERVAL,
+        MESH_RPL_FLUSH_INTERVAL,
+    );
+    rpl_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut segment_tx_tracker = SegmentTxTracker::default();
+    let manager_start = Instant::now();
     let mut pct_addrs: Vec<u16> = Vec::new();
     let mut ct_elem_map: HashMap<String, u16> = HashMap::new();
     let mut proxy_cands: HashMap<String, (i32, Instant)> = HashMap::new();
@@ -854,6 +1058,18 @@ pub async fn run_mesh_proxy_manager(
         };
         tokio::select! {
             _ = cancel.cancelled() => break,
+            _ = rpl_flush_tick.tick() => {
+                let snapshot = decoder.rpl_snapshot();
+                if snapshot != last_persisted_rpl {
+                    let path = rpl_path.clone();
+                    let to_write = snapshot.clone();
+                    match tokio::task::spawn_blocking(move || persist_mesh_rpl(&path, &to_write)).await {
+                        Ok(Ok(())) => last_persisted_rpl = snapshot,
+                        Ok(Err(e)) => tracing::warn!(error = %e, "failed to persist Mesh RPL state"),
+                        Err(e) => tracing::warn!(error = %e, "Mesh RPL persistence task failed"),
+                    }
+                }
+            }
             Some(cand) = adv_rx.recv() => {
                 let now = Instant::now();
                 if !cand.mac.is_empty() {
@@ -900,6 +1116,17 @@ pub async fn run_mesh_proxy_manager(
                     } else if *u16_id == AD_UUID_MESH_MESSAGE {
                         ble_stats.mesh_rx_pdus.fetch_add(1, Ordering::Relaxed);
                         let events = decoder.ingest_network_pdu(data);
+                        let active_gatt = active_conn.as_ref().map(|(gatt, h_in, _)| (gatt, *h_in));
+                        service_segment_control(
+                            &mut decoder,
+                            &mut segment_tx_tracker,
+                            &mut seq_store,
+                            active_gatt,
+                            &esphome_pool,
+                            &ble_stats,
+                            manager_start.elapsed().as_millis() as u64,
+                        )
+                        .await;
                         if events.is_empty() {
                             rx_undecrypted_suppressed = rx_undecrypted_suppressed.saturating_add(1);
                             if last_rx_diag.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(30)) {
@@ -1053,13 +1280,40 @@ pub async fn run_mesh_proxy_manager(
                                     let _ = seq_store.ensure_headroom_async(32).await;
                                     let mut drop_dead_conn = false;
                                     let mtu = gatt.mtu as usize;
-                                    let tx_out = match build_access_tx_chunks(&decoder.keys, dst, &access, &mut seq_store, 7, mtu) {
-                                        Ok(sar_pkts) => {
+                                    let tx_out = match build_access_network_pdus(
+                                        &decoder.keys,
+                                        dst,
+                                        &access,
+                                        &mut seq_store,
+                                        7,
+                                    ) {
+                                        Ok(access_tx) => {
+                                            let sar_pkts: Vec<Vec<u8>> = access_tx
+                                                .network_pdus
+                                                .iter()
+                                                .flat_map(|pdu| sar_encode(PROXY_MSG_NETWORK, pdu, mtu))
+                                                .collect();
                                             tx_attempted = true;
-                                            match tokio::time::timeout(rem, write_sar_paced(gatt, h_in, &sar_pkts)).await {
+                                            let options = env.proxy_options();
+                                            match tokio::time::timeout(
+                                                rem,
+                                                write_sar_paced_with_options(
+                                                    gatt, h_in, &sar_pkts, options,
+                                                ),
+                                            )
+                                            .await
+                                            {
                                                 Ok(Ok(n)) => {
-                                                    ble_stats.mesh_tx_pdus.fetch_add(n as u64, Ordering::Relaxed);
-                                                    ble_stats.mesh_cmds_sent.fetch_add(1, Ordering::Relaxed);
+                                                    segment_tx_tracker.track(
+                                                        &access_tx,
+                                                        manager_start.elapsed().as_millis() as u64,
+                                                    );
+                                                    ble_stats
+                                                        .mesh_tx_pdus
+                                                        .fetch_add(n as u64, Ordering::Relaxed);
+                                                    ble_stats
+                                                        .mesh_cmds_sent
+                                                        .fetch_add(1, Ordering::Relaxed);
                                                     Ok(())
                                                 }
                                                 Ok(Err(e)) => {
@@ -1091,47 +1345,41 @@ pub async fn run_mesh_proxy_manager(
                                     }
                                     tx_out
                                 } else {
-                                    let _ = seq_store.ensure_headroom_async(1).await;
-                                    match seq_store.reserve(1).and_then(|adv_seq| {
-                                        let enc = encrypt_access_payload(
-                                            &decoder.keys.app_key,
-                                            decoder.keys.iv_index,
-                                            adv_seq,
-                                            decoder.keys.uni_address,
-                                            dst,
-                                            &access,
-                                            0,
-                                        )?;
-                                        let mut lt = vec![0x40 | (decoder.keys.aid & 0x3F)];
-                                        lt.extend_from_slice(&enc);
-                                        encrypt_network_pdu(
-                                            &decoder.keys,
-                                            false,
-                                            7,
-                                            adv_seq,
-                                            decoder.keys.uni_address,
-                                            dst,
-                                            &lt,
-                                            false,
-                                        )
-                                    }) {
-                                        Ok(raw_net) => {
-                                            match tokio::time::timeout(rem, esphome_pool.send_mesh_pdu_adv(&raw_net)).await {
-                                                Ok(Ok(true)) => {
-                                                    tx_attempted = true;
-                                                    ble_stats.mesh_tx_pdus.fetch_add(1, Ordering::Relaxed);
+                                    let _ = seq_store.ensure_headroom_async(32).await;
+                                    match build_access_network_pdus(
+                                        &decoder.keys,
+                                        dst,
+                                        &access,
+                                        &mut seq_store,
+                                        7,
+                                    ) {
+                                        Ok(access_tx) => {
+                                            tx_attempted = true;
+                                            let options = env.proxy_options();
+                                            match tokio::time::timeout(
+                                                rem,
+                                                transmit_access_network_pdus(
+                                                    None,
+                                                    &esphome_pool,
+                                                    &access_tx,
+                                                    options,
+                                                    &ble_stats,
+                                                ),
+                                            )
+                                            .await
+                                            {
+                                                Ok(Ok(_)) => {
+                                                    segment_tx_tracker.track(
+                                                        &access_tx,
+                                                        manager_start.elapsed().as_millis() as u64,
+                                                    );
                                                     ble_stats.mesh_cmds_sent.fetch_add(1, Ordering::Relaxed);
                                                     Ok(())
                                                 }
-                                                Ok(Ok(false)) => Err(anyhow::anyhow!("no connected Mesh GATT proxy or send_mesh_pdu relay")),
-                                                Ok(Err(e)) => {
-                                                    tx_attempted = true;
-                                                    Err(e)
-                                                }
-                                                Err(_) => {
-                                                    tx_attempted = true;
-                                                    Err(anyhow::anyhow!("dispatched Mesh ADV relay unconfirmed before deadline"))
-                                                }
+                                                Ok(Err(e)) => Err(e),
+                                                Err(_) => Err(anyhow::anyhow!(
+                                                    "dispatched Mesh ADV relay unconfirmed before deadline"
+                                                )),
                                             }
                                         }
                                         Err(e) => Err(e),
@@ -1239,17 +1487,36 @@ pub async fn run_mesh_proxy_manager(
                                     let mut drop_probe_conn = false;
                                     let mut adv_relay_absent = false;
                                     let sent = if let Some((ref gatt, h_in, _)) = active_conn {
-                                        if let Ok(pks) = build_access_tx_chunks(
+                                        if let Ok(access_tx) = build_access_network_pdus(
                                             &decoder.keys,
                                             entry.unicast,
                                             &pdu,
                                             &mut seq_store,
                                             7,
-                                            gatt.mtu as usize,
                                         ) {
-                                            match write_sar_paced_timed(gatt, h_in, &pks, PROXY_WRITE_TIMEOUT).await {
+                                            let pks: Vec<Vec<u8>> = access_tx
+                                                .network_pdus
+                                                .iter()
+                                                .flat_map(|pdu| {
+                                                    sar_encode(PROXY_MSG_NETWORK, pdu, gatt.mtu as usize)
+                                                })
+                                                .collect();
+                                            match write_sar_paced_timed(
+                                                gatt,
+                                                h_in,
+                                                &pks,
+                                                PROXY_WRITE_TIMEOUT,
+                                            )
+                                            .await
+                                            {
                                                 Ok(n) => {
-                                                    ble_stats.mesh_tx_pdus.fetch_add(n as u64, Ordering::Relaxed);
+                                                    segment_tx_tracker.track(
+                                                        &access_tx,
+                                                        manager_start.elapsed().as_millis() as u64,
+                                                    );
+                                                    ble_stats
+                                                        .mesh_tx_pdus
+                                                        .fetch_add(n as u64, Ordering::Relaxed);
                                                     true
                                                 }
                                                 Err(e) => {
@@ -1262,46 +1529,38 @@ pub async fn run_mesh_proxy_manager(
                                             false
                                         }
                                     } else {
-                                        match seq_store.reserve(1).and_then(|adv_seq| {
-                                            let enc = encrypt_access_payload(
-                                                &decoder.keys.app_key,
-                                                decoder.keys.iv_index,
-                                                adv_seq,
-                                                decoder.keys.uni_address,
-                                                entry.unicast,
-                                                &pdu,
-                                                0,
-                                            )?;
-                                            let mut lt = vec![0x40 | (decoder.keys.aid & 0x3F)];
-                                            lt.extend_from_slice(&enc);
-                                            encrypt_network_pdu(
-                                                &decoder.keys,
-                                                false,
-                                                7,
-                                                adv_seq,
-                                                decoder.keys.uni_address,
-                                                entry.unicast,
-                                                &lt,
-                                                false,
-                                            )
-                                        }) {
-                                            Ok(raw_net) => {
+                                        match build_access_network_pdus(
+                                            &decoder.keys,
+                                            entry.unicast,
+                                            &pdu,
+                                            &mut seq_store,
+                                            7,
+                                        ) {
+                                            Ok(access_tx) => {
                                                 match tokio::time::timeout(
                                                     PROXY_WRITE_TIMEOUT,
-                                                    esphome_pool.send_mesh_pdu_adv(&raw_net),
+                                                    transmit_access_network_pdus(
+                                                        None,
+                                                        &esphome_pool,
+                                                        &access_tx,
+                                                        ProxyCommandOptions::default(),
+                                                        &ble_stats,
+                                                    ),
                                                 )
                                                 .await
                                                 {
-                                                    Ok(Ok(true)) => {
-                                                        ble_stats.mesh_tx_pdus.fetch_add(1, Ordering::Relaxed);
+                                                    Ok(Ok(_)) => {
+                                                        segment_tx_tracker.track(
+                                                            &access_tx,
+                                                            manager_start.elapsed().as_millis() as u64,
+                                                        );
                                                         true
                                                     }
-                                                    Ok(Ok(false)) => {
-                                                        adv_relay_absent = true;
-                                                        adv_relay_absent_until = Some(now + Duration::from_secs(60));
-                                                        false
-                                                    }
                                                     Ok(Err(e)) => {
+                                                        if e.to_string().contains("no connected Mesh") {
+                                                            adv_relay_absent = true;
+                                                            adv_relay_absent_until = Some(now + Duration::from_secs(60));
+                                                        }
                                                         tracing::debug!(did = %did, error = %e, "Mesh ADV health probe failed");
                                                         false
                                                     }
@@ -1365,6 +1624,17 @@ pub async fn run_mesh_proxy_manager(
                     lifeguard.record_rx(Instant::now());
                     ble_stats.mesh_rx_pdus.fetch_add(1, Ordering::Relaxed);
                     let events = decoder.ingest_proxy_chunk(&chunk);
+                    let active_gatt = active_conn.as_ref().map(|(gatt, h_in, _)| (gatt, *h_in));
+                    service_segment_control(
+                        &mut decoder,
+                        &mut segment_tx_tracker,
+                        &mut seq_store,
+                        active_gatt,
+                        &esphome_pool,
+                        &ble_stats,
+                        manager_start.elapsed().as_millis() as u64,
+                    )
+                    .await;
                     if decoder.keys.iv_index > seq_store.iv_index() {
                         if let Err(e) = seq_store.sync_iv_index_async(decoder.keys.iv_index).await {
                             tracing::warn!(error = %e, "failed to persist advanced Mesh IV index");
@@ -1512,6 +1782,15 @@ pub async fn run_mesh_proxy_manager(
         }
     }
 
+    let final_rpl = decoder.rpl_snapshot();
+    if final_rpl != last_persisted_rpl {
+        let path = rpl_path.clone();
+        if let Ok(Err(e)) =
+            tokio::task::spawn_blocking(move || persist_mesh_rpl(&path, &final_rpl)).await
+        {
+            tracing::warn!(error = %e, "failed to persist final Mesh RPL state");
+        }
+    }
     if let Some((ctok, jh)) = pending_connect.take() {
         crate::util::stop_task_grace(ctok, jh, Duration::from_millis(300)).await;
     }

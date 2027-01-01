@@ -315,7 +315,11 @@ fn live_rule_dir(data_dir: &Path, dir_tag: &str) -> Result<PathBuf> {
 mod fs_safe;
 #[allow(unused_imports)]
 pub(crate) use self::fs_safe::{o_nofollow_flag, open_nofollow_read};
-use self::fs_safe::{ensure_private_dir, sync_dir_best_effort, sync_write_file};
+#[allow(unused_imports)]
+use self::fs_safe::{
+    ensure_dir_no_symlink_ancestors, ensure_private_dir, ensure_private_dir_under,
+    sync_dir_best_effort, sync_write_file, sync_write_file_under, verify_no_symlink_ancestors,
+};
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     if !src.exists() {
@@ -385,22 +389,26 @@ fn archive_prev_gen(fs_root: &Path, txn_dir: &Path, manifest_bytes: &[u8]) -> Re
     Ok(())
 }
 
-fn write_live_atomic(target: &Path, bytes: &[u8], generation: u32) -> Result<()> {
+fn write_live_atomic(data_dir: &Path, target: &Path, bytes: &[u8], generation: u32) -> Result<()> {
     let Some(parent) = target.parent() else {
         bail!("invalid target rule path");
     };
     let Some(name) = target.file_name().and_then(|s| s.to_str()) else {
         bail!("invalid target filename");
     };
-    std::fs::create_dir_all(parent)?;
+    ensure_dir_no_symlink_ancestors(data_dir, parent, None)?;
     if let Ok(meta) = std::fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            bail!("target rule path {name} is a symlink");
+        }
         if meta.is_dir() {
             bail!("target rule path {name} is occupied by a directory");
         }
     }
     let tmp = parent.join(format!(".{name}.fsync.{generation}.tmp"));
     let res: Result<()> = (|| {
-        sync_write_file(&tmp, bytes, 0o600)?;
+        sync_write_file_under(data_dir, &tmp, bytes, 0o600)?;
+        verify_no_symlink_ancestors(data_dir, parent)?;
         std::fs::rename(&tmp, target)?;
         sync_dir_best_effort(parent);
         Ok(())
@@ -423,6 +431,7 @@ fn rollback_live_from_txn(
             bail!("invalid write filename in fileSync manifest: {}", w.name);
         }
         let dir = live_rule_dir(data_dir, &w.dir)?;
+        verify_no_symlink_ancestors(data_dir, &dir)?;
         let target = dir.join(&w.name);
         let temp_file = dir.join(format!(".{}.fsync.{}.tmp", w.name, manifest.generation));
         if std::fs::symlink_metadata(&temp_file)
@@ -436,7 +445,7 @@ fn rollback_live_from_txn(
             let (mut bf, _) = open_nofollow_read(&bak)?;
             let mut bytes = Vec::new();
             std::io::Read::read_to_end(&mut bf, &mut bytes)?;
-            write_live_atomic(&target, &bytes, manifest.generation)?;
+            write_live_atomic(data_dir, &target, &bytes, manifest.generation)?;
         } else if let Ok(meta) = std::fs::symlink_metadata(&target) {
             if meta.is_file() {
                 std::fs::remove_file(&target)?;
@@ -449,13 +458,14 @@ fn rollback_live_from_txn(
             bail!("invalid delete filename in fileSync manifest: {}", d.name);
         }
         let dir = live_rule_dir(data_dir, &d.dir)?;
+        verify_no_symlink_ancestors(data_dir, &dir)?;
         let target = dir.join(&d.name);
         if d.backed_up {
             let bak = txn_dir.join("backup").join(&d.dir).join(&d.name);
             let (mut bf, _) = open_nofollow_read(&bak)?;
             let mut bytes = Vec::new();
             std::io::Read::read_to_end(&mut bf, &mut bytes)?;
-            write_live_atomic(&target, &bytes, manifest.generation)?;
+            write_live_atomic(data_dir, &target, &bytes, manifest.generation)?;
         }
         touched_dirs.insert(dir);
     }
@@ -470,14 +480,17 @@ fn rollback_live_from_txn(
 /// intact previous generation if interrupted prior to commit.
 pub fn recover_filesync_txn(store: &HubStore) -> Result<()> {
     let fs_root = store.data_dir.join("local/filesync");
+    verify_no_symlink_ancestors(&store.data_dir, &fs_root)?;
     let txn_tmp = fs_root.join("txn.tmp");
-    if txn_tmp.exists() {
+    if std::fs::symlink_metadata(&txn_tmp).is_ok() {
+        verify_no_symlink_ancestors(&store.data_dir, &txn_tmp)?;
         let _ = std::fs::remove_dir_all(&txn_tmp);
     }
     let txn_dir = fs_root.join("txn");
-    if !txn_dir.exists() {
+    if std::fs::symlink_metadata(&txn_dir).is_err() {
         return Ok(());
     }
+    verify_no_symlink_ancestors(&store.data_dir, &txn_dir)?;
     let manifest_path = txn_dir.join("manifest.json");
     let manifest_raw = match open_nofollow_read(&manifest_path) {
         Ok((mut mf, _)) => {
@@ -516,22 +529,28 @@ pub fn recover_filesync_txn(store: &HubStore) -> Result<()> {
         let mut touched_dirs: HashSet<PathBuf> = HashSet::new();
         for w in &manifest.writes {
             let dir = live_rule_dir(&store.data_dir, &w.dir)?;
+            verify_no_symlink_ancestors(&store.data_dir, &dir)?;
             let target = dir.join(&w.name);
             let stage = txn_dir.join("stage").join(&w.dir).join(&w.name);
             let (mut sf, _) = open_nofollow_read(&stage)?;
             let mut stage_bytes = Vec::new();
             std::io::Read::read_to_end(&mut sf, &mut stage_bytes)?;
-            let already_matches = std::fs::symlink_metadata(&target)
+            let already_matches = open_nofollow_read(&target)
                 .ok()
-                .is_some_and(|m| m.is_file())
-                && std::fs::read(&target).ok().as_deref() == Some(stage_bytes.as_slice());
+                .and_then(|(mut f, _)| {
+                    let mut buf = Vec::new();
+                    std::io::Read::read_to_end(&mut f, &mut buf).ok().map(|_| buf)
+                })
+                .as_deref()
+                == Some(stage_bytes.as_slice());
             if !already_matches {
-                write_live_atomic(&target, &stage_bytes, manifest.generation)?;
+                write_live_atomic(&store.data_dir, &target, &stage_bytes, manifest.generation)?;
             }
             touched_dirs.insert(dir);
         }
         for d in &manifest.deletes {
             let dir = live_rule_dir(&store.data_dir, &d.dir)?;
+            verify_no_symlink_ancestors(&store.data_dir, &dir)?;
             let target = dir.join(&d.name);
             match std::fs::symlink_metadata(&target) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -941,6 +960,7 @@ fn apply_filesync_payload(
     let mut writes: Vec<(TxnWriteEntry, Vec<u8>, Option<Vec<u8>>)> = Vec::new();
     for (dir_tag, name, sha256, bytes) in staged_incoming {
         let dir = live_rule_dir(&store.data_dir, dir_tag)?;
+        verify_no_symlink_ancestors(&store.data_dir, &dir)?;
         let target = dir.join(&name);
         match std::fs::symlink_metadata(&target) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -956,8 +976,13 @@ fn apply_filesync_payload(
                 ));
             }
             Err(e) => return Err(e.into()),
+            Ok(meta) if meta.file_type().is_symlink() => {
+                bail!("refusing to overwrite symlinked rule file {dir_tag}/{name}");
+            }
             Ok(meta) if meta.is_file() => {
-                let existing = std::fs::read(&target)?;
+                let (mut f, _) = open_nofollow_read(&target)?;
+                let mut existing = Vec::new();
+                std::io::Read::read_to_end(&mut f, &mut existing)?;
                 if existing == bytes {
                     continue;
                 }
@@ -994,6 +1019,7 @@ fn apply_filesync_payload(
             continue;
         }
         let dir = live_rule_dir(&store.data_dir, dir_tag)?;
+        verify_no_symlink_ancestors(&store.data_dir, &dir)?;
         match std::fs::symlink_metadata(&dir) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e.into()),
@@ -1019,7 +1045,10 @@ fn apply_filesync_payload(
             let target = dir.join(&name);
             let meta = std::fs::symlink_metadata(&target)?;
             let prev = if meta.is_file() {
-                Some(std::fs::read(&target)?)
+                let (mut f, _) = open_nofollow_read(&target)?;
+                let mut buf = Vec::new();
+                std::io::Read::read_to_end(&mut f, &mut buf)?;
+                Some(buf)
             } else {
                 None
             };
@@ -1035,6 +1064,7 @@ fn apply_filesync_payload(
     }
 
     let fs_root = store.data_dir.join("local/filesync");
+    verify_no_symlink_ancestors(&store.data_dir, &fs_root)?;
     let cur_state = read_filesync_state(&fs_root);
     if !config_changed && writes.is_empty() && deletes.is_empty() {
         return Ok(FileSyncOutcome {
@@ -1059,28 +1089,29 @@ fn apply_filesync_payload(
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
 
     // Phase 0: Prepare durable staging & backup journal in txn.tmp -> txn.
-    ensure_private_dir(&fs_root)?;
+    ensure_private_dir_under(&store.data_dir, &fs_root)?;
     let txn_tmp = fs_root.join("txn.tmp");
     let txn_dir = fs_root.join("txn");
-    if txn_tmp.exists() {
+    if std::fs::symlink_metadata(&txn_tmp).is_ok() {
+        verify_no_symlink_ancestors(&store.data_dir, &txn_tmp)?;
         std::fs::remove_dir_all(&txn_tmp)?;
     }
-    ensure_private_dir(&txn_tmp)?;
+    ensure_private_dir_under(&store.data_dir, &txn_tmp)?;
     for (w, new_bytes, prev_opt) in &writes {
-        ensure_private_dir(&txn_tmp.join("stage").join(&w.dir))?;
-        sync_write_file(&txn_tmp.join("stage").join(&w.dir).join(&w.name), new_bytes, 0o600)?;
+        ensure_private_dir_under(&store.data_dir, &txn_tmp.join("stage").join(&w.dir))?;
+        sync_write_file_under(&store.data_dir, &txn_tmp.join("stage").join(&w.dir).join(&w.name), new_bytes, 0o600)?;
         if let Some(prev_bytes) = prev_opt {
-            ensure_private_dir(&txn_tmp.join("backup").join(&w.dir))?;
-            sync_write_file(&txn_tmp.join("backup").join(&w.dir).join(&w.name), prev_bytes, 0o600)?;
+            ensure_private_dir_under(&store.data_dir, &txn_tmp.join("backup").join(&w.dir))?;
+            sync_write_file_under(&store.data_dir, &txn_tmp.join("backup").join(&w.dir).join(&w.name), prev_bytes, 0o600)?;
         }
     }
     for (d, prev_opt) in &deletes {
         if let Some(prev_bytes) = prev_opt {
-            ensure_private_dir(&txn_tmp.join("backup").join(&d.dir))?;
-            sync_write_file(&txn_tmp.join("backup").join(&d.dir).join(&d.name), prev_bytes, 0o600)?;
+            ensure_private_dir_under(&store.data_dir, &txn_tmp.join("backup").join(&d.dir))?;
+            sync_write_file_under(&store.data_dir, &txn_tmp.join("backup").join(&d.dir).join(&d.name), prev_bytes, 0o600)?;
         }
     }
-    sync_write_file(&txn_tmp.join("manifest.json"), &manifest_bytes, 0o600)?;
+    sync_write_file_under(&store.data_dir, &txn_tmp.join("manifest.json"), &manifest_bytes, 0o600)?;
     sync_dir_best_effort(&txn_tmp);
     std::fs::rename(&txn_tmp, &txn_dir)?;
     sync_dir_best_effort(&fs_root);
@@ -1095,8 +1126,9 @@ fn apply_filesync_payload(
         let mut touched_dirs: HashSet<PathBuf> = HashSet::new();
         for (idx, (w, new_bytes, _)) in writes.iter().enumerate() {
             let dir = live_rule_dir(&store.data_dir, &w.dir)?;
+            verify_no_symlink_ancestors(&store.data_dir, &dir)?;
             let target = dir.join(&w.name);
-            write_live_atomic(&target, new_bytes, next_gen)?;
+            write_live_atomic(&store.data_dir, &target, new_bytes, next_gen)?;
             touched_dirs.insert(dir);
             #[cfg(test)]
             if idx == 0 && fault == Some(FileSyncFault::AfterFirstFileWrite) {
@@ -1106,6 +1138,7 @@ fn apply_filesync_payload(
         }
         for (d, _) in &deletes {
             let dir = live_rule_dir(&store.data_dir, &d.dir)?;
+            verify_no_symlink_ancestors(&store.data_dir, &dir)?;
             let target = dir.join(&d.name);
             std::fs::remove_file(&target)?;
             if std::fs::symlink_metadata(&target).is_ok() {
@@ -1264,6 +1297,151 @@ async fn persist_role_change_async(
 }
 
 
+#[derive(Debug, Clone)]
+struct PrimaryCandidate {
+    ip: String,
+    port: u16,
+    did: String,
+    prio_str: String,
+    prof: CentralProfile,
+}
+
+const MAX_QUARANTINED_ENDPOINTS: usize = 64;
+
+fn build_primary_candidates(
+    peers: &PeerDiscoveryStore,
+    mid: &[u8; 8],
+    self_did: u64,
+    lan_ip: std::net::Ipv4Addr,
+    prod_host: &str,
+    prod_did: &str,
+    fallback_port: u16,
+) -> Vec<PrimaryCandidate> {
+    let prod_host_trim = prod_host.trim();
+    let prod_did_trim = prod_did.trim();
+    let prod_did_u64 = prod_did_trim.parse::<u64>().ok().filter(|&d| d > 0);
+    let prod_ip_opt = prod_host_trim.parse::<std::net::Ipv4Addr>().ok();
+
+    let ranked = peers.ranked_primaries_for_home(mid, self_did, lan_ip, prod_did_u64, prod_ip_opt);
+    let mut preferred_discovered = Vec::new();
+    let mut other_discovered = Vec::new();
+    for p in ranked {
+        let is_preferred = prod_did_u64.is_some_and(|d| p.profile.did == d)
+            || prod_ip_opt.is_some_and(|ip| p.ip == ip);
+        let cand = PrimaryCandidate {
+            ip: p.ip.to_string(),
+            port: p.port,
+            did: p.profile.did.to_string(),
+            prio_str: format!(
+                "{}.{}.{}",
+                p.profile.priority[0], p.profile.priority[1], p.profile.priority[2]
+            ),
+            prof: p.profile,
+        };
+        if is_preferred {
+            preferred_discovered.push(cand);
+        } else {
+            other_discovered.push(cand);
+        }
+    }
+
+    let mut out = Vec::with_capacity(preferred_discovered.len() + other_discovered.len() + 1);
+    let mut seen: HashSet<(String, u16)> = HashSet::new();
+    for c in preferred_discovered {
+        if seen.insert((c.ip.clone(), c.port)) {
+            out.push(c);
+        }
+    }
+
+    if !prod_host_trim.is_empty()
+        && fallback_port > 0
+        && seen.insert((prod_host_trim.to_string(), fallback_port))
+    {
+        let fb_did = prod_did_u64.unwrap_or(0);
+        let (fb_prio_arr, fb_prio_str) = if fb_did > 0 {
+            ([192, 0, 0], "192.0.0".to_string())
+        } else {
+            ([128, 0, 0], "128.0.0".to_string())
+        };
+        let fb_prof = CentralProfile {
+            ver: 1,
+            online: 1,
+            bit0: 0,
+            did: fb_did,
+            mid: *mid,
+            priority: fb_prio_arr,
+            role: ROLE_PRIMARY,
+            link_type: 0,
+            signed_b21: 0,
+            flags_b22: 2,
+        };
+        out.push(PrimaryCandidate {
+            ip: prod_host_trim.to_string(),
+            port: fallback_port,
+            did: prod_did_trim.to_string(),
+            prio_str: fb_prio_str,
+            prof: fb_prof,
+        });
+    }
+
+    for c in other_discovered {
+        if seen.insert((c.ip.clone(), c.port)) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn prune_quarantine(quarantined: &mut HashMap<(String, u16), Instant>, now: Instant) {
+    quarantined.retain(|_, exp| *exp > now);
+}
+
+fn quarantine_endpoint(
+    quarantined: &mut HashMap<(String, u16), Instant>,
+    ip: &str,
+    port: u16,
+    ttl: Duration,
+) {
+    let now = Instant::now();
+    prune_quarantine(quarantined, now);
+    if quarantined.len() >= MAX_QUARANTINED_ENDPOINTS && !quarantined.contains_key(&(ip.to_string(), port)) {
+        if let Some(oldest_k) = quarantined
+            .iter()
+            .min_by_key(|(_, exp)| **exp)
+            .map(|(k, _)| k.clone())
+        {
+            quarantined.remove(&oldest_k);
+        }
+    }
+    quarantined.insert((ip.to_string(), port), now + ttl);
+}
+
+fn get_or_build_mtls_connector(
+    tls_cfg_cache: &mut HashMap<String, Arc<rustls::ClientConfig>>,
+    ca_pem: &[u8],
+    dev_crt: &[u8],
+    dev_key: &[u8],
+    uid: &str,
+    target_did: &str,
+) -> Result<TlsConnector> {
+    let expected_cn = if !uid.trim().is_empty() && !target_did.trim().is_empty() && target_did != "0" {
+        compute_cert_cn(uid, target_did, 14)
+    } else {
+        String::new()
+    };
+    let tls_cfg = if let Some(cached) = tls_cfg_cache.get(&expected_cn) {
+        Arc::clone(cached)
+    } else {
+        let built = build_mtls_client_config_with_cn(ca_pem, dev_crt, dev_key, &expected_cn)?;
+        if tls_cfg_cache.len() >= 16 {
+            tls_cfg_cache.clear();
+        }
+        tls_cfg_cache.insert(expected_cn, Arc::clone(&built));
+        built
+    };
+    Ok(TlsConnector::from(tls_cfg))
+}
+
 /// Run Secondary Central mTLS client + role arbitrator + `local/central/*` MIPS handlers.
 pub async fn run_secondary_hub(
     cfg: Arc<RwLock<NativeConfig>>,
@@ -1413,6 +1591,8 @@ pub async fn run_secondary_hub(
     let abdicate_needed: u32 = if failover_secs <= 5 { 2 } else { 6 };
     let mut abdicate_streak: u32 = 0;
     let mut tls_cfg_cache: HashMap<String, Arc<rustls::ClientConfig>> = HashMap::new();
+    let mut quarantined: HashMap<(String, u16), Instant> = HashMap::new();
+    let quarantine_ttl = Duration::from_secs(failover_secs.max(30));
 
     if offline || prod_host.trim().is_empty() {
         let prev = role_state.set(ROLE_PRIMARY);
@@ -1439,98 +1619,105 @@ pub async fn run_secondary_hub(
             signed_b21: 0,
             flags_b22: 2,
         };
+        let client_id = if !did.trim().is_empty() {
+            did.trim().to_string()
+        } else {
+            format!("{}-{}", if did.is_empty() { "0" } else { &did }, hex::encode(mid))
+        };
+        let lan_ip_str = lan_ip.to_string();
+
         while !cancel.is_cancelled() {
-            // Pick discovered Primary in same home if available, else fall back to configured production_host
-            let discovered = peers.best_primary_for_home(&mid, self_did_u64, lan_ip);
-            let (target_ip, target_port, target_did, target_prio, peer_prof) = match discovered {
-                Some(p) => (
-                    p.ip.to_string(),
-                    p.port,
-                    p.profile.did.to_string(),
-                    format!("{}.{}.{}", p.profile.priority[0], p.profile.priority[1], p.profile.priority[2]),
-                    p.profile,
-                ),
-                None => {
-                    let fb_did = prod_did.trim().parse::<u64>().unwrap_or(0);
-                    let (fb_prio_arr, fb_prio_str) = if fb_did > 0 {
-                        ([192, 0, 0], "192.0.0".to_string())
-                    } else {
-                        ([128, 0, 0], "128.0.0".to_string())
-                    };
-                    let fb_prof = CentralProfile {
-                        ver: 1,
-                        online: 1,
-                        bit0: 0,
-                        did: fb_did,
-                        mid,
-                        priority: fb_prio_arr,
-                        role: ROLE_PRIMARY,
-                        link_type: 0,
-                        signed_b21: 0,
-                        flags_b22: 2,
-                    };
-                    (prod_host.clone(), fallback_port, prod_did.clone(), fb_prio_str, fb_prof)
-                }
-            };
+            let candidates = build_primary_candidates(
+                &peers,
+                &mid,
+                self_did_u64,
+                lan_ip,
+                &prod_host,
+                &prod_did,
+                fallback_port,
+            );
+            prune_quarantine(&mut quarantined, Instant::now());
+            let mut active_candidates: Vec<PrimaryCandidate> = candidates
+                .iter()
+                .filter(|c| !quarantined.contains_key(&(c.ip.clone(), c.port)))
+                .cloned()
+                .collect();
+            if active_candidates.is_empty() {
+                active_candidates = candidates.clone();
+            }
 
-            let expected_cn = if !uid.trim().is_empty() && !target_did.trim().is_empty() && target_did != "0" {
-                compute_cert_cn(&uid, &target_did, 14)
-            } else {
-                String::new()
+            let is_self_cand = |c: &PrimaryCandidate| -> bool {
+                (!did.trim().is_empty() && c.did == did.trim())
+                    || ((c.ip == "127.0.0.1" || c.ip == lan_ip_str) && c.port == port)
             };
-            let tls_cfg = if let Some(cached) = tls_cfg_cache.get(&expected_cn) {
-                Arc::clone(cached)
-            } else {
-                let built = build_mtls_client_config_with_cn(&ca_pem, &dev_crt, &dev_key, &expected_cn)?;
-                if tls_cfg_cache.len() >= 16 {
-                    tls_cfg_cache.clear();
-                }
-                tls_cfg_cache.insert(expected_cn, Arc::clone(&built));
-                built
-            };
-            let connector = TlsConnector::from(tls_cfg);
-
-            let client_id = if !did.trim().is_empty() {
-                did.trim().to_string()
-            } else {
-                format!("{}-{}", if did.is_empty() { "0" } else { &did }, hex::encode(mid))
-            };
-
-            let is_self_target = (!did.trim().is_empty() && target_did == did.trim())
-                || ((target_ip == "127.0.0.1" || target_ip == lan_ip.to_string()) && target_port == port);
 
             // Asymmetric promotion/abdication hysteresis: require minimum promotion cooldown + consecutive healthy mTLS+MQTT probes
             if role_state.get() == ROLE_PRIMARY {
                 let cooldown_done = promoted_at.is_none_or(|t| t.elapsed() >= abdicate_cooldown);
-                let can_yield = cooldown_done
-                    && !is_self_target
-                    && peer_outranks_self(&peer_prof, &self_prof)
-                    && verify_primary_mtls_mqtt(&target_ip, target_port, &client_id, &connector)
-                        .await
-                        .is_ok();
-                if can_yield {
-                    abdicate_streak += 1;
-                } else {
-                    abdicate_streak = 0;
+                let mut verified_cand: Option<PrimaryCandidate> = None;
+                if cooldown_done {
+                    for cand in &active_candidates {
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                        if is_self_cand(cand) || !peer_outranks_self(&cand.prof, &self_prof) {
+                            continue;
+                        }
+                        let connector = match get_or_build_mtls_connector(
+                            &mut tls_cfg_cache,
+                            &ca_pem,
+                            &dev_crt,
+                            &dev_key,
+                            &uid,
+                            &cand.did,
+                        ) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                tracing::debug!(host = %cand.ip, port = cand.port, error = %e, "failed to build mTLS connector for candidate");
+                                continue;
+                            }
+                        };
+                        if verify_primary_mtls_mqtt(&cand.ip, cand.port, &client_id, &connector)
+                            .await
+                            .is_ok()
+                        {
+                            quarantined.remove(&(cand.ip.clone(), cand.port));
+                            verified_cand = Some(cand.clone());
+                            break;
+                        }
+                        if candidates.len() > 1 {
+                            quarantine_endpoint(&mut quarantined, &cand.ip, cand.port, quarantine_ttl);
+                        }
+                    }
                 }
-                if abdicate_streak >= abdicate_needed {
-                    abdicate_streak = 0;
-                    promoted_at = None;
-                    role_state.set(ROLE_SECONDARY);
-                    let ep = role_state.epoch();
-                    tracing::info!(host = %target_ip, port = target_port, epoch = ep, "higher-priority Primary verified healthy via mTLS+MQTT; yielding back to Secondary");
-                    bus.publish(
-                        "local/central/selfRoleChange",
-                        format!(r#"{{"role":2,"source":"abdicate","epoch":{ep}}}"#).into_bytes(),
-                    );
-                    let dd = data_dir.clone();
-                    let pr = Arc::clone(&props);
-                    tokio::spawn(async move {
-                        persist_role_change_async(&dd, &pr, "secondary").await;
-                    });
-                    unhealthy_since = None;
-                    tracker.record(ProbeState::Healthy);
+                if let Some(cand) = verified_cand {
+                    abdicate_streak += 1;
+                    if abdicate_streak >= abdicate_needed {
+                        abdicate_streak = 0;
+                        promoted_at = None;
+                        role_state.set(ROLE_SECONDARY);
+                        let ep = role_state.epoch();
+                        tracing::info!(host = %cand.ip, port = cand.port, epoch = ep, "higher-priority Primary verified healthy via mTLS+MQTT; yielding back to Secondary");
+                        bus.publish(
+                            "local/central/selfRoleChange",
+                            format!(r#"{{"role":2,"source":"abdicate","epoch":{ep}}}"#).into_bytes(),
+                        );
+                        let dd = data_dir.clone();
+                        let pr = Arc::clone(&props);
+                        tokio::spawn(async move {
+                            persist_role_change_async(&dd, &pr, "secondary").await;
+                        });
+                        unhealthy_since = None;
+                        tracker.record(ProbeState::Healthy);
+                    } else {
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = tokio::time::sleep(retry_delay) => {}
+                        }
+                        continue;
+                    }
                 } else {
+                    abdicate_streak = 0;
                     tokio::select! {
                         _ = cancel.cancelled() => break,
                         _ = tokio::time::sleep(retry_delay) => {}
@@ -1539,55 +1726,95 @@ pub async fn run_secondary_hub(
                 }
             }
 
-            let connect_res = connect_and_sync_once(
-                &target_ip,
-                target_port,
-                effective_fs_port,
-                &psk_secret,
-                &client_id,
-                &target_did,
-                &target_prio,
-                &connector,
-                &data_dir,
-                &bus,
-                &props,
-                &store,
-                &role_state,
-                cancel.clone(),
-            )
-            .await;
+            let mut any_succeeded = false;
+            let mut last_err: Option<(String, anyhow::Error)> = None;
+            for cand in &active_candidates {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                if active_candidates.len() > 1 && is_self_cand(cand) {
+                    continue;
+                }
+                let connector = match get_or_build_mtls_connector(
+                    &mut tls_cfg_cache,
+                    &ca_pem,
+                    &dev_crt,
+                    &dev_key,
+                    &uid,
+                    &cand.did,
+                ) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        last_err = Some((cand.ip.clone(), e));
+                        continue;
+                    }
+                };
 
-            role_state.connected_to_primary.store(false, Ordering::Relaxed);
+                let connect_res = connect_and_sync_once(
+                    &cand.ip,
+                    cand.port,
+                    effective_fs_port,
+                    &psk_secret,
+                    &client_id,
+                    &cand.did,
+                    &cand.prio_str,
+                    &connector,
+                    &data_dir,
+                    &bus,
+                    &props,
+                    &store,
+                    &role_state,
+                    cancel.clone(),
+                )
+                .await;
 
-            match connect_res {
-                Ok(()) => {
-                    unhealthy_since = None;
-                    tracker.record(ProbeState::Healthy);
-                    if cancel.is_cancelled() {
+                role_state.connected_to_primary.store(false, Ordering::Relaxed);
+
+                match connect_res {
+                    Ok(()) => {
+                        quarantined.remove(&(cand.ip.clone(), cand.port));
+                        unhealthy_since = None;
+                        tracker.record(ProbeState::Healthy);
+                        any_succeeded = true;
                         break;
                     }
-                }
-                Err(e) => {
-                    let first_fail = *unhealthy_since.get_or_insert_with(Instant::now);
-                    let elapsed = first_fail.elapsed().as_secs();
-                    let offline_now = tracker.record(ProbeState::Failed) || elapsed >= failover_secs;
-                    tracing::debug!(error = %e, elapsed_s = elapsed, primary_offline = offline_now, "secondary mTLS link closed/failed");
-                    if offline_now && can_failover {
-                        let prev = role_state.set(ROLE_PRIMARY);
-                        if prev != ROLE_PRIMARY {
-                            promoted_at = Some(Instant::now());
-                            let ep = role_state.epoch();
-                            tracing::warn!(host = %target_ip, elapsed_s = elapsed, epoch = ep, "primary central unreachable; promoting to PRIMARY takeover");
-                            bus.publish(
-                                "local/central/selfRoleChange",
-                                format!(r#"{{"role":1,"source":"failover","epoch":{ep}}}"#).into_bytes(),
-                            );
-                            let dd = data_dir.clone();
-                            let pr = Arc::clone(&props);
-                            tokio::spawn(async move {
-                                persist_role_change_async(&dd, &pr, "primary").await;
-                            });
+                    Err(e) => {
+                        if candidates.len() > 1 {
+                            quarantine_endpoint(&mut quarantined, &cand.ip, cand.port, quarantine_ttl);
                         }
+                        tracing::debug!(host = %cand.ip, port = cand.port, error = %e, "secondary mTLS candidate failed; trying next if available");
+                        last_err = Some((cand.ip.clone(), e));
+                    }
+                }
+            }
+
+            if any_succeeded && cancel.is_cancelled() {
+                break;
+            }
+            if !any_succeeded && !cancel.is_cancelled() {
+                let first_fail = *unhealthy_since.get_or_insert_with(Instant::now);
+                let elapsed = first_fail.elapsed().as_secs();
+                let offline_now = tracker.record(ProbeState::Failed) || elapsed >= failover_secs;
+                let (failed_host, err_msg) = match last_err {
+                    Some((h, e)) => (h, e.to_string()),
+                    None => (prod_host.clone(), "no reachable primary candidates".to_string()),
+                };
+                tracing::debug!(host = %failed_host, error = %err_msg, elapsed_s = elapsed, primary_offline = offline_now, "all primary candidates failed");
+                if offline_now && can_failover {
+                    let prev = role_state.set(ROLE_PRIMARY);
+                    if prev != ROLE_PRIMARY {
+                        promoted_at = Some(Instant::now());
+                        let ep = role_state.epoch();
+                        tracing::warn!(host = %failed_host, elapsed_s = elapsed, epoch = ep, "primary central unreachable; promoting to PRIMARY takeover");
+                        bus.publish(
+                            "local/central/selfRoleChange",
+                            format!(r#"{{"role":1,"source":"failover","epoch":{ep}}}"#).into_bytes(),
+                        );
+                        let dd = data_dir.clone();
+                        let pr = Arc::clone(&props);
+                        tokio::spawn(async move {
+                            persist_role_change_async(&dd, &pr, "primary").await;
+                        });
                     }
                 }
             }
@@ -1866,6 +2093,9 @@ async fn connect_and_sync_once(
     let mut rx_buf = Vec::with_capacity(16384);
     let mut tmp = [0u8; 8192];
     let mut sub_sent = false;
+    let mut sub_expected = 0usize;
+    let mut sub_deadline: Option<tokio::time::Instant> = None;
+    let mut session_ready = false;
     let mut seq = 1u32;
     let mut ping_tick = tokio::time::interval(Duration::from_secs(10));
     ping_tick.tick().await;
@@ -1897,6 +2127,41 @@ async fn connect_and_sync_once(
                     if code != 0 {
                         bail!("primary MQTT CONNACK rejected: code={code}");
                     }
+                    if sub_sent {
+                        bail!("duplicate primary MQTT CONNACK");
+                    }
+                    sub_sent = true;
+                    let mut filters = vec![
+                        "master/#".to_string(),
+                        "remote/central/#".to_string(),
+                        "remote/hotDataSync/#".to_string(),
+                        "remote/fileSync/#".to_string(),
+                    ];
+                    if !client_id.is_empty() {
+                        filters.push(format!("{client_id}/#"));
+                    }
+                    sub_expected = filters.len();
+                    let sub = encode_mqtt_packet(&MqttPacket::Subscribe {
+                        packet_id: 1,
+                        filters,
+                    })?;
+                    tls_write_timed(&mut tls, &sub).await?;
+                    sub_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(8));
+                }
+                MqttPacket::SubAck { packet_id, codes } => {
+                    if !sub_sent || session_ready {
+                        bail!("unexpected primary MQTT SUBACK");
+                    }
+                    if packet_id != 1
+                        || codes.len() != sub_expected
+                        || codes.iter().any(|code| *code > 2)
+                    {
+                        bail!(
+                            "primary MQTT SUBACK rejected: packet_id={packet_id} codes={codes:?} expected={sub_expected}"
+                        );
+                    }
+                    sub_deadline = None;
+                    session_ready = true;
                     let prev = role_state.set(ROLE_SECONDARY);
                     role_state.connected_to_primary.store(true, Ordering::Relaxed);
                     role_state.master_port.store(port, Ordering::Relaxed);
@@ -1915,41 +2180,25 @@ async fn connect_and_sync_once(
                             persist_role_change_async(&dd, &pr, "secondary").await;
                         });
                     }
-                    if !sub_sent {
-                        sub_sent = true;
-                        let mut filters = vec![
-                            "master/#".to_string(),
-                            "remote/central/#".to_string(),
-                            "remote/hotDataSync/#".to_string(),
-                            "remote/fileSync/#".to_string(),
-                        ];
-                        if !client_id.is_empty() {
-                            filters.push(format!("{client_id}/#"));
-                        }
-                        let sub = encode_mqtt_packet(&MqttPacket::Subscribe {
-                            packet_id: 1,
-                            filters,
-                        })?;
-                        tls_write_timed(&mut tls, &sub).await?;
-
-                        // Announce hotDataSync/secondaryReady in MIPS TLV framing
-                        let hds_ready = pack_mips_message(seq, br#"{"apiLevel":1}"#, None, "local");
-                        seq = seq.wrapping_add(1);
-                        let ready_wire = encode_mqtt_packet(&MqttPacket::Publish {
-                            topic: "master/hotDataSync/secondaryReady".into(),
-                            payload: hds_ready,
-                            qos: 0,
-                            packet_id: None,
-                        })?;
-                        tls_write_timed(&mut tls, &ready_wire).await?;
-                        tracing::info!(primary = %host, port, master_did = %target_did, "connected to Primary mTLS broker & subscribed");
-                        if filesync_port > 0 && !psk_secret.is_empty() {
-                            fs_pending.store(true, Ordering::Release);
-                            fs_notify.notify_one();
-                        }
+                    let hds_ready = pack_mips_message(seq, br#"{"apiLevel":1}"#, None, "local");
+                    seq = seq.wrapping_add(1);
+                    let ready_wire = encode_mqtt_packet(&MqttPacket::Publish {
+                        topic: "master/hotDataSync/secondaryReady".into(),
+                        payload: hds_ready,
+                        qos: 0,
+                        packet_id: None,
+                    })?;
+                    tls_write_timed(&mut tls, &ready_wire).await?;
+                    tracing::info!(primary = %host, port, master_did = %target_did, "connected to Primary mTLS broker & subscribed");
+                    if filesync_port > 0 && !psk_secret.is_empty() {
+                        fs_pending.store(true, Ordering::Release);
+                        fs_notify.notify_one();
                     }
                 }
                 MqttPacket::Publish { topic, payload, qos, packet_id } => {
+                    if !session_ready {
+                        bail!("primary MQTT PUBLISH before successful SUBACK");
+                    }
                     if qos == 1 {
                         if let Some(pid) = packet_id {
                             tls_write_timed(&mut tls, &encode_mqtt_packet(&MqttPacket::PubAck { packet_id: pid })?)
@@ -1987,7 +2236,7 @@ async fn connect_and_sync_once(
                     }
                     bus.publish(&topic, json_bytes);
                 }
-                MqttPacket::PingResp | MqttPacket::SubAck { .. } | MqttPacket::PubAck { .. } => {}
+                MqttPacket::PingResp | MqttPacket::PubAck { .. } => {}
                 MqttPacket::Disconnect => {
                     flush_hds_batch(&mut pending_hds, &mut hds_first_at, &mut hds_flush_at, store, role_state).await;
                     if let Some(ref mut g) = fs_guard {
@@ -2002,12 +2251,23 @@ async fn connect_and_sync_once(
             rx_buf.shrink_to(16384);
         }
 
+        if sub_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            break Err(anyhow::anyhow!("primary MQTT SUBACK timeout"));
+        }
         if last_rx.elapsed() >= Duration::from_secs(35) {
             break Err(anyhow::anyhow!("mTLS primary keepalive rx timeout (>35s)"));
         }
 
         tokio::select! {
             _ = cancel.cancelled() => break Ok(()),
+            _ = async {
+                match sub_deadline {
+                    Some(dl) => tokio::time::sleep_until(dl).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                break Err(anyhow::anyhow!("primary MQTT SUBACK timeout"));
+            }
             _ = async {
                 match hds_flush_at {
                     Some(dl) => tokio::time::sleep_until(dl).await,

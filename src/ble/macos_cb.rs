@@ -12,6 +12,8 @@ pub type RawAdvMsg = super::BleAdvMsg;
 const CORR_CACHE_MAX: usize = 512;
 const CORR_CACHE_TTL: Duration = Duration::from_secs(3_900);
 const MFR_XIAOMI: u16 = 0x038F;
+#[cfg(any(target_os = "macos", test))]
+const ORDER_COMPACT_SLACK: usize = 64;
 
 static CB_STATE: AtomicI32 = AtomicI32::new(0);
 static CB_TX: OnceLock<RwLock<Option<mpsc::Sender<RawAdvMsg>>>> = OnceLock::new();
@@ -57,6 +59,13 @@ impl CbUuidMacCache {
         }
         self.map.insert(uuid, (mac_le, now));
         self.order.push_back((uuid, now));
+        // Refreshing a UUID leaves its older order entries stale; drop them once the
+        // queue outgrows the live map so high-rate advertisers cannot grow it unbounded.
+        if self.order.len() > ORDER_COMPACT_SLACK + 2 * self.map.len() {
+            let map = &self.map;
+            self.order
+                .retain(|&(u, ts)| map.get(&u).is_some_and(|&(_, cur)| cur == ts));
+        }
     }
 
     fn get(&mut self, uuid: u128, now: Instant) -> Option<[u8; 6]> {
@@ -158,7 +167,13 @@ mod ffi {
         fn xh_macos_cb_stop();
     }
 
-    extern "C" fn on_adv(uuid16: u16, data: *const u8, len: usize, rssi: i32, uuid_cstr: *const c_char) {
+    extern "C" fn on_adv(
+        uuid16: u16,
+        data: *const u8,
+        len: usize,
+        rssi: i32,
+        uuid_cstr: *const c_char,
+    ) {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if data.is_null() || len == 0 || len > 512 {
                 return;
@@ -170,10 +185,12 @@ mod ffi {
                 parse_cb_uuid_u128(unsafe { CStr::from_ptr(uuid_cstr) }.to_bytes())
             };
             let corr = CB_CORR.get_or_init(|| Mutex::new(CbUuidMacCache::new()));
-            let resolved = corr
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .resolve(cb_uuid, uuid16, slice, Instant::now());
+            let resolved = corr.lock().unwrap_or_else(|e| e.into_inner()).resolve(
+                cb_uuid,
+                uuid16,
+                slice,
+                Instant::now(),
+            );
             let Some((eff_uuid16, mac)) = resolved else {
                 return;
             };
@@ -243,25 +260,63 @@ mod tests {
         let u = parse_cb_uuid_u128(b"11111111-2222-3333-4444-555555555555").unwrap();
         let t0 = Instant::now();
         // Pure 11-byte 0x038F identity frame learns MAC [0x17, 0x33, 0x05, 0x07, 0xC1, 0xA4] without emitting
-        let mfr_id = [0x10u8, 0x59, 0x0B, 0x52, 0x01, 0x17, 0x33, 0x05, 0x07, 0xC1, 0xA4];
+        let mfr_id = [
+            0x10u8, 0x59, 0x0B, 0x52, 0x01, 0x17, 0x33, 0x05, 0x07, 0xC1, 0xA4,
+        ];
         assert_eq!(cache.resolve(Some(u), MFR_XIAOMI, &mfr_id, t0), None);
 
         // 40 minutes later (< 65 min TTL), frameless 0xFE95 frame resolves cached MAC
         let frameless = [0x48u8, 0x59, 0x0B, 0x52, 0x02, 0xAB, 0xCD, 0xEF];
         let res = cache.resolve(Some(u), 0xFE95, &frameless, t0 + Duration::from_secs(2_400));
-        assert_eq!(res, Some((0xFE95, Some([0x17, 0x33, 0x05, 0x07, 0xC1, 0xA4]))));
+        assert_eq!(
+            res,
+            Some((0xFE95, Some([0x17, 0x33, 0x05, 0x07, 0xC1, 0xA4])))
+        );
 
         // Object-bearing 0x038F frame forwards directly as 0xFE95 with MAC
-        let mfr_obj = [0x50u8, 0x50, 0x0B, 0x52, 0x03, 0x17, 0x33, 0x05, 0x07, 0xC1, 0xA4, 0x04, 0x10, 0x02, 0xE6, 0x00];
+        let mfr_obj = [
+            0x50u8, 0x50, 0x0B, 0x52, 0x03, 0x17, 0x33, 0x05, 0x07, 0xC1, 0xA4, 0x04, 0x10, 0x02,
+            0xE6, 0x00,
+        ];
         assert_eq!(
-            cache.resolve(Some(u), MFR_XIAOMI, &mfr_obj, t0 + Duration::from_secs(2_401)),
+            cache.resolve(
+                Some(u),
+                MFR_XIAOMI,
+                &mfr_obj,
+                t0 + Duration::from_secs(2_401)
+            ),
             Some((0xFE95, Some([0x17, 0x33, 0x05, 0x07, 0xC1, 0xA4])))
         );
 
         // Past 65 min after last refresh (2401 + 3901), correlation expires cleanly
         assert_eq!(
-            cache.resolve(Some(u), 0xFE95, &frameless, t0 + Duration::from_secs(2_401 + 3_901)),
+            cache.resolve(
+                Some(u),
+                0xFE95,
+                &frameless,
+                t0 + Duration::from_secs(2_401 + 3_901)
+            ),
             Some((0xFE95, None))
         );
+    }
+
+    #[test]
+    fn cb_uuid_order_queue_stays_bounded_under_high_rate_refresh() {
+        let mut cache = CbUuidMacCache::new();
+        let t0 = Instant::now();
+        let mac = [0x17, 0x33, 0x05, 0x07, 0xC1, 0xA4];
+        for i in 0..100_000u64 {
+            let u = 1 + (i % 4) as u128;
+            cache.put(u, mac, t0 + Duration::from_millis(i));
+        }
+        assert_eq!(cache.map.len(), 4);
+        assert!(
+            cache.order.len() <= ORDER_COMPACT_SLACK + 2 * CORR_CACHE_MAX,
+            "order grew to {}",
+            cache.order.len()
+        );
+        assert!(cache.order.len() <= ORDER_COMPACT_SLACK + 2 * cache.map.len() + 1);
+        // Live entries still resolve after compaction
+        assert_eq!(cache.get(3, t0 + Duration::from_secs(200)), Some(mac));
     }
 }

@@ -108,9 +108,9 @@
   <text x="604" y="382" class="mono">2048 槽预解密去重 · EID 映射</text>
 
   <rect x="842" y="330" width="234" height="58" class="box"/>
-  <text x="856" y="351" class="box-title">Mesh 代理、RDT 与健康监测</text>
+  <text x="856" y="351" class="box-title">Mesh 代理、设备检测与健康监测</text>
   <text x="856" y="368" class="mono">0x1828 SAR · 0x038F 与 SIG HSL</text>
-  <text x="856" y="382" class="mono">256-SEQ 预留 · RDT · 三态监测</text>
+  <text x="856" y="382" class="mono">256-SEQ 预留 · 设备检测 · 三态监测</text>
 
   <rect x="590" y="402" width="486" height="48" class="box"/>
   <text x="606" y="423" class="box-title">Lifeguard 三态健康监测与离线密钥库</text>

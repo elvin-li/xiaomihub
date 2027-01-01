@@ -14,6 +14,9 @@ configuration:
   offline_floor:
     name: "Hard Offline Mode"
     description: "Block all outbound non-loopback cloud connections."
+  allow_non_private_lan_ip:
+    name: "Allow Non-Private LAN IP"
+    description: "Allow auto-detection to pick a public or CGNAT (100.64.0.0/10) source address. Off by default: only up, multicast, non-tunnel RFC1918 interfaces routed toward the primary hub are used."
   luci_port:
     name: "Web Console Port"
     description: "Management UI and identity console port (default 18088)."
@@ -43,7 +46,7 @@ configuration:
     description: "Decrypt 0xFE95 MiBeacon v2-v5 broadcasts locally."
   enable_ble_mesh:
     name: "Enable BLE Mesh Proxy & Control"
-    description: "Active Xiaomi 0x038F / SIG Mesh control and 0xFE95 RDT provisioning."
+    description: "Active Xiaomi 0x038F / SIG Mesh control with 0xFE95 unprovisioned-device detection."
   enable_esphome_proxies:
     name: "Enable ESPHome Proxy Pool"
     description: "Connect to up to 16 ESPHome :6053 Bluetooth proxies."

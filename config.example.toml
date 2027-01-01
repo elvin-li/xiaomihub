@@ -9,6 +9,7 @@ miwifi_hostname = "MiWiFi-RD08-0000"
 data_dir = "./data"
 identity_dir = "./identity"
 offline_floor = false            # Hard offline barrier: block all non-loopback egress
+allow_non_private_lan_ip = false # Allow LAN IP auto-detect to pick public/CGNAT sources (default: RFC1918 only)
 
 [identity]
 did = ""

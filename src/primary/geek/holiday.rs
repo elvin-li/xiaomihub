@@ -592,7 +592,16 @@ mod tests {
         up.store(true, Ordering::SeqCst);
         bus.publish(CLOUD_STATUS_TOPIC, br#"{"status":"cloud_connected"}"#.to_vec());
         assert!(wait_for(1).await);
-        assert!(m.path().exists());
+        let saved = tokio::time::timeout(Duration::from_secs(2), async {
+            while !m.path().exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            saved.is_ok(),
+            "holiday sync request completed without saving its result"
+        );
         // Still connected: the next round is hours away.
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(reqs.load(Ordering::SeqCst), 1);

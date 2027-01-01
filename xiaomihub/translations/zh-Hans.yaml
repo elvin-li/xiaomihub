@@ -14,6 +14,9 @@ configuration:
   offline_floor:
     name: "纯本地硬离线模式"
     description: "开启后阻止一切非回环云端外连。"
+  allow_non_private_lan_ip:
+    name: "允许非私网 LAN IP"
+    description: "允许自动探测选用公网或 CGNAT(100.64.0.0/10)源地址。默认关闭：只使用通往主中枢路由、已启用、支持组播且非隧道的 RFC1918 网卡。"
   luci_port:
     name: "Web 管理控制台端口"
     description: "管理台（/identity）与配置接口端口（默认 18088）。"
@@ -43,7 +46,7 @@ configuration:
     description: "本地解密 0xFE95 MiBeacon v2–v5 传感器与按键广播。"
   enable_ble_mesh:
     name: "启用 BLE Mesh 主动控制"
-    description: "支持 Xiaomi 0x038F / SIG Mesh 控制与 0xFE95 RDT 配网。"
+    description: "支持 Xiaomi 0x038F / SIG Mesh 控制与 0xFE95 未配网设备检测。"
   enable_esphome_proxies:
     name: "启用 ESPHome 蓝牙代理池"
     description: "接入最多 16 个 ESP32 ESPHome (:6053) 蓝牙代理节点。"

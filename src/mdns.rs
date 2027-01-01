@@ -484,6 +484,66 @@ impl PeerDiscoveryStore {
         g.mdns.values().chain(g.beacon.values()).cloned().collect()
     }
 
+    /// Return all eligible online Primary candidates in the same home (`mid`), excluding self,
+    /// deduplicated by `(ip, port)` and ordered with configured `preferred_did`/`preferred_ip`
+    /// first, then descending [`compare_profiles`].
+    pub fn ranked_primaries_for_home(
+        &self,
+        self_mid: &[u8; 8],
+        self_did: u64,
+        self_ip: Ipv4Addr,
+        preferred_did: Option<u64>,
+        preferred_ip: Option<Ipv4Addr>,
+    ) -> Vec<DiscoveredPeer> {
+        if *self_mid == [0u8; 8] {
+            return Vec::new();
+        }
+        let now = Instant::now();
+        let mut g = self.peers.write().unwrap_or_else(|e| e.into_inner());
+        Self::prune_and_cap_locked(&mut g, now);
+        let mut by_ep: HashMap<(Ipv4Addr, u16), DiscoveredPeer> = HashMap::new();
+        for p in g.mdns.values().chain(g.beacon.values()) {
+            if p.ip == self_ip || p.ip.is_loopback() || p.ip.is_unspecified() {
+                continue;
+            }
+            if p.port == 0 || p.profile.online != 1 {
+                continue;
+            }
+            if self_did != 0 && p.profile.did == self_did {
+                continue;
+            }
+            if p.profile.mid != *self_mid || p.profile.role != ROLE_PRIMARY {
+                continue;
+            }
+            let key = (p.ip, p.port);
+            match by_ep.get(&key) {
+                Some(cur) if compare_profiles(&p.profile, &cur.profile) != std::cmp::Ordering::Greater => {}
+                _ => {
+                    by_ep.insert(key, p.clone());
+                }
+            }
+        }
+        let mut out: Vec<DiscoveredPeer> = by_ep.into_values().collect();
+        let pref_score = |p: &DiscoveredPeer| -> u8 {
+            let did_ok = preferred_did.is_some_and(|d| d != 0 && p.profile.did == d);
+            let ip_ok = preferred_ip.is_some_and(|ip| p.ip == ip);
+            match (did_ok, ip_ok) {
+                (true, true) => 3,
+                (true, false) => 2,
+                (false, true) => 1,
+                (false, false) => 0,
+            }
+        };
+        out.sort_by(|a, b| {
+            pref_score(b)
+                .cmp(&pref_score(a))
+                .then_with(|| compare_profiles(&b.profile, &a.profile))
+                .then_with(|| a.ip.cmp(&b.ip))
+                .then_with(|| a.port.cmp(&b.port))
+        });
+        out
+    }
+
     /// Find best Primary candidate in the same home (`mid`), excluding self.
     /// Rejects offline peers, port 0, and returns `None` when `self_mid` is all-zero.
     pub fn best_primary_for_home(
@@ -501,12 +561,21 @@ impl PeerDiscoveryStore {
         g.mdns
             .values()
             .chain(g.beacon.values())
-            .filter(|p| p.ip != self_ip && !p.ip.is_loopback() && !p.ip.is_unspecified())
-            .filter(|p| p.port > 0 && p.profile.online == 1)
-            .filter(|p| self_did == 0 || p.profile.did != self_did)
-            .filter(|p| p.profile.mid == *self_mid)
-            .filter(|p| p.profile.role == ROLE_PRIMARY)
-            .max_by(|a, b| compare_profiles(&a.profile, &b.profile))
+            .filter(|p| {
+                p.ip != self_ip
+                    && !p.ip.is_loopback()
+                    && !p.ip.is_unspecified()
+                    && p.port != 0
+                    && p.profile.online == 1
+                    && (self_did == 0 || p.profile.did != self_did)
+                    && p.profile.mid == *self_mid
+                    && p.profile.role == ROLE_PRIMARY
+            })
+            .max_by(|a, b| {
+                compare_profiles(&a.profile, &b.profile)
+                    .then_with(|| b.ip.cmp(&a.ip))
+                    .then_with(|| b.port.cmp(&a.port))
+            })
             .cloned()
     }
 }

@@ -425,3 +425,156 @@ async fn otu_replies_reach_cloud_rpc_and_requests_reach_rpc_down() {
     assert!(ack.try_recv().is_ok(), "reply not forwarded to rpcAck");
     assert_eq!(&*down.try_recv().unwrap().topic, "local/ot/rpcDown/miIO.info");
 }
+
+#[tokio::test]
+async fn ots_ignores_kplv_sync_and_rpc_before_login_ack() {
+    use tokio::net::TcpListener;
+
+    let psk = *b"0123456789abcdef";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (pre_checked_tx, pre_checked_rx) = tokio::sync::oneshot::channel::<()>();
+    let (send_ack_tx, send_ack_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let srv_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let (mut sess, _id) = PskSession::accept(tcp, |_| Some(psk.to_vec())).await.unwrap();
+
+        // Read initial client OTS_MSG_LOGIN frame.
+        let mut rx_buf = Vec::new();
+        loop {
+            let chunk = sess.read_app_chunk(4096).await.unwrap();
+            assert!(!chunk.is_empty());
+            rx_buf.extend_from_slice(&chunk);
+            if let Some((_, mtype, _, used)) = decode_ots_frame(&rx_buf).unwrap() {
+                rx_buf.drain(..used);
+                assert_eq!(mtype, OTS_MSG_LOGIN);
+                break;
+            }
+        }
+
+        // Send KPLV, SYNC, and RPC_UP BEFORE any login acknowledgement.
+        let kplv = encode_ots_frame(1, OTS_MSG_KPLV, &[]).unwrap();
+        let sync = encode_ots_frame(2, OTS_MSG_SYNC, &encode_ots_sync_payload(1_700_000_000_000)).unwrap();
+        let pre_rpc = encode_ots_frame(
+            3,
+            OTS_MSG_RPC_UP,
+            br#"{"id":77,"method":"local.status","params":[]}"#,
+        )
+        .unwrap();
+        sess.write_all_app(&kplv).await.unwrap();
+        sess.write_all_app(&sync).await.unwrap();
+        sess.write_all_app(&pre_rpc).await.unwrap();
+
+        // Client must NOT reply with RPC_ACK before login ack.
+        let unexpected = tokio::time::timeout(Duration::from_millis(120), sess.read_app_chunk(4096)).await;
+        assert!(unexpected.is_err(), "client must not respond to pre-login frames");
+        let _ = pre_checked_tx.send(());
+
+        // Now wait for test harness to assert state, then send explicit login ack ([0]).
+        let _ = send_ack_rx.await;
+        let login_ack = encode_ots_frame(4, OTS_MSG_LOGIN_ACK, &[0u8]).unwrap();
+        sess.write_all_app(&login_ack).await.unwrap();
+
+        // Client sends OTS_MSG_SYNC after login ack.
+        let mut got_sync = false;
+        while !got_sync {
+            let chunk = tokio::time::timeout(Duration::from_secs(2), sess.read_app_chunk(4096))
+                .await
+                .unwrap()
+                .unwrap();
+            rx_buf.extend_from_slice(&chunk);
+            while let Some((_, mtype, _, used)) = decode_ots_frame(&rx_buf).unwrap() {
+                rx_buf.drain(..used);
+                if mtype == OTS_MSG_SYNC {
+                    got_sync = true;
+                    break;
+                }
+            }
+        }
+
+        // Send post-login RPC and verify client responds with RPC_ACK.
+        let post_rpc = encode_ots_frame(
+            5,
+            OTS_MSG_RPC_UP,
+            br#"{"id":88,"method":"local.status","params":[]}"#,
+        )
+        .unwrap();
+        sess.write_all_app(&post_rpc).await.unwrap();
+        let mut got_ack = false;
+        while !got_ack {
+            let chunk = tokio::time::timeout(Duration::from_secs(2), sess.read_app_chunk(4096))
+                .await
+                .unwrap()
+                .unwrap();
+            rx_buf.extend_from_slice(&chunk);
+            while let Some((_, mtype, pl, used)) = decode_ots_frame(&rx_buf).unwrap() {
+                rx_buf.drain(..used);
+                if mtype == OTS_MSG_RPC_ACK {
+                    let v: Value = serde_json::from_slice(&pl).unwrap();
+                    assert_eq!(v["id"], 88);
+                    got_ack = true;
+                    break;
+                }
+            }
+        }
+        let _ = sess.close().await;
+    });
+
+    let bus = Arc::new(MipsBus::new());
+    let mut status_rx = bus.subscribe("local/ot/cloudStatus");
+    let mut rpc_down = bus.subscribe("local/ot/rpcDown/#");
+    let role = Arc::new(HubRoleState::new(crate::secondary::ROLE_SECONDARY));
+    let (_tx, mut up_rx) = tokio::sync::mpsc::channel(4);
+    let drops = std::sync::atomic::AtomicU64::new(0);
+    let cancel = CancellationToken::new();
+
+    let bus_c = Arc::clone(&bus);
+    let role_c = Arc::clone(&role);
+    let cancel_c = cancel.clone();
+    let cli_task = tokio::spawn(async move {
+        let mut last_drops = 0u64;
+        run_ots_session_port(
+            "127.0.0.1",
+            port,
+            200000002,
+            "DID=200000002",
+            &psk,
+            "xiaomi.router.rd08",
+            "RD08",
+            "00:11:22:33:44:55",
+            "30313233343536373839616263646566",
+            Ipv4Addr::new(127, 0, 0, 1),
+            &bus_c,
+            &role_c,
+            &mut up_rx,
+            &drops,
+            &mut last_drops,
+            cancel_c,
+        )
+        .await
+    });
+
+    pre_checked_rx.await.unwrap();
+    assert!(!role.cloud_connected.load(Ordering::Relaxed), "pre-login frames must not mark cloud_connected");
+    assert!(status_rx.try_recv().is_err(), "pre-login frames must not emit cloudStatus");
+    assert!(rpc_down.try_recv().is_err(), "pre-login RPC must not be dispatched to bus");
+
+    let _ = send_ack_tx.send(());
+    let status_msg = tokio::time::timeout(Duration::from_secs(2), status_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&status_msg.payload).contains("cloud_connected"));
+    assert!(role.cloud_connected.load(Ordering::Relaxed));
+
+    let rpc_msg = tokio::time::timeout(Duration::from_secs(2), rpc_down.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&rpc_msg.payload).contains("\"id\":88"));
+
+    srv_task.await.unwrap();
+    let res = cli_task.await.unwrap().unwrap();
+    assert!(res, "post-login session with RPC activity should be marked stable");
+}

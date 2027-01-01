@@ -12,7 +12,7 @@ pub use mesh_core::mibeacon::{
     is_placeholder_beaconkey, is_valid_empty_mibeacon_eid, is_zero_payload_event_eid,
     mac_le_to_u64, parse_beaconkey_hex, parse_mac_le, parse_mac_u64, parse_mibeacon,
     parse_mibeacon_objects, parse_mibeacon_objects_ref, parse_mibeacon_ref, MiBeaconFrame,
-    MiBeaconReplayWindow,
+    MiBeaconReplayEntry, MiBeaconReplaySnapshot, MiBeaconReplayWindow,
 };
 
 /// Parse TLV objects from decrypted MiBeacon payload, preserving valid zero-length
@@ -31,10 +31,68 @@ pub fn parse_live_mibeacon_objects_ref(pt: &[u8]) -> Vec<(u16, &[u8])> {
 /// Map decoded MiBeacon EID TLV objects into `(SENSOR_SIID=90, piid, LinkVal)` tuples
 /// via the unified zero-panic `mesh_core::mibeacon` decoder.
 pub fn decode_mibeacon_eid_to_props(eid: u16, edata: &[u8]) -> Vec<(u32, u32, LinkVal)> {
+    #[cfg(test)]
+    EID_DECODE_CALLS.with(|calls| calls.set(calls.get() + 1));
     mesh_core::mibeacon::decode_mibeacon_eid_to_props(eid, edata)
         .into_iter()
         .map(|(s, p, v)| (s, p, LinkVal::from(v)))
         .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    static EID_DECODE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Default)]
+pub(crate) struct MiBeaconEidViews {
+    pub(crate) bus: Vec<(u32, u32, LinkVal)>,
+    pub(crate) link: Vec<(u32, u32, LinkVal)>,
+}
+
+/// Decode one EID once and derive both the synthetic bus properties and UniHome's raw/mapped
+/// view. The common mapped path previously called the mesh-core decoder separately for each view.
+pub(crate) fn decode_mibeacon_eid_views(
+    eid: u16,
+    edata: &[u8],
+    include_bus: bool,
+) -> MiBeaconEidViews {
+    if eid == 0 {
+        return MiBeaconEidViews::default();
+    }
+    let raw_link = matches!(eid, 0x484F | 0x4850 | 0x5412 | 0x5413);
+    let zero_event = is_zero_payload_event_eid(eid);
+    let mapped = if include_bus || (!raw_link && !zero_event) {
+        decode_mibeacon_eid_to_props(eid, edata)
+    } else {
+        Vec::new()
+    };
+    let bus = if include_bus {
+        mapped.clone()
+    } else {
+        Vec::new()
+    };
+    let link = if raw_link {
+        if edata.is_empty() {
+            Vec::new()
+        } else {
+            vec![(0, eid as u32, LinkVal::Str(hex::encode(edata)))]
+        }
+    } else if zero_event {
+        let hex_s = if edata.is_empty() {
+            "00".to_string()
+        } else {
+            hex::encode(edata)
+        };
+        vec![(0, eid as u32, LinkVal::Str(hex_s))]
+    } else if !mapped.is_empty() {
+        mapped
+    } else if !edata.is_empty() {
+        vec![(0, eid as u32, LinkVal::Str(hex::encode(edata)))]
+    } else {
+        Vec::new()
+    };
+    MiBeaconEidViews { bus, link }
 }
 
 /// Map a MiBeacon EID TLV object for UniHome Link:
@@ -45,33 +103,7 @@ pub fn decode_mibeacon_eid_to_props(eid: u16, edata: &[u8]) -> Vec<(u32, u32, Li
 /// - Zero-length authenticated event TLVs (button/reset/doorbell) emit `"00"` so UniHome's
 ///   `_decode_siid0` (which requires non-empty bytes) decodes them.
 pub fn decode_mibeacon_eid_for_link(eid: u16, edata: &[u8]) -> Vec<(u32, u32, LinkVal)> {
-    if eid == 0 {
-        return Vec::new();
-    }
-    if matches!(eid, 0x484F | 0x4850 | 0x5412 | 0x5413) {
-        return if edata.is_empty() {
-            Vec::new()
-        } else {
-            vec![(0, eid as u32, LinkVal::Str(hex::encode(edata)))]
-        };
-    }
-    if is_zero_payload_event_eid(eid) {
-        let hex_s = if edata.is_empty() {
-            "00".to_string()
-        } else {
-            hex::encode(edata)
-        };
-        return vec![(0, eid as u32, LinkVal::Str(hex_s))];
-    }
-    let mapped = decode_mibeacon_eid_to_props(eid, edata);
-    if !mapped.is_empty() {
-        return mapped;
-    }
-    if !edata.is_empty() {
-        vec![(0, eid as u32, LinkVal::Str(hex::encode(edata)))]
-    } else {
-        Vec::new()
-    }
+    decode_mibeacon_eid_views(eid, edata, false).link
 }
 
 #[cfg(test)]
@@ -201,6 +233,23 @@ mod tests {
     }
 
     #[test]
+    fn shared_bus_and_link_views_decode_each_eid_once() {
+        EID_DECODE_CALLS.with(|calls| calls.set(0));
+        let views = decode_mibeacon_eid_views(0x100A, &[90], true);
+        assert_eq!(
+            views.bus,
+            vec![(SENSOR_SIID, crate::integrations::unihome_link::PIID_BATTERY, LinkVal::Int(90))]
+        );
+        assert_eq!(views.link, views.bus);
+        EID_DECODE_CALLS.with(|calls| assert_eq!(calls.get(), 1));
+
+        EID_DECODE_CALLS.with(|calls| calls.set(0));
+        let raw = decode_mibeacon_eid_views(0x5413, &[1], true);
+        assert_eq!(raw.link, vec![(0, 0x5413, LinkVal::Str("01".into()))]);
+        EID_DECODE_CALLS.with(|calls| assert_eq!(calls.get(), 1));
+    }
+
+    #[test]
     fn zero_len_ks2bb_buttons_decode_to_action_props_and_truncate_padding() {
         for (eid, expected) in [(0x560Cu16, "single"), (0x560D, "double"), (0x560E, "long")] {
             assert_eq!(
@@ -213,6 +262,9 @@ mod tests {
             );
         }
         let padded = [0x0C, 0x56, 0x00, 0x00, 0x00, 0x00, 0x0A, 0x10, 0x01, 0x50];
-        assert_eq!(parse_live_mibeacon_objects_ref(&padded), vec![(0x560C, &[][..])]);
+        assert_eq!(
+            parse_live_mibeacon_objects_ref(&padded),
+            vec![(0x560C, &[][..])]
+        );
     }
 }

@@ -516,6 +516,62 @@ fn extract_query_param_strips_fragment_and_handles_missing() {
     assert_eq!(extract_query_param("other=1#xh_handoff=bad", "xh_handoff"), None);
 }
 
+#[test]
+fn handoff_always_injects_one_shot_consumer_even_when_auto_login_is_off() {
+    assert!(!should_inject_auto_login(false, ""));
+    assert!(should_inject_auto_login(true, ""));
+    assert!(should_inject_auto_login(false, "xh_handoff=secret"));
+    assert!(!should_inject_auto_login(false, "xh_handoff=#fragment"));
+
+    // Early token stripper must appear inside <head> BEFORE any subresource tag.
+    let html = b"<!DOCTYPE html><html><head><link rel=\"stylesheet\" href=\"/app.css\"><script src=\"/app.js\"></script></head><body><h1>Hi</h1></body></html>";
+    let injected = String::from_utf8(inject_auto_login(html)).unwrap();
+    let strip_pos = injected.find("history.replaceState").expect("missing early replaceState");
+    let link_pos = injected.find("/app.css").expect("missing subresource link");
+    assert!(
+        strip_pos < link_pos,
+        "xh_handoff stripper must run before <head> subresources"
+    );
+}
+
+#[tokio::test]
+async fn handoff_http_get_injects_consumer_and_no_referrer_when_auto_login_disabled() {
+    let (root, port, tok, task) = start_ws_test_server("handoff_off").await;
+    // Explicitly disable persistent geek_auto_login.
+    atomic_write_bytes(
+        &root.join("local/ble-gateway.json"),
+        br#"{"geek_auto_login":false}"#,
+        0o600,
+    )
+    .unwrap();
+
+    let resp = send_http(HttpRequest {
+        url: &format!("http://127.0.0.1:{port}/?xh_handoff=deadbeef"),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.header("referrer-policy"), Some("no-referrer"));
+    let body = String::from_utf8_lossy(&resp.body);
+    assert!(body.contains("__xh_geek_passcode"), "handoff consumer must be injected");
+    assert!(body.contains("__xhGeekHandoff"), "early head handoff stripper must be injected");
+
+    let plain = send_http(HttpRequest {
+        url: &format!("http://127.0.0.1:{port}/"),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(plain.status, 200);
+    assert_eq!(plain.header("referrer-policy"), None);
+    assert!(!String::from_utf8_lossy(&plain.body).contains("__xh_geek_passcode"));
+
+    tok.cancel();
+    let _ = task.await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 async fn start_ws_test_server(tag: &str) -> (std::path::PathBuf, u16, CancellationToken, tokio::task::JoinHandle<()>) {
     let root = std::env::temp_dir().join(format!("xh_geek_{tag}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
