@@ -351,25 +351,6 @@ async fn transmit_access_network_pdus(
     Ok(sent)
 }
 
-fn build_valid_segment_ack_network_pdu(
-    keys: &MeshKeySet,
-    ack: &SegmentAck,
-    seq: u32,
-    ttl: u8,
-) -> Result<Vec<u8>> {
-    let pdu = build_segment_ack_network_pdu(keys, ack, seq, ttl)?;
-    if decrypt_network_pdu(keys, &pdu, false)
-        .and_then(|dec| decode_segment_ack(dec.src, dec.dst, &dec.transport_pdu))
-        .is_some()
-    {
-        return Ok(pdu);
-    }
-    // fba3055's helper accidentally marks the Ack as proxy config instead of CTL.
-    // Keep using the API, but fail safely to a standards-correct PDU until core fixes it.
-    let lower = encode_segment_ack(ack)?;
-    encrypt_network_pdu(keys, true, ttl, seq, ack.src, ack.dst, &lower, false)
-}
-
 async fn service_segment_control(
     decoder: &mut MeshDecoderState,
     tracker: &mut SegmentTxTracker,
@@ -408,7 +389,7 @@ async fn service_segment_control(
     for ack in pending {
         let raw = seq_store
             .reserve(1)
-            .and_then(|seq| build_valid_segment_ack_network_pdu(&decoder.keys, &ack, seq, 7));
+            .and_then(|seq| build_segment_ack_network_pdu(&decoder.keys, &ack, seq, 7));
         match raw {
             Ok(pdu) => {
                 if let Err(e) = transmit_network_pdu(

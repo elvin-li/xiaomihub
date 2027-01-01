@@ -796,7 +796,7 @@ fn adv_segmentation_tracks_missing_pdus_and_builds_inbound_ack() {
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].src, 0x0001);
     assert_eq!(pending[0].dst, 0x0022);
-    let ack_pdu = build_valid_segment_ack_network_pdu(&receiver, &pending[0], 100, 7).unwrap();
+    let ack_pdu = build_segment_ack_network_pdu(&receiver, &pending[0], 100, 7).unwrap();
     let mut sender_decoder = MeshDecoderState::new(sender);
     assert!(sender_decoder.ingest_network_pdu(&ack_pdu).is_empty());
     assert_eq!(sender_decoder.drain_received_segment_acks(), pending);
