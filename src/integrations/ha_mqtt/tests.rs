@@ -345,7 +345,7 @@ fn ha_mqtt_capability_driven_ble_and_mesh_discovery() {
         did: "blt.3.door1".into(),
         node_id: anonymize_node_id("blt.3.door1"),
         name: "Front Door".into(),
-        model: "isa.magnet.dw2hl".into(),
+        model: "ISA.MAGNET.DW2HL".into(),
         proto: "ble",
         state_topic: "xiaomihub/ble/xh_1/state".into(),
     };
@@ -367,11 +367,10 @@ fn ha_mqtt_capability_driven_ble_and_mesh_discovery() {
         proto: "mesh",
         state_topic: "xiaomihub/mesh/xh_2/state".into(),
     };
-    let obs = vec![
-        "p_2_1".to_string(),
-        "p_2_2".to_string(),
-        "p_2_3".to_string(),
-    ];
+    let obs: ObservedProps = ["p_2_1", "p_2_2", "p_2_3"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
     let mesh_msgs = build_discovery_messages(&settings, &mesh_dev, Some(&obs));
     assert_eq!(mesh_msgs.len(), 3);
     assert!(mesh_msgs
@@ -395,7 +394,7 @@ fn ha_mqtt_capability_driven_ble_and_mesh_discovery() {
     assert!(!ks2bb_base
         .iter()
         .any(|(t, _)| t.ends_with("/action/config")));
-    let ks2bb_obs = vec!["p_90_10".to_string()];
+    let ks2bb_obs: ObservedProps = ["p_90_10".to_string()].into_iter().collect();
     let ks2bb_with_btn = build_discovery_messages(&settings, &ks2bb_dev, Some(&ks2bb_obs));
     assert_eq!(ks2bb_with_btn.len(), 5);
     assert!(ks2bb_with_btn
