@@ -16,7 +16,7 @@ use anyhow::{bail, Result};
 use rustls::pki_types::ServerName;
 use serde_json::{json, Map, Value};
 use sha1::{Digest, Sha1};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -98,6 +98,7 @@ const MAX_HA_DISCOVERY_HASHES: usize = MAX_HA_CACHED_DEVICES * 12;
 const MAX_HA_OVERFLOW_PROPS: usize = 16_384;
 
 type OverflowPropKey = (String, u64, u64);
+type ObservedProps = HashSet<String>;
 
 /// Bounded latest-value coalescer for messages that could not enter HA's bus
 /// queue. Unlike replaying `state_cache`, this preserves the values HA never
@@ -308,7 +309,7 @@ fn collect_ha_devices(store: &HubStore) -> Vec<HaDeviceMeta> {
             d.did.clone(),
             HaDeviceMeta {
                 did: d.did,
-                state_topic: format!("{}/{}/{}", "{prefix}", proto, node_id),
+                state_topic: String::new(),
                 node_id,
                 name,
                 model: d.model,
@@ -325,7 +326,7 @@ fn collect_ha_devices(store: &HubStore) -> Vec<HaDeviceMeta> {
                 let node_id = anonymize_node_id(&b.did);
                 HaDeviceMeta {
                     did: b.did.clone(),
-                    state_topic: format!("{}/{}/{}", "{prefix}", "ble", node_id),
+                    state_topic: String::new(),
                     node_id,
                     name: if b.name.is_empty() {
                         format!("BLE {}", b.pdid)
@@ -347,7 +348,7 @@ fn collect_ha_devices(store: &HubStore) -> Vec<HaDeviceMeta> {
                     let node_id = anonymize_node_id(did);
                     HaDeviceMeta {
                         did: did.to_string(),
-                        state_topic: format!("{}/{}/{}", "{prefix}", "mesh", node_id),
+                        state_topic: String::new(),
                         node_id,
                         name: m
                             .get("name")
@@ -368,27 +369,35 @@ fn collect_ha_devices(store: &HubStore) -> Vec<HaDeviceMeta> {
     by_did.into_values().collect()
 }
 
+/// ASCII case-insensitive substring check without allocating a lower-cased model name.
+fn contains_ascii_case_insensitive(haystack: &str, needle: &[u8]) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 /// Infer baseline BLE sensor capabilities from `model` so door/motion/leak sensors do not pollute
 /// Home Assistant with permanently `unknown` temperature/smoke entities, while any additional
 /// property observed live at runtime dynamically unlocks its corresponding Discovery entity.
 fn inferred_ble_props(model: &str) -> &'static [&'static str] {
-    let m = model.to_ascii_lowercase();
-    if m.contains("magnet")
-        || m.contains("door")
-        || m.contains("window")
-        || m.contains("lock")
-        || m.contains("dw2")
+    let has = |needle: &[u8]| contains_ascii_case_insensitive(model, needle);
+    if has(b"magnet")
+        || has(b"door")
+        || has(b"window")
+        || has(b"lock")
+        || has(b"dw2")
     {
         &["p_90_5", "p_90_3", "p_90_11"]
-    } else if m.contains("motion") || m.contains("pir") || m.contains("rtc") || m.contains("occup")
+    } else if has(b"motion") || has(b"pir") || has(b"rtc") || has(b"occup")
     {
         &["p_90_6", "p_90_4", "p_90_3", "p_90_11"]
-    } else if m.contains("flood") || m.contains("water") || m.contains("leak") || m.contains("sjws")
+    } else if has(b"flood") || has(b"water") || has(b"leak") || has(b"sjws")
     {
         &["p_90_8", "p_90_3", "p_90_11"]
-    } else if m.contains("smoke") || m.contains("gas") || m.contains("honeywell") {
+    } else if has(b"smoke") || has(b"gas") || has(b"honeywell") {
         &["p_90_9", "p_90_3", "p_90_11"]
-    } else if m.contains("light") || m.contains("illum") || m.contains("gzcgq") {
+    } else if has(b"light") || has(b"illum") || has(b"gzcgq") {
         &["p_90_4", "p_90_3", "p_90_11"]
     } else {
         &["p_90_1", "p_90_2", "p_90_3", "p_90_11"]
@@ -398,7 +407,7 @@ fn inferred_ble_props(model: &str) -> &'static [&'static str] {
 fn build_discovery_messages(
     settings: &HaBridgeSettings,
     dev: &HaDeviceMeta,
-    observed: Option<&[String]>,
+    observed: Option<&ObservedProps>,
 ) -> Vec<(String, Vec<u8>)> {
     let avail_topic = format!("{}/bridge/availability", settings.topic_prefix);
     let state_topic = format!(
@@ -412,7 +421,7 @@ fn build_discovery_messages(
         "manufacturer": "Xiaomi",
         "via_device": "xiaomihub_native",
     });
-    let has_obs = |prop_k: &str| observed.is_some_and(|keys| keys.iter().any(|k| k == prop_k));
+    let has_obs = |prop_k: &str| observed.is_some_and(|keys| keys.contains(prop_k));
 
     let mut msgs = Vec::new();
     if dev.proto == "ble" {
@@ -586,7 +595,7 @@ fn build_discovery_messages(
 fn collect_discovery_updates(
     settings: &HaBridgeSettings,
     store: &HubStore,
-    observed_by_did: &HashMap<String, Vec<String>>,
+    observed_by_did: &HashMap<String, ObservedProps>,
     discovery_hashes: &mut HashMap<String, [u8; 32]>,
     by_did: &mut HashMap<String, HaDeviceMeta>,
     by_node: &mut HashMap<String, String>,
@@ -598,7 +607,7 @@ fn collect_discovery_updates(
             "{}/{}/{}/state",
             settings.topic_prefix, dev.proto, dev.node_id
         );
-        let obs = observed_by_did.get(&dev.did).map(|v| v.as_slice());
+        let obs = observed_by_did.get(&dev.did);
         for (dtopic, dpayload) in build_discovery_messages(settings, &dev, obs) {
             let digest = sha256_bytes(&dpayload);
             if discovery_hashes.get(&dtopic) != Some(&digest) {
@@ -623,7 +632,7 @@ fn collect_discovery_updates(
 
 fn snapshot_observed_keys(
     state_cache: &HashMap<String, Map<String, Value>>,
-) -> HashMap<String, Vec<String>> {
+) -> HashMap<String, ObservedProps> {
     state_cache
         .iter()
         .map(|(did, props)| (did.clone(), props.keys().cloned().collect()))
@@ -1081,7 +1090,7 @@ async fn serve_mqtt_io<S: AsyncRead + AsyncWrite + Unpin>(
 
                         if is_new_prop {
                             if let (Some(meta), Some(props)) = (by_did.get(did_str), state_cache.get(did_str)) {
-                                let obs_keys: Vec<String> = props.keys().cloned().collect();
+                                let obs_keys: ObservedProps = props.keys().cloned().collect();
                                 let mut dyn_updates = Vec::new();
                                 for (dtopic, dpayload) in build_discovery_messages(settings, meta, Some(&obs_keys)) {
                                     let digest = sha256_bytes(&dpayload);
