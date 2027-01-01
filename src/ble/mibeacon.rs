@@ -12,7 +12,7 @@ pub use mesh_core::mibeacon::{
     is_placeholder_beaconkey, is_valid_empty_mibeacon_eid, is_zero_payload_event_eid,
     mac_le_to_u64, parse_beaconkey_hex, parse_mac_le, parse_mac_u64, parse_mibeacon,
     parse_mibeacon_objects, parse_mibeacon_objects_ref, parse_mibeacon_ref, MiBeaconFrame,
-    MiBeaconReplayWindow,
+    MiBeaconReplayEntry, MiBeaconReplaySnapshot, MiBeaconReplayWindow,
 };
 
 /// Parse TLV objects from decrypted MiBeacon payload, preserving valid zero-length
@@ -213,6 +213,9 @@ mod tests {
             );
         }
         let padded = [0x0C, 0x56, 0x00, 0x00, 0x00, 0x00, 0x0A, 0x10, 0x01, 0x50];
-        assert_eq!(parse_live_mibeacon_objects_ref(&padded), vec![(0x560C, &[][..])]);
+        assert_eq!(
+            parse_live_mibeacon_objects_ref(&padded),
+            vec![(0x560C, &[][..])]
+        );
     }
 }

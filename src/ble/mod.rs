@@ -28,8 +28,9 @@ use mesh_proxy::{run_mesh_proxy_manager, MeshAdvCandidate, MeshCommandBus, MeshO
 use mibeacon::{
     decode_mibeacon_eid_for_link, decode_mibeacon_eid_to_props, decrypt_mibeacon_ref_with_cipher,
     expand_legacy_beaconkey, extract_fe95_dedup_fields, extract_mibeacon_full_counter_ref,
-    mac_le_to_u64, parse_beaconkey_hex, parse_live_mibeacon_objects_ref, parse_mac_u64,
-    parse_mibeacon_ref, MiBeaconReplayWindow,
+    is_mibeacon_event_eid, mac_le_to_u64, parse_beaconkey_hex, parse_live_mibeacon_objects_ref,
+    parse_mac_u64, parse_mibeacon_ref, MiBeaconReplayEntry, MiBeaconReplaySnapshot,
+    MiBeaconReplayWindow,
 };
 
 #[derive(Debug, Clone)]
@@ -44,9 +45,11 @@ struct EsphomeConnGuard {
     up: bool,
     stats: Arc<BleStats>,
 }
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -82,6 +85,88 @@ struct AuthedBle {
     key: Vec<u8>,
     cipher: Option<Aes128Enc>,
     notify_topic: String,
+}
+
+const MIBEACON_REPLAY_FILE_MAX: u64 = 512 * 1024;
+const REPLAY_STATE_VERSION: u8 = 1;
+const REPLAY_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedMiBeaconReplay {
+    version: u8,
+    entries: Vec<PersistedMiBeaconReplayEntry>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedMiBeaconReplayEntry {
+    mac: u64,
+    max_counter: u32,
+    window_mask: u64,
+    last_seen_ms: u64,
+}
+
+fn load_mibeacon_replay(path: &Path) -> Result<Option<MiBeaconReplaySnapshot>> {
+    let Some(raw) = read_bounded_state(path, MIBEACON_REPLAY_FILE_MAX)? else {
+        return Ok(None);
+    };
+    let saved: PersistedMiBeaconReplay = serde_json::from_slice(&raw)
+        .map_err(|e| anyhow::anyhow!("corrupt MiBeacon replay state {}: {e}", path.display()))?;
+    if saved.version != REPLAY_STATE_VERSION || saved.entries.len() > 4096 {
+        bail!("invalid MiBeacon replay state {}", path.display());
+    }
+    Ok(Some(MiBeaconReplaySnapshot {
+        entries: saved
+            .entries
+            .into_iter()
+            .map(|e| MiBeaconReplayEntry {
+                mac: e.mac,
+                max_counter: e.max_counter,
+                window_mask: e.window_mask,
+                last_seen_ms: e.last_seen_ms,
+            })
+            .collect(),
+    }))
+}
+
+fn persist_mibeacon_replay(path: &Path, snapshot: &MiBeaconReplaySnapshot) -> Result<()> {
+    let saved = PersistedMiBeaconReplay {
+        version: REPLAY_STATE_VERSION,
+        entries: snapshot
+            .entries
+            .iter()
+            .take(4096)
+            .map(|e| PersistedMiBeaconReplayEntry {
+                mac: e.mac,
+                max_counter: e.max_counter,
+                window_mask: e.window_mask,
+                last_seen_ms: e.last_seen_ms,
+            })
+            .collect(),
+    };
+    let bytes = serde_json::to_vec(&saved)?;
+    if bytes.len() as u64 > MIBEACON_REPLAY_FILE_MAX {
+        bail!("MiBeacon replay snapshot exceeds bounded file size");
+    }
+    atomic_write_bytes(path, &bytes, 0o600)
+}
+
+fn read_bounded_state(path: &Path, max_len: u64) -> Result<Option<Vec<u8>>> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if !file.metadata()?.file_type().is_file() {
+        bail!("state path is not a regular file: {}", path.display());
+    }
+    let mut raw = Vec::new();
+    file.take(max_len + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > max_len {
+        bail!("state file exceeds {max_len} bytes: {}", path.display());
+    }
+    Ok(Some(raw))
 }
 
 /// Bounded 60s duplicate filter preventing dual-advertisement flip-flop.
@@ -681,6 +766,12 @@ async fn reconcile_mesh_proxy(
     slot.settings = want_settings;
 }
 
+fn suppress_reset_pending_actions(objs: &mut Vec<(u16, &[u8])>, reset_pending: bool) {
+    if reset_pending {
+        objs.retain(|(eid, _)| !is_mibeacon_event_eid(u32::from(*eid)));
+    }
+}
+
 /// Publish one decrypted MiBeacon frame on the device's `notify/iot` bus topic.
 ///
 /// Per object this emits the legacy synthetic `siid 90` properties (UniHome / HA view) and then
@@ -762,7 +853,7 @@ pub async fn run_ble_engine(
     let dd_c = data_dir.clone();
     let st_c = Arc::clone(&store);
     let nodes_c = nodes.clone();
-    let (mesh_settings, esphome_specs, (authed_by_mac, mut replay_window), spec_catalog) =
+    let (mesh_settings, esphome_specs, (authed_by_mac, mut replay_window, replay_ready), spec_catalog) =
         tokio::task::spawn_blocking(move || {
             let ms = load_ble_gateway_mesh_settings(&dd_c);
             let specs = if esphome_enabled {
@@ -800,17 +891,29 @@ pub async fn run_ble_engine(
                     }
                 }
             }
+            let replay_path = dd_c.join("local/mibeacon_replay.json");
+            let replay_ready = match load_mibeacon_replay(&replay_path) {
+                Ok(Some(snapshot)) => {
+                    rw.restore(&snapshot);
+                    true
+                }
+                Ok(None) => true,
+                Err(e) => {
+                    tracing::error!(error = %e, "MiBeacon replay state is corrupt; authenticated MiBeacon processing disabled");
+                    false
+                }
+            };
             let models: std::collections::HashSet<String> =
                 authed.values().map(|a| a.model.clone()).collect();
             let catalog = spec_map::SpecCatalog::load(&dd_c, &models);
-            (ms, specs, (authed, rw), catalog)
+            (ms, specs, (authed, rw, replay_ready), catalog)
         })
         .await
         .unwrap_or_else(|_| {
             (
                 MeshGatewaySettings::default(),
                 Vec::new(),
-                (HashMap::new(), MiBeaconReplayWindow::new()),
+                (HashMap::new(), MiBeaconReplayWindow::new(), false),
                 spec_map::SpecCatalog::empty(),
             )
         });
@@ -978,10 +1081,29 @@ pub async fn run_ble_engine(
     let role_c = Arc::clone(&role_state);
     let engine_start = Instant::now();
     let mut cfg_rx = ble_stats.subscribe_cfg();
+    let replay_path = data_dir.join("local/mibeacon_replay.json");
+    let mut last_persisted_replay = replay_window.snapshot();
+    let mut replay_flush_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + REPLAY_FLUSH_INTERVAL,
+        REPLAY_FLUSH_INTERVAL,
+    );
+    replay_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
+            _ = replay_flush_tick.tick(), if replay_ready => {
+                let snapshot = replay_window.snapshot();
+                if snapshot != last_persisted_replay {
+                    let path = replay_path.clone();
+                    let to_write = snapshot.clone();
+                    match tokio::task::spawn_blocking(move || persist_mibeacon_replay(&path, &to_write)).await {
+                        Ok(Ok(())) => last_persisted_replay = snapshot,
+                        Ok(Err(e)) => tracing::warn!(error = %e, "failed to persist MiBeacon replay state"),
+                        Err(e) => tracing::warn!(error = %e, "MiBeacon replay persistence task failed"),
+                    }
+                }
+            }
             Ok(()) = cfg_rx.changed() => {
                 let (live_mesh, live_mode) = {
                     let g = cfg.read().unwrap_or_else(|e| e.into_inner());
@@ -1085,7 +1207,7 @@ pub async fn run_ble_engine(
                     }
                     continue;
                 }
-                if uuid16 == 0xFE95 {
+                if uuid16 == 0xFE95 && replay_ready {
                     let fb_mac_u64 = fb_mac_le.as_ref().map(mac_le_to_u64).unwrap_or(0);
                     if let Some(dedup_f) = extract_fe95_dedup_fields(&payload, fb_mac_u64) {
                         if let Some(dev) = authed_by_mac.get(&dedup_f.mac_u64) {
@@ -1097,7 +1219,9 @@ pub async fn run_ble_engine(
                                 }
                                 if let Ok((pt, dec_cnt)) = decrypt_mibeacon_ref_with_cipher(&frame, dev.cipher.as_ref(), &dev.key) {
                                     replay_window.commit(frame.mac_u64, dec_cnt, now_ms, frame.payload);
-                                    let objs = parse_live_mibeacon_objects_ref(&pt);
+                                    let reset_pending = replay_window.reset_pending(frame.mac_u64);
+                                    let mut objs = parse_live_mibeacon_objects_ref(&pt);
+                                    suppress_reset_pending_actions(&mut objs, reset_pending);
                                     let mut link_props = Vec::new();
                                     for (eid, edata) in &objs {
                                         if *eid == 0 {
@@ -1105,7 +1229,7 @@ pub async fn run_ble_engine(
                                         }
                                         link_props.extend(decode_mibeacon_eid_for_link(*eid, edata));
                                     }
-                                    tracing::debug!(did = %dev.did, pdid = frame.product_id, obj_cnt = objs.len(), props = link_props.len(), "mibeacon decoded");
+                                    tracing::debug!(did = %dev.did, pdid = frame.product_id, obj_cnt = objs.len(), props = link_props.len(), reset_pending, "mibeacon decoded");
                                     ble_stats.frames_decrypted.fetch_add(1, Ordering::Relaxed);
                                     let pdid = if dev.pdid > 0 { dev.pdid } else { frame.product_id as u32 };
                                     link_hub.publish_mibeacon(&dev.did, pdid, rssi, &link_props);
@@ -1196,6 +1320,17 @@ pub async fn run_ble_engine(
         }
     }
 
+    if replay_ready {
+        let snapshot = replay_window.snapshot();
+        if snapshot != last_persisted_replay {
+            let path = replay_path.clone();
+            if let Ok(Err(e)) =
+                tokio::task::spawn_blocking(move || persist_mibeacon_replay(&path, &snapshot)).await
+            {
+                tracing::warn!(error = %e, "failed to persist final MiBeacon replay state");
+            }
+        }
+    }
     engine_tok.cancel();
     if want_cb && cfg!(target_os = "macos") {
         let _ = tokio::time::timeout(
