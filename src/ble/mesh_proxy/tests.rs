@@ -705,3 +705,99 @@ async fn mesh_proxy_manager_honors_configured_uni_address_for_0x2a_rx() {
     let _ = mgr.await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mesh_envelope_propagates_proxy_deadline_and_cancellation() {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let env = MeshCmdEnvelope {
+        op: MeshOp::Get {
+            did: "mesh.test".into(),
+            siid: 2,
+            piid: 1,
+        },
+        deadline,
+        cancelled: Arc::clone(&cancelled),
+        reply: None,
+    };
+    let options = env.proxy_options();
+    assert_eq!(options.deadline, Some(deadline));
+    assert!(Arc::ptr_eq(options.cancelled.as_ref().unwrap(), &cancelled));
+}
+
+#[test]
+fn mesh_rpl_persistence_roundtrip_and_corruption_fail_closed() {
+    let dir = std::env::temp_dir().join(format!("xh_rpl_state_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mesh_rpl.json");
+    let snapshot = MeshRplSnapshot {
+        entries: vec![
+            MeshRplEntry {
+                src: 0x22,
+                iv_index: 7,
+                seq: 100,
+            },
+            MeshRplEntry {
+                src: 0x23,
+                iv_index: 8,
+                seq: 200,
+            },
+        ],
+    };
+
+    persist_mesh_rpl(&path, &snapshot).unwrap();
+    assert_eq!(load_mesh_rpl(&path).unwrap(), Some(snapshot));
+
+    let corrupt = br#"{"version":1,"entries":["#;
+    std::fs::write(&path, corrupt).unwrap();
+    assert!(load_mesh_rpl(&path).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn adv_segmentation_tracks_missing_pdus_and_builds_inbound_ack() {
+    let netkey = *b"0123456789abcdef";
+    let appkey = *b"fedcba9876543210";
+    let sender = MeshKeySet::new(netkey, appkey, 9, 0x0022);
+    let receiver = MeshKeySet::new(netkey, appkey, 9, 0x0001);
+    let mut seqs = SeqAllocator::new(10);
+    let access = vec![
+        0xC5, 0x8F, 0x03, 2, 1, 1, 0, 0, 0, 7, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let tx = build_access_network_pdus(&sender, 0x0001, &access, &mut seqs, 7).unwrap();
+    assert!(tx.network_pdus.len() > 1);
+    assert!(tx
+        .network_pdus
+        .iter()
+        .all(|pdu| pdu.len() <= ADV_NETWORK_PDU_MAX_LEN));
+
+    let mut tracker = SegmentTxTracker::new(4, 2, 1_000);
+    tracker.track(&tx, 0);
+    let seq_zero = tx.seq_zero.unwrap();
+    let missing = tracker.acknowledge(
+        &SegmentAck {
+            src: 0x0001,
+            dst: 0x0022,
+            seq_zero,
+            block_ack: 1,
+            obo: false,
+        },
+        1,
+    );
+    assert_eq!(missing.len(), tx.network_pdus.len() - 1);
+
+    let mut decoder = MeshDecoderState::new(receiver.clone());
+    for pdu in &tx.network_pdus {
+        let _ = decoder.ingest_network_pdu(pdu);
+    }
+    let pending = decoder.drain_pending_segment_acks();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].src, 0x0001);
+    assert_eq!(pending[0].dst, 0x0022);
+    let ack_pdu = build_segment_ack_network_pdu(&receiver, &pending[0], 100, 7).unwrap();
+    let mut sender_decoder = MeshDecoderState::new(sender);
+    assert!(sender_decoder.ingest_network_pdu(&ack_pdu).is_empty());
+    assert_eq!(sender_decoder.drain_received_segment_acks(), pending);
+}

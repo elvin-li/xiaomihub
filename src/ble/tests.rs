@@ -101,7 +101,11 @@ fn mesh_seq_store_boundaries_fail_closed_and_24bit_ceiling() {
 
     // 24-bit ceiling and IV advance reset.
     let ceil_path = dir.join("ceil_seq.json");
-    std::fs::write(&ceil_path, format!(r#"{{"seq":{},"iv_index":5}}"#, MESH_SEQ_MAX - 1)).unwrap();
+    std::fs::write(
+        &ceil_path,
+        format!(r#"{{"seq":{},"iv_index":5}}"#, MESH_SEQ_MAX - 1),
+    )
+    .unwrap();
     let mut cst = MeshSeqStore::open(ceil_path, 5);
     assert_eq!(cst.reserve(2).unwrap(), MESH_SEQ_MAX - 1);
     assert!(cst.reserve(1).is_err());
@@ -219,7 +223,10 @@ async fn hot_toggle_ble_mesh_while_esphome_active() {
         .await
         .unwrap();
     let s_r2 = String::from_utf8_lossy(&r2);
-    assert!(s_r2.contains("-4001"), "expected -4001 after enabling ble_mesh, got {s_r2}");
+    assert!(
+        s_r2.contains("-4001"),
+        "expected -4001 after enabling ble_mesh, got {s_r2}"
+    );
 
     sup.shutdown_all().await;
     let _ = std::fs::remove_dir_all(&dir);
@@ -258,7 +265,58 @@ fn esphome_backoff_exponential_jitter_auth_cap_and_reset() {
 
 #[test]
 fn linux_hci_retries_only_on_eintr() {
-    assert!(linux_hci::should_retry_hci_io_err(std::io::ErrorKind::Interrupted));
-    assert!(!linux_hci::should_retry_hci_io_err(std::io::ErrorKind::WouldBlock));
-    assert!(!linux_hci::should_retry_hci_io_err(std::io::ErrorKind::BrokenPipe));
+    assert!(linux_hci::should_retry_hci_io_err(
+        std::io::ErrorKind::Interrupted
+    ));
+    assert!(!linux_hci::should_retry_hci_io_err(
+        std::io::ErrorKind::WouldBlock
+    ));
+    assert!(!linux_hci::should_retry_hci_io_err(
+        std::io::ErrorKind::BrokenPipe
+    ));
+}
+
+#[test]
+fn mibeacon_replay_persistence_roundtrip_bounded_and_corrupt_fail_closed() {
+    let dir = std::env::temp_dir().join(format!("xh_mibeacon_state_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mibeacon_replay.json");
+    let snapshot = MiBeaconReplaySnapshot {
+        entries: vec![MiBeaconReplayEntry {
+            mac: 0x1122_3344_5566,
+            max_counter: 42,
+            window_mask: 0b101,
+            last_seen_ms: 9_000,
+        }],
+    };
+
+    persist_mibeacon_replay(&path, &snapshot).unwrap();
+    assert_eq!(load_mibeacon_replay(&path).unwrap(), Some(snapshot));
+
+    std::fs::write(&path, vec![b'x'; MIBEACON_REPLAY_FILE_MAX as usize + 1]).unwrap();
+    assert!(load_mibeacon_replay(&path).is_err());
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().len(),
+        MIBEACON_REPLAY_FILE_MAX + 1
+    );
+
+    let corrupt = br#"{"version":2,"entries":[]}"#;
+    std::fs::write(&path, corrupt).unwrap();
+    assert!(load_mibeacon_replay(&path).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reset_pending_suppresses_only_action_eids() {
+    let action = [1u8];
+    let temperature = 234i16.to_le_bytes();
+    let mut objs = vec![(0x560C, &action[..]), (0x1004, &temperature[..])];
+    suppress_reset_pending_actions(&mut objs, true);
+    assert_eq!(objs, vec![(0x1004, &temperature[..])]);
+
+    let mut unchanged = vec![(0x560C, &action[..]), (0x1004, &temperature[..])];
+    suppress_reset_pending_actions(&mut unchanged, false);
+    assert_eq!(unchanged.len(), 2);
 }
