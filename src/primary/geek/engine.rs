@@ -30,6 +30,8 @@ use std::sync::Arc;
 pub const MAX_DELIVERY_DEPTH: usize = 128;
 /// Timers fired by one [`Engine::fire_due`] call (a node re-arming a zero timer cannot spin).
 pub const MAX_TIMERS_PER_POLL: usize = 1000;
+/// Device operations retained from one synchronous engine turn before async dispatch.
+pub const MAX_PENDING_DEVICE_REQUESTS: usize = 4096;
 /// Debounce of backup writes (official `hotDataSync` commit batching).
 pub const BACKUP_DEBOUNCE_MS: u64 = 1000;
 
@@ -477,6 +479,15 @@ impl Engine {
                 }
                 Effect::Device { token, op } => {
                     if let Some(gi) = self.find(gid) {
+                        if self.pending_dev.len() >= MAX_PENDING_DEVICE_REQUESTS {
+                            self.log(LogEntry::Error {
+                                graph: gid.into(),
+                                node: nid.into(),
+                                code: -1,
+                                msg: Some("too many pending device requests".into()),
+                            });
+                            continue;
+                        }
                         let gen = self.graphs[gi].gen;
                         self.pending_dev.push(DeviceRequest { graph: gid.into(), gen, node: nid.into(), token, op });
                     }
@@ -801,6 +812,21 @@ mod tests {
         h.take_log();
         h.engine.complete_device(&reqs[0], Ok(json!(1)));
         h.expect_log(&[]);
+    }
+
+    #[test]
+    fn pending_device_queue_is_bounded_per_engine_turn() {
+        let mut h = Harness::new();
+        install(&mut h, "g", vec![probe("p", &[], json!({"output": []}))]);
+        h.take_log();
+        for _ in 0..=MAX_PENDING_DEVICE_REQUESTS {
+            h.engine.set_state("g", "p", "go", Val::SIGNAL, 0);
+        }
+        assert_eq!(h.engine.take_device_requests().len(), MAX_PENDING_DEVICE_REQUESTS);
+        assert!(h
+            .take_log()
+            .iter()
+            .any(|line| line.ends_with("|e|g|p|-1|too many pending device requests")));
     }
 
     #[test]
