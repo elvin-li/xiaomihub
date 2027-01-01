@@ -121,8 +121,9 @@ impl MipsBus {
         (rx, dropped)
     }
 
-    /// Publish a message without blocking slow consumers (`try_send` with O(1) `Bytes` refcount
-    /// sharing and explicit drop accounting on bounded queue saturation).
+    /// Publish a message without blocking slow consumers (`try_reserve` with O(1) `Bytes` refcount
+    /// sharing and explicit drop accounting on bounded queue saturation). Full subscribers without
+    /// an overflow sink incur no topic or payload refcount work.
     /// Closed subscribers are pruned regardless of topic match.
     pub fn publish(&self, topic: &str, payload: impl Into<Bytes>) {
         let payload: Bytes = payload.into();
@@ -137,23 +138,27 @@ impl MipsBus {
                     continue;
                 }
                 if topic_matches(&sub.filter, topic) {
-                    let t = topic_arc.get_or_insert_with(|| Arc::from(topic));
-                    let msg = BusMessage {
-                        topic: Arc::clone(t),
-                        payload: payload.clone(),
-                    };
                     let sink = sub.overflow.as_deref();
-                    match sub.tx.try_send(msg) {
-                        Ok(()) => {
+                    match sub.tx.try_reserve() {
+                        Ok(permit) => {
+                            let t = topic_arc.get_or_insert_with(|| Arc::from(topic));
+                            permit.send(BusMessage {
+                                topic: Arc::clone(t),
+                                payload: payload.clone(),
+                            });
                             // Retire an older dropped value only after this newer value is
                             // definitely queued for the consumer.
                             if let Some(s) = sink.filter(|s| s.wants_delivered()) {
                                 s.on_delivered(topic, &payload);
                             }
                         }
-                        Err(mpsc::error::TrySendError::Full(dropped_msg)) => {
+                        Err(mpsc::error::TrySendError::Full(())) => {
                             if let Some(s) = sink {
-                                s.on_drop(&dropped_msg);
+                                let t = topic_arc.get_or_insert_with(|| Arc::from(topic));
+                                s.on_drop(&BusMessage {
+                                    topic: Arc::clone(t),
+                                    payload: payload.clone(),
+                                });
                             }
                             let total = self.dropped_messages.fetch_add(1, Ordering::Relaxed) + 1;
                             let sub_total = sub.dropped.fetch_add(1, Ordering::Relaxed) + 1;
@@ -177,7 +182,7 @@ impl MipsBus {
                                     Some((sub.filter.clone(), sub_total, total, dropped_in_window));
                             }
                         }
-                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                        Err(mpsc::error::TrySendError::Closed(())) => {
                             has_closed = true;
                         }
                     }
