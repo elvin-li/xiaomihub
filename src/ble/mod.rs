@@ -13,7 +13,7 @@ pub mod spec_map;
 use crate::bus::MipsBus;
 use crate::config::{atomic_write_bytes, FeatureFlags, NativeConfig};
 use crate::crypto::aes128_ccm_decrypt;
-use crate::integrations::unihome_link::UniHomeLinkHub;
+use crate::integrations::unihome_link::{LinkVal, UniHomeLinkHub};
 use crate::secondary::{HubRoleState, ROLE_PRIMARY};
 use crate::store::HubStore;
 use crate::util::stop_task_grace;
@@ -26,10 +26,10 @@ use mesh_core::crypto::{Aes128Enc, AesKeyInit};
 use mesh_core::{format_mac_le, u64_to_mac_le};
 use mesh_proxy::{run_mesh_proxy_manager, MeshAdvCandidate, MeshCommandBus, MeshOp};
 use mibeacon::{
-    decode_mibeacon_eid_for_link, decode_mibeacon_eid_to_props, decrypt_mibeacon_ref_with_cipher,
-    expand_legacy_beaconkey, extract_fe95_dedup_fields, extract_mibeacon_full_counter_ref,
-    mac_le_to_u64, parse_beaconkey_hex, parse_live_mibeacon_objects_ref, parse_mac_u64,
-    parse_mibeacon_ref, MiBeaconReplayWindow,
+    decode_mibeacon_eid_views, decrypt_mibeacon_ref_with_cipher, expand_legacy_beaconkey,
+    extract_fe95_dedup_fields, extract_mibeacon_full_counter_ref, mac_le_to_u64,
+    parse_beaconkey_hex, parse_live_mibeacon_objects_ref, parse_mac_u64, parse_mibeacon_ref,
+    MiBeaconReplayWindow,
 };
 
 #[derive(Debug, Clone)]
@@ -690,26 +690,21 @@ fn publish_mibeacon_notify(
     bus: &MipsBus,
     dev: &AuthedBle,
     pdid: u32,
+    bus_props: &[(u32, u32, LinkVal)],
     objs: &[(u16, &[u8])],
     catalog: &spec_map::SpecCatalog,
 ) {
     if !bus.has_subscribers(&dev.notify_topic) {
         return;
     }
-    let mut bus_props = Vec::new();
     let mut spec_msgs = Vec::new();
     for (eid, edata) in objs {
         if *eid == 0 {
             continue;
         }
-        bus_props.extend(
-            decode_mibeacon_eid_to_props(*eid, edata)
-                .into_iter()
-                .filter(|(siid, _, _)| *siid > 0),
-        );
         spec_msgs.extend(catalog.translate(&dev.model, pdid, *eid, edata));
     }
-    for (siid, piid, val) in &bus_props {
+    for (siid, piid, val) in bus_props.iter().filter(|(siid, _, _)| *siid > 0) {
         if let Ok(ev_bytes) = serde_json::to_vec(&json!({
             "did": dev.did,
             "siid": siid,
@@ -1098,18 +1093,22 @@ pub async fn run_ble_engine(
                                 if let Ok((pt, dec_cnt)) = decrypt_mibeacon_ref_with_cipher(&frame, dev.cipher.as_ref(), &dev.key) {
                                     replay_window.commit(frame.mac_u64, dec_cnt, now_ms, frame.payload);
                                     let objs = parse_live_mibeacon_objects_ref(&pt);
+                                    let wants_notify = bus.has_subscribers(&dev.notify_topic);
                                     let mut link_props = Vec::new();
+                                    let mut bus_props = Vec::new();
                                     for (eid, edata) in &objs {
                                         if *eid == 0 {
                                             continue;
                                         }
-                                        link_props.extend(decode_mibeacon_eid_for_link(*eid, edata));
+                                        let views = decode_mibeacon_eid_views(*eid, edata, wants_notify);
+                                        link_props.extend(views.link);
+                                        bus_props.extend(views.bus);
                                     }
                                     tracing::debug!(did = %dev.did, pdid = frame.product_id, obj_cnt = objs.len(), props = link_props.len(), "mibeacon decoded");
                                     ble_stats.frames_decrypted.fetch_add(1, Ordering::Relaxed);
                                     let pdid = if dev.pdid > 0 { dev.pdid } else { frame.product_id as u32 };
                                     link_hub.publish_mibeacon(&dev.did, pdid, rssi, &link_props);
-                                    publish_mibeacon_notify(&bus, dev, pdid, &objs, &spec_catalog);
+                                    publish_mibeacon_notify(&bus, dev, pdid, &bus_props, &objs, &spec_catalog);
                                 }
                             }
                         }
