@@ -552,9 +552,31 @@ impl PeerDiscoveryStore {
         self_did: u64,
         self_ip: Ipv4Addr,
     ) -> Option<DiscoveredPeer> {
-        self.ranked_primaries_for_home(self_mid, self_did, self_ip, None, None)
-            .into_iter()
-            .next()
+        if *self_mid == [0u8; 8] {
+            return None;
+        }
+        let now = Instant::now();
+        let mut g = self.peers.write().unwrap_or_else(|e| e.into_inner());
+        Self::prune_and_cap_locked(&mut g, now);
+        g.mdns
+            .values()
+            .chain(g.beacon.values())
+            .filter(|p| {
+                p.ip != self_ip
+                    && !p.ip.is_loopback()
+                    && !p.ip.is_unspecified()
+                    && p.port != 0
+                    && p.profile.online == 1
+                    && (self_did == 0 || p.profile.did != self_did)
+                    && p.profile.mid == *self_mid
+                    && p.profile.role == ROLE_PRIMARY
+            })
+            .max_by(|a, b| {
+                compare_profiles(&a.profile, &b.profile)
+                    .then_with(|| b.ip.cmp(&a.ip))
+                    .then_with(|| b.port.cmp(&a.port))
+            })
+            .cloned()
     }
 }
 
