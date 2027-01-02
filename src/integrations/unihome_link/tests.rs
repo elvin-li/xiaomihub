@@ -782,17 +782,17 @@ fn sub_snapshot_exports_local_hub_self_identity_and_role() {
     hub.set_hub_identity(HubSelfIdentity {
         did: "123456789".into(),
         model: "xiaomi.router.rd08".into(),
-        mac: "64:c9:01:ed:bd:18".into(),
-        name: "rd08_minet_bd18".into(),
-        room: "走廊".into(),
+        mac: "02:00:00:00:00:01".into(),
+        name: "rd08_minet_0001".into(),
+        room: "TestRoom".into(),
     });
     let rs = HubRoleState::new(crate::secondary::ROLE_SECONDARY);
     let snap = hub.build_sub_snapshot(&rs).to_json();
     assert_eq!(snap["bridge_online"], serde_json::json!(true));
     assert_eq!(snap["hub_did"], serde_json::json!("123456789"));
     assert_eq!(snap["hub_model"], serde_json::json!("xiaomi.router.rd08"));
-    assert_eq!(snap["hub_mac"], serde_json::json!("64:c9:01:ed:bd:18"));
-    assert_eq!(snap["hub_name"], serde_json::json!("rd08_minet_bd18"));
-    assert_eq!(snap["hub_room"], serde_json::json!("走廊"));
+    assert_eq!(snap["hub_mac"], serde_json::json!("02:00:00:00:00:01"));
+    assert_eq!(snap["hub_name"], serde_json::json!("rd08_minet_0001"));
+    assert_eq!(snap["hub_room"], serde_json::json!("TestRoom"));
     assert_eq!(snap["hub_role"], serde_json::json!("secondary"));
 }
