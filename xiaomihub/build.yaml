@@ -1,4 +1,4 @@
 build_from:
-  aarch64: ghcr.io/elvin-li/xiaomihub:0.9.31
-  amd64: ghcr.io/elvin-li/xiaomihub:0.9.31
-  armv7: ghcr.io/elvin-li/xiaomihub:0.9.31
+  aarch64: ghcr.io/elvin-li/xiaomihub:0.9.32
+  amd64: ghcr.io/elvin-li/xiaomihub:0.9.32
+  armv7: ghcr.io/elvin-li/xiaomihub:0.9.32

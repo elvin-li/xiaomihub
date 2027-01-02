@@ -4,6 +4,12 @@ Release history for **XiaomiHub Native (`native` default branch, single-binary R
 
 **XiaomiHub Native（`native` 默认主分支，单文件 Rust 原生版）**更新日志。
 
+## 0.9.32 - 2027-01-02
+
+- **BLE Mesh & Core Reliability (#15)**: integrated `smarthome-core` segmented TX, Segment ACK drain, replay persistence, and dropped legacy Segment ACK CTL workaround.
+- **Audit Hardening (#13)**: hardened primary/secondary election, auth, fileSync, HA discovery, and BLE caches; replaced realistic test fixtures with dummy values.
+- **Hotpath Performance (#14)**: bounded pending Geek device request queue, shared MiBeacon EID decoding, pre-reserved bus fanout slots, single-pass mDNS primary selection, and eliminated HA discovery allocation scans.
+
 ## 0.9.31 - 2026-12-31
 
 - **Full 0.9.30 audit and hardening**: fixes a crashable BLE dictionary expression, isolates bad dictionary rows, restores built-in sensor mappings, validates event arguments, negotiates Geek `.cfg` fileSync support across mixed versions, forwards OTU CloudRpc replies, and removes private test fixtures.
